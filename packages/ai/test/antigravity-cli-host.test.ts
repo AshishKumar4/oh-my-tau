@@ -102,7 +102,7 @@ class FakeAgy implements AgyTransport {
 	currentId = "";
 	#pending = new Set<FakePrompt>();
 
-	constructor(options: AgyTransportOptions) {
+	constructor(options: AgyTransportOptions, roster?: readonly string[]) {
 		this.options = options;
 		const configOptions: SessionConfigOption[] = [
 			{
@@ -116,26 +116,41 @@ class FakeAgy implements AgyTransport {
 				],
 			},
 		];
+		const models: SessionConfigOption[] = roster?.length
+			? [
+					{
+						id: "model",
+						name: "Model",
+						type: "select",
+						currentValue: roster[0] ?? model.id,
+						options: roster.map(value => ({ value, name: value })),
+					},
+				]
+			: [];
 		this.connection = {
 			signal: this.abort.signal,
 			initialize: async () => ({ protocolVersion: 1 }),
 			newSession: async () => {
 				this.currentId = crypto.randomUUID();
 				this.created.push(this.currentId);
-				return { sessionId: this.currentId, configOptions };
+				return { sessionId: this.currentId, configOptions: [...models, ...configOptions] };
 			},
 			loadSession: async params => {
 				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
 				this.text("replayed text must not leak");
-				return { configOptions };
+				return { configOptions: [...models, ...configOptions] };
 			},
 			closeSession: async () => ({}),
 			setSessionConfigOption: async params => {
 				await this.configureGate;
+				if (roster && params.configId === "model" && !roster.includes(String(params.value))) {
+					throw new Error(`Unknown model ID: ${params.value}`);
+				}
 				this.configurations.push(`${params.configId}:${params.value}`);
-				return { configOptions };
+				const reasoning = String(params.value).startsWith("gpt-oss-") ? [] : configOptions;
+				return { configOptions: [...models, ...reasoning] };
 			},
 			prompt: request => {
 				if (this.autoSteer) for (const old of this.#pending) old.response.resolve({ stopReason: "end_turn" });
@@ -192,7 +207,7 @@ afterEach(async () => {
 	for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(options: AgyHostOptions = {}) {
+async function fixture(options: AgyHostOptions = {}, roster?: readonly string[]) {
 	const dir = await mkdtemp(path.join(tmpdir(), "agy-host-test-"));
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
@@ -203,7 +218,7 @@ async function fixture(options: AgyHostOptions = {}) {
 		announcementTimeoutMs: 30,
 		schedule: clock.schedule,
 		startTransport: async input => {
-			const fake = new FakeAgy(input);
+			const fake = new FakeAgy(input, roster);
 			instances.push(fake);
 			started.push(fake);
 			return fake;
@@ -223,10 +238,11 @@ function step(
 	extra: Partial<Context> = {},
 	signal?: AbortSignal,
 	options: Omit<AgyStepOptions, "signal"> = {},
+	selected = model,
 ) {
 	const stream = new AssistantMessageEventStream();
-	const writer = new StepWriter(model, stream);
-	const done = host.step(model, { messages, tools, ...extra }, { ...options, signal }, writer);
+	const writer = new StepWriter(selected, stream);
+	const done = host.step(selected, { messages, tools, ...extra }, { ...options, signal }, writer);
 	done.catch(() => undefined);
 	return { writer, done, stream };
 }
@@ -269,6 +285,42 @@ describe("AgyHost stateful steps", () => {
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await expect(run.done).rejects.toThrow("without a usable response");
 		expect(fake.closed).toBe(true);
+	});
+	it("sends Claude's advertised effort ID and keeps a fixed-effort GPT model selectable", async () => {
+		const claude = { ...model, id: "claude-opus-5-5" };
+		const gpt = { ...model, id: "gpt-oss-120b-medium", reasoning: false };
+		const state = await fixture({}, ["claude-opus-5-5-high", gpt.id]);
+		const messages = [user("First question")];
+		const first = step(state.host, messages, {}, undefined, { reasoning: "high" }, claude);
+		const agy = await state.started.next();
+		const claudePrompt = await Promise.race([
+			agy.prompts.next(),
+			first.done.then(() => {
+				throw new Error("Missing Claude prompt");
+			}),
+		]);
+		agy.text("Claude answered");
+		claudePrompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const second = step(
+			state.host,
+			[...messages, first.writer.output, user("Second question")],
+			{},
+			undefined,
+			{},
+			gpt,
+		);
+		const gptPrompt = await Promise.race([
+			agy.prompts.next(),
+			second.done.then(() => {
+				throw new Error("Missing GPT prompt");
+			}),
+		]);
+		agy.text("GPT answered");
+		gptPrompt.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		expect(agy.configurations).toEqual(["model:claude-opus-5-5-high", "model:gpt-oss-120b-medium"]);
+		expect(second.writer.output.content).toEqual([{ type: "text", text: "GPT answered" }]);
 	});
 	it("publishes host tools with mixed-type unions without collapsing their properties", async () => {
 		// Shape of a typed `yield`: section variants make `data` an object|string union,

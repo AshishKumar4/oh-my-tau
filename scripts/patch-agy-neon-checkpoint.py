@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set the Neon checkpoint limit to 900K on the verified Linux x64 agy 1.5.13 release."""
+"""Set Neon's checkpoint limit to 900K on supported Linux x64 agy releases."""
 
 import argparse
 import hashlib
@@ -11,9 +11,17 @@ import stat
 import subprocess
 import tempfile
 
-STOCK = "c3fd2c848abf88a243936f33e25bf5970802a7651840b5199318fcd8eb3fdb65"
-PATCHED = "e9ab68274ace79139db583a8cf65e0524ccccfa55ffdfab6f15d9e2f351c8972"
-OFFSET = 0x88BA15C
+# Stock digest -> (verified patched digest, patch offset).
+RELEASES = {
+    # 1.5.13
+    "c3fd2c848abf88a243936f33e25bf5970802a7651840b5199318fcd8eb3fdb65": (
+        "e9ab68274ace79139db583a8cf65e0524ccccfa55ffdfab6f15d9e2f351c8972", 0x88BA15C,
+    ),
+    # 1.5.14, same instructions and model IDs at a different offset.
+    "37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94": (
+        "79699fa87fb5fda35ee8137d35732a490c91e4c9c1e779c48271b28d47401ebd", 0x894767C,
+    ),
+}
 
 # ClampCheckpointConfigForModelInfo, after its frame setup. Only the four Neon IDs
 # (1532–1535) with the original 512K policy are changed. The stock context reserve,
@@ -90,11 +98,14 @@ def main():
         raise SystemExit("This patch supports Linux x64 only.")
     original = digest(binary)
     backup = binary.with_name(binary.name + ".stock")
-    if original == PATCHED and backup.is_file() and digest(backup) == STOCK:
-        print(f"Already patched: {binary}")
-        return
-    if original != STOCK:
+    release = RELEASES.get(original)
+    if release is None:
+        stock = RELEASES.get(digest(backup)) if backup.is_file() else None
+        if stock is not None and original == stock[0]:
+            print(f"Already patched: {binary}")
+            return
         raise SystemExit(f"Unsupported agy executable: SHA-256 {original}. Nothing changed.")
+    patched, offset = release
 
     with tempfile.TemporaryDirectory(dir=binary.parent, prefix=".neon-checkpoint-") as tmp:
         tmp = Path(tmp)
@@ -103,11 +114,11 @@ def main():
         subprocess.run(["objcopy", "-O", "binary", "-j", ".text", obj, code], check=True)
         shutil.copyfile(binary, staged)
         with staged.open("r+b") as file:
-            file.seek(OFFSET)
+            file.seek(offset)
             file.write(code.read_bytes())
             file.flush()
             os.fsync(file.fileno())
-        if digest(staged) != PATCHED:
+        if digest(staged) != patched:
             raise SystemExit("Patched binary failed its SHA-256 check. Nothing changed.")
         staged.chmod(stat.S_IMODE(binary.stat().st_mode))
         os.link(binary, backup)

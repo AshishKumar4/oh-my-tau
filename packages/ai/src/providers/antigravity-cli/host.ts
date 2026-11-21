@@ -129,7 +129,8 @@ interface Conversation {
 	id: string;
 	systemKey: string;
 	loaded: boolean;
-	model?: string;
+	agyModel?: string;
+	agyModels?: readonly string[];
 	effort?: string;
 	defaultEffort?: string;
 	requestedEffort?: string;
@@ -313,13 +314,14 @@ export class AgyHost implements ProviderSessionState {
 					id: created.sessionId,
 					systemKey,
 					loaded: true,
+					agyModels: advertisedModelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
 				};
 				this.#callUsage = new CallUsageLog(this.#geminiDir, created.sessionId);
 				this.#contextTokens = 0;
 			}
 			// A live turn keeps the model and effort it started with.
-			if (!this.#turn) await this.#setup(this.#configure(model.id, options.reasoning));
+			if (!this.#turn) await this.#setup(this.#configure(model, options.reasoning));
 			step.controller.signal.throwIfAborted();
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
@@ -529,7 +531,13 @@ export class AgyHost implements ProviderSessionState {
 			});
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");
-			this.#conversation = { id, systemKey, loaded: true, defaultEffort: thoughtLevel(loaded.configOptions) };
+			this.#conversation = {
+				id,
+				systemKey,
+				loaded: true,
+				agyModels: advertisedModelValues(loaded.configOptions),
+				defaultEffort: thoughtLevel(loaded.configOptions),
+			};
 			this.#callUsage = new CallUsageLog(this.#geminiDir, id);
 			this.#contextTokens = 0;
 		} finally {
@@ -537,21 +545,25 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	async #configure(modelId: string, effort: string | undefined): Promise<void> {
+	async #configure(model: Model, effort: string | undefined): Promise<void> {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const connection = this.#requireProcess().connection;
-		if (conversation.model !== modelId) {
+		const agyModel = selectAgyModel(model, effort, conversation.agyModels);
+		if (conversation.agyModel !== agyModel) {
 			const response = await connection.setSessionConfigOption({
 				sessionId: conversation.id,
 				configId: "model",
-				value: modelId,
+				value: agyModel,
 			});
-			conversation.model = modelId;
-			conversation.defaultEffort = thoughtLevel(response.configOptions) ?? conversation.defaultEffort;
-			conversation.effort = thoughtLevel(response.configOptions);
+			conversation.agyModel = agyModel;
+			conversation.agyModels = advertisedModelValues(response.configOptions) ?? conversation.agyModels;
+			conversation.defaultEffort = thoughtLevel(response.configOptions);
+			conversation.effort = conversation.defaultEffort;
 		}
-		const desired = effort ?? conversation.defaultEffort;
+		// A suffixed model already pins reasoning; a fixed-effort model has no selector.
+		const desired =
+			agyModel === model.id && conversation.defaultEffort ? (effort ?? conversation.defaultEffort) : undefined;
 		if (desired && conversation.effort !== desired) {
 			await connection.setSessionConfigOption({
 				sessionId: conversation.id,
@@ -952,6 +964,20 @@ function systemMeta(system: string): Record<string, unknown> {
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
 	const option = options?.find(candidate => candidate.id === "thought_level");
 	return option?.type === "select" ? option.currentValue : undefined;
+}
+
+function advertisedModelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {
+	const modelOption = options?.find(option => option.id === "model");
+	return modelOption?.type === "select" ? modelOption.options.map(choice => choice.value) : undefined;
+}
+
+function selectAgyModel(model: Model, effort: string | undefined, advertised: readonly string[] | undefined): string {
+	if (!advertised || advertised.includes(model.id)) return model.id;
+	// Some sign-ins list only wire IDs such as gemini-4-hydrogen-high (#19638).
+	for (const level of [effort, model.thinking?.defaultLevel]) {
+		if (level && advertised.includes(`${model.id}-${level}`)) return `${model.id}-${level}`;
+	}
+	return model.id;
 }
 
 /** Project a tool onto MCP `tools/list`; the official CLI owns any provider-specific schema conversion. */

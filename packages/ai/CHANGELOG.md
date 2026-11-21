@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity CLI selects advertised effort-suffixed models and skips the reasoning selector for fixed-effort models ([#19638](https://github.com/can1357/oh-my-pi/issues/19638)).
+
 ## [18.22.2] - 2026-11-18
 
 ### Added
