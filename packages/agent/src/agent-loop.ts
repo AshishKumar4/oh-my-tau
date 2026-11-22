@@ -2060,30 +2060,34 @@ async function prepareProviderCall(
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
 	const ownedDialect: Dialect | undefined =
 		(config.getDialect ? config.getDialect(model) : config.dialect) ?? resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT);
-	const pruneToolDescriptions = !!config.pruneToolDescriptions && !ownedDialect;
-	const intentTracing = injectsIntent(config.intentTracing, model, config.harnessProfile);
+	const toolOptions: NormalizeToolsOptions = {
+		injectIntent: injectsIntent(config.intentTracing, model, config.harnessProfile),
+		intentDescription: config.intentDescription,
+		pruneDescriptions: !!config.pruneToolDescriptions && !ownedDialect,
+	};
 	let llmContext: Context;
 	if (config.appendOnlyContext) {
 		config.appendOnlyContext.syncMessages(normalizedMessages);
 		llmContext = config.appendOnlyContext.build(context, {
-			intentTracing,
-			intentDescription: config.intentDescription,
-			pruneToolDescriptions,
+			intentTracing: toolOptions.injectIntent,
+			intentDescription: toolOptions.intentDescription,
+			pruneToolDescriptions: toolOptions.pruneDescriptions,
 		});
 	} else {
 		llmContext = {
 			systemPrompt: context.systemPrompt,
 			messages: normalizedMessages,
-			tools: normalizeTools(context.tools, {
-				injectIntent: intentTracing,
-				intentDescription: config.intentDescription,
-				pruneDescriptions: pruneToolDescriptions,
-			}),
+			tools: normalizeTools(context.tools, toolOptions),
 		};
 	}
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns.
-	if (config.sentToolDefinitions) llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
+	if (config.sentToolDefinitions) {
+		llmContext = config.sentToolDefinitions.withInactiveTools(
+			llmContext,
+			normalizeTools(context.standbyTools, toolOptions),
+		);
+	}
 	if (config.transformProviderContext) {
 		llmContext = await config.transformProviderContext(llmContext, model);
 	}
@@ -2101,7 +2105,8 @@ async function prepareProviderCall(
 	// After `transformProviderContext`, so the recorded definitions are exactly what the provider receives.
 	if (config.sentToolDefinitions) {
 		if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
-		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
+		if (llmContext.inactiveTools) config.sentToolDefinitions.record(llmContext.inactiveTools);
+		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	return { model, context: llmContext, promptToolWireTools, ownedDialect };
 }

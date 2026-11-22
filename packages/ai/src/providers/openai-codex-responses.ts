@@ -743,7 +743,6 @@ function createCodexRequestMetadata(
 }
 
 function applyCodexCompatibilityHeaders(headers: Headers, metadata: CodexCompatibilityIdentity): void {
-	headers.set(OPENAI_HEADERS.SCOPED_SESSION_ID, metadata.affinity?.sessionId ?? metadata.sessionId);
 	headers.set(OPENAI_HEADERS.THREAD_ID, metadata.threadId);
 	headers.set(OPENAI_HEADERS.WINDOW_ID, metadata.windowId);
 	if (metadata.parentThreadId) {
@@ -1111,6 +1110,16 @@ function isCodexWebSocketRetryableStreamError(error: unknown): boolean {
 		message.includes("syntaxerror") ||
 		message.includes("json")
 	);
+}
+
+/**
+ * Whether a stream event mirrors per-response HTTP headers (`x-codex-turn-state`,
+ * `x-models-etag`) in its `headers` field. WebSocket frames carry no HTTP
+ * headers; the live backend sends them on `codex.response.metadata`, while
+ * `response.metadata` is the shape codex-rs parses.
+ */
+function isCodexHeaderMetadataEvent(type: unknown): boolean {
+	return type === "codex.response.metadata" || type === "response.metadata";
 }
 
 function updateCodexSessionMetadataFromHeaders(
@@ -1950,7 +1959,7 @@ function applyCodexCompactionResponseMetadata(
 	requestContext: CodexRequestContext,
 	event: Record<string, unknown>,
 ): void {
-	if (event.type !== "response.metadata") return;
+	if (!isCodexHeaderMetadataEvent(event.type)) return;
 	updateCodexSessionMetadataFromHeaders(
 		requestContext.turnState,
 		requestContext.websocketState,
@@ -2139,7 +2148,7 @@ async function openCodexWebSocketTransport(
 				model: requestContext.transformedBody.model,
 				reasoningEffort: requestContext.transformedBody.reasoning?.effort ?? null,
 				headers: redactHeaders(websocketHeaders),
-				sentTurnStateHeader: websocketHeaders.has(X_CODEX_TURN_STATE_HEADER),
+				sentTurnState: websocketRequest.client_metadata?.[X_CODEX_TURN_STATE_HEADER] !== undefined,
 				sentModelsEtagHeader: websocketHeaders.has(X_MODELS_ETAG_HEADER),
 				requestType: websocketRequest.type,
 				retry,
@@ -2653,12 +2662,11 @@ class CodexStreamProcessor {
 			return firstTokenTime;
 		}
 
-		if (eventType === "response.metadata") {
-			// The WebSocket transport has no per-response HTTP headers; codex-rs
-			// mirrors them into this event's `headers` and reads
-			// `x-codex-turn-state` from there (ResponsesStreamEvent::turn_state).
-			// Capture only the first non-empty value so same-turn follow-ups keep
-			// the server's original sticky-routing token on either transport.
+		if (isCodexHeaderMetadataEvent(eventType)) {
+			// WebSocket frames carry no per-response HTTP headers; the backend
+			// mirrors them into this event's `headers`. Capture only the first
+			// non-empty `x-codex-turn-state` so same-turn follow-ups keep the
+			// server's original sticky-routing token on either transport.
 			updateCodexSessionMetadataFromHeaders(
 				this.requestContext.turnState,
 				this.requestContext.websocketState,
@@ -4248,7 +4256,6 @@ class CodexWebSocketConnection {
 		return (
 			this.#headers.authorization === headers.authorization &&
 			this.#headers[OPENAI_HEADERS.SESSION_ID] === headers[OPENAI_HEADERS.SESSION_ID] &&
-			this.#headers[OPENAI_HEADERS.SCOPED_SESSION_ID] === headers[OPENAI_HEADERS.SCOPED_SESSION_ID] &&
 			this.#headers[OPENAI_HEADERS.THREAD_ID] === headers[OPENAI_HEADERS.THREAD_ID] &&
 			this.#headers[OPENAI_HEADERS.PARENT_THREAD_ID] === headers[OPENAI_HEADERS.PARENT_THREAD_ID]
 		);
@@ -4618,33 +4625,16 @@ function createCodexHeaders(
 	headers.set(OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
 	headers.set(OPENAI_HEADERS.VERSION, codexClientVersion);
 	headers.set("User-Agent", USER_AGENT);
-	// The legacy `session_id` header projects the effective lineage session:
-	// the request metadata value on forks (the shared root id), the caller's
-	// own transport session otherwise — identical to before for non-forks.
-	// `conversation_id`/`x-client-request-id` stay transport-scoped per child.
-	const forkedSessionId = requestMetadata?.parentThreadId !== undefined ? requestMetadata.sessionId : undefined;
-	if (sessionId) {
-		// The backend derives prompt-cache affinity from the session headers
-		// (codex-rs `responses_session_id`): a side request shares its parent's,
-		// and a forked child keeps its source's root lineage.
-		const affinity = requestMetadata?.affinity;
-		headers.set(OPENAI_HEADERS.CONVERSATION_ID, affinity?.conversationId ?? sessionId);
-		headers.set(OPENAI_HEADERS.SESSION_ID, forkedSessionId ?? affinity?.sessionId ?? sessionId);
-		headers.set("x-client-request-id", sessionId);
-	} else {
-		headers.delete(OPENAI_HEADERS.CONVERSATION_ID);
-		if (forkedSessionId) {
-			headers.set(OPENAI_HEADERS.SESSION_ID, forkedSessionId);
-		} else {
-			headers.delete(OPENAI_HEADERS.SESSION_ID);
-		}
-		headers.delete("x-client-request-id");
-	}
+	// Use one routing header. Keep a fork on its root lineage and a side request on its parent's affinity.
+	const routingSessionId = requestMetadata?.affinity?.sessionId ?? requestMetadata?.sessionId ?? sessionId;
+	if (routingSessionId) headers.set(OPENAI_HEADERS.SESSION_ID, routingSessionId);
+	else headers.delete(OPENAI_HEADERS.SESSION_ID);
+	if (sessionId) headers.set("x-client-request-id", sessionId);
+	else headers.delete("x-client-request-id");
 	headers.delete(OPENAI_HEADERS.INSTALLATION_ID);
 	if (requestMetadata) {
 		applyCodexCompatibilityHeaders(headers, requestMetadata);
 	} else {
-		headers.delete(OPENAI_HEADERS.SCOPED_SESSION_ID);
 		headers.delete(OPENAI_HEADERS.THREAD_ID);
 		headers.delete(OPENAI_HEADERS.WINDOW_ID);
 		headers.delete(OPENAI_HEADERS.TURN_METADATA);

@@ -4,7 +4,15 @@
 
 ### Fixed
 
+- Structured tasks let their own reminder handle an empty stop after a successful incremental yield. Generic recovery no longer rewrites that turn.
+- Compaction decisions between tool calls ignore usage from before the latest compaction and account for subsequent history reductions.
+- Date and directory reminders use the first persistent user message, so a transient hook message does not move the reminder.
+
 - Avoided Google Cloud Code 429 quota exhaustion and provider prompt blocklists by removing fingerprint-matched identity and tool catalog phrases ([#19570](https://github.com/can1357/oh-my-pi/pull/19570) by [@KaifKol](https://github.com/KaifKol)).
+
+### Added
+
+- When cache warming is enabled, it weighs refresh cost against expiry or compaction during long tool calls. Existing cache-warming settings still apply.
 
 ## [18.22.2] - 2026-11-18
 

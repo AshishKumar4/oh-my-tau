@@ -143,7 +143,7 @@ export class SessionHandoff {
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
 			const handoffSnapshot: AgentMessage[] = [
-				...this.#host.agent.state.messages,
+				...(options?.messages ?? this.#host.agent.state.messages),
 				{
 					role: "user",
 					content: [{ type: "text", text: handoffPromptText }],
@@ -182,7 +182,9 @@ export class SessionHandoff {
 					streamOptions: handoffStreamOptions,
 					completeImpl: async (requestModel, requestContext, requestOptions) => {
 						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-						return stream.result();
+						const response = await stream.result();
+						options?.onAttempt?.(response);
+						return response;
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),
 					// Honor the user's /model thinking selection on the handoff path.

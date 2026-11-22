@@ -145,7 +145,7 @@ it("cold-revives an opted-in Fusion lead with its sidekick tool on the wire", as
 		enableMCP: false,
 		enableLsp: false,
 		skipPythonPreflight: true,
-		cacheWarming: false,
+		cacheWarming: "off",
 		toolNames: ["read"],
 		restrictToolNames: true,
 	});

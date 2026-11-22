@@ -260,10 +260,10 @@ function result(message: AssistantMessage, text = "actual file body"): ToolResul
 	};
 }
 
-async function parked(options: AgyHostOptions = {}) {
+async function parked(options: AgyHostOptions = {}, firstOptions: AgyStepOptions = {}) {
 	const state = await fixture(options);
 	const messages = [user("read a.txt")];
-	const first = step(state.host, messages);
+	const first = step(state.host, messages, {}, undefined, firstOptions);
 	const fake = await state.started.next();
 	const prompt = await fake.prompts.next();
 	fake.text("Reading now.");
@@ -724,20 +724,48 @@ describe("AgyHost stateful steps", () => {
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await second.done;
 	});
-	it("cancels a parked turn before restarting for a rotated credential version", async () => {
+	it("settles a parked tool on the old grant and loads the same conversation after refresh", async () => {
 		const state = await parked();
-		state.fake.cancelMode = "hold";
-		const next = step(state.host, [...state.messages, result(state.first.writer.output)], {}, undefined, {
+		const id = state.fake.currentId;
+		const actual = result(state.first.writer.output);
+		const completed = step(state.host, [...state.messages, actual], {}, undefined, {
 			credentialVersion: "new-version",
 		});
-		await state.fake.cancellations.next();
-		expect(state.instances).toHaveLength(1);
-		state.fake.acknowledgeCancel();
+		expect(await state.output).toMatchObject({ content: [{ type: "text", text: "actual file body" }] });
+		state.fake.text("Done with the tool.");
+		state.prompt.response.resolve({ stopReason: "end_turn" });
+		await completed.done;
+
+		const next = step(
+			state.host,
+			[...state.messages, actual, completed.writer.output, user("Continue")],
+			{},
+			undefined,
+			{
+				credentialVersion: "new-version",
+			},
+		);
 		const restarted = await state.started.next();
 		const prompt = await restarted.prompts.next();
+		expect(restarted.loads).toEqual([id]);
+		expect(prompt.request.prompt).toEqual([{ type: "text", text: "Continue" }]);
+		restarted.text("Continued the same conversation.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+	});
+
+	it("loads the old conversation and delivers the late result when the parked grant has expired", async () => {
+		const state = await parked({}, { credentialVersion: "old", credentialExpiresAt: 1 });
+		const next = step(state.host, [...state.messages, result(state.first.writer.output)], {}, undefined, {
+			credentialVersion: "new",
+		});
+		await state.fake.cancellations.next();
+		const restarted = await state.started.next();
+		const prompt = await restarted.prompts.next();
+		expect(restarted.loads).toEqual([state.fake.currentId]);
 		expect(textOf(prompt.request.prompt)).toContain("actual file body");
-		expect(state.fake.closed).toBe(true);
-		restarted.text("Done after credential rotation.");
+		expect(textOf(prompt.request.prompt)).not.toContain("read a.txt");
+		restarted.text("Result received.");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await next.done;
 	});

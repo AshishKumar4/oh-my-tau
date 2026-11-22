@@ -64,6 +64,7 @@ export interface AgyStepOptions {
 	signal?: AbortSignal;
 	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
 	credentialVersion?: string;
+	credentialExpiresAt?: number;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -120,6 +121,7 @@ interface AgyProcess extends AgyTransport {
 	token: object;
 	toolsKey: string;
 	credentialVersion?: string;
+	credentialExpiresAt?: number;
 	tools: ReadonlyMap<string, McpToolDefinition>;
 	cwd: string;
 	onClosed(): void;
@@ -253,13 +255,12 @@ export class AgyHost implements ProviderSessionState {
 			const system = (context.systemPrompt ?? []).join("\n\n");
 			const systemKey = system;
 			let plan = planTurn(context.messages, this.#ledger);
-			// A model or effort change never moves a parked turn: it applies from the next turn.
+			const pendingBeforeSetup = this.#pending;
+			const parked = pendingBeforeSetup !== undefined && pendingBeforeSetup.state !== "detached";
 			const parkedTurnMoves =
-				this.#pending?.state !== "detached" &&
-				this.#pending !== undefined &&
+				parked &&
 				(this.#process?.toolsKey !== toolsKey ||
 					this.#process.cwd !== cwd ||
-					this.#process.credentialVersion !== options.credentialVersion ||
 					this.#conversation?.systemKey !== systemKey);
 			if (
 				plan.kind === "resume" &&
@@ -268,12 +269,16 @@ export class AgyHost implements ProviderSessionState {
 				plan = planTurn(context.messages, undefined);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
-			if (
-				this.#process?.toolsKey !== toolsKey ||
-				this.#process.cwd !== cwd ||
-				this.#process.credentialVersion !== options.credentialVersion
-			) {
-				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+			const grantChanged = this.#process?.credentialVersion !== options.credentialVersion;
+			const expiresAt = this.#process?.credentialExpiresAt;
+			if (plan.kind === "resume" && parked && grantChanged && expiresAt !== undefined && expiresAt <= Date.now()) {
+				// An expired token cannot finish the live turn. Detach without reseeding history.
+				this.#detach(pendingBeforeSetup);
+				if (pendingBeforeSetup.drain) await this.#setup(pendingBeforeSetup.drain);
+			}
+			if (this.#process?.toolsKey !== toolsKey || this.#process.cwd !== cwd || (!this.#turn && grantChanged)) {
+				if (plan.kind === "resume") await this.#setup(this.#unloadConversation());
+				await this.#startProcess(tools, toolsKey, cwd, step, options);
 			}
 			let loadId: string | undefined;
 			if (plan.kind === "resume") {
@@ -299,7 +304,7 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+					await this.#startProcess(tools, toolsKey, cwd, step, options);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
@@ -411,15 +416,17 @@ export class AgyHost implements ProviderSessionState {
 		toolsKey: string,
 		cwd: string,
 		step: ActiveStep,
-		credentialVersion: string | undefined,
+		grant: Pick<AgyStepOptions, "credentialVersion" | "credentialExpiresAt">,
 	): Promise<void> {
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
+		const previous = this.#process;
 		this.#stopProcess();
 		if (detached) {
 			this.#pending = detached;
 			this.#ledger = ledger;
 		}
+		if (previous) await this.#setup(previous.exited);
 		const token = {};
 		const starting = this.#options.startTransport({
 			geminiDir: this.#geminiDir,
@@ -456,7 +463,8 @@ export class AgyHost implements ProviderSessionState {
 			close: () => transport.close(),
 			token,
 			toolsKey,
-			credentialVersion,
+			credentialVersion: grant.credentialVersion,
+			credentialExpiresAt: grant.credentialExpiresAt,
 			tools: new Map(tools.map(tool => [tool.name, tool])),
 			cwd,
 			onClosed: () => {

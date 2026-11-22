@@ -33,6 +33,7 @@ import {
 	agentLoopContinue,
 	createSyntheticToolResultMessage,
 	injectsIntent,
+	type NormalizeToolsOptions,
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
@@ -432,6 +433,7 @@ export class Agent {
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	#transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
 	#sentToolDefinitions = new SentToolDefinitions();
+	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
 	#followUpQueue: AgentMessage[] = [];
 	#queuedMessageClaims: Partial<Record<QueuedMessageQueue, QueuedMessageClaim>> = {};
@@ -987,19 +989,19 @@ export class Agent {
 		if (!model) throw new Error("No active model on agent");
 		const ownedDialect = this.#ownedDialect(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
-		const tools = ownedDialect
-			? []
-			: (normalizeTools(this.#toolsForModel(model), {
-					injectIntent: injectsIntent(this.#intentTracing, model, opts?.harnessProfile),
-					intentDescription: this.#intentDescription,
-					pruneDescriptions: this.#pruneToolDescriptions,
-				}) ?? []);
+		const toolOptions: NormalizeToolsOptions = {
+			injectIntent: injectsIntent(this.#intentTracing, model, opts?.harnessProfile),
+			intentDescription: this.#intentDescription,
+			pruneDescriptions: this.#pruneToolDescriptions,
+		};
+		const tools = ownedDialect ? [] : (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
+		const standby = ownedDialect ? undefined : normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
-		context = this.#sentToolDefinitions.withInactiveTools(context);
+		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
 		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model);
-		context = this.#sentToolDefinitions.withInactiveTools(context);
+		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
 		return context;
 	}
 
@@ -1366,6 +1368,11 @@ export class Agent {
 
 	setTools(t: AgentTool<any>[]) {
 		this.#state.tools = t;
+	}
+
+	/** Set inactive definitions that may become active later in this conversation. */
+	setStandbyTools(tools: AgentTool[]): void {
+		this.#standbyTools = tools;
 	}
 
 	replaceMessages(ms: AgentMessage[]) {
@@ -1938,6 +1945,7 @@ export class Agent {
 			systemPrompt: this.#state.systemPrompt,
 			messages: this.#state.messages.slice(),
 			tools: this.#state.tools,
+			standbyTools: this.#standbyTools,
 		};
 
 		// Installed unconditionally. Both `cursorExecHandlers` and
@@ -2068,6 +2076,7 @@ export class Agent {
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				context.tools = this.#toolsForModel(this.#state.model ?? model);
+				context.standbyTools = this.#standbyTools;
 			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0

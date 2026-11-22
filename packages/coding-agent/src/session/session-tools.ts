@@ -122,6 +122,12 @@ import {
 	cfgToolsXdevNotices,
 } from "../tools/settings";
 
+/** Declare the goal tool from the start so entering goal mode leaves the cached prefix intact. */
+export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: readonly string[]): AgentTool[] {
+	const goal = active.includes("goal") ? undefined : registry.get("goal");
+	return goal ? [goal] : [];
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
 	agent: Agent;
@@ -943,6 +949,7 @@ export class SessionTools {
 			.filter((tool): tool is AgentTool => tool !== undefined)
 			.map(tool => this.#wrapToolForAcpPermission(profile === undefined ? tool : this.#present(tool, profile)));
 		this.#host.agent.setTools(this.#presentTools(activeTools, this.getEnabledToolNames(), profile));
+		this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, this.getActiveToolNames()));
 	}
 
 	#getActiveNonMCPToolNames(): string[] {
@@ -2026,6 +2033,7 @@ export class SessionTools {
 			) {
 				this.#host.agent.setTools(presentedTools);
 			}
+			this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, appliedNames));
 
 			this.#codeModeDirectWireSignature = codeMode.active
 				? this.#computeCodeModeDirectWireSignature(appliedNames)

@@ -5330,8 +5330,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							}
 						: {}),
 					thinkingLevelCeiling: spawnEffortCeiling,
-					// Subagents are short-lived; never schedule background warm requests.
-					cacheWarming: false,
+					cacheWarming: "off",
 					toolNames,
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,

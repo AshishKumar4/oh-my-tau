@@ -440,6 +440,7 @@ import {
 	type HookMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
+	isEmptyAssistantStop,
 	isEmptyErrorTurn,
 	titleContextWordCount,
 	isUserAuthoredMessage,
@@ -485,6 +486,8 @@ import {
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
 import {
+	type CacheBridgeEstimate,
+	type CacheBridgeOutcome,
 	type CacheRefreshOutcome,
 	type CacheWarmer,
 	type CacheWarmingMode,
@@ -5354,6 +5357,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
 
+			// The task driver owns the reminder after an accepted section. Generic recovery would
+			// rewrite the billed turn before the driver can ask for the remaining sections.
+			const priorToolResult = settledMessages.at(-2);
+			if (
+				msg.stopReason === "stop" &&
+				isEmptyAssistantStop(msg) &&
+				priorToolResult?.role === "toolResult" &&
+				priorToolResult.toolName === "yield" &&
+				!priorToolResult.isError &&
+				!this.#isTerminalYieldToolResult({ toolName: "yield", result: priorToolResult })
+			) {
+				maintenanceRoute("incremental-yield-empty-stop");
+				endLoop();
+				return;
+			}
+
 			// Empty-stop cleanup MUST run before any compaction continuation: an
 			// empty toolUse stop must be stripped from active context + session
 			// history before we schedule another turn, otherwise the next
@@ -6576,6 +6595,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
 		}
 		return 0;
+	}
+
+	/**
+	 * What bridging a long tool call with compaction would produce for a
+	 * `promptTokens` prompt, or undefined when no bridge-capable compaction
+	 * method can run now (the cache warmer's buy-out pricing input).
+	 */
+	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
+		return this.#maintenance.bridgeCompactionEstimate(promptTokens);
+	}
+
+	/**
+	 * Compact the history behind the pending tool call in the background, for
+	 * the cache warmer's buy-out. The result replaces the history at the tool's
+	 * turn end; resolves once the compaction settles.
+	 */
+	startBridgeCompaction(): Promise<CacheBridgeOutcome> {
+		return this.#maintenance.startBridgeCompaction();
 	}
 
 	/** Persist a completed warm request as off-transcript usage so session totals include its cost. */

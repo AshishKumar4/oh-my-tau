@@ -3307,7 +3307,7 @@ describe("openai-codex streaming", () => {
 		expect(result.errorMessage).toBe("Request was aborted");
 	});
 
-	it("sets conversation_id/session_id headers and prompt_cache_key when sessionId is provided", async () => {
+	it("sets session-id and prompt_cache_key when sessionId is provided", async () => {
 		using tempDir = TempDir.createSync("@pi-codex-stream-");
 		setAgentDir(tempDir.path());
 
@@ -3367,9 +3367,9 @@ describe("openai-codex streaming", () => {
 			}
 			if (url === "https://chatgpt.com/backend-api/codex/responses") {
 				const headers = init?.headers instanceof Headers ? init.headers : undefined;
-				// Verify sessionId is set in headers
-				expect(headers?.get("conversation_id")).toBe(sessionId);
-				expect(headers?.get("session_id")).toBe(sessionId);
+				expect(headers?.get("session-id")).toBe(sessionId);
+				expect(headers?.has("session_id")).toBe(false);
+				expect(headers?.has("conversation_id")).toBe(false);
 				expect(headers?.get("x-client-request-id")).toBe(sessionId);
 
 				// Verify sessionId is set in request body as prompt_cache_key
@@ -3446,8 +3446,7 @@ describe("openai-codex streaming", () => {
 			promptCacheKey,
 		}).result();
 
-		expect(capturedHeaders?.get("conversation_id")).toBe(sessionId);
-		expect(capturedHeaders?.get("session_id")).toBe(sessionId);
+		expect(capturedHeaders?.get("session-id")).toBe(sessionId);
 		expect(capturedHeaders?.get("x-client-request-id")).toBe(sessionId);
 		expect(capturedBody?.prompt_cache_key).toBe(promptCacheKey);
 
@@ -3459,8 +3458,7 @@ describe("openai-codex streaming", () => {
 			cacheRetention: "none",
 		}).result();
 
-		expect(capturedHeaders?.get("conversation_id")).toBe(sessionId);
-		expect(capturedHeaders?.get("session_id")).toBe(sessionId);
+		expect(capturedHeaders?.get("session-id")).toBe(sessionId);
 		expect(capturedHeaders?.get("x-client-request-id")).toBe(sessionId);
 		expect(capturedBody?.prompt_cache_key).toBeUndefined();
 	});
@@ -3487,9 +3485,7 @@ describe("openai-codex streaming", () => {
 			preferWebsockets: false,
 		}).result();
 
-		for (const header of ["conversation_id", "session_id", "session-id"]) {
-			expect(capturedHeaders?.get(header)).toBe("main-session");
-		}
+		expect(capturedHeaders?.get("session-id")).toBe("main-session");
 		expect(capturedHeaders?.get("x-client-request-id")).toBe("main-session:side:1");
 		expect(capturedBody?.client_metadata?.session_id).toBe("main-session:side:1");
 	});
@@ -3668,7 +3664,7 @@ describe("openai-codex streaming", () => {
 		expect(response.errorMessage).toContain("Supported efforts: low, medium, high, xhigh");
 	});
 
-	it("does not set conversation_id/session_id headers when sessionId is not provided", async () => {
+	it("does not set a caller request ID when sessionId is not provided", async () => {
 		using tempDir = TempDir.createSync("@pi-codex-stream-");
 		setAgentDir(tempDir.path());
 
@@ -3719,9 +3715,7 @@ describe("openai-codex streaming", () => {
 			}
 			if (url === "https://chatgpt.com/backend-api/codex/responses") {
 				const headers = init?.headers instanceof Headers ? init.headers : undefined;
-				// Verify headers are not set when sessionId is not provided
-				expect(headers?.has("conversation_id")).toBe(false);
-				expect(headers?.has("session_id")).toBe(false);
+				expect(headers?.has("x-client-request-id")).toBe(false);
 
 				return new Response(sse, {
 					status: 200,
@@ -5716,6 +5710,100 @@ describe("openai-codex streaming", () => {
 		expect(metadata["x-codex-turn-state"]).toBe("sticky-turn-state");
 	});
 
+	it("captures turn-state from codex.response.metadata for websocket append continuations", async () => {
+		using tempDir = TempDir.createSync("@pi-codex-stream-");
+		setAgentDir(tempDir.path());
+		const sentRequests: Array<Record<string, unknown>> = [];
+		const fetchMock = vi.fn(async () => {
+			throw new Error("SSE fallback should not be called");
+		});
+
+		class CodexMetadataWebSocket extends MockWebSocket {
+			constructor(url: string, options?: { headers?: WsHeaders }) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+
+			override send(data: string): void {
+				const parsed: unknown = JSON.parse(data);
+				const request = requireRecord(parsed, "websocket request");
+				sentRequests.push(request);
+				if (sentRequests.length === 1) {
+					// Live server shape: sticky headers ride on `codex.response.metadata`;
+					// `response.metadata` carries only moderation metadata.
+					this.sendJson({
+						type: "codex.response.metadata",
+						headers: { "x-codex-turn-state": "codex-event-turn-state", "x-models-etag": "models-etag-1" },
+					});
+					this.sendJson({ type: "response.created", response: { id: "resp_1" } });
+					this.sendJson({ type: "response.metadata", response_id: "resp_1", metadata: {} });
+					this.sendJson({
+						type: "response.output_item.added",
+						item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" },
+					});
+					this.sendJson({
+						type: "response.output_item.done",
+						item: {
+							type: "function_call",
+							id: "fc_1",
+							call_id: "call_1",
+							name: "read_file",
+							arguments: '{"path":"README.md"}',
+						},
+					});
+					this.sendJson({
+						type: "response.completed",
+						response: { id: "resp_1", status: "completed", usage: DEFAULT_USAGE },
+					});
+					return;
+				}
+				this.emitCodexResponse({
+					messageId: "msg_2",
+					responseId: "resp_2",
+					text: "Done",
+					terminalType: "response.completed",
+					includeCreated: true,
+				});
+			}
+		}
+
+		global.WebSocket = CodexMetadataWebSocket as unknown as typeof WebSocket;
+		const model = createCodexTestModel("https://chatgpt.com/backend-api");
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
+		const options = {
+			fetch: fetchMock as FetchImpl,
+			apiKey: createCodexTestToken(),
+			sessionId: "ws-codex-metadata-session",
+			providerSessionState,
+		};
+		const context = { systemPrompt: ["Initial instructions"], messages: [firstUser] };
+		const first = await streamOpenAICodexResponses(model, context, options).result();
+		const toolCall = first.content.find(
+			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
+		);
+		const toolResult = {
+			role: "toolResult" as const,
+			toolCallId: toolCall!.id,
+			toolName: toolCall!.name,
+			content: [{ type: "text" as const, text: "file contents" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+
+		await streamOpenAICodexResponses(
+			model,
+			{ ...context, messages: [firstUser, first, toolResult] },
+			options,
+		).result();
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(sentRequests).toHaveLength(2);
+		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
+		const metadata = requireRecord(sentRequests[1]?.client_metadata, "continuation client_metadata");
+		expect(metadata["x-codex-turn-state"]).toBe("codex-event-turn-state");
+	});
+
 	it("retries websocket continuations with full context when previous_response_id expires", async () => {
 		using tempDir = TempDir.createSync("@pi-codex-stream-");
 		setAgentDir(tempDir.path());
@@ -7418,9 +7506,7 @@ describe("openai-codex streaming", () => {
 		});
 		const prewarmHeaders = handshakeHeaders[0];
 		expect(prewarmHeaders?.["session-id"]).toBe("parent-root-session");
-		expect(prewarmHeaders?.["session_id"]).toBe("parent-root-session");
 		expect(prewarmHeaders?.["x-codex-parent-thread-id"]).toBe("parent-root-thread");
-		expect(prewarmHeaders?.["conversation_id"]).toBe("child-session");
 		expect(prewarmHeaders?.["thread-id"]).toBeDefined();
 		expect(prewarmHeaders?.["thread-id"]).not.toBe("parent-root-thread");
 
@@ -7452,7 +7538,6 @@ describe("openai-codex streaming", () => {
 		expect(sendCount).toBe(2);
 		const reboundHeaders = handshakeHeaders[1];
 		expect(reboundHeaders?.["session-id"]).toBe("child-session");
-		expect(reboundHeaders?.["session_id"]).toBe("child-session");
 		expect(reboundHeaders?.["x-codex-parent-thread-id"]).toBeUndefined();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});

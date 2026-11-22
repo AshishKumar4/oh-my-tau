@@ -1894,6 +1894,7 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		userProfileId: options?.userProfileId,
+		prewarm: options?.prewarm,
 		// `null` forces the native surface and differs from absent (catalog
 		// profile), so only an absent field may stay unset.
 		...(options?.harnessProfile !== undefined ? { harnessProfile: options.harnessProfile } : {}),

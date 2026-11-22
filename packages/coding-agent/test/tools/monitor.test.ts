@@ -252,7 +252,7 @@ describe("monitor in a session", () => {
 			enableMCP: false,
 			enableLsp: false,
 			skipPythonPreflight: true,
-			cacheWarming: false,
+			cacheWarming: "off",
 			toolNames: ["monitor", "wait"],
 			restrictToolNames: true,
 		});

@@ -569,6 +569,9 @@ export interface HandoffResult {
 export interface SessionHandoffOptions {
 	autoTriggered?: boolean;
 	signal?: AbortSignal;
+	/** Use a snapshot before an outstanding tool call for a cache-bridge handoff. */
+	messages?: readonly AgentMessage[];
+	onAttempt?: (message: AssistantMessage) => void;
 }
 
 /** Result from cycleModel(). */

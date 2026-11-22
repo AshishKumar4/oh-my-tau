@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- Codex preserves WebSocket turn routing from metadata and uses the `session-id` header for cache affinity.
+- Antigravity CLI finishes a parked tool call before refreshing the process. It then reopens the saved conversation instead of replaying its history.
+- Anthropic declares standby tools as deferred on the first request, so activating them keeps the cached prefix intact.
+- Supported Anthropic endpoints can refresh a prompt cache with zero output tokens.
+
 - Antigravity CLI selects advertised effort-suffixed models and skips the reasoning selector for fixed-effort models ([#19638](https://github.com/can1357/oh-my-pi/issues/19638)).
 
 ## [18.22.2] - 2026-11-18

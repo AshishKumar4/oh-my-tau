@@ -21,7 +21,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
-const yieldToolSchema = type({ data: type("unknown") });
+const yieldToolSchema = type({ data: type("unknown"), "type?": "string[]" });
 const recordToolSchema = type({ value: type("string") });
 
 type Harness = { session: AgentSession; tempDir: TempDir };
@@ -34,7 +34,7 @@ afterAll(() => {
 	sharedAuthStorage.close();
 });
 
-const yieldTool: AgentTool<typeof yieldToolSchema, { value: unknown }> = {
+const yieldTool: AgentTool<typeof yieldToolSchema, { status: "success"; type?: string[] }> = {
 	name: "yield",
 	label: "Submit Result",
 	description: "Finish the task with structured JSON output.",
@@ -42,7 +42,7 @@ const yieldTool: AgentTool<typeof yieldToolSchema, { value: unknown }> = {
 	async execute(_toolCallId, params) {
 		return {
 			content: [{ type: "text", text: "Result submitted." }],
-			details: { value: params.data ?? null },
+			details: { status: "success", type: params.type },
 		};
 	},
 };
@@ -157,6 +157,24 @@ afterEach(async () => {
 });
 
 describe("AgentSession yield empty-stop suppression", () => {
+	it("returns an empty stop after a section to the caller without rewriting the branch", async () => {
+		const { session, mock } = await createHarness([
+			{
+				content: [{ type: "toolCall", id: "section", name: "yield", arguments: { type: ["findings"], data: [] } }],
+				stopReason: "toolUse",
+			},
+			emptyStop(),
+			yieldCall("final", "final"),
+		]);
+		await session.prompt("Review the change");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
+		const branch = session.sessionManager.getBranch();
+		await session.prompt("Submit the remaining sections and finish");
+		await session.waitForIdle();
+		expect(session.sessionManager.getBranch().slice(0, branch.length)).toEqual(branch);
+		expect(mock.calls).toHaveLength(3);
+	});
 	it("settles a successful retry that ends in a terminal yield", async () => {
 		mockSchedulerWaitWithClock();
 		const { session, mock } = await createHarness(
