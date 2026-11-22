@@ -66,6 +66,8 @@ export interface ModelPickerCallbacks {
 	 * picker shortcut again). Session-only: the host applies a runtime override.
 	 */
 	onPickTask?: (model: Model, selector: string) => void;
+	/** Rebuild the current session's model scope after a catalog refresh. */
+	onCatalogRefreshed?: () => Promise<ReadonlyArray<ScopedModelItem> | undefined>;
 	/** The picker was dismissed. */
 	onCancel: () => void;
 }
@@ -291,20 +293,18 @@ export class ModelPickerComponent implements Component {
 			this.#browser.selectSelector(options.currentSelector);
 		}
 
-		// Re-read only if the catalog moves (startup discovery landing, a
-		// models.yml edit): rebuilding a current catalog on every open blocks
-		// the first paint for seconds. A --models scope is registry-independent.
-		if (this.#scopedModels.length === 0) {
-			this.#registry
-				.refreshIfStale()
-				.then(changed => {
-					if (changed) this.#syncFromRegistryState();
-				})
-				.catch(error => {
-					this.#configError = error instanceof Error ? error.message : String(error);
-				})
-				.finally(() => this.#tui.requestRender());
-		}
+		// Show the current snapshot first, including when the picker has a model scope.
+		this.#registry
+			.refreshIfStale()
+			.then(async changed => {
+				if (!changed) return;
+				this.#scopedModels = (await callbacks.onCatalogRefreshed?.()) ?? this.#scopedModels;
+				this.#syncFromRegistryState();
+			})
+			.catch(error => {
+				this.#configError = error instanceof Error ? error.message : String(error);
+			})
+			.finally(() => this.#tui.requestRender());
 	}
 
 	invalidate(): void {}

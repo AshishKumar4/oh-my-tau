@@ -264,6 +264,17 @@ describe("/recover", () => {
 			expect(scan.jobs[0]?.label).toBe("bash: sleep 100");
 			expect(scan.toolCalls).toEqual([]);
 		}
+		const jobs = new AsyncJobManager({});
+		try {
+			const outcome = await resumeInterruptedWork(host(jobs));
+			expect(outcome.status === "resumed" && outcome.notice).toContain("outcome is unknown");
+			expect(jobs.getJob("bg_1")).toMatchObject({ status: "failed", ownerId: "Main" });
+			expect(jobs.getJob("bg_2")).toBeUndefined();
+			expect(jobs.getJob("bg_3")).toBeUndefined();
+			expect(jobs.isDeliveryPending("bg_1")).toBe(false);
+		} finally {
+			await jobs.dispose();
+		}
 	});
 
 	it("pairs reused job ids with the process that started them", async () => {

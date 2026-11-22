@@ -249,8 +249,23 @@ describe("prefix-bound stale-result pruning", () => {
 		expect(oldResultText(withAttachment)).toBe(OLD_RESULT);
 	});
 
-	it("keeps a warm superseded read for prefix binding while the control model prunes it", async () => {
-		const prefixBindingSession = newSession(createPrefixBindingModel());
+	it.each(["Claude Fable 5.1", "GPT-6.2 Sol"])("keeps a warm superseded read on %s", async name => {
+		const bound =
+			name === "Claude Fable 5.1"
+				? createPrefixBindingModel()
+				: buildModel({
+						id: "gpt-6.2-sol",
+						name,
+						api: "openai-codex-responses",
+						provider: "openai-codex",
+						baseUrl: "https://chatgpt.com/backend-api",
+						reasoning: true,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 272_000,
+						maxTokens: 128_000,
+					});
+		const prefixBindingSession = newSession(bound);
 		const controlSession = newSession(createModel());
 		sessions.push(prefixBindingSession, controlSession);
 

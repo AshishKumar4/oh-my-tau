@@ -349,6 +349,12 @@ export interface AsyncJobManagerApi {
 		result: AsyncJobRunResult,
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string;
+	publishFailed(
+		type: AsyncJobType,
+		label: string,
+		errorText: string,
+		options: { id?: string; ownerId?: string; agentId?: string; deliver?: boolean },
+	): string;
 	/** Cancel one running job; a filter whose owner does not match reads as not-found. */
 	cancel(id: string, filter?: AsyncJobFilter): boolean;
 	getJob(id: string): AsyncJob | undefined;
@@ -602,16 +608,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
-			for (const listener of this.#settleListeners) {
-				try {
-					listener();
-				} catch (error) {
-					logger.warn("Async job settle listener failed", {
-						jobId: id,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
-			}
+			this.#notifySettled(id);
 		})();
 
 		this.#jobs.set(id, job);
@@ -647,11 +644,58 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			agentOutputPublished: result.agentOutputPublished,
 		};
 		withRenderedEnvelope(job, getRenderedEnvelope(result, result.text));
-		this.#jobs.set(id, job);
+		return this.#publishSettled(job, result.text);
+	}
+
+	publishFailed(
+		type: AsyncJobType,
+		label: string,
+		errorText: string,
+		options: { id?: string; ownerId?: string; agentId?: string; deliver?: boolean },
+	): string {
+		if (this.#disposed) throw new Error("Async job manager is disposed");
+		const id = this.#claimJobId(options.id);
+		const now = Date.now();
+		return this.#publishSettled(
+			{
+				id,
+				type,
+				label,
+				status: "failed",
+				startTime: now,
+				endTime: now,
+				abortController: new AbortController(),
+				promise: Promise.resolve(),
+				ownerId: options.ownerId,
+				agentId: options.agentId,
+				errorText,
+			},
+			errorText,
+			options.deliver,
+		);
+	}
+
+	#publishSettled(job: AsyncJob, text: string, deliver = true): string {
+		this.#jobs.set(job.id, job);
 		this.#recordAgentReply(job);
-		this.#enqueueDelivery(id, result.text);
-		this.#scheduleEviction(id);
-		return id;
+		if (deliver) this.#enqueueDelivery(job.id, text);
+		else this.#suppressedDeliveries.add(job.id);
+		this.#scheduleEviction(job.id);
+		this.#notifySettled(job.id);
+		return job.id;
+	}
+
+	#notifySettled(jobId: string): void {
+		for (const listener of this.#settleListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Async job settle listener failed", {
+					jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	/**
@@ -1085,6 +1129,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#claimJobId(preferredId?: string): string {
 		const id = this.#resolveJobId(preferredId);
+		const backgroundId = /^bg_(\d+)$/.exec(id)?.[1];
+		if (backgroundId) {
+			const next = Number(backgroundId) + 1;
+			if (Number.isSafeInteger(next)) this.#nextAutoId = Math.max(this.#nextAutoId, next);
+		}
 		this.#suppressedDeliveries.delete(id);
 		this.#supersededDeliveries.delete(id);
 		this.#consumedJobResults.delete(id);

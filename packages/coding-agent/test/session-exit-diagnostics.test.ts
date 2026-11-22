@@ -9,12 +9,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	describePendingToolCalls,
 	hasRestorableTurn,
+	INTERRUPTED_TURN_ERROR,
 	SESSION_EXIT_CUSTOM_TYPE,
 	SESSION_OPEN_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
@@ -466,6 +468,33 @@ describe("session exit diagnostics", () => {
 			recordedAt: "2026-07-11T02:20:08.800Z",
 		});
 		expect(hasRestorableTurn(sessionManager.getBranch())).toBe(false);
+	});
+
+	it("does not restore a finished turn after an idle snapshot or an older recovery abort", () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "Finish this task", timestamp: Date.now() });
+		manager.appendMessage({ ...pendingAssistant, stopReason: "stop", content: [{ type: "text", text: "Done" }] });
+		manager.appendMessage({
+			role: "custom",
+			customType: EVAL_STATE_CONTEXT_TYPE,
+			content: "snapshot",
+			display: false,
+			timestamp: Date.now(),
+		});
+		const exit = { reason: "sighup", kind: "signal", recordedAt: new Date().toISOString() };
+		manager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, exit);
+		expect(createInterruptedTurnAbortMessage(manager.getBranch())).toBeUndefined();
+		manager.appendMessage({
+			...pendingAssistant,
+			completedAt: undefined,
+			content: [],
+			stopReason: "aborted",
+			errorMessage: INTERRUPTED_TURN_ERROR,
+		});
+		manager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, exit);
+		expect(hasRestorableTurn(manager.getBranch())).toBe(false);
+		manager.appendMessage({ role: "user", content: "New unanswered request", timestamp: Date.now() });
+		expect(hasRestorableTurn(manager.getBranch())).toBe(true);
 	});
 
 	it("reconstructs a normal exit that reports pending tool calls", () => {

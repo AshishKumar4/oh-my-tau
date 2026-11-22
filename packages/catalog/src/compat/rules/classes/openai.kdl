@@ -81,6 +81,12 @@ class "openai" {
 	revision ">=6 <7" {
 		supports-configuration-update #true
 	}
+	// Responses binds GPT-6.2 reasoning to the exact prefix it was generated from.
+	on-api "openai-responses" "openai-codex-responses" "azure-openai-responses" {
+		revision ">=6.2 <10" {
+			thinking-prefix-binding #true
+		}
+	}
 	// Codex SKUs: the advertised 400K figure includes the output budget; the
 	// true prompt window is 272K. Spark budgets are its own family's.
 	family "codex" {

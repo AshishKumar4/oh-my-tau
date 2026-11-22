@@ -5,7 +5,7 @@
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
 import * as path from "node:path";
-import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	ClientSideConnection,
@@ -15,6 +15,7 @@ import {
 	type SessionConfigOption,
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
+import { ProviderHttpError } from "../../error/classes";
 import type {
 	AntigravityCliCheckpoint,
 	Context,
@@ -37,8 +38,17 @@ import {
 } from "./conversation-store";
 import { agyCredentialEnv } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
-import { inputBlocks, type Ledger, lateToolResultPrompt, planTurn, replayPrompt, transcriptDigest } from "./reconcile";
+import {
+	inputBlocks,
+	type Ledger,
+	lateToolResultPrompt,
+	planTurn,
+	replayPrompt,
+	toolResultImagesPrompt,
+	transcriptDigest,
+} from "./reconcile";
 import type { StepWriter } from "./step-writer";
+import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
 const AGENT_NAME = "bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
@@ -56,6 +66,12 @@ const MAX_CHECK_INS = 2;
 const CHECK_IN_PROMPT =
 	"The earlier tool call is still running; its result will arrive in a later message. Do not call any tools. Reply with only the word: waiting";
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
+// agy streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
+const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
+const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b/;
+const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
+const NOTICE_HEAD = "API error (attempt ";
+const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -189,6 +205,8 @@ export class AgyHost implements ProviderSessionState {
 	/** An in-place cancellation still settling; the next step waits for it. Never rejects. */
 	#cancelling: Promise<void> | undefined;
 	#contextTokens = 0;
+	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
+	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
@@ -336,9 +354,13 @@ export class AgyHost implements ProviderSessionState {
 					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
 					pending?.expiry.cancel();
-					if (plan.input.length > 0) {
+					const steer = [
+						...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []),
+						...plan.input.flatMap(inputBlocks),
+					];
+					if (steer.length > 0) {
 						const previous = this.#turn;
-						this.#prompt(plan.input.flatMap(inputBlocks));
+						this.#prompt(steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
 						if (previous)
 							await this.#setup(
@@ -594,6 +616,7 @@ export class AgyHost implements ProviderSessionState {
 			checkIn,
 		};
 		turn.stopped.promise.catch(() => undefined);
+		this.#held = undefined;
 		this.#turn = turn;
 		this.#turns.add(turn);
 		void turn.response.promise
@@ -776,6 +799,7 @@ export class AgyHost implements ProviderSessionState {
 			checkIns: 0,
 		};
 		this.#pending = pending;
+		this.#releaseHeld(step.writer);
 		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
 		step.writer.usage(this.#contextTokens, this.#callUsage?.take());
 		const digest = transcriptDigest([...step.messages, step.writer.output]);
@@ -816,11 +840,15 @@ export class AgyHost implements ProviderSessionState {
 		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
-				if (update.content.type === "text") writer?.text(update.content.text);
+			case "agent_thought_chunk": {
+				if (update.content.type !== "text") return;
+				this.#stream(
+					update.sessionUpdate === "agent_message_chunk" ? "text" : "thinking",
+					update.content.text,
+					writer,
+				);
 				return;
-			case "agent_thought_chunk":
-				if (update.content.type === "text") writer?.thinking(update.content.text);
-				return;
+			}
 			case "usage_update":
 				this.#contextTokens = update.used;
 				return;
@@ -833,6 +861,44 @@ export class AgyHost implements ProviderSessionState {
 				return;
 			}
 		}
+	}
+
+	/**
+	 * ACP may split a retry notice across chunks, so the unfinished last line is withheld
+	 * until it either reads as a quota notice or can no longer become one.
+	 */
+	#stream(kind: "text" | "thinking", chunk: string, writer: StepWriter | undefined): void {
+		if (this.#held?.kind !== kind) this.#releaseHeld(writer);
+		const text = (this.#held?.text ?? "") + chunk;
+		this.#held = undefined;
+		const exhausted = quotaRetryNotice(text);
+		if (exhausted) {
+			this.#rateLimited(exhausted);
+			return;
+		}
+		const lineStart = text.lastIndexOf("\n") + 1;
+		const tail = text.slice(lineStart);
+		const visible = mayBecomeRetryNotice(tail) ? text.slice(0, lineStart) : text;
+		if (visible.length < text.length) this.#held = { kind, text: text.slice(visible.length) };
+		if (visible) emit(writer, kind, visible);
+	}
+
+	#releaseHeld(writer: StepWriter | undefined): void {
+		const held = this.#held;
+		this.#held = undefined;
+		if (held) emit(writer, held.kind, held.text);
+	}
+
+	/**
+	 * agy retries quota failures itself and only reports each attempt as message text.
+	 * Stop its retry loop and surface a 429 so omp can rotate credentials or fall back.
+	 */
+	#rateLimited(detail: string): void {
+		const error = new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, {
+			code: "RESOURCE_EXHAUSTED",
+		});
+		const fail = () => this.#fail(error);
+		this.#cancelTurn().then(fail, fail);
 	}
 
 	#turnEnded(turn: Turn, response: PromptResponse): void {
@@ -853,6 +919,7 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		const writer = step.writer;
+		this.#releaseHeld(writer);
 		if (
 			!writer.output.content.some(
 				block => (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
@@ -996,18 +1063,45 @@ function toMcpTool(tool: Tool): McpToolDefinition {
 }
 
 function toMcpOutput(result: ToolResultMessage): McpToolOutput {
+	const content = result.content.flatMap(part =>
+		part.type === "text" ? [{ type: "text" as const, text: part.text }] : [],
+	);
+	if (result.content.some(part => part.type === "image")) {
+		content.push({
+			type: "text",
+			text: prompt.render(toolResultImageReferenceTemplate, {
+				toolCallId: result.toolCallId,
+				toolName: result.toolName,
+				isError: result.isError,
+			}),
+		});
+	}
 	return {
-		content: result.content.map(part =>
-			part.type === "text"
-				? { type: "text", text: part.text }
-				: { type: "image", data: part.data, mimeType: part.mimeType },
-		),
+		content,
 		isError: result.isError,
 	};
 }
 
 function errorOutput(text: string): McpToolOutput {
 	return { content: [{ type: "text", text }], isError: true };
+}
+
+/** The quota detail of an agy retry notice, e.g. "⚠ API error (attempt 7): RESOURCE_EXHAUSTED (code 429): …". */
+function quotaRetryNotice(text: string): string | undefined {
+	const detail = RETRY_NOTICE.exec(text)?.[1]?.trim();
+	return detail && QUOTA_EXHAUSTED.test(detail) ? detail : undefined;
+}
+
+/** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */
+function mayBecomeRetryNotice(line: string): boolean {
+	const rest = line.replace(NOTICE_MARK, "");
+	if (rest.length < NOTICE_HEAD.length) return NOTICE_HEAD.startsWith(rest);
+	return rest.startsWith(NOTICE_HEAD) && NOTICE_ATTEMPT.test(rest.slice(NOTICE_HEAD.length));
+}
+
+function emit(writer: StepWriter | undefined, kind: "text" | "thinking", text: string): void {
+	if (kind === "text") writer?.text(text);
+	else writer?.thinking(text);
 }
 
 const MAX_DIAGNOSTIC_ISSUES = 8;

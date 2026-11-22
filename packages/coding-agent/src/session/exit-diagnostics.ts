@@ -1,5 +1,6 @@
 import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "./async-job-delivery";
 import type { SessionEntry } from "./session-entries";
 
@@ -163,6 +164,40 @@ interface UnfinishedTurn {
 	recordedAt: string;
 }
 
+function isEvalSnapshotEntry(entry: SessionEntry): boolean {
+	return entry.type === "message"
+		? isEvalStateContext(entry.message)
+		: entry.type === "custom_message" && entry.customType === EVAL_STATE_CONTEXT_TYPE;
+}
+
+/** An idle eval snapshot does not start a turn after a finished response. */
+function findTailIndex(entries: readonly SessionEntry[]): number {
+	let snapshotIndex = -1;
+	let customPrompt = false;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (!entry) continue;
+		if (isEvalSnapshotEntry(entry)) {
+			if (snapshotIndex < 0) snapshotIndex = i;
+			continue;
+		}
+		if (entry.type === "custom_message") {
+			if (isTurnPrompt(entry)) return i;
+			if (entry.display) customPrompt = true;
+			continue;
+		}
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		const finished =
+			message.role === "assistant" &&
+			message.stopReason === "stop" &&
+			!isPausedReply(message) &&
+			!message.content.some(isToolCallContent);
+		return snapshotIndex >= 0 && (customPrompt || !finished) ? snapshotIndex : i;
+	}
+	return snapshotIndex;
+}
+
 /**
  * The turn a branch's last process left unfinished: a tail that awaits the model
  * (a prompt or tool results it never answered, tool calls without results, a
@@ -185,13 +220,7 @@ function findUnfinishedTurn(
 		break;
 	}
 
-	let tailIndex = -1;
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index]!;
-		if (entry.type !== "message" && !isTurnPrompt(entry)) continue;
-		tailIndex = index;
-		break;
-	}
+	const tailIndex = findTailIndex(entries);
 	if (tailIndex < 0) return undefined;
 	const tailEntry = entries[tailIndex]!;
 	// A custom-message prompt tail awaits an answer like a user prompt.
@@ -237,16 +266,20 @@ export function isInterruptedTurnAbort(message: AgentMessage): boolean {
  * came after it.
  */
 export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index]!;
-		const exit = readSessionExit(entry);
-		if (exit?.kind === "normal") return false;
-		if (entry.type !== "message") {
-			if (isTurnPrompt(entry)) break;
-			continue;
+	const tailIndex = findTailIndex(entries);
+	for (let i = entries.length - 1; i > tailIndex; i--) {
+		const entry = entries[i];
+		if (entry && readSessionExit(entry)?.kind === "normal") return false;
+	}
+	const tail = entries[tailIndex];
+	if (tail?.type === "message" && isInterruptedTurnAbort(tail.message)) {
+		if (tail.message.role !== "assistant" || tail.message.completedAt !== undefined) return true;
+		for (let i = tailIndex - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (!entry || (entry.type !== "message" && entry.type !== "custom_message")) continue;
+			return !isEvalSnapshotEntry(entry) || hasRestorableTurn(entries.slice(0, i + 1));
 		}
-		if (isInterruptedTurnAbort(entry.message)) return true;
-		break;
+		return true;
 	}
 	return findUnfinishedTurn(entries, { assumeExit: true }) !== undefined;
 }

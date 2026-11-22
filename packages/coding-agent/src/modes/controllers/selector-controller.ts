@@ -898,6 +898,11 @@ export class SelectorController {
 					this.ctx.showStatus(`Task subagent model (session-only): ${selector}. Use /agents to persist.`);
 					done();
 				},
+				onCatalogRefreshed: async () => {
+					if (!isCurrent()) return;
+					await this.ctx.session.refreshScopedModels();
+					return this.ctx.session.scopedModels;
+				},
 				onCancel: done,
 			},
 			{

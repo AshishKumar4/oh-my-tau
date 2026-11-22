@@ -16,7 +16,9 @@ import {
 	isSqliteBusyError,
 	isSqliteCorruptionError,
 	logger,
+	openQuarantinedStoreForSalvage,
 	openSqliteDatabase,
+	readSalvageableRows,
 } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import {
@@ -606,7 +608,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 		}
 
-		return openSqliteDatabase(
+		let preservedPath: string | undefined;
+		const store = await openSqliteDatabase(
 			dbPath,
 			async db => {
 				try {
@@ -617,8 +620,149 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				SqliteAuthCredentialStore.#ensureAuthCredentialRefreshLeasesTable(db);
 				return new SqliteAuthCredentialStore(db);
 			},
-			{ recoverCorruption: true },
+			{
+				recoverCorruption: true,
+				onCorruptionPreserved: backupPath => {
+					preservedPath = backupPath;
+				},
+			},
 		);
+		if (preservedPath) store.salvageQuarantinedCredentials(preservedPath);
+		return store;
+	}
+
+	/**
+	 * Copies the credentials still readable in a quarantined store into this one, keeping
+	 * their ids so block and lease rows keep pointing at them. Never throws and never stays
+	 * silent: a failed salvage is logged as an error naming the quarantined path, which
+	 * keeps the original bytes for `sqlite3 <path> '.recover'`.
+	 * @returns the number of credentials restored
+	 */
+	salvageQuarantinedCredentials(backupPath: string): number {
+		const columns = [
+			"id",
+			"provider",
+			"credential_type",
+			"data",
+			"disabled_cause",
+			"disabled",
+			"identity_key",
+			"created_at",
+			"updated_at",
+		];
+		try {
+			using source = openQuarantinedStoreForSalvage(backupPath);
+			const present = new Set(
+				source.db
+					.query<{ name: string }, []>("PRAGMA table_info(auth_credentials)")
+					.all()
+					.map(column => column.name),
+			);
+			if (!["id", "provider", "credential_type", "data"].every(column => present.has(column))) {
+				throw new Error("quarantined store has no readable auth_credentials table");
+			}
+			const rows = readSalvageableRows<Record<string, unknown>>(
+				source.db,
+				"auth_credentials",
+				columns.filter(column => present.has(column)).join(", "),
+			);
+			const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
+			const epoch = (value: unknown): number | null =>
+				typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+			// Every non-NULL cause disables a row at runtime; a damaged non-text cause must not revive it.
+			const disabledCause = (value: unknown): string | null =>
+				value === null || value === undefined ? null : typeof value === "string" ? value : "disabled";
+			type HoldRow = Record<string, string | number | Uint8Array | null>;
+			const holdsById = new Map<number, HoldRow>();
+			const now = Date.now();
+			if (
+				source.db
+					.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_credential_blocks'")
+					.get()
+			) {
+				const blocks = readSalvageableRows<HoldRow>(
+					source.db,
+					"auth_credential_blocks",
+					"credential_id, provider_key, block_scope, blocked_until_ms, updated_at",
+				);
+				for (const block of blocks) {
+					if (
+						block.block_scope !== CREDENTIAL_HOLD_SCOPE ||
+						typeof block.credential_id !== "number" ||
+						!Number.isSafeInteger(block.credential_id) ||
+						typeof block.blocked_until_ms !== "number" ||
+						!Number.isSafeInteger(block.blocked_until_ms) ||
+						block.blocked_until_ms <= now
+					)
+						continue;
+					holdsById.set(block.credential_id, block);
+				}
+			}
+			let restored = 0;
+			this.#db.transaction(() => {
+				using insert = this.#db.prepare(
+					`INSERT OR IGNORE INTO auth_credentials (id, provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at)
+					VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, ${SQLITE_NOW_EPOCH}), COALESCE(?, ${SQLITE_NOW_EPOCH}))`,
+				);
+				for (const row of rows) {
+					const { id, provider, credential_type: type, data } = row;
+					if (
+						typeof id !== "number" ||
+						!Number.isSafeInteger(id) ||
+						typeof provider !== "string" ||
+						(type !== "oauth" && type !== "api_key") ||
+						typeof data !== "string"
+					)
+						continue;
+					const result = insert.run(
+						id,
+						provider,
+						type,
+						data,
+						present.has("disabled_cause")
+							? disabledCause(row.disabled_cause)
+							: row.disabled === 1
+								? "disabled"
+								: null,
+						text(row.identity_key),
+						epoch(row.created_at),
+						epoch(row.updated_at),
+					);
+					restored += result.changes;
+					// Only bind a hold to the credential we inserted, not a reused destination ID.
+					const hold = type === "oauth" && result.changes > 0 ? holdsById.get(id) : undefined;
+					const expires = hold?.blocked_until_ms;
+					if (hold?.provider_key === `${provider}:oauth` && typeof expires === "number") {
+						this.#db.run(
+							`INSERT OR IGNORE INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at)
+							VALUES (?, ?, ?, ?, COALESCE(?, ${SQLITE_NOW_EPOCH}))`,
+							[id, hold.provider_key, CREDENTIAL_HOLD_SCOPE, expires, epoch(hold.updated_at)],
+						);
+					}
+				}
+			})();
+			// The replacement is already at the current schema, so rows from an older
+			// store never pass through the migration that renamed their provider.
+			if (rows.some(row => row.provider === "singularityapi")) this.#migrateAuthSchemaV7ToV8();
+			const log = restored > 0 ? logger.warn : logger.error;
+			log("Restored credentials from the quarantined auth database", {
+				quarantinedPath: backupPath,
+				restored,
+				readable: rows.length,
+				headerRepaired: source.headerRepaired,
+			});
+			return restored;
+		} catch (error) {
+			logger.error(
+				"Could not restore credentials from the quarantined auth database; stored credentials are missing until you log in again or recover them manually",
+				{
+					quarantinedPath: backupPath,
+					error: error instanceof Error ? error.message : String(error),
+					recover: `sqlite3 '${backupPath}' '.recover'`,
+				},
+			);
+			return 0;
+		}
 	}
 
 	static #ensureAuthCredentialRefreshLeasesTable(db: Database): void {

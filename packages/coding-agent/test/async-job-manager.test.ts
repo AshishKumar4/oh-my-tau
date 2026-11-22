@@ -1147,4 +1147,15 @@ describe("AsyncJobManager", () => {
 		await expect(reap).resolves.toBe(true);
 		expect(manager.getJob("hung-1")?.status).toBe("cancelled");
 	});
+
+	test("does not reuse a recovered job ID after eviction", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			manager.publishFailed("bash", "sleep 60", "outcome unknown", { id: "bg_4", deliver: false });
+			manager.evictCompletedJobs();
+			expect(manager.register("bash", "next job", async () => "done")).toBe("bg_5");
+		} finally {
+			await manager.dispose();
+		}
+	});
 });

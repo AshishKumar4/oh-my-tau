@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- GPT-6.2 keeps already-sent tool results unchanged on Responses routes.
+- Oversized handoffs skip the provider request. Non-retriable speculative compaction failures stop repeated attempts.
+- Restore leaves completed turns alone and reports orphaned background jobs as having an unknown outcome.
+- Loop and goal continuations wait for paused runs to end.
+- The model picker refreshes stale discovery without discarding cooldowns. Built-in discovery does not send pi-native gateway credentials to providers.
 - Structured tasks let their own reminder handle an empty stop after a successful incremental yield. Generic recovery no longer rewrites that turn.
 - Compaction decisions between tool calls ignore usage from before the latest compaction and account for subsequent history reductions.
 - Date and directory reminders use the first persistent user message, so a transient hook message does not move the reminder.

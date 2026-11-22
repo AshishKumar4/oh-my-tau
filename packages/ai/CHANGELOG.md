@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Antigravity CLI reports quota exhaustion as a rate limit and carries images from tool results into the next request.
+- Loop detection accepts repeated structure in valid tables, code, and JSON.
+- Recover readable credentials and manual holds from a quarantined auth database.
 - Codex preserves WebSocket turn routing from metadata and uses the `session-id` header for cache affinity.
 - Antigravity CLI finishes a parked tool call before refreshing the process. It then reopens the saved conversation instead of replaying its history.
 - Anthropic declares standby tools as deferred on the first request, so activating them keeps the cached prefix intact.

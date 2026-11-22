@@ -62,7 +62,7 @@ function jobName(job: InterruptedJob): string {
 }
 
 function jobLine(job: InterruptedJob): string {
-	return `${jobName(job)}: a system glitch stopped it before it finished; it may have partially run. Re-run it if it is still needed.`;
+	return `${jobName(job)}: its outcome is unknown after OMP exited. The subprocess may still be running or may have partially completed. Verify before rerunning.`;
 }
 
 /**
@@ -211,6 +211,18 @@ export async function resumeInterruptedWork(host: RecoverHost): Promise<RecoverO
 		agents: scan.agents,
 		...(scan.unfinishedTurn ? { unfinishedTurn: true } : {}),
 	});
+	const jobs = host.asyncJobManager;
+	if (jobs) {
+		for (const job of scan.jobs) {
+			if (jobs.getJob(job.jobId)) continue;
+			// The recovery prompt already delivers the result. Keep it inspectable without another turn.
+			jobs.publishFailed(job.type, job.label, jobLine(job), {
+				id: job.jobId,
+				ownerId: host.getAgentId(),
+				deliver: false,
+			});
+		}
+	}
 
 	const restarted: InterruptedJob[] = [];
 	const recovered: InterruptedJob[] = [];
