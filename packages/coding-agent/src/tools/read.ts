@@ -2070,11 +2070,19 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 					window.reachedEof &&
 					window.hasTrailingNewline &&
 					rangeStart + collectedLines.length === totalFileLines;
+				rangeCutByPage = window.stoppedByByteLimit && pageBound;
+				if (remainingPageBytes !== undefined) firstLineBytes = window.firstLineByteLength;
 			}
 
+			// No line of the range fits the window. When even a fresh page cannot
+			// hold its first line the range is undeliverable here — skip it with an
+			// actionable raw selector and spend what is left of the budget on the
+			// ranges that do fit, instead of ending the read on a dead end.
+			if (page && collectedLines.length === 0 && firstLineBytes !== undefined && firstLineBytes > page.budgetBytes) {
 				(pageNotices ??= []).push(
 					formatUndeliverableRangeNotice(page.selectorBase, range, firstLineBytes, page.budgetBytes),
 				);
+				continue;
 			}
 
 			const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}`;
