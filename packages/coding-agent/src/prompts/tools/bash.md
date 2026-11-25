@@ -6,7 +6,8 @@ In-process builtins, ahead of PATH: {{join builtins ", "}}.
 {{#if asyncEnabled}}
 `async` defers finite results; explicit timeouts still apply.
 {{/if}}
-Don't trunc output by habit, result will be summarized and saved as an artifact.
+For large logs, diffs, and transcripts, filter to the relevant entries at the source.
+Keep diagnostic lines. For unfiltered output that exceeds the inline limit, use the saved artifact.
 {{#if hasLaunch}}
 Long-lived services:
 - unique name; ready requires name; no async/timeout; pty defaults true.

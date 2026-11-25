@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ensureAgyInstalled, updateAgyBinary } from "../src/providers/antigravity-cli/binary";
@@ -100,6 +101,29 @@ it("a corrupt update preserves the previous binary and a subsequent valid releas
 	expect(await Bun.file(upgraded).text()).toBe("version two");
 	expect(await Bun.file(original).text()).toBe("version one");
 	expect(await ensureAgyInstalled(directory, valid.fetch)).toBe(upgraded);
+});
+
+it("keeps a pinned release separate from the managed update pointer", async () => {
+	using temp = TempDir.createSync("@omp-agy-pin-");
+	const directory = temp.join("bin");
+	const initial = await release("1.5.16", "stock");
+	await ensureAgyInstalled(directory, initial.fetch);
+	const pinned = path.join(directory, "1.5.17-neon900k", process.platform === "win32" ? "agy.exe" : "agy");
+	await Bun.write(pinned, "verified patch");
+	const pin = path.join(directory, "pinned-version");
+	await Bun.write(pin, "1.5.17-neon900k\n");
+	await Bun.write(path.join(directory, "install.json"), JSON.stringify({ version: "1.5.16", checkedAt: 0 }));
+	const next = await release("1.5.18", "untested release");
+	expect(await ensureAgyInstalled(directory, next.fetch)).toBe(pinned);
+	expect(await updateAgyBinary(directory, next.fetch)).toBe(pinned);
+	expect(next.requests).toEqual([]);
+	await fs.rm(pinned);
+	await expect(ensureAgyInstalled(directory, next.fetch)).rejects.toThrow(
+		"Pinned Antigravity CLI 1.5.17-neon900k is missing",
+	);
+	expect(next.requests).toEqual([]);
+	await fs.rm(pin);
+	expect(await Bun.file(await updateAgyBinary(directory, next.fetch)).text()).toBe("untested release");
 });
 
 it("a slow release that keeps sending installs even when the whole download outlasts the stall window", async () => {

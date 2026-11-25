@@ -148,7 +148,7 @@ describe("read tool large artifact handling", () => {
 
 		expect(output).toContain("leading-context");
 		expect(output).toContain("Line 2 is 68.4KB");
-		expect(output).toContain("50.0KB read budget");
+		expect(output).not.toContain("widen the requested range");
 		expect(output).toContain("artifact://0:raw:2-2");
 		const truncation = result.details?.meta?.truncation;
 		expect(truncation?.totalBytes).toBeGreaterThan(70_000);
@@ -157,16 +157,17 @@ describe("read tool large artifact handling", () => {
 		expect(formatTruncationMetaNotice(truncation)).not.toContain("Use :2 to continue");
 	});
 
-	it("still returns the oversized selected line when a wider range raises the byte budget", async () => {
+	it("keeps a wider range from re-inlining the oversized line", async () => {
 		await Bun.write(path.join(artifactDir, "0.mcp.log"), oversizedSelectedLineArtifact());
-
-		const result = await tool.execute("call-wide-oversized-selected", { path: "artifact://0:2-142" });
+		const uncapped = new ReadTool({
+			...makeSession(testDir),
+			settings: Settings.isolated({ "tools.outputMaxColumns": 0 }),
+		});
+		const result = await uncapped.execute("call-wide-oversized-selected", { path: "artifact://0:2-142" });
 		const output = getTextOutput(result);
-
-		expect(output).toContain("oversized-");
-		expect(output).toContain("trailing-two");
-		expect(output).not.toContain("could not fit after preceding context");
-		expect(result.details?.meta?.truncation).toBeUndefined();
+		expect(output).not.toContain("oversized-");
+		expect(output).toContain("artifact://0:raw:2-2");
+		expect(output).not.toContain("widen the requested range");
 	});
 
 	it("keeps raw oversized-line reads context-free and byte-capped", async () => {
@@ -182,6 +183,33 @@ describe("read tool large artifact handling", () => {
 		expect(result.details?.meta?.truncation?.shownRange).toEqual({ start: 2, end: 2 });
 	});
 
+	it.each([
+		{ selection: "1-40", expectedRanges: [[0, 40]] },
+		{
+			selection: "1-20,51-70",
+			expectedRanges: [
+				[0, 20],
+				[50, 70],
+			],
+		},
+	])(
+		"continues a bounded raw artifact page for $selection without losing requested rows",
+		async ({ selection, expectedRanges }) => {
+			const source = byteLimitedRangeArtifact();
+			const file = path.join(artifactDir, "0.mcp.log");
+			await Bun.write(file, source);
+			const first = getTextOutput(await tool.execute("first-page", { path: "artifact://0:raw:" + selection }));
+			const continuation = first.match(/Use (artifact:\/\/0:raw:\d+-\d+) to continue/)?.[1];
+			if (!continuation) throw new Error("Expected a raw continuation for the unfinished selection");
+			const next = getTextOutput(await tool.execute("next-page", { path: continuation }));
+			const lines = (text: string) => text.split("\n").filter(line => line.startsWith("line-"));
+			const rows = source.split("\n");
+			expect([...lines(first), ...lines(next)]).toEqual(
+				expectedRanges.flatMap(([start, end]) => rows.slice(start, end)),
+			);
+			expect(await Bun.file(file).text()).toBe(source);
+		},
+	);
 	it("tails an artifact with :-N by counting lines first, then streaming only that window", async () => {
 		const output = getTextOutput(await tool.execute("call-tail", { path: "artifact://0:-3" }));
 

@@ -822,12 +822,12 @@ describe("GrepTool internal URL resolution", () => {
 		expect(text).not.toContain("third needle");
 	});
 
-	it("names the unknown artifact id and the available ones when find cannot locate it", async () => {
+	it("names the unknown artifact id without listing unrelated IDs", async () => {
 		await Bun.write(path.join(artifactsDir, "4.bash.log"), "log\n");
 
 		await expect(
 			new GlobTool(createSession()).execute("find-missing-artifact", { path: "artifact://9" }),
-		).rejects.toThrow("Artifact 9 not found. Available: 4");
+		).rejects.toThrow(/^Cannot glob artifact:\/\/9: Artifact 9 not found$/);
 	});
 
 	it("reports a glob in a skill:// name through the nameless skill root's error", async () => {

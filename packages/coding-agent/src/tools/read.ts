@@ -340,15 +340,17 @@ function formatOmittedRequestedLineNotice(
 	maxBytes: number,
 	selectorBase: string,
 	read: VendorRead | undefined,
+	wideningHelps: boolean,
 ): string {
 	const lineNumber = line.index + 1;
 	// A vendor read has no raw selector; a one-line window reads the line without context.
 	const target = read
 		? `offset=${vendorOffset(read, lineNumber)} limit=1`
 		: `${selectorBase}:raw:${lineNumber}-${lineNumber}`;
+	const widen = wideningHelps ? ", or widen the requested range to increase the budget" : "";
 	return `[Line ${lineNumber} is ${formatBytes(
 		line.byteLength,
-	)} and could not fit after preceding context in the ${formatBytes(maxBytes)} read budget. Use ${target} to read that line without context (byte-capped if it exceeds the budget), or widen the requested range to increase the budget.]`;
+	)} and could not fit after preceding context in the ${formatBytes(maxBytes)} read budget. Use ${target} to read that line without context (byte-capped if it exceeds the budget)${widen}.]`;
 }
 
 /**
@@ -384,6 +386,70 @@ function lineBudgetBytes(line: string, sourceBytes: number, displayColumns: numb
 	if (displayColumns <= 0 || sourceBytes <= displayColumns) return sourceBytes;
 	const { text, wasTruncated } = truncateLine(line, displayColumns);
 	return wasTruncated ? Buffer.byteLength(text, "utf-8") : sourceBytes;
+}
+
+// Artifact pages bypass spill handling, but must still have a per-call budget.
+const ARTIFACT_PAGE_BYTES = 32 * 1024;
+
+/**
+ * Leading lines of `lines` whose "\n"-joined UTF-8 bytes fit `maxBytes`; the cut
+ * lands on a line boundary by construction. Returns `lines` itself when the
+ * whole selection fits, so the unbudgeted path keeps its single allocation.
+ */
+function fitLinesToByteBudget(lines: string[], maxBytes: number): string[] {
+	let bytes = 0;
+	for (let index = 0; index < lines.length; index++) {
+		const lineBytes = Buffer.byteLength(lines[index] ?? "", "utf-8") + (index > 0 ? 1 : 0);
+		if (bytes + lineBytes > maxBytes) return lines.slice(0, index);
+		bytes += lineBytes;
+	}
+	return lines;
+}
+
+/** One range as a selector chunk: `223`, `223-300`, or an open-ended `223`. */
+function formatLineRangeBound(range: LineRange): string {
+	return range.endLine === undefined ? `${range.startLine}` : `${range.startLine}-${range.endLine}`;
+}
+
+/**
+ * Continuation notice for a paged artifact read the per-call page budget cut
+ * short. `remaining` is the part of the caller's own selection still owed, so
+ * following the hint asks for exactly those lines — later ranges included —
+ * rather than a fresh default-sized window that overshoots the end bound.
+ */
+function formatReadPageBudgetNotice(
+	budgetBytes: number,
+	selectorBase: string,
+	rawSelector: boolean,
+	visibleSpans: Array<{ startLine: number; endLine: number }>,
+	remaining: LineRange[],
+): string {
+	const budget = formatBytes(budgetBytes);
+	const selection = `${rawSelector ? "raw:" : ""}${remaining.map(formatLineRangeBound).join(",")}`;
+	const last = visibleSpans.at(-1);
+	if (last === undefined) {
+		return `[Read page budget (${budget}) reached before any requested line was shown; Use ${selectorBase}:${selection} to continue]`;
+	}
+	return `[Read page budget (${budget}) reached after lines ${last.startLine}-${last.endLine}; Use ${selectorBase}:${selection} to continue]`;
+}
+
+/**
+ * Notice for a requested range whose first line is wider than the whole page
+ * budget: no retry and no narrower range can inline it, so name the raw single
+ * line (byte-capped if it still overshoots) and what is left of the range.
+ */
+function formatUndeliverableRangeNotice(
+	selectorBase: string,
+	range: LineRange,
+	firstLineBytes: number,
+	pageBytes: number,
+): string {
+	const rawTarget = `${selectorBase}:raw:${range.startLine}-${range.startLine}`;
+	const rest =
+		range.endLine !== undefined && range.endLine > range.startLine
+			? ` Use ${selectorBase}:${range.startLine + 1}-${range.endLine} for the rest of the range.`
+			: "";
+	return `[Line ${range.startLine} is ${formatBytes(firstLineBytes)} and cannot fit the ${formatBytes(pageBytes)} read page budget; range ${formatLineRangeBound(range)} skipped. Use ${rawTarget} to read that line on its own (byte-capped if it exceeds the budget).${rest}]`;
 }
 
 /**
@@ -1875,9 +1941,11 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 		selectorBase: string,
 		signal: AbortSignal | undefined,
 		allowBridge = true,
+		page?: { budgetBytes: number; selectorBase: string },
 	): Promise<{
 		outputText: string;
 		columnCut: ColumnCut | undefined;
+		pageNotes?: string;
 		details?: ReadToolDetails;
 		bridgeResult?: AgentToolResult<ReadToolDetails>;
 	}> {
@@ -1914,17 +1982,37 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
+		let pageNotices: string[] | undefined;
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
 		let columnCut: ColumnCut | undefined;
 		let cutLines: Set<number> | undefined;
 		let displayContent: { text: string; startLine: number; lineNumbers?: Array<number | null> } | undefined;
+		// What is left of the per-call page budget; `undefined` for reads whose
+		// output still spills downstream (every non-paged source).
+		let remainingPageBytes = page?.budgetBytes;
 
-		for (const range of ranges) {
+		for (let rangeIndex = 0; rangeIndex < ranges.length; rangeIndex++) {
+			const range = ranges[rangeIndex];
 			const rangeStart = range.startLine - 1; // 0-indexed
 			const requestedLength = range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
 			const maxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
+
+			// Budget spent: no later range can be shown, so stop and name where to
+			// continue instead of silently dropping the remaining ranges.
+			if (page && remainingPageBytes !== undefined && remainingPageBytes <= 0) {
+				(pageNotices ??= []).push(
+					formatReadPageBudgetNotice(
+						page.budgetBytes,
+						page.selectorBase,
+						rawSelector,
+						visibleSpans,
+						ranges.slice(rangeIndex),
+					),
+				);
+				break;
+			}
 
 			// The file is already in memory for everything within the snapshot byte
 			// cap, so slice ranges out of it instead of re-streaming per range. Raw
@@ -1934,10 +2022,33 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 			let endsAtTerminalNewline = false;
 			let prefixLines: Map<number, number> | undefined;
 			let stoppedInRange = false;
-			const maxBytesForRead = Math.max(DEFAULT_MAX_BYTES, maxLines * 512);
+			let rangeCutByPage = false;
+			// A paged artifact read bounds the total inline text one call returns, so
+			// each range collects the smaller of its line-scaled budget and what is
+			// left of the page budget — the buffered slice path had no byte bound.
+			const lineScaledBytes = Math.max(DEFAULT_MAX_BYTES, maxLines * 512);
+			// The page budget only binds when it is at least as tight as the
+			// line-scaled budget (at equality the page is exhausted by the same cut,
+			// so it still owes a continuation): a window the line-scaled budget alone
+			// cut is the unbudgeted behavior, and calling it a page cut drops ranges
+			// a raised page budget still fits.
+			const pageBound = remainingPageBytes !== undefined && remainingPageBytes <= lineScaledBytes;
+			const maxBytesForRead =
+				remainingPageBytes === undefined ? lineScaledBytes : Math.min(lineScaledBytes, remainingPageBytes);
+			// Byte length of the range's first line, which alone decides whether the
+			// range can deliver anything at all under `maxBytesForRead`.
+			let firstLineBytes: number | undefined;
 			if (fullLines) {
 				totalFileLines = fullLines.length;
 				collectedLines = fullLines.slice(rangeStart, rangeStart + maxLines);
+				if (remainingPageBytes !== undefined) {
+					const fitted = fitLinesToByteBudget(collectedLines, maxBytesForRead);
+					rangeCutByPage = fitted.length < collectedLines.length && pageBound;
+					collectedLines = fitted;
+				}
+				if (rangeStart < totalFileLines && remainingPageBytes !== undefined) {
+					firstLineBytes = Buffer.byteLength(fullLines[rangeStart] ?? "", "utf-8");
+				}
 			} else {
 				const displayColumns = rawSelector ? 0 : maxColumns;
 				const window = buffered
@@ -1961,12 +2072,21 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 					rangeStart + collectedLines.length === totalFileLines;
 			}
 
+				(pageNotices ??= []).push(
+					formatUndeliverableRangeNotice(page.selectorBase, range, firstLineBytes, page.budgetBytes),
+				);
+			}
+
 			const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}`;
 			if (rangeStart >= totalFileLines) {
 				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
 				continue;
 			}
-			if (stoppedInRange) {
+			// A page-budget cut is reported by the page notice below, which names the
+			// artifact and the caller's whole remaining selection; the plain-file
+			// notice would restate the same cut against a budget a wider range cannot
+			// raise.
+			if (stoppedInRange && !rangeCutByPage) {
 				const nextLine = range.startLine + collectedLines.length;
 				const rest = range.endLine !== undefined ? `${nextLine}-${range.endLine}` : `${nextLine}`;
 				notices.push(
@@ -2012,7 +2132,30 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 							displayMode.numbering,
 						),
 					);
+					if (remainingPageBytes !== undefined) remainingPageBytes -= Buffer.byteLength(blockText, "utf-8");
+				} else if (remainingPageBytes !== undefined) {
+					// Buffered non-raw ranges render later from `visibleSpans`; charge
+					// the budget the same joined bytes so every path accounts alike.
+					let blockBytes = -1;
+					for (const line of displayLines) blockBytes += 1 + Buffer.byteLength(line, "utf-8");
+					remainingPageBytes -= blockBytes;
 				}
+			}
+
+			// The budget could not deliver this range whole: the page ends here and
+			// the notice names the rest of the caller's selection on the artifact.
+			if (page && remainingPageBytes !== undefined && rangeCutByPage) {
+				// The continuation starts inside the cut range itself — the budget it
+				// ran out on — so a range that showed nothing still names its own
+				// start rather than the previous range's end.
+				const cutRange: LineRange = { startLine: range.startLine + collectedLines.length, endLine: range.endLine };
+				(pageNotices ??= []).push(
+					formatReadPageBudgetNotice(page.budgetBytes, page.selectorBase, rawSelector, visibleSpans, [
+						cutRange,
+						...ranges.slice(rangeIndex + 1),
+					]),
+				);
+				break;
 			}
 		}
 
@@ -2082,8 +2225,10 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 			rowPrefixes: shouldAddHashLines || shouldAddLineNumbers,
 			raw: rawSelector || undefined,
 		};
+		const pageNotes = pageNotices?.join("\n");
 		if (notices.length > 0) outputText = appendReadNotice(outputText, notices.join("\n"), details);
-		return { outputText, columnCut, details };
+		if (pageNotes && !rawSelector) outputText = appendReadNotice(outputText, pageNotes, details);
+		return { outputText, columnCut, details, pageNotes: rawSelector ? pageNotes : undefined };
 	}
 
 	async execute(
@@ -2393,6 +2538,10 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
 		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
 		const selectorBase = located?.url ?? "";
+		// Spill pages are re-readable with selectors, so they have no downstream
+		// spill clamp; bound the total inline text one call may return across its
+		// ranges here. Other local pages keep the full line-scaled budget.
+		const pageBudgetBytes = located?.spec.artifactStore ? ARTIFACT_PAGE_BYTES : undefined;
 
 		// One suffix-glob memo per read call — archive, sqlite, and plain-path
 		// resolution share misses instead of re-globbing the workspace.
@@ -2896,11 +3045,13 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 						selectorBase,
 						undefined, // plain-file read: deterministic and fast, never abort mid-read
 						!located, // located URLs read their backing file directly, as their handlers do
+						pageBudgetBytes !== undefined ? { budgetBytes: pageBudgetBytes, selectorBase } : undefined,
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];
 					sourcePath = absolutePath;
 					details = multiResult.details ?? {};
+					if (multiResult.pageNotes) content.push({ type: "text", text: multiResult.pageNotes });
 					columnCut = multiResult.columnCut;
 				} else {
 					// Raw text or line-range mode
@@ -2969,18 +3120,18 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 					// (~512 bytes/line, never below the shared default). Pages that would otherwise
 					// spill also stop at the spill threshold: past it the page would be middle-elided
 					// into an artifact, while stopping here pages at a line boundary with an exact
-					// `:N` continuation. Row prefixes (`N|`/`N:`) count against that threshold, so
-					// their worst-case width is reserved (at most half the threshold). Artifact-storage
-					// pages never spill, so they keep the full budget.
+					// continuation. Reserve space for row prefixes on reads that can spill.
+					// Artifact pages use a per-call cap instead of spilling another copy.
 					const budgetFor = (firstLine: number, lineCount: number): number => {
 						if (wholeFileShaping) return MAX_SUMMARY_BYTES;
 						const scaled = Math.max(DEFAULT_MAX_BYTES, lineCount * 512);
-						if (located?.spec.artifactStore) return scaled;
+						const capped = pageBudgetBytes === undefined ? scaled : Math.min(scaled, pageBudgetBytes);
+						if (located?.spec.artifactStore) return capped;
 						const threshold = resolveArtifactSpillThreshold(this.session.settings);
 						const prefixWidth =
 							!rawSelector && displayMode.lineNumbers ? String(firstLine + lineCount).length + 1 : 0;
 						const prefixReserve = Math.min(lineCount * prefixWidth, Math.floor(threshold / 2));
-						return Math.min(scaled, threshold - prefixReserve);
+						return Math.min(capped, threshold - prefixReserve);
 					};
 					// Per-line column cap. Skipped in raw mode so `:raw` always returns
 					// verbatim bytes for paste-back-into-tool workflows. Numbered pages
@@ -3044,6 +3195,12 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 							lineWindow = retryWindow;
 						}
 					}
+					// A paged artifact window is capped at the page budget, which no wider
+					// range can raise — so that advice only holds while the line-scaled
+					// budget is still what caps the window.
+					const wideningRaisesBudget =
+						pageBudgetBytes === undefined ||
+						Math.max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512) < pageBudgetBytes;
 
 					const {
 						lines: collectedLines,
@@ -3312,8 +3469,12 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 								maxBytesForRead,
 								selectorBase,
 								vendorRead(this.session),
+								wideningRaisesBudget,
 							)}`;
-						} else if (!rawSelector || limit === undefined || userLimitedLines < limit) {
+						} else if (
+							!rawSelector ||
+							(pageBudgetBytes === undefined && (limit === undefined || userLimitedLines < limit))
+						) {
 							outputText += `\n\n[More lines in file (${formatBytes(
 								fileSize,
 							)} total; not scanned to EOF). ${formatContinueHint(this.session, selectorBase, nextOffset)}]`;
@@ -3328,6 +3489,7 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 								maxBytesForRead,
 								selectorBase,
 								vendorRead(this.session),
+								wideningRaisesBudget,
 							)}`;
 						}
 						details = { truncation: toReadTruncationStats(truncation) };
@@ -3433,6 +3595,19 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 
 					content = [{ type: "text", text: outputText }];
 					if (
+						pageBudgetBytes !== undefined &&
+						rawSelector &&
+						!firstLineExceedsLimit &&
+						(truncation?.truncated || !reachedEof)
+					) {
+						const nextLine = startLine + userLimitedLines + 1;
+						const endLine = sel.kind === "lines" ? sel.ranges[0]?.endLine : undefined;
+						if (endLine === undefined || nextLine <= endLine) {
+							const rest = formatLineRangeBound({ startLine: nextLine, endLine });
+							content.push({ type: "text", text: `[Use ${selectorBase}:raw:${rest} to continue]` });
+						}
+					}
+					if (
 						!rawSelector &&
 						!firstLineExceedsLimit &&
 						collectedLines.length > 0 &&
@@ -3505,7 +3680,7 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails> {
 		if (columnCut) {
 			// A `:raw:N-N` read gets the budget of a one-line raw page; a cut line past it comes back byte-capped.
 			const rawLineBudget = located?.spec.artifactStore
-				? DEFAULT_MAX_BYTES
+				? ARTIFACT_PAGE_BYTES
 				: Math.min(DEFAULT_MAX_BYTES, resolveArtifactSpillThreshold(this.session.settings));
 			resultBuilder.limits({
 				columnMax: columnCut.maxColumn,

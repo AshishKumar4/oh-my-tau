@@ -21,6 +21,10 @@ RELEASES = {
     "37873b8062391b6202a3d3199ec012abc9e53aab720d26cd65699441497d8c94": (
         "79699fa87fb5fda35ee8137d35732a490c91e4c9c1e779c48271b28d47401ebd", 0x894767C,
     ),
+    # 1.5.17, same clamp block relocated again.
+    "f3f384bd2c15a74a036ebc3b0a2f48695cc6e56523ba0f9524fb6e4c4adb3baa": (
+        "f1bd1224c272d5d853d5e4707ea457590fe816e3eda001aa2cd09e4780374bd7", 0x8BBE0FC,
+    ),
 }
 
 # ClampCheckpointConfigForModelInfo, after its frame setup. Only the four Neon IDs

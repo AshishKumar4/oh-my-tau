@@ -117,7 +117,6 @@ async function resolveArtifactFile(url: InternalUrl, context?: ResolveContext): 
 
 	let foundPath: string | undefined;
 	let anyDirExists = false;
-	const availableIds = new Set<string>();
 
 	for (const dir of dirs) {
 		let files: string[];
@@ -133,10 +132,6 @@ async function resolveArtifactFile(url: InternalUrl, context?: ResolveContext): 
 			foundPath = path.join(dir, match);
 			break;
 		}
-		for (const f of files) {
-			const m = f.match(/^(\d+)\./);
-			if (m) availableIds.add(m[1]);
-		}
 	}
 
 	if (!anyDirExists) {
@@ -144,9 +139,7 @@ async function resolveArtifactFile(url: InternalUrl, context?: ResolveContext): 
 	}
 
 	if (!foundPath) {
-		const sorted = [...availableIds].sort((a, b) => Number(a) - Number(b));
-		const availableStr = sorted.length > 0 ? sorted.join(", ") : "none";
-		throw new MissingArtifactError(`Artifact ${id} not found. Available: ${availableStr}`);
+		throw new MissingArtifactError(`Artifact ${id} not found`);
 	}
 
 	const stat = await Bun.file(foundPath).stat();

@@ -16,6 +16,10 @@ This page covers how providers become available, how credentials are resolved, t
 
 omp downloads agy from Google's release manifests, checks SHA-512, and keeps versioned executables under its data directory (normally `~/.omp/antigravity-cli/bin`). It checks for updates at most daily without changing your shell profiles. `PI_AGY_PATH` selects an existing executable instead. The CLI's IDE-tool transport requires `nc` (netcat) on `PATH`.
 
+To keep a verified local build, put its version directory name in `pinned-version` in that `bin` directory.
+OMP skips managed updates while the pin exists. Remove it to resume automatic updates.
+`PI_AGY_PATH` still takes precedence.
+
 Login exports the resulting OAuth grant into omp's credential store so normal refresh and broker distribution can manage it. The ACP child uses a private, account-scoped native credential file rather than modifying your ordinary agy login. A child-only headless-auth environment selects agy's file storage. Do not copy access tokens into `--api-key`: the transport expects the structured OAuth credential produced by login.
 
 Abandoned login directories without a credential are removed after 24 hours. A directory that still holds a credential is kept for recovery.

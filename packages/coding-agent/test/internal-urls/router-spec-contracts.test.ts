@@ -140,15 +140,21 @@ describe("InternalUrlRouter URL shape", () => {
 });
 
 describe("InternalUrlRouter.requireLocal diagnostics", () => {
-	it("surfaces the handler's not-found detail for an unknown artifact id", async () => {
+	it("reports a missing artifact without returning other artifact IDs", async () => {
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "router-require-local-"));
 		try {
-			await Bun.write(path.join(artifactsDir, "4.bash.log"), "log\n");
+			await Promise.all(
+				Array.from({ length: 100 }, (_, i) => Bun.write(path.join(artifactsDir, `${1000 + i}.bash.log`), "log\n")),
+			);
 			const context = {
 				localProtocolOptions: { getArtifactsDir: () => artifactsDir, getSessionId: () => "s" },
 			};
-			await expect(InternalUrlRouter.instance().requireLocal("artifact://9", "find", context)).rejects.toThrow(
-				"Cannot find artifact://9: Artifact 9 not found. Available: 4",
+			const router = InternalUrlRouter.instance();
+			await expect(router.requireLocal("artifact://9", "find", context)).rejects.toThrow(
+				/^Cannot find artifact:\/\/9: Artifact 9 not found$/,
+			);
+			expect(await router.requireLocal("artifact://1000", "find", context)).toBe(
+				path.join(artifactsDir, "1000.bash.log"),
 			);
 		} finally {
 			await fs.rm(artifactsDir, { recursive: true, force: true });
