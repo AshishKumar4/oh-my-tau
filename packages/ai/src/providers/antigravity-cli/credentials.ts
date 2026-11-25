@@ -134,13 +134,13 @@ export function agyCredentialKey(apiKey: string): string {
 	return createHash("sha256").update(account).digest("hex");
 }
 
-/** Non-secret revision for restarting a host whose cached token source is stale. */
+/** Renewing a native access token does not replace agy's refresh source. */
 export function agyCredentialRevision(apiKey: string): { credentialVersion: string; credentialExpiresAt: number } {
 	const { access, refresh, expires } = parseAgyApiKey(apiKey);
+	// Brokered grants carry only an access token, so agy must reload to use the next one.
+	const source = refresh === REMOTE_REFRESH_SENTINEL ? [refresh, access, expires] : [refresh];
 	return {
-		credentialVersion: createHash("sha256")
-			.update(JSON.stringify([access, refresh, expires]))
-			.digest("hex"),
+		credentialVersion: createHash("sha256").update(JSON.stringify(source)).digest("hex"),
 		credentialExpiresAt: expires,
 	};
 }

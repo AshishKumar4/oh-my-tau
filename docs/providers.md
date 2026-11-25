@@ -22,6 +22,8 @@ OMP skips managed updates while the pin exists. Remove it to resume automatic up
 
 Login exports the resulting OAuth grant into omp's credential store so normal refresh and broker distribution can manage it. The ACP child uses a private, account-scoped native credential file rather than modifying your ordinary agy login. A child-only headless-auth environment selects agy's file storage. Do not copy access tokens into `--api-key`: the transport expects the structured OAuth credential produced by login.
 
+agy renews local access tokens without reopening the conversation. Brokered logins do not pass a refresh token to agy. OMP may reopen a conversation when those access tokens change.
+
 Abandoned login directories without a credential are removed after 24 hours. A directory that still holds a credential is kept for recovery.
 
 omp supplies the system prompt and tool schemas through ACP and an IDE MCP bridge. Tool names remain bare in omp; agy presents them to the model as `mcp_ide-tools_<name>`. The built-in agent prompt and coding tools are removed, but agy's `manage_task` and MCP resource tools remain internal to agy. Tool execution and approvals for the supplied tools stay with omp.
