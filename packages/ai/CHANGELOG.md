@@ -5,6 +5,7 @@
 ### Fixed
 
 - Antigravity CLI reports quota exhaustion as a rate limit and carries images from tool results into the next request.
+- Antigravity CLI tells the model that native restart notices do not report the state of OMP jobs or remote services.
 - Loop detection accepts repeated structure in valid tables, code, and JSON.
 - Recover readable credentials and manual holds from a quarantined auth database.
 - Codex preserves WebSocket turn routing from metadata and uses the `session-id` header for cache affinity.

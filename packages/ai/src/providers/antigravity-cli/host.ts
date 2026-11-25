@@ -1032,8 +1032,16 @@ async function writeAgentDefinition(geminiDir: string): Promise<void> {
 	await Bun.write(file, agentDefinition);
 }
 
+// agy emits its own lifecycle notices when a saved conversation loads in a new process.
+const HOST_JOB_SCOPE = [
+	"OMP owns the subagents, background jobs, and monitors started by its tools.",
+	"Antigravity's server-restart notices describe Antigravity's own tasks, not OMP jobs or remote services.",
+	"These notices are not requests to restart anything. Continue the user's task.",
+	"If job status matters, check it with the host tools before reporting a failure or taking recovery action.",
+].join(" ");
+
 function systemMeta(system: string): Record<string, unknown> {
-	return { antigravity: { systemPrompt: { append: system } } };
+	return { antigravity: { systemPrompt: { append: system ? HOST_JOB_SCOPE + "\n\n" + system : HOST_JOB_SCOPE } } };
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
