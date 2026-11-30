@@ -347,6 +347,14 @@ const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
 const EVAL_PRELUDE_GUIDE_MESSAGE_TYPE = "eval-prelude-guide";
 const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
 
+export function isEvalPreludeGuidance(message: AgentMessage): boolean {
+	return (
+		message.role === "custom" &&
+		(message.customType === EVAL_PRELUDE_NOTICE_MESSAGE_TYPE ||
+			message.customType === EVAL_PRELUDE_GUIDE_MESSAGE_TYPE)
+	);
+}
+
 /** Custom entry holding the digest of the base prompt the branch's primary model calls are built from. */
 const SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE = "system-prompt-digest";
 

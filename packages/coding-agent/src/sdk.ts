@@ -294,6 +294,7 @@ import {
 } from "./spotlight/session";
 import {
 	collectMountedMCPToolRoutes,
+	isEvalPreludeGuidance,
 	projectMountedMCPXdevGuidance,
 	type SettingsGatedToolDelta,
 	type SystemPromptRebuilder,
@@ -5033,25 +5034,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
-		const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
-			const converted = convertToLlm(messages);
-			if (cfgImagesBlockImages.get(settings)) {
-				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
-			}
+		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
 			const activeModel = agent?.state.model ?? model;
-			if (activeModel && !sendsImageInputOnWire(activeModel)) {
-				return replaceLlmImagesWithText(
+			// Agent clients already omit host eval guidance from their base prompt.
+			// Apply that policy to injected notices and saved history before flattening their types.
+			const modelMessages =
+				activeModel && isAgentClient(activeModel)
+					? messages.filter(message => !isEvalPreludeGuidance(message))
+					: messages;
+			let converted = filterProviderReplayMessages(convertToLlm(modelMessages));
+			if (cfgImagesBlockImages.get(settings)) {
+				converted = replaceLlmImagesWithText(converted, "Image reading is disabled.");
+			} else if (activeModel && !sendsImageInputOnWire(activeModel)) {
+				converted = replaceLlmImagesWithText(
 					converted,
 					"[image omitted: the active model does not support image input]",
 				);
 			}
-			return converted;
-		};
-
-		// Final convertToLlm: live provider replay drops API-level refusal errors,
-		// then applies secret obfuscation to the remaining outbound context.
-		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
-			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages));
 			if (!obfuscator?.hasSecrets()) return converted;
 			return obfuscateMessages(obfuscator, converted);
 		};

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Missing artifact errors no longer list every artifact ID. Reads of stored artifacts page large results instead of sending the whole selection.
+- Keep OMP eval notices out of native agent-client requests so Antigravity no longer rejects them as quota errors.
 - GPT-6.2 keeps already-sent tool results unchanged on Responses routes.
 - Oversized handoffs skip the provider request. Non-retriable speculative compaction failures stop repeated attempts.
 - Restore leaves completed turns alone and reports orphaned background jobs as having an unknown outcome.
