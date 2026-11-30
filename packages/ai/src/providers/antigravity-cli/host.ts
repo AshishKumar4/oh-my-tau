@@ -72,6 +72,7 @@ const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
+const TERMINAL_QUOTA_HEAD = "RESOURCE_EXHAUSTED (code 429): Individual quota reached.";
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -205,7 +206,7 @@ export class AgyHost implements ProviderSessionState {
 	/** An in-place cancellation still settling; the next step waits for it. Never rejects. */
 	#cancelling: Promise<void> | undefined;
 	#contextTokens = 0;
-	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
+	/** Trailing text withheld because it may still become a native quota notice. */
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
@@ -864,8 +865,8 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * ACP may split a retry notice across chunks, so the unfinished last line is withheld
-	 * until it either reads as a quota notice or can no longer become one.
+	 * ACP may split quota notices across chunks. An exhausted account can also
+	 * send a final warning before end_turn, without a retry notice.
 	 */
 	#stream(kind: "text" | "thinking", chunk: string, writer: StepWriter | undefined): void {
 		if (this.#held?.kind !== kind) this.#releaseHeld(writer);
@@ -875,6 +876,21 @@ export class AgyHost implements ProviderSessionState {
 		if (exhausted) {
 			this.#rateLimited(exhausted);
 			return;
+		}
+		if (kind === "text") {
+			const nonblank = text.trimEnd();
+			const start = nonblank.lastIndexOf("\n") + 1;
+			const detail = terminalNoticeDetail(nonblank.slice(start));
+			if (
+				!nonblank ||
+				(detail !== undefined && (TERMINAL_QUOTA_HEAD.startsWith(detail) || detail.startsWith(TERMINAL_QUOTA_HEAD)))
+			) {
+				const prefix = text.slice(0, start);
+				const hasContent = prefix.trim().length > 0;
+				if (hasContent) emit(writer, kind, prefix);
+				this.#held = { kind, text: hasContent ? text.slice(start) : text };
+				return;
+			}
 		}
 		const lineStart = text.lastIndexOf("\n") + 1;
 		const tail = text.slice(lineStart);
@@ -890,13 +906,17 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * agy retries quota failures itself and only reports each attempt as message text.
-	 * Stop its retry loop and surface a 429 so omp can rotate credentials or fall back.
+	 * Surface native quota failures as a 429 so omp can rotate accounts.
+	 * Cancel only if agy is still retrying; a terminal warning has already ended the turn.
 	 */
 	#rateLimited(detail: string): void {
 		const error = new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, {
 			code: "RESOURCE_EXHAUSTED",
 		});
+		if (!this.#turn) {
+			this.#fail(error);
+			return;
+		}
 		const fail = () => this.#fail(error);
 		this.#cancelTurn().then(fail, fail);
 	}
@@ -919,6 +939,13 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		const writer = step.writer;
+		if (response.stopReason === "end_turn" && this.#held?.kind === "text") {
+			const detail = terminalNoticeDetail(this.#held.text);
+			if (detail?.startsWith(TERMINAL_QUOTA_HEAD)) {
+				this.#rateLimited(detail);
+				return;
+			}
+		}
 		this.#releaseHeld(writer);
 		if (
 			!writer.output.content.some(
@@ -1098,6 +1125,10 @@ function errorOutput(text: string): McpToolOutput {
 function quotaRetryNotice(text: string): string | undefined {
 	const detail = RETRY_NOTICE.exec(text)?.[1]?.trim();
 	return detail && QUOTA_EXHAUSTED.test(detail) ? detail : undefined;
+}
+
+function terminalNoticeDetail(text: string): string | undefined {
+	return /^⚠\uFE0F?[^\S\r\n]*([^\r\n]*)$/.exec(text.trim())?.[1];
 }
 
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */

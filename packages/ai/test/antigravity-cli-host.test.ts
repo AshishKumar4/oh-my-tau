@@ -1276,6 +1276,28 @@ describe("AgyHost quota retry notices", () => {
 		expect(extractProviderRetryHint(model.provider, result.message)).toBe((3 * 60 + 40) * 60_000);
 	});
 
+	it("reports an ended quota failure as a 429 without exposing it as assistant text", async () => {
+		const state = await fixture();
+		const run = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		for (const chunk of [
+			"\n",
+			"⚠ RESOURCE_",
+			"EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits.",
+			" Resets in 1h2m3s.\n",
+		]) {
+			fake.text(chunk);
+		}
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const error: unknown = await run.done.catch(cause => cause);
+		const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
+		expect(result.status).toBe(429);
+		expect(AIError.isUsageLimitOutcome(result.status, result.message)).toBe(true);
+		expect(extractProviderRetryHint(model.provider, result.message)).toBe(3_723_000);
+		expect(run.writer.output.content).toEqual([]);
+	});
+
 	it("keeps prose about API errors and quota codes as visible text", async () => {
 		const state = await fixture();
 		const run = step(state.host, [user("explain the error")]);
@@ -1288,6 +1310,8 @@ describe("AgyHost quota retry notices", () => {
 			"(code 503): try again.",
 			"\nAPI",
 			" errors are rare.",
+			"\n⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s.\n",
+			"This is an example, not an API failure.",
 		];
 		for (const chunk of prose) fake.text(chunk);
 		prompt.response.resolve({ stopReason: "end_turn" });
