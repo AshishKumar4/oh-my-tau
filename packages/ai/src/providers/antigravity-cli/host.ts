@@ -72,7 +72,7 @@ const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
-const TERMINAL_QUOTA_HEAD = "RESOURCE_EXHAUSTED (code 429): ";
+const TERMINAL_QUOTA_HEADS = ["RESOURCE_EXHAUSTED (code 429): ", "Individual quota reached."];
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -893,7 +893,8 @@ export class AgyHost implements ProviderSessionState {
 			const detail = terminalNoticeDetail(nonblank.slice(start));
 			if (
 				!nonblank ||
-				(detail !== undefined && (TERMINAL_QUOTA_HEAD.startsWith(detail) || detail.startsWith(TERMINAL_QUOTA_HEAD)))
+				(detail !== undefined &&
+					TERMINAL_QUOTA_HEADS.some(head => head.startsWith(detail) || detail.startsWith(head)))
 			) {
 				const prefix = text.slice(0, start);
 				const hasContent = prefix.trim().length > 0;
@@ -951,7 +952,7 @@ export class AgyHost implements ProviderSessionState {
 		const writer = step.writer;
 		if (response.stopReason === "end_turn" && this.#held?.kind === "text") {
 			const detail = terminalNoticeDetail(this.#held.text);
-			if (detail?.startsWith(TERMINAL_QUOTA_HEAD)) {
+			if (detail !== undefined && TERMINAL_QUOTA_HEADS.some(head => detail.startsWith(head))) {
 				this.#rateLimited(detail);
 				return;
 			}

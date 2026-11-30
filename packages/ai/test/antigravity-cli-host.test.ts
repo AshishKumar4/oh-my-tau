@@ -1276,19 +1276,17 @@ describe("AgyHost quota retry notices", () => {
 		expect(extractProviderRetryHint(model.provider, result.message)).toBe((3 * 60 + 40) * 60_000);
 	});
 
-	it("reports an ended quota failure as a 429 without exposing it as assistant text", async () => {
+	it.each([
+		["coded", ["⚠ RESOURCE_", "EXHAUSTED (code 429): Individual quota reached."]],
+		["plain", ["⚠ Individual quota", " reached."]],
+	])("reports a %s terminal quota warning as a provider error", async (_format, chunks) => {
 		const state = await fixture();
 		const run = step(state.host, [user("hello")]);
 		const fake = await state.started.next();
 		const prompt = await fake.prompts.next();
-		for (const chunk of [
-			"\n",
-			"⚠ RESOURCE_",
-			"EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits.",
-			" Resets in 1h2m3s.\n",
-		]) {
-			fake.text(chunk);
-		}
+		fake.text("\n");
+		for (const chunk of chunks) fake.text(chunk);
+		fake.text(" Please upgrade your subscription to increase your limits. Resets in 1h2m3s.\n");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		const error: unknown = await run.done.catch(cause => cause);
 		const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
