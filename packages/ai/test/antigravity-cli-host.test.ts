@@ -1298,6 +1298,28 @@ describe("AgyHost quota retry notices", () => {
 		expect(run.writer.output.content).toEqual([]);
 	});
 
+	it("cancels a silent 429 retry reported only in agy's native log", async () => {
+		const state = await fixture();
+		const run = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		const log = conversationCallLogPath(state.dir, fake.created[0]!);
+		const error =
+			"API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).";
+		await mkdir(path.dirname(log), { recursive: true });
+		await appendFile(
+			log,
+			JSON.stringify({ source: "SYSTEM", type: "ERROR_MESSAGE", created_at: new Date().toISOString(), error }) +
+				"\n",
+		);
+		const failure: unknown = await run.done.catch(cause => cause);
+		await fake.cancellations.next();
+		const result = await AIError.finalize(failure, { api: model.api, provider: model.provider, model: model.id });
+		expect(result.status).toBe(429);
+		expect(AIError.isUsageLimitOutcome(result.status, result.message)).toBe(true);
+		expect(run.writer.output.content).toEqual([]);
+	});
+
 	it("keeps prose about API errors and quota codes as visible text", async () => {
 		const state = await fixture();
 		const run = step(state.host, [user("explain the error")]);

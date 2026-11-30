@@ -72,7 +72,7 @@ const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
-const TERMINAL_QUOTA_HEAD = "RESOURCE_EXHAUSTED (code 429): Individual quota reached.";
+const TERMINAL_QUOTA_HEAD = "RESOURCE_EXHAUSTED (code 429): ";
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -183,6 +183,7 @@ interface Turn {
 	stopped: PromiseWithResolvers<never>;
 	cancelling: boolean;
 	cancellation?: Promise<void>;
+	stopWatching?: () => void;
 	/** A cache check-in during a detached tool: no step reads it, and real work cancels it. */
 	checkIn: boolean;
 }
@@ -618,9 +619,18 @@ export class AgyHost implements ProviderSessionState {
 		};
 		turn.stopped.promise.catch(() => undefined);
 		this.#held = undefined;
+		this.#turn?.stopWatching?.();
 		this.#turn = turn;
 		this.#turns.add(turn);
+		if (!checkIn) {
+			turn.stopWatching = this.#callUsage?.watchErrors(message => {
+				if (this.#turn !== turn || turn.cancelling) return;
+				const exhausted = quotaRetryNotice(message);
+				if (exhausted) this.#rateLimited(exhausted);
+			});
+		}
 		void turn.response.promise
+			.finally(() => turn.stopWatching?.())
 			.then(
 				response => {
 					this.#turns.delete(turn);

@@ -6,7 +6,7 @@
 
 - Managed Antigravity CLI can retain a verified pinned release instead of replacing it with stock agy.
 - Antigravity CLI reports quota exhaustion as a rate limit and carries images from tool results into the next request.
-- Antigravity CLI switches to another available account when agy ends a turn with an individual quota warning.
+- Antigravity CLI stops silent agy quota retries and switches to another available account.
 - Antigravity CLI tells the model that native restart notices do not report the state of OMP jobs or remote services.
 - Loop detection accepts repeated structure in valid tables, code, and JSON.
 - Recover readable credentials and manual holds from a quarantined auth database.
