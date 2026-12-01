@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Manual model-family holds keep subscriptions and API keys out of that family's routing, even during fallback or after a quota reset.
 - Managed Antigravity CLI can retain a verified pinned release instead of replacing it with stock agy.
 - Antigravity CLI reports quota exhaustion as a rate limit and carries images from tool results into the next request.
 - Antigravity CLI stops silent agy quota retries and switches accounts on quota warnings, including agy 1.5.20 warnings without an error code.

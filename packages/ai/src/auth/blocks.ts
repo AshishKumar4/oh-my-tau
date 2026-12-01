@@ -1,3 +1,4 @@
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, UsageReport } from "../usage";
@@ -12,7 +13,13 @@ import {
 	usageReportScopeAccountId,
 } from "./usage-report";
 import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
-import { type AuthCredential, type BlocksApi, CREDENTIAL_HOLD_SCOPE, type StoredCredentialBlock } from "./types";
+import {
+	type AuthCredential,
+	type BlocksApi,
+	CREDENTIAL_FAMILY_HOLD_PREFIX,
+	CREDENTIAL_HOLD_SCOPE,
+	type StoredCredentialBlock,
+} from "./types";
 
 /** Default block when no provider reset time is known; used by selectors and rate limits. */
 export const DEFAULT_BLOCK_MS = 60_000;
@@ -377,18 +384,20 @@ export class CredentialBlocks implements BlocksApi {
 		return blockedUntil;
 	}
 
-	/**
-	 * Whether the stored row at `credentialIndex` is an OAuth account the user
-	 * has set aside with {@link CredentialBlocks.hold}. Consulted by every path
-	 * that hands out, pins, or names an account, including the ones that try
-	 * blocked accounts anyway.
-	 */
-	isHeld(provider: string, credentialIndex: number): boolean {
+	/** Manual holds are not eligible for fallback, even if every other credential is blocked. */
+	isHeld(provider: string, credentialIndex: number, modelId?: string): boolean {
 		const entry = this.#deps.pool.entries(provider)[credentialIndex];
+		if (!entry) return false;
+		const providerKey = providerTypeKey(provider, entry.credential.type);
+		if (
+			entry.credential.type === "oauth" &&
+			this.#readPersistedCredentialBlock(entry.id, providerKey, CREDENTIAL_HOLD_SCOPE) !== undefined
+		)
+			return true;
+		const family = modelId ? classifyModel(provider, modelId, { lenient: true }).family : undefined;
 		return (
-			entry?.credential.type === "oauth" &&
-			this.#readPersistedCredentialBlock(entry.id, providerTypeKey(provider, "oauth"), CREDENTIAL_HOLD_SCOPE) !==
-				undefined
+			family !== undefined &&
+			this.#readPersistedCredentialBlock(entry.id, providerKey, CREDENTIAL_FAMILY_HOLD_PREFIX + family) !== undefined
 		);
 	}
 

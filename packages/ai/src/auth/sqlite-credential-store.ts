@@ -23,6 +23,7 @@ import {
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import {
 	type AuthCredential,
+	CREDENTIAL_FAMILY_HOLD_PREFIX,
 	CREDENTIAL_HOLD_SCOPE,
 	type DisabledCredentialSummary,
 	type OAuthCredential,
@@ -545,7 +546,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				updated_at = excluded.updated_at`,
 		);
 		this.#deleteCredentialBlocksStmt = this.#db.prepare(
-			"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND block_scope <> ?",
+			"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND block_scope <> ? AND block_scope NOT LIKE ?",
 		);
 		this.#deleteCredentialBlockStmt = this.#db.prepare(
 			"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ?",
@@ -1880,7 +1881,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	deleteCredentialBlocks(credentialId: number): void {
 		// A manual hold is not a rate-limit block: lifting every backoff (e.g.
 		// after a saved reset) must leave the user's hold in place.
-		this.#deleteCredentialBlocksStmt.run(credentialId, CREDENTIAL_HOLD_SCOPE);
+		this.#deleteCredentialBlocksStmt.run(credentialId, CREDENTIAL_HOLD_SCOPE, CREDENTIAL_FAMILY_HOLD_PREFIX + "%");
 		for (const key of this.#credentialBlockReconcileAfter.keys()) {
 			if (key.startsWith(`${credentialId}\0`)) this.#credentialBlockReconcileAfter.delete(key);
 		}

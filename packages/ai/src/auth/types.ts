@@ -154,6 +154,13 @@ export interface StoredCredentialBlock {
  */
 export const CREDENTIAL_HOLD_SCOPE = "hold";
 
+/** Prefix of a manual credential hold that applies to one model family. */
+export const CREDENTIAL_FAMILY_HOLD_PREFIX = "hold:family:";
+
+export function isManualCredentialHoldScope(scope: string): boolean {
+	return scope === CREDENTIAL_HOLD_SCOPE || scope.startsWith(CREDENTIAL_FAMILY_HOLD_PREFIX);
+}
+
 /**
  * Identity slice of a disabled (soft-deleted) credential tombstone — cause and
  * account identity only, never token material. Surfaced so auto-disabled

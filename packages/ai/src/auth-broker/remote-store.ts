@@ -13,7 +13,7 @@ import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
 	type AuthCredentialSnapshotEntry,
-	CREDENTIAL_HOLD_SCOPE,
+	isManualCredentialHoldScope,
 	type DisabledCredentialSummary,
 	type OAuthCredential,
 	type OAuthRefreshReason,
@@ -868,7 +868,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	deleteCredentialBlocks(credentialId: number): void {
 		this.#noteActivity();
 		for (const [key, block] of this.#pendingCredentialBlocks) {
-			if (key.startsWith(`${credentialId}\0`) && block.blockScope !== CREDENTIAL_HOLD_SCOPE) {
+			if (key.startsWith(`${credentialId}\0`) && !isManualCredentialHoldScope(block.blockScope)) {
 				this.#pendingCredentialBlocks.delete(key);
 			}
 		}
@@ -1190,7 +1190,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					block => block.providerKey !== target.providerKey || block.blockScope !== target.blockScope,
 				)
 			: // Mirror the store contract: a manual hold is not a rate-limit block and survives.
-				entry.blocks.filter(block => block.blockScope === CREDENTIAL_HOLD_SCOPE);
+				entry.blocks.filter(block => isManualCredentialHoldScope(block.blockScope));
 		if (blocks.length === entry.blocks.length) return;
 		const next: SnapshotEntry = { ...entry };
 		if (blocks.length > 0) next.blocks = blocks;

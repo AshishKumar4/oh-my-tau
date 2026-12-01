@@ -172,6 +172,7 @@ export class RateLimits implements LimitsApi {
 		credentialType: AuthCredential["type"],
 		targetIndex: number,
 		accountIds: readonly string[] | undefined,
+		modelId: string | undefined,
 	): Array<{ credential: AuthCredential; index: number }> {
 		const credentials = this.#deps.pool.credentials(provider);
 		const failed = credentials[targetIndex];
@@ -192,7 +193,7 @@ export class RateLimits implements LimitsApi {
 			.filter(
 				entry =>
 					entry.index !== targetIndex &&
-					!this.#deps.blocks.isHeld(provider, entry.index) &&
+					!this.#deps.blocks.isHeld(provider, entry.index, modelId) &&
 					(entry.credential.type === credentialType || pooled) &&
 					eligible(entry.credential) &&
 					this.#deps.affinity.allows(provider, sessionId, entry.credential),
@@ -276,7 +277,14 @@ export class RateLimits implements LimitsApi {
 					blockedUntil)
 				: blockedUntil;
 
-		const siblings = this.#rotationCandidates(provider, sessionId, credentialType, targetIndex, routing.accountIds);
+		const siblings = this.#rotationCandidates(
+			provider,
+			sessionId,
+			credentialType,
+			targetIndex,
+			routing.accountIds,
+			routing.rankingContext.modelId,
+		);
 		let availability = this.#siblingAvailability(provider, credentialType, routing, siblings);
 		// Selection re-checks live usage for a blocked account whose block a
 		// healthy report may lift; rotation must judge siblings the same way, or
@@ -669,6 +677,7 @@ export class RateLimits implements LimitsApi {
 			sessionCredential.type,
 			sessionCredential.index,
 			options?.accountIds,
+			options?.modelId,
 		).some(
 			candidate =>
 				!this.#deps.blocks.isBlocked(

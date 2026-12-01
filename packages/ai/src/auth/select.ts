@@ -336,7 +336,8 @@ export class CredentialSelector {
 				// A session restricted to an OAuth account pool never serves an API key.
 				if (
 					entry.credential.type !== "api_key" ||
-					!this.#deps.affinity.allows(provider, sessionId, entry.credential)
+					!this.#deps.affinity.allows(provider, sessionId, entry.credential) ||
+					this.#deps.blocks.isHeld(provider, entry.index, options?.modelId)
 				)
 					return false;
 				return filter?.(entry.credential) ?? true;
@@ -349,7 +350,7 @@ export class CredentialSelector {
 		const blockScope = strategy?.blockScope?.(rankingContext);
 		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const usable = (candidate: ApiKeySelection): boolean =>
-			this.syncApiKeySelection(provider, candidate, filter) &&
+			this.syncApiKeySelection(provider, candidate, filter, options?.modelId) &&
 			!this.#deps.blocks.isBlocked(provider, providerKey, candidate.index, blockScopes);
 
 		const sticky = this.#deps.affinity.get(provider, sessionId, "api_key");
@@ -379,7 +380,9 @@ export class CredentialSelector {
 			});
 			for (const candidate of candidates) {
 				if (
-					strict ? usable(candidate.selection) : this.syncApiKeySelection(provider, candidate.selection, filter)
+					strict
+						? usable(candidate.selection)
+						: this.syncApiKeySelection(provider, candidate.selection, filter, options?.modelId)
 				) {
 					return candidate.selection;
 				}
@@ -388,7 +391,7 @@ export class CredentialSelector {
 		if (strict) return undefined;
 		for (const idx of order) {
 			const candidate = credentials[idx];
-			if (candidate && this.syncApiKeySelection(provider, candidate, filter)) return candidate;
+			if (candidate && this.syncApiKeySelection(provider, candidate, filter, options?.modelId)) return candidate;
 		}
 		return undefined;
 	}
@@ -397,12 +400,14 @@ export class CredentialSelector {
 		provider: string,
 		selection: ApiKeySelection,
 		filter?: (credential: ApiKeyCredential) => boolean,
+		modelId?: string,
 	): boolean {
 		const current = this.#deps.pool.syncById(provider, selection.credentialId);
 		if (
 			!current ||
 			current.credential.type !== "api_key" ||
 			!authCredentialEquals(selection.credential, current.credential) ||
+			this.#deps.blocks.isHeld(provider, current.index, modelId) ||
 			(filter && !filter(current.credential))
 		)
 			return false;
@@ -475,7 +480,9 @@ export class CredentialSelector {
 			.map((entry, index) => ({ credential: entry.credential, credentialId: entry.id, index }))
 			.filter(
 				(entry): entry is OAuthSelection =>
-					entry.credential.type === "oauth" && this.#deps.affinity.allows(provider, sessionId, entry.credential),
+					entry.credential.type === "oauth" &&
+					!this.#deps.blocks.isHeld(provider, entry.index, options?.modelId) &&
+					this.#deps.affinity.allows(provider, sessionId, entry.credential),
 			);
 		const strategy = this.#deps.strategies(provider);
 		const rankingContext: CredentialRankingContext = { modelId: options?.modelId };
@@ -663,7 +670,11 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		const credentials = stored.filter(
+			entry =>
+				!this.#deps.blocks.isHeld(provider, entry.index, options?.modelId) &&
+				this.#deps.affinity.allows(provider, sessionId, entry.credential),
+		);
 
 		if (credentials.length === 0) return undefined;
 		this.#deps.policies.validateUsageCapability(provider, this.#deps.usage.canFetchOAuthUsage(provider));
@@ -1128,13 +1139,10 @@ export class CredentialSelector {
 			allowFallback = true,
 		} = usageOptions;
 		if (!this.#syncOAuthSelectionForUse(provider, selection)) return undefined;
-		// A hold counts as a block, so the strict pass skips held accounts with
-		// every other block; the passes that try blocked accounts anyway (the
-		// last resort, by-id access) must still never hand out a held one.
 		if (
-			allowBlocked
-				? this.#deps.blocks.isHeld(provider, selection.index)
-				: this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope)
+			this.#deps.blocks.isHeld(provider, selection.index, options?.modelId) ||
+			(!allowBlocked &&
+				this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope))
 		) {
 			return undefined;
 		}
@@ -1240,6 +1248,7 @@ export class CredentialSelector {
 					}
 				}
 			}
+			if (this.#deps.blocks.isHeld(provider, selection.index, options?.modelId)) return undefined;
 			if (options?.recordAffinity !== false) {
 				const recorded = this.#deps.affinity.record(provider, sessionId, "oauth", selection.index);
 				if (sessionId && !recorded) return undefined;

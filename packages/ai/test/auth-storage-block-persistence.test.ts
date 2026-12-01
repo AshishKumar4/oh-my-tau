@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { CREDENTIAL_FAMILY_HOLD_PREFIX } from "@oh-my-pi/pi-ai/auth/types";
 import type { UsageLimit } from "@oh-my-pi/pi-ai/usage";
 import { removeWithRetries } from "../../utils/src/temp";
 
@@ -971,6 +972,42 @@ describe("AuthStorage credential block persistence", () => {
 			storage.blocks.deleteAll(row.id);
 			expect(storage.blocks.list([row.id])).toEqual([]);
 			expect(storage.credentials.generation).toBe(generationBeforeDelete + 1);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("never serves a Fable-held subscription or API key, even as a last resort after a quota reset", async () => {
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		const storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		try {
+			await storage.credentials.set(PROVIDER, [
+				oauthCredential("allowed"),
+				oauthCredential("held"),
+				{ type: "api_key", key: "paid-fallback", source: "login" },
+			]);
+			const rows = store.listAuthCredentials(PROVIDER);
+			const [allowed, held, paid] = rows;
+			if (!allowed || !held || !paid) throw new Error("Missing test credentials");
+			for (const row of [held, paid]) {
+				storage.blocks.upsert({
+					credentialId: row.id,
+					providerKey: `anthropic:${row.credential.type}`,
+					blockScope: CREDENTIAL_FAMILY_HOLD_PREFIX + "fable",
+					blockedUntilMs: FUTURE_BLOCK_MS,
+				});
+				storage.blocks.deleteAll(row.id);
+			}
+			const sessionId = "fable-only";
+			expect(storage.sessions.pin(PROVIDER, sessionId, held.id)).toBe(true);
+			for (const modelId of ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"]) {
+				expect(await storage.keys.get(PROVIDER, sessionId, { modelId })).toBe("access-allowed");
+			}
+			storage.holdCredential(PROVIDER, allowed.id);
+			expect(await storage.keys.get(PROVIDER, sessionId, { modelId: "claude-fable-5-2" })).toBeUndefined();
+			expect(await storage.keys.get(PROVIDER, sessionId, { modelId: "claude-opus-5-5" })).toBe("access-held");
+			storage.holdCredential(PROVIDER, held.id);
+			expect(await storage.keys.get(PROVIDER, sessionId, { modelId: "claude-sonnet-5-5" })).toBe("paid-fallback");
 		} finally {
 			storage.close();
 		}

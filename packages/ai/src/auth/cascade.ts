@@ -587,7 +587,7 @@ export class KeyCascade implements KeysApi {
 		const selection = await this.#deps.selector.selectApiKey(provider, sessionId, options, filter, strict);
 		if (!selection) return undefined;
 		let apiKey = await this.#deps.overrides.resolve(selection.credential.key);
-		if (!this.#deps.selector.syncApiKeySelection(provider, selection, filter)) apiKey = undefined;
+		if (!this.#deps.selector.syncApiKeySelection(provider, selection, filter, options?.modelId)) apiKey = undefined;
 		if (apiKey !== undefined && options?.recordAffinity !== false) {
 			const recorded = this.#deps.affinity.record(provider, sessionId, "api_key", selection.index);
 			if (sessionId && !recorded) apiKey = undefined;
