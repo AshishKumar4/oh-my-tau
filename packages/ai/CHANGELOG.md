@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Codex (ChatGPT) turns retry once as a full replay without earlier encrypted reasoning when the server refuses a blob another account minted (after a credential rotation), and later turns no longer replay the refused blobs
+- Codex (ChatGPT) turns retry without earlier encrypted reasoning when the server refuses a blob another account minted (after a credential rotation): first without other accounts' reasoning, keeping the serving account's own, then without any. Later turns omit the refused blobs from every input source, signature-only turns and fork prefixes included
 - Antigravity CLI treats agy's third-party quota notice (`⚠ Third-party quota reached. …`) that ends a turn as a rate limit and switches accounts, like the individual-quota and coded notices; other final warnings stay reply text
 - Antigravity CLI moves to another signed-in account when agy rejects a model the current account's tier does not list (`Unknown model ID`), blocking only that model on the account
 - OpenAI Responses turns retry once without earlier encrypted reasoning when a gateway in front of Bedrock refuses it as created for a different account or provider
