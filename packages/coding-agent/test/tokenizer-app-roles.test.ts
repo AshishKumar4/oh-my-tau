@@ -98,9 +98,10 @@ describe("countMessage app roles", () => {
 		);
 	});
 
-	// A custom message stored without content (an older or hand-edited session) is in no request,
-	// so the context it reopens to counts nothing for it.
-	test("counts nothing for a stored custom message no request carries", async () => {
+	// Storage contract, not a tokenizer one: a custom message stored without content (an older or
+	// hand-edited session) is dropped when the session is reopened (`customMessageEntryMessage`), so
+	// it never reaches the tokenizer and the reopened context counts nothing for it.
+	test("storage: a reopened session drops a stored custom message without content", async () => {
 		const dir = TempDir.createSync("@pi-tokenizer-app-roles-");
 		try {
 			const stored = SessionManager.create(dir.path(), dir.path());
