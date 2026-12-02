@@ -68,12 +68,16 @@ const CHECK_IN_PROMPT =
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
 // agy streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
 const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
-// Quota wording in an agy retry or final warning: "RESOURCE_EXHAUSTED (code 429): …", "Individual quota reached.",
-// "Third-party quota reached. Please switch to Gemini models …".
-const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/;
+const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
+// The official heads of agy's final quota warning; any other final warning is ordinary text.
+const TERMINAL_QUOTA_HEADS = [
+	"RESOURCE_EXHAUSTED (code 429): ",
+	"Individual quota reached.",
+	"Third-party quota reached.",
+];
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -877,8 +881,7 @@ export class AgyHost implements ProviderSessionState {
 
 	/**
 	 * ACP may split quota notices across chunks. An exhausted account can also
-	 * send a final warning before end_turn, without a retry notice, so a trailing
-	 * warning line is withheld until the turn continues past it or ends on it.
+	 * send a final warning before end_turn, without a retry notice.
 	 */
 	#stream(kind: "text" | "thinking", chunk: string, writer: StepWriter | undefined): void {
 		if (this.#held?.kind !== kind) this.#releaseHeld(writer);
@@ -892,7 +895,12 @@ export class AgyHost implements ProviderSessionState {
 		if (kind === "text") {
 			const nonblank = text.trimEnd();
 			const start = nonblank.lastIndexOf("\n") + 1;
-			if (!nonblank || terminalNoticeDetail(nonblank.slice(start)) !== undefined) {
+			const detail = terminalNoticeDetail(nonblank.slice(start));
+			if (
+				!nonblank ||
+				(detail !== undefined &&
+					TERMINAL_QUOTA_HEADS.some(head => head.startsWith(detail) || detail.startsWith(head)))
+			) {
 				const prefix = text.slice(0, start);
 				const hasContent = prefix.trim().length > 0;
 				if (hasContent) emit(writer, kind, prefix);
@@ -949,7 +957,7 @@ export class AgyHost implements ProviderSessionState {
 		const writer = step.writer;
 		if (response.stopReason === "end_turn" && this.#held?.kind === "text") {
 			const detail = terminalNoticeDetail(this.#held.text);
-			if (detail !== undefined && QUOTA_EXHAUSTED.test(detail)) {
+			if (detail !== undefined && TERMINAL_QUOTA_HEADS.some(head => detail.startsWith(head))) {
 				this.#rateLimited(detail);
 				return;
 			}

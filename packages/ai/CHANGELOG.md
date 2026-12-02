@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Antigravity CLI treats any final `⚠ … quota reached` warning that ends a turn (such as agy's third-party quota notice) as a rate limit and switches accounts, not just the individual-quota and coded forms
+- Antigravity CLI treats agy's third-party quota notice (`⚠ Third-party quota reached. …`) that ends a turn as a rate limit and switches accounts, like the individual-quota and coded notices; other final warnings stay reply text
 - Antigravity CLI moves to another signed-in account when agy rejects a model the current account's tier does not list (`Unknown model ID`), blocking only that model on the account
 - OpenAI Responses turns retry once without earlier encrypted reasoning when a gateway in front of Bedrock refuses it as created for a different account or provider
 - Anthropic sessions no longer rewrite their whole prompt cache when a turn of many tool calls follows a pause longer than the message-thread window (~4.5 min); agent-end advisors hit this on nearly every long turn

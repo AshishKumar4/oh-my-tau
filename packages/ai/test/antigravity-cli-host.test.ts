@@ -1328,6 +1328,23 @@ describe("AgyHost quota retry notices", () => {
 		expect(run.writer.output.content).toEqual([{ type: "text", text: chunks.join("") }]);
 	});
 
+	// A final warning is a quota notice only in agy's own words; one quoting a 429 is a reply, and
+	// a false 429 would park a healthy account.
+	it.each([
+		"⚠ The log shows code 429 from yesterday.",
+		"⚠ The README says the quota reached its cap last week.",
+		"⚠ RESOURCE_EXHAUSTED errors are retried by the client.",
+	])("completes a turn that ends on an ordinary warning: %s", async warning => {
+		const state = await fixture();
+		const run = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text(`Done.\n${warning}`);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(run.writer.output.content).toEqual([{ type: "text", text: `Done.\n${warning}` }]);
+	});
+
 	it("cancels a silent 429 retry reported only in agy's native log", async () => {
 		const state = await fixture();
 		const run = step(state.host, [user("hello")]);
