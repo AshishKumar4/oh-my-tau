@@ -9,6 +9,7 @@
 ### Fixed
 
 - After a model switch, transcript sizing and compaction preparation count the context in the new model's tokenizer until it reports its own usage, instead of reading the previous model's figure in its units
+- Fixed the next compaction dropping turns the model still saw when an earlier compaction kept turns from before `/clear` ([#20993](https://github.com/can1357/oh-my-pi/pull/20993) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.22.1] - 2026-11-17
 
