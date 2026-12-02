@@ -3090,13 +3090,17 @@ export class SessionMaintenance {
 			return this.#decisionContextTokens(breakdown.usedTokens, () => this.#estimateStoredContextTokens(messages));
 		}
 		if (model !== undefined && isAgentClient(model)) return 0;
-		// No report anchors the context: charge the chat-template framing each message carries on the
-		// wire. Not the tokenizer-error margin: that guards output fitting, and the trigger's own reserve
-		// already decides when to compact (see `conservativeLocalTokens`).
-		return (
-			this.#estimateStoredContextTokens(messages) +
-			(this.#host.messages().length + messages.length) * MESSAGE_FRAMING_TOKENS
-		);
+		// No report anchors the context: the reader-aware local count (it charges the reasoning this
+		// model replays), floored as above, plus the chat-template framing of each message the
+		// request sends. Not the tokenizer-error margin: that guards output fitting, and the
+		// trigger's own reserve already decides when to compact (see `conservativeLocalTokens`).
+		const local = Math.max(breakdown?.usedTokens ?? 0, this.#estimateStoredContextTokens(messages));
+		return local + this.#sentMessageCount([...this.#host.messages(), ...messages]) * MESSAGE_FRAMING_TOKENS;
+	}
+
+	/** How many messages a request built from `messages` sends: records excluded from context (`!!`, `$$`) send none. */
+	#sentMessageCount(messages: AgentMessage[]): number {
+		return this.#host.convertToLlmForSideRequest(messages).length;
 	}
 
 	/**
@@ -4966,7 +4970,7 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			return conservativeLocalTokens(
 				nonMessageTokens() + tokenizer.countMessages(sentMessages, countOptions),
-				sentMessages.length,
+				this.#sentMessageCount(sentMessages),
 			);
 		}
 		const sentMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
@@ -4978,7 +4982,7 @@ export class SessionMaintenance {
 		);
 		// No report of `model`'s own anchors the context: size the local count as a request.
 		if (!breakdown?.anchored) {
-			const sentCount = sentMessages.length - (activeExcludedMessage ? 1 : 0);
+			const sentCount = this.#sentMessageCount(sentMessages) - (activeExcludedMessage ? 1 : 0);
 			return Math.max(figureTokens, conservativeLocalTokens(storedTokens(), sentCount));
 		}
 		// Provider usage carries the reasoning the active model's request replayed,
