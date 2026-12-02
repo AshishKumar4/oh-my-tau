@@ -23,8 +23,7 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import { RpcInputDispatcher, RpcUserInputGate, setRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type { RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { selectRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -671,50 +670,9 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(session.getContextUsage()?.tokens).toBeLessThanOrEqual(band);
 	});
 
-	/** RPC input over `session` as the mode wires it: the user-input gate, `set_model`, `abort` and `abort_retry`. */
-	function rpcFor(session: AgentSession) {
-		const gate = new RpcUserInputGate();
-		const outputs: unknown[] = [];
-		const dispatcher = new RpcInputDispatcher({
-			deps: {
-				handleCommand: async (command): Promise<RpcResponse> => {
-					if (command.type === "set_model") {
-						const signal = gate.interruptSignal(command);
-						const model = await setRpcModel(session, command.provider, command.modelId, signal);
-						if (!model) throw new Error(`Model not found: ${command.provider}/${command.modelId}`);
-						return { id: command.id, type: "response", command: "set_model", success: true, data: model };
-					}
-					if (command.type === "abort") {
-						await session.abort();
-						return { id: command.id, type: "response", command: "abort", success: true };
-					}
-					return { id: command.id, type: "response", command: "abort_retry", success: true };
-				},
-				output: frame => {
-					outputs.push(frame);
-				},
-				errorResponse: (id, command, message) => ({
-					id,
-					type: "response",
-					command,
-					success: false,
-					error: message,
-				}),
-				pendingExtensionRequests: new Map(),
-				onHostToolResult: () => {},
-				onHostToolUpdate: () => {},
-				onHostUriResult: () => {},
-			},
-			acceptInput: command => gate.accept(command),
-		});
-		const drained = () =>
-			Promise.race([dispatcher.drain().then(() => "drained"), Bun.sleep(5_000).then(() => "stuck")]);
-		return { dispatcher, outputs, drained };
-	}
-
-	// RPC dispatches commands one at a time; an abort must not wait behind a model switch for the
-	// compaction it means to cancel.
-	it("lets an RPC abort cancel a set_model still compacting, keeping later commands in order", async () => {
+	// RPC model changes switch directly: the target's own maintenance handles the context, as
+	// before compact-first switching existed.
+	it("switches an RPC set_model directly, with no compact-first pass", async () => {
 		const sessionManager = SessionManager.inMemory();
 		seedRemoteCompaction(sessionManager, 160);
 		// Claude's own compaction point sits below the history behind the native compaction.
@@ -726,73 +684,14 @@ describe("switch after an OpenAI remote compaction", () => {
 				"compaction.modelThresholds": { [`${claude.provider}/${claude.id}`]: "f8000" },
 			}),
 		);
-		const started = Promise.withResolvers<void>();
-		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation((_context, _model, options) => {
-			started.resolve();
-			// Settles only when the pass is cancelled.
-			return new Promise((_resolve, reject) => {
-				options.streamOptions?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-					once: true,
-				});
-			});
-		});
-		const rpc = rpcFor(session);
-
-		rpc.dispatcher.dispatch({ id: "switch", type: "set_model", provider: claude.provider, modelId: claude.id });
-		await started.promise;
-		rpc.dispatcher.dispatch({ id: "stop", type: "abort" });
-		rpc.dispatcher.dispatch({ id: "after", type: "abort_retry" });
-
-		expect(await rpc.drained()).toBe("drained");
-		expect(rpc.outputs).toMatchObject([
-			{ id: "switch", success: false, error: expect.stringContaining("cancelled") },
-			{ id: "stop", success: true },
-			{ id: "after", success: true },
-		]);
-		expect(session.model?.provider).toBe("openai");
-	});
-
-	// An abort accepted after a set_model stops it wherever it is: still queued, or still finding the
-	// model, not only once it compacts.
-	it.each(["pipelined", "during discovery"] as const)("lets an RPC abort %s keep the current model", async when => {
-		const sessionManager = SessionManager.inMemory();
-		seedRemoteCompaction(sessionManager, 160);
-		const { session } = startSession(
-			sessionManager,
-			gpt,
-			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
-		);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
-		const mini = bundled("openai", "gpt-5.4-mini");
-		const discovery = Promise.withResolvers<void>();
-		const discovering = Promise.withResolvers<void>();
-		if (when === "during discovery") {
-			// The model is listed only once background discovery finishes.
-			const available = session.getAvailableModels.bind(session);
-			let discovered = false;
-			vi.spyOn(session, "getAvailableModels").mockImplementation(() =>
-				discovered ? available() : available().filter(model => model.id !== mini.id),
-			);
-			vi.spyOn(session.modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
-				discovering.resolve();
-				await discovery.promise;
-				discovered = true;
-			});
-		}
-		const rpc = rpcFor(session);
+		const summarySpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("no summary expected"));
 
-		rpc.dispatcher.dispatch({ id: "switch", type: "set_model", provider: mini.provider, modelId: mini.id });
-		if (when === "during discovery") await discovering.promise;
-		rpc.dispatcher.dispatch({ id: "stop", type: "abort" });
-		discovery.resolve();
+		await selectRpcModel(session, claude);
 
-		expect(await rpc.drained()).toBe("drained");
-		expect(rpc.outputs).toMatchObject([
-			{ id: "switch", success: false, error: expect.stringContaining("cancelled") },
-			{ id: "stop", success: true },
-		]);
-		expect(session.model?.id).toBe(gpt.id);
+		expect(session.model?.id).toBe(claude.id);
 		expect(handoffSpy).not.toHaveBeenCalled();
+		expect(summarySpy).not.toHaveBeenCalled();
 	});
 
 	// Native lanes run before a configured endpoint, so an endpoint does not make the remote method portable.

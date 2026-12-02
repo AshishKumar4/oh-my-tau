@@ -274,13 +274,23 @@ describe("user model switches run the session's one switch", () => {
 	});
 
 	it.each<[string, (session: AgentSession) => Promise<unknown>]>([
-		["RPC set_model", session => selectRpcModel(session, opus)],
 		["the session's role cycle (RPC thread clients)", session => session.cycleRoleModels(["default", "smol"])],
-		["the session's model cycle (RPC cycle_model)", session => session.cycleModel()],
+		["the session's model cycle", session => session.cycleModel()],
 	])("%s compacts first, then switches", async (_path, run) => {
 		const { session, passes } = await start();
 		await run(session);
 		expect(passes).toEqual(compactedFirst);
+		expect(session.model?.id).toBe(opus.id);
+	});
+
+	// RPC model changes switch directly; the target's own maintenance handles the context.
+	it.each<[string, (session: AgentSession) => Promise<unknown>]>([
+		["RPC set_model", session => selectRpcModel(session, opus)],
+		["RPC cycle_model", session => session.cycleModel("forward", { compact: false })],
+	])("%s switches with no compact-first pass", async (_path, run) => {
+		const { session, passes } = await start();
+		await run(session);
+		expect(passes).toEqual([]);
 		expect(session.model?.id).toBe(opus.id);
 	});
 

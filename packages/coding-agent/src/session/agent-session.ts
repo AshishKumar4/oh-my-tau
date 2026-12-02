@@ -13113,23 +13113,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Cycles the scoped model set, or all available models when no scope exists, through the
-	 * session's model switch ({@link selectModel}); a switch that keeps the current model throws.
+	 * session's model switch ({@link selectModel}, `compact` as there); a switch that keeps the
+	 * current model throws.
 	 */
 	async cycleModel(
 		direction: "forward" | "backward" = "forward",
-		options?: { signal?: AbortSignal },
+		options?: { compact?: false },
 	): Promise<ModelCycleResult | undefined> {
 		let target: Model | undefined;
-		const run = await this.#switchModel(
-			async () => {
-				// Resolved at its turn, from the model the previous switch left.
-				const step = await this.#models.nextCycleModel(direction);
-				target = step?.model;
-				return step && { model: step.model, apply: () => this.#models.applyCycleModel(step) };
-			},
-			undefined,
-			options?.signal,
-		);
+		const run = await this.#switchModel(async () => {
+			// Resolved at its turn, from the model the previous switch left.
+			const step = await this.#models.nextCycleModel(direction);
+			target = step?.model;
+			return step && { model: step.model, apply: () => this.#models.applyCycleModel(step) };
+		}, options?.compact);
 		if (run.kept) throw keptSwitchError(target, run.kept);
 		return run.value;
 	}
@@ -15794,19 +15791,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * current model, and so does a failed one the target's window needed or one that leaves the
 	 * target still unable to hold the context; any other failed pass still switches and the target
 	 * compacts that history itself. Selections run one at a time, and a later one supersedes an
-	 * earlier one that has not applied yet. `signal` is the host's interrupt (an RPC `abort`
-	 * accepted after the request): from lookup to commit it keeps the current model, cancelling
-	 * the compact-first pass if one runs.
+	 * earlier one that has not applied yet. `compact: false` switches directly, in turn, and leaves
+	 * the context to the target's own maintenance (RPC model changes).
 	 */
-	async selectModel(
-		selection: ModelSelection,
-		compact?: ModelSwitchCompactor,
-		options?: { signal?: AbortSignal },
-	): Promise<ModelSelectionResult> {
+	async selectModel(selection: ModelSelection, compact?: ModelSwitchCompactor | false): Promise<ModelSelectionResult> {
 		const run = await this.#switchModel(
 			() => ({ model: selectedModel(selection), apply: () => this.#applyModelSelection(selection) }),
 			compact,
-			options?.signal,
 		);
 		if (run.kept) return run.kept;
 		return run.compactionError === undefined
@@ -15840,12 +15831,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#switchModel<T>(
 		plan: () => ModelSwitchPlan<T> | undefined | Promise<ModelSwitchPlan<T> | undefined>,
-		compact?: ModelSwitchCompactor,
-		signal?: AbortSignal,
+		compact?: ModelSwitchCompactor | false,
 	): Promise<ModelSwitchRun<T | undefined>> {
 		const generation = ++this.#modelSwitchGeneration;
 		this.#modelSwitchSupersede?.abort();
-		const run = this.#modelSwitchTail.then(() => this.#runModelSwitch(plan, compact, generation, signal));
+		const run = this.#modelSwitchTail.then(() => this.#runModelSwitch(plan, compact, generation));
 		this.#modelSwitchTail = run.then(
 			() => undefined,
 			() => undefined,
@@ -15855,15 +15845,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #runModelSwitch<T>(
 		plan: () => ModelSwitchPlan<T> | undefined | Promise<ModelSwitchPlan<T> | undefined>,
-		compact: ModelSwitchCompactor | undefined,
+		compact: ModelSwitchCompactor | false | undefined,
 		generation: number,
-		signal: AbortSignal | undefined,
 	): Promise<ModelSwitchRun<T | undefined>> {
 		const current = () => generation === this.#modelSwitchGeneration;
 		const supersededRun: ModelSwitchRun<T> = { kept: { switched: false, reason: "superseded" } };
-		const interruptedRun: ModelSwitchRun<T> = { kept: { switched: false, reason: "cancelled", interrupted: true } };
 		if (!current()) return supersededRun;
-		if (signal?.aborted) return interruptedRun;
 		const superseded = new AbortController();
 		this.#modelSwitchSupersede = superseded;
 		try {
@@ -15871,13 +15858,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!target) return { value: undefined };
 			if (!current()) return supersededRun;
 			const { model, apply } = target;
-			const compaction = this.#maintenance.switchCompaction(model);
+			const compaction = compact === false ? undefined : this.#maintenance.switchCompaction(model);
 			if (!compaction) return { value: await apply() };
 			let settled: Promise<ModelSwitchRun<T>> | undefined;
 			const settle = (outcome: CompactionOutcome): Promise<ModelSwitchRun<T>> => {
 				settled ??= (async (): Promise<ModelSwitchRun<T>> => {
 					if (!current()) return supersededRun;
-					if (signal?.aborted) return interruptedRun;
 					if (outcome === "cancelled") return { kept: { switched: false, reason: "cancelled" } };
 					if (compaction === "required") {
 						if (outcome === "failed") return { kept: { switched: false, reason: "compaction-failed" } };
@@ -15891,7 +15877,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			let error: unknown;
 			const runPass: ModelSwitchCompactor =
-				compact ??
+				compact ||
 				(async (readerModel, beforeRelease) => {
 					try {
 						await this.compact(undefined, { readerModel, beforeRelease });
@@ -15902,10 +15888,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						return cause instanceof CompactionCancelledError ? "cancelled" : "failed";
 					}
 				});
-			// The host's interrupt, or a later selection, cancels this switch's own pass.
-			const stopPass = () => this.abortCompaction(USER_INTERRUPT_LABEL);
+			// A later selection cancels this switch's own pass.
 			const stopSuperseded = () => this.abortCompaction(MODEL_SWITCH_SUPERSEDED);
-			signal?.addEventListener("abort", stopPass, { once: true });
 			superseded.signal.addEventListener("abort", stopSuperseded, { once: true });
 			let outcome: CompactionOutcome;
 			try {
@@ -15913,7 +15897,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					await settle(passOutcome);
 				});
 			} finally {
-				signal?.removeEventListener("abort", stopPass);
 				superseded.signal.removeEventListener("abort", stopSuperseded);
 			}
 			const run = await settle(outcome);

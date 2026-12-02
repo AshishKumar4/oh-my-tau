@@ -398,11 +398,6 @@ function isRpcExtensionUIResponse(value: unknown): value is RpcExtensionUIRespon
 	return value.type === "extension_ui_response" && typeof value.id === "string";
 }
 
-/** Whether `command` aborts the session's current operation. */
-function isRpcAbortCommand(command: RpcCommand): boolean {
-	return command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
-}
-
 /** Dispatch side-channel frames that must overtake the serialized command queue. */
 export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps): boolean {
 	if (isRpcExtensionUIResponse(parsed)) {
@@ -538,29 +533,17 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
  * input accepted before it immediately. A session change invalidates input accepted
  * before the change frame, and only once the change succeeds: a vetoed change keeps
  * that input, and input pipelined after the change still runs in the new session.
- * A model change (`set_model`, `cycle_model`) carries an interrupt signal from acceptance
- * instead: an abort accepted after it aborts the signal, which the session's model switch
- * honours through lookup, its queue, its compact-first pass and the commit.
  */
 export class RpcUserInputGate {
 	#tail: Promise<void> = Promise.resolve();
 	#sequence = 0;
 	#validFrom = 0;
 	#acceptedAt = new WeakMap<object, number>();
-	#interrupt = new AbortController();
-	#interruptSignals = new WeakMap<object, AbortSignal>();
 
 	/** Call from {@link RpcInputDispatcher.dispatch} before the handler is queued. */
 	accept(command: RpcCommand): void {
-		const isAbort = isRpcAbortCommand(command);
-		if (isAbort) {
-			this.#interrupt.abort(USER_INTERRUPT_LABEL);
-			this.#interrupt = new AbortController();
-		}
-		if (command.type === "set_model" || command.type === "cycle_model") {
-			this.#interruptSignals.set(command, this.#interrupt.signal);
-			return;
-		}
+		const isAbort =
+			command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
 		if (
 			!isAbort &&
 			!Object.hasOwn(USER_INPUT_TYPES, command.type) &&
@@ -571,11 +554,6 @@ export class RpcUserInputGate {
 		const sequence = ++this.#sequence;
 		this.#acceptedAt.set(command, sequence);
 		if (isAbort) this.#validFrom = sequence;
-	}
-
-	/** Aborts once an abort frame is accepted after the model change `command`. */
-	interruptSignal(command: RpcCommand): AbortSignal | undefined {
-		return this.#interruptSignals.get(command);
 	}
 
 	/** A session change succeeded: invalidate input accepted before its frame. */
@@ -938,30 +916,11 @@ export async function handleRpcSessionChange(
 
 /**
  * RPC's model selection (`set_model`, `open_session`/`switch_session` with a model): the session's
- * one switch, which may compact first. A switch the session keeps is an error to the client.
+ * one switch, directly, with no compact-first pass; the target's own maintenance handles the
+ * context. A switch the session keeps (a later selection superseded it) is an error to the client.
  */
-export async function selectRpcModel(
-	session: Pick<AgentSession, "selectModel">,
-	model: Model,
-	signal?: AbortSignal,
-): Promise<void> {
-	requireSwitched(model, await session.selectModel({ kind: "model", model }, undefined, { signal }));
-}
-
-/**
- * `set_model`: find the model (waiting for model discovery when needed), then select it. `signal`
- * is the request's interrupt from acceptance ({@link RpcUserInputGate.interruptSignal}), so an
- * abort during discovery keeps the current model too. Undefined when no such model exists.
- */
-export async function setRpcModel(
-	session: RpcModelLookupSession & Pick<AgentSession, "selectModel">,
-	provider: string,
-	modelId: string,
-	signal?: AbortSignal,
-): Promise<Model | undefined> {
-	const model = await findRpcModel(session, provider, modelId);
-	if (model) await selectRpcModel(session, model, signal);
-	return model;
+export async function selectRpcModel(session: Pick<AgentSession, "selectModel">, model: Model): Promise<void> {
+	requireSwitched(model, await session.selectModel({ kind: "model", model }, false));
 }
 
 export type RpcOpenSessionSession = Pick<
@@ -2577,16 +2536,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "set_model": {
-				const signal = inputGate.interruptSignal(command);
-				const model = await setRpcModel(session, command.provider, command.modelId, signal);
+				const model = await findRpcModel(session, command.provider, command.modelId);
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
+				await selectRpcModel(session, model);
 				return success(id, "set_model", model);
 			}
 
 			case "cycle_model": {
-				const result = await session.cycleModel("forward", { signal: inputGate.interruptSignal(command) });
+				const result = await session.cycleModel("forward", { compact: false });
 				if (!result) {
 					return success(id, "cycle_model", null);
 				}
