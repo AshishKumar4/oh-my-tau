@@ -84,6 +84,7 @@ import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { typ
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
+import handoffDocumentFormat from "./prompts/handoff-document-format.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
 import {
@@ -625,7 +626,9 @@ const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt)
 
 const SHORT_SUMMARY_PROMPT = prompt.render(compactionShortSummaryPrompt);
 
-const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
+/** The document structure a handoff must follow; a document without its `## Goal` is rejected. */
+const HANDOFF_DOCUMENT_FORMAT = prompt.render(handoffDocumentFormat).trimEnd();
+const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt, { format: HANDOFF_DOCUMENT_FORMAT });
 
 export const AUTO_HANDOFF_THRESHOLD_FOCUS = prompt.render(autoHandoffThresholdFocusPrompt);
 
@@ -1140,8 +1143,9 @@ export interface HandoffOptions {
 
 /**
  * The handoff request's prompt. A `session.compacting` hook's `promptOverride` and `extraContext`
- * shape it as they shape a summary request: the override replaces the document prompt (focus
- * instructions still follow it), and the context precedes it.
+ * shape it as they shape a summary request: the override replaces the document prompt, and the
+ * context precedes it. The required document structure always follows, override or not, then
+ * any focus instructions: the session rejects a handoff without it.
  */
 export function renderHandoffPrompt(
 	customInstructions?: string,
@@ -1150,10 +1154,13 @@ export function renderHandoffPrompt(
 	const context = formatAdditionalContext(hook?.extraContext);
 	if (hook?.promptOverride) {
 		const focus = customInstructions ? `\n\nAdditional focus: ${customInstructions}` : "";
-		return `${context}${hook.promptOverride}${focus}`;
+		return `${context}${hook.promptOverride}\n\n${HANDOFF_DOCUMENT_FORMAT}${focus}`;
 	}
 	if (!customInstructions) return `${context}${HANDOFF_DOCUMENT_PROMPT}`;
-	return `${context}${prompt.render(handoffDocumentPrompt, { additionalFocus: customInstructions })}`;
+	return `${context}${prompt.render(handoffDocumentPrompt, {
+		format: HANDOFF_DOCUMENT_FORMAT,
+		additionalFocus: customInstructions,
+	})}`;
 }
 
 export interface HandoffFromContextOptions {

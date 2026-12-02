@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -165,8 +165,9 @@ describe("switch after an OpenAI remote compaction", () => {
 		model: Model,
 		settings: Settings,
 		extensionRunner?: ExtensionRunner,
+		handler: MockHandler = { content: ["ok"] },
 	): { session: AgentSession; mock: MockModel; requested: string[] } {
-		const mock = createMockModel({ handler: { content: ["ok"] } });
+		const mock = createMockModel({ handler });
 		const requested: string[] = [];
 		const agent = new Agent({
 			initialState: {
@@ -181,7 +182,15 @@ describe("switch after an OpenAI remote compaction", () => {
 				return mock.stream(requestModel, context, options);
 			},
 		});
-		const session = new AgentSession({ agent, sessionManager, settings, modelRegistry, extensionRunner });
+		// Side requests (a handoff) answer from the same mock: no provider is ever reached.
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry,
+			extensionRunner,
+			sideStreamFn: mock.stream,
+		});
 		sessions.push(session);
 		return { session, mock, requested };
 	}
@@ -528,6 +537,36 @@ describe("switch after an OpenAI remote compaction", () => {
 		const request = requestText(context);
 		expect(request).toContain("HOOK-PROMPT: write the handoff for the deploy");
 		expect(request).toContain("HOOK-FACT: staging is frozen");
+	});
+
+	// A hook's prompt replaces the handoff instructions but not the document structure the session
+	// requires; the handoff request carries both, so the model's document is accepted.
+	it("keeps the required handoff structure alongside a hook's prompt", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const runner = await runnerWith(sessionManager, pi => {
+			pi.on("session.compacting", async () => ({ prompt: "HOOK-PROMPT: write the handoff for the deploy" }));
+		});
+		// The model writes the structure the request asks for, and plain prose otherwise.
+		const handler: MockHandler = context => {
+			const request = requestText(context);
+			const asked = request.includes("HOOK-PROMPT") && request.includes("## Goal");
+			return { content: [asked ? `## Goal\n${HANDOFF_GOAL}\n\n## Next Steps\n1. Deploy` : "Deployed nothing yet."] };
+		};
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+			runner,
+			handler,
+		);
+		const summarizer = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("no summary expected"));
+
+		expect(await session.selectModel({ kind: "session", model: smallClaude })).toEqual({ switched: true });
+
+		expect(summarizer).not.toHaveBeenCalled();
+		expect(JSON.stringify(session.agent.state.messages)).toContain(HANDOFF_GOAL);
 	});
 
 	// One switch at a time: a later selection made while an earlier one waits on its pass wins at
