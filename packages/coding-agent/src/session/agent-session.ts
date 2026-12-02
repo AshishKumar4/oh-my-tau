@@ -467,7 +467,6 @@ import {
 	type ModelSelection,
 	type ModelSelectionResult,
 	type ModelSwitchCompactor,
-	requireSwitched,
 	selectedModel,
 } from "./model-switch";
 import {
@@ -1079,6 +1078,20 @@ function isEvalActivity(message: AgentMessage): boolean {
 		message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "eval")
 	);
 }
+
+/** A switch's target, resolved at its turn in the transaction, and how to apply it. */
+interface ModelSwitchPlan<T> {
+	model: Model;
+	apply: () => Promise<T>;
+}
+
+/** Why a switch onto `target` kept the current model, as an error for callers that throw. */
+function keptSwitchError(target: Model | undefined, kept: KeptModelSwitch): Error {
+	return new Error(target ? keptModelSwitchMessage(target, kept) : `Kept the current model (${kept.reason})`);
+}
+
+/** Cause of a compact-first pass cancelled because a later model selection replaced its switch. */
+const MODEL_SWITCH_SUPERSEDED = "Superseded by a later model selection";
 
 /** A queued switch's result: the applied value, or why the current model was kept. */
 type ModelSwitchRun<T> = { kept?: undefined; value: T; compactionError?: string } | { kept: KeptModelSwitch };
@@ -13106,15 +13119,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		direction: "forward" | "backward" = "forward",
 		options?: { signal?: AbortSignal },
 	): Promise<ModelCycleResult | undefined> {
-		const step = await this.#models.nextCycleModel(direction);
-		if (!step) return undefined;
+		let target: Model | undefined;
 		const run = await this.#switchModel(
-			step.model,
-			() => this.#models.applyCycleModel(step),
+			async () => {
+				// Resolved at its turn, from the model the previous switch left.
+				const step = await this.#models.nextCycleModel(direction);
+				target = step?.model;
+				return step && { model: step.model, apply: () => this.#models.applyCycleModel(step) };
+			},
 			undefined,
 			options?.signal,
 		);
-		if (run.kept) throw new Error(keptModelSwitchMessage(step.model, run.kept));
+		if (run.kept) throw keptSwitchError(target, run.kept);
 		return run.value;
 	}
 
@@ -13136,10 +13152,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		roleOrder: readonly string[],
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
-		const next = stepRoleModelCycle(this.#models.getRoleModelCycle(roleOrder), direction);
-		if (!next) return undefined;
-		requireSwitched(next.model, await this.selectModel({ kind: "role", entry: next }));
-		return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
+		let target: Model | undefined;
+		const run = await this.#switchModel(() => {
+			// Resolved at its turn, from the model the previous switch left.
+			const next = stepRoleModelCycle(this.#models.getRoleModelCycle(roleOrder), direction);
+			target = next?.model;
+			return (
+				next && {
+					model: next.model,
+					apply: async (): Promise<RoleModelCycleResult> => {
+						await this.applyRoleModel(next);
+						return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
+					},
+				}
+			);
+		});
+		if (run.kept) throw keptSwitchError(target, run.kept);
+		return run.value;
 	}
 
 	/** Lists available models after applying the configured enabled-model filter. */
@@ -15751,6 +15780,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#modelSwitchTail: Promise<void> = Promise.resolve();
 	/** Bumped by each selection; a switch whose generation is no longer current never applies. */
 	#modelSwitchGeneration = 0;
+	/** Aborted when a later selection supersedes the switch in flight. */
+	#modelSwitchSupersede: AbortController | undefined;
 
 	/**
 	 * Applies a user's model `selection` (`/switch`, `/model`, the model pickers and hub, role
@@ -15773,8 +15804,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: { signal?: AbortSignal },
 	): Promise<ModelSelectionResult> {
 		const run = await this.#switchModel(
-			selectedModel(selection),
-			() => this.#applyModelSelection(selection),
+			() => ({ model: selectedModel(selection), apply: () => this.#applyModelSelection(selection) }),
 			compact,
 			options?.signal,
 		);
@@ -15802,15 +15832,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Queues one switch onto `model` in this session's transaction; see {@link selectModel}. */
+	/**
+	 * Queues one switch in this session's transaction; see {@link selectModel}. `plan` resolves the
+	 * target and how to apply it when the switch's turn comes, against the model the previous
+	 * switch left (a cycle step steps from there); undefined when there is nothing to switch to.
+	 * A later switch supersedes this one until it applies, cancelling its pass if one runs.
+	 */
 	#switchModel<T>(
-		model: Model,
-		apply: () => Promise<T>,
+		plan: () => ModelSwitchPlan<T> | undefined | Promise<ModelSwitchPlan<T> | undefined>,
 		compact?: ModelSwitchCompactor,
 		signal?: AbortSignal,
-	): Promise<ModelSwitchRun<T>> {
+	): Promise<ModelSwitchRun<T | undefined>> {
 		const generation = ++this.#modelSwitchGeneration;
-		const run = this.#modelSwitchTail.then(() => this.#runModelSwitch(model, apply, compact, generation, signal));
+		this.#modelSwitchSupersede?.abort();
+		const run = this.#modelSwitchTail.then(() => this.#runModelSwitch(plan, compact, generation, signal));
 		this.#modelSwitchTail = run.then(
 			() => undefined,
 			() => undefined,
@@ -15819,64 +15854,77 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #runModelSwitch<T>(
-		model: Model,
-		apply: () => Promise<T>,
+		plan: () => ModelSwitchPlan<T> | undefined | Promise<ModelSwitchPlan<T> | undefined>,
 		compact: ModelSwitchCompactor | undefined,
 		generation: number,
 		signal: AbortSignal | undefined,
-	): Promise<ModelSwitchRun<T>> {
+	): Promise<ModelSwitchRun<T | undefined>> {
 		const current = () => generation === this.#modelSwitchGeneration;
+		const supersededRun: ModelSwitchRun<T> = { kept: { switched: false, reason: "superseded" } };
 		const interruptedRun: ModelSwitchRun<T> = { kept: { switched: false, reason: "cancelled", interrupted: true } };
-		if (!current()) return { kept: { switched: false, reason: "superseded" } };
+		if (!current()) return supersededRun;
 		if (signal?.aborted) return interruptedRun;
-		const compaction = this.#maintenance.switchCompaction(model);
-		if (!compaction) return { value: await apply() };
-		let settled: Promise<ModelSwitchRun<T>> | undefined;
-		const settle = (outcome: CompactionOutcome): Promise<ModelSwitchRun<T>> => {
-			settled ??= (async (): Promise<ModelSwitchRun<T>> => {
-				if (!current()) return { kept: { switched: false, reason: "superseded" } };
-				if (signal?.aborted) return interruptedRun;
-				if (outcome === "cancelled") return { kept: { switched: false, reason: "cancelled" } };
-				if (compaction === "required") {
-					if (outcome === "failed") return { kept: { switched: false, reason: "compaction-failed" } };
-					if (this.#maintenance.switchCompaction(model) === "required") {
-						return { kept: { switched: false, reason: "context-too-large" } };
-					}
-				}
-				return { value: await apply() };
-			})();
-			return settled;
-		};
-		let error: unknown;
-		const runPass: ModelSwitchCompactor =
-			compact ??
-			(async (readerModel, beforeRelease) => {
-				try {
-					await this.compact(undefined, { readerModel, beforeRelease });
-					return "ok";
-				} catch (cause) {
-					if (cause instanceof ManualCompactionNoOpError) return "ok";
-					error = cause;
-					return cause instanceof CompactionCancelledError ? "cancelled" : "failed";
-				}
-			});
-		// The host's interrupt cancels this switch's own pass.
-		const stopPass = () => this.abortCompaction(USER_INTERRUPT_LABEL);
-		signal?.addEventListener("abort", stopPass, { once: true });
-		let outcome: CompactionOutcome;
+		const superseded = new AbortController();
+		this.#modelSwitchSupersede = superseded;
 		try {
-			outcome = await runPass(model, async passOutcome => {
-				await settle(passOutcome);
-			});
+			const target = await plan();
+			if (!target) return { value: undefined };
+			if (!current()) return supersededRun;
+			const { model, apply } = target;
+			const compaction = this.#maintenance.switchCompaction(model);
+			if (!compaction) return { value: await apply() };
+			let settled: Promise<ModelSwitchRun<T>> | undefined;
+			const settle = (outcome: CompactionOutcome): Promise<ModelSwitchRun<T>> => {
+				settled ??= (async (): Promise<ModelSwitchRun<T>> => {
+					if (!current()) return supersededRun;
+					if (signal?.aborted) return interruptedRun;
+					if (outcome === "cancelled") return { kept: { switched: false, reason: "cancelled" } };
+					if (compaction === "required") {
+						if (outcome === "failed") return { kept: { switched: false, reason: "compaction-failed" } };
+						if (this.#maintenance.switchCompaction(model) === "required") {
+							return { kept: { switched: false, reason: "context-too-large" } };
+						}
+					}
+					return { value: await apply() };
+				})();
+				return settled;
+			};
+			let error: unknown;
+			const runPass: ModelSwitchCompactor =
+				compact ??
+				(async (readerModel, beforeRelease) => {
+					try {
+						await this.compact(undefined, { readerModel, beforeRelease });
+						return "ok";
+					} catch (cause) {
+						if (cause instanceof ManualCompactionNoOpError) return "ok";
+						error = cause;
+						return cause instanceof CompactionCancelledError ? "cancelled" : "failed";
+					}
+				});
+			// The host's interrupt, or a later selection, cancels this switch's own pass.
+			const stopPass = () => this.abortCompaction(USER_INTERRUPT_LABEL);
+			const stopSuperseded = () => this.abortCompaction(MODEL_SWITCH_SUPERSEDED);
+			signal?.addEventListener("abort", stopPass, { once: true });
+			superseded.signal.addEventListener("abort", stopSuperseded, { once: true });
+			let outcome: CompactionOutcome;
+			try {
+				outcome = await runPass(model, async passOutcome => {
+					await settle(passOutcome);
+				});
+			} finally {
+				signal?.removeEventListener("abort", stopPass);
+				superseded.signal.removeEventListener("abort", stopSuperseded);
+			}
+			const run = await settle(outcome);
+			if (error === undefined || run.kept?.reason === "superseded") return run;
+			const detail = error instanceof Error ? error.message : String(error);
+			if (!run.kept) return { ...run, compactionError: detail };
+			const interrupted = error instanceof CompactionCancelledError && error.cause === USER_INTERRUPT_LABEL;
+			return { kept: { ...run.kept, detail, ...(interrupted ? { interrupted } : {}) } };
 		} finally {
-			signal?.removeEventListener("abort", stopPass);
+			if (this.#modelSwitchSupersede === superseded) this.#modelSwitchSupersede = undefined;
 		}
-		const run = await settle(outcome);
-		if (error === undefined) return run;
-		const detail = error instanceof Error ? error.message : String(error);
-		if (!run.kept) return { ...run, compactionError: detail };
-		const interrupted = error instanceof CompactionCancelledError && error.cause === USER_INTERRUPT_LABEL;
-		return { kept: { ...run.kept, detail, ...(interrupted ? { interrupted } : {}) } };
 	}
 
 	/**

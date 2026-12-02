@@ -530,9 +530,9 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(request).toContain("HOOK-FACT: staging is frozen");
 	});
 
-	// One switch at a time: a later selection made while an earlier one waits on its pass wins, and
-	// the earlier one never overwrites it when its pass ends.
-	it("lets a later selection supersede one still compacting", async () => {
+	// One switch at a time: a later selection made while an earlier one waits on its pass wins at
+	// once. The earlier pass is cancelled rather than left to run on, and its switch never applies.
+	it("lets a later selection supersede one still compacting, cancelling its pass", async () => {
 		const sessionManager = SessionManager.inMemory();
 		seedRemoteCompaction(sessionManager, 160);
 		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
@@ -541,21 +541,56 @@ describe("switch after an OpenAI remote compaction", () => {
 			gpt,
 			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
 		);
-		const handoff = Promise.withResolvers<string>();
 		const started = Promise.withResolvers<void>();
-		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation((_context, _model, options) => {
 			started.resolve();
-			return handoff.promise;
+			// Settles only when the pass is cancelled.
+			return new Promise((_resolve, reject) => {
+				options.streamOptions?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+					once: true,
+				});
+			});
 		});
 		const mini = bundled("openai", "gpt-5.4-mini");
 
 		const first = session.selectModel({ kind: "session", model: smallClaude });
 		await started.promise;
 		const second = session.selectModel({ kind: "session", model: mini });
-		handoff.resolve(HANDOFF);
+		const settled = await Promise.race([Promise.all([first, second]), Bun.sleep(5_000).then(() => "stuck" as const)]);
 
-		expect(await first).toEqual({ switched: false, reason: "superseded" });
-		expect(await second).toEqual({ switched: true });
+		expect(settled).toEqual([{ switched: false, reason: "superseded" }, { switched: true }]);
+		expect(session.model?.id).toBe(mini.id);
+	});
+
+	// A cycle step is resolved at its turn: queued behind a switch that is applying, it steps from
+	// the model that switch lands on, not from the model current when it was asked.
+	it("resolves a model cycle step after the switch ahead of it lands", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		// Claude's own compaction point sits below the history behind the native compaction.
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({
+				"compaction.methodOrder": ["remote", "soft"],
+				"compaction.modelThresholds": { [`${claude.provider}/${claude.id}`]: "f8000" },
+			}),
+		);
+		const mini = bundled("openai", "gpt-5.4-mini");
+		session.setScopedModels([{ model: gpt }, { model: claude }, { model: mini }]);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
+		const refresh = session.modelRegistry.refreshSelectedModelMetadata.bind(session.modelRegistry);
+		let cycled: Promise<unknown> | undefined;
+		vi.spyOn(session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+			// Asked while the switch to Claude applies, which takes a while to land.
+			cycled ??= session.cycleModel();
+			await Bun.sleep(50);
+			return refresh(model);
+		});
+
+		expect(await session.selectModel({ kind: "session", model: claude })).toEqual({ switched: true });
+		await cycled;
+
 		expect(session.model?.id).toBe(mini.id);
 	});
 
