@@ -125,22 +125,26 @@ function toolFragments(tools: readonly Tool[]): string[] {
 	return fragments;
 }
 
-function withMargin(localTokens: number): number {
-	return localTokens + Math.ceil(localTokens / PROMPT_ESTIMATE_MARGIN_DIVISOR);
+/**
+ * A locally counted request of `localTokens` over `messageCount` messages, sized as a provider
+ * bills it: the tokenizer-error margin on the count plus each message's chat-template framing.
+ * Every decision that no provider report anchors (output fitting, compaction, a model switch)
+ * sizes a request this way.
+ */
+export function conservativeLocalTokens(localTokens: number, messageCount: number): number {
+	return localTokens + Math.ceil(localTokens / PROMPT_ESTIMATE_MARGIN_DIVISOR) + messageCount * MESSAGE_FRAMING_TOKENS;
 }
 
 /** Provider-anchored prompt size; falls back to a full local count when nothing anchors. */
 function countPromptTokens(context: Context, tokenizer: Tokenizer): number {
 	const { messages } = context;
 	const anchor = findRequestUsageAnchor(messages, tokenizer);
-	if (!anchor) {
-		return withMargin(countContextTokens(context, tokenizer)) + messages.length * MESSAGE_FRAMING_TOKENS;
-	}
+	if (!anchor) return conservativeLocalTokens(countContextTokens(context, tokenizer), messages.length);
 	let tail = 0;
 	for (let index = anchor.index + 1; index < messages.length; index++) {
 		tail += tokenizer.countMessage(messages[index]);
 	}
-	return anchor.tokens + withMargin(tail) + (messages.length - anchor.index - 1) * MESSAGE_FRAMING_TOKENS;
+	return anchor.tokens + conservativeLocalTokens(tail, messages.length - anchor.index - 1);
 }
 
 function countContextTokens(context: Context, tokenizer: Tokenizer): number {

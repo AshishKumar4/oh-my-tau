@@ -8,6 +8,8 @@ import {
 	type MessageCountOptions,
 	resolveTelemetry,
 	type StreamFn,
+	conservativeLocalTokens,
+	MESSAGE_FRAMING_TOKENS,
 	type ThinkingLevel,
 	Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
@@ -3065,7 +3067,13 @@ export class SessionMaintenance {
 			return this.#decisionContextTokens(breakdown.usedTokens, () => this.#estimateStoredContextTokens(messages));
 		}
 		if (model !== undefined && isAgentClient(model)) return 0;
-		return this.#estimateStoredContextTokens(messages);
+		// No report anchors the context: charge the chat-template framing each message carries on the
+		// wire. Not the tokenizer-error margin: that guards output fitting, and the trigger's own reserve
+		// already decides when to compact (see `conservativeLocalTokens`).
+		return (
+			this.#estimateStoredContextTokens(messages) +
+			(this.#host.messages().length + messages.length) * MESSAGE_FRAMING_TOKENS
+		);
 	}
 
 	/**
@@ -4930,12 +4938,23 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
-			return nonMessageTokens() + tokenizer.countMessages(sentMessages, countOptions);
+			return conservativeLocalTokens(
+				nonMessageTokens() + tokenizer.countMessages(sentMessages, countOptions),
+				sentMessages.length,
+			);
 		}
 		const sentMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
 		const storedTokens = () =>
 			Math.max(0, nonMessageTokens() + tokenizer.countMessages(sentMessages, countOptions) - storedExcludedTokens);
-		if (!breakdown?.anchored) return storedTokens();
+		const figureTokens = Math.max(
+			0,
+			(this.#host.getContextUsage({ contextWindow, reader })?.tokens ?? 0) - figureExcludedTokens,
+		);
+		// No report of `model`'s own anchors the context: size the local count as a request.
+		if (!breakdown?.anchored) {
+			const sentCount = sentMessages.length - (activeExcludedMessage ? 1 : 0);
+			return Math.max(figureTokens, conservativeLocalTokens(storedTokens(), sentCount));
+		}
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
 		// reasoning. Usage leaves out the anchor turn's own output, so this may
@@ -4946,11 +4965,7 @@ export class SessionMaintenance {
 			replayedReasoningShift =
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
-		return this.#decisionContextTokens(
-			Math.max(0, breakdown.usedTokens - figureExcludedTokens + replayedReasoningShift),
-			storedTokens,
-			model,
-		);
+		return this.#decisionContextTokens(Math.max(0, figureTokens + replayedReasoningShift), storedTokens, model);
 	}
 
 	/** A tokenizer counting what `model` would be sent: the session's own when it counts alike. */

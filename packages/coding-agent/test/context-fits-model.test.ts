@@ -346,4 +346,17 @@ describe("SessionMaintenance.switchCompaction", () => {
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("preferred");
 	});
+	// Contract: with no report of the target's own, its context is sized as a request is billed —
+	// the local count's margin plus per-message framing — so many short messages do not read as fit.
+	it("sizes an unanchored context with per-message framing", () => {
+		const short: AgentMessage[] = Array.from({ length: 2_000 }, (_, i) => ({
+			role: "user",
+			content: "ok",
+			timestamp: i,
+		}));
+		const roomy = { ...target, contextWindow: 20_000 };
+		// Content alone is ~2,000 tokens; 2,000 messages carry ~32,000 of framing.
+		expect(maintenance(short).switchCompaction(roomy)).toBe("required");
+		expect(maintenance(short.slice(0, 200)).switchCompaction(roomy)).toBeUndefined();
+	});
 });
