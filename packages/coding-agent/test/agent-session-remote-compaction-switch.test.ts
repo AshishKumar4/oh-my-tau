@@ -17,7 +17,9 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { RpcInputDispatcher, selectRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
@@ -25,6 +27,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __resetDirsFromEnvForTests, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -159,6 +162,13 @@ describe("switch after an OpenAI remote compaction", () => {
 		const session = new AgentSession({ agent, sessionManager, settings, modelRegistry, extensionRunner });
 		sessions.push(session);
 		return { session, mock, requested };
+	}
+
+	/** An extension runner whose only extension is `factory`. */
+	async function runnerWith(sessionManager: SessionManager, factory: ExtensionFactory): Promise<ExtensionRunner> {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(factory, tempDir, new EventBus(), runtime, "switch-hooks");
+		return new ExtensionRunner([extension], runtime, tempDir, sessionManager, modelRegistry);
 	}
 
 	/** A selector controller whose `/compact` runs the session's real compaction, with its outcomes. */
@@ -337,6 +347,37 @@ describe("switch after an OpenAI remote compaction", () => {
 			expect(requested).toEqual([smallClaude.id]);
 		},
 	);
+
+	// A `session_before_compact` rewrite that leaves the current model inside its band can still
+	// leave the target reading all the history behind the native compaction.
+	it("hands off after a hook rewrite unless the rewrite already fits the target", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const runner = await runnerWith(sessionManager, pi => {
+			pi.on("session_before_compact", async event => {
+				const reply = event.branchEntries.findLast(
+					entry => entry.type === "message" && entry.message.role === "assistant",
+				);
+				if (reply?.type !== "message" || reply.message.role !== "assistant") return undefined;
+				const shortened = { ...reply.message, content: [{ type: "text" as const, text: "Shortened." }] };
+				return { rewrite: [{ entryId: reply.id, message: shortened }] };
+			});
+		});
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+			runner,
+		);
+		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
+
+		await session.selectModel({ kind: "session", model: smallClaude });
+
+		expect(handoffSpy).toHaveBeenCalledTimes(1);
+		expect(session.model?.provider).toBe("anthropic");
+		expect(countFacts(JSON.stringify(session.agent.state.messages))).toBeLessThan(160);
+	});
 
 	// One switch at a time: a later selection made while an earlier one waits on its pass wins, and
 	// the earlier one never overwrites it when its pass ends.

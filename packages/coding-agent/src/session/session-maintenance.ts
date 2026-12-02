@@ -1600,7 +1600,7 @@ export class SessionMaintenance {
 					// rewritten branch, again exactly as an automatic pass escalates.
 					// The rewrite is durable, so the pass has committed either way.
 					markCommitted();
-					if (this.#compactionCreatedHeadroom()) return undefined;
+					if (this.#compactionCreatedHeadroom(readerModel)) return undefined;
 					pathEntries = this.#host.sessionManager.getBranch();
 					preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 					if (!preparation) return undefined;
@@ -4771,7 +4771,18 @@ export class SessionMaintenance {
 	 * When the model/window is unknown we cannot evaluate the band, so we
 	 * optimistically allow the continuation (preserving prior behavior).
 	 */
-	#compactionCreatedHeadroom(): boolean {
+	#compactionCreatedHeadroom(reader?: Model): boolean {
+		if (reader) {
+			// A switch target reads its own rebuilt request, against its own band.
+			const model = this.#host.modelRegistry.fitContextWindow(reader, this.#host.settings);
+			const readerWindow = model.contextWindow ?? 0;
+			if (readerWindow <= 0) return true;
+			const readerThreshold = resolveThresholdTokens(
+				readerWindow,
+				resolveModelCompactionSettings(this.#host.settings, model),
+			);
+			return this.#contextTokensAs(model) <= Math.floor(readerThreshold * COMPACTION_RECOVERY_BAND);
+		}
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
