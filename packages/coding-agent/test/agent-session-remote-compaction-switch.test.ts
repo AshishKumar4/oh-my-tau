@@ -367,6 +367,35 @@ describe("switch after an OpenAI remote compaction", () => {
 		},
 	);
 
+	// The switch applies the model inside the pass's admission barrier: a steer that arrives while
+	// the setter resolves the target's metadata waits for the one drain after it, on the new model.
+	it("sends a steer that arrives while the switch applies the model to the new model", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const { session, requested } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+		);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
+		const refresh = session.modelRegistry.refreshSelectedModelMetadata.bind(session.modelRegistry);
+		let steered: Promise<void> | undefined;
+		vi.spyOn(session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+			steered ??= session.steer("Keep going.");
+			await Bun.sleep(50);
+			return refresh(model);
+		});
+
+		const result = await session.selectModel({ kind: "session", model: smallClaude });
+		await steered;
+		await session.waitForIdle();
+
+		expect(result).toEqual({ switched: true });
+		expect(steered).toBeDefined();
+		expect(requested).toEqual([smallClaude.id]);
+	});
+
 	// A `session_before_compact` rewrite that leaves the current model inside its band can still
 	// leave the target reading all the history behind the native compaction.
 	it("hands off after a hook rewrite unless the rewrite already fits the target", async () => {

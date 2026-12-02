@@ -1920,10 +1920,6 @@ export class SessionMaintenance {
 						compactionCommitted,
 					);
 				}
-				if (this.#compactionAbortController === compactionAbortController) {
-					this.#compactionAbortController = undefined;
-				}
-				this.#host.reconnectToAgent();
 				if (options?.beforeRelease) {
 					const outcome: CompactionOutcome =
 						manualCompactionError === undefined || manualCompactionError instanceof ManualCompactionNoOpError
@@ -1931,9 +1927,15 @@ export class SessionMaintenance {
 							: manualCompactionError instanceof CompactionCancelledError
 								? "cancelled"
 								: "failed";
-					// Its own rejection reaches the caller through the switch that awaits it; the release goes on.
+					// Still behind the admission barrier (`isCompacting`, agent disconnected): input arriving
+					// while it runs waits for the drain below. Its own rejection reaches the caller through
+					// the switch that awaits it; the release goes on.
 					await options.beforeRelease(outcome).catch(() => undefined);
 				}
+				if (this.#compactionAbortController === compactionAbortController) {
+					this.#compactionAbortController = undefined;
+				}
+				this.#host.reconnectToAgent();
 				// Compaction disconnected before `await abort()`, so abort's finally drain
 				// (and any steer/follow-up that arrived mid-compaction — async IRC, an
 				// `xd://` mount notice, an SDK/RPC steer) was suppressed while disconnected
