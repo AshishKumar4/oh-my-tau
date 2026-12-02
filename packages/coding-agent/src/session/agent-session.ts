@@ -15743,6 +15743,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#modelSwitchTail: Promise<void> = Promise.resolve();
 	/** Bumped by each selection; a switch whose generation is no longer current never applies. */
 	#modelSwitchGeneration = 0;
+	/** Set while a switch's compact-first pass runs, so the host's interrupt can cancel it. */
+	#modelSwitchCompacting = false;
 
 	/**
 	 * Applies a user's model `selection` (`/switch`, `/model`, the model pickers and hub, role
@@ -15785,6 +15787,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 				return;
 		}
+	}
+
+	/** The host's interrupt: cancels the compact-first pass of the switch in flight, keeping the current model. */
+	cancelModelSwitch(): void {
+		if (this.#modelSwitchCompacting) this.abortCompaction(USER_INTERRUPT_LABEL);
 	}
 
 	/** Queues one switch onto `model` in this session's transaction; see {@link selectModel}. */
@@ -15836,9 +15843,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return cause instanceof CompactionCancelledError ? "cancelled" : "failed";
 				}
 			});
-		const outcome = await runPass(model, async passOutcome => {
-			await settle(passOutcome);
-		});
+		this.#modelSwitchCompacting = true;
+		let outcome: CompactionOutcome;
+		try {
+			outcome = await runPass(model, async passOutcome => {
+				await settle(passOutcome);
+			});
+		} finally {
+			this.#modelSwitchCompacting = false;
+		}
 		const run = await settle(outcome);
 		if (error === undefined) return run;
 		const detail = error instanceof Error ? error.message : String(error);

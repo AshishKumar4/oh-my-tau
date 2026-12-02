@@ -19,6 +19,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { RpcInputDispatcher, selectRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import type { RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -363,6 +365,77 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(await first).toEqual({ switched: false, reason: "superseded" });
 		expect(await second).toEqual({ switched: true });
 		expect(session.model?.id).toBe(mini.id);
+	});
+
+	// RPC dispatches commands one at a time; an abort must not wait behind a model switch for the
+	// compaction it means to cancel.
+	it("lets an RPC abort cancel a set_model still compacting, keeping later commands in order", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+		);
+		const started = Promise.withResolvers<void>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation((_context, _model, options) => {
+			started.resolve();
+			// Settles only when the pass is cancelled.
+			return new Promise((_resolve, reject) => {
+				options.streamOptions?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+					once: true,
+				});
+			});
+		});
+		const outputs: unknown[] = [];
+		const dispatcher = new RpcInputDispatcher({
+			deps: {
+				handleCommand: async (command): Promise<RpcResponse> => {
+					if (command.type === "set_model") {
+						await selectRpcModel(session, smallClaude);
+						return { id: command.id, type: "response", command: "set_model", success: true, data: smallClaude };
+					}
+					if (command.type === "abort") {
+						await session.abort();
+						return { id: command.id, type: "response", command: "abort", success: true };
+					}
+					return { id: command.id, type: "response", command: "abort_retry", success: true };
+				},
+				output: frame => {
+					outputs.push(frame);
+				},
+				errorResponse: (id, command, message) => ({
+					id,
+					type: "response",
+					command,
+					success: false,
+					error: message,
+				}),
+				pendingExtensionRequests: new Map(),
+				onHostToolResult: () => {},
+				onHostToolUpdate: () => {},
+				onHostUriResult: () => {},
+			},
+			onAbort: () => session.cancelModelSwitch(),
+		});
+
+		dispatcher.dispatch({ id: "switch", type: "set_model", provider: smallClaude.provider, modelId: smallClaude.id });
+		await started.promise;
+		dispatcher.dispatch({ id: "stop", type: "abort" });
+		dispatcher.dispatch({ id: "after", type: "abort_retry" });
+		const drained = await Promise.race([
+			dispatcher.drain().then(() => "drained"),
+			Bun.sleep(5_000).then(() => "stuck"),
+		]);
+
+		expect(drained).toBe("drained");
+		expect(outputs).toMatchObject([
+			{ id: "switch", success: false, error: expect.stringContaining("cancelled") },
+			{ id: "stop", success: true },
+			{ id: "after", success: true },
+		]);
+		expect(session.model?.provider).toBe("openai");
 	});
 
 	// Native lanes run before a configured endpoint, so an endpoint does not make the remote method portable.

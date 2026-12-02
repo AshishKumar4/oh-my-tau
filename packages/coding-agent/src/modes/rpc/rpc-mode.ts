@@ -398,6 +398,11 @@ function isRpcExtensionUIResponse(value: unknown): value is RpcExtensionUIRespon
 	return value.type === "extension_ui_response" && typeof value.id === "string";
 }
 
+/** Whether `command` aborts the session's current operation. */
+function isRpcAbortCommand(command: RpcCommand): boolean {
+	return command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
+}
+
 /** Dispatch side-channel frames that must overtake the serialized command queue. */
 export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps): boolean {
 	if (isRpcExtensionUIResponse(parsed)) {
@@ -542,8 +547,7 @@ export class RpcUserInputGate {
 
 	/** Call from {@link RpcInputDispatcher.dispatch} before the handler is queued. */
 	accept(command: RpcCommand): void {
-		const isAbort =
-			command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
+		const isAbort = isRpcAbortCommand(command);
 		if (
 			!isAbort &&
 			!Object.hasOwn(USER_INPUT_TYPES, command.type) &&
@@ -589,15 +593,23 @@ export class RpcInputDispatcher {
 	readonly #deps: RpcInputFrameDeps;
 	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
 	readonly #acceptInput: ((command: RpcCommand) => void) | undefined;
+	readonly #onAbort: (() => void) | undefined;
 
+	/**
+	 * `onAbort` runs at once for an abort frame, before it queues behind the serial command in
+	 * flight, so the abort can stop that command: a `set_model`/`cycle_model` waiting on its
+	 * compact-first pass. The abort itself still runs in order.
+	 */
 	constructor(options: {
 		deps: RpcInputFrameDeps;
 		afterSerialCommand?: () => Promise<void>;
 		acceptInput?: (command: RpcCommand) => void;
+		onAbort?: () => void;
 	}) {
 		this.#deps = options.deps;
 		this.#afterSerialCommand = options.afterSerialCommand;
 		this.#acceptInput = options.acceptInput;
+		this.#onAbort = options.onAbort;
 	}
 
 	/** Accept a parsed input frame without blocking the stdin reader. */
@@ -606,6 +618,7 @@ export class RpcInputDispatcher {
 			if (dispatchRpcControlFrame(parsed, this.#deps)) return;
 			const command = parsed as RpcCommand;
 			this.#acceptInput?.(command);
+			if (isRpcAbortCommand(command)) this.#onAbort?.();
 			// Bash and predict_word retain their immediate side channel. Prompts,
 			// steers, follow-ups and steer_subagent start through the serial tail, but
 			// dispatchRpcInputFrame backgrounds their admission.
@@ -2960,6 +2973,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => inputGate.accept(command),
+		// An abort cancels a compact-first model switch at once instead of queueing behind it.
+		onAbort: () => session.cancelModelSwitch(),
 	});
 
 	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.
