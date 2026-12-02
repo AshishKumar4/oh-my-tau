@@ -1608,7 +1608,8 @@ export class UiHelpers {
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
-			this.ctx.compactionQueuedMessages = batch;
+			// Input queued while this batch was out (a nested pass a delivered `/switch` ran) is newer: it stays, behind the batch.
+			this.ctx.compactionQueuedMessages = [...batch, ...this.ctx.compactionQueuedMessages];
 			reportFailure(batch.length, error);
 		};
 

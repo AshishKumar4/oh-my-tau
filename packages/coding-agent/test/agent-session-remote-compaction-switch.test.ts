@@ -672,6 +672,71 @@ describe("switch after an OpenAI remote compaction", () => {
 		]);
 	});
 
+	// A batch that fails to deliver goes back to the compaction queue ahead of, not instead of, the
+	// input queued meanwhile by the pass of a `/switch` that batch delivered.
+	it("keeps input queued during a nested pass when the outer batch fails to deliver", async () => {
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "x".repeat(40_000), timestamp: 1 });
+		sessionManager.appendMessage(assistant(gpt, "Noted.", 11_000));
+		const mini = bundled("openai", "gpt-5.4-mini");
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({
+				"compaction.methodOrder": ["soft"],
+				"compaction.modelThresholds": {
+					[`${claude.provider}/${claude.id}`]: "f8000",
+					[`${mini.provider}/${mini.id}`]: "f10",
+				},
+			}),
+		);
+		const tui = tuiFor(session);
+		const type = async (text: string) => {
+			tui.editor.setText(text);
+			await tui.input.handleFollowUp();
+		};
+		const compact = session.compact.bind(session);
+		let pass = 0;
+		vi.spyOn(session, "compact").mockImplementation((instructions, options) => {
+			const current = ++pass;
+			const release = options?.beforeRelease;
+			return compact(instructions, {
+				...options,
+				beforeRelease: async outcome => {
+					if (current === 1) {
+						await type(`/switch ${mini.provider}/${mini.id}`);
+						await type("FAILS-TO-SEND");
+					} else {
+						await type("QUEUED-DURING-SECOND-PASS");
+					}
+					await release?.(outcome);
+				},
+			});
+		});
+		// Fails while the drain still holds the batch, as a queued skill whose file vanished does.
+		const prompt = session.prompt.bind(session);
+		vi.spyOn(session, "prompt").mockImplementation((text, options) => {
+			if (text === "FAILS-TO-SEND") throw new Error("delivery failed");
+			return prompt(text, options);
+		});
+
+		// The restore reports the failed delivery once the batch is back in the queue.
+		const failureReported = Promise.withResolvers<void>();
+		tui.ctx.showError = () => failureReported.resolve();
+
+		await tui.selector.switchSessionModel(claude);
+		await failureReported.promise;
+		await session.waitForIdle();
+
+		expect(pass).toBe(2);
+		// The failed batch comes back whole, as on the base; the newer input stays behind it.
+		expect(tui.ctx.compactionQueuedMessages.map(message => message.text)).toEqual([
+			`/switch ${mini.provider}/${mini.id}`,
+			"FAILS-TO-SEND",
+			"QUEUED-DURING-SECOND-PASS",
+		]);
+	});
+
 	// A switch's pass that interrupted a live turn owes that turn a resume. Superseded, the pass
 	// is cancelled, and the selection that replaced it owns the resume: it resumes the turn once it
 	// lands, directly or after a pass of its own.
