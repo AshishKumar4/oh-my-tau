@@ -1296,6 +1296,38 @@ describe("AgyHost quota retry notices", () => {
 		expect(run.writer.output.content).toEqual([]);
 	});
 
+	// agy ends a third-party model's exhausted turn with its own quota wording, split across chunks.
+	it("reports a split third-party terminal quota warning as a provider error", async () => {
+		const state = await fixture();
+		const run = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Looking.\n⚠ Third-party quota reached. Please switch to Gemini models ");
+		fake.text("or upgrade your subscription to increase your limits. Resets in 3h22m19s.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const error: unknown = await run.done.catch(cause => cause);
+		const result = await AIError.finalize(error, { api: model.api, provider: model.provider, model: model.id });
+		expect(result.status).toBe(429);
+		expect(AIError.isUsageLimitOutcome(result.status, result.message)).toBe(true);
+		expect(extractProviderRetryHint(model.provider, result.message)).toBe(((3 * 60 + 22) * 60 + 19) * 1000);
+	});
+
+	it("keeps warning lines as visible text when the turn continues past them", async () => {
+		const state = await fixture();
+		const run = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const chunks = [
+			"⚠ Third-party quota reached is what the log says.\n",
+			"\nThe account needs a reset.",
+			"\n⚠ Careful",
+		];
+		for (const chunk of chunks) fake.text(chunk);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(run.writer.output.content).toEqual([{ type: "text", text: chunks.join("") }]);
+	});
+
 	it("cancels a silent 429 retry reported only in agy's native log", async () => {
 		const state = await fixture();
 		const run = step(state.host, [user("hello")]);
