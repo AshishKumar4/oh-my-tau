@@ -177,6 +177,25 @@ export interface AgentHubOpenOptions {
 	initialSection?: "agents" | "activity";
 }
 
+/** How `InteractiveModeContext.selectModel` presents a selection. */
+export interface ModelSelectionPresentation {
+	/** Select for the main session even while a subagent is focused (the model hub edits its roles). */
+	main?: boolean;
+	/** Runs only when a compact-first pass starts: closes a picker so the pass's loader shows. */
+	beforeCompact?: () => void;
+	/** Presents the outcome before input queued during the pass is flushed. */
+	onResult?: (result: ModelSelectionResult) => void;
+}
+
+/** Options of a `/compact` a host runs on the user's behalf. */
+export type CompactCommandOptions = Pick<CompactOptions, "internalGuidance" | "readerModel" | "beforeRelease"> & {
+	/**
+	 * False leaves input queued during the pass (`queueCompactionMessage`) for the caller to flush:
+	 * a model switch flushes it once its transaction is released, since a queued `/switch` waits on it.
+	 */
+	flushQueue?: boolean;
+};
+
 export interface InteractiveModeContext {
 	// UI access
 	ui: TUI;
@@ -609,7 +628,7 @@ export interface InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "beforeRelease">,
+		options?: CompactCommandOptions,
 	): Promise<CompactionOutcome>;
 	/**
 	 * Applies a user's model `selection` through the owning session's `selectModel`: the viewed
@@ -618,10 +637,7 @@ export interface InteractiveModeContext {
 	 * `beforeCompact` runs only when that compaction starts (closing a picker so the loader shows).
 	 * A switch that kept the model is reported here unless `/compact` already reported it.
 	 */
-	selectModel(
-		selection: ModelSelection,
-		options?: { main?: boolean; beforeCompact?: () => void },
-	): Promise<ModelSelectionResult>;
+	selectModel(selection: ModelSelection, options?: ModelSelectionPresentation): Promise<ModelSelectionResult>;
 	handleHandoffCommand(customInstructions?: string): Promise<void>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
 	handleMoveCommand(targetPath?: string): Promise<void>;

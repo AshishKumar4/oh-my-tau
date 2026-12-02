@@ -20,9 +20,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { RpcInputDispatcher, selectRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -207,6 +210,49 @@ describe("switch after an OpenAI remote compaction", () => {
 		);
 	}
 
+	/**
+	 * A TUI over `session` with the mode's real `/compact`, compaction queue, `/switch` and Ctrl+Enter;
+	 * type into `editor`, then `input.handleFollowUp()`.
+	 */
+	function tuiFor(session: AgentSession) {
+		let draft = "";
+		const editor = {
+			getText: () => draft,
+			getExpandedText: () => draft,
+			setText: (text: string) => {
+				draft = text;
+			},
+			clearDraft: () => {
+				draft = "";
+			},
+			addToHistory: () => {},
+			pendingImages: [],
+			pendingImageLinks: [],
+		};
+		const ctx = createInteractiveModeContext({
+			session,
+			sessionManager: session.sessionManager,
+			settings: session.settings,
+			editor,
+			compactionQueuedMessages: [],
+		});
+		const queue = new UiHelpers(ctx);
+		const commands = new CommandController(ctx);
+		const selector = new SelectorController(ctx);
+		ctx.queueCompactionMessage = (text, mode, images, options) =>
+			queue.queueCompactionMessage(text, mode, images, options);
+		ctx.flushCompactionQueue = options => queue.flushCompactionQueue(options);
+		ctx.isKnownSlashCommand = text => queue.isKnownSlashCommand(text);
+		ctx.handleCompactCommand = (instructions, mode, beforeFlush, options) =>
+			commands.handleCompactCommand(instructions, mode, beforeFlush, options);
+		ctx.switchSessionModel = (model, thinkingLevel) => selector.switchSessionModel(model, thinkingLevel);
+		const statuses: string[] = [];
+		ctx.showStatus = text => {
+			statuses.push(text);
+		};
+		return { ctx, editor, input: new InputController(ctx), selector, statuses };
+	}
+
 	/** The single call `spy` recorded, or a failure. */
 	function onlyCall<T extends unknown[]>(calls: T[]): T {
 		expect(calls).toHaveLength(1);
@@ -366,6 +412,36 @@ describe("switch after an OpenAI remote compaction", () => {
 			expect(requested).toEqual([smallClaude.id]);
 		},
 	);
+
+	// Ctrl+Enter queues a builtin typed during a compaction behind it. A second `/switch` queued during
+	// the first switch's pass waits on the first switch's transaction, so the first must release it
+	// before the queue that delivers the second is flushed.
+	it("runs a /switch queued during another switch's compaction after it", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+		);
+		const mini = bundled("openai", "gpt-5.4-mini");
+		const tui = tuiFor(session);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			tui.editor.setText(`/switch ${mini.provider}/${mini.id}`);
+			await tui.input.handleFollowUp();
+			return HANDOFF;
+		});
+
+		const done = tui.selector.switchSessionModel(smallClaude).then(() => "done");
+		const settled = await Promise.race([done, Bun.sleep(5_000).then(() => "deadlocked")]);
+
+		expect(settled).toBe("done");
+		expect(session.model?.id).toBe(mini.id);
+		expect(tui.ctx.compactionQueuedMessages).toEqual([]);
+		// Each switch reports itself in order: the queued one last.
+		expect(tui.statuses.filter(text => text.startsWith("Session-only model:")).at(-1)).toContain(mini.id);
+	});
 
 	// The switch applies the model inside the pass's admission barrier: a steer that arrives while
 	// the setter resolves the target's metadata waits for the one drain after it, on the new model.

@@ -3171,18 +3171,24 @@ export class InputController {
 				this.ctx.showStatus("Only one role model available");
 				return;
 			}
-			if (!(await this.ctx.selectModel({ kind: "role", entry: next })).switched) return;
-
-			this.ctx.statusLine.invalidate();
-			this.ctx.updateEditorBorderColor();
-			// The status line already reports the resolved model + thinking level, so
-			// the cycle status is just a status-line-style chip track (active role
-			// filled), matching the plan-approval model slider. It renders into its
-			// own anchored container above the editor (cleared+rebuilt each cycle),
-			// so it updates in place instead of stacking duplicates in the scrollback.
-			this.ctx.showModelCycleTrack(
-				cycleOrder.map(role => ({ label: role })),
-				cycleOrder.indexOf(next.role),
+			await this.ctx.selectModel(
+				{ kind: "role", entry: next },
+				{
+					onResult: result => {
+						if (!result.switched) return;
+						this.ctx.statusLine.invalidate();
+						this.ctx.updateEditorBorderColor();
+						// The status line already reports the resolved model + thinking level, so
+						// the cycle status is just a status-line-style chip track (active role
+						// filled), matching the plan-approval model slider. It renders into its
+						// own anchored container above the editor (cleared+rebuilt each cycle),
+						// so it updates in place instead of stacking duplicates in the scrollback.
+						this.ctx.showModelCycleTrack(
+							cycleOrder.map(role => ({ label: role })),
+							cycleOrder.indexOf(next.role),
+						);
+					},
+				},
 			);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

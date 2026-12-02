@@ -52,7 +52,7 @@ import { messageBlock, PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-p
 import { MoveOverlay, type MoveOverlayResult } from "@oh-my-pi/pi-tui/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import { getMarkdownTheme, getSymbolTheme, theme, type Theme } from "@oh-my-pi/pi-tui/theme";
-import type { InteractiveModeContext } from "../../modes/types";
+import type { CompactCommandOptions, InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { ContextViewer } from "@oh-my-pi/pi-tui/overlays/context-viewer";
 import type { OverlayHandle } from "@oh-my-pi/pi-tui";
@@ -2100,7 +2100,7 @@ export class CommandController {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "beforeRelease">,
+		options?: CompactCommandOptions,
 	): Promise<CompactionOutcome> {
 		const entries = this.ctx.sessionManager.getEntries();
 		const messageCount = entries.filter(e => e.type === "message").length;
@@ -2242,7 +2242,7 @@ export class CommandController {
 		isAuto = false,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
-		readerOptions?: Pick<CompactOptions, "readerModel" | "beforeRelease">,
+		readerOptions?: Pick<CompactCommandOptions, "readerModel" | "beforeRelease" | "flushQueue">,
 	): Promise<CompactionOutcome> {
 		if (this.ctx.loadingAnimation) {
 			this.ctx.loadingAnimation.stop();
@@ -2324,7 +2324,7 @@ export class CommandController {
 		// compaction executes on the post-compaction model rather than the model
 		// compaction itself ran on.
 		if (beforeFlush) await beforeFlush(outcome);
-		await this.ctx.flushCompactionQueue({ willRetry: false });
+		if (readerOptions?.flushQueue !== false) await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
 	}
 

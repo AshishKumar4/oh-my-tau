@@ -156,12 +156,8 @@ import {
 } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
-import {
-	keptModelSwitchMessage,
-	type ModelSelection,
-	type ModelSelectionResult,
-	selectedModel,
-} from "../session/model-switch";
+import type { ModelSelection, ModelSelectionResult } from "../session/model-switch";
+import { presentModelSelection } from "./model-selection";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
@@ -398,11 +394,13 @@ import {
 import { getSlashCommandTypeIcon } from "@oh-my-pi/pi-tui/theme/tui-adapters";
 import type {
 	AgentHubOpenOptions,
+	CompactCommandOptions,
 	CompactionQueuedMessage,
 	ComposerOwner,
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
+	ModelSelectionPresentation,
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ResumeSessionOptions,
@@ -9558,36 +9556,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "beforeRelease">,
+		options?: CompactCommandOptions,
 	): Promise<CompactionOutcome> {
 		return this.#commandController.handleCompactCommand(customInstructions, mode, beforeFlush, options);
 	}
 
-	async selectModel(
-		selection: ModelSelection,
-		options?: { main?: boolean; beforeCompact?: () => void },
-	): Promise<ModelSelectionResult> {
-		const model = selectedModel(selection);
-		if (this.focusedAgentId && !options?.main) {
-			// The focused agent's session decides and compacts itself; its handle forwards the selection.
-			const result = await this.viewSession.selectModel(selection);
-			if (!result.switched && result.reason !== "superseded") {
-				this.showError(keptModelSwitchMessage(model, result));
-			} else if (result.switched && result.compactionError) {
-				this.showWarning(`Compaction before the switch failed (${result.compactionError}); switched anyway.`);
-			}
-			return result;
-		}
-		const result = await this.session.selectModel(selection, (readerModel, beforeRelease) => {
-			options?.beforeCompact?.();
-			// The target reads what this pass writes: no provider-native method it cannot replay.
-			return this.handleCompactCommand(undefined, undefined, undefined, { readerModel, beforeRelease });
-		});
-		// `/compact` already reported a cancelled or failed pass.
-		if (!result.switched && result.reason === "context-too-large") {
-			this.showError(keptModelSwitchMessage(model, result));
-		}
-		return result;
+	selectModel(selection: ModelSelection, options?: ModelSelectionPresentation): Promise<ModelSelectionResult> {
+		return presentModelSelection(this, selection, options);
 	}
 
 	handleHandoffCommand(customInstructions?: string): Promise<void> {

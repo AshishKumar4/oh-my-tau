@@ -786,23 +786,27 @@ export class SelectorController {
 		beforeCompact?: () => void,
 	): Promise<void> {
 		const focusedAgentId = this.ctx.focusedAgentId;
-		const result = await this.ctx.selectModel(
+		await this.ctx.selectModel(
 			{
 				kind: "session",
 				model,
 				thinkingLevel: thinkingLevel ?? this.ctx.viewSession.resolveTemporaryModelThinkingLevel(model),
 			},
-			{ beforeCompact },
+			{
+				beforeCompact,
+				onResult: result => {
+					if (!result.switched) return;
+					this.ctx.statusLine.invalidate();
+					this.ctx.updateEditorBorderColor();
+					if (focusedAgentId) {
+						this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
+						return;
+					}
+					const roleSelectorHint = appKey(this.ctx.keybindings, "app.model.select") || formatKeyHint("alt+m");
+					this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
+				},
+			},
 		);
-		if (!result.switched) return;
-		this.ctx.statusLine.invalidate();
-		this.ctx.updateEditorBorderColor();
-		if (focusedAgentId) {
-			this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
-			return;
-		}
-		const roleSelectorHint = appKey(this.ctx.keybindings, "app.model.select") || formatKeyHint("alt+m");
-		this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
 	}
 
 	/**
@@ -851,15 +855,21 @@ export class SelectorController {
 				onPickRole: async entry => {
 					if (!isCurrent()) return;
 					try {
-						const result = await this.ctx.selectModel({ kind: "role", entry }, { beforeCompact: done });
-						if (result.switched) {
-							this.ctx.statusLine.invalidate();
-							this.ctx.updateEditorBorderColor();
-							this.ctx.showModelCycleTrack(
-								quickRoleOrder.map(role => ({ label: role })),
-								quickRoleOrder.indexOf(entry.role),
-							);
-						}
+						await this.ctx.selectModel(
+							{ kind: "role", entry },
+							{
+								beforeCompact: done,
+								onResult: result => {
+									if (!result.switched) return;
+									this.ctx.statusLine.invalidate();
+									this.ctx.updateEditorBorderColor();
+									this.ctx.showModelCycleTrack(
+										quickRoleOrder.map(role => ({ label: role })),
+										quickRoleOrder.indexOf(entry.role),
+									);
+								},
+							},
+						);
 						done();
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));

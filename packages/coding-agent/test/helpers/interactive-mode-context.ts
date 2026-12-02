@@ -31,8 +31,6 @@
  * that also import the module-level `settings` need the global initialized.
  */
 import { vi } from "bun:test";
-import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
 import { isSettingsInitialized, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -40,8 +38,9 @@ import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { ServedModelTracker } from "@oh-my-pi/pi-tui/chat/served-model-marker";
 import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext, ModelSelectionPresentation } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { presentModelSelection } from "@oh-my-pi/pi-coding-agent/modes/model-selection";
 import type { ModelSelection, ModelSelectionResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
@@ -316,21 +315,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		reconcileOptimisticSkillMessage: vi.fn(),
 		flushCompactionQueue: vi.fn(async () => {}),
 		flushPendingModelSwitch: vi.fn(async () => {}),
-		// The real presenter's routing: a focused agent's session through its handle, else the main
-		// session compacting first with the context's `/compact`.
-		selectModel(
-			selection: ModelSelection,
-			options?: { main?: boolean; beforeCompact?: () => void },
-		): Promise<ModelSelectionResult> {
-			const context = built();
-			if (context.focusedAgentId && !options?.main) return context.viewSession.selectModel(selection);
-			return context.session.selectModel(
-				selection,
-				(readerModel: Model, beforeRelease: (outcome: CompactionOutcome) => Promise<void>) => {
-					options?.beforeCompact?.();
-					return context.handleCompactCommand(undefined, undefined, undefined, { readerModel, beforeRelease });
-				},
-			);
+		// The mode's real presenter.
+		selectModel(selection: ModelSelection, options?: ModelSelectionPresentation): Promise<ModelSelectionResult> {
+			return presentModelSelection(built(), selection, options);
 		},
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
