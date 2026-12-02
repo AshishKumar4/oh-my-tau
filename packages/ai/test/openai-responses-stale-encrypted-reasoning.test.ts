@@ -10,6 +10,10 @@ import { type ResponsesWireEvent, sse } from "./fixtures/openai-responses-server
 // another credential, idle resume); OpenCode's gateway wraps the same refusal.
 const META_REFUSAL = "reasoning `encrypted_content` was not issued to this caller";
 const GATEWAY_REFUSAL = `Upstream request failed: [invalid_request_error] ${META_REFUSAL}`;
+// A gateway in front of Bedrock refuses a blob from another account without
+// naming `encrypted_content`. BEDROCK_ERROR is that 400 as omp surfaces it.
+const BEDROCK_REFUSAL = "Bedrock us-east-1: encrypted reasoning was created for a different account or provider";
+const BEDROCK_ERROR = `400 ${BEDROCK_REFUSAL} (type=invalid_request_error param=validation_error)`;
 
 const model: Model<"openai-responses"> = buildModel(
 	seedModels<"openai-responses">("meta").find(spec => spec.id === "muse-spark-1.3")!,
@@ -83,8 +87,8 @@ function staleHistory(): Context {
 	};
 }
 
-function refusal(message: string): Response {
-	return new Response(JSON.stringify({ error: { message, type: "invalid_request_error" } }), {
+function refusal(message: string, param?: string): Response {
+	return new Response(JSON.stringify({ error: { message, type: "invalid_request_error", param } }), {
 		status: 400,
 		headers: { "content-type": "application/json" },
 	});
@@ -180,6 +184,31 @@ describe("Responses replay of refused encrypted reasoning", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("was not issued to this caller");
 		expect(bodies).toHaveLength(2);
+	});
+
+	test("treats a Bedrock gateway's different-account refusal as refused encrypted reasoning", async () => {
+		const bedrockRefusal = () => refusal(BEDROCK_REFUSAL, "validation_error");
+		const { fetch, bodies } = scriptedFetch([bedrockRefusal, bedrockRefusal]);
+
+		const result = await streamOpenAIResponses(model, staleHistory(), { apiKey: "key", fetch }).result();
+
+		expect(bodies).toHaveLength(2);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe(BEDROCK_ERROR);
+	});
+
+	test("drops the refused blobs on the retry after a Bedrock gateway's refusal", async () => {
+		const { fetch, bodies } = scriptedFetch([
+			() => refusal(BEDROCK_REFUSAL, "validation_error"),
+			() => sse(answer("Summary.", "fresh-blob", "resp_recovered")),
+		]);
+
+		const result = await streamOpenAIResponses(model, staleHistory(), { apiKey: "key", fetch }).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(2);
+		expect(blobs(bodies[0].input)).toEqual(["dead-blob-1", "dead-blob-2"]);
+		expect(blobs(bodies[1].input)).toEqual([]);
 	});
 
 	test("recovers an in-stream refusal only while no output has streamed", async () => {
