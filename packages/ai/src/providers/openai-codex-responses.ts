@@ -39,7 +39,6 @@ import type {
 	CodexRequestSnapshot,
 	Context,
 	FetchImpl,
-	Message,
 	Model,
 	ProviderSessionState,
 	RawSseEvent,
@@ -156,9 +155,6 @@ import {
 	finalizeCustomToolCallInputDone,
 	finalizeMessageText,
 	finalizePendingResponsesToolCalls,
-	encryptedReasoningFloorIndex,
-	encryptedReasoningBlob,
-	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
 	finalizeReasoningThinking,
 	finalizeToolCallArgumentsDone,
@@ -170,10 +166,8 @@ import {
 	populateResponsesUsageFromResponse,
 	parseAssistantMessagePhase,
 	promoteResponsesToolUseStopReason,
-	replaysEncryptedReasoning,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
-	withoutEncryptedReasoning,
 } from "./openai-shared";
 import {
 	isResponsesWebSocketProgressEvent,
@@ -814,18 +808,6 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
-	/** The body's earlier encrypted reasoning was dropped after a refusal; the turn records the floor. */
-	encryptedReasoningDropped?: boolean;
-	/** After a refusal, the credential whose own earlier reasoning the retry still replayed. */
-	encryptedReasoningKeptCredential?: number;
-	/** The stored credential serving this request, and which credential minted each replayed blob. */
-	reasoningProvenance?: CodexReasoningProvenance;
-}
-
-/** Which stored credential minted each encrypted reasoning blob a request replays. */
-interface CodexReasoningProvenance {
-	credentialId: number | undefined;
-	minted: Map<string, number | undefined>;
 }
 
 interface CodexRequestSetup {
@@ -1539,13 +1521,11 @@ async function buildCodexRequestContext(
 			resolveCodexSideAffinity(options)?.promptCacheKey ?? options?.promptCacheKey ?? forkSource?.promptCacheKey,
 	});
 	const transformedBody = await buildTransformedCodexRequestBody(model, context, options, promptCacheKey);
-	const requestContext = createCodexRequestContext(model, transformedBody, options, {
+	return createCodexRequestContext(model, transformedBody, options, {
 		isolateCompactionTransport: true,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
 	});
-	requestContext.reasoningProvenance = codexReasoningProvenance(context.messages, options?.credentialId, forkSource);
-	return requestContext;
 }
 
 /**
@@ -1755,11 +1735,6 @@ export async function buildTransformedCodexRequestBody(
 		const sourceInput = structuredCloneJSON(forkSource.input);
 		body.input = body.input?.length ? [...sourceInput, ...body.input] : sourceInput;
 	}
-	applyCodexEncryptedReasoningFloor(
-		body,
-		context.messages,
-		codexReasoningProvenance(context.messages, options?.credentialId, useForkPrefix ? forkSource : undefined),
-	);
 	return body;
 }
 
@@ -1856,133 +1831,12 @@ async function openInitialCodexEventStream(
 	} else if (websocketState) {
 		releaseIdleCodexWebSocket(websocketState);
 	}
-	// Each recovery removes what was refused, so the retries end once nothing is left to drop.
-	for (;;) {
-		try {
-			return await openCodexSseTransport(
-				model,
-				requestContext,
-				requestSetup,
-				options,
-				websocketState,
-				transformedBody,
-			);
-		} catch (error) {
-			if (
-				!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error) &&
-				!dropRefusedCodexEncryptedReasoning(requestContext, error)
-			) {
-				throw error;
-			}
-		}
+	try {
+		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
+	} catch (error) {
+		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
+		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	}
-}
-
-/**
- * Drop replayed encrypted reasoning from the request after the server refused a blob: issued to
- * another account before a credential rotation, expired, or unverifiable. Resending fails the same
- * way. The first refusal drops only what another credential minted (`reasoningProvenance`); a
- * refusal with nothing foreign to drop, or a second one, drops every blob. False once none is
- * left, so the retries end. The turn records the floor so later requests omit the refused blobs.
- */
-function dropRefusedCodexEncryptedReasoning(requestContext: CodexRequestContext, error: unknown): boolean {
-	const body = requestContext.transformedBody;
-	if (!isOpenAIResponsesRefusedEncryptedReasoningError(error) || !replaysEncryptedReasoning(body.input)) return false;
-	const input = body.input ?? [];
-	const provenance = requestContext.reasoningProvenance;
-	const current = provenance?.credentialId;
-	const own = (item: object) => {
-		const blob = encryptedReasoningBlob(item);
-		return blob !== undefined && current !== undefined && provenance?.minted.get(blob) === current;
-	};
-	const foreign = (item: object) => encryptedReasoningBlob(item) !== undefined && !own(item);
-	// First drop only what another credential minted, so this account's own reasoning (and the prefix
-	// cache it matches) survives; a second refusal, or nothing foreign to drop, drops it all.
-	if (!requestContext.encryptedReasoningDropped && input.some(own) && input.some(foreign)) {
-		body.input = input.filter(item => !foreign(item));
-		requestContext.encryptedReasoningKeptCredential = current;
-	} else {
-		body.input = withoutEncryptedReasoning(input);
-		requestContext.encryptedReasoningKeptCredential = undefined;
-	}
-	requestContext.encryptedReasoningDropped = true;
-	logger.warn("Codex refused replayed encrypted reasoning; retrying without it", {
-		accountId: requestContext.accountId,
-		keptOwnReasoning: requestContext.encryptedReasoningKeptCredential !== undefined,
-		error: error instanceof Error ? error.message : String(error),
-	});
-	return true;
-}
-
-/**
- * Which credential minted each encrypted blob `messages` replay: a turn's native items and its
- * reasoning signatures carry the blobs of the credential that produced it. An eligible fork
- * prefix (same account, see `getCodexForkSource`) was minted for the serving credential.
- */
-function codexReasoningProvenance(
-	messages: readonly Message[],
-	credentialId: number | undefined,
-	forkSource: CodexRequestSnapshot | undefined,
-): CodexReasoningProvenance {
-	const minted = new Map<string, number | undefined>();
-	for (const item of forkSource?.input ?? []) {
-		const blob = encryptedReasoningBlob(item);
-		if (blob !== undefined) minted.set(blob, credentialId);
-	}
-	for (const message of messages) {
-		if (message.role !== "assistant") continue;
-		for (const blob of assistantReasoningBlobs(message)) minted.set(blob, message.credentialId);
-	}
-	return { credentialId, minted };
-}
-
-/** The encrypted reasoning blobs an assistant turn replays: its native items and its reasoning signatures. */
-function assistantReasoningBlobs(message: AssistantMessage): string[] {
-	const blobs: string[] = [];
-	const payload = message.providerPayload;
-	if (payload?.type === "openaiResponsesHistory") {
-		for (const item of payload.items) {
-			const blob = encryptedReasoningBlob(item);
-			if (blob !== undefined) blobs.push(blob);
-		}
-	}
-	for (const block of message.content) {
-		if (block.type !== "thinking" || !block.thinkingSignature?.startsWith("{")) continue;
-		try {
-			const item: unknown = JSON.parse(block.thinkingSignature);
-			const blob = isRecord(item) ? encryptedReasoningBlob(item) : undefined;
-			if (blob !== undefined) blobs.push(blob);
-		} catch {
-			// Not a serialized Responses item.
-		}
-	}
-	return blobs;
-}
-
-/**
- * Applies a refusal floor (`OpenAIResponsesHistoryPayload.encryptedReasoningFloor`) to the assembled
- * input, every source included: native items, reasoning re-encoded from signatures, and a fork
- * prefix. Blobs replayed before the newest floor are dropped, except those minted by the credential
- * whose own reasoning the recovering turn still replayed, while that credential serves this request.
- */
-function applyCodexEncryptedReasoningFloor(
-	body: RequestBody,
-	messages: readonly Message[],
-	provenance: CodexReasoningProvenance,
-): void {
-	const floor = encryptedReasoningFloorIndex(messages);
-	if (floor === 0 || !body.input) return;
-	const recovering = messages[floor];
-	const payload = recovering?.role === "assistant" ? recovering.providerPayload : undefined;
-	const kept = payload?.type === "openaiResponsesHistory" ? payload.encryptedReasoningKeptCredential : undefined;
-	const after = new Set(
-		messages.slice(floor).flatMap(message => (message.role === "assistant" ? assistantReasoningBlobs(message) : [])),
-	);
-	body.input = body.input.filter(item => {
-		const blob = encryptedReasoningBlob(item);
-		if (blob === undefined || after.has(blob)) return true;
-		return kept !== undefined && provenance.credentialId === kept && provenance.minted.get(blob) === kept;
-	});
 }
 
 function toCodexRequestBody(body: OpenAICodexCompactionBody): RequestBody {
@@ -3230,9 +3084,6 @@ class CodexStreamProcessor {
 		if (await this.#tryDropRejectedAccessPrograms(error)) {
 			return true;
 		}
-		if (await this.#tryDropRefusedEncryptedReasoning(error)) {
-			return true;
-		}
 		if (await this.#tryRecoverWhitespaceToolCallLoop(error)) {
 			return true;
 		}
@@ -3408,35 +3259,6 @@ class CodexStreamProcessor {
 				this.requestContext.accountId,
 				error,
 			)
-		) {
-			return false;
-		}
-		this.#closeOpenBlocksForReplay();
-		const websocketState = this.requestContext.websocketState;
-		if (websocketState) resetCodexWebSocketAppendState(websocketState);
-		this.runtime.resetAccumulators();
-		this.runtime.sawTerminalEvent = false;
-		resetOutputState(this.output);
-		this.firstTokenTime = undefined;
-		if (this.runtime.transport === "websocket" && websocketState) {
-			await this.#reopenWebSocketStream(websocketState);
-		} else {
-			await this.#reopenSseStream(websocketState);
-		}
-		return true;
-	}
-
-	/**
-	 * Replay the full request without earlier encrypted reasoning after the server refused a
-	 * replayed blob in the stream ({@link dropRefusedCodexEncryptedReasoning}). A refusal arrives
-	 * before any output, so the replay is safe; the append baseline is dropped so the whole
-	 * transcript goes out again.
-	 */
-	async #tryDropRefusedEncryptedReasoning(error: unknown): Promise<boolean> {
-		if (
-			hasVisibleAssistantContent(this.output) ||
-			this.options?.signal?.aborted ||
-			!dropRefusedCodexEncryptedReasoning(this.requestContext, error)
 		) {
 			return false;
 		}
@@ -3734,17 +3556,10 @@ class CodexStreamProcessor {
 			throw new CodexProviderStreamError("Codex response failed", false);
 		}
 
-		const historyPayload = createOpenAIResponsesHistoryPayload(
+		output.providerPayload = createOpenAIResponsesHistoryPayload(
 			this.model.provider,
 			this.runtime.finalizeNativeOutputItems(),
 		);
-		// Persisted with the turn so later requests, even after a restart, omit the refused blobs.
-		if (this.requestContext.encryptedReasoningDropped) {
-			historyPayload.encryptedReasoningFloor = true;
-			const kept = this.requestContext.encryptedReasoningKeptCredential;
-			if (kept !== undefined) historyPayload.encryptedReasoningKeptCredential = kept;
-		}
-		output.providerPayload = historyPayload;
 		output.duration = performance.now() - this.startTime;
 		if (completion.firstTokenTime) {
 			output.ttft = completion.firstTokenTime - this.startTime;
