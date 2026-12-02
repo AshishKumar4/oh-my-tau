@@ -3,12 +3,7 @@
  * reporting what it kept. The policy (compact first, re-check, apply) stays in
  * `AgentSession.selectModel`.
  */
-import {
-	keptModelSwitchMessage,
-	type ModelSelection,
-	type ModelSelectionResult,
-	selectedModel,
-} from "../session/model-switch";
+import { keptModelSwitchMessage, type ModelSelection, type ModelSelectionResult } from "../session/model-switch";
 import type { InteractiveModeContext, ModelSelectionPresentation } from "./types";
 
 /**
@@ -24,12 +19,11 @@ export async function presentModelSelection(
 	selection: ModelSelection,
 	options?: ModelSelectionPresentation,
 ): Promise<ModelSelectionResult> {
-	const model = selectedModel(selection);
 	if (ctx.focusedAgentId && !options?.main) {
 		// The focused agent's session decides and compacts itself; its handle forwards the selection.
 		const result = await ctx.viewSession.selectModel(selection);
-		if (!result.switched && result.reason !== "superseded") {
-			ctx.showError(keptModelSwitchMessage(model, result));
+		if (!result.switched && result.reason !== "superseded" && result.reason !== "no-alternative") {
+			ctx.showError(keptModelSwitchMessage(result));
 		} else if (result.switched && result.compactionError) {
 			ctx.showWarning(`Compaction before the switch failed (${result.compactionError}); switched anyway.`);
 		}
@@ -50,7 +44,7 @@ export async function presentModelSelection(
 		});
 		// `/compact` already reported a cancelled or failed pass.
 		if (!result.switched && result.reason === "context-too-large") {
-			ctx.showError(keptModelSwitchMessage(model, result));
+			ctx.showError(keptModelSwitchMessage(result));
 		}
 		options?.onResult?.(result);
 		return result;

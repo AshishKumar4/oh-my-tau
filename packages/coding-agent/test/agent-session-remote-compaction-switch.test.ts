@@ -596,7 +596,7 @@ describe("switch after an OpenAI remote compaction", () => {
 		const second = session.selectModel({ kind: "session", model: mini });
 		const settled = await Promise.race([Promise.all([first, second]), Bun.sleep(5_000).then(() => "stuck" as const)]);
 
-		expect(settled).toEqual([{ switched: false, reason: "superseded" }, { switched: true }]);
+		expect(settled).toEqual([{ switched: false, reason: "superseded", target: smallClaude }, { switched: true }]);
 		expect(session.model?.id).toBe(mini.id);
 	});
 

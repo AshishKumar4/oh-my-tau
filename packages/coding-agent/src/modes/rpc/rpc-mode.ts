@@ -920,7 +920,7 @@ export async function handleRpcSessionChange(
  * context. A switch the session keeps (a later selection superseded it) is an error to the client.
  */
 export async function selectRpcModel(session: Pick<AgentSession, "selectModel">, model: Model): Promise<void> {
-	requireSwitched(model, await session.selectModel({ kind: "model", model }, false));
+	requireSwitched(await session.selectModel({ kind: "model", model }, false));
 }
 
 export type RpcOpenSessionSession = Pick<

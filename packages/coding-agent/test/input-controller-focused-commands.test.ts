@@ -17,6 +17,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { presentModelSelection } from "@oh-my-pi/pi-coding-agent/modes/model-selection";
 import type { InteractiveModeContext, ModelSelectionPresentation } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { ModelSelection } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -227,32 +228,21 @@ describe("focused subagent view slash commands", () => {
 
 	it("cycles the focused agent's thinking level and role model, not the main session's", async () => {
 		const focused = createFocusedContext();
-		const roleCycle = (current: number) => ({
-			models: [
-				{ role: "default", model: { provider: "p", id: "default-model" }, explicitThinkingLevel: false },
-				{ role: "slow", model: { provider: "p", id: "slow-model" }, explicitThinkingLevel: false },
-			],
-			currentIndex: current,
-		});
 		const focusedCycleThinking = vi.fn(() => "high");
 		const mainCycleThinking = vi.fn(() => "low");
-		// The context routes a selection to the viewed session's owner (see InteractiveMode.selectModel).
-		const selectModel = vi.fn(async (_selection: ModelSelection, _options?: ModelSelectionPresentation) => ({
-			switched: true,
-		}));
-		Object.assign(focused.raw.viewSession, {
-			cycleThinkingLevel: focusedCycleThinking,
-			getRoleModelCycle: () => roleCycle(0),
-		});
-		Object.assign(focused.raw.session, {
-			cycleThinkingLevel: mainCycleThinking,
-			getRoleModelCycle: () => roleCycle(1),
-		});
+		// The focused agent's session takes the role step from its own model and reports the role it landed on.
+		const focusedSelect = vi.fn(async (_selection: ModelSelection) => ({ switched: true as const, role: "slow" }));
+		const mainSelect = vi.fn(async (_selection: ModelSelection) => ({ switched: true as const, role: "default" }));
+		const showModelCycleTrack = vi.fn();
+		Object.assign(focused.raw.viewSession, { cycleThinkingLevel: focusedCycleThinking, selectModel: focusedSelect });
+		Object.assign(focused.raw.session, { cycleThinkingLevel: mainCycleThinking, selectModel: mainSelect });
 		Object.assign(focused.raw, {
 			statusLine: { invalidate: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			showModelCycleTrack: vi.fn(),
-			selectModel,
+			showModelCycleTrack,
+			// As InteractiveMode routes it: to the viewed session's owner.
+			selectModel: (selection: ModelSelection, options?: ModelSelectionPresentation) =>
+				presentModelSelection(focused.ctx, selection, options),
 		});
 		const controller = new InputController(focused.ctx);
 		const settingsState = beginSettingsTest();
@@ -266,9 +256,11 @@ describe("focused subagent view slash commands", () => {
 
 		expect(focusedCycleThinking).toHaveBeenCalledTimes(1);
 		expect(mainCycleThinking).not.toHaveBeenCalled();
-		// The focused agent's cycle stepped: default → slow (the main session's would go slow → default).
-		expect(selectModel).toHaveBeenCalledTimes(1);
-		expect(selectModel.mock.calls[0]?.[0]).toMatchObject({ kind: "role", entry: { role: "slow" } });
+		expect(mainSelect).not.toHaveBeenCalled();
+		expect(focusedSelect).toHaveBeenCalledTimes(1);
+		expect(focusedSelect.mock.calls[0]?.[0]).toMatchObject({ kind: "role-cycle", direction: "forward" });
+		const [track, active] = showModelCycleTrack.mock.calls[0] ?? [];
+		expect(track?.[active]).toEqual({ label: "slow" });
 	});
 
 	it("keeps other commands gated to the main session, draft intact", async () => {

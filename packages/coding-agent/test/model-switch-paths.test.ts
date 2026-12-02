@@ -110,9 +110,15 @@ describe("user model switches run the session's one switch", () => {
 	 * configured default. Every compact-first pass is recorded, then runs for real (the summarizer
 	 * finds nothing to cut from one large message, so it settles without a provider request).
 	 */
-	async function start(options: { defaultModel?: string; project?: Record<string, unknown> } = {}) {
+	async function start(
+		options: { defaultModel?: string; project?: Record<string, unknown>; roles?: Record<string, string> } = {},
+	) {
 		const config = {
-			modelRoles: { default: options.defaultModel ?? `${sonnet.provider}/${sonnet.id}`, smol: OPUS },
+			modelRoles: {
+				default: options.defaultModel ?? `${sonnet.provider}/${sonnet.id}`,
+				smol: OPUS,
+				...options.roles,
+			},
 			compaction: { modelThresholds: { [OPUS]: "f8000" } },
 		};
 		await Bun.write(tempDir.join("agent", "config.yml"), YAML.stringify(config));
@@ -266,6 +272,30 @@ describe("user model switches run the session's one switch", () => {
 		expect(session.model?.id).toBe(opus.id);
 	});
 
+	// Ctrl+P's role step is taken when its switch's turn comes: pressed while an earlier switch is
+	// still applying, it steps from the role that switch lands on, not the one current at the press.
+	it("Ctrl+P pressed during another switch steps from the model that switch lands on", async () => {
+		const haiku = anthropic("claude-haiku-4-5");
+		// Cycle order smol → default → slow: Opus, Sonnet, Haiku.
+		const { session } = await start({ roles: { slow: `${haiku.provider}/${haiku.id}` } });
+		session.setScopedModels([{ model: sonnet }, { model: opus }, { model: haiku }]);
+		const controller = new InputController(interactive(session).ctx);
+		const refresh = session.modelRegistry.refreshSelectedModelMetadata.bind(session.modelRegistry);
+		let pressed: Promise<void> | undefined;
+		vi.spyOn(session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+			// Pressed while the switch to Haiku applies, which takes a while to land.
+			pressed ??= controller.cycleRoleModel("forward");
+			await Bun.sleep(50);
+			return refresh(model);
+		});
+
+		expect(await session.selectModel({ kind: "session", model: haiku })).toEqual({ switched: true });
+		await pressed;
+
+		// From Haiku (slow) forward wraps to Opus (smol); from Sonnet it would have stepped to Haiku.
+		expect(session.model?.id).toBe(opus.id);
+	});
+
 	it.each(["/switch", "/model"])("%s outside the TUI compacts first, then switches", async command => {
 		const { session, passes } = await start();
 		await executeAcpBuiltinSlashCommand(`${command} ${OPUS}`, slashRuntime(session));
@@ -323,6 +353,16 @@ describe("user model switches run the session's one switch", () => {
 
 			expect(result).toMatchObject({ switched: false, reason });
 			expect(session.model?.id).toBe(sonnet.id);
+		});
+
+		it("keeps the current model when a role step has no other role model to step to", async () => {
+			const { session, passes } = await start();
+
+			const result = await session.selectModel({ kind: "role-cycle", roleOrder: ["default"], direction: "forward" });
+
+			expect(result).toEqual({ switched: false, reason: "no-alternative" });
+			expect(session.model?.id).toBe(sonnet.id);
+			expect(passes).toEqual([]);
 		});
 
 		it("still switches when a pass the target only prefers fails, and reports the failure", async () => {

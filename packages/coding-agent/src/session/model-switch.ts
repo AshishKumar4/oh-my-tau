@@ -14,8 +14,13 @@ import type { ResolvedRoleModel } from "./agent-session-types";
 export type ModelSelection =
 	/** A session-only model (`/switch`, the Alt+P picker); never persisted. */
 	| { kind: "session"; model: Model; thinkingLevel?: ConfiguredThinkingLevel }
-	/** A configured role's model (quick roles, Ctrl+P). */
+	/** A configured role's model (quick roles). */
 	| { kind: "role"; entry: ResolvedRoleModel }
+	/**
+	 * One step through the configured role models in `roleOrder` (Ctrl+P), resolved when the
+	 * switch's turn comes, from the model the switch ahead of it left.
+	 */
+	| { kind: "role-cycle"; roleOrder: readonly string[]; direction: "forward" | "backward" }
 	/** A model change recorded under `role` (`/model`, the model hub, RPC and ACP setters). */
 	| {
 			kind: "model";
@@ -26,8 +31,13 @@ export type ModelSelection =
 			persist?: boolean;
 	  };
 
+/** A selection as it applies: a role-cycle step resolved to its role. */
+export type ResolvedModelSelection = Exclude<ModelSelection, { kind: "role-cycle" }>;
+
 /** Why a switch kept the current model. */
 export type KeptModelSwitchReason =
+	/** A role-cycle step found no other role model to step to. */
+	| "no-alternative"
 	/** The compact-first pass was cancelled. */
 	| "cancelled"
 	/** The pass the target's window needed failed. */
@@ -43,15 +53,22 @@ export type ModelSelectionResult =
 			switched: true;
 			/** A compact-first pass the target did not need failed; the switch went ahead. */
 			compactionError?: string;
+			/** The configured role a role selection landed on. */
+			role?: string;
 	  }
 	| {
 			switched: false;
 			reason: KeptModelSwitchReason;
+			/** The model the selection resolved to, when it got that far. */
+			target?: Model;
 			/** The pass's error, when one surfaced. */
 			detail?: string;
 			/** The pass was cancelled by the host's interrupt (RPC `abort`, ACP `session/cancel`, Esc). */
 			interrupted?: boolean;
 	  };
+
+/** Cause of a compact-first pass cancelled because a later model selection replaced its switch. */
+export const MODEL_SWITCH_SUPERSEDED = "Superseded by a later model selection";
 
 /** A switch that kept the current model. */
 export type KeptModelSwitch = Extract<ModelSelectionResult, { switched: false }>;
@@ -67,16 +84,18 @@ export type ModelSwitchCompactor = (
 	beforeRelease: (outcome: CompactionOutcome) => Promise<void>,
 ) => Promise<CompactionOutcome>;
 
-/** The model `selection` lands the session on. */
-export function selectedModel(selection: ModelSelection): Model {
+/** The model a resolved `selection` lands the session on. */
+export function selectedModel(selection: ResolvedModelSelection): Model {
 	return selection.kind === "role" ? selection.entry.model : selection.model;
 }
 
 /** Why a switch onto `model` kept the current model, for hosts that report it as text. */
-export function keptModelSwitchMessage(model: Model, kept: KeptModelSwitch): string {
-	const target = `${model.provider}/${model.id}`;
+export function keptModelSwitchMessage(kept: KeptModelSwitch): string {
+	const target = kept.target ? `${kept.target.provider}/${kept.target.id}` : "the selected model";
 	const detail = kept.detail ? `: ${kept.detail}` : "";
 	switch (kept.reason) {
+		case "no-alternative":
+			return "Kept the current model: there is no other role model to switch to";
 		case "cancelled":
 			return `Kept the current model: compaction before switching to ${target} was cancelled${detail}`;
 		case "compaction-failed":
@@ -88,7 +107,7 @@ export function keptModelSwitchMessage(model: Model, kept: KeptModelSwitch): str
 	}
 }
 
-/** Throws when a selection of `model` kept the current model, for hosts that answer requests. */
-export function requireSwitched(model: Model, result: ModelSelectionResult): void {
-	if (!result.switched) throw new Error(keptModelSwitchMessage(model, result));
+/** Throws when a selection kept the current model, for hosts that answer requests. */
+export function requireSwitched(result: ModelSelectionResult): void {
+	if (!result.switched) throw new Error(keptModelSwitchMessage(result));
 }

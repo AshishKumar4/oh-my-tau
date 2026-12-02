@@ -33,7 +33,7 @@ import type { AgentRef } from "../registry/agent-registry";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import { ratchetAskToolName } from "../ratchet/prelude-definition";
 import type { AgentSession } from "../session/agent-session";
-import { keptModelSwitchMessage, type ModelSelection, selectedModel } from "../session/model-switch";
+import { keptModelSwitchMessage, type ModelSelection } from "../session/model-switch";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
@@ -94,7 +94,7 @@ async function selectSessionModel(
 	const result = await runtime.session.selectModel(selection);
 	if (!result.switched) {
 		if (result.interrupted) return commandConsumed();
-		return usage(keptModelSwitchMessage(selectedModel(selection), result), runtime);
+		return usage(keptModelSwitchMessage(result), runtime);
 	}
 	if (result.compactionError !== undefined) {
 		await runtime.output(`Compaction before the switch failed (${result.compactionError}); switched anyway.`);

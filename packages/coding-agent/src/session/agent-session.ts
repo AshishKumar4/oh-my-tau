@@ -463,10 +463,13 @@ import {
 import { ModelControls, type ModelControlsHost, stepRoleModelCycle } from "./model-controls";
 import {
 	type KeptModelSwitch,
+	type KeptModelSwitchReason,
 	keptModelSwitchMessage,
+	MODEL_SWITCH_SUPERSEDED,
 	type ModelSelection,
 	type ModelSelectionResult,
 	type ModelSwitchCompactor,
+	type ResolvedModelSelection,
 	selectedModel,
 } from "./model-switch";
 import {
@@ -1084,14 +1087,6 @@ interface ModelSwitchPlan<T> {
 	model: Model;
 	apply: () => Promise<T>;
 }
-
-/** Why a switch onto `target` kept the current model, as an error for callers that throw. */
-function keptSwitchError(target: Model | undefined, kept: KeptModelSwitch): Error {
-	return new Error(target ? keptModelSwitchMessage(target, kept) : `Kept the current model (${kept.reason})`);
-}
-
-/** Cause of a compact-first pass cancelled because a later model selection replaced its switch. */
-const MODEL_SWITCH_SUPERSEDED = "Superseded by a later model selection";
 
 /** A queued switch's result: the applied value, or why the current model was kept. */
 type ModelSwitchRun<T> = { kept?: undefined; value: T; compactionError?: string } | { kept: KeptModelSwitch };
@@ -13120,14 +13115,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		direction: "forward" | "backward" = "forward",
 		options?: { compact?: false },
 	): Promise<ModelCycleResult | undefined> {
-		let target: Model | undefined;
 		const run = await this.#switchModel(async () => {
 			// Resolved at its turn, from the model the previous switch left.
 			const step = await this.#models.nextCycleModel(direction);
-			target = step?.model;
 			return step && { model: step.model, apply: () => this.#models.applyCycleModel(step) };
 		}, options?.compact);
-		if (run.kept) throw keptSwitchError(target, run.kept);
+		if (run.kept) throw new Error(keptModelSwitchMessage(run.kept));
 		return run.value;
 	}
 
@@ -13149,11 +13142,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		roleOrder: readonly string[],
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
-		let target: Model | undefined;
 		const run = await this.#switchModel(() => {
 			// Resolved at its turn, from the model the previous switch left.
-			const next = stepRoleModelCycle(this.#models.getRoleModelCycle(roleOrder), direction);
-			target = next?.model;
+			const resolved = this.#resolveSelection({ kind: "role-cycle", roleOrder, direction });
+			const next = resolved?.kind === "role" ? resolved.entry : undefined;
 			return (
 				next && {
 					model: next.model,
@@ -13164,7 +13156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			);
 		});
-		if (run.kept) throw keptSwitchError(target, run.kept);
+		if (run.kept) throw new Error(keptModelSwitchMessage(run.kept));
 		return run.value;
 	}
 
@@ -15795,17 +15787,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the context to the target's own maintenance (RPC model changes).
 	 */
 	async selectModel(selection: ModelSelection, compact?: ModelSwitchCompactor | false): Promise<ModelSelectionResult> {
-		const run = await this.#switchModel(
-			() => ({ model: selectedModel(selection), apply: () => this.#applyModelSelection(selection) }),
-			compact,
-		);
+		let resolved: ResolvedModelSelection | undefined;
+		const run = await this.#switchModel(() => {
+			resolved = this.#resolveSelection(selection);
+			const target = resolved;
+			return target && { model: selectedModel(target), apply: () => this.#applyModelSelection(target) };
+		}, compact);
 		if (run.kept) return run.kept;
-		return run.compactionError === undefined
-			? { switched: true }
-			: { switched: true, compactionError: run.compactionError };
+		if (!resolved) return { switched: false, reason: "no-alternative" };
+		return {
+			switched: true,
+			...(run.compactionError === undefined ? {} : { compactionError: run.compactionError }),
+			...(resolved.kind === "role" ? { role: resolved.entry.role } : {}),
+		};
 	}
 
-	async #applyModelSelection(selection: ModelSelection): Promise<void> {
+	/** `selection` as it applies now: a role-cycle step taken from the current model, or undefined with no role to step to. */
+	#resolveSelection(selection: ModelSelection): ResolvedModelSelection | undefined {
+		if (selection.kind !== "role-cycle") return selection;
+		const entry = stepRoleModelCycle(this.#models.getRoleModelCycle(selection.roleOrder), selection.direction);
+		return entry && { kind: "role", entry };
+	}
+
+	async #applyModelSelection(selection: ResolvedModelSelection): Promise<void> {
 		switch (selection.kind) {
 			case "session":
 				await this.setModelTemporary(selection.model, selection.thinkingLevel);
@@ -15856,20 +15860,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const target = await plan();
 			if (!target) return { value: undefined };
-			if (!current()) return supersededRun;
 			const { model, apply } = target;
+			const keep = (reason: KeptModelSwitchReason): ModelSwitchRun<T> => ({
+				kept: { switched: false, reason, target: model },
+			});
+			if (!current()) return keep("superseded");
 			const compaction = compact === false ? undefined : this.#maintenance.switchCompaction(model);
 			if (!compaction) return { value: await apply() };
 			let settled: Promise<ModelSwitchRun<T>> | undefined;
 			const settle = (outcome: CompactionOutcome): Promise<ModelSwitchRun<T>> => {
 				settled ??= (async (): Promise<ModelSwitchRun<T>> => {
-					if (!current()) return supersededRun;
-					if (outcome === "cancelled") return { kept: { switched: false, reason: "cancelled" } };
+					if (!current()) return keep("superseded");
+					if (outcome === "cancelled") return keep("cancelled");
 					if (compaction === "required") {
-						if (outcome === "failed") return { kept: { switched: false, reason: "compaction-failed" } };
-						if (this.#maintenance.switchCompaction(model) === "required") {
-							return { kept: { switched: false, reason: "context-too-large" } };
-						}
+						if (outcome === "failed") return keep("compaction-failed");
+						if (this.#maintenance.switchCompaction(model) === "required") return keep("context-too-large");
 					}
 					return { value: await apply() };
 				})();

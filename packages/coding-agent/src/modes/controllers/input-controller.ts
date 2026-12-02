@@ -51,7 +51,6 @@ import { openLocalFileInEditor } from "../local-file-editor";
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { stepRoleModelCycle } from "../../session/model-controls";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
@@ -3165,17 +3164,15 @@ export class InputController {
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
 		try {
 			const cycleOrder = cfgCycleOrder.get(settings);
-			const viewed = this.ctx.viewSession;
-			const next = stepRoleModelCycle(viewed.getRoleModelCycle(cycleOrder), direction);
-			if (!next) {
-				this.ctx.showStatus("Only one role model available");
-				return;
-			}
+			// The step is taken when the switch's turn comes, from the model the switch ahead of it left.
 			await this.ctx.selectModel(
-				{ kind: "role", entry: next },
+				{ kind: "role-cycle", roleOrder: cycleOrder, direction },
 				{
 					onResult: result => {
-						if (!result.switched) return;
+						if (!result.switched) {
+							if (result.reason === "no-alternative") this.ctx.showStatus("Only one role model available");
+							return;
+						}
 						this.ctx.statusLine.invalidate();
 						this.ctx.updateEditorBorderColor();
 						// The status line already reports the resolved model + thinking level, so
@@ -3185,7 +3182,7 @@ export class InputController {
 						// so it updates in place instead of stacking duplicates in the scrollback.
 						this.ctx.showModelCycleTrack(
 							cycleOrder.map(role => ({ label: role })),
-							cycleOrder.indexOf(next.role),
+							result.role === undefined ? -1 : cycleOrder.indexOf(result.role),
 						);
 					},
 				},

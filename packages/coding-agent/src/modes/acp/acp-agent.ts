@@ -2516,7 +2516,7 @@ export class AcpAgent implements Agent {
 		if (!model) {
 			throw new Error(`Unknown ACP model: ${modelId}`);
 		}
-		requireSwitched(model, await session.selectModel({ kind: "model", model }));
+		requireSwitched(await session.selectModel({ kind: "model", model }));
 	}
 
 	#setThinkingLevelById(session: AgentSession, value: string): void {

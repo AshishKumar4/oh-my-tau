@@ -553,9 +553,14 @@ function localModel(session: AgentSession, model: Model): Model {
 
 /** `selection` with its model resolved in the worker's registry. */
 function localSelection(session: AgentSession, selection: ModelSelection): ModelSelection {
-	return selection.kind === "role"
-		? { ...selection, entry: { ...selection.entry, model: localModel(session, selection.entry.model) } }
-		: { ...selection, model: localModel(session, selection.model) };
+	switch (selection.kind) {
+		case "role":
+			return { ...selection, entry: { ...selection.entry, model: localModel(session, selection.entry.model) } };
+		case "role-cycle":
+			return selection;
+		default:
+			return { ...selection, model: localModel(session, selection.model) };
+	}
 }
 
 /** Worker-side implementation of {@link SessionHostProtocol}; commands flush state before their result posts. */
