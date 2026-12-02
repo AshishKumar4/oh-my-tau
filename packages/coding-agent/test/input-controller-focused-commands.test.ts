@@ -226,19 +226,33 @@ describe("focused subagent view slash commands", () => {
 
 	it("cycles the focused agent's thinking level and role model, not the main session's", async () => {
 		const focused = createFocusedContext();
+		const roleCycle = (current: number) => ({
+			models: [
+				{ role: "default", model: { provider: "p", id: "default-model" }, explicitThinkingLevel: false },
+				{ role: "slow", model: { provider: "p", id: "slow-model" }, explicitThinkingLevel: false },
+			],
+			currentIndex: current,
+		});
 		const focusedCycleThinking = vi.fn(() => "high");
-		const focusedCycleRoles = vi.fn(async () => ({ role: "slow" }));
+		const focusedApplyRole = vi.fn(async () => {});
 		const mainCycleThinking = vi.fn(() => "low");
-		const mainCycleRoles = vi.fn(async () => ({ role: "default" }));
+		const mainApplyRole = vi.fn(async () => {});
+		const mainSwitch = vi.fn(async () => ({ switched: true, value: undefined }));
 		Object.assign(focused.raw.viewSession, {
 			cycleThinkingLevel: focusedCycleThinking,
-			cycleRoleModels: focusedCycleRoles,
+			getRoleModelCycle: () => roleCycle(0),
+			applyRoleModel: focusedApplyRole,
 		});
-		Object.assign(focused.raw.session, { cycleThinkingLevel: mainCycleThinking, cycleRoleModels: mainCycleRoles });
+		Object.assign(focused.raw.session, {
+			cycleThinkingLevel: mainCycleThinking,
+			getRoleModelCycle: () => roleCycle(1),
+			applyRoleModel: mainApplyRole,
+		});
 		Object.assign(focused.raw, {
 			statusLine: { invalidate: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
 			showModelCycleTrack: vi.fn(),
+			switchActiveModel: mainSwitch,
 		});
 		const controller = new InputController(focused.ctx);
 		const settingsState = beginSettingsTest();
@@ -251,9 +265,11 @@ describe("focused subagent view slash commands", () => {
 		}
 
 		expect(focusedCycleThinking).toHaveBeenCalledTimes(1);
-		expect(focusedCycleRoles).toHaveBeenCalledTimes(1);
+		expect(focusedApplyRole).toHaveBeenCalledTimes(1);
+		expect(focusedApplyRole.mock.calls[0]).toMatchObject([{ role: "slow" }]);
 		expect(mainCycleThinking).not.toHaveBeenCalled();
-		expect(mainCycleRoles).not.toHaveBeenCalled();
+		expect(mainApplyRole).not.toHaveBeenCalled();
+		expect(mainSwitch).not.toHaveBeenCalled();
 	});
 
 	it("keeps other commands gated to the main session, draft intact", async () => {

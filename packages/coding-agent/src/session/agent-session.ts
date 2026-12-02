@@ -48,6 +48,8 @@ import {
 	wireToolsFingerprint,
 } from "@oh-my-pi/pi-agent-core";
 import {
+	CompactionCancelledError,
+	type CompactionOutcome,
 	type CompactionPreparation,
 	type CompactionResult,
 	calculatePromptTokens,
@@ -458,7 +460,13 @@ import {
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
-import { ModelControls, type ModelControlsHost } from "./model-controls";
+import { ModelControls, type ModelControlsHost, stepRoleModelCycle } from "./model-controls";
+import {
+	type ModelSwitchCompactor,
+	type ModelSwitchRequest,
+	type ModelSwitchResult,
+	switchedValue,
+} from "./model-switch";
 import {
 	isPrewalkPlanNudge,
 	PrewalkCoordinator,
@@ -13084,9 +13092,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#models.setModelTemporary(model, thinkingLevel, options);
 	}
 
-	/** Cycles the scoped model set, or all available models when no scope exists. */
-	cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
-		return this.#models.cycleModel(direction);
+	/**
+	 * Cycles the scoped model set, or all available models when no scope exists, through
+	 * {@link switchModel}; a switch that keeps the current model throws.
+	 */
+	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+		const step = await this.#models.nextCycleModel(direction);
+		if (!step) return undefined;
+		return switchedValue(
+			step.model,
+			await this.switchModel({ model: step.model, apply: () => this.#models.applyCycleModel(step) }),
+		);
 	}
 
 	/** Resolves configured role models and the currently active role index. */
@@ -13099,12 +13115,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.applyRoleModel(entry);
 	}
 
-	/** Cycles the configured role models in the supplied order. */
-	cycleRoleModels(
+	/**
+	 * Cycles the configured role models in the supplied order through {@link switchModel};
+	 * a switch that keeps the current model throws.
+	 */
+	async cycleRoleModels(
 		roleOrder: readonly string[],
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
-		return this.#models.cycleRoleModels(roleOrder, direction);
+		const next = stepRoleModelCycle(this.#models.getRoleModelCycle(roleOrder), direction);
+		if (!next) return undefined;
+		switchedValue(next.model, await this.switchModel({ model: next.model, apply: () => this.applyRoleModel(next) }));
+		return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
 	}
 
 	/** Lists available models after applying the configured enabled-model filter. */
@@ -15713,12 +15735,59 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether a user switch onto `model` (`/switch`, the session-only picker) compacts with the
-	 * current model first, judged on the context `model` itself would read against its own
-	 * compaction point and window; `undefined` switches directly.
+	 * Runs a user-initiated change of this session's model (`/switch`, `/model`, the model
+	 * pickers and hub, role cycling, RPC and ACP model setters): the one place that decides,
+	 * from the context `request.model` itself would read against its own compaction point and
+	 * window, whether to compact with the current model first, runs that pass, and applies or
+	 * keeps the model. A cancelled pass keeps the current model, and so does a failed one the
+	 * target's window needed or one that leaves the target still unable to hold the context;
+	 * any other failed pass still switches and the target compacts that history itself. The
+	 * switch is applied before queued prompts run, so they execute on the target.
 	 */
-	switchCompaction(model: Model): SwitchCompaction | undefined {
-		return this.#maintenance.switchCompaction(model);
+	async switchModel<T>(request: ModelSwitchRequest<T>): Promise<ModelSwitchResult<T>> {
+		const { model, apply } = request;
+		const compaction = this.#maintenance.switchCompaction(model);
+		if (!compaction) return { switched: true, value: await apply() };
+		let error: unknown;
+		const compact: ModelSwitchCompactor =
+			request.compact ??
+			(async (readerModel, beforeFlush) => {
+				let outcome: CompactionOutcome = "ok";
+				try {
+					await this.compact(undefined, { readerModel });
+				} catch (cause) {
+					error = cause;
+					outcome = cause instanceof CompactionCancelledError ? "cancelled" : "failed";
+				}
+				await beforeFlush(outcome);
+				return outcome;
+			});
+		let settled: Promise<ModelSwitchResult<T>> | undefined;
+		const settle = (outcome: CompactionOutcome): Promise<ModelSwitchResult<T>> => {
+			settled ??= this.#settleModelSwitch(request, compaction, outcome, () => error);
+			return settled;
+		};
+		const outcome = await compact(model, async passOutcome => {
+			await settle(passOutcome);
+		});
+		return settle(outcome);
+	}
+
+	async #settleModelSwitch<T>(
+		{ model, apply }: ModelSwitchRequest<T>,
+		compaction: SwitchCompaction,
+		outcome: CompactionOutcome,
+		error: () => unknown,
+	): Promise<ModelSwitchResult<T>> {
+		if (outcome === "cancelled") return { switched: false, reason: "cancelled", error: error() };
+		if (compaction === "required") {
+			if (outcome === "failed") return { switched: false, reason: "compaction-failed", error: error() };
+			if (this.#maintenance.switchCompaction(model) === "required") {
+				return { switched: false, reason: "context-too-large" };
+			}
+		}
+		const value = await apply();
+		return outcome === "failed" ? { switched: true, value, compactionError: error() } : { switched: true, value };
 	}
 
 	/**

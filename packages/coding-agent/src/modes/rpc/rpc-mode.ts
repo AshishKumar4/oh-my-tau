@@ -57,6 +57,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
+import { switchedValue } from "../../session/model-switch";
 import { probeSessionLeases } from "../../session/session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -913,9 +914,20 @@ export async function handleRpcSessionChange(
 	throw new Error("Unsupported RPC session change command");
 }
 
+/**
+ * RPC's model selection (`set_model`, `open_session`/`switch_session` with a model): the session's
+ * one switch, which may compact first. A switch the session keeps is an error to the client.
+ */
+export async function selectRpcModel(
+	session: Pick<AgentSession, "switchModel" | "setModel">,
+	model: Model,
+): Promise<void> {
+	switchedValue(model, await session.switchModel({ model, apply: () => session.setModel(model) }));
+}
+
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
-	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel"
+	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel" | "switchModel"
 >;
 
 /**
@@ -955,7 +967,7 @@ export async function openRpcSession(
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
 	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !modelsAreEqual(session.model, model)) await session.setModel(model);
+	if (!cancelled && model && !modelsAreEqual(session.model, model)) await selectRpcModel(session, model);
 	return {
 		cancelled,
 		resumed: !cancelled && latest !== null,
@@ -2530,7 +2542,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await session.setModel(model);
+				await selectRpcModel(session, model);
 				return success(id, "set_model", model);
 			}
 

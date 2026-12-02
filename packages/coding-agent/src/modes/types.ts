@@ -38,6 +38,7 @@ import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
+import type { ModelSwitchResult } from "../session/model-switch";
 import type { SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
 import type { ShakeMode } from "../session/shake-types";
@@ -610,6 +611,16 @@ export interface InteractiveModeContext {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
 	): Promise<CompactionOutcome>;
+	/**
+	 * Runs a user change of the active session's model through `AgentSession.switchModel`,
+	 * compacting first with this mode's `/compact` (loader, queued prompts run on the target).
+	 * `beforeCompact` runs only when a compaction starts (closing a picker so the loader shows).
+	 */
+	switchActiveModel<T>(
+		model: Model,
+		apply: () => Promise<T>,
+		beforeCompact?: () => void,
+	): Promise<ModelSwitchResult<T>>;
 	handleHandoffCommand(customInstructions?: string): Promise<void>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
 	handleMoveCommand(targetPath?: string): Promise<void>;

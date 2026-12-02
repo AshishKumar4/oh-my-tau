@@ -156,6 +156,7 @@ import {
 } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
+import { keptModelSwitchMessage, type ModelSwitchResult } from "../session/model-switch";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
@@ -9555,6 +9556,27 @@ export class InteractiveMode implements InteractiveModeContext {
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
 	): Promise<CompactionOutcome> {
 		return this.#commandController.handleCompactCommand(customInstructions, mode, beforeFlush, options);
+	}
+
+	async switchActiveModel<T>(
+		model: Model,
+		apply: () => Promise<T>,
+		beforeCompact?: () => void,
+	): Promise<ModelSwitchResult<T>> {
+		const result = await this.session.switchModel({
+			model,
+			apply,
+			// The target reads what this pass writes: no provider-native method it cannot replay.
+			compact: (readerModel, beforeFlush) => {
+				beforeCompact?.();
+				return this.handleCompactCommand(undefined, undefined, beforeFlush, { readerModel });
+			},
+		});
+		// `/compact` already reported a cancelled or failed pass.
+		if (!result.switched && result.reason === "context-too-large") {
+			this.showError(keptModelSwitchMessage(model, result));
+		}
+		return result;
 	}
 
 	handleHandoffCommand(customInstructions?: string): Promise<void> {

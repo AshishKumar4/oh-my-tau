@@ -51,6 +51,7 @@ import { openLocalFileInEditor } from "../local-file-editor";
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { stepRoleModelCycle } from "../../session/model-controls";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
@@ -3157,14 +3158,22 @@ export class InputController {
 		}
 	}
 
+	/**
+	 * Ctrl+P: step the viewed session through the configured role models. The active session's
+	 * step runs through `switchActiveModel`; a focused subagent steps directly (see the model picker).
+	 */
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
 		try {
 			const cycleOrder = cfgCycleOrder.get(settings);
-			const result = await this.ctx.viewSession.cycleRoleModels(cycleOrder, direction);
-			if (!result) {
+			const viewed = this.ctx.viewSession;
+			const next = stepRoleModelCycle(viewed.getRoleModelCycle(cycleOrder), direction);
+			if (!next) {
 				this.ctx.showStatus("Only one role model available");
 				return;
 			}
+			const apply = () => viewed.applyRoleModel(next);
+			if (this.ctx.focusedAgentId) await apply();
+			else if (!(await this.ctx.switchActiveModel(next.model, apply)).switched) return;
 
 			this.ctx.statusLine.invalidate();
 			this.ctx.updateEditorBorderColor();
@@ -3175,7 +3184,7 @@ export class InputController {
 			// so it updates in place instead of stacking duplicates in the scrollback.
 			this.ctx.showModelCycleTrack(
 				cycleOrder.map(role => ({ label: role })),
-				cycleOrder.indexOf(result.role),
+				cycleOrder.indexOf(next.role),
 			);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

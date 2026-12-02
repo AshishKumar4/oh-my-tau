@@ -1,5 +1,4 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import type { OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
 import { maskApiKey } from "@oh-my-pi/pi-ai/auth-storage";
@@ -777,7 +776,7 @@ export class SelectorController {
 
 	/**
 	 * Apply a session-only model to the viewed session: update agent state but
-	 * never persist to settings, compacting first as {@link #switchAfterCompaction} decides.
+	 * never persist to settings, through {@link #switchViewedModel}.
 	 */
 	async #applySessionModel(
 		model: Model,
@@ -787,7 +786,7 @@ export class SelectorController {
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		await this.#switchAfterCompaction(
+		await this.#switchViewedModel(
 			model,
 			async () => {
 				const level = thinkingLevel ?? target.resolveTemporaryModelThinkingLevel(model);
@@ -806,42 +805,18 @@ export class SelectorController {
 	}
 
 	/**
-	 * Run `apply`, a user switch of the viewed session onto `model`. When the session says
-	 * `model` would land over its compaction point or window (`AgentSession.switchCompaction`),
-	 * compaction runs with the current model first; the switch runs in the before-flush hook so
-	 * any prompt queued during compaction executes on the target model, and the idempotent
-	 * post-return call covers the early "nothing to compact" return that skips the hook. A
-	 * cancelled compaction keeps the current model, and so does a failed one the target could
-	 * not hold; any other failed pass still switches and the target compacts that history
-	 * itself. A focused subagent switches directly: `/compact` drives the main session, and the
-	 * agent's own context maintenance recovers an oversized transcript on its next turn.
-	 * `beforeCompact` runs only when a compaction starts. A pass the target's window needed that still
-	 * leaves it unable to hold the context keeps the current model too.
+	 * Run `apply`, a user switch of the viewed session onto `model`: the active session's
+	 * through `switchActiveModel` (compact first as the session decides). A focused subagent
+	 * switches directly: its handle may live in another process, `/compact` drives the main
+	 * session, and the agent's own context maintenance recovers an oversized transcript on
+	 * its next turn.
 	 */
-	async #switchAfterCompaction(model: Model, apply: () => Promise<void>, beforeCompact?: () => void): Promise<void> {
-		const session = this.ctx.session;
-		const compaction = this.ctx.focusedAgentId ? undefined : session.switchCompaction(model);
-		if (!compaction) {
+	async #switchViewedModel(model: Model, apply: () => Promise<void>, beforeCompact?: () => void): Promise<void> {
+		if (this.ctx.focusedAgentId) {
 			await apply();
 			return;
 		}
-		beforeCompact?.();
-		let settled = false;
-		const switchOnOutcome = async (outcome: CompactionOutcome) => {
-			if (settled) return;
-			settled = true;
-			if (outcome === "cancelled") return;
-			if (compaction === "required" && (outcome === "failed" || session.switchCompaction(model) === "required")) {
-				if (outcome === "ok") this.ctx.showError(`${model.provider}/${model.id} still cannot hold this context.`);
-				return;
-			}
-			await apply();
-		};
-		// The target reads what this pass writes: no provider-native method it cannot replay.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchOnOutcome, {
-			readerModel: model,
-		});
-		await switchOnOutcome(outcome);
+		await this.ctx.switchActiveModel(model, apply, beforeCompact);
 	}
 
 	/**
@@ -890,7 +865,7 @@ export class SelectorController {
 				onPickRole: async entry => {
 					if (!isCurrent()) return;
 					try {
-						await this.#switchAfterCompaction(
+						await this.#switchViewedModel(
 							entry.model,
 							async () => {
 								await viewed.applyRoleModel(entry);
@@ -1027,12 +1002,18 @@ export class SelectorController {
 									cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
 								}
 							} else {
-								const { switched } = await this.ctx.session.setModel(model, role, {
-									selector,
-									thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
-									persist: targetScope === "global",
-								});
-								if (!switched) return false;
+								// The hub closes before a compaction so its loader is visible.
+								const result = await this.ctx.switchActiveModel(
+									model,
+									() =>
+										this.ctx.session.setModel(model, role, {
+											selector,
+											thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
+											persist: targetScope === "global",
+										}),
+									done,
+								);
+								if (!result.switched || !result.value.switched) return false;
 								if (targetScope === "project") {
 									this.ctx.settings.setProjectModelRole(
 										"default",
@@ -1130,13 +1111,18 @@ export class SelectorController {
 										}
 									}
 									const effectiveIsAuto = isAuto || isAutoFromDefault;
-									const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
-										persist: false,
-										thinkingLevel: effectiveIsAuto
-											? ThinkingLevel.Inherit
-											: (concreteThinking ?? ThinkingLevel.Inherit),
-									});
-									if (!switched) return;
+									const result = await this.ctx.switchActiveModel(
+										fallbackModel,
+										() =>
+											this.ctx.session.setModel(fallbackModel, "default", {
+												persist: false,
+												thinkingLevel: effectiveIsAuto
+													? ThinkingLevel.Inherit
+													: (concreteThinking ?? ThinkingLevel.Inherit),
+											}),
+										done,
+									);
+									if (!result.switched || !result.value.switched) return;
 									if (effectiveIsAuto) {
 										this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
 									} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {

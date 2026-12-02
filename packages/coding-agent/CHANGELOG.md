@@ -15,7 +15,7 @@
 - Compaction decisions between tool calls ignore usage from before the latest compaction and account for subsequent history reductions.
 - Date and directory reminders use the first persistent user message, so a transient hook message does not move the reminder.
 - After an OpenAI remote compaction, `/switch` and Alt+P to a model that cannot read it (such as Claude) hand off with the OpenAI model first when the history behind the compaction does not fit the new model ([#20099](https://github.com/can1357/oh-my-pi/issues/20099)).
-- `/switch` and Alt+P compact with the current model first whenever the new model, counting the context it would read, would land over its own compaction point, so a switch no longer compacts again on its first request. A failed pass still switches unless the new model's window cannot hold the context.
+- Every model switch (`/switch`, `/model`, Alt+P and its quick roles, the `/model` hub, Ctrl+P, RPC `set_model`/`cycle_model`, the ACP model setter) compacts with the current model first whenever the new model, counting the context it would read, would land over its own compaction point, so a switch no longer compacts again on its first request. A failed pass still switches unless the new model's window cannot hold the context.
 - After a model switch the context figure and compaction decisions count the transcript in the new model's tokenizer until it reports its own usage, instead of reusing the previous model's figure.
 - Prompt-cache warming stops after `/shake`, `/drop-images` or tool-output pruning rewrite messages the warmed request already sent, instead of replaying the old prompt ([#20898](https://github.com/can1357/oh-my-pi/issues/20898))
 - Cache warming no longer sends a refresh after sleep or another timer delay leaves less than ten seconds before cache expiry ([#20366](https://github.com/can1357/oh-my-pi/issues/20366))
@@ -1305,6 +1305,7 @@
 - Fixed an `ask` note added right after picking an answer landing on the next question's answer, in Tern and the TUI; Note now goes to the answer just picked until the next question gets other input ([#17126](https://github.com/can1357/oh-my-pi/pull/17126) by [@H4vC](https://github.com/H4vC))
 
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@add60d3a7727](https://github.com/can1357/oh-my-pi/blob/add60d3a77271718311dd03e312f8b30dc646b07/packages/coding-agent/CHANGELOG.md).
+
 ## [18.13.0] - 2026-10-26
 
 ### Breaking Changes
@@ -1859,6 +1860,7 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@add60d3a7727](
 ### Removed
 
 - Removed the bundled `sonic` and `security-reviewer` agents. Revived subagents keep the tools they ran with, `/recover` restarts their transcripts as `task` and `reviewer`, and vibe sessions restore `sonic` workers as `fast` workers. `task.agentModelOverrides` entries for either name no longer apply
+
 ## [18.11.2] - 2026-10-16
 
 ### Added
@@ -1927,6 +1929,7 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@add60d3a7727](
 - Fixed the macOS `computer` tool letting the display sleep and lock in a turn that went 5 minutes without a desktop action; it now keeps the display awake until the turn ends or asks for your answer, then lets it sleep ([#15762](https://github.com/can1357/oh-my-pi/pull/15762) by [@will-bogusz](https://github.com/will-bogusz))
 
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@72d5cf31d861](https://github.com/can1357/oh-my-pi/blob/72d5cf31d86101eb0e17beaeda98582938c2eb78/packages/coding-agent/CHANGELOG.md).
+
 ## [18.11.1] - 2026-10-15
 
 ### Added
@@ -3013,6 +3016,7 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@72d5cf31d861](
 - Fixed `computer.window(74)` matching every open window and `computer.window({ id: 74 })` matching none; a numeric id now resolves the same window as `"74"` ([#13649](https://github.com/can1357/oh-my-pi/pull/13649) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed speculative task launch starting a flat-form `fork` spawn as soon as its call finished streaming, before the parent turn finished, which ran the child without the inherited conversation; forking spawns now always start at dispatch from the finished parent turn.
 - Fixed hosted OpenAI web search on hosts that accept only string tool_choice values, such as Command Code ([#13666](https://github.com/can1357/oh-my-pi/pull/13666) by [@riicodespretty](https://github.com/riicodespretty))
+
 ### Added
 
 - Added `/fast ultra` to select OpenAI's Ultrafast service tier on models that offer it (OpenAI API with preview access, or Codex models that advertise it, such as GPT-6.1 Sol once Ultrafast rolls out); `/fast off` clears it and `/fast status` reports `ultra`. `ultrafast` is also accepted by `tier.openai`, `tier.subagent`, `tier.advisor`, and `--service-tier` ([#13782](https://github.com/can1357/oh-my-pi/pull/13782) by [@H4vC](https://github.com/H4vC)).
@@ -3043,7 +3047,6 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@72d5cf31d861](
 - xAI web search honors `XAI_BASE_URL` again when the selected model uses the bundled `https://api.x.ai/v1` endpoint; a custom `baseUrl` from models.yml still wins, and official `xai-oauth` OAuth credentials always stay on the bundled endpoint (API keys, including command-backed ones, follow the override as in chat and image generation).
 
 ### Removed
-
 
 ## [18.4.3] - 2026-09-28
 
@@ -3084,6 +3087,7 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@72d5cf31d861](
 ### Removed
 
 - Removed the web search provider picker from `omp setup`; set the `web` model role (or keep the free default chain) instead.
+
 ### Fixed
 
 - Fixed `wait` with no owned background job handing the turn back every 5 seconds to 5 minutes while a running peer could still message it, which cost a full turn per return; it now blocks until a message arrives, and returns at once when a running peer can resume only on the caller's result (an inline `task` spawn, a blocking `sidekick` handoff, an eval `wait()`, or a `wait` on the caller's job) and no sibling it also awaits can still act, naming that peer, or when every running peer is itself blocked waiting (on a message, on the caller, or on another blocked agent).
@@ -3703,6 +3707,7 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@72d5cf31d861](
 - Agent definitions can opt in with `sidekick: true` so a subagent leads a sidekick of its own under Fusion; `/fusion status` lists every live sidekick with its owner.
 
 ### Fixed
+
 - `@upstream` routing selectors accept tiered OpenRouter slugs (`openrouter/google/gemini-3.8-flash@google-ai-studio/priority`), and `omp bench` labels each routed model with its upstream.
 - Added keyless Parallel web search when the provider is explicitly selected ([#9770](https://github.com/can1357/oh-my-pi/pull/9770) by [@georgeatparallel](https://github.com/georgeatparallel)).
 - Sloppy edits support `<SM:AFTER>` to insert new lines after an anchor without repeating or replacing it.
@@ -4222,7 +4227,9 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@72d5cf31d861](
 ### Added
 
 - `omp auth-gateway serve --record-harness` records your own Claude Code or Codex install's harness surface into the harness prompt cache: point the client at the gateway with a dummy token, take one turn, and a profiled model (`claude-opus-5`, `claude-fable-5`, `claude-fable-5-1` on the Anthropic Messages API; `gpt-6-astra`, `gpt-5.6-sol` on the Codex route) is served that prompt instead of omp's own template. Captures are keyed by the client version and entrypoint the request states, keep the first capture each key produces, store only the `CLAUDE.md`/`AGENTS.md` needles the recorded prompt block carries, hold only the client's base prompt on the Codex side (no memory folder, skill catalog or sandbox policy from the recording machine), are written `0600` with `--no-auth` refusing a non-loopback bind, and are refused with a logged reason and nothing written for a different client surface, an empty prompt or tool surface, or a degraded client path. `/model` and the session-status overlay name the vendor capture a session is being served, and `/session` plus `omp stats --summary` break prompt-cache hit rate down per harness profile (`native`, `claude-code`, `codex`).
+
 ### Fixed
+
 - Enable `tui.mouse` to focus live subagent cards and jump-list rows by clicking them, with a hover highlight on the target; native selection becomes Shift+drag while on ([#11737](https://github.com/can1357/oh-my-pi/pull/11737) by [@H4vC](https://github.com/H4vC)).
 - The pinned `Subagents` block now lists every live agent, collapsed to a few rows with a click expander by default; `display.pinnedAgents` switches it to `full` or `off` ([#11737](https://github.com/can1357/oh-my-pi/pull/11737) by [@H4vC](https://github.com/H4vC)).
 - The `remote` compaction method now covers Claude: Anthropic server-side compaction (`compact-2026-01-12` beta) runs behind the existing `compaction.methodOrder` / `compaction.remoteEnabled` gates for first-party Anthropic models, persists its plain-text summary with a native replay payload that later Anthropic turns send back as a `compaction` block, and falls through to the next configured method on failure like OpenAI server compaction.
@@ -4369,7 +4376,8 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@72d5cf31d861](
 
 ### Fixed
 
-	- Fixed GPT-6 Astra extended-context support and preserved maximum context windows reported by OpenAI Codex discovery ([#10980](https://github.com/can1357/oh-my-pi/pull/10980) by [@H4vC](https://github.com/H4vC)).
+    - Fixed GPT-6 Astra extended-context support and preserved maximum context windows reported by OpenAI Codex discovery ([#10980](https://github.com/can1357/oh-my-pi/pull/10980) by [@H4vC](https://github.com/H4vC)).
+
 - Subagent `yield` no longer rejects a valid `data` payload because a non-strict OpenAI-compatible backend filled the optional `error` field with `""`; previously the worker retried the identical call until the invalid-yield cap and the parent received nothing.
 - Fixed fullscreen `/copy` outlining only a lazily created grouped Read card, so Enter copies the assistant yield instead of tool output.
 - `memory://` now resolves against the session that issued it: a caller's own memory backend answers `memory://<id>`, so co-located sessions no longer read each other's memory rows, and a caller whose session is no longer live fails closed instead of being answered by a peer. Prompt completion binds to the same caller, so `memory://<memory-id>` stays on offer while a subagent shares the working directory. Advisors retain their owning session's memory access even without a session file.

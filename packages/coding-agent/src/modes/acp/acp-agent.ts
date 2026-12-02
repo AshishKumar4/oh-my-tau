@@ -71,6 +71,7 @@ import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { switchedValue } from "../../session/model-switch";
 import type { UsageStatistics } from "../../session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
@@ -2515,7 +2516,7 @@ export class AcpAgent implements Agent {
 		if (!model) {
 			throw new Error(`Unknown ACP model: ${modelId}`);
 		}
-		await session.setModel(model);
+		switchedValue(model, await session.switchModel({ model, apply: () => session.setModel(model) }));
 	}
 
 	#setThinkingLevelById(session: AgentSession, value: string): void {

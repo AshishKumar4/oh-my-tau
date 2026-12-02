@@ -43,7 +43,7 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
-import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
+import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -91,6 +91,24 @@ export function roleThinkingLevelForModel(
 		if (modelsAreEqual(resolved.model, model)) return resolved.thinkingLevel;
 	}
 	return undefined;
+}
+
+/** The role model `direction` steps to from the active one in `cycle`, or undefined when there is no other. */
+export function stepRoleModelCycle(
+	cycle: RoleModelCycle | undefined,
+	direction: "forward" | "backward",
+): ResolvedRoleModel | undefined {
+	if (!cycle || cycle.models.length <= 1) return undefined;
+	const step = direction === "backward" ? -1 : 1;
+	return cycle.models[(cycle.currentIndex + step + cycle.models.length) % cycle.models.length];
+}
+
+/** The model a model-cycle step moves to; see {@link ModelControls.nextCycleModel}. */
+export interface ModelCycleStep {
+	model: Model;
+	/** The scoped model's configured level, applied unless thinking is automatic. */
+	thinkingLevel?: ThinkingLevel;
+	isScoped: boolean;
 }
 
 /**
@@ -407,16 +425,53 @@ export class ModelControls {
 	}
 
 	/**
-	 * Cycle to next/previous model.
-	 * Uses scoped models (from --models flag) if available, otherwise all available models.
-	 * @param direction - "forward" (default) or "backward"
-	 * @returns The new model info, or undefined if only one model available
+	 * The model a cycle step moves to: the next or previous scoped model with credentials when
+	 * a scope exists (`--models`), otherwise the next or previous available model. Undefined
+	 * when there is no other model.
+	 * @throws Error if the next available model has no API key
 	 */
-	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+	async nextCycleModel(direction: "forward" | "backward"): Promise<ModelCycleStep | undefined> {
 		if (this.scopedModels.length > 0) {
-			return this.#cycleScopedModel(direction);
+			const scopedModels = await this.#getScopedModelsWithApiKey();
+			if (scopedModels.length <= 1) return undefined;
+			const currentIndex = Math.max(
+				0,
+				scopedModels.findIndex(sm => modelsAreEqual(sm.model, this.#model)),
+			);
+			const next = scopedModels[stepIndex(currentIndex, scopedModels.length, direction)];
+			return { model: next.model, thinkingLevel: next.thinkingLevel, isScoped: true };
 		}
-		return this.#cycleAvailableModel(direction);
+		const availableModels = this.#host.modelRegistry.getAvailable();
+		if (availableModels.length <= 1) return undefined;
+		const currentIndex = Math.max(
+			0,
+			availableModels.findIndex(m => modelsAreEqual(m, this.#model)),
+		);
+		const nextModel = availableModels[stepIndex(currentIndex, availableModels.length, direction)];
+		const apiKey = await this.#host.modelRegistry.getApiKey(nextModel, this.#host.sessionId());
+		if (!apiKey) {
+			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
+		}
+		return { model: nextModel, isScoped: false };
+	}
+
+	/** Makes `step` the active model, with the scoped model's thinking level or the current one. */
+	async applyCycleModel(step: ModelCycleStep): Promise<ModelCycleResult> {
+		const previousEditMode = this.#host.resolveActiveEditMode();
+		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(step.model));
+		this.#host.clearActiveRetryFallback();
+		await this.#host.setModelWithProviderSessionReset(step.model);
+		this.#host.sessionManager.appendModelChange(`${step.model.provider}/${step.model.id}`);
+		this.#host.settings.getStorage()?.recordModelUsage(`${step.model.provider}/${step.model.id}`);
+		if (step.isScoped) {
+			// Apply the scoped model's configured thinking level, preserving auto.
+			this.setThinkingLevel(this.#autoThinking ? AUTO_THINKING : step.thinkingLevel);
+		} else {
+			// Re-apply the current thinking level (or auto) for the newly selected model
+			this.#reapplyThinkingLevel();
+		}
+		await this.#host.syncAfterModelChange(previousEditMode);
+		return { model: step.model, thinkingLevel: this.thinkingLevel, isScoped: step.isScoped };
 	}
 
 	/**
@@ -452,27 +507,6 @@ export class ModelControls {
 		}
 	}
 
-	/**
-	 * Cycle through configured role models in a fixed order.
-	 * Skips missing roles and changes only the active session model.
-	 * @param roleOrder - Order of roles to cycle through (e.g., ["slow", "default", "smol"])
-	 * @param direction - "forward" (default) or "backward"
-	 */
-	async cycleRoleModels(
-		roleOrder: readonly string[],
-		direction: "forward" | "backward" = "forward",
-	): Promise<RoleModelCycleResult | undefined> {
-		const cycle = this.getRoleModelCycle(roleOrder);
-		if (!cycle || cycle.models.length <= 1) return undefined;
-
-		const step = direction === "backward" ? -1 : 1;
-		const next = cycle.models[(cycle.currentIndex + step + cycle.models.length) % cycle.models.length];
-
-		await this.applyRoleModel(next);
-
-		return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
-	}
-
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {
 		const apiKeysByProvider = new Map<string, string | undefined>();
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
@@ -493,63 +527,6 @@ export class ModelControls {
 		}
 
 		return result;
-	}
-
-	async #cycleScopedModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
-		const previousEditMode = this.#host.resolveActiveEditMode();
-		const scopedModels = await this.#getScopedModelsWithApiKey();
-		if (scopedModels.length <= 1) return undefined;
-
-		const currentModel = this.#model;
-		let currentIndex = scopedModels.findIndex(sm => modelsAreEqual(sm.model, currentModel));
-
-		if (currentIndex === -1) currentIndex = 0;
-		const len = scopedModels.length;
-		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
-		const next = scopedModels[nextIndex];
-
-		// Apply model
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(next.model));
-		this.#host.clearActiveRetryFallback();
-		await this.#host.setModelWithProviderSessionReset(next.model);
-		this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`);
-		this.#host.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
-
-		// Apply the scoped model's configured thinking level, preserving auto.
-		this.setThinkingLevel(this.#autoThinking ? AUTO_THINKING : next.thinkingLevel);
-		await this.#host.syncAfterModelChange(previousEditMode);
-
-		return { model: next.model, thinkingLevel: this.thinkingLevel, isScoped: true };
-	}
-
-	async #cycleAvailableModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
-		const previousEditMode = this.#host.resolveActiveEditMode();
-		const availableModels = this.#host.modelRegistry.getAvailable();
-		if (availableModels.length <= 1) return undefined;
-
-		const currentModel = this.#model;
-		let currentIndex = availableModels.findIndex(m => modelsAreEqual(m, currentModel));
-
-		if (currentIndex === -1) currentIndex = 0;
-		const len = availableModels.length;
-		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
-		const nextModel = availableModels[nextIndex];
-
-		const apiKey = await this.#host.modelRegistry.getApiKey(nextModel, this.#host.sessionId());
-		if (!apiKey) {
-			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
-		}
-
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
-		this.#host.clearActiveRetryFallback();
-		await this.#host.setModelWithProviderSessionReset(nextModel);
-		this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`);
-		this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
-		// Re-apply the current thinking level (or auto) for the newly selected model
-		this.#reapplyThinkingLevel();
-		await this.#host.syncAfterModelChange(previousEditMode);
-
-		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
 	}
 
 	/**
@@ -954,4 +931,8 @@ export class ModelControls {
 		if (!this.#model) return [];
 		return getSupportedEfforts(this.#model);
 	}
+}
+
+function stepIndex(index: number, length: number, direction: "forward" | "backward"): number {
+	return direction === "forward" ? (index + 1) % length : (index - 1 + length) % length;
 }

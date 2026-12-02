@@ -15,6 +15,7 @@ import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { ModelSwitchResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -85,7 +86,7 @@ interface FakeAcpBuiltinSession {
 	};
 	setModel(model: unknown): Promise<void>;
 	setModelTemporary(model: unknown, thinkingLevel?: string): Promise<void>;
-	switchCompaction(model: unknown): "required" | "preferred" | undefined;
+	switchModel<T>(request: { model: unknown; apply: () => Promise<T> }): Promise<ModelSwitchResult<T>>;
 	listResetCredits: () => Promise<ResetCreditAccountStatus[]>;
 	redeemResetCredit: (target: ResetCreditTarget) => Promise<ResetCreditRedeemOutcome>;
 }
@@ -197,7 +198,10 @@ function createRuntime() {
 		},
 		async setModel(_model: unknown) {},
 		async setModelTemporary(_model: unknown, _thinkingLevel?: string) {},
-		switchCompaction: (_model: unknown) => undefined,
+		// The session's switch: nothing to compact here, so it applies at once.
+		async switchModel<T>({ apply }: { apply: () => Promise<T> }): Promise<ModelSwitchResult<T>> {
+			return { switched: true, value: await apply() };
+		},
 	};
 	const typedSession = session as unknown as AgentSession & FakeAcpBuiltinSession;
 	const fakeSessionManager = {
@@ -837,43 +841,62 @@ describe("ACP builtin slash commands", () => {
 		expect(temporarySpy).toHaveBeenCalledWith(available[1], undefined);
 	});
 
-	// Contract: /switch outside the TUI compacts with the current model first exactly as the picker
-	// does. A failed pass the target's window needed keeps the current model; any other failed pass
-	// still switches; a host interrupt keeps the model without an out-of-turn message.
-	describe("switch with compaction first", () => {
+	// Contract: /switch and /model outside the TUI hand the change to the session's one switch,
+	// which may compact first, and report its result: a kept model fails the command with the reason,
+	// a failed pass the target did not need is reported before the switch, and a host interrupt keeps
+	// the model without an out-of-turn message.
+	describe("switching through the session's switch", () => {
 		const target = { provider: "anthropic", id: "claude-opus-4-5", contextWindow: 200_000 };
 
-		function switchRuntime(compaction: "required" | "preferred", failure: unknown) {
+		function switchRuntime(result: (apply: () => Promise<unknown>) => Promise<ModelSwitchResult<unknown>>) {
 			const harness = createRuntime();
 			harness.session.getAvailableModels = () => [target];
-			harness.session.switchCompaction = () => compaction;
-			const compactSpy = spyOn(harness.session, "compact").mockRejectedValue(failure);
+			const switchSpy = spyOn(harness.session, "switchModel").mockImplementation(
+				async ({ apply }) => (await result(apply)) as never,
+			);
 			const temporarySpy = spyOn(harness.session, "setModelTemporary").mockResolvedValue(undefined);
-			return { ...harness, compactSpy, temporarySpy };
+			const setModelSpy = spyOn(harness.session, "setModel").mockResolvedValue(undefined);
+			return { ...harness, switchSpy, temporarySpy, setModelSpy };
 		}
 
-		it("keeps the current model when the pass the target's window needs fails", async () => {
-			const { output, runtime, compactSpy, temporarySpy } = switchRuntime("required", new Error("summarizer down"));
+		it.each(["/switch opus", "/model opus"])("%s keeps the current model when the session keeps it", async text => {
+			const failure = new Error("summarizer down");
+			const { output, runtime, switchSpy, temporarySpy, setModelSpy } = switchRuntime(async () => ({
+				switched: false,
+				reason: "compaction-failed",
+				error: failure,
+			}));
 
-			await executeAcpBuiltinSlashCommand("/switch opus", runtime);
+			const result = await executeAcpBuiltinSlashCommand(text, runtime);
 
-			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(switchSpy.mock.calls[0]?.[0].model).toBe(target);
 			expect(temporarySpy).not.toHaveBeenCalled();
-			expect(output.join("\n")).toContain("summarizer down");
+			expect(setModelSpy).not.toHaveBeenCalled();
+			expect(result).toEqual({ consumed: true, failed: true });
+			expect(output.join("\n")).toContain(failure.message);
 		});
 
-		it("still switches when a pass the target only prefers fails", async () => {
-			const { output, runtime, temporarySpy } = switchRuntime("preferred", new Error("summarizer down"));
+		it("reports a failed pass the target did not need, then switches", async () => {
+			const failure = new Error("summarizer down");
+			const { output, runtime, temporarySpy } = switchRuntime(async apply => ({
+				switched: true,
+				value: await apply(),
+				compactionError: failure,
+			}));
 
 			await executeAcpBuiltinSlashCommand("/switch opus", runtime);
 
 			expect(temporarySpy).toHaveBeenCalledWith(target, undefined);
-			expect(output.join("\n")).toContain("summarizer down");
+			expect(output[0]).toContain(failure.message);
 		});
 
 		it("keeps the current model without a message when the host interrupts the pass", async () => {
 			const interrupt = new CompactionCancelledError(undefined, { cause: USER_INTERRUPT_LABEL });
-			const { output, runtime, temporarySpy } = switchRuntime("preferred", interrupt);
+			const { output, runtime, temporarySpy } = switchRuntime(async () => ({
+				switched: false,
+				reason: "cancelled",
+				error: interrupt,
+			}));
 
 			const result = await executeAcpBuiltinSlashCommand("/switch opus", runtime);
 

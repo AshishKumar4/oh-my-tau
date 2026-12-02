@@ -31,6 +31,8 @@
  * that also import the module-level `settings` need the global initialized.
  */
 import { vi } from "bun:test";
+import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { isSettingsInitialized, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -40,6 +42,7 @@ import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-containe
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ModelSwitchResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { type Component, Container } from "@oh-my-pi/pi-tui";
@@ -206,6 +209,11 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		overrides.viewSession === undefined
 			? undefined
 			: createSessionStub(sessionManager, contextSettings, overrides.viewSession);
+	const finished: { ctx?: InteractiveModeContext } = {};
+	const built = (): InteractiveModeContext => {
+		if (!finished.ctx) throw new Error("Context used before it was built");
+		return finished.ctx;
+	};
 	const chatContainer = new TranscriptContainer();
 	const ui = {
 		requestRender: vi.fn(),
@@ -308,9 +316,26 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		reconcileOptimisticSkillMessage: vi.fn(),
 		flushCompactionQueue: vi.fn(async () => {}),
 		flushPendingModelSwitch: vi.fn(async () => {}),
+		// The real presenter's contract: the session decides, the context's `/compact` runs the pass.
+		switchActiveModel<T>(
+			model: Model,
+			apply: () => Promise<T>,
+			beforeCompact?: () => void,
+		): Promise<ModelSwitchResult<T>> {
+			const context = built();
+			return context.session.switchModel({
+				model,
+				apply,
+				compact: (readerModel: Model, beforeFlush: (outcome: CompactionOutcome) => Promise<void>) => {
+					beforeCompact?.();
+					return context.handleCompactCommand(undefined, undefined, beforeFlush, { readerModel });
+				},
+			});
+		},
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
 	} satisfies ContextOverrides;
 	layer(ctx, overrides, RESOLVED_AHEAD);
-	return ctx as unknown as InteractiveModeContext;
+	finished.ctx = ctx as unknown as InteractiveModeContext;
+	return finished.ctx;
 }
