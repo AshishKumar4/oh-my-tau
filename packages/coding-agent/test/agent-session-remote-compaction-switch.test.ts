@@ -26,6 +26,7 @@ import type { RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types"
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { resolveModelCompactionSettings } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __resetDirsFromEnvForTests, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -94,6 +95,24 @@ function seedRemoteCompaction(sessionManager: SessionManager, turns: number): vo
 	});
 	sessionManager.appendMessage({ role: "user", content: "After compaction.", timestamp: Date.now() });
 	sessionManager.appendMessage(assistant(gpt, "Post-compaction reply.", 2_000));
+}
+
+/** A PNG's leading bytes, enough for its pixel size to be read. */
+function pngHeader(width: number, height: number): string {
+	const header = Buffer.alloc(13);
+	header.writeUInt32BE(width, 0);
+	header.writeUInt32BE(height, 4);
+	header[8] = 8;
+	header[9] = 2;
+	const length = Buffer.alloc(4);
+	length.writeUInt32BE(header.length, 0);
+	return Buffer.concat([
+		Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+		length,
+		Buffer.from("IHDR"),
+		header,
+		Buffer.alloc(4),
+	]).toString("base64");
 }
 
 function requestText(context: Context | undefined): string {
@@ -406,6 +425,44 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(await first).toEqual({ switched: false, reason: "superseded" });
 		expect(await second).toEqual({ switched: true });
 		expect(session.model?.id).toBe(mini.id);
+	});
+
+	// The target takes over the kept tail, counted in its own tokens: a tail sized in the current
+	// model's tokens lands over the target's band. Opus 5.5 bills a 3000px image ~1.6x what GPT does.
+	it("leaves the target's context inside its own band after the pass", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const image = { type: "image" as const, data: pngHeader(3_000, 3_000), mimeType: "image/png" };
+		for (let i = 0; i < 60; i++) {
+			sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `${FACT} ${i}` }, image],
+				timestamp: Date.now(),
+			});
+			sessionManager.appendMessage(assistant(gpt, `reply ${i}`));
+		}
+		// The target's band, not the configured tail, bounds what it keeps.
+		const settings = Settings.isolated({
+			"compaction.methodOrder": ["soft"],
+			"compaction.reserveTokens": 1_000,
+			"compaction.keepRecentTokens": 100_000,
+		});
+		const { session } = startSession(sessionManager, gpt, settings);
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "summary",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		const window = 40_000;
+		const target: Model = { ...claude, contextWindow: window, maxTokens: 4_000 };
+
+		expect(await session.selectModel({ kind: "session", model: target })).toEqual({ switched: true });
+
+		const threshold = compactionModule.resolveThresholdTokens(
+			window,
+			resolveModelCompactionSettings(settings, target),
+		);
+		const band = Math.floor(threshold * compactionModule.COMPACTION_RECOVERY_BAND);
+		expect(session.getContextUsage()?.tokens).toBeLessThanOrEqual(band);
 	});
 
 	// RPC dispatches commands one at a time; an abort must not wait behind a model switch for the

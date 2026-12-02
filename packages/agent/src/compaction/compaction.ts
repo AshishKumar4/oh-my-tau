@@ -1502,16 +1502,18 @@ export function findReadableCompactionIndex(
  * full-branch estimate walk hits its memo; the cold default is for one-shot
  * callers that have no live agent. A cold walk over a long branch blocks the
  * event loop for hundreds of milliseconds, so it runs as the
- * `compaction.prepare` loop phase.
+ * `compaction.prepare` loop phase. `tailTokenizer` sizes the kept tail for the
+ * model that will read it: a switch target counts its tail in its own tokens.
  */
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	tailTokenizer: Tokenizer = tokenizer,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, tailTokenizer),
 	);
 }
 
@@ -1520,6 +1522,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	tailTokenizer: Tokenizer,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1607,7 +1610,8 @@ function prepareCompactionUnlabeled(
 	if (activeModel?.contextWindow && activeModel.contextWindow > 0) {
 		keepRecentTokens = Math.min(keepRecentTokens, keptTailBudget(activeModel.contextWindow, settings));
 	}
-	if (lastUsage) {
+	// The active model's usage scales only a tail counted in its own tokens.
+	if (lastUsage && tailTokenizer === tokenizer) {
 		const estimatedTokens = tokenizer.countMessages(compactionMessages);
 		const promptTokens = calculatePromptTokens(lastUsage);
 		const ratio = estimatedTokens > 0 ? promptTokens / estimatedTokens : 0;
@@ -1616,7 +1620,7 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const cutPoint = findCutPoint(compactionEntries, tailTokenizer, 0, compactionEntries.length, keepRecentTokens);
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];

@@ -1559,8 +1559,18 @@ export class SessionMaintenance {
 					),
 				);
 			}
+			// The reader's own tokens size the tail it inherits.
+			const tailTokenizer = readerModel
+				? this.#tokenizerFor(this.#host.modelRegistry.fitContextWindow(readerModel, this.#host.settings))
+				: this.#tokenizer;
 			let pathEntries = this.#host.sessionManager.getBranch();
-			let preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			let preparation = prepareCompaction(
+				pathEntries,
+				effectiveSettings,
+				activeModel,
+				this.#tokenizer,
+				tailTokenizer,
+			);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -1605,7 +1615,13 @@ export class SessionMaintenance {
 					markCommitted();
 					if (this.#compactionCreatedHeadroom(readerModel)) return undefined;
 					pathEntries = this.#host.sessionManager.getBranch();
-					preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+					preparation = prepareCompaction(
+						pathEntries,
+						effectiveSettings,
+						activeModel,
+						this.#tokenizer,
+						tailTokenizer,
+					);
 					if (!preparation) return undefined;
 				}
 			}
