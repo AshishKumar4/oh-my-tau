@@ -541,7 +541,7 @@ export class DebugSelectorComponent extends OverlayPanel {
 		// Show confirmation
 		const confirmed = await this.ctx.showHookConfirm(
 			"Clear Artifact Cache",
-			`Found ${stats.count} artifact files (${sizeStr})\nOldest: ${oldestStr}\n\nRemove artifacts older than 30 days?`,
+			`Found ${stats.count} artifact directories (${sizeStr})\nOldest: ${oldestStr}\n\nRemove artifacts older than 30 days?`,
 		);
 
 		if (!confirmed) {
