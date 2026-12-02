@@ -152,7 +152,7 @@ describe("switch after an OpenAI remote compaction", () => {
 		return { session, mock };
 	}
 
-	/** A selector controller whose `/compact` runs the session's real compaction. */
+	/** A selector controller whose `/compact` runs the session's real compaction, with its outcomes. */
 	function selectorFor(session: AgentSession): SelectorController {
 		return new SelectorController(
 			createInteractiveModeContext({
@@ -161,8 +161,8 @@ describe("switch after an OpenAI remote compaction", () => {
 					let outcome: compactionModule.CompactionOutcome = "ok";
 					try {
 						await session.compact(undefined, { ...options, mode });
-					} catch {
-						outcome = "failed";
+					} catch (error) {
+						outcome = error instanceof compactionModule.CompactionCancelledError ? "cancelled" : "failed";
 					}
 					await beforeFlush?.(outcome);
 					return outcome;
@@ -266,6 +266,59 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(session.model?.provider).toBe("anthropic");
 		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 		expect(latest?.type === "compaction" && latest.method).toBe("remote");
+	});
+
+	it("keeps the current model when that handoff is cancelled", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+		);
+		// Esc on a running handoff cancels it alone (`abortHandoff`), not the compaction around it.
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			session.abortHandoff();
+			throw new Error("request aborted");
+		});
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("no summary expected"));
+
+		await selectorFor(session).switchSessionModel(smallClaude);
+
+		expect(session.model?.provider).toBe("openai");
+		expect(compactSpy).not.toHaveBeenCalled();
+	});
+
+	// The target takes over the kept tail: one sized for the current model's band would make it compact again.
+	it("keeps no more of the tail than the target's own recovery band holds", async () => {
+		const keptTokens = async (readerModel?: Model): Promise<number> => {
+			const sessionManager = SessionManager.inMemory();
+			const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
+			for (let i = 0; i < 160; i++) {
+				sessionManager.appendMessage({ role: "user", content: `${FACT} ${i}: ${filler}`, timestamp: Date.now() });
+				sessionManager.appendMessage(assistant(gpt, `reply ${i}: ${filler}`));
+			}
+			const { session } = startSession(
+				sessionManager,
+				gpt,
+				Settings.isolated({ "compaction.methodOrder": ["soft"] }),
+			);
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+			await session.compact(undefined, readerModel ? { readerModel } : undefined);
+			const [preparation] = compactSpy.mock.calls[0]!;
+			compactSpy.mockRestore();
+			return session.agent.tokenizer.countMessages(preparation.recentMessages);
+		};
+		// A 32k window leaves Claude a ~6k tail; GPT-5.4 keeps its 20k default.
+		const forClaude = await keptTokens({ ...claude, contextWindow: 32_000, maxTokens: 8_000 });
+		const forGpt = await keptTokens();
+		expect(forClaude).toBeLessThan(8_000);
+		expect(forGpt).toBeGreaterThan(15_000);
 	});
 
 	// Native lanes run before a configured endpoint, so an endpoint does not make the remote method portable.

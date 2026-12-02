@@ -359,6 +359,22 @@ export function resolveBudgetReserveTokens(contextWindow: number, settings: Comp
 }
 
 /**
+ * Most tokens a compaction may keep verbatim on a `contextWindow` model. The compacted
+ * context (kept tail + summary/prompt overhead) must land in the recovery band under the
+ * configured trigger, or it fires again at once. The trigger is the user's choice, so the
+ * kept tail gives way, not the trigger: it gets what the band leaves after the reserve
+ * floor (an upper bound on the summary), or half the band when the floor alone fills it.
+ */
+export function keptTailBudget(contextWindow: number, settings: CompactionSettings): number {
+	const recoveryBand = Math.floor(resolveThresholdTokens(contextWindow, settings) * COMPACTION_RECOVERY_BAND);
+	const reserveFloor = Math.min(
+		resolveBudgetReserveTokens(contextWindow, settings),
+		settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
+	);
+	return Math.max(1, recoveryBand > reserveFloor ? recoveryBand - reserveFloor : Math.floor(recoveryBand / 2));
+}
+
+/**
  * Check if compaction should trigger based on context usage.
  */
 export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
@@ -1586,19 +1602,7 @@ function prepareCompactionUnlabeled(
 	const tokensBefore = lastUsage ? calculateContextTokens(lastUsage) : 0;
 	let keepRecentTokens = settings.keepRecentTokens;
 	if (activeModel?.contextWindow && activeModel.contextWindow > 0) {
-		// The compacted context (kept tail + summary/prompt overhead) must land in
-		// the recovery band under the configured trigger, or it fires again at once.
-		// The trigger is the user's choice, so the kept tail gives way, not the trigger:
-		// it gets what the band leaves after the reserve floor (an upper bound on the
-		// summary), or half the band when the floor alone fills it.
-		const contextWindow = activeModel.contextWindow;
-		const recoveryBand = Math.floor(resolveThresholdTokens(contextWindow, settings) * COMPACTION_RECOVERY_BAND);
-		const reserveFloor = Math.min(
-			resolveBudgetReserveTokens(contextWindow, settings),
-			settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
-		);
-		const tailBudget = recoveryBand > reserveFloor ? recoveryBand - reserveFloor : Math.floor(recoveryBand / 2);
-		keepRecentTokens = Math.min(keepRecentTokens, Math.max(1, tailBudget));
+		keepRecentTokens = Math.min(keepRecentTokens, keptTailBudget(activeModel.contextWindow, settings));
 	}
 	if (lastUsage) {
 		const estimatedTokens = tokenizer.countMessages(compactionMessages);

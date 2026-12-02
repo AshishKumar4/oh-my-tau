@@ -517,6 +517,7 @@ import {
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
+	type SwitchCompaction,
 } from "./session-maintenance";
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
@@ -15690,9 +15691,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#stats.getContextUsage(options);
 	}
 
-	/** Whether `model` reads history behind a native compaction that its window cannot hold. */
-	switchOverrunsNativeCompaction(model: Model): boolean {
-		return this.#maintenance.readsBehindNativeCompaction(model) && !this.#maintenance.contextFitsModel(model);
+	/**
+	 * Whether a user switch onto `model` (`/switch`, the session-only picker) compacts with the
+	 * current model first, judged on the context `model` itself would read against its own
+	 * compaction point and window; `undefined` switches directly.
+	 */
+	switchCompaction(model: Model): SwitchCompaction | undefined {
+		return this.#maintenance.switchCompaction(model);
 	}
 
 	/**

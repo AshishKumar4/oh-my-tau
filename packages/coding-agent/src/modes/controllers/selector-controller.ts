@@ -764,16 +764,12 @@ export class SelectorController {
 
 	/**
 	 * Session-only model switch (`/switch <selector>`) for the viewed session:
-	 * applies the resolved model without persisting it. Compacts first when the
-	 * transcript exceeds the target's context window, mirroring an over-context
-	 * pick in the alt+p picker. Failures surface as status errors.
+	 * applies the resolved model without persisting it, compacting first exactly
+	 * as a pick in the alt+p picker does. Failures surface as status errors.
 	 */
 	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
-		const contextTokens = this.ctx.viewSession.getContextUsage()?.tokens ?? 0;
-		const contextWindow = model.contextWindow ?? 0;
-		const overContext = contextWindow > 0 && contextTokens > contextWindow;
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, overContext);
+			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -781,54 +777,71 @@ export class SelectorController {
 
 	/**
 	 * Apply a session-only model to the viewed session: update agent state but
-	 * never persist to settings. `compactFirst` runs compaction with the current
-	 * model before switching (the target cannot fit the transcript); the switch
-	 * runs in the before-flush hook so any prompt queued during compaction
-	 * executes on the target model, and the idempotent post-return call covers
-	 * the early "nothing to compact" return that skips the hook. A cancelled or
-	 * failed compaction keeps the current model. A focused subagent switches
-	 * directly: `/compact` drives the main session, and the agent's own context
-	 * maintenance recovers an oversized transcript on its next turn.
-	 * A failed `nativeOverrun` pass still switches; the target then compacts that history itself.
+	 * never persist to settings, compacting first as {@link #switchAfterCompaction} decides.
 	 */
 	async #applySessionModel(
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
-		compactFirst: boolean,
 		beforeCompact?: () => void,
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		const apply = async () => {
-			const level = thinkingLevel ?? target.resolveTemporaryModelThinkingLevel(model);
-			await target.setModelTemporary(model, level);
-			this.ctx.statusLine.invalidate();
-			this.ctx.updateEditorBorderColor();
-			if (focusedAgentId) {
-				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
-				return;
-			}
-			const roleSelectorHint = appKey(this.ctx.keybindings, "app.model.select") || formatKeyHint("alt+m");
-			this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
-		};
-		const nativeOverrun = !compactFirst && !focusedAgentId && this.ctx.session.switchOverrunsNativeCompaction(model);
-		if ((!compactFirst && !nativeOverrun) || focusedAgentId) {
+		await this.#switchAfterCompaction(
+			model,
+			async () => {
+				const level = thinkingLevel ?? target.resolveTemporaryModelThinkingLevel(model);
+				await target.setModelTemporary(model, level);
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				if (focusedAgentId) {
+					this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
+					return;
+				}
+				const roleSelectorHint = appKey(this.ctx.keybindings, "app.model.select") || formatKeyHint("alt+m");
+				this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
+			},
+			beforeCompact,
+		);
+	}
+
+	/**
+	 * Run `apply`, a user switch of the viewed session onto `model`. When the session says
+	 * `model` would land over its compaction point or window (`AgentSession.switchCompaction`),
+	 * compaction runs with the current model first; the switch runs in the before-flush hook so
+	 * any prompt queued during compaction executes on the target model, and the idempotent
+	 * post-return call covers the early "nothing to compact" return that skips the hook. A
+	 * cancelled compaction keeps the current model, and so does a failed one the target could
+	 * not hold; any other failed pass still switches and the target compacts that history
+	 * itself. A focused subagent switches directly: `/compact` drives the main session, and the
+	 * agent's own context maintenance recovers an oversized transcript on its next turn.
+	 * `beforeCompact` runs only when a compaction starts. A pass the target's window needed that still
+	 * leaves it unable to hold the context keeps the current model too.
+	 */
+	async #switchAfterCompaction(model: Model, apply: () => Promise<void>, beforeCompact?: () => void): Promise<void> {
+		const session = this.ctx.session;
+		const compaction = this.ctx.focusedAgentId ? undefined : session.switchCompaction(model);
+		if (!compaction) {
 			await apply();
 			return;
 		}
 		beforeCompact?.();
-		let switched = false;
-		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome === "cancelled" || (outcome === "failed" && !nativeOverrun)) return;
-			switched = true;
+		let settled = false;
+		const switchOnOutcome = async (outcome: CompactionOutcome) => {
+			if (settled) return;
+			settled = true;
+			if (outcome === "cancelled") return;
+			if (compaction === "required" && (outcome === "failed" || session.switchCompaction(model) === "required")) {
+				if (outcome === "ok") this.ctx.showError(`${model.provider}/${model.id} still cannot hold this context.`);
+				return;
+			}
 			await apply();
 		};
 		// The target reads what this pass writes: no provider-native method it cannot replay.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
+		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchOnOutcome, {
 			readerModel: model,
 		});
-		await switchAfterCompaction(outcome);
+		await switchOnOutcome(outcome);
 	}
 
 	/**
@@ -864,11 +877,11 @@ export class SelectorController {
 			this.ctx.session.modelRegistry,
 			this.ctx.session.scopedModels,
 			{
-				onPick: async (model, selector, { overContext, thinkingLevel }) => {
+				onPick: async (model, selector, { thinkingLevel }) => {
 					if (!isCurrent()) return;
 					try {
 						// The picker closes before a compaction so its loader is visible.
-						await this.#applySessionModel(model, selector, thinkingLevel, overContext, done);
+						await this.#applySessionModel(model, selector, thinkingLevel, done);
 						done();
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -877,12 +890,18 @@ export class SelectorController {
 				onPickRole: async entry => {
 					if (!isCurrent()) return;
 					try {
-						await this.ctx.viewSession.applyRoleModel(entry);
-						this.ctx.statusLine.invalidate();
-						this.ctx.updateEditorBorderColor();
-						this.ctx.showModelCycleTrack(
-							quickRoleOrder.map(role => ({ label: role })),
-							quickRoleOrder.indexOf(entry.role),
+						await this.#switchAfterCompaction(
+							entry.model,
+							async () => {
+								await viewed.applyRoleModel(entry);
+								this.ctx.statusLine.invalidate();
+								this.ctx.updateEditorBorderColor();
+								this.ctx.showModelCycleTrack(
+									quickRoleOrder.map(role => ({ label: role })),
+									quickRoleOrder.indexOf(entry.role),
+								);
+							},
+							done,
 						);
 						done();
 					} catch (error) {

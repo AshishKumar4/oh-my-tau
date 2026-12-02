@@ -50,15 +50,10 @@ export interface ModelPickerRegistry extends ModelBrowserRegistry {
 export interface ModelPickerCallbacks {
 	/**
 	 * A model was chosen for a session-only switch. `selector` is `provider/id`.
-	 * `overContext` is true when the session transcript exceeds the model's
-	 * context window — the host must compact before switching. `thinkingLevel`
+	 * The host decides whether to compact before switching. `thinkingLevel`
 	 * is the slider's level clamped to `model`, absent when it was not moved.
 	 */
-	onPick: (
-		model: Model,
-		selector: string,
-		meta: { overContext: boolean; thinkingLevel?: ConfiguredThinkingLevel },
-	) => void;
+	onPick: (model: Model, selector: string, meta: { thinkingLevel?: ConfiguredThinkingLevel }) => void;
 	/** A configured ctrl+p quick role was chosen. */
 	onPickRole?: (entry: ResolvedRoleModel) => void;
 	/**
@@ -73,7 +68,10 @@ export interface ModelPickerCallbacks {
 }
 
 export interface ModelPickerOptions {
-	/** Session token count; models with smaller context windows are grayed and compact-first on pick. */
+	/**
+	 * Session token count, in the current model's accounting; models with smaller context windows are
+	 * grayed as a hint that a pick may compact first (the host decides from the target's own count).
+	 */
 	currentContextTokens?: number;
 	/** `provider/id` of the session's active model; highlighted and preselected. */
 	currentSelector?: string;
@@ -274,13 +272,8 @@ export class ModelPickerComponent implements Component {
 				callbacks.onPickTask?.(item.model, item.selector);
 				return;
 			}
-			const overContext = this.#browser.isOverContext(item);
 			const thinkingLevel = this.#pendingThinking(item.model);
-			callbacks.onPick(
-				item.model,
-				item.selector,
-				thinkingLevel === undefined ? { overContext } : { overContext, thinkingLevel },
-			);
+			callbacks.onPick(item.model, item.selector, thinkingLevel === undefined ? {} : { thinkingLevel });
 		};
 		this.#browser.onCancel = () => callbacks.onCancel();
 		this.#browser.onQueryChange = query => this.#syncItemsForQuery(query);

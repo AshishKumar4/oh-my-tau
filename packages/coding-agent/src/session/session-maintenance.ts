@@ -34,13 +34,13 @@ import {
 	effectiveReserveTokens,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
+	keptTailBudget,
 	NativeCompactionError,
 	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
 	remoteCompactionPolicyModel,
 	remotePreserveReusable,
-	resolveBudgetReserveTokens,
 	resolveThresholdTokens,
 	type ShakeConfig,
 	type ShakeRegion,
@@ -434,6 +434,12 @@ function mergeLlmCompactionPreserveData(
 	const preserveData = { ...hookPreserveData, ...resultPreserveData };
 	return snapcompact.stripPreservedArchive(Object.keys(preserveData).length > 0 ? preserveData : undefined);
 }
+
+/**
+ * How a user model switch compacts with the active model first (see `SessionMaintenance.switchCompaction`):
+ * `"required"` keeps the current model when that pass fails, `"preferred"` still switches.
+ */
+export type SwitchCompaction = "required" | "preferred";
 
 /** Wrap a handoff document as a compaction summary: append the cumulative file-operations tag and derive entry details. */
 function handoffSummaryFromDocument(
@@ -1500,7 +1506,21 @@ export class SessionMaintenance {
 				return new Error(`${reason}. Run /compact ${fallback} instead.`);
 			};
 
-			const effectiveSettings = resolveMethodSettings(compactionSettings, selectedMethod);
+			const methodSettings = resolveMethodSettings(compactionSettings, selectedMethod);
+			// The reader inherits this pass's kept tail: keep no more than its own recovery band
+			// holds, or it compacts again on its first request.
+			const readerWindow =
+				readerModel && this.#host.modelRegistry.fitContextWindow(readerModel, this.#host.settings).contextWindow;
+			const effectiveSettings =
+				readerModel && readerWindow
+					? {
+							...methodSettings,
+							keepRecentTokens: Math.min(
+								methodSettings.keepRecentTokens,
+								keptTailBudget(readerWindow, resolveModelCompactionSettings(this.#host.settings, readerModel)),
+							),
+						}
+					: methodSettings;
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
 			const remoteReader = selectedMethod === "remote" ? options?.readerModel : undefined;
 			const compactionCandidates =
@@ -4756,9 +4776,9 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether the stored context, as `candidate` reads it, fits `candidate`'s usable window
-	 * (`contextWindow - reserve`) once refitted to this session's window policy
-	 * ({@link ModelRegistry.fitContextWindow}), using the same reserve resolution as
+	 * Whether the stored context, as `candidate` reads it ({@link #contextTokensAs}), fits
+	 * `candidate`'s usable window (`contextWindow - reserve`) once refitted to this session's
+	 * window policy ({@link ModelRegistry.fitContextWindow}), using the same reserve resolution as
 	 * compaction. This is deliberately independent of `compaction.enabled`: an
 	 * oversized request overflows the provider whether or not compaction would
 	 * have run, so a fit check must judge the raw budget.
@@ -4776,9 +4796,7 @@ export class SessionMaintenance {
 	 * turn that will be removed before retrying; subtracting it makes the selector
 	 * judge the request that will actually be sent. When the window is unknown we
 	 * cannot evaluate the budget, so we optimistically report a fit (preserving
-	 * prior behavior). A model that stands on another compaction boundary (see
-	 * `BuildSessionContextOptions.model`) is judged on its own rebuilt context,
-	 * so a switch never lands on re-expanded history its window cannot hold.
+	 * prior behavior).
 	 */
 	contextFitsModel(candidate: Model, excludedMessage?: AssistantMessage): boolean {
 		// A registry row may carry another scope's extended-window opt-in; judge the
@@ -4786,10 +4804,41 @@ export class SessionMaintenance {
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
-		const fitBudget = Math.max(
-			0,
-			contextWindow - resolveBudgetReserveTokens(contextWindow, this.#compactionSettings),
+		return (
+			this.#contextTokensAs(model, excludedMessage) <=
+			promptBudgetTokens(contextWindow, resolveModelCompactionSettings(this.#host.settings, model))
 		);
+	}
+
+	/**
+	 * Whether a user switch onto `candidate` compacts with the active model first. The stored
+	 * context is counted as `candidate` reads it ({@link #contextTokensAs}) and judged against
+	 * `candidate`'s own compaction point as well as its usable window, so a switch never lands
+	 * over the target's trigger and compacts again on its first request. `"required"`: the
+	 * context overflows the window, so a failed pass keeps the current model. `"preferred"`: it
+	 * only crosses the trigger, or overflows through history behind a native compaction
+	 * `candidate` cannot replay; a failed pass still switches and the target compacts it itself.
+	 */
+	switchCompaction(candidate: Model): SwitchCompaction | undefined {
+		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0) return undefined;
+		const settings = resolveModelCompactionSettings(this.#host.settings, model);
+		const tokens = this.#contextTokensAs(model);
+		if (tokens > promptBudgetTokens(contextWindow, settings)) {
+			return this.readsBehindNativeCompaction(model) ? "preferred" : "required";
+		}
+		return shouldCompact(tokens, contextWindow, settings) ? "preferred" : undefined;
+	}
+
+	/**
+	 * Tokens of the request `model` would be sent from the stored context, without
+	 * `excludedMessage` (a failed turn dropped before a retry). A model that stands on
+	 * another compaction boundary (see `BuildSessionContextOptions.model`) is counted on its
+	 * own rebuilt context, so a switch never lands on re-expanded history it cannot hold.
+	 */
+	#contextTokensAs(model: Model, excludedMessage?: AssistantMessage): number {
+		const contextWindow = model.contextWindow ?? 0;
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
 		// Provider usage describes the active model's last request, so the failed
@@ -4831,10 +4880,10 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
-			const readerTokens =
+			return (
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(sentMessages, { excludeEncryptedReasoning: true });
-			return readerTokens <= fitBudget;
+				tokenizer.countMessages(sentMessages, { excludeEncryptedReasoning: true })
+			);
 		}
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
@@ -4846,7 +4895,7 @@ export class SessionMaintenance {
 			replayedReasoningShift =
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
-		const residualTokens = this.#decisionContextTokens(
+		return this.#decisionContextTokens(
 			Math.max(
 				0,
 				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
@@ -4863,7 +4912,6 @@ export class SessionMaintenance {
 					) - storedExcludedTokens,
 				),
 		);
-		return residualTokens <= fitBudget;
 	}
 
 	/**

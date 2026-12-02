@@ -244,3 +244,37 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(fits(Settings.isolated({ extendedContext: true }))).toBe(true);
 	});
 });
+
+// Contract: a user switch compacts with the current model first exactly when the target, counting
+// the context it would read in its own tokenizer, lands over its own compaction point or window.
+// Judging the current model's usage against the target's window let a switch land over the
+// target's trigger and compact again right after, and let another model's figure (in its own
+// units) trigger a compaction the target did not need.
+describe("SessionMaintenance.switchCompaction", () => {
+	// 10,000 tokens of retained text (test counts are bytes/4).
+	const retained: AgentMessage[] = [{ role: "user", content: "x".repeat(40_000), timestamp: 0 }];
+	const target = { ...candidate, contextWindow: 100_000 };
+	const targetKey = `${target.provider}/${target.id}`;
+
+	it("switches directly when the target holds the context under its compaction point", () => {
+		expect(maintenance(retained).switchCompaction(target)).toBeUndefined();
+	});
+
+	it("compacts first when the context fits the target's window but crosses its compaction point", () => {
+		const settings = Settings.isolated({
+			"compaction.reserveTokens": 200,
+			"compaction.modelThresholds": { [targetKey]: "f8000" },
+		});
+		expect(maintenance(retained, { settings }).switchCompaction(target)).toBe("preferred");
+		// Control: the active model's own point does not decide for the target.
+		const activeOnly = Settings.isolated({
+			"compaction.reserveTokens": 200,
+			"compaction.modelThresholds": { [`${active.provider}/${active.id}`]: "f8000" },
+		});
+		expect(maintenance(retained, { settings: activeOnly }).switchCompaction(target)).toBeUndefined();
+	});
+
+	it("keeps the current model on a failed pass when the target's window cannot hold the context", () => {
+		expect(maintenance(retained).switchCompaction({ ...target, contextWindow: 9_000 })).toBe("required");
+	});
+});

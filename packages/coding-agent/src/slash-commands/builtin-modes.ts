@@ -2,6 +2,7 @@ import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
 import * as path from "node:path";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-ai";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { prompt } from "@oh-my-pi/pi-utils";
 import {
@@ -33,6 +34,7 @@ import type { AgentRef } from "../registry/agent-registry";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import { ratchetAskToolName } from "../ratchet/prelude-definition";
 import type { AgentSession } from "../session/agent-session";
+import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
@@ -564,6 +566,26 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const resolved = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
 			if (!resolved.model) return usage(`Unknown model: ${selector}`, runtime);
+			// Compact with the current model first, as the interactive switch does. A cancelled pass, or a
+			// failed one the target's window needed, keeps the current model.
+			const compaction = runtime.session.switchCompaction(resolved.model);
+			if (compaction) {
+				try {
+					await runtime.session.compact(undefined, { readerModel: resolved.model });
+				} catch (err) {
+					// RPC `abort` and ACP `session/cancel` already showed the client the interrupt it sent.
+					if (err instanceof CompactionCancelledError && err.cause === USER_INTERRUPT_LABEL) {
+						return commandConsumed();
+					}
+					if (compaction === "required" || err instanceof CompactionCancelledError) {
+						return usage(`Failed to compact before switching model: ${errorMessage(err)}`, runtime);
+					}
+					await runtime.output(`Compaction before the switch failed (${errorMessage(err)}); switching anyway.`);
+				}
+				if (compaction === "required" && runtime.session.switchCompaction(resolved.model) === "required") {
+					return usage(`${formatModelString(resolved.model)} still cannot hold this context.`, runtime);
+				}
+			}
 			try {
 				await runtime.session.setModelTemporary(resolved.model, resolved.thinkingLevel);
 				await runtime.output(`Session-only model: ${formatModelString(resolved.model)}.`);

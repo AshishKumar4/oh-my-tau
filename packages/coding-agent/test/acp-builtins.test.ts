@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	ResetCreditAccountStatus,
 	ResetCreditRedeemOutcome,
@@ -13,6 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -83,6 +85,7 @@ interface FakeAcpBuiltinSession {
 	};
 	setModel(model: unknown): Promise<void>;
 	setModelTemporary(model: unknown, thinkingLevel?: string): Promise<void>;
+	switchCompaction(model: unknown): "required" | "preferred" | undefined;
 	listResetCredits: () => Promise<ResetCreditAccountStatus[]>;
 	redeemResetCredit: (target: ResetCreditTarget) => Promise<ResetCreditRedeemOutcome>;
 }
@@ -194,6 +197,7 @@ function createRuntime() {
 		},
 		async setModel(_model: unknown) {},
 		async setModelTemporary(_model: unknown, _thinkingLevel?: string) {},
+		switchCompaction: (_model: unknown) => undefined,
 	};
 	const typedSession = session as unknown as AgentSession & FakeAcpBuiltinSession;
 	const fakeSessionManager = {
@@ -831,6 +835,52 @@ describe("ACP builtin slash commands", () => {
 		await executeAcpBuiltinSlashCommand("/switch @smol", runtime);
 
 		expect(temporarySpy).toHaveBeenCalledWith(available[1], undefined);
+	});
+
+	// Contract: /switch outside the TUI compacts with the current model first exactly as the picker
+	// does. A failed pass the target's window needed keeps the current model; any other failed pass
+	// still switches; a host interrupt keeps the model without an out-of-turn message.
+	describe("switch with compaction first", () => {
+		const target = { provider: "anthropic", id: "claude-opus-4-5", contextWindow: 200_000 };
+
+		function switchRuntime(compaction: "required" | "preferred", failure: unknown) {
+			const harness = createRuntime();
+			harness.session.getAvailableModels = () => [target];
+			harness.session.switchCompaction = () => compaction;
+			const compactSpy = spyOn(harness.session, "compact").mockRejectedValue(failure);
+			const temporarySpy = spyOn(harness.session, "setModelTemporary").mockResolvedValue(undefined);
+			return { ...harness, compactSpy, temporarySpy };
+		}
+
+		it("keeps the current model when the pass the target's window needs fails", async () => {
+			const { output, runtime, compactSpy, temporarySpy } = switchRuntime("required", new Error("summarizer down"));
+
+			await executeAcpBuiltinSlashCommand("/switch opus", runtime);
+
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(temporarySpy).not.toHaveBeenCalled();
+			expect(output.join("\n")).toContain("summarizer down");
+		});
+
+		it("still switches when a pass the target only prefers fails", async () => {
+			const { output, runtime, temporarySpy } = switchRuntime("preferred", new Error("summarizer down"));
+
+			await executeAcpBuiltinSlashCommand("/switch opus", runtime);
+
+			expect(temporarySpy).toHaveBeenCalledWith(target, undefined);
+			expect(output.join("\n")).toContain("summarizer down");
+		});
+
+		it("keeps the current model without a message when the host interrupts the pass", async () => {
+			const interrupt = new CompactionCancelledError(undefined, { cause: USER_INTERRUPT_LABEL });
+			const { output, runtime, temporarySpy } = switchRuntime("preferred", interrupt);
+
+			const result = await executeAcpBuiltinSlashCommand("/switch opus", runtime);
+
+			expect(result).toEqual({ consumed: true });
+			expect(temporarySpy).not.toHaveBeenCalled();
+			expect(output).toEqual([]);
+		});
 	});
 
 	it("switch unknown: reports the selector and leaves the model alone", async () => {

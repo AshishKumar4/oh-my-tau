@@ -5,7 +5,11 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ModelPickerComponent, type ModelPickerOptions } from "@oh-my-pi/pi-tui/overlays/model-picker";
+import {
+	type ModelPickerCallbacks,
+	ModelPickerComponent,
+	type ModelPickerOptions,
+} from "@oh-my-pi/pi-tui/overlays/model-picker";
 import { resolveSegmentPalette } from "@oh-my-pi/pi-tui/chrome/segment-track";
 import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -46,7 +50,7 @@ interface RegistryOverrides {
 
 interface PickerHarness {
 	picker: ModelPickerComponent;
-	onPick: Mock<(model: Model, selector: string, meta: { overContext: boolean }) => void>;
+	onPick: Mock<ModelPickerCallbacks["onPick"]>;
 	onPickRole: Mock<(entry: ResolvedRoleModel) => void>;
 	onCancel: Mock<() => void>;
 	/** Resolves on the first render request: the catalog catch-up's `finally`. */
@@ -108,7 +112,7 @@ describe("ModelPicker", () => {
 		expect(normalize(picker.render(220))).toContain("● image");
 	});
 
-	test("flags over-context models but keeps them selectable, reporting overContext on pick", () => {
+	test("flags over-context models but keeps them selectable", () => {
 		const small = makeModel("test", "a-small", 4096);
 		const large = makeModel("test", "b-large", 128_000);
 		const { picker, onPick } = createPicker({
@@ -122,28 +126,11 @@ describe("ModelPicker", () => {
 		picker.handleInput("small");
 		const rendered = normalize(picker.render(220));
 		expect(rendered).toContain("context>4.1k");
-		expect(rendered).toContain("compacts with current model");
+		expect(rendered).toContain("may compact with current model first");
 
 		picker.handleInput("\n");
 		expect(onPick).toHaveBeenCalledTimes(1);
 		expect(onPick.mock.calls[0]?.[0]).toBe(small);
-		expect(onPick.mock.calls[0]?.[2]).toEqual({ overContext: true });
-	});
-
-	test("picking a model that fits reports overContext false", () => {
-		const small = makeModel("test", "a-small", 4096);
-		const large = makeModel("test", "b-large", 128_000);
-		const { picker, onPick } = createPicker({
-			models: [small, large],
-			scoped: true,
-			picker: { currentContextTokens: 6000 },
-		});
-
-		picker.handleInput("large");
-		picker.handleInput("\n");
-		expect(onPick).toHaveBeenCalledTimes(1);
-		expect(onPick.mock.calls[0]?.[0]).toBe(large);
-		expect(onPick.mock.calls[0]?.[2]).toEqual({ overContext: false });
 	});
 
 	test("uses cached models for Enter while the catalog catch-up is still pending", () => {
