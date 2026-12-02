@@ -21,6 +21,7 @@ import {
 	type CompactionResult,
 	type CompactionSummaryMessage,
 	calculateContextTokens,
+	canReplayRemoteCompaction,
 	canReplayRemoteCompactionFrom,
 	collectShakeRegions,
 	COMPACTION_RECOVERY_BAND,
@@ -1461,6 +1462,9 @@ export class SessionMaintenance {
 			).filter(
 				method => method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
 			);
+			// One handoff request by the active model, not a summary of all the history behind its native compaction.
+			const handoffForReader = !compactMode && !!readerModel && this.readsBehindNativeCompaction(readerModel);
+			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const runsManually = (method: CompactionMethod): boolean => {
 				switch (method) {
@@ -1474,6 +1478,7 @@ export class SessionMaintenance {
 					case "soft":
 						return true;
 					case "handoff":
+						return handoffForReader;
 					case "shake":
 						return false;
 				}
@@ -1496,18 +1501,20 @@ export class SessionMaintenance {
 			};
 
 			const effectiveSettings = resolveMethodSettings(compactionSettings, selectedMethod);
-			const availableModels = this.#host.modelRegistry.getAvailable();
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
 			const remoteReader = selectedMethod === "remote" ? options?.readerModel : undefined;
-			const compactionCandidates = this.#getCompactionModelCandidates(
-				availableModels,
-				requireProviderRemote || remoteReader
-					? candidate =>
-							(!requireProviderRemote ||
-								canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
-							(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
-					: undefined,
-			);
+			const compactionCandidates =
+				selectedMethod === "handoff"
+					? []
+					: this.#getCompactionModelCandidates(
+							this.#host.modelRegistry.getAvailable(),
+							requireProviderRemote || remoteReader
+								? candidate =>
+										(!requireProviderRemote ||
+											canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
+										(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
+								: undefined,
+						);
 			if ((requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
 				this.#host.emitNotice(
 					"warning",
@@ -1714,6 +1721,24 @@ export class SessionMaintenance {
 				tokensBefore = snapcompactResult.tokensBefore;
 				details = snapcompactResult.details;
 				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
+			} else if (selectedMethod === "handoff") {
+				const signal = compactionAbortController.signal;
+				const generated = await this.#host
+					.generateHandoffDocument(options?.internalGuidance ?? customInstructions, { signal })
+					.catch((error: unknown) => {
+						if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
+						// `abortHandoff()` cancels only the handoff; SessionHandoff names a genuine cancellation this way.
+						if (error instanceof Error && error.message === "Handoff cancelled") {
+							throw new CompactionCancelledError(undefined, { cause: error });
+						}
+						throw error;
+					});
+				if (!generated) throw new Error("Handoff generation returned no document");
+				({ summary, details } = handoffSummaryFromDocument(generated.document, preparation));
+				shortSummary = undefined;
+				firstKeptEntryId = preparation.firstKeptEntryId;
+				tokensBefore = preparation.tokensBefore;
+				preserveData = compactionPrep.preserveData;
 			} else {
 				codexCompaction = createCodexCompactionContext({
 					trigger: "manual",
@@ -4716,6 +4741,18 @@ export class SessionMaintenance {
 		// would suppress a valid continuation and emit a false no-progress warning
 		// even though compaction left the session safe.
 		return residualTokens <= recoveryBand;
+	}
+
+	/**
+	 * Whether `reader` cannot replay the native compaction that the active model reads. A compaction
+	 * before the latest `/clear` boundary is not in any context, so it puts no history behind it.
+	 */
+	readsBehindNativeCompaction(reader: Model): boolean {
+		if (!this.#model) return false;
+		const branch = this.#host.sessionManager.getBranch();
+		const entry = getReadableCompactionEntry(branch, this.#model);
+		if (!entry || branch.findLastIndex(e => e.type === "reset_boundary") > branch.lastIndexOf(entry)) return false;
+		return !canReplayRemoteCompaction(entry.preserveData, reader);
 	}
 
 	/**

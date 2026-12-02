@@ -14,6 +14,7 @@
 - Structured tasks let their own reminder handle an empty stop after a successful incremental yield. Generic recovery no longer rewrites that turn.
 - Compaction decisions between tool calls ignore usage from before the latest compaction and account for subsequent history reductions.
 - Date and directory reminders use the first persistent user message, so a transient hook message does not move the reminder.
+- After an OpenAI remote compaction, `/switch` and Alt+P to a model that cannot read it (such as Claude) hand off with the OpenAI model first when the history behind the compaction does not fit the new model ([#20099](https://github.com/can1357/oh-my-pi/issues/20099)).
 
 - Avoided Google Cloud Code 429 quota exhaustion and provider prompt blocklists by removing fingerprint-matched identity and tool catalog phrases ([#19570](https://github.com/can1357/oh-my-pi/pull/19570) by [@KaifKol](https://github.com/KaifKol)).
 
