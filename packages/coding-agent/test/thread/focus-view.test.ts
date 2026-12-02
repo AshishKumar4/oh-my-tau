@@ -354,6 +354,23 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(render()).not.toBe(before);
 	});
 
+	// Contract: a focused agent's model selection runs the switch policy of the session that owns
+	// it, on its home thread, rather than a raw setter on the mirror.
+	it("selects a model through the worker session's own switch", async () => {
+		const probe = await startWorker();
+		const registry = await mainRegistry();
+		await probe.open("W1", registry, {});
+		const remote = mirrorOf("W1");
+		const opus = registry.find("anthropic", "claude-opus-4-5");
+		if (!opus) throw new Error("Expected bundled anthropic/claude-opus-4-5");
+
+		const result = await remote.selectModel({ kind: "session", model: opus });
+
+		expect(result).toEqual({ switched: true });
+		expect((await probe.report("W1")).modelId).toBe(opus.id);
+		await waitFor(() => remote.model?.id === opus.id);
+	});
+
 	it("persists todo HUD writes into the worker session and serves the child's settings on main", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), { "tasks.todoClearDelay": 7 });

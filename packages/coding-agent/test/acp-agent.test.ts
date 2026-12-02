@@ -29,7 +29,7 @@ import type {
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { ModelSwitchResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
+import type { ModelSelection, ModelSelectionResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -267,8 +267,9 @@ class FakeAgentSession {
 	}
 
 	/** The session's one switch: a fake context never needs a compaction first. */
-	async switchModel<T>({ apply }: { model: Model; apply: () => Promise<T> }): Promise<ModelSwitchResult<T>> {
-		return { switched: true, value: await apply() };
+	async selectModel(selection: ModelSelection): Promise<ModelSelectionResult> {
+		if (selection.kind === "model") await this.setModel(selection.model);
+		return { switched: true };
 	}
 
 	subscribe(listener: (event: AgentSessionEvent) => void): () => void {
@@ -1383,14 +1384,14 @@ describe("ACP agent", () => {
 		const harness = await createHarness();
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 		const session = harness.sessions.at(-1);
-		if (!session) throw new Error("Expected a created session");
+		const target = TEST_MODELS[1];
+		if (!session || !target) throw new Error("Expected a created session and a second test model");
 		const before = session.model;
-		const target = TEST_MODELS[1]!;
-		const switchSpy = spyOn(session, "switchModel").mockResolvedValue({
-			switched: false,
-			reason: "compaction-failed",
-			error: new Error("summarizer down"),
-		});
+		const selections: ModelSelection[] = [];
+		session.selectModel = async selection => {
+			selections.push(selection);
+			return { switched: false, reason: "compaction-failed", detail: "summarizer down" };
+		};
 
 		const request = harness.agent.setSessionConfigOption({
 			sessionId: created.sessionId,
@@ -1399,7 +1400,7 @@ describe("ACP agent", () => {
 		});
 
 		await expect(request).rejects.toThrow("summarizer down");
-		expect(switchSpy.mock.calls[0]?.[0].model).toBe(target);
+		expect(selections).toEqual([{ kind: "model", model: target }]);
 		expect(session.model).toBe(before);
 		harness.abortController.abort();
 		await Bun.sleep(0);

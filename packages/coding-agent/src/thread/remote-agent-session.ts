@@ -70,9 +70,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
-	ResolvedRoleModel,
 	RoleModelCycle,
-	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -86,6 +84,7 @@ import {
 } from "../session/async-job-views";
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
+import type { ModelSelection, ModelSelectionResult } from "../session/model-switch";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, roleThinkingLevelForModel, serviceTierForModel } from "../session/model-controls";
 import type { ServingModel } from "../session/retry-fallback-chains";
@@ -591,14 +590,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return roleThinkingLevelForModel(this.settings, this.modelRegistry.getAvailable(), model);
 	}
 
-	setModelTemporary(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
-	): Promise<void> {
-		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
-	}
-
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
 		return resolveRoleModelCycle(
 			this.settings,
@@ -609,15 +600,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		);
 	}
 
-	cycleRoleModels(
-		roleOrder: readonly string[],
-		direction?: "forward" | "backward",
-	): Promise<RoleModelCycleResult | undefined> {
-		return this.#command("cycleRoleModels", roleOrder, direction);
-	}
-
-	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		return this.#command("applyRoleModel", toWireData(entry));
+	selectModel(selection: ModelSelection): Promise<ModelSelectionResult> {
+		return this.#command("selectModel", toWireData(selection));
 	}
 
 	effectiveServiceTier(model: Model): ServiceTier | undefined {

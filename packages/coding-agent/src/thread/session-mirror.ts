@@ -45,13 +45,12 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
-	ResolvedRoleModel,
 	RestoredQueuedMessage,
-	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
+import type { ModelSelection, ModelSelectionResult } from "../session/model-switch";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import type { ModelUsageEntry, SessionEntry, UsageStatistics } from "../session/session-entries";
@@ -265,15 +264,7 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	abortHandoff: RpcMethod<[], void>;
-	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
-		void
-	>;
-	cycleRoleModels: RpcMethod<
-		[roleOrder: readonly string[], direction?: "forward" | "backward"],
-		RoleModelCycleResult | undefined
-	>;
-	applyRoleModel: RpcMethod<[entry: ResolvedRoleModel], void>;
+	selectModel: RpcMethod<[selection: ModelSelection], ModelSelectionResult>;
 	fetchUsageReports: RpcMethod<[signal?: AbortSignal], UsageReport[] | null>;
 	runEphemeralTurn: RpcMethod<[args: EphemeralTurnOptions], EphemeralTurnResult>;
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;

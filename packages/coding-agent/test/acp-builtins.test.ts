@@ -3,7 +3,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	ResetCreditAccountStatus,
 	ResetCreditRedeemOutcome,
@@ -14,8 +13,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { ModelSwitchResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
+import type { ModelSelection, ModelSelectionResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -86,7 +84,7 @@ interface FakeAcpBuiltinSession {
 	};
 	setModel(model: unknown): Promise<void>;
 	setModelTemporary(model: unknown, thinkingLevel?: string): Promise<void>;
-	switchModel<T>(request: { model: unknown; apply: () => Promise<T> }): Promise<ModelSwitchResult<T>>;
+	selectModel(selection: ModelSelection): Promise<ModelSelectionResult>;
 	listResetCredits: () => Promise<ResetCreditAccountStatus[]>;
 	redeemResetCredit: (target: ResetCreditTarget) => Promise<ResetCreditRedeemOutcome>;
 }
@@ -199,8 +197,10 @@ function createRuntime() {
 		async setModel(_model: unknown) {},
 		async setModelTemporary(_model: unknown, _thinkingLevel?: string) {},
 		// The session's switch: nothing to compact here, so it applies at once.
-		async switchModel<T>({ apply }: { apply: () => Promise<T> }): Promise<ModelSwitchResult<T>> {
-			return { switched: true, value: await apply() };
+		async selectModel(selection: ModelSelection): Promise<ModelSelectionResult> {
+			if (selection.kind === "session") await session.setModelTemporary(selection.model, selection.thinkingLevel);
+			else if (selection.kind === "model") await session.setModel(selection.model);
+			return { switched: true };
 		},
 	};
 	const typedSession = session as unknown as AgentSession & FakeAcpBuiltinSession;
@@ -841,67 +841,57 @@ describe("ACP builtin slash commands", () => {
 		expect(temporarySpy).toHaveBeenCalledWith(available[1], undefined);
 	});
 
-	// Contract: /switch and /model outside the TUI hand the change to the session's one switch,
+	// Contract: /switch and /model outside the TUI hand the selection to the session's one switch,
 	// which may compact first, and report its result: a kept model fails the command with the reason,
 	// a failed pass the target did not need is reported before the switch, and a host interrupt keeps
 	// the model without an out-of-turn message.
 	describe("switching through the session's switch", () => {
 		const target = { provider: "anthropic", id: "claude-opus-4-5", contextWindow: 200_000 };
 
-		function switchRuntime(result: (apply: () => Promise<unknown>) => Promise<ModelSwitchResult<unknown>>) {
+		function switchRuntime(result: ModelSelectionResult) {
 			const harness = createRuntime();
 			harness.session.getAvailableModels = () => [target];
-			const switchSpy = spyOn(harness.session, "switchModel").mockImplementation(
-				async ({ apply }) => (await result(apply)) as never,
-			);
-			const temporarySpy = spyOn(harness.session, "setModelTemporary").mockResolvedValue(undefined);
-			const setModelSpy = spyOn(harness.session, "setModel").mockResolvedValue(undefined);
-			return { ...harness, switchSpy, temporarySpy, setModelSpy };
+			const selections: ModelSelection[] = [];
+			harness.session.selectModel = async selection => {
+				selections.push(selection);
+				return result;
+			};
+			return { ...harness, selections };
 		}
 
-		it.each(["/switch opus", "/model opus"])("%s keeps the current model when the session keeps it", async text => {
-			const failure = new Error("summarizer down");
-			const { output, runtime, switchSpy, temporarySpy, setModelSpy } = switchRuntime(async () => ({
+		it.each([
+			["/switch opus", "session"],
+			["/model opus", "model"],
+		] as const)("%s keeps the current model when the session keeps it", async (text, kind) => {
+			const { output, runtime, selections } = switchRuntime({
 				switched: false,
 				reason: "compaction-failed",
-				error: failure,
-			}));
+				detail: "summarizer down",
+			});
 
 			const result = await executeAcpBuiltinSlashCommand(text, runtime);
 
-			expect(switchSpy.mock.calls[0]?.[0].model).toBe(target);
-			expect(temporarySpy).not.toHaveBeenCalled();
-			expect(setModelSpy).not.toHaveBeenCalled();
+			expect(selections).toMatchObject([{ kind, model: target }]);
 			expect(result).toEqual({ consumed: true, failed: true });
-			expect(output.join("\n")).toContain(failure.message);
+			expect(output.join("\n")).toContain("summarizer down");
 		});
 
-		it("reports a failed pass the target did not need, then switches", async () => {
-			const failure = new Error("summarizer down");
-			const { output, runtime, temporarySpy } = switchRuntime(async apply => ({
-				switched: true,
-				value: await apply(),
-				compactionError: failure,
-			}));
+		it("reports a failed pass the target did not need, then reports the switch", async () => {
+			const { output, runtime, selections } = switchRuntime({ switched: true, compactionError: "summarizer down" });
 
 			await executeAcpBuiltinSlashCommand("/switch opus", runtime);
 
-			expect(temporarySpy).toHaveBeenCalledWith(target, undefined);
-			expect(output[0]).toContain(failure.message);
+			expect(selections).toMatchObject([{ kind: "session", model: target }]);
+			expect(output[0]).toContain("summarizer down");
+			expect(output[1]).toContain("claude-opus-4-5");
 		});
 
 		it("keeps the current model without a message when the host interrupts the pass", async () => {
-			const interrupt = new CompactionCancelledError(undefined, { cause: USER_INTERRUPT_LABEL });
-			const { output, runtime, temporarySpy } = switchRuntime(async () => ({
-				switched: false,
-				reason: "cancelled",
-				error: interrupt,
-			}));
+			const { output, runtime } = switchRuntime({ switched: false, reason: "cancelled", interrupted: true });
 
 			const result = await executeAcpBuiltinSlashCommand("/switch opus", runtime);
 
 			expect(result).toEqual({ consumed: true });
-			expect(temporarySpy).not.toHaveBeenCalled();
 			expect(output).toEqual([]);
 		});
 	});

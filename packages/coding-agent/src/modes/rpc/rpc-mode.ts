@@ -57,7 +57,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
-import { switchedValue } from "../../session/model-switch";
+import { requireSwitched } from "../../session/model-switch";
 import { probeSessionLeases } from "../../session/session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -918,16 +918,13 @@ export async function handleRpcSessionChange(
  * RPC's model selection (`set_model`, `open_session`/`switch_session` with a model): the session's
  * one switch, which may compact first. A switch the session keeps is an error to the client.
  */
-export async function selectRpcModel(
-	session: Pick<AgentSession, "switchModel" | "setModel">,
-	model: Model,
-): Promise<void> {
-	switchedValue(model, await session.switchModel({ model, apply: () => session.setModel(model) }));
+export async function selectRpcModel(session: Pick<AgentSession, "selectModel">, model: Model): Promise<void> {
+	requireSwitched(model, await session.selectModel({ kind: "model", model }));
 }
 
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
-	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel" | "switchModel"
+	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "selectModel"
 >;
 
 /**

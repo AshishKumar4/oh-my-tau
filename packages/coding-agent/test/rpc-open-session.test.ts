@@ -27,14 +27,10 @@ function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession;
 			return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 		},
 		model: undefined,
-		async setModel() {
-			transitions.push("setModel");
+		// The session's model switch, which here never needs a compaction.
+		async selectModel() {
+			transitions.push("selectModel");
 			return { switched: true };
-		},
-		// A selection goes through the session's switch, which here never needs a compaction.
-		async switchModel({ apply }) {
-			transitions.push("switchModel");
-			return { switched: true, value: await apply() };
 		},
 		async newSession(options) {
 			transitions.push("new");
@@ -124,11 +120,7 @@ describe("openRpcSession", () => {
 	it("fails a model selection the session's switch keeps, without setting the model", async () => {
 		const manager = SessionManager.create(cwd);
 		const { session, transitions } = sessionOver(manager);
-		session.switchModel = async () => ({
-			switched: false,
-			reason: "compaction-failed",
-			error: new Error("summarizer down"),
-		});
+		session.selectModel = async () => ({ switched: false, reason: "compaction-failed", detail: "summarizer down" });
 		const target = getBundledModel("anthropic", "claude-opus-4-5");
 		try {
 			await expect(openRpcSession(session, threadDir, undefined, target)).rejects.toThrow("summarizer down");

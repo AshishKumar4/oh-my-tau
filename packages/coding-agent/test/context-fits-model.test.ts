@@ -119,7 +119,21 @@ function maintenance(
 				? undefined
 				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 };
 		},
-		getContextBreakdown: () => undefined,
+		getContextBreakdown: (usage?: { contextWindow?: number; reader?: ContextReader }) => {
+			const reported = usage?.reader === undefined ? options.usageTokens : undefined;
+			if (reported === undefined) return undefined;
+			return {
+				contextWindow: usage?.contextWindow ?? 0,
+				anchored: true,
+				usedTokens: reported,
+				systemPromptTokens: 0,
+				systemToolsTokens: 0,
+				systemContextTokens: 0,
+				instructionFilesTokens: 0,
+				skillsTokens: 0,
+				messagesTokens: reported,
+			};
+		},
 	};
 	return new SessionMaintenance(host as SessionMaintenanceHost);
 }
@@ -312,7 +326,7 @@ describe("SessionMaintenance.switchCompaction", () => {
 		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("required");
 	});
 
-	it("never compacts first for an agent client, which keeps its own conversation", () => {
+	it("does not compact first for an agent client whose replay keeps the history", () => {
 		const sessionManager = SessionManager.inMemory();
 		// ~4,000 tokens behind a remote compaction agy cannot replay.
 		sessionManager.appendMessage({ role: "user", content: "x".repeat(16_000), timestamp: 0 });
@@ -323,6 +337,7 @@ describe("SessionMaintenance.switchCompaction", () => {
 				openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
 			},
 		});
+
 		const live = sessionManager.buildSessionContext({ model: active }).messages;
 		const agy = { ...getBundledModel("antigravity-cli", "gemini-4-neon"), contextWindow: 2_000 };
 

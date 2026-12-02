@@ -42,7 +42,7 @@ import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-containe
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { ModelSwitchResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
+import type { ModelSelection, ModelSelectionResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { type Component, Container } from "@oh-my-pi/pi-tui";
@@ -316,21 +316,21 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		reconcileOptimisticSkillMessage: vi.fn(),
 		flushCompactionQueue: vi.fn(async () => {}),
 		flushPendingModelSwitch: vi.fn(async () => {}),
-		// The real presenter's contract: the session decides, the context's `/compact` runs the pass.
-		switchActiveModel<T>(
-			model: Model,
-			apply: () => Promise<T>,
-			beforeCompact?: () => void,
-		): Promise<ModelSwitchResult<T>> {
+		// The real presenter's routing: a focused agent's session through its handle, else the main
+		// session compacting first with the context's `/compact`.
+		selectModel(
+			selection: ModelSelection,
+			options?: { main?: boolean; beforeCompact?: () => void },
+		): Promise<ModelSelectionResult> {
 			const context = built();
-			return context.session.switchModel({
-				model,
-				apply,
-				compact: (readerModel: Model, beforeFlush: (outcome: CompactionOutcome) => Promise<void>) => {
-					beforeCompact?.();
-					return context.handleCompactCommand(undefined, undefined, beforeFlush, { readerModel });
+			if (context.focusedAgentId && !options?.main) return context.viewSession.selectModel(selection);
+			return context.session.selectModel(
+				selection,
+				(readerModel: Model, beforeRelease: (outcome: CompactionOutcome) => Promise<void>) => {
+					options?.beforeCompact?.();
+					return context.handleCompactCommand(undefined, undefined, undefined, { readerModel, beforeRelease });
 				},
-			});
+			);
 		},
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),

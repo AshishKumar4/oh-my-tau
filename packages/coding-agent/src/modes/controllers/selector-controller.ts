@@ -775,8 +775,9 @@ export class SelectorController {
 	}
 
 	/**
-	 * Apply a session-only model to the viewed session: update agent state but
-	 * never persist to settings, through {@link #switchViewedModel}.
+	 * Select a session-only model for the viewed session, never persisted, through its owning
+	 * session's switch (`InteractiveModeContext.selectModel`); `beforeCompact` closes a picker
+	 * before a compaction so its loader shows.
 	 */
 	async #applySessionModel(
 		model: Model,
@@ -784,39 +785,24 @@ export class SelectorController {
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
 		beforeCompact?: () => void,
 	): Promise<void> {
-		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		await this.#switchViewedModel(
-			model,
-			async () => {
-				const level = thinkingLevel ?? target.resolveTemporaryModelThinkingLevel(model);
-				await target.setModelTemporary(model, level);
-				this.ctx.statusLine.invalidate();
-				this.ctx.updateEditorBorderColor();
-				if (focusedAgentId) {
-					this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
-					return;
-				}
-				const roleSelectorHint = appKey(this.ctx.keybindings, "app.model.select") || formatKeyHint("alt+m");
-				this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
+		const result = await this.ctx.selectModel(
+			{
+				kind: "session",
+				model,
+				thinkingLevel: thinkingLevel ?? this.ctx.viewSession.resolveTemporaryModelThinkingLevel(model),
 			},
-			beforeCompact,
+			{ beforeCompact },
 		);
-	}
-
-	/**
-	 * Run `apply`, a user switch of the viewed session onto `model`: the active session's
-	 * through `switchActiveModel` (compact first as the session decides). A focused subagent
-	 * switches directly: its handle may live in another process, `/compact` drives the main
-	 * session, and the agent's own context maintenance recovers an oversized transcript on
-	 * its next turn.
-	 */
-	async #switchViewedModel(model: Model, apply: () => Promise<void>, beforeCompact?: () => void): Promise<void> {
-		if (this.ctx.focusedAgentId) {
-			await apply();
+		if (!result.switched) return;
+		this.ctx.statusLine.invalidate();
+		this.ctx.updateEditorBorderColor();
+		if (focusedAgentId) {
+			this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
 			return;
 		}
-		await this.ctx.switchActiveModel(model, apply, beforeCompact);
+		const roleSelectorHint = appKey(this.ctx.keybindings, "app.model.select") || formatKeyHint("alt+m");
+		this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
 	}
 
 	/**
@@ -865,19 +851,15 @@ export class SelectorController {
 				onPickRole: async entry => {
 					if (!isCurrent()) return;
 					try {
-						await this.#switchViewedModel(
-							entry.model,
-							async () => {
-								await viewed.applyRoleModel(entry);
-								this.ctx.statusLine.invalidate();
-								this.ctx.updateEditorBorderColor();
-								this.ctx.showModelCycleTrack(
-									quickRoleOrder.map(role => ({ label: role })),
-									quickRoleOrder.indexOf(entry.role),
-								);
-							},
-							done,
-						);
+						const result = await this.ctx.selectModel({ kind: "role", entry }, { beforeCompact: done });
+						if (result.switched) {
+							this.ctx.statusLine.invalidate();
+							this.ctx.updateEditorBorderColor();
+							this.ctx.showModelCycleTrack(
+								quickRoleOrder.map(role => ({ label: role })),
+								quickRoleOrder.indexOf(entry.role),
+							);
+						}
 						done();
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1003,17 +985,18 @@ export class SelectorController {
 								}
 							} else {
 								// The hub closes before a compaction so its loader is visible.
-								const result = await this.ctx.switchActiveModel(
-									model,
-									() =>
-										this.ctx.session.setModel(model, role, {
-											selector,
-											thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
-											persist: targetScope === "global",
-										}),
-									done,
+								const result = await this.ctx.selectModel(
+									{
+										kind: "model",
+										model,
+										role,
+										selector,
+										thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
+										persist: targetScope === "global",
+									},
+									{ main: true, beforeCompact: done },
 								);
-								if (!result.switched || !result.value.switched) return false;
+								if (!result.switched) return false;
 								if (targetScope === "project") {
 									this.ctx.settings.setProjectModelRole(
 										"default",
@@ -1111,18 +1094,19 @@ export class SelectorController {
 										}
 									}
 									const effectiveIsAuto = isAuto || isAutoFromDefault;
-									const result = await this.ctx.switchActiveModel(
-										fallbackModel,
-										() =>
-											this.ctx.session.setModel(fallbackModel, "default", {
-												persist: false,
-												thinkingLevel: effectiveIsAuto
-													? ThinkingLevel.Inherit
-													: (concreteThinking ?? ThinkingLevel.Inherit),
-											}),
-										done,
+									const result = await this.ctx.selectModel(
+										{
+											kind: "model",
+											model: fallbackModel,
+											role: "default",
+											persist: false,
+											thinkingLevel: effectiveIsAuto
+												? ThinkingLevel.Inherit
+												: (concreteThinking ?? ThinkingLevel.Inherit),
+										},
+										{ main: true, beforeCompact: done },
 									);
-									if (!result.switched || !result.value.switched) return;
+									if (!result.switched) return;
 									if (effectiveIsAuto) {
 										this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
 									} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {

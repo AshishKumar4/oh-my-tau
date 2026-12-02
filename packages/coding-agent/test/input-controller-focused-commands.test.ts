@@ -234,25 +234,22 @@ describe("focused subagent view slash commands", () => {
 			currentIndex: current,
 		});
 		const focusedCycleThinking = vi.fn(() => "high");
-		const focusedApplyRole = vi.fn(async () => {});
 		const mainCycleThinking = vi.fn(() => "low");
-		const mainApplyRole = vi.fn(async () => {});
-		const mainSwitch = vi.fn(async () => ({ switched: true, value: undefined }));
+		// The context routes a selection to the viewed session's owner (see InteractiveMode.selectModel).
+		const selectModel = vi.fn(async () => ({ switched: true }));
 		Object.assign(focused.raw.viewSession, {
 			cycleThinkingLevel: focusedCycleThinking,
 			getRoleModelCycle: () => roleCycle(0),
-			applyRoleModel: focusedApplyRole,
 		});
 		Object.assign(focused.raw.session, {
 			cycleThinkingLevel: mainCycleThinking,
 			getRoleModelCycle: () => roleCycle(1),
-			applyRoleModel: mainApplyRole,
 		});
 		Object.assign(focused.raw, {
 			statusLine: { invalidate: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
 			showModelCycleTrack: vi.fn(),
-			switchActiveModel: mainSwitch,
+			selectModel,
 		});
 		const controller = new InputController(focused.ctx);
 		const settingsState = beginSettingsTest();
@@ -265,11 +262,9 @@ describe("focused subagent view slash commands", () => {
 		}
 
 		expect(focusedCycleThinking).toHaveBeenCalledTimes(1);
-		expect(focusedApplyRole).toHaveBeenCalledTimes(1);
-		expect(focusedApplyRole.mock.calls[0]).toMatchObject([{ role: "slow" }]);
 		expect(mainCycleThinking).not.toHaveBeenCalled();
-		expect(mainApplyRole).not.toHaveBeenCalled();
-		expect(mainSwitch).not.toHaveBeenCalled();
+		// The focused agent's cycle stepped: default → slow (the main session's would go slow → default).
+		expect(selectModel.mock.calls).toMatchObject([[{ kind: "role", entry: { role: "slow" } }]]);
 	});
 
 	it("keeps other commands gated to the main session, draft intact", async () => {

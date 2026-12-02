@@ -1,38 +1,51 @@
 /**
- * Every user change of the active session's model runs `AgentSession.switchModel`: the session
+ * Every user change of the active session's model runs `AgentSession.selectModel`: the session
  * decides from the context the target itself would read whether to compact with the current
- * model first, runs that pass with the target as its reader, and only then applies the model.
+ * model first, runs that pass with the target as its reader, and applies the model inside it.
  *
  * Failure mode if this regresses: a switch path that applies the model directly lands the target
  * over its own compaction point (or window) and compacts again on its first request, re-reading
  * history the previous model had folded away.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { CompactionCancelledError, type CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { selectRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
-import * as modelHubModule from "@oh-my-pi/pi-tui/overlays/model-hub";
-import * as modelPickerModule from "@oh-my-pi/pi-tui/overlays/model-picker";
+import type { Component } from "@oh-my-pi/pi-tui";
+import { ModelHubComponent } from "@oh-my-pi/pi-tui/overlays/model-hub";
+import { ModelPickerComponent } from "@oh-my-pi/pi-tui/overlays/model-picker";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
-const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5") as Model;
-const opus = getBundledModel("anthropic", "claude-opus-4-5") as Model;
+const ENTER = "\n";
+const UP = "\x1b[A";
+const RIGHT = "\x1b[C";
+
+function anthropic(id: string): Model {
+	const model = getBundledModel("anthropic", id);
+	if (!model) throw new Error(`Expected bundled anthropic/${id}`);
+	return model;
+}
+
+const sonnet = anthropic("claude-sonnet-4-5");
+const opus = anthropic("claude-opus-4-5");
 const OPUS = `${opus.provider}/${opus.id}`;
 
 /** One compact-first pass as it ran: its reader, and the model the session ran while it did. */
@@ -41,10 +54,10 @@ interface Pass {
 	activeDuring: string | undefined;
 }
 
-function reply(from: Model): AssistantMessage {
+function reply(from: Model, text: string): AssistantMessage {
 	return {
 		role: "assistant",
-		content: [{ type: "text", text: "Noted." }],
+		content: [{ type: "text", text }],
 		api: from.api,
 		provider: from.provider,
 		model: from.id,
@@ -66,6 +79,10 @@ describe("user model switches run the session's one switch", () => {
 	let authStorage: AuthStorage;
 	let state: SettingsTestState | undefined;
 	let live: AgentSession | undefined;
+
+	beforeAll(async () => {
+		await initTheme();
+	});
 
 	beforeEach(async () => {
 		state = beginSettingsTest();
@@ -89,154 +106,169 @@ describe("user model switches run the session's one switch", () => {
 	/**
 	 * Sonnet runs ~10k tokens of context. Opus is the smol quick role, and its own compaction point
 	 * (8k fixed) is below that context, so a switch onto it compacts with Sonnet first. The global
-	 * settings carry the roles because the Ctrl+P cycle reads them.
+	 * settings carry the roles because the Ctrl+P cycle reads them; `defaultModel` overrides the
+	 * configured default. Every compact-first pass is recorded, then runs for real (the summarizer
+	 * finds nothing to cut from one large message, so it settles without a provider request).
 	 */
-	async function start(project?: Record<string, unknown>): Promise<AgentSession> {
+	async function start(options: { defaultModel?: string; project?: Record<string, unknown> } = {}) {
 		const config = {
-			modelRoles: { default: `${sonnet.provider}/${sonnet.id}`, smol: OPUS },
+			modelRoles: { default: options.defaultModel ?? `${sonnet.provider}/${sonnet.id}`, smol: OPUS },
 			compaction: { modelThresholds: { [OPUS]: "f8000" } },
 		};
 		await Bun.write(tempDir.join("agent", "config.yml"), YAML.stringify(config));
-		if (project) await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(project));
+		if (options.project) await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(options.project));
 		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendMessage({ role: "user", content: "x".repeat(40_000), timestamp: 1 });
-		sessionManager.appendMessage(reply(sonnet));
+		sessionManager.appendMessage(reply(sonnet, "Noted."));
 		const messages: AgentMessage[] = sessionManager.buildSessionContext().messages;
+		const mock = createMockModel({ handler: { content: ["ok"] } });
 		const session = new AgentSession({
-			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages } }),
+			agent: new Agent({
+				initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages },
+				streamFn: mock.stream,
+			}),
 			sessionManager,
 			settings,
 			modelRegistry: new ModelRegistry(authStorage),
 			obfuscator: new SecretObfuscator([]),
 		});
+		session.setScopedModels([{ model: sonnet }, { model: opus }]);
 		live = session;
-		return session;
+		const passes: Pass[] = [];
+		const compact = session.compact.bind(session);
+		vi.spyOn(session, "compact").mockImplementation(async (instructions, compactOptions) => {
+			passes.push({ reader: compactOptions?.readerModel?.id, activeDuring: session.model?.id });
+			return compact(instructions, compactOptions);
+		});
+		return { session, passes };
 	}
 
-	/** An interactive context whose `/compact` records each pass and reports `outcome`. */
-	function interactive(session: AgentSession, passes: Pass[], outcome: CompactionOutcome = "ok") {
-		const showError = vi.fn();
+	/** An interactive context over `session` whose `/compact` runs the session's compaction, and the overlays it opens. */
+	function interactive(session: AgentSession): { ctx: InteractiveModeContext; overlays: Component[] } {
+		const overlays: Component[] = [];
 		const ctx = createInteractiveModeContext({
 			session,
 			settings: session.settings,
-			ui: { showOverlay: () => ({ hide: () => {}, setHidden: () => {}, isHidden: () => false }) },
+			ui: {
+				showOverlay: (component: Component) => {
+					overlays.push(component);
+					return { hide: () => {}, setHidden: () => {}, isHidden: () => false };
+				},
+				terminal: { rows: 40, columns: 160 },
+			},
 			keybindings: { getKeys: () => [], getDisplayString: () => "" },
-			showError,
-			handleCompactCommand: async (_instructions, _mode, beforeFlush, options) => {
-				passes.push({ reader: options?.readerModel?.id, activeDuring: session.model?.id });
-				await beforeFlush?.(outcome);
-				return outcome;
+			handleCompactCommand: async (_instructions, mode, _beforeFlush, options) => {
+				try {
+					await session.compact(undefined, { ...options, mode });
+					return "ok";
+				} catch (error) {
+					return error instanceof CompactionCancelledError ? "cancelled" : "failed";
+				}
 			},
 		});
-		return { ctx, showError };
+		return { ctx, overlays };
 	}
 
-	/** The session's own compaction, recording each pass without a provider request. */
-	function recordCompactions(session: AgentSession, passes: Pass[]): void {
-		vi.spyOn(session, "compact").mockImplementation(async (_instructions, options) => {
-			passes.push({ reader: options?.readerModel?.id, activeDuring: session.model?.id });
-			return undefined;
-		});
+	function opened<T extends Component>(overlays: Component[], kind: abstract new (...args: never[]) => T): T {
+		const overlay = overlays.findLast((component): component is T => component instanceof kind);
+		if (!overlay) throw new Error(`Expected an open ${kind.name}`);
+		return overlay;
 	}
 
-	function openPicker(controller: SelectorController): modelPickerModule.ModelPickerCallbacks {
-		let callbacks: modelPickerModule.ModelPickerCallbacks | undefined;
-		vi.spyOn(modelPickerModule, "ModelPickerComponent").mockImplementation(function (...args: unknown[]) {
-			callbacks = args[4] as modelPickerModule.ModelPickerCallbacks;
-			return {};
-		} as never);
-		controller.showModelSelector({ temporaryOnly: true });
-		if (!callbacks) throw new Error("model picker was not opened");
-		return callbacks;
+	/** Opens the session-only picker (Alt+P) and types `keys`. */
+	function pickInPicker(session: AgentSession, keys: string[]): void {
+		const { ctx, overlays } = interactive(session);
+		new SelectorController(ctx).showModelSelector({ temporaryOnly: true });
+		const picker = opened(overlays, ModelPickerComponent);
+		picker.render(160);
+		for (const key of keys) picker.handleInput(key);
 	}
 
-	function openHub(controller: SelectorController): modelHubModule.ModelHubCallbacks {
-		let callbacks: modelHubModule.ModelHubCallbacks | undefined;
-		vi.spyOn(modelHubModule, "ModelHubComponent").mockImplementation(function (...args: unknown[]) {
-			callbacks = args[4] as modelHubModule.ModelHubCallbacks;
-			return { refreshAfterExternalMutation: () => {}, dispose: () => {} };
-		} as never);
-		controller.showModelSelector();
-		if (!callbacks) throw new Error("model hub was not opened");
-		return callbacks;
+	/** Opens the model hub (`/model`) and types `keys` on its role rows. */
+	function editInHub(session: AgentSession, keys: string[]): void {
+		const { ctx, overlays } = interactive(session);
+		new SelectorController(ctx).showModelSelector();
+		const hub = opened(overlays, ModelHubComponent);
+		hub.render(160);
+		for (const key of keys) hub.handleInput(key);
 	}
 
-	function slashRuntime(session: AgentSession, output: string[]): SlashCommandRuntime {
+	/** Waits for the switch a key press started (overlay callbacks run unawaited) to land on `model`. */
+	async function landedOn(session: AgentSession, model: Model): Promise<void> {
+		const deadline = Date.now() + 5_000;
+		while (session.model?.id !== model.id) {
+			if (Date.now() > deadline) throw new Error(`Expected the session to switch to ${model.id}`);
+			await Bun.sleep(5);
+		}
+	}
+
+	function slashRuntime(session: AgentSession) {
 		return {
 			session,
 			sessionManager: session.sessionManager,
 			settings: session.settings,
 			cwd: tempDir.path(),
-			output: text => {
-				output.push(text);
-			},
+			output: () => {},
 			refreshCommands: () => {},
 			reloadPlugins: async () => {},
-		} as SlashCommandRuntime;
+		};
 	}
 
 	const compactedFirst: Pass[] = [{ reader: opus.id, activeDuring: sonnet.id }];
 
-	it.each<[string, (session: AgentSession, passes: Pass[]) => unknown]>([
-		[
-			"/switch in the TUI",
-			(session, passes) => new SelectorController(interactive(session, passes).ctx).switchSessionModel(opus),
-		],
-		[
-			"an Alt+P pick",
-			(session, passes) =>
-				openPicker(new SelectorController(interactive(session, passes).ctx)).onPick(opus, OPUS, {}),
-		],
-		[
-			"an Alt+P quick-role pick",
-			(session, passes) =>
-				openPicker(new SelectorController(interactive(session, passes).ctx)).onPickRole?.({
-					role: "smol",
-					model: opus,
-					explicitThinkingLevel: false,
-				}),
-		],
-		[
-			"a /model hub default assignment",
-			(session, passes) =>
-				openHub(new SelectorController(interactive(session, passes).ctx)).onAssign(
-					opus,
-					"default",
-					undefined,
-					OPUS,
-				),
-		],
-		["Ctrl+P", (session, passes) => new InputController(interactive(session, passes).ctx).cycleRoleModel("backward")],
-	])("%s compacts with the current model first, then switches", async (_path, run) => {
-		const session = await start();
-		const passes: Pass[] = [];
+	it("/switch in the TUI compacts with the current model first, then switches", async () => {
+		const { session, passes } = await start();
+		await new SelectorController(interactive(session).ctx).switchSessionModel(opus);
+		expect(passes).toEqual(compactedFirst);
+		expect(session.model?.id).toBe(opus.id);
+	});
 
-		await run(session, passes);
+	it("an Alt+P pick compacts first, then switches", async () => {
+		const { session, passes } = await start();
+		pickInPicker(session, ["opus", ENTER]);
+		await landedOn(session, opus);
+		expect(passes).toEqual(compactedFirst);
+		expect(session.model?.id).toBe(opus.id);
+	});
 
+	it("an Alt+P quick-role pick compacts first, then switches", async () => {
+		const { session, passes } = await start();
+		pickInPicker(session, ["@smol", ENTER]);
+		await landedOn(session, opus);
+		expect(passes).toEqual(compactedFirst);
+		expect(session.model?.id).toBe(opus.id);
+	});
+
+	it("a /model hub default assignment compacts first, then switches", async () => {
+		// The configured default is Opus while the session runs Sonnet (an earlier in-session pick).
+		const { session, passes } = await start({ defaultModel: OPUS });
+		// Roles → the DEFAULT row → change its thinking level → assign.
+		editInHub(session, [UP, ENTER, "t", RIGHT, ENTER]);
+		await landedOn(session, opus);
 		expect(passes).toEqual(compactedFirst);
 		expect(session.model?.id).toBe(opus.id);
 	});
 
 	it("a /model hub unassign that exposes another default compacts first, then switches", async () => {
 		// The project default (Opus) shows once the global one is cleared.
-		const session = await start({ modelRoles: { default: OPUS } });
-		const passes: Pass[] = [];
-		const hub = openHub(new SelectorController(interactive(session, passes).ctx));
+		const { session, passes } = await start({ project: { modelRoles: { default: OPUS } } });
+		editInHub(session, [UP, ENTER, "x"]);
+		await landedOn(session, opus);
+		expect(passes).toEqual(compactedFirst);
+		expect(session.model?.id).toBe(opus.id);
+	});
 
-		await hub.onUnassign("default");
-
+	it("Ctrl+P compacts first, then switches", async () => {
+		const { session, passes } = await start();
+		await new InputController(interactive(session).ctx).cycleRoleModel("backward");
 		expect(passes).toEqual(compactedFirst);
 		expect(session.model?.id).toBe(opus.id);
 	});
 
 	it.each(["/switch", "/model"])("%s outside the TUI compacts first, then switches", async command => {
-		const session = await start();
-		const passes: Pass[] = [];
-		recordCompactions(session, passes);
-
-		await executeAcpBuiltinSlashCommand(`${command} ${OPUS}`, slashRuntime(session, []));
-
+		const { session, passes } = await start();
+		await executeAcpBuiltinSlashCommand(`${command} ${OPUS}`, slashRuntime(session));
 		expect(passes).toEqual(compactedFirst);
 		expect(session.model?.id).toBe(opus.id);
 	});
@@ -244,44 +276,26 @@ describe("user model switches run the session's one switch", () => {
 	it.each<[string, (session: AgentSession) => Promise<unknown>]>([
 		["RPC set_model", session => selectRpcModel(session, opus)],
 		["the session's role cycle (RPC thread clients)", session => session.cycleRoleModels(["default", "smol"])],
+		["the session's model cycle (RPC cycle_model)", session => session.cycleModel()],
 	])("%s compacts first, then switches", async (_path, run) => {
-		const session = await start();
-		const passes: Pass[] = [];
-		recordCompactions(session, passes);
-
+		const { session, passes } = await start();
 		await run(session);
-
-		expect(passes).toEqual(compactedFirst);
-		expect(session.model?.id).toBe(opus.id);
-	});
-
-	it("the session's model cycle (RPC cycle_model) compacts first, then switches", async () => {
-		const session = await start();
-		const passes: Pass[] = [];
-		recordCompactions(session, passes);
-		session.setScopedModels([{ model: sonnet }, { model: opus }]);
-
-		await session.cycleModel();
-
 		expect(passes).toEqual(compactedFirst);
 		expect(session.model?.id).toBe(opus.id);
 	});
 
 	it("a target that holds the context under its compaction point switches without a pass", async () => {
-		const session = await start();
-		const passes: Pass[] = [];
-		const haiku = getBundledModel("anthropic", "claude-haiku-4-5") as Model;
-
-		await new SelectorController(interactive(session, passes).ctx).switchSessionModel(haiku);
-
+		const { session, passes } = await start();
+		const haiku = anthropic("claude-haiku-4-5");
+		await new SelectorController(interactive(session).ctx).switchSessionModel(haiku);
 		expect(passes).toEqual([]);
 		expect(session.model?.id).toBe(haiku.id);
 	});
 
 	// Contract: the one switch's outcomes. A cancelled pass keeps the current model; so does a failed
 	// pass the target's window needed, or one that leaves the target still unable to hold the
-	// context. Any other failed pass still switches. The switch lands before queued prompts run.
-	describe("AgentSession.switchModel", () => {
+	// context. Any other failed pass still switches.
+	describe("AgentSession.selectModel", () => {
 		/** Opus with a window the ~10k-token context overflows. */
 		const smallOpus: Model = { ...opus, contextWindow: 9_000, maxTokens: 1_000 };
 
@@ -290,62 +304,35 @@ describe("user model switches run the session's one switch", () => {
 			["ok", "context-too-large"],
 			["cancelled", "cancelled"],
 		])("keeps the current model after a %s pass the target's window needs", async (outcome, reason) => {
-			const session = await start();
-			const apply = vi.fn(async () => {});
+			const { session } = await start();
 
-			const result = await session.switchModel({
-				model: smallOpus,
-				apply,
-				compact: async (_reader, beforeFlush) => {
-					await beforeFlush(outcome);
-					return outcome;
-				},
+			const result = await session.selectModel({ kind: "session", model: smallOpus }, async (_reader, release) => {
+				await release(outcome);
+				return outcome;
 			});
 
 			expect(result).toMatchObject({ switched: false, reason });
-			expect(apply).not.toHaveBeenCalled();
 			expect(session.model?.id).toBe(sonnet.id);
 		});
 
 		it("still switches when a pass the target only prefers fails, and reports the failure", async () => {
-			const session = await start();
-			const failure = new Error("summarizer down");
-			vi.spyOn(session, "compact").mockRejectedValue(failure);
+			const { session } = await start();
+			vi.spyOn(session, "compact").mockRejectedValue(new Error("summarizer down"));
 
-			const result = await session.switchModel({ model: opus, apply: () => session.setModelTemporary(opus) });
+			const result = await session.selectModel({ kind: "session", model: opus });
 
-			expect(result).toMatchObject({ switched: true, compactionError: failure });
+			expect(result).toEqual({ switched: true, compactionError: "summarizer down" });
 			expect(session.model?.id).toBe(opus.id);
 		});
 
 		it("keeps the current model when its own compaction is cancelled", async () => {
-			const session = await start();
+			const { session } = await start();
 			vi.spyOn(session, "compact").mockRejectedValue(new CompactionCancelledError());
 
-			const result = await session.switchModel({ model: opus, apply: () => session.setModelTemporary(opus) });
+			const result = await session.selectModel({ kind: "session", model: opus });
 
 			expect(result).toMatchObject({ switched: false, reason: "cancelled" });
 			expect(session.model?.id).toBe(sonnet.id);
-		});
-
-		it("lands the switch before the pass releases queued prompts, exactly once", async () => {
-			const session = await start();
-			const apply = vi.fn(() => session.setModelTemporary(opus));
-			let modelWhenReleased: string | undefined;
-
-			const result = await session.switchModel({
-				model: opus,
-				apply,
-				compact: async (_reader, beforeFlush) => {
-					await beforeFlush("ok");
-					modelWhenReleased = session.model?.id;
-					return "ok";
-				},
-			});
-
-			expect(result.switched).toBe(true);
-			expect(modelWhenReleased).toBe(opus.id);
-			expect(apply).toHaveBeenCalledTimes(1);
 		});
 	});
 });

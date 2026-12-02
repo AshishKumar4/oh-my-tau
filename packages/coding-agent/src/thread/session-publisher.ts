@@ -62,6 +62,7 @@ import {
 	isUserAuthoredQueuedMessage,
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
+import type { ModelSelection } from "../session/model-switch";
 import type { SessionEntry } from "../session/session-entries";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
@@ -550,6 +551,13 @@ function localModel(session: AgentSession, model: Model): Model {
 	return session.modelRegistry.find(model.provider, model.id) ?? model;
 }
 
+/** `selection` with its model resolved in the worker's registry. */
+function localSelection(session: AgentSession, selection: ModelSelection): ModelSelection {
+	return selection.kind === "role"
+		? { ...selection, entry: { ...selection.entry, model: localModel(session, selection.entry.model) } }
+		: { ...selection, model: localModel(session, selection.model) };
+}
+
 /** Worker-side implementation of {@link SessionHostProtocol}; commands flush state before their result posts. */
 export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol> = {
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
@@ -607,18 +615,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.abortHandoff();
 		publisher.schedule();
 	},
-	setModelTemporary: async (publisher, model, thinkingLevel, options) =>
-		settle(
-			publisher,
-			publisher.session.setModelTemporary(localModel(publisher.session, model), thinkingLevel, options),
-		),
-	cycleRoleModels: async (publisher, roleOrder, direction) =>
-		toWireData(await settle(publisher, publisher.session.cycleRoleModels(roleOrder, direction))),
-	applyRoleModel: async (publisher, entry) =>
-		settle(
-			publisher,
-			publisher.session.applyRoleModel({ ...entry, model: localModel(publisher.session, entry.model) }),
-		),
+	selectModel: async (publisher, selection) =>
+		settle(publisher, publisher.session.selectModel(localSelection(publisher.session, selection))),
 	fetchUsageReports: async (publisher, signal) => toWireData(await publisher.session.fetchUsageReports(signal)),
 	runEphemeralTurn: async (publisher, args) => toWireData(await publisher.session.runEphemeralTurn(args)),
 	exportToHtml: async (publisher, outputPath, useUserThemes) =>

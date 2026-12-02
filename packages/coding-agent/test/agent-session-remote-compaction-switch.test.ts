@@ -17,6 +17,7 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -131,12 +132,15 @@ describe("switch after an OpenAI remote compaction", () => {
 		await fs.rm(tempDir, { recursive: true, force: true });
 	});
 
+	/** `requested` lists the model of every provider request, in order. */
 	function startSession(
 		sessionManager: SessionManager,
 		model: Model,
 		settings: Settings,
-	): { session: AgentSession; mock: MockModel } {
+		extensionRunner?: ExtensionRunner,
+	): { session: AgentSession; mock: MockModel; requested: string[] } {
 		const mock = createMockModel({ handler: { content: ["ok"] } });
+		const requested: string[] = [];
 		const agent = new Agent({
 			initialState: {
 				model,
@@ -145,11 +149,14 @@ describe("switch after an OpenAI remote compaction", () => {
 				messages: sessionManager.buildSessionContext().messages,
 			},
 			convertToLlm,
-			streamFn: mock.stream,
+			streamFn: (requestModel, context, options) => {
+				requested.push(requestModel.id);
+				return mock.stream(requestModel, context, options);
+			},
 		});
-		const session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+		const session = new AgentSession({ agent, sessionManager, settings, modelRegistry, extensionRunner });
 		sessions.push(session);
-		return { session, mock };
+		return { session, mock, requested };
 	}
 
 	/** A selector controller whose `/compact` runs the session's real compaction, with its outcomes. */
@@ -157,18 +164,24 @@ describe("switch after an OpenAI remote compaction", () => {
 		return new SelectorController(
 			createInteractiveModeContext({
 				session,
-				handleCompactCommand: async (_instructions, mode, beforeFlush, options) => {
-					let outcome: compactionModule.CompactionOutcome = "ok";
+				handleCompactCommand: async (_instructions, mode, _beforeFlush, options) => {
 					try {
 						await session.compact(undefined, { ...options, mode });
+						return "ok";
 					} catch (error) {
-						outcome = error instanceof compactionModule.CompactionCancelledError ? "cancelled" : "failed";
+						return error instanceof compactionModule.CompactionCancelledError ? "cancelled" : "failed";
 					}
-					await beforeFlush?.(outcome);
-					return outcome;
 				},
 			}),
 		);
+	}
+
+	/** The single call `spy` recorded, or a failure. */
+	function onlyCall<T extends unknown[]>(calls: T[]): T {
+		expect(calls).toHaveLength(1);
+		const [call] = calls;
+		if (!call) throw new Error("Expected one call");
+		return call;
 	}
 
 	it("sends the history behind the compaction to Claude, and the native payload after a switch back", async () => {
@@ -232,13 +245,12 @@ describe("switch after an OpenAI remote compaction", () => {
 		);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
 		// The viewed usage fits the target; the history behind the compaction does not.
-		expect(session.getContextUsage()!.tokens).toBeLessThan(64_000);
+		expect(session.getContextUsage()?.tokens).toBeLessThan(64_000);
 
 		await selectorFor(session).switchSessionModel(smallClaude);
 
 		// One request by the model that reads the compaction, over its compact context.
-		expect(handoffSpy).toHaveBeenCalledTimes(1);
-		const [context, handoffModel] = handoffSpy.mock.calls[0]!;
+		const [context, handoffModel] = onlyCall(handoffSpy.mock.calls);
 		expect(handoffModel.provider).toBe("openai");
 		expect(countFacts(requestText(context))).toBe(0);
 		expect(session.model?.provider).toBe("anthropic");
@@ -290,35 +302,33 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(compactSpy).not.toHaveBeenCalled();
 	});
 
-	// The target takes over the kept tail: one sized for the current model's band would make it compact again.
-	it("keeps no more of the tail than the target's own recovery band holds", async () => {
-		const keptTokens = async (readerModel?: Model): Promise<number> => {
-			const sessionManager = SessionManager.inMemory();
-			const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
-			for (let i = 0; i < 160; i++) {
-				sessionManager.appendMessage({ role: "user", content: `${FACT} ${i}: ${filler}`, timestamp: Date.now() });
-				sessionManager.appendMessage(assistant(gpt, `reply ${i}: ${filler}`));
-			}
-			const { session } = startSession(
-				sessionManager,
-				gpt,
-				Settings.isolated({ "compaction.methodOrder": ["soft"] }),
-			);
-			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
-				summary: "summary",
-				firstKeptEntryId: preparation.firstKeptEntryId,
-				tokensBefore: preparation.tokensBefore,
-			}));
-			await session.compact(undefined, readerModel ? { readerModel } : undefined);
-			const [preparation] = compactSpy.mock.calls[0]!;
-			compactSpy.mockRestore();
-			return session.agent.tokenizer.countMessages(preparation.recentMessages);
-		};
-		// A 32k window leaves Claude a ~6k tail; GPT-5.4 keeps its 20k default.
-		const forClaude = await keptTokens({ ...claude, contextWindow: 32_000, maxTokens: 8_000 });
-		const forGpt = await keptTokens();
-		expect(forClaude).toBeLessThan(8_000);
-		expect(forGpt).toBeGreaterThan(15_000);
+	// One switch at a time: a later selection made while an earlier one waits on its pass wins, and
+	// the earlier one never overwrites it when its pass ends.
+	it("lets a later selection supersede one still compacting", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+		);
+		const handoff = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			started.resolve();
+			return handoff.promise;
+		});
+		const mini = bundled("openai", "gpt-5.4-mini");
+
+		const first = session.selectModel({ kind: "session", model: smallClaude });
+		await started.promise;
+		const second = session.selectModel({ kind: "session", model: mini });
+		handoff.resolve(HANDOFF);
+
+		expect(await first).toEqual({ switched: false, reason: "superseded" });
+		expect(await second).toEqual({ switched: true });
+		expect(session.model?.id).toBe(mini.id);
 	});
 
 	// Native lanes run before a configured endpoint, so an endpoint does not make the remote method portable.

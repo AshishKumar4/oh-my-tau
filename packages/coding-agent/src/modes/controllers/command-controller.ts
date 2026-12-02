@@ -5,7 +5,6 @@ import { CompactionCancelledError, type CompactionOutcome } from "@oh-my-pi/pi-a
 import {
 	getEnvApiKey,
 	getProviderDetails,
-	type Model,
 	type ProviderDetails,
 	resolveUsedFraction,
 	type UsageLimit,
@@ -2101,7 +2100,7 @@ export class CommandController {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "beforeRelease">,
 	): Promise<CompactionOutcome> {
 		const entries = this.ctx.sessionManager.getEntries();
 		const messageCount = entries.filter(e => e.type === "message").length;
@@ -2125,10 +2124,10 @@ export class CommandController {
 				false,
 				beforeFlush,
 				mode,
-				options.readerModel,
+				options,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options);
 	}
 
 	/**
@@ -2243,7 +2242,7 @@ export class CommandController {
 		isAuto = false,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
-		readerModel?: Model,
+		readerOptions?: Pick<CompactOptions, "readerModel" | "beforeRelease">,
 	): Promise<CompactionOutcome> {
 		if (this.ctx.loadingAnimation) {
 			this.ctx.loadingAnimation.stop();
@@ -2283,12 +2282,15 @@ export class CommandController {
 			// The slash path passes `mode` positionally; the extension path carries
 			// it inside the options object. Either source wins over no mode.
 			const effectiveMode = mode ?? baseOptions?.mode;
+			const readerModel = readerOptions?.readerModel;
+			const beforeRelease = readerOptions?.beforeRelease;
 			const options =
-				baseOptions || effectiveMode || readerModel
+				baseOptions || effectiveMode || readerModel || beforeRelease
 					? {
 							...baseOptions,
 							...(effectiveMode ? { mode: effectiveMode } : {}),
 							...(readerModel ? { readerModel } : {}),
+							...(beforeRelease ? { beforeRelease } : {}),
 						}
 					: undefined;
 			await this.ctx.session.compact(instructions, options);

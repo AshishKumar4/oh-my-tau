@@ -1,8 +1,7 @@
 import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
 import * as path from "node:path";
-import { type Model, THINKING_EFFORTS } from "@oh-my-pi/pi-ai";
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-ai";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { prompt } from "@oh-my-pi/pi-utils";
 import {
@@ -34,8 +33,7 @@ import type { AgentRef } from "../registry/agent-registry";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import { ratchetAskToolName } from "../ratchet/prelude-definition";
 import type { AgentSession } from "../session/agent-session";
-import { USER_INTERRUPT_LABEL } from "../session/messages";
-import { keptModelSwitchMessage } from "../session/model-switch";
+import { keptModelSwitchMessage, type ModelSelection, selectedModel } from "../session/model-switch";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
@@ -84,27 +82,22 @@ function resolveSessionModelSelector(
 }
 
 /**
- * Runs a `/model` or `/switch` outside the TUI through `AgentSession.switchModel`, which may
+ * Runs a `/model` or `/switch` outside the TUI through `AgentSession.selectModel`, which may
  * compact with the current model first. `true` once switched; otherwise the command's result:
  * a kept model is a usage failure, except after a host interrupt (RPC `abort`, ACP
  * `session/cancel`), whose client already shows the interrupt it sent.
  */
-async function switchSessionModel(
+async function selectSessionModel(
 	runtime: SlashCommandRuntime,
-	model: Model,
-	apply: () => Promise<unknown>,
+	selection: ModelSelection,
 ): Promise<true | SlashCommandResult> {
-	const result = await runtime.session.switchModel({ model, apply });
+	const result = await runtime.session.selectModel(selection);
 	if (!result.switched) {
-		if (result.error instanceof CompactionCancelledError && result.error.cause === USER_INTERRUPT_LABEL) {
-			return commandConsumed();
-		}
-		return usage(keptModelSwitchMessage(model, result), runtime);
+		if (result.interrupted) return commandConsumed();
+		return usage(keptModelSwitchMessage(selectedModel(selection), result), runtime);
 	}
 	if (result.compactionError !== undefined) {
-		await runtime.output(
-			`Compaction before the switch failed (${errorMessage(result.compactionError)}); switched anyway.`,
-		);
+		await runtime.output(`Compaction before the switch failed (${result.compactionError}); switched anyway.`);
 	}
 	return true;
 }
@@ -541,7 +534,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					);
 				}
 				try {
-					const switched = await switchSessionModel(runtime, match, () => runtime.session.setModel(match));
+					const switched = await selectSessionModel(runtime, { kind: "model", model: match });
 					if (switched !== true) return switched;
 					if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
 					await runtime.output(`Model set to ${match.provider}/${match.id}.`);
@@ -596,9 +589,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const model = resolved.model;
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
 			try {
-				const switched = await switchSessionModel(runtime, model, () =>
-					runtime.session.setModelTemporary(model, resolved.thinkingLevel),
-				);
+				const switched = await selectSessionModel(runtime, {
+					kind: "session",
+					model,
+					thinkingLevel: resolved.thinkingLevel,
+				});
 				if (switched !== true) return switched;
 				await runtime.output(`Session-only model: ${formatModelString(model)}.`);
 				await runtime.notifyTitleChanged?.();

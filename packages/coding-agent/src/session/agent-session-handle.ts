@@ -38,14 +38,13 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
-	ResolvedRoleModel,
 	RoleModelCycle,
-	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
+import type { ModelSelection, ModelSelectionResult } from "./model-switch";
 import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
@@ -316,21 +315,13 @@ export interface AgentViewSession extends AgentSessionHandle {
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	/** Thinking level a temporary switch to `model` would use. */
 	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined;
-	/** Switch model without persisting it as the default. */
-	setModelTemporary(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
-	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;
-	/** Cycle through role models. */
-	cycleRoleModels(
-		roleOrder: readonly string[],
-		direction?: "forward" | "backward",
-	): Promise<RoleModelCycleResult | undefined>;
-	/** Apply a resolved role model. */
-	applyRoleModel(entry: ResolvedRoleModel): Promise<void>;
+	/**
+	 * Apply a user's model selection in the session that owns this one, through its switch policy
+	 * (`AgentSession.selectModel`): it may compact first, and may keep the current model.
+	 */
+	selectModel(selection: ModelSelection): Promise<ModelSelectionResult>;
 	/** Service tier in effect for `model`. */
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	/** Whether fast mode is active. */

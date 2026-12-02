@@ -3159,8 +3159,8 @@ export class InputController {
 	}
 
 	/**
-	 * Ctrl+P: step the viewed session through the configured role models. The active session's
-	 * step runs through `switchActiveModel`; a focused subagent steps directly (see the model picker).
+	 * Ctrl+P: step the viewed session through the configured role models, through its owning
+	 * session's switch (`InteractiveModeContext.selectModel`).
 	 */
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
 		try {
@@ -3171,9 +3171,7 @@ export class InputController {
 				this.ctx.showStatus("Only one role model available");
 				return;
 			}
-			const apply = () => viewed.applyRoleModel(next);
-			if (this.ctx.focusedAgentId) await apply();
-			else if (!(await this.ctx.switchActiveModel(next.model, apply)).switched) return;
+			if (!(await this.ctx.selectModel({ kind: "role", entry: next })).switched) return;
 
 			this.ctx.statusLine.invalidate();
 			this.ctx.updateEditorBorderColor();

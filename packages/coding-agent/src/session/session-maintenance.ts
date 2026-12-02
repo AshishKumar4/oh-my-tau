@@ -461,7 +461,7 @@ function handoffSummaryFromDocument(
  * failure — a turn the pass aborted (or a resume it inherited from an earlier
  * pass) is resumed exactly as after a committed summary.
  */
-class ManualCompactionNoOpError extends Error {
+export class ManualCompactionNoOpError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "ManualCompactionNoOpError";
@@ -3050,9 +3050,11 @@ export class SessionMaintenance {
 		// counts only a figure it reported, not the local count the breakdown falls
 		// back to before its first report (after a switch, say).
 		const model = this.#model;
-		const reported =
-			breakdown && (breakdown.anchored || model === undefined || !isAgentClient(model)) ? breakdown.usedTokens : 0;
-		return this.#decisionContextTokens(reported, () => this.#estimateStoredContextTokens(messages));
+		if (breakdown?.anchored) {
+			return this.#decisionContextTokens(breakdown.usedTokens, () => this.#estimateStoredContextTokens(messages));
+		}
+		if (model !== undefined && isAgentClient(model)) return 0;
+		return this.#estimateStoredContextTokens(messages);
 	}
 
 	/**
@@ -4857,12 +4859,7 @@ export class SessionMaintenance {
 		const contextWindow = model.contextWindow ?? 0;
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
-		const tokenizerOptions = {
-			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
-		};
-		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
-			? this.#tokenizer
-			: new Tokenizer(model, tokenizerOptions);
+		const tokenizer = this.#tokenizerFor(model);
 		// Another model reads the session's context figure in its own accounting
 		// (`Tokenizer.countsUsageOf`): its own newest report, else a local count with
 		// its tokenizer and tool-schema policy. The active model in another replay
@@ -4879,14 +4876,17 @@ export class SessionMaintenance {
 		const figureExcludedTokens = activeExcludedMessage
 			? (reader?.tokenizer ?? this.#tokenizer).countMessage(activeExcludedMessage)
 			: 0;
+		const breakdown = this.#host.getContextBreakdown({ contextWindow, reader });
 		if (isAgentClient(model)) {
 			// An agent client keeps its own conversation: only a figure it reported counts (see `#decisionContextTokens`).
-			const breakdown = this.#host.getContextBreakdown({ contextWindow, reader });
 			return breakdown?.anchored ? Math.max(0, breakdown.usedTokens - figureExcludedTokens) : 0;
 		}
+		const countOptions = { excludeEncryptedReasoning: true } as const;
 		const storedExcludedTokens = activeExcludedMessage
-			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
+			? tokenizer.countMessage(activeExcludedMessage, countOptions)
 			: 0;
+		const nonMessageTokens = () =>
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision);
 		const branch = this.#host.sessionManager.getBranch();
 		if (active && getReadableCompactionEntry(branch, model) !== getReadableCompactionEntry(branch, active)) {
 			// `model` stands on another compaction boundary than the active model
@@ -4908,11 +4908,12 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
-			return (
-				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(sentMessages, { excludeEncryptedReasoning: true })
-			);
+			return nonMessageTokens() + tokenizer.countMessages(sentMessages, countOptions);
 		}
+		const sentMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
+		const storedTokens = () =>
+			Math.max(0, nonMessageTokens() + tokenizer.countMessages(sentMessages, countOptions) - storedExcludedTokens);
+		if (!breakdown?.anchored) return storedTokens();
 		// Provider usage carries the reasoning the active model's request replayed,
 		// so it moves into `model`'s domain by the difference in replayed
 		// reasoning. Usage leaves out the anchor turn's own output, so this may
@@ -4923,20 +4924,19 @@ export class SessionMaintenance {
 			replayedReasoningShift =
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
-		const figureTokens = this.#host.getContextUsage({ contextWindow, reader })?.tokens ?? 0;
 		return this.#decisionContextTokens(
-			Math.max(0, figureTokens - figureExcludedTokens + replayedReasoningShift),
-			() =>
-				Math.max(
-					0,
-					this.#estimateStoredContextTokens(
-						[],
-						tokenizer,
-						this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model),
-					) - storedExcludedTokens,
-				),
+			Math.max(0, breakdown.usedTokens - figureExcludedTokens + replayedReasoningShift),
+			storedTokens,
 			model,
 		);
+	}
+
+	/** A tokenizer counting what `model` would be sent: the session's own when it counts alike. */
+	#tokenizerFor(model: Model): Tokenizer {
+		const options = {
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+		};
+		return this.#tokenizer.countsAlike(model, options) ? this.#tokenizer : new Tokenizer(model, options);
 	}
 
 	/**
