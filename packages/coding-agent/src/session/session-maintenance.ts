@@ -17,6 +17,7 @@ import {
 	applyShakeRegions,
 	CompactionCancelledError,
 	type CompactionDetails,
+	type CompactionOutcome,
 	type CompactionPreparation,
 	type CompactionResult,
 	type CompactionSummaryMessage,
@@ -1900,6 +1901,16 @@ export class SessionMaintenance {
 					this.#compactionAbortController = undefined;
 				}
 				this.#host.reconnectToAgent();
+				if (options?.beforeRelease) {
+					const outcome: CompactionOutcome =
+						manualCompactionError === undefined || manualCompactionError instanceof ManualCompactionNoOpError
+							? "ok"
+							: manualCompactionError instanceof CompactionCancelledError
+								? "cancelled"
+								: "failed";
+					// Its own rejection reaches the caller through the switch that awaits it; the release goes on.
+					await options.beforeRelease(outcome).catch(() => undefined);
+				}
 				// Compaction disconnected before `await abort()`, so abort's finally drain
 				// (and any steer/follow-up that arrived mid-compaction — async IRC, an
 				// `xd://` mount notice, an SDK/RPC steer) was suppressed while disconnected

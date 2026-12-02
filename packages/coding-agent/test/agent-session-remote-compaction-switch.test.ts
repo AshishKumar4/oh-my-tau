@@ -302,6 +302,40 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(compactSpy).not.toHaveBeenCalled();
 	});
 
+	// Input queued while the compact-first pass runs is the user's next turn after the switch: it
+	// must reach the new model, not the one the pass ran on, however long the switch takes.
+	it.each(["prompt", "followUp"] as const)(
+		"sends a %s queued during the compact-first pass to the new model",
+		async kind => {
+			const sessionManager = SessionManager.inMemory();
+			seedRemoteCompaction(sessionManager, 160);
+			const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+			const { session, requested } = startSession(
+				sessionManager,
+				gpt,
+				Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+			);
+			// The switch resolves the target's metadata before it lands; let that take a while.
+			const refresh = session.modelRegistry.refreshSelectedModelMetadata.bind(session.modelRegistry);
+			vi.spyOn(session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+				await Bun.sleep(50);
+				return refresh(model);
+			});
+			let queued: Promise<unknown> | undefined;
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+				queued = kind === "prompt" ? session.prompt("And now?") : session.followUp("And now?");
+				return HANDOFF;
+			});
+
+			const result = await session.selectModel({ kind: "session", model: smallClaude });
+			await queued;
+			await session.waitForIdle();
+
+			expect(result).toEqual({ switched: true });
+			expect(requested).toEqual([smallClaude.id]);
+		},
+	);
+
 	// One switch at a time: a later selection made while an earlier one waits on its pass wins, and
 	// the earlier one never overwrites it when its pass ends.
 	it("lets a later selection supersede one still compacting", async () => {
