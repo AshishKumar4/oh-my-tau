@@ -538,16 +538,29 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
  * input accepted before it immediately. A session change invalidates input accepted
  * before the change frame, and only once the change succeeds: a vetoed change keeps
  * that input, and input pipelined after the change still runs in the new session.
+ * A model change (`set_model`, `cycle_model`) carries an interrupt signal from acceptance
+ * instead: an abort accepted after it aborts the signal, which the session's model switch
+ * honours through lookup, its queue, its compact-first pass and the commit.
  */
 export class RpcUserInputGate {
 	#tail: Promise<void> = Promise.resolve();
 	#sequence = 0;
 	#validFrom = 0;
 	#acceptedAt = new WeakMap<object, number>();
+	#interrupt = new AbortController();
+	#interruptSignals = new WeakMap<object, AbortSignal>();
 
 	/** Call from {@link RpcInputDispatcher.dispatch} before the handler is queued. */
 	accept(command: RpcCommand): void {
 		const isAbort = isRpcAbortCommand(command);
+		if (isAbort) {
+			this.#interrupt.abort(USER_INTERRUPT_LABEL);
+			this.#interrupt = new AbortController();
+		}
+		if (command.type === "set_model" || command.type === "cycle_model") {
+			this.#interruptSignals.set(command, this.#interrupt.signal);
+			return;
+		}
 		if (
 			!isAbort &&
 			!Object.hasOwn(USER_INPUT_TYPES, command.type) &&
@@ -558,6 +571,11 @@ export class RpcUserInputGate {
 		const sequence = ++this.#sequence;
 		this.#acceptedAt.set(command, sequence);
 		if (isAbort) this.#validFrom = sequence;
+	}
+
+	/** Aborts once an abort frame is accepted after the model change `command`. */
+	interruptSignal(command: RpcCommand): AbortSignal | undefined {
+		return this.#interruptSignals.get(command);
 	}
 
 	/** A session change succeeded: invalidate input accepted before its frame. */
@@ -593,23 +611,15 @@ export class RpcInputDispatcher {
 	readonly #deps: RpcInputFrameDeps;
 	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
 	readonly #acceptInput: ((command: RpcCommand) => void) | undefined;
-	readonly #onAbort: (() => void) | undefined;
 
-	/**
-	 * `onAbort` runs at once for an abort frame, before it queues behind the serial command in
-	 * flight, so the abort can stop that command: a `set_model`/`cycle_model` waiting on its
-	 * compact-first pass. The abort itself still runs in order.
-	 */
 	constructor(options: {
 		deps: RpcInputFrameDeps;
 		afterSerialCommand?: () => Promise<void>;
 		acceptInput?: (command: RpcCommand) => void;
-		onAbort?: () => void;
 	}) {
 		this.#deps = options.deps;
 		this.#afterSerialCommand = options.afterSerialCommand;
 		this.#acceptInput = options.acceptInput;
-		this.#onAbort = options.onAbort;
 	}
 
 	/** Accept a parsed input frame without blocking the stdin reader. */
@@ -618,7 +628,6 @@ export class RpcInputDispatcher {
 			if (dispatchRpcControlFrame(parsed, this.#deps)) return;
 			const command = parsed as RpcCommand;
 			this.#acceptInput?.(command);
-			if (isRpcAbortCommand(command)) this.#onAbort?.();
 			// Bash and predict_word retain their immediate side channel. Prompts,
 			// steers, follow-ups and steer_subagent start through the serial tail, but
 			// dispatchRpcInputFrame backgrounds their admission.
@@ -931,8 +940,28 @@ export async function handleRpcSessionChange(
  * RPC's model selection (`set_model`, `open_session`/`switch_session` with a model): the session's
  * one switch, which may compact first. A switch the session keeps is an error to the client.
  */
-export async function selectRpcModel(session: Pick<AgentSession, "selectModel">, model: Model): Promise<void> {
-	requireSwitched(model, await session.selectModel({ kind: "model", model }));
+export async function selectRpcModel(
+	session: Pick<AgentSession, "selectModel">,
+	model: Model,
+	signal?: AbortSignal,
+): Promise<void> {
+	requireSwitched(model, await session.selectModel({ kind: "model", model }, undefined, { signal }));
+}
+
+/**
+ * `set_model`: find the model (waiting for model discovery when needed), then select it. `signal`
+ * is the request's interrupt from acceptance ({@link RpcUserInputGate.interruptSignal}), so an
+ * abort during discovery keeps the current model too. Undefined when no such model exists.
+ */
+export async function setRpcModel(
+	session: RpcModelLookupSession & Pick<AgentSession, "selectModel">,
+	provider: string,
+	modelId: string,
+	signal?: AbortSignal,
+): Promise<Model | undefined> {
+	const model = await findRpcModel(session, provider, modelId);
+	if (model) await selectRpcModel(session, model, signal);
+	return model;
 }
 
 export type RpcOpenSessionSession = Pick<
@@ -2548,16 +2577,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "set_model": {
-				const model = await findRpcModel(session, command.provider, command.modelId);
+				const signal = inputGate.interruptSignal(command);
+				const model = await setRpcModel(session, command.provider, command.modelId, signal);
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await selectRpcModel(session, model);
 				return success(id, "set_model", model);
 			}
 
 			case "cycle_model": {
-				const result = await session.cycleModel();
+				const result = await session.cycleModel("forward", { signal: inputGate.interruptSignal(command) });
 				if (!result) {
 					return success(id, "cycle_model", null);
 				}
@@ -2973,8 +3002,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => inputGate.accept(command),
-		// An abort cancels a compact-first model switch at once instead of queueing behind it.
-		onAbort: () => session.cancelModelSwitch(),
 	});
 
 	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.
