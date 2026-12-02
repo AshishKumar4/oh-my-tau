@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `antigravityCliReplayKeepsHistory` reports whether agy, with no live conversation to resume, would receive a whole transcript within its replay budget
+
 ### Fixed
 
 - Codex (ChatGPT) turns retry once as a full replay without earlier encrypted reasoning when the server refuses a blob another account minted (after a credential rotation), and later turns no longer replay the refused blobs

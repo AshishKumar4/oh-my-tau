@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- `prepareCompaction` takes a `tailTokenizer` that sizes the kept tail for the model that will read it
+- `conservativeLocalTokens` sizes a locally counted request as a provider bills it (tokenizer margin plus per-message framing)
+- `renderHandoffPrompt` takes a compaction hook's `promptOverride` and `extraContext`
+
 ### Breaking Changes
 
 - `findTranscriptUsageAnchor`, `findRequestUsageAnchor` and `getLastAssistantUsage` take the reading `Tokenizer`: the newest usage report anchors only the model that reported it (`Tokenizer.countsUsageOf`)
