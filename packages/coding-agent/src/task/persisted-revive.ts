@@ -443,6 +443,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
+			// Same as a fresh spawn: a subagent never schedules prompt-cache warming.
+			cacheWarming: "off",
 			toolNames: revivedToolNames,
 			// `revivedToolNames` is the enabled set, devices included: keep those devices,
 			// or they come back as top-level tools and change the replayed tool list.

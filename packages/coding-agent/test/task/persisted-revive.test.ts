@@ -1462,6 +1462,27 @@ describe("persisted subagent revival", () => {
 		expect(shouldCompact(144_001, 200_000, revivedCompaction)).toBe(true);
 	});
 
+	// Contract: a revived subagent warms like a fresh spawn (never). Without the cap it took the
+	// session default and kept sending idle warming requests after it settled (#21385).
+	it("never warms a revived subagent's prompt cache, like a fresh spawn", async () => {
+		const cwd = makeTempDir("@pi-cache-warming-revive-");
+		const sessionFile = await createPersistedSession(cwd);
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd, undefined, {
+			settings: Settings.isolated({ "providers.cacheWarming": "idle" }),
+		})(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+
+		expect(capturedOptions?.cacheWarming).toBe("off");
+	});
+
 	it("pins the persisted concrete model when the default role is revived", async () => {
 		const cwd = makeTempDir("@pi-default-role-revive-");
 		const sessionFile = await createPersistedSession(cwd, false, "default");
