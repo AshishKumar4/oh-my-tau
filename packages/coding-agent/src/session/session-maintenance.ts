@@ -68,6 +68,7 @@ import type {
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { antigravityCliReplayKeepsHistory } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -4866,9 +4867,12 @@ export class SessionMaintenance {
 	 * context overflows the window, so a failed pass keeps the current model. `"preferred"`: it
 	 * only crosses the trigger, or overflows through history behind a native compaction
 	 * `candidate` cannot replay; a failed pass still switches and the target compacts it itself.
+	 * Antigravity CLI seeded from a replay that would leave history out also needs the pass
+	 * ({@link #replayKeepsHistory}): it cannot compact history it never received.
 	 */
 	switchCompaction(candidate: Model): SwitchCompaction | undefined {
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
+		if (!this.#replayKeepsHistory(model)) return "required";
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 		const settings = resolveModelCompactionSettings(this.#host.settings, model);
@@ -4974,6 +4978,22 @@ export class SessionMaintenance {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
 		};
 		return this.#tokenizer.countsAlike(model, options) ? this.#tokenizer : new Tokenizer(model, options);
+	}
+
+	/**
+	 * Whether Antigravity CLI would receive all of this session's history when it has no
+	 * conversation of its own to resume: agy is seeded from a replay of the transcript, and a
+	 * replay over its byte budget leaves the oldest history out
+	 * (`antigravityCliReplayKeepsHistory`). True for any other model, and for agy while a report
+	 * of its own anchors the context (a live, reusable conversation).
+	 */
+	#replayKeepsHistory(model: Model): boolean {
+		if (model.api !== "antigravity-acp") return true;
+		const contextWindow = model.contextWindow ?? 0;
+		const reader = { model, tokenizer: this.#tokenizerFor(model) };
+		if (this.#host.getContextBreakdown({ contextWindow, reader })?.anchored) return true;
+		const messages = this.#messagesAsRead(this.#host.messages(), this.#host.sessionManager.getBranchView(), model);
+		return antigravityCliReplayKeepsHistory(this.#host.convertToLlmForSideRequest(messages));
 	}
 
 	/**

@@ -129,6 +129,22 @@ export function replayPrompt(replay: readonly Message[]): { blocks: ContentBlock
 	};
 }
 
+/**
+ * Whether agy, with no live conversation to resume, would receive all of `messages`: the turn
+ * is planned as {@link planTurn} plans it without a ledger, restoring a recorded checkpoint or
+ * starting fresh, and its replay must keep every message within {@link REPLAY_BUDGET_BYTES}.
+ * A replay over budget leaves the oldest history out, and input over it alone is refused.
+ */
+export function antigravityCliReplayKeepsHistory(messages: readonly Message[]): boolean {
+	const plan = planTurn(messages, undefined);
+	if (plan.kind === "resume") return true;
+	try {
+		return replayPrompt(plan.replay).omitted === 0;
+	} catch {
+		return false;
+	}
+}
+
 /** A reply that ended in an abort without calling a tool; agy holds its own record of it. */
 function isCancelledReply(message: Message): boolean {
 	return (

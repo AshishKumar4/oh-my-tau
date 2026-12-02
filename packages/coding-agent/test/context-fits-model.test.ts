@@ -15,6 +15,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ContextReader } from "@oh-my-pi/pi-coding-agent/session/session-stats";
@@ -80,6 +81,7 @@ type ContextFitHost = Pick<
 	| "nonMessageTokenSource"
 	| "getContextUsage"
 	| "getContextBreakdown"
+	| "convertToLlmForSideRequest"
 	| "modelRegistry"
 	| "buildDisplaySessionContext"
 > & { providerSessionState?: SessionMaintenanceHost["providerSessionState"] };
@@ -94,6 +96,8 @@ function maintenance(
 	options: {
 		usageTokens?: number;
 		providerSessionState?: Map<string, ProviderSessionState>;
+		/** A report by the reader of its own context: a live conversation it can resume. */
+		readerReportTokens?: number;
 		sessionManager?: SessionManager;
 		settings?: Settings;
 		modelRegistry?: ModelRegistry;
@@ -112,7 +116,8 @@ function maintenance(
 		providerSessionState: options.providerSessionState,
 		sessionManager,
 		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
-		// The usage is the active model's report: another model (`reader`) has none of its own.
+		// The usage is the active model's report: another model (`reader`) has none of its own,
+		// unless `readerReportTokens` gives it a live conversation of its own.
 		getContextUsage: (usage?: { contextWindow?: number; reader?: ContextReader }) => {
 			const contextWindow = usage?.contextWindow ?? 0;
 			return options.usageTokens === undefined || usage?.reader !== undefined
@@ -120,7 +125,7 @@ function maintenance(
 				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 };
 		},
 		getContextBreakdown: (usage?: { contextWindow?: number; reader?: ContextReader }) => {
-			const reported = usage?.reader === undefined ? options.usageTokens : undefined;
+			const reported = usage?.reader === undefined ? options.usageTokens : options.readerReportTokens;
 			if (reported === undefined) return undefined;
 			return {
 				contextWindow: usage?.contextWindow ?? 0,
@@ -134,6 +139,7 @@ function maintenance(
 				messagesTokens: reported,
 			};
 		},
+		convertToLlmForSideRequest: messages => convertToLlm(messages),
 	};
 	return new SessionMaintenance(host as SessionMaintenanceHost);
 }
@@ -346,6 +352,24 @@ describe("SessionMaintenance.switchCompaction", () => {
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("preferred");
 	});
+	// Contract: agy with no conversation of its own is seeded from a replay of the transcript, and
+	// a replay over its byte budget drops the oldest history; a live conversation it resumes counts
+	// by its own report instead.
+	it("compacts first for agy when its cold replay would leave history out", () => {
+		const long: AgentMessage[] = Array.from({ length: 40 }, (_, i) => ({
+			role: "user",
+			content: `${i}: ${"y".repeat(6_000)}`,
+			timestamp: i,
+		}));
+		const agy = getBundledModel("antigravity-cli", "gemini-4-neon");
+		if (!agy) throw new Error("Expected bundled antigravity-cli/gemini-4-neon");
+
+		expect(maintenance(long).switchCompaction(agy)).toBe("required");
+		expect(maintenance(long, { readerReportTokens: 60_000 }).switchCompaction(agy)).toBeUndefined();
+		// Control: a transcript the replay holds whole needs no pass.
+		expect(maintenance(long.slice(0, 10)).switchCompaction(agy)).toBeUndefined();
+	});
+
 	// Contract: with no report of the target's own, its context is sized as a request is billed —
 	// the local count's margin plus per-message framing — so many short messages do not read as fit.
 	it("sizes an unanchored context with per-message framing", () => {
