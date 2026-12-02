@@ -18,6 +18,7 @@
 - `/switch` and Alt+P compact with the current model first whenever the new model, counting the context it would read, would land over its own compaction point, so a switch no longer compacts again on its first request. A failed pass still switches unless the new model's window cannot hold the context.
 - After a model switch the context figure and compaction decisions count the transcript in the new model's tokenizer until it reports its own usage, instead of reusing the previous model's figure.
 - Prompt-cache warming stops after `/shake`, `/drop-images` or tool-output pruning rewrite messages the warmed request already sent, instead of replaying the old prompt ([#20898](https://github.com/can1357/oh-my-pi/issues/20898))
+- Cache warming no longer sends a refresh after sleep or another timer delay leaves less than ten seconds before cache expiry ([#20366](https://github.com/can1357/oh-my-pi/issues/20366))
 - `/debug` → Clear artifact cache no longer deletes whole project session folders with their transcripts; it removes only artifact directories of sessions unused for 30 days, and the confirmation counts those directories ([#21361](https://github.com/can1357/oh-my-pi/issues/21361))
 
 - Avoided Google Cloud Code 429 quota exhaustion and provider prompt blocklists by removing fingerprint-matched identity and tool catalog phrases ([#19570](https://github.com/can1357/oh-my-pi/pull/19570) by [@KaifKol](https://github.com/KaifKol)).
