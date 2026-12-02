@@ -10,7 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -27,6 +27,7 @@ import { selectRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgCompactionAutoContinue } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { resolveModelCompactionSettings } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -599,6 +600,60 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(settled).toEqual([{ switched: false, reason: "superseded", target: smallClaude }, { switched: true }]);
 		expect(session.model?.id).toBe(mini.id);
 	});
+
+	// A switch's pass that interrupted a live turn owes that turn a resume. Superseded, the pass
+	// is cancelled, and the selection that replaced it owns the resume: it resumes the turn once it
+	// lands, directly or after a pass of its own.
+	it.each(["directly", "after a pass of its own"] as const)(
+		"resumes a turn a superseded switch interrupted once the replacing selection lands %s",
+		async how => {
+			const sessionManager = SessionManager.inMemory();
+			seedRemoteCompaction(sessionManager, 160);
+			const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+			const { session } = startSession(
+				sessionManager,
+				gpt,
+				Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+			);
+			cfgCompactionAutoContinue.override(session.settings, true);
+			// A live turn the first switch's pass interrupts.
+			session.agent.state.isStreaming = true;
+			vi.spyOn(session, "abort").mockImplementation(async () => {
+				session.agent.state.isStreaming = false;
+			});
+			const prompted: AgentMessage[][] = [];
+			vi.spyOn(session.agent, "prompt").mockImplementation(async input => {
+				if (typeof input === "string") throw new Error("Expected the resume as messages");
+				prompted.push(Array.isArray(input) ? input : [input]);
+			});
+			const started = Promise.withResolvers<void>();
+			let handoffs = 0;
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation((_context, _model, options) => {
+				if (++handoffs > 1) return Promise.resolve(HANDOFF);
+				started.resolve();
+				// The first pass settles only when it is cancelled.
+				return new Promise((_resolve, reject) => {
+					options.streamOptions?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+						once: true,
+					});
+				});
+			});
+			// GPT mini replays the native compaction; another small-window Claude needs a pass too.
+			const replacement: Model =
+				how === "directly" ? bundled("openai", "gpt-5.4-mini") : { ...smallClaude, id: `${claude.id}-small` };
+
+			const first = session.selectModel({ kind: "session", model: smallClaude });
+			await started.promise;
+			const second = session.selectModel({ kind: "session", model: replacement });
+			expect(await first).toMatchObject({ switched: false, reason: "superseded" });
+			expect(await second).toEqual({ switched: true });
+			await session.waitForIdle();
+
+			expect(session.model?.id).toBe(replacement.id);
+			expect(prompted).toHaveLength(1);
+			expect(prompted[0]?.some(message => message.role === "developer" && message.synthetic === true)).toBe(true);
+		},
+	);
 
 	// A cycle step is resolved at its turn: queued behind a switch that is applying, it steps from
 	// the model that switch lands on, not from the model current when it was asked.

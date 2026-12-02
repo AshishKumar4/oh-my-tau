@@ -113,6 +113,7 @@ import {
 	isUserAuthoredMessage,
 	stripImagesFromMessage,
 } from "./messages";
+import { MODEL_SWITCH_SUPERSEDED } from "./model-switch";
 import { isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
 	resolveCompactionConfiguredTarget,
@@ -1950,6 +1951,7 @@ export class SessionMaintenance {
 				// An inherited resume was earned by the pass that committed it; this
 				// pass's own outcome (hook cancel, summarizer failure) only decides the
 				// turn it interrupted itself, so the inherited one stays owed.
+				const superseded = compactionAbortController.signal.reason === MODEL_SWITCH_SUPERSEDED;
 				if ((compactionCommitted || rejectedAsNoOp || inheritedResume) && resumeInterruptedTurn) {
 					if (this.#promptsAwaitingCleanup > 0) {
 						// A prompt parked on the barrier just resolved is the user's next
@@ -1960,6 +1962,11 @@ export class SessionMaintenance {
 					} else {
 						this.#scheduleInterruptedTurnResume(interruptedTurnGeneration);
 					}
+				} else if (superseded && resumeInterruptedTurn) {
+					// A later model selection replaced this pass's switch and owns the turn it
+					// interrupted: a pass of its own inherits the resume, or it releases it once it
+					// settles (`releaseWithheldResume`).
+					this.#deferredResumeGeneration = interruptedTurnGeneration;
 				}
 			}
 		}
@@ -2425,6 +2432,18 @@ export class SessionMaintenance {
 			this.#deferredResumeGeneration = undefined;
 			this.#scheduleInterruptedTurnResume(generation);
 		};
+	}
+
+	/**
+	 * A model selection settled. A turn a superseded switch's pass interrupted was withheld for it
+	 * (see {@link compact}); with no pass of its own to inherit that resume, resume it now, unless a
+	 * parked prompt still decides (`claimPendingResume`) or a turn already took the session.
+	 */
+	releaseWithheldResume(): void {
+		if (this.#promptsAwaitingCleanup > 0 || this.#deferredResumeGeneration === undefined) return;
+		const generation = this.#deferredResumeGeneration;
+		this.#deferredResumeGeneration = undefined;
+		this.#scheduleInterruptedTurnResume(generation);
 	}
 
 	/**

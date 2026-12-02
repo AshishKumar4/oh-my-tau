@@ -15839,7 +15839,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<ModelSwitchRun<T | undefined>> {
 		const generation = ++this.#modelSwitchGeneration;
 		this.#modelSwitchSupersede?.abort();
-		const run = this.#modelSwitchTail.then(() => this.#runModelSwitch(plan, compact, generation));
+		const run = this.#modelSwitchTail.then(async () => {
+			let superseded = false;
+			try {
+				const result = await this.#runModelSwitch(plan, compact, generation);
+				superseded = result.kept?.reason === "superseded";
+				return result;
+			} finally {
+				// The selection that settles last owns a turn a superseded switch's pass interrupted.
+				if (!superseded) this.#maintenance.releaseWithheldResume();
+			}
+		});
 		this.#modelSwitchTail = run.then(
 			() => undefined,
 			() => undefined,
