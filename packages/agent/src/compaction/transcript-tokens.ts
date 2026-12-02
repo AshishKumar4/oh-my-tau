@@ -16,6 +16,13 @@
  * - Assistant role only — nothing else carries `usage`.
  * - Not `aborted` / `error`: those turns report partial or zero usage.
  * - `hasContextTokenUsage(usage)`: the report must carry usable context numbers.
+ *
+ * The newest trusted report anchors only the context of the model that reported
+ * it ({@link Tokenizer.countsUsageOf}). After a model switch it is in the previous
+ * model's units and describes that model's request, so the whole context counts
+ * locally in the reader's tokenizer until the reader reports its own usage. An
+ * older report of the reader's own is not used either: rewrites since then
+ * (shake, pruning) are recorded on the newest report only.
  */
 
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
@@ -74,14 +81,16 @@ export interface TranscriptUsageAnchorOptions {
 
 /**
  * Newest assistant turn in `messages[fromIndex..]` whose usage can anchor the
- * transcript, or `undefined` when none qualifies (fresh context, or every
- * recent turn aborted/errored).
+ * transcript as `reader` counts it, or `undefined` when none qualifies (fresh
+ * context, every recent turn aborted/errored, or another model reported the
+ * newest usage).
  *
  * `fromIndex` excludes turns whose usage is stale — anything a compaction
  * summarized away describes a prompt that is no longer sent.
  */
 export function findTranscriptUsageAnchor(
 	messages: readonly AgentMessage[],
+	reader: Tokenizer,
 	fromIndex = 0,
 	options?: TranscriptUsageAnchorOptions,
 ): TranscriptUsageAnchor | undefined {
@@ -89,14 +98,17 @@ export function findTranscriptUsageAnchor(
 	for (let index = messages.length - 1; index >= fromIndex; index--) {
 		const message = messages[index];
 		if (!isTranscriptUsageAnchor(message) || message.timestamp <= rewriteAt) continue;
-		return { index, message, tokens: calculateContextTokens(message.usage) };
+		return reader.countsUsageOf(message)
+			? { index, message, tokens: calculateContextTokens(message.usage) }
+			: undefined;
 	}
 	return undefined;
 }
 
 /**
  * Newest assistant turn in a provider request's `messages` whose usage still
- * describes the prefix it sits on, or `undefined` when none does.
+ * describes the prefix it sits on as `reader` counts it, or `undefined` when
+ * none does.
  *
  * Request contexts carry no compaction index, so staleness is read from the
  * rewrite markers themselves: a compaction/branch summary or pruned tool result
@@ -106,7 +118,10 @@ export function findTranscriptUsageAnchor(
  * tail so that tail's bound thinking survives, but the tail's usage still
  * counted the summarized prefix.
  */
-export function findRequestUsageAnchor(messages: readonly Message[]): TranscriptUsageAnchor | undefined {
+export function findRequestUsageAnchor(
+	messages: readonly Message[],
+	reader: Tokenizer,
+): TranscriptUsageAnchor | undefined {
 	let rewriteAt = Number.NEGATIVE_INFINITY;
 	let anchorIndex = -1;
 	let anchor: AssistantMessage | undefined;
@@ -121,7 +136,8 @@ export function findRequestUsageAnchor(messages: readonly Message[]): Transcript
 			anchor = message;
 		}
 	}
-	return anchor && { index: anchorIndex, message: anchor, tokens: calculateContextTokens(anchor.usage) };
+	if (!anchor || !reader.countsUsageOf(anchor)) return undefined;
+	return { index: anchorIndex, message: anchor, tokens: calculateContextTokens(anchor.usage) };
 }
 
 /** Options for {@link estimateTranscriptTokens}. */
@@ -161,7 +177,7 @@ export function estimateTranscriptTokens(
 ): number {
 	const estimateOptions: MessageCountOptions | undefined =
 		options?.excludeEncryptedReasoning === true ? { excludeEncryptedReasoning: true } : undefined;
-	const anchor = findTranscriptUsageAnchor(messages, options?.anchorFromIndex ?? 0, {
+	const anchor = findTranscriptUsageAnchor(messages, tokenizer, options?.anchorFromIndex ?? 0, {
 		skipPrunedAnchors: options?.skipPrunedAnchors,
 	});
 	let total = anchor?.tokens ?? 0;

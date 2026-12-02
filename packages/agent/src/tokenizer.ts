@@ -363,6 +363,18 @@ export class Tokenizer {
 		return tokenizerAccountingKey(model, options) === this.accountingKey;
 	}
 
+	/**
+	 * Whether a provider usage figure reported for `turn`'s model is in this tokenizer's
+	 * accounting: the model it counts for (provider and id, as a turn's overflow is attributed)
+	 * reported it. Another model's figure is in another tokenizer's units and describes another
+	 * request (its own replayed reasoning, prompt and schemas), so it cannot stand for this
+	 * model's context. A tokenizer built without a model identity accepts every report.
+	 */
+	countsUsageOf(turn: Pick<AssistantMessage, "provider" | "model">): boolean {
+		const model = this.#policy.model;
+		return model === undefined || (turn.provider === model.provider && turn.model === model.id);
+	}
+
 	get encoding(): natives.Encoding | null {
 		return this.#policy.encoding;
 	}

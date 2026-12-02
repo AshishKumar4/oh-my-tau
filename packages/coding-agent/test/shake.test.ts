@@ -1518,7 +1518,10 @@ describe("AgentSession shake", () => {
 				},
 			},
 		]);
+		// The session's own model reports the in-flight usage.
 		session.agent.streamFn = createMockModel({
+			provider: apiInfo.provider,
+			id: apiInfo.model,
 			responses: [
 				{
 					content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }],

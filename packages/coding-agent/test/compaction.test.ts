@@ -208,7 +208,7 @@ describe("getLastAssistantUsage", () => {
 			createMessageEntry(createAssistantMessage("Good", createMockUsage(200, 100))),
 		];
 
-		const usage = getLastAssistantUsage(entries);
+		const usage = getLastAssistantUsage(entries, tokenizer);
 		expect(usage!.input).toBe(200);
 	});
 
@@ -225,13 +225,33 @@ describe("getLastAssistantUsage", () => {
 			createMessageEntry(abortedMsg),
 		];
 
-		const usage = getLastAssistantUsage(entries);
+		const usage = getLastAssistantUsage(entries, tokenizer);
 		expect(usage!.input).toBe(100);
 	});
 
 	it("should return undefined if no assistant messages", () => {
 		const entries: SessionEntry[] = [createMessageEntry(createUserMessage("Hello"))];
-		expect(getLastAssistantUsage(entries)).toBeUndefined();
+		expect(getLastAssistantUsage(entries, tokenizer)).toBeUndefined();
+	});
+
+	// Another model's figure is in its own tokenizer's units: compaction must not size the kept tail
+	// or report the context it compacted from in them.
+	it("leaves out a newest usage reported by another model than the reader", () => {
+		const claude = getBundledModel("anthropic", "claude-opus-5-5");
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		const turn = (model: Model, input: number): AssistantMessage => ({
+			...createAssistantMessage("reply", createMockUsage(input, 50)),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+		});
+		const entries: SessionEntry[] = [
+			createMessageEntry(turn(claude, 100)),
+			createMessageEntry(createUserMessage("switched")),
+			createMessageEntry(turn(gpt, 200)),
+		];
+		expect(getLastAssistantUsage(entries, new Tokenizer(claude))).toBeUndefined();
+		expect(getLastAssistantUsage(entries, new Tokenizer(gpt))?.input).toBe(200);
 	});
 });
 

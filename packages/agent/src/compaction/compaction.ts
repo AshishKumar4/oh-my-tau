@@ -314,15 +314,15 @@ function getAssistantUsage(msg: AgentMessage): Usage | undefined {
 }
 
 /**
- * Find the last non-aborted assistant message usage from session entries.
+ * Usage of the last non-aborted assistant message in session entries, when `reader` counts it
+ * ({@link Tokenizer.countsUsageOf}): another model's newest report is in another accounting.
  */
-export function getLastAssistantUsage(entries: SessionEntry[]): Usage | undefined {
+export function getLastAssistantUsage(entries: SessionEntry[], reader: Tokenizer): Usage | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type === "message") {
-			const usage = getAssistantUsage(entry.message);
-			if (usage) return usage;
-		}
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		const usage = getAssistantUsage(entry.message);
+		if (usage) return reader.countsUsageOf(entry.message) ? usage : undefined;
 	}
 	return undefined;
 }
@@ -1598,6 +1598,7 @@ function prepareCompactionUnlabeled(
 	const postCompactionStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;
 	const lastUsage = getLastAssistantUsage(
 		postCompactionStart > 0 ? pathEntries.slice(postCompactionStart) : pathEntries,
+		tokenizer,
 	);
 	const tokensBefore = lastUsage ? calculateContextTokens(lastUsage) : 0;
 	let keepRecentTokens = settings.keepRecentTokens;

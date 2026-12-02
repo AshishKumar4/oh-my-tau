@@ -531,7 +531,7 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { effectiveHarnessProfile } from "../harness/effective-profile";
-import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
+import { type ContextReader, SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
 import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
@@ -15683,11 +15683,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
+		reader?: ContextReader;
 	}): ContextUsageBreakdown | undefined {
 		return this.#stats.getContextBreakdown(options);
 	}
 
-	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
+	getContextUsage(options?: { contextWindow?: number; reader?: ContextReader }): ContextUsage | undefined {
 		return this.#stats.getContextUsage(options);
 	}
 

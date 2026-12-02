@@ -139,6 +139,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
+import type { ContextReader } from "./session-stats";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
@@ -563,8 +564,9 @@ export interface SessionMaintenanceHost {
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
+		reader?: ContextReader;
 	}): ContextUsageBreakdown | undefined;
-	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
+	getContextUsage(options?: { contextWindow?: number; reader?: ContextReader }): ContextUsage | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
@@ -2610,7 +2612,7 @@ export class SessionMaintenance {
 			this.cancelSpeculation();
 			const lastAssistant = this.#host.findLastAssistantMessage();
 			const contextTokens = compactionContextTokens(
-				lastAssistant ? calculateContextTokens(lastAssistant.usage) : 0,
+				lastAssistant ? this.#reportedContextTokens(lastAssistant) : 0,
 				this.#estimateStoredContextTokens(),
 			);
 			run = this.#startSpeculationRun(contextTokens, method, true);
@@ -3030,12 +3032,27 @@ export class SessionMaintenance {
 		return latest !== null && message.timestamp < Date.parse(latest.timestamp);
 	}
 
+	/**
+	 * Context tokens `message`'s provider usage reports for the active model, or 0 when it cannot
+	 * stand for that model's next request: it predates the latest compaction, or another model
+	 * reported it in its own accounting (`Tokenizer.countsUsageOf`). The local estimate decides then.
+	 */
+	#reportedContextTokens(message: AssistantMessage): number {
+		if (this.#assistantPredatesCompaction(message) || !this.#tokenizer.countsUsageOf(message)) return 0;
+		return calculateContextTokens(message.usage);
+	}
+
 	#estimatePrePromptContextTokens(messages: AgentMessage[], contextWindow: number): number {
 		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
 		// Floor by the local estimate: a payload-shrinking before_provider_request
 		// hook deflates the provider-anchored breakdown, which must not suppress
-		// pre-prompt compaction (see #estimateStoredContextTokens).
-		return this.#decisionContextTokens(breakdown?.usedTokens ?? 0, () => this.#estimateStoredContextTokens(messages));
+		// pre-prompt compaction (see #estimateStoredContextTokens). An agent client
+		// counts only a figure it reported, not the local count the breakdown falls
+		// back to before its first report (after a switch, say).
+		const model = this.#model;
+		const reported =
+			breakdown && (breakdown.anchored || model === undefined || !isAgentClient(model)) ? breakdown.usedTokens : 0;
+		return this.#decisionContextTokens(reported, () => this.#estimateStoredContextTokens(messages));
 	}
 
 	/**
@@ -3043,11 +3060,15 @@ export class SessionMaintenance {
 	 * omp's estimate of its stored conversation (see `compactionContextTokens`). An agent
 	 * client keeps its own conversation and never receives omp's transcript, so for it
 	 * only the reported context counts; the stored estimate would compact a history the
-	 * model never sees and force the client to rebuild its conversation.
+	 * model never sees and force the client to rebuild its conversation. `reader` is the
+	 * model the context is counted for, the active one unless a switch target is judged.
 	 */
-	#decisionContextTokens(reportedTokens: number, storedEstimate: () => number): number {
-		const model = this.#host.model();
-		if (model !== undefined && isAgentClient(model)) return Math.max(0, reportedTokens);
+	#decisionContextTokens(
+		reportedTokens: number,
+		storedEstimate: () => number,
+		reader: Model | undefined = this.#model,
+	): number {
+		if (reader !== undefined && isAgentClient(reader)) return Math.max(0, reportedTokens);
 		return compactionContextTokens(reportedTokens, storedEstimate());
 	}
 
@@ -3252,10 +3273,11 @@ export class SessionMaintenance {
 		// persistence; rewrites and dead-end cut-point rechecks do. Awaiting it on every tool turn lets
 		// a slow message_end listener leave the TUI "generating" with no provider
 		// request or tool running.
-		const billedContextTokens = this.#assistantPredatesCompaction(lastAssistant)
-			? 0
-			: calculateContextTokens(lastAssistant.usage) -
-				(lastAssistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0);
+		const reportedContextTokens = this.#reportedContextTokens(lastAssistant);
+		const billedContextTokens =
+			reportedContextTokens > 0
+				? reportedContextTokens - (lastAssistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0)
+				: 0;
 		const contextTokens = this.#decisionContextTokens(billedContextTokens, () =>
 			this.#estimateStoredContextTokens([], this.#tokenizer, activeMessages),
 		);
@@ -3858,20 +3880,14 @@ export class SessionMaintenance {
 		if (assistantMessage.stopReason === "error") return COMPACTION_CHECK_NONE;
 		const pruneResult = this.#usesExperimentalContextManagement() ? undefined : await this.#pruneToolOutputs();
 		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (pruneResult?.tokensSaved ?? 0);
-		// `errorIsFromBeforeCompaction` (computed above) is the general
-		// "this assistant message predates the latest compaction" predicate here,
-		// not just an error-specific one; alias it locally so the threshold intent
-		// reads clearly (#3412 review).
-		const assistantPredatesCompaction = errorIsFromBeforeCompaction;
 		// An assistant that predates the latest compaction carries stale, pre-rewrite
 		// `usage`: the scheduled auto-continue re-enters this check with the kept
 		// assistant (#promptWithMessage → checkCompaction), and its old high prompt
-		// count would re-trip the threshold on a freshly compacted history. Drop the
-		// stale provider number for those messages and let the live stored estimate
-		// (the floor applied below) drive the decision instead.
-		const assistantUsageContextTokens = assistantPredatesCompaction
-			? 0
-			: calculateContextTokens(assistantMessage.usage);
+		// count would re-trip the threshold on a freshly compacted history. Another
+		// model's usage is in another accounting. Drop the provider number for those
+		// messages and let the live stored estimate (the floor applied below) drive
+		// the decision instead.
+		const assistantUsageContextTokens = this.#reportedContextTokens(assistantMessage);
 		const storedContextTokens = this.#estimateStoredContextTokens();
 		// Pruning frees bytes for the NEXT prompt; it does not change the size of
 		// the prompt the LLM just billed for. Earlier revisions subtracted the
@@ -4841,26 +4857,38 @@ export class SessionMaintenance {
 		const contextWindow = model.contextWindow ?? 0;
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
-		// Provider usage describes the active model's last request, so the failed
-		// turn comes off it at the active model's count. The local floor counts
-		// what `model` itself would be sent: another reader drops the active
-		// model's natively replayed reasoning, a cold session drops its own, and
-		// a reader without image input gets each archive as text.
-		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
 		const tokenizerOptions = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
 		};
 		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
 			? this.#tokenizer
 			: new Tokenizer(model, tokenizerOptions);
+		// Another model reads the session's context figure in its own accounting
+		// (`Tokenizer.countsUsageOf`): its own newest report, else a local count with
+		// its tokenizer and tool-schema policy. The active model in another replay
+		// state reads the active figure, shifted below.
+		const active = this.#model;
+		const reader =
+			active === undefined || tokenizer.countsUsageOf({ provider: active.provider, model: active.id })
+				? undefined
+				: { model, tokenizer };
+		// The failed turn comes off the figure at the count of the tokenizer that counted it. The local
+		// floor counts what `model` itself would be sent: another reader drops the active model's
+		// natively replayed reasoning, a cold session drops its own, and a reader without image input
+		// gets each archive as text.
+		const figureExcludedTokens = activeExcludedMessage
+			? (reader?.tokenizer ?? this.#tokenizer).countMessage(activeExcludedMessage)
+			: 0;
+		if (isAgentClient(model)) {
+			// An agent client keeps its own conversation: only a figure it reported counts (see `#decisionContextTokens`).
+			const breakdown = this.#host.getContextBreakdown({ contextWindow, reader });
+			return breakdown?.anchored ? Math.max(0, breakdown.usedTokens - figureExcludedTokens) : 0;
+		}
 		const storedExcludedTokens = activeExcludedMessage
 			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
 			: 0;
 		const branch = this.#host.sessionManager.getBranch();
-		if (
-			this.#model &&
-			getReadableCompactionEntry(branch, model) !== getReadableCompactionEntry(branch, this.#model)
-		) {
+		if (active && getReadableCompactionEntry(branch, model) !== getReadableCompactionEntry(branch, active)) {
 			// `model` stands on another compaction boundary than the active model
 			// (it cannot replay a provider-native compaction, or can replay one the
 			// active model cannot), so neither the provider usage nor the live
@@ -4890,18 +4918,14 @@ export class SessionMaintenance {
 		// reasoning. Usage leaves out the anchor turn's own output, so this may
 		// subtract reasoning it never held; the local floor below still bounds it.
 		let replayedReasoningShift = 0;
-		if (tokenizer !== this.#tokenizer) {
+		if (!reader && tokenizer !== this.#tokenizer) {
 			const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
 			replayedReasoningShift =
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
+		const figureTokens = this.#host.getContextUsage({ contextWindow, reader })?.tokens ?? 0;
 		return this.#decisionContextTokens(
-			Math.max(
-				0,
-				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
-					providerExcludedTokens +
-					replayedReasoningShift,
-			),
+			Math.max(0, figureTokens - figureExcludedTokens + replayedReasoningShift),
 			() =>
 				Math.max(
 					0,
@@ -4911,6 +4935,7 @@ export class SessionMaintenance {
 						this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model),
 					) - storedExcludedTokens,
 				),
+			model,
 		);
 	}
 

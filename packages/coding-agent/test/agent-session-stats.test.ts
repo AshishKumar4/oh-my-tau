@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
 import { resolveHarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -242,6 +242,48 @@ describe("AgentSession session stats", () => {
 			percent: (120_000 / model.contextWindow) * 100,
 		});
 		expect(stats.contextUsage).toEqual(directUsage);
+	});
+
+	// Contract: the context figure the status line and pre-prompt compaction read is in the active
+	// model's accounting. After a switch the newest report is the previous model's (Claude counts the
+	// same transcript ~1.5x what GPT does), so it compacted the new model needlessly or let it overflow.
+	it("counts the context locally after a switch until the new model reports its own usage", () => {
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		const claude = getBundledModel("anthropic", "claude-opus-5-5");
+		const report = (from: Model, input: number): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: from.api,
+			provider: from.provider,
+			model: from.id,
+			usage: {
+				input,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: input,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "Hello", timestamp: Date.now() });
+		sessionManager.appendMessage(report(gpt, 600_000));
+		session = createStatsSession(sessionManager, gpt);
+		expect(session.getContextUsage()?.tokens).toBe(600_000);
+
+		session.agent.setModel(claude);
+		const local = session.getContextUsage()?.tokens ?? 0;
+		expect(local).toBeGreaterThan(0);
+		expect(local).toBeLessThan(10_000);
+		// Judged for a switch back, GPT still reads its own newest report.
+		expect(session.getContextUsage({ reader: { model: gpt, tokenizer: new Tokenizer(gpt) } })?.tokens).toBe(600_000);
+
+		const own = report(claude, 700_000);
+		sessionManager.appendMessage(own);
+		session.agent.appendMessage(own);
+		expect(session.getContextUsage()?.tokens).toBe(700_000);
 	});
 
 	it("treats persisted assistant messages without usage as zero-cost history", async () => {

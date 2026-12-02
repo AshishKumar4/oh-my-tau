@@ -16,6 +16,7 @@
 - Date and directory reminders use the first persistent user message, so a transient hook message does not move the reminder.
 - After an OpenAI remote compaction, `/switch` and Alt+P to a model that cannot read it (such as Claude) hand off with the OpenAI model first when the history behind the compaction does not fit the new model ([#20099](https://github.com/can1357/oh-my-pi/issues/20099)).
 - `/switch` and Alt+P compact with the current model first whenever the new model, counting the context it would read, would land over its own compaction point, so a switch no longer compacts again on its first request. A failed pass still switches unless the new model's window cannot hold the context.
+- After a model switch the context figure and compaction decisions count the transcript in the new model's tokenizer until it reports its own usage, instead of reusing the previous model's figure.
 
 - Avoided Google Cloud Code 429 quota exhaustion and provider prompt blocklists by removing fingerprint-matched identity and tool catalog phrases ([#19570](https://github.com/can1357/oh-my-pi/pull/19570) by [@KaifKol](https://github.com/KaifKol)).
 

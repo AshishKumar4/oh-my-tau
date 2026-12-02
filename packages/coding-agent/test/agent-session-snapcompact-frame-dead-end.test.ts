@@ -221,14 +221,16 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		return notices;
 	}
 
-	/** Threshold-tripping assistant turn against the 60k trigger. */
+	/** Threshold-tripping assistant turn against the 60k trigger, reported by the session's model. */
 	function highUsageAssistant() {
+		const model = session.model;
+		if (!model) throw new Error("Expected a session model");
 		return {
 			role: "assistant" as const,
 			content: [{ type: "text" as const, text: "Done." }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
 			stopReason: "stop" as const,
 			usage: {
 				input: 190000,

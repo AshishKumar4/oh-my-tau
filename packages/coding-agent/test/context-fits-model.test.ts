@@ -17,6 +17,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ContextReader } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const tempDir = TempDir.createSync("@pi-context-fits-");
@@ -78,6 +79,7 @@ type ContextFitHost = Pick<
 	| "messages"
 	| "nonMessageTokenSource"
 	| "getContextUsage"
+	| "getContextBreakdown"
 	| "modelRegistry"
 	| "buildDisplaySessionContext"
 > & { providerSessionState?: SessionMaintenanceHost["providerSessionState"] };
@@ -110,10 +112,14 @@ function maintenance(
 		providerSessionState: options.providerSessionState,
 		sessionManager,
 		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
-		getContextUsage: ({ contextWindow }: { contextWindow: number }) =>
-			options.usageTokens === undefined
+		// The usage is the active model's report: another model (`reader`) has none of its own.
+		getContextUsage: (usage?: { contextWindow?: number; reader?: ContextReader }) => {
+			const contextWindow = usage?.contextWindow ?? 0;
+			return options.usageTokens === undefined || usage?.reader !== undefined
 				? undefined
-				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 },
+				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 };
+		},
+		getContextBreakdown: () => undefined,
 	};
 	return new SessionMaintenance(host as SessionMaintenanceHost);
 }
@@ -233,11 +239,11 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const tiers = modelRegistry.contextWindowTiers({ provider: "openai", id: "gpt-5.6-terra" });
 		if (!row || !tiers) throw new Error("Expected openai/gpt-5.6-terra with two window tiers");
 		expect(row.contextWindow).toBe(tiers.extended);
-		const retained: AgentMessage[] = [{ role: "user", content: "Question?", timestamp: 0 }];
-		// Provider usage between the tiers: past the standard window, well inside the extended one.
-		const usageTokens = Math.floor((tiers.standard + tiers.extended) / 2);
-		const fits = (settings: Settings) =>
-			maintenance(retained, { usageTokens, settings, modelRegistry }).contextFitsModel(row);
+		// A context between the tiers as the row counts it (test counts are bytes/4): past the
+		// standard window, well inside the extended one.
+		const contextTokens = Math.floor((tiers.standard + tiers.extended) / 2);
+		const retained: AgentMessage[] = [{ role: "user", content: "x".repeat(contextTokens * 4), timestamp: 0 }];
+		const fits = (settings: Settings) => maintenance(retained, { settings, modelRegistry }).contextFitsModel(row);
 
 		expect(fits(Settings.isolated({ "compaction.modelThresholdsEnabled": false }))).toBe(false);
 		// Control: a session whose own settings select the extended tier holds it.
@@ -276,5 +282,53 @@ describe("SessionMaintenance.switchCompaction", () => {
 
 	it("keeps the current model on a failed pass when the target's window cannot hold the context", () => {
 		expect(maintenance(retained).switchCompaction({ ...target, contextWindow: 9_000 })).toBe("required");
+	});
+
+	it("does not judge the target on the current model's usage figure", () => {
+		// The current model reported 82,000 tokens in its own accounting; the target reads 10,000.
+		const usageTokens = 82_000;
+		const settings = Settings.isolated({ "compaction.reserveTokens": 200, "compaction.thresholdPercent": 80 });
+		expect(maintenance(retained, { usageTokens, settings }).switchCompaction(target)).toBeUndefined();
+		// Control: the current model itself is judged on its own figure, over its 80,000 compaction point.
+		const self = { ...active, contextWindow: 100_000 };
+		expect(maintenance(retained, { usageTokens, settings }).switchCompaction(self)).toBe("preferred");
+	});
+
+	it("keeps the current model on a failed pass when a pre-/clear native compaction puts no history behind the target", () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage(codexTurn("Compacted answer.", 1));
+		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
+			preserveData: {
+				openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
+			},
+		});
+		sessionManager.appendResetBoundary();
+		sessionManager.appendMessage({ role: "user", content: "x".repeat(16_000), timestamp: 2 });
+		const live = sessionManager.buildSessionContext({ model: active }).messages;
+		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
+
+		// Fresh history past Claude's window: no native boundary to hand off from, so a failed pass keeps the model.
+		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("required");
+	});
+
+	it("never compacts first for an agent client, which keeps its own conversation", () => {
+		const sessionManager = SessionManager.inMemory();
+		// ~4,000 tokens behind a remote compaction agy cannot replay.
+		sessionManager.appendMessage({ role: "user", content: "x".repeat(16_000), timestamp: 0 });
+		const keptId = sessionManager.appendMessage(codexTurn("Compacted answer.", 1));
+		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
+			preserveData: {
+				openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
+			},
+		});
+		const live = sessionManager.buildSessionContext({ model: active }).messages;
+		const agy = { ...getBundledModel("antigravity-cli", "gemini-4-neon"), contextWindow: 2_000 };
+
+		expect(maintenance(live, { sessionManager }).switchCompaction(agy)).toBeUndefined();
+		// Control: an ordinary target that cannot replay the compaction hands off first.
+		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
+		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("preferred");
 	});
 });

@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 const tokenizer = new Tokenizer();
 
@@ -49,7 +50,7 @@ describe("findTranscriptUsageAnchor", () => {
 	test("anchors on the newest settled assistant with usable usage", () => {
 		const older = assistant("older");
 		const newer = assistant("newer");
-		const anchor = findTranscriptUsageAnchor([user("a"), older, user("b"), newer, user("c")]);
+		const anchor = findTranscriptUsageAnchor([user("a"), older, user("b"), newer, user("c")], tokenizer);
 		expect(anchor?.message).toBe(newer);
 		expect(anchor?.index).toBe(3);
 		expect(anchor?.tokens).toBeGreaterThan(0);
@@ -62,7 +63,7 @@ describe("findTranscriptUsageAnchor", () => {
 			assistant("aborted", { stopReason: "aborted" }),
 			assistant("errored", { stopReason: "error" }),
 		];
-		expect(findTranscriptUsageAnchor(messages)?.message).toBe(good);
+		expect(findTranscriptUsageAnchor(messages, tokenizer)?.message).toBe(good);
 	});
 
 	test("rejects usage carrying no usable context numbers", () => {
@@ -70,14 +71,14 @@ describe("findTranscriptUsageAnchor", () => {
 			usage: usage({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 }),
 		});
 		expect(isTranscriptUsageAnchor(empty)).toBe(false);
-		expect(findTranscriptUsageAnchor([empty])).toBeUndefined();
+		expect(findTranscriptUsageAnchor([empty], tokenizer)).toBeUndefined();
 	});
 
 	test("fromIndex hides stale pre-compaction usage from the scan", () => {
 		const stale = assistant("summarized away");
 		const messages = [stale, user("kept")];
-		expect(findTranscriptUsageAnchor(messages)?.message).toBe(stale);
-		expect(findTranscriptUsageAnchor(messages, 1)).toBeUndefined();
+		expect(findTranscriptUsageAnchor(messages, tokenizer)?.message).toBe(stale);
+		expect(findTranscriptUsageAnchor(messages, tokenizer, 1)).toBeUndefined();
 	});
 
 	test("non-assistant roles never anchor", () => {
@@ -93,7 +94,7 @@ describe("estimateTranscriptTokens", () => {
 
 		// Provider report for the prefix, plus a local count of the tail only —
 		// the pre-anchor "ancient" message is already inside the report.
-		const anchorTokens = findTranscriptUsageAnchor([anchorMessage])?.tokens ?? 0;
+		const anchorTokens = findTranscriptUsageAnchor([anchorMessage], tokenizer)?.tokens ?? 0;
 		expect(anchored).toBeGreaterThan(anchorTokens);
 		expect(anchored).toBe(anchorTokens + tokenizer.countMessages([tail]));
 	});
@@ -123,5 +124,39 @@ describe("estimateTranscriptTokens", () => {
 		const messages = [assistant("stale usage"), user("y".repeat(400))];
 		const hidden = estimateTranscriptTokens(messages, tokenizer, { anchorFromIndex: messages.length });
 		expect(hidden).toBe(tokenizer.countMessages(messages));
+	});
+
+	// Contract: after a model switch the newest report is in the previous model's
+	// units (Claude counts the same transcript ~1.5x what GPT does) and describes
+	// its request. Anchoring on it compacts the new model needlessly or lets it
+	// overflow; the reader counts locally until it reports its own usage.
+	test("counts locally until the reader itself reports the newest usage", () => {
+		const claude = getBundledModel("anthropic", "claude-opus-5-5");
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		const reader = new Tokenizer(claude);
+		const turn = (model: typeof claude, text: string, input: number) =>
+			assistant(text, {
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({ input, totalTokens: input + 200 }),
+			});
+		const tail = user("y".repeat(400));
+		const local = (messages: AgentMessage[]) => reader.countMessages(messages);
+
+		const afterSwitch = [user("a"), turn(gpt, "gpt reply", 900_000), tail];
+		expect(estimateTranscriptTokens(afterSwitch, reader)).toBe(local(afterSwitch));
+		// An older report of the reader's own does not anchor past a newer foreign one.
+		const backAgain = [
+			user("a"),
+			turn(claude, "claude reply", 600_000),
+			user("b"),
+			turn(gpt, "gpt reply", 400_000),
+			tail,
+		];
+		expect(estimateTranscriptTokens(backAgain, reader)).toBe(local(backAgain));
+		// Its own newest report anchors again.
+		const own = [...backAgain, turn(claude, "claude reply", 700_000), tail];
+		expect(estimateTranscriptTokens(own, reader)).toBe(700_200 + local([tail]));
 	});
 });

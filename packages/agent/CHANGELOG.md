@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `findTranscriptUsageAnchor`, `findRequestUsageAnchor` and `getLastAssistantUsage` take the reading `Tokenizer`: the newest usage report anchors only the model that reported it (`Tokenizer.countsUsageOf`)
+
+### Fixed
+
+- After a model switch, transcript sizing and compaction preparation count the context in the new model's tokenizer until it reports its own usage, instead of reading the previous model's figure in its units
+
 ## [18.22.1] - 2026-11-17
 
 ### Added

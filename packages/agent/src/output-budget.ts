@@ -132,7 +132,7 @@ function withMargin(localTokens: number): number {
 /** Provider-anchored prompt size; falls back to a full local count when nothing anchors. */
 function countPromptTokens(context: Context, tokenizer: Tokenizer): number {
 	const { messages } = context;
-	const anchor = findRequestUsageAnchor(messages);
+	const anchor = findRequestUsageAnchor(messages, tokenizer);
 	if (!anchor) {
 		return withMargin(countContextTokens(context, tokenizer)) + messages.length * MESSAGE_FRAMING_TOKENS;
 	}

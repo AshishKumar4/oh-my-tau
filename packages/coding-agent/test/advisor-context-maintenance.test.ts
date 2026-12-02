@@ -106,13 +106,18 @@ describe("AgentSession advisor context maintenance", () => {
 		return { advisor, advisorMock, modelRegistry, settings };
 	}
 
-	function usageAnchor(advisorMock: MockModel, timestamp: number, cost = 0): AssistantMessage {
+	/** A prior advisor turn whose usage `reporter`, the advisor's model when it ran, reported. */
+	function usageAnchor(
+		reporter: Pick<Model, "api" | "provider" | "id">,
+		timestamp: number,
+		cost = 0,
+	): AssistantMessage {
 		return {
 			role: "assistant",
 			content: [{ type: "text", text: "prior advisor output" }],
-			api: advisorMock.api,
-			provider: advisorMock.provider,
-			model: advisorMock.id,
+			api: reporter.api,
+			provider: reporter.provider,
+			model: reporter.id,
 			usage: {
 				input: INPUT_TOKENS,
 				output: OUTPUT_TOKENS,
@@ -212,8 +217,8 @@ describe("AgentSession advisor context maintenance", () => {
 		const apiKeySpy = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([nativeModel, sameProviderModel, crossProviderModel]);
 		advisor.state.messages.push(
-			usageAnchor(advisorMock, Date.now() - 2_000),
-			usageAnchor(advisorMock, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now() - 2_000),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
 		);
 		return {
 			advisor,
@@ -229,7 +234,7 @@ describe("AgentSession advisor context maintenance", () => {
 
 	it("maintains a 371,200-token cached advisor context before the 372,000-token window", async () => {
 		const { advisor, advisorMock, settings } = createHarness();
-		const anchor = usageAnchor(advisorMock, Date.now() - 1_000, 0.5);
+		const anchor = usageAnchor(advisor.state.model, Date.now() - 1_000, 0.5);
 		advisor.emitExternalEvent({ type: "message_end", message: anchor });
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 
@@ -275,7 +280,7 @@ describe("AgentSession advisor context maintenance", () => {
 		});
 		advisor.emitExternalEvent({
 			type: "message_end",
-			message: usageAnchor(advisorMock, Date.now() - 1_000),
+			message: usageAnchor(advisor.state.model, Date.now() - 1_000),
 		});
 
 		const prompt = session.prompt("trigger advisor context promotion");
@@ -344,7 +349,7 @@ describe("AgentSession advisor context maintenance", () => {
 		const { advisor, advisorMock } = createHarness();
 		const compactedAt = Date.now();
 		const summary = compactionSummary(compactedAt);
-		const retained = usageAnchor(advisorMock, compactedAt);
+		const retained = usageAnchor(advisor.state.model, compactedAt);
 		retained.content = [{ type: "text", text: "retained pre-compaction output" }];
 		advisor.state.messages.push(summary, retained);
 
@@ -360,9 +365,9 @@ describe("AgentSession advisor context maintenance", () => {
 		const { advisor, advisorMock } = createHarness();
 		const compactedAt = Date.now();
 		const summary = compactionSummary(compactedAt);
-		const retained = usageAnchor(advisorMock, compactedAt);
+		const retained = usageAnchor(advisor.state.model, compactedAt);
 		retained.content = [{ type: "text", text: "retained pre-compaction output" }];
-		const fresh = usageAnchor(advisorMock, compactedAt);
+		const fresh = usageAnchor(advisor.state.model, compactedAt);
 		fresh.content = [{ type: "text", text: "fresh post-compaction output" }];
 		advisor.state.messages.push(summary, retained, fresh);
 
@@ -450,8 +455,8 @@ describe("AgentSession advisor context maintenance", () => {
 		// retaining the most recent one (a single message would be fully retained,
 		// making compaction a no-op).
 		advisor.state.messages.push(
-			usageAnchor(advisorMock, Date.now() - 2_000),
-			usageAnchor(advisorMock, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now() - 2_000),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
 		);
 		const previousAdvisorMessages = [...advisor.state.messages];
 
@@ -550,7 +555,7 @@ describe("AgentSession advisor context maintenance", () => {
 
 			primaryMock.push({ content: ["second primary update complete"] });
 			advisorMock.push({ content: ["second advisor review complete"] });
-			advisor.state.messages.push(usageAnchor(advisorMock, Date.now()));
+			advisor.state.messages.push(usageAnchor(advisor.state.model, Date.now()));
 			await session.prompt("second update after native maintenance");
 			expect(requests).toHaveLength(2);
 			const secondCompactionInput = JSON.stringify(requests[1].input);
@@ -594,7 +599,7 @@ describe("AgentSession advisor context maintenance", () => {
 			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 			advisor.state.messages.push(
 				{ role: "user", content: "archived readable decision", timestamp: Date.now() - 3_000 },
-				usageAnchor(advisorMock, Date.now() - 2_000),
+				usageAnchor(advisor.state.model, Date.now() - 2_000),
 				{ role: "user", content: "retained-readable-tail", timestamp: Date.now() - 1_000 },
 			);
 			vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -682,8 +687,8 @@ describe("AgentSession advisor context maintenance", () => {
 			advisor.setModel(active);
 			advisor.replaceMessages([
 				nativeSummary(nativeModel.provider),
-				usageAnchor(advisorMock, Date.now() - 1_000),
-				usageAnchor(advisorMock, Date.now()),
+				usageAnchor(advisor.state.model, Date.now() - 1_000),
+				usageAnchor(advisor.state.model, Date.now()),
 			]);
 			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([active, target]);
 			const compactionRequests: string[] = [];
@@ -721,8 +726,8 @@ describe("AgentSession advisor context maintenance", () => {
 			createAdvisorFallbackHarness();
 		advisor.replaceMessages([
 			nativeSummary(nativeModel.provider),
-			usageAnchor(advisorMock, Date.now() - 1_000),
-			usageAnchor(advisorMock, Date.now()),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now()),
 		]);
 		const previousMessages = [...advisor.state.messages];
 		settings.setModelRole("smol", `${crossProviderModel.provider}/${crossProviderModel.id}`);
@@ -757,8 +762,8 @@ describe("AgentSession advisor context maintenance", () => {
 			vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([active, sameProviderModel]);
 			advisor.replaceMessages([
 				nativeSummary(active.provider),
-				usageAnchor(advisorMock, Date.now() - 1_000),
-				usageAnchor(advisorMock, Date.now()),
+				usageAnchor(advisor.state.model, Date.now() - 1_000),
+				usageAnchor(advisor.state.model, Date.now()),
 			]);
 			const originalMessages = [...advisor.state.messages];
 			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
@@ -790,8 +795,8 @@ describe("AgentSession advisor context maintenance", () => {
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		advisor.state.messages.push(
 			{ role: "user", content: "original-private-advisor-decision", timestamp: Date.now() - 3_000 },
-			usageAnchor(advisorMock, Date.now() - 2_000),
-			usageAnchor(advisorMock, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now() - 2_000),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
 		);
 		const previousMessages = [...advisor.state.messages];
 		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
@@ -1037,7 +1042,7 @@ describe("AgentSession advisor context maintenance", () => {
 		// themselves must each clear ~850k, where the shared helper's 371k
 		// suffices for the fallback harness's 400k windows.
 		const hugeAnchor = (timestamp: number): AssistantMessage => {
-			const anchor = usageAnchor(advisorMock, timestamp);
+			const anchor = usageAnchor(advisor.state.model, timestamp);
 			const usage = { ...anchor.usage, cacheRead: 950_000 };
 			return { ...anchor, usage: { ...usage, totalTokens: usage.input + usage.output + usage.cacheRead } };
 		};
@@ -1101,7 +1106,7 @@ describe("AgentSession advisor context maintenance", () => {
 	});
 
 	it("ignores usage reported before the newest prune and anchors again on a later report", () => {
-		const { advisor, advisorMock } = createHarness();
+		const { advisor } = createHarness();
 		const anchored = CACHE_READ_TOKENS + INPUT_TOKENS + OUTPUT_TOKENS;
 		const prunedAt = Date.now() - 500;
 		const pruned = {
@@ -1114,11 +1119,11 @@ describe("AgentSession advisor context maintenance", () => {
 			prunedAt,
 		} as AgentMessage;
 		// This report was made before the rewrite, so it still counts the removed bytes.
-		advisor.state.messages.push(pruned, usageAnchor(advisorMock, prunedAt - 500));
+		advisor.state.messages.push(pruned, usageAnchor(advisor.state.model, prunedAt - 500));
 		expect(session.getAdvisorStats().contextTokens).toBeLessThan(anchored);
 
 		// A report made after the rewrite describes the context as it is now.
-		advisor.state.messages.push(usageAnchor(advisorMock, prunedAt + 500));
+		advisor.state.messages.push(usageAnchor(advisor.state.model, prunedAt + 500));
 		expect(session.getAdvisorStats().contextTokens).toBeGreaterThanOrEqual(anchored);
 	});
 });

@@ -1086,7 +1086,10 @@ describe("AgentSession handoff", () => {
 			timestamp: Date.now() - 1,
 		});
 
+		// The session's own model reports the threshold-crossing usage.
 		const mock = createMockModel({
+			provider: model.provider,
+			id: model.id,
 			responses: [
 				{
 					content: [{ type: "text", text: "maintenance trigger" }],

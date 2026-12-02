@@ -1429,8 +1429,12 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("ignores aborted zero-usage assistant messages when estimating context usage", () => {
-		session.agent.appendMessage(assistantWithUsage({ usage: usageWithInput(7320), stopReason: "stop" }));
-		session.agent.appendMessage(assistantWithUsage({ usage: usageWithInput(0), stopReason: "aborted" }));
+		// The session's own model reported the usage.
+		const model = session.model;
+		if (!model) throw new Error("Expected a session model");
+		const reporter = { provider: model.provider, model: model.id };
+		session.agent.appendMessage(assistantWithUsage({ ...reporter, usage: usageWithInput(7320), stopReason: "stop" }));
+		session.agent.appendMessage(assistantWithUsage({ ...reporter, usage: usageWithInput(0), stopReason: "aborted" }));
 
 		expect(session.getContextUsage({ contextWindow: 10000 })).toMatchObject({
 			tokens: 7320,
