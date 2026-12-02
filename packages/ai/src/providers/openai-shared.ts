@@ -2099,8 +2099,31 @@ function isEncryptedReasoningItem(item: object | undefined): boolean {
 }
 
 /** Whether a built request replays any encrypted reasoning blob. */
-export function replaysEncryptedReasoning(input: ResponseInput | string | undefined): boolean {
+export function replaysEncryptedReasoning(input: readonly object[] | string | undefined): boolean {
 	return Array.isArray(input) && input.some(isEncryptedReasoningItem);
+}
+
+/** `items` without any encrypted reasoning blob: the replay that retries a refused one. */
+export function withoutEncryptedReasoning<T extends object>(items: readonly T[]): T[] {
+	return items.filter(item => !isEncryptedReasoningItem(item));
+}
+
+/**
+ * Index of the newest assistant turn that recovered from a refused encrypted-reasoning replay
+ * (it carries {@link OpenAIResponsesHistoryPayload.encryptedReasoningFloor}), or 0. Turns before
+ * it replay no encrypted reasoning: the server refused those blobs once, and the recovering turn
+ * was requested without them. Later turns' blobs were issued after the refusal.
+ */
+export function encryptedReasoningFloorIndex(messages: readonly Message[]): number {
+	return Math.max(
+		0,
+		messages.findLastIndex(
+			message =>
+				message.role === "assistant" &&
+				message.providerPayload?.type === "openaiResponsesHistory" &&
+				message.providerPayload.encryptedReasoningFloor === true,
+		),
+	);
 }
 
 /**
@@ -2348,20 +2371,11 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.nativeHistory?.filterReasoning
 			? items.filter(item => item?.type !== "reasoning")
 			: dropEncrypted
-				? items.filter(item => !isEncryptedReasoningItem(item))
+				? withoutEncryptedReasoning(items)
 				: items;
-	// Turns before this index replay no encrypted reasoning: the server refused
-	// it once, and the turn that recovered (it carries the floor marker) was
-	// requested without it. Later turns' blobs were issued after the refusal.
-	let encryptedReasoningFloor = options.dropEncryptedReasoning ? transformedMessages.length : 0;
-	for (let index = transformedMessages.length - 1; index > encryptedReasoningFloor; index--) {
-		const candidate = transformedMessages[index];
-		const payload = candidate.role === "assistant" ? candidate.providerPayload : undefined;
-		if (payload?.type === "openaiResponsesHistory" && payload.encryptedReasoningFloor === true) {
-			encryptedReasoningFloor = index;
-			break;
-		}
-	}
+	const encryptedReasoningFloor = options.dropEncryptedReasoning
+		? transformedMessages.length
+		: encryptedReasoningFloorIndex(transformedMessages);
 	const includeThinkingSignatures = options.includeThinkingSignatures ?? options.nativeHistory?.replay ?? true;
 	// Harmony-server models (gpt-5.x) reject requests whose input data reproduces
 	// reserved control-token spellings; escape the transport copy of untrusted

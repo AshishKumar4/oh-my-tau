@@ -155,6 +155,8 @@ import {
 	finalizeCustomToolCallInputDone,
 	finalizeMessageText,
 	finalizePendingResponsesToolCalls,
+	encryptedReasoningFloorIndex,
+	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
 	finalizeReasoningThinking,
 	finalizeToolCallArgumentsDone,
@@ -166,8 +168,10 @@ import {
 	populateResponsesUsageFromResponse,
 	parseAssistantMessagePhase,
 	promoteResponsesToolUseStopReason,
+	replaysEncryptedReasoning,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
+	withoutEncryptedReasoning,
 } from "./openai-shared";
 import {
 	isResponsesWebSocketProgressEvent,
@@ -808,6 +812,8 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	/** The body's earlier encrypted reasoning was dropped after a refusal; the turn records the floor. */
+	encryptedReasoningDropped?: boolean;
 }
 
 interface CodexRequestSetup {
@@ -1834,9 +1840,32 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
+		if (
+			!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error) &&
+			!dropRefusedCodexEncryptedReasoning(requestContext, error)
+		) {
+			throw error;
+		}
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	}
+}
+
+/**
+ * Drop every replayed encrypted reasoning blob from the request after the server refused one:
+ * issued to another account before a credential rotation, expired, or unverifiable. Resending
+ * fails the same way; a full replay without the blobs does not. One-shot by construction, since
+ * the rebuilt body carries none, and the turn records the floor so later requests omit them too.
+ */
+function dropRefusedCodexEncryptedReasoning(requestContext: CodexRequestContext, error: unknown): boolean {
+	const body = requestContext.transformedBody;
+	if (!isOpenAIResponsesRefusedEncryptedReasoningError(error) || !replaysEncryptedReasoning(body.input)) return false;
+	body.input = withoutEncryptedReasoning(body.input ?? []);
+	requestContext.encryptedReasoningDropped = true;
+	logger.warn("Codex refused replayed encrypted reasoning; retrying without it", {
+		accountId: requestContext.accountId,
+		error: error instanceof Error ? error.message : String(error),
+	});
+	return true;
 }
 
 function toCodexRequestBody(body: OpenAICodexCompactionBody): RequestBody {
@@ -3084,6 +3113,9 @@ class CodexStreamProcessor {
 		if (await this.#tryDropRejectedAccessPrograms(error)) {
 			return true;
 		}
+		if (await this.#tryDropRefusedEncryptedReasoning(error)) {
+			return true;
+		}
 		if (await this.#tryRecoverWhitespaceToolCallLoop(error)) {
 			return true;
 		}
@@ -3259,6 +3291,35 @@ class CodexStreamProcessor {
 				this.requestContext.accountId,
 				error,
 			)
+		) {
+			return false;
+		}
+		this.#closeOpenBlocksForReplay();
+		const websocketState = this.requestContext.websocketState;
+		if (websocketState) resetCodexWebSocketAppendState(websocketState);
+		this.runtime.resetAccumulators();
+		this.runtime.sawTerminalEvent = false;
+		resetOutputState(this.output);
+		this.firstTokenTime = undefined;
+		if (this.runtime.transport === "websocket" && websocketState) {
+			await this.#reopenWebSocketStream(websocketState);
+		} else {
+			await this.#reopenSseStream(websocketState);
+		}
+		return true;
+	}
+
+	/**
+	 * Replay the full request without earlier encrypted reasoning after the server refused a
+	 * replayed blob in the stream ({@link dropRefusedCodexEncryptedReasoning}). A refusal arrives
+	 * before any output, so the replay is safe; the append baseline is dropped so the whole
+	 * transcript goes out again.
+	 */
+	async #tryDropRefusedEncryptedReasoning(error: unknown): Promise<boolean> {
+		if (
+			hasVisibleAssistantContent(this.output) ||
+			this.options?.signal?.aborted ||
+			!dropRefusedCodexEncryptedReasoning(this.requestContext, error)
 		) {
 			return false;
 		}
@@ -3556,10 +3617,13 @@ class CodexStreamProcessor {
 			throw new CodexProviderStreamError("Codex response failed", false);
 		}
 
-		output.providerPayload = createOpenAIResponsesHistoryPayload(
+		const historyPayload = createOpenAIResponsesHistoryPayload(
 			this.model.provider,
 			this.runtime.finalizeNativeOutputItems(),
 		);
+		// Persisted with the turn so later requests, even after a restart, omit the refused blobs.
+		if (this.requestContext.encryptedReasoningDropped) historyPayload.encryptedReasoningFloor = true;
+		output.providerPayload = historyPayload;
 		output.duration = performance.now() - this.startTime;
 		if (completion.firstTokenTime) {
 			output.ttft = completion.firstTokenTime - this.startTime;
@@ -4716,6 +4780,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	};
 
 	const transformedMessages = transformMessages(context.messages, model, normalizeCodexToolCallId);
+	const encryptedReasoningFloor = encryptedReasoningFloorIndex(transformedMessages);
 	// gpt-5.x reject raw Harmony control-token spellings anywhere in replayed
 	// input, including the model's own tool-call arguments (#6913).
 	const escapeControlTokens = isHarmonyDialectModel(model);
@@ -4728,7 +4793,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	const computerCallIds = new Set<string>();
 	const declaredNames = declaredToolNames(context.tools);
 
-	for (const msg of transformedMessages) {
+	for (const [position, msg] of transformedMessages.entries()) {
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider) as
@@ -4775,7 +4840,9 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				assistantMsg.api === model.api && assistantMsg.model === model.id
 					? getOpenAIResponsesHistoryPayload(assistantMsg.providerPayload, model.provider, assistantMsg.provider)
 					: undefined;
-			const historyItems = providerPayload?.items as Array<Record<string, unknown>> | undefined;
+			const nativeItems = providerPayload?.items as Array<Record<string, unknown>> | undefined;
+			const historyItems =
+				nativeItems && position < encryptedReasoningFloor ? withoutEncryptedReasoning(nativeItems) : nativeItems;
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
 				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
