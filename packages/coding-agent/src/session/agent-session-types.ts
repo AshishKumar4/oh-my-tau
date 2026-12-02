@@ -569,6 +569,10 @@ export interface HandoffResult {
 export interface SessionHandoffOptions {
 	autoTriggered?: boolean;
 	signal?: AbortSignal;
+	/** A `session.compacting` hook's prompt, replacing the handoff prompt as it replaces the summary prompt. */
+	promptOverride?: string;
+	/** A `session.compacting` hook's extra context, given to the handoff as to a summary. */
+	extraContext?: string[];
 	/** Use a snapshot before an outstanding tool call for a cache-bridge handoff. */
 	messages?: readonly AgentMessage[];
 	onAttempt?: (message: AssistantMessage) => void;

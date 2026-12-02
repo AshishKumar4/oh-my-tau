@@ -1138,11 +1138,22 @@ export interface HandoffOptions {
 	thinkingLevel?: ThinkingLevel;
 }
 
-export function renderHandoffPrompt(customInstructions?: string): string {
-	if (!customInstructions) return HANDOFF_DOCUMENT_PROMPT;
-	return prompt.render(handoffDocumentPrompt, {
-		additionalFocus: customInstructions,
-	});
+/**
+ * The handoff request's prompt. A `session.compacting` hook's `promptOverride` and `extraContext`
+ * shape it as they shape a summary request: the override replaces the document prompt (focus
+ * instructions still follow it), and the context precedes it.
+ */
+export function renderHandoffPrompt(
+	customInstructions?: string,
+	hook?: { promptOverride?: string; extraContext?: string[] },
+): string {
+	const context = formatAdditionalContext(hook?.extraContext);
+	if (hook?.promptOverride) {
+		const focus = customInstructions ? `\n\nAdditional focus: ${customInstructions}` : "";
+		return `${context}${hook.promptOverride}${focus}`;
+	}
+	if (!customInstructions) return `${context}${HANDOFF_DOCUMENT_PROMPT}`;
+	return `${context}${prompt.render(handoffDocumentPrompt, { additionalFocus: customInstructions })}`;
 }
 
 export interface HandoffFromContextOptions {

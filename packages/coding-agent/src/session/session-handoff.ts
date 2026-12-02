@@ -141,7 +141,10 @@ export class SessionHandoff {
 			// Both can diverge from this.#host.sessionId() (tan/subagent/shared sessions), so
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
-			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions), {
+				promptOverride: options?.promptOverride,
+				extraContext: options?.extraContext,
+			});
 			const handoffSnapshot: AgentMessage[] = [
 				...(options?.messages ?? this.#host.agent.state.messages),
 				{

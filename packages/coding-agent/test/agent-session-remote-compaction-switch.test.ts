@@ -398,6 +398,33 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(countFacts(JSON.stringify(session.agent.state.messages))).toBeLessThan(160);
 	});
 
+	// A `session.compacting` hook shapes a handoff as it shapes a summary.
+	it("gives the handoff the compaction hook's prompt and context", async () => {
+		const sessionManager = SessionManager.inMemory();
+		seedRemoteCompaction(sessionManager, 160);
+		const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
+		const runner = await runnerWith(sessionManager, pi => {
+			pi.on("session.compacting", async () => ({
+				prompt: "HOOK-PROMPT: write the handoff for the deploy",
+				context: ["HOOK-FACT: staging is frozen"],
+			}));
+		});
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({ "compaction.methodOrder": ["remote", "soft"] }),
+			runner,
+		);
+		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF);
+
+		await session.selectModel({ kind: "session", model: smallClaude });
+
+		const [context] = onlyCall(handoffSpy.mock.calls);
+		const request = requestText(context);
+		expect(request).toContain("HOOK-PROMPT: write the handoff for the deploy");
+		expect(request).toContain("HOOK-FACT: staging is frozen");
+	});
+
 	// One switch at a time: a later selection made while an earlier one waits on its pass wins, and
 	// the earlier one never overwrites it when its pass ends.
 	it("lets a later selection supersede one still compacting", async () => {

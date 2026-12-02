@@ -1766,7 +1766,11 @@ export class SessionMaintenance {
 			} else if (selectedMethod === "handoff") {
 				const signal = compactionAbortController.signal;
 				const generated = await this.#host
-					.generateHandoffDocument(options?.internalGuidance ?? customInstructions, { signal })
+					.generateHandoffDocument(options?.internalGuidance ?? customInstructions, {
+						signal,
+						promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
+						extraContext: compactionPrep.hookContext,
+					})
 					.catch((error: unknown) => {
 						if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
 						// `abortHandoff()` cancels only the handoff; SessionHandoff names a genuine cancellation this way.
