@@ -288,6 +288,10 @@ export class UiHelpers {
 	#replayGeneration = 0;
 	/** Requested replays that have not settled yet. */
 	#replaysInFlight = 0;
+	/** Set while {@link flushCompactionQueue} drains; a nested flush only asks it to drain again. */
+	#drainingCompactionQueue = false;
+	/** A flush requested during the drain, with its options. */
+	#compactionQueueFlushRequested: { willRetry?: boolean } | undefined;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
 	#chatRenderedBeforeReplay = false;
 	/** Bumped by {@link restartTranscriptReplay}; a replay pass that saw it move rebuilds again. */
@@ -1526,17 +1530,44 @@ export class UiHelpers {
 		return this.ctx.fileSlashCommands.has(commandName);
 	}
 
+	/**
+	 * Drains the compaction queue in the order it was typed. One drain owns the queue: a flush
+	 * requested while it runs (a queued `/switch` it delivers compacting, then flushing, with more
+	 * input queued meanwhile) only asks it to drain again once its own batch is out, so input
+	 * queued during that nested pass stays behind the prompts still in the batch.
+	 */
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+		if (this.#drainingCompactionQueue) {
+			this.#compactionQueueFlushRequested = options ?? {};
+			return;
+		}
+		this.#drainingCompactionQueue = true;
+		try {
+			let request: { willRetry?: boolean } | undefined = options ?? {};
+			while (request) {
+				this.#compactionQueueFlushRequested = undefined;
+				// A batch put back after a failed delivery waits for the next flush, not this loop.
+				if (!(await this.#flushCompactionBatch(request))) return;
+				request = this.#compactionQueueFlushRequested;
+			}
+		} finally {
+			this.#drainingCompactionQueue = false;
+			this.#compactionQueueFlushRequested = undefined;
+		}
+	}
+
+	/** One drain of the compaction queue; false when the batch went back (to the queue or the editor). */
+	async #flushCompactionBatch(options: { willRetry?: boolean }): Promise<boolean> {
 		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first.
-		if (this.ctx.yieldCompaction) return;
+		if (this.ctx.yieldCompaction) return false;
 		const origin = this.ctx.compactionQueueOrigin;
 		this.ctx.compactionQueueOrigin = undefined;
-		if (this.ctx.compactionQueuedMessages.length === 0) return;
+		if (this.ctx.compactionQueuedMessages.length === 0) return true;
 		// Held behind the queued compaction that just ran: a switch or tree move while it summarized
 		// means they belong to a conversation that is no longer live, so they go back to the editor.
 		if (origin && !continuesConversation(this.ctx.sessionManager, origin)) {
 			this.ctx.restoreCompactionQueueToEditor();
-			return;
+			return false;
 		}
 
 		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
@@ -1582,12 +1613,12 @@ export class UiHelpers {
 		};
 
 		try {
-			if (options?.willRetry) {
+			if (options.willRetry) {
 				for (const message of queuedMessages) {
 					await this.#deliverQueuedMessage(message, onDelivered);
 				}
 				this.ctx.updatePendingMessagesDisplay();
-				return;
+				return true;
 			}
 
 			let firstPromptIndex = -1;
@@ -1601,7 +1632,7 @@ export class UiHelpers {
 				for (const message of queuedMessages) {
 					await this.#deliverQueuedMessage(message, onDelivered);
 				}
-				return;
+				return true;
 			}
 
 			const preCommands = queuedMessages.slice(0, firstPromptIndex);
@@ -1702,7 +1733,7 @@ export class UiHelpers {
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {
 					this.ctx.session.dropQueuedMessages(deliveredByFlush);
-					return;
+					return false;
 				}
 			}
 			this.ctx.updatePendingMessagesDisplay();
@@ -1710,8 +1741,10 @@ export class UiHelpers {
 			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
 			void promptPromise;
+			return !restored;
 		} catch (error) {
 			restoreQueue(error);
+			return false;
 		}
 	}
 

@@ -255,6 +255,9 @@ describe("switch after an OpenAI remote compaction", () => {
 		ctx.handleCompactCommand = (instructions, mode, beforeFlush, options) =>
 			commands.handleCompactCommand(instructions, mode, beforeFlush, options);
 		ctx.switchSessionModel = (model, thinkingLevel) => selector.switchSessionModel(model, thinkingLevel);
+		// Prompts the queue sends: no transcript echo to suppress here.
+		ctx.recordLocalSubmission = () => () => {};
+		ctx.withLocalSubmission = (_text, fn) => fn();
 		const statuses: string[] = [];
 		ctx.showStatus = text => {
 			statuses.push(text);
@@ -599,6 +602,74 @@ describe("switch after an OpenAI remote compaction", () => {
 
 		expect(settled).toEqual([{ switched: false, reason: "superseded", target: smallClaude }, { switched: true }]);
 		expect(session.model?.id).toBe(mini.id);
+	});
+
+	// The compaction queue drains in the order it was typed, across nested drains: a `/switch` queued
+	// during one switch's pass runs a pass of its own while the outer drain still holds the prompt
+	// queued after it, and input queued during that inner pass waits behind that prompt.
+	it("keeps the compaction queue in order when a queued /switch compacts and more input queues", async () => {
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "x".repeat(40_000), timestamp: 1 });
+		sessionManager.appendMessage(assistant(gpt, "Noted.", 11_000));
+		const mini = bundled("openai", "gpt-5.4-mini");
+		// Both targets compact first: their own compaction points sit below the context they read.
+		const { session } = startSession(
+			sessionManager,
+			gpt,
+			Settings.isolated({
+				"compaction.methodOrder": ["soft"],
+				// Mini's sits below even the context Claude's pass leaves.
+				"compaction.modelThresholds": {
+					[`${claude.provider}/${claude.id}`]: "f8000",
+					[`${mini.provider}/${mini.id}`]: "f10",
+				},
+			}),
+		);
+		const tui = tuiFor(session);
+		const type = async (text: string) => {
+			tui.editor.setText(text);
+			await tui.input.handleFollowUp();
+		};
+		const compact = session.compact.bind(session);
+		let pass = 0;
+		vi.spyOn(session, "compact").mockImplementation((instructions, options) => {
+			const current = ++pass;
+			const release = options?.beforeRelease;
+			// Typed while the pass still holds the session, so Ctrl+Enter queues behind it.
+			return compact(instructions, {
+				...options,
+				beforeRelease: async outcome => {
+					if (current === 1) {
+						await type(`/switch ${mini.provider}/${mini.id}`);
+						await type("FIRST-QUEUED");
+					} else {
+						await type("QUEUED-DURING-SECOND-PASS");
+					}
+					await release?.(outcome);
+				},
+			});
+		});
+
+		await tui.selector.switchSessionModel(claude);
+		const userTexts = () =>
+			session.agent.state.messages.flatMap(message => {
+				if (message.role !== "user") return [];
+				if (typeof message.content === "string") return [message.content];
+				return message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
+			});
+		const deadline = Date.now() + 5_000;
+		while (userTexts().filter(text => text.includes("QUEUED")).length < 2) {
+			if (Date.now() > deadline) throw new Error(`Expected both queued prompts, got ${userTexts().join(" | ")}`);
+			await Bun.sleep(5);
+		}
+		await session.waitForIdle();
+
+		expect(pass).toBe(2);
+		expect(session.model?.id).toBe(mini.id);
+		expect(userTexts().filter(text => text.includes("QUEUED"))).toEqual([
+			"FIRST-QUEUED",
+			"QUEUED-DURING-SECOND-PASS",
+		]);
 	});
 
 	// A switch's pass that interrupted a live turn owes that turn a resume. Superseded, the pass
