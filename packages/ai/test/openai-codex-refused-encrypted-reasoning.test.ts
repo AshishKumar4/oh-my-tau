@@ -6,7 +6,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import type { AssistantMessage, Context, FetchImpl, Message } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Message,
+	OpenAIResponsesHistoryPayload,
+} from "@oh-my-pi/pi-ai/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
 
@@ -90,9 +96,10 @@ function scriptedFetch(statuses: number[], blobs: string[][], reply: string): Fe
 	}) as FetchImpl;
 }
 
-/** An earlier turn by this model on another account, carrying that account's reasoning blob. */
-function earlierTurn(blob: string): AssistantMessage {
+/** An earlier turn by this model, carrying the reasoning blob the credential that produced it minted. */
+function earlierTurn(blob: string, credentialId?: number): AssistantMessage {
 	return {
+		credentialId,
 		role: "assistant",
 		content: [{ type: "text", text: "Earlier." }],
 		api: model.api,
@@ -177,5 +184,111 @@ describe("openai-codex refused encrypted reasoning", () => {
 
 		expect(result.stopReason).toBe("error");
 		expect(blobs).toEqual([["old-account-blob"], []]);
+	});
+
+	// A turn whose reasoning only survives as a signature (no native payload) replays it too; the
+	// floor must reach it as it reaches native items.
+	it("omits a refused blob replayed from a reasoning signature after the floor", async () => {
+		const signed: AssistantMessage = {
+			...earlierTurn("unused", 1),
+			providerPayload: undefined,
+			content: [
+				{
+					type: "thinking",
+					thinking: "",
+					thinkingSignature: JSON.stringify({
+						type: "reasoning",
+						id: "rs_signed",
+						summary: [],
+						encrypted_content: "signed-old-blob",
+					}),
+				},
+				{ type: "text", text: "Earlier." },
+			],
+		};
+		const recovered: AssistantMessage = {
+			...earlierTurn("recovered-blob", 2),
+			providerPayload: {
+				...(earlierTurn("recovered-blob", 2).providerPayload as OpenAIResponsesHistoryPayload),
+				encryptedReasoningFloor: true,
+			},
+		};
+		const blobs: string[][] = [];
+		const result = await streamOpenAICodexResponses(
+			model,
+			{
+				systemPrompt: ["Test"],
+				messages: [
+					{ role: "user", content: "First", timestamp: 0 },
+					signed,
+					{ role: "user", content: "Second", timestamp: 2 },
+					recovered,
+					{ role: "user", content: "Third", timestamp: 4 },
+				],
+			},
+			{ apiKey: token("acct-new"), credentialId: 2, fetch: scriptedFetch([200], blobs, "next-blob") },
+		).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(blobs).toEqual([["recovered-blob"]]);
+	});
+
+	// Mixed history: only the other account's reasoning was refused, so this account's own stays,
+	// with the prefix cache it matches, across the retry and later turns while it serves.
+	it("keeps the serving credential's own reasoning through a refusal and after it", async () => {
+		const history: Message[] = [
+			{ role: "user", content: "First", timestamp: 0 },
+			earlierTurn("foreign-blob", 1),
+			{ role: "user", content: "Second", timestamp: 2 },
+			earlierTurn("own-blob", 2),
+			{ role: "user", content: "Third", timestamp: 4 },
+		];
+		const blobs: string[][] = [];
+		const recovered = await streamOpenAICodexResponses(
+			model,
+			{ systemPrompt: ["Test"], messages: history },
+			{ apiKey: token("acct-new"), credentialId: 2, fetch: scriptedFetch([400, 200], blobs, "new-blob") },
+		).result();
+		expect(recovered.stopReason).toBe("stop");
+		expect(blobs).toEqual([["foreign-blob", "own-blob"], ["own-blob"]]);
+
+		const later = (credentialId: number) => {
+			const sent: string[][] = [];
+			const next = {
+				systemPrompt: ["Test"],
+				messages: [...history, recovered, { role: "user" as const, content: "Fourth", timestamp: 6 }],
+			};
+			return streamOpenAICodexResponses(model, next, {
+				apiKey: token("acct-new"),
+				credentialId,
+				fetch: scriptedFetch([200], sent, "later-blob"),
+			})
+				.result()
+				.then(() => sent);
+		};
+		expect(await later(2)).toEqual([["own-blob", "new-blob"]]);
+		// Another credential serving later gets none of the reasoning from before the floor.
+		expect(await later(3)).toEqual([["new-blob"]]);
+	});
+
+	it("drops all earlier reasoning when the refusal repeats without the other account's", async () => {
+		const blobs: string[][] = [];
+		const result = await streamOpenAICodexResponses(
+			model,
+			{
+				systemPrompt: ["Test"],
+				messages: [
+					{ role: "user", content: "First", timestamp: 0 },
+					earlierTurn("foreign-blob", 1),
+					{ role: "user", content: "Second", timestamp: 2 },
+					earlierTurn("own-blob", 2),
+					{ role: "user", content: "Third", timestamp: 4 },
+				],
+			},
+			{ apiKey: token("acct-new"), credentialId: 2, fetch: scriptedFetch([400, 400, 200], blobs, "new-blob") },
+		).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(blobs).toEqual([["foreign-blob", "own-blob"], ["own-blob"], []]);
 	});
 });

@@ -2089,13 +2089,15 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 
 /** A reasoning item carrying an opaque server-issued `encrypted_content` blob. */
 function isEncryptedReasoningItem(item: object | undefined): boolean {
-	return (
-		item !== undefined &&
-		"type" in item &&
-		item.type === "reasoning" &&
-		"encrypted_content" in item &&
-		typeof item.encrypted_content === "string"
-	);
+	return encryptedReasoningBlob(item) !== undefined;
+}
+
+/** The encrypted reasoning blob a Responses input item replays, if it is a `reasoning` item carrying one. */
+export function encryptedReasoningBlob(item: object | undefined): string | undefined {
+	if (item === undefined || !("type" in item) || item.type !== "reasoning") return undefined;
+	return "encrypted_content" in item && typeof item.encrypted_content === "string"
+		? item.encrypted_content
+		: undefined;
 }
 
 /** Whether a built request replays any encrypted reasoning blob. */

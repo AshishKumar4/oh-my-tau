@@ -1210,6 +1210,12 @@ export interface OpenAIResponsesHistoryPayload {
 	 * so the refused blobs are never sent again.
 	 */
 	encryptedReasoningFloor?: boolean;
+	/**
+	 * With the floor: the stored credential whose own earlier reasoning that retry still replayed
+	 * (only another credential's was refused). Its blobs before the floor stay replayable while it
+	 * serves the request; every other blob before the floor is omitted.
+	 */
+	encryptedReasoningKeptCredential?: number;
 }
 
 /** Anthropic `output_config.effort` level. */
