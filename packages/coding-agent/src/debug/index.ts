@@ -541,7 +541,7 @@ export class DebugSelectorComponent extends OverlayPanel {
 		// Show confirmation
 		const confirmed = await this.ctx.showHookConfirm(
 			"Clear Artifact Cache",
-			`Found ${stats.count} artifact directories (${sizeStr})\nOldest: ${oldestStr}\n\nRemove artifacts older than 30 days?`,
+			`Found ${stats.count} tool output artifacts (${sizeStr})\nOldest session: ${oldestStr}\n\nRemove tool output from sessions unused for 30 days? Transcripts stay.`,
 		);
 
 		if (!confirmed) {
@@ -568,7 +568,7 @@ export class DebugSelectorComponent extends OverlayPanel {
 
 			this.ctx.present([
 				new Spacer(1),
-				new Text(theme.fg("success", `- Cleared ${result.removed} artifact directories`), 1, 0),
+				new Text(theme.fg("success", `- Cleared ${result.removed} tool output artifacts`), 1, 0),
 			]);
 		} catch (err) {
 			loader.stop();

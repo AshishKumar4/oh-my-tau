@@ -19,6 +19,18 @@ import { replaceFileAtomically } from "../utils/atomic-file";
  * name cannot overflow the filesystem's filename limit (ENAMETOOLONG). Fall
  * back to `tool` when nothing survives.
  */
+/** A tool-output artifact's file name, `{id}.{toolType}.log`; group 1 is the id. */
+const TOOL_OUTPUT_ARTIFACT = /^(\d+)\..*\.log$/;
+
+/**
+ * Whether `fileName` is a tool-output artifact an {@link ArtifactManager} wrote. Those are
+ * disposable; everything else in an artifact directory (subagent transcripts, their outputs
+ * and sidecars, plugin state) is not.
+ */
+export function isToolOutputArtifact(fileName: string): boolean {
+	return TOOL_OUTPUT_ARTIFACT.test(fileName);
+}
+
 function sanitizeToolType(toolType: string): string {
 	const sanitized = toolType
 		.replace(/[^A-Za-z0-9_-]+/g, "_")
@@ -145,8 +157,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 		const files = await this.listFiles();
 		let maxId = -1;
 		for (const file of files) {
-			// Files are named: {id}.{toolType}.log
-			const match = file.match(/^(\d+)\..*\.log$/);
+			const match = file.match(TOOL_OUTPUT_ARTIFACT);
 			if (match) {
 				const id = parseInt(match[1], 10);
 				if (id > maxId) maxId = id;

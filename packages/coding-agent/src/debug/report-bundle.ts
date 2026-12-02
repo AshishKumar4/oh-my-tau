@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { isToolOutputArtifact } from "../session/artifacts";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -373,96 +374,108 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
 	};
 }
 
-/** One session artifact directory, `<sessions>/<project>/<session>/`, and when its session was last used. */
-interface ArtifactDir {
-	path: string;
-	/** Newer of the directory's and its transcript's (`<session>.jsonl`) mtime; a resumed session stays fresh. */
+/** A session artifact directory's tool-output artifacts, and when that session was last used. */
+interface ToolOutputArtifacts {
+	files: string[];
+	/** Newer of the directory's and its transcript's (`<dir>.jsonl`) mtime; a resumed session stays fresh. */
 	lastUsed: Date;
 }
 
-/** Subdirectories of `dir`, skipping dot-entries (locks, markers). Missing or unreadable dirs yield nothing. */
-async function subdirectories(dir: string): Promise<string[]> {
+/** Entries of `dir`, or none when it is missing or unreadable. */
+async function entriesOf(dir: string): Promise<Dirent[]> {
 	try {
-		const entries = await fs.readdir(dir, { withFileTypes: true });
-		return entries.filter(entry => entry.isDirectory() && !entry.name.startsWith(".")).map(entry => entry.name);
+		return await fs.readdir(dir, { withFileTypes: true });
 	} catch {
 		return [];
 	}
 }
 
-/**
- * Session artifact directories under `sessionsDir`. Sessions live in one folder per project
- * (`<project>/<session>.jsonl`), each with its artifact directory beside it (`<project>/<session>/`);
- * project folders and transcripts are never artifacts.
- */
-async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
-	const dirs: ArtifactDir[] = [];
-	for (const project of await subdirectories(sessionsDir)) {
-		const projectDir = path.join(sessionsDir, project);
-		for (const session of await subdirectories(projectDir)) {
-			const dirPath = path.join(projectDir, session);
-			let lastUsed: Date;
-			try {
-				lastUsed = (await fs.stat(dirPath)).mtime;
-			} catch {
-				continue;
-			}
-			try {
-				const transcriptMtime = (await fs.stat(`${dirPath}.jsonl`)).mtime;
-				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
-			} catch {
-				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
-			}
-			dirs.push({ path: dirPath, lastUsed });
-		}
+async function mtimeOf(target: string): Promise<Date | undefined> {
+	try {
+		return (await fs.stat(target)).mtime;
+	} catch {
+		return undefined;
 	}
-	return dirs;
 }
 
-/** Total bytes of regular files under `dir`, recursively. */
-async function directorySize(dir: string): Promise<number> {
-	let total = 0;
-	try {
-		for (const entry of await fs.readdir(dir, { recursive: true, withFileTypes: true })) {
-			if (!entry.isFile()) continue;
+/**
+ * Collects the tool-output artifacts of the session whose artifact directory is `dir`, then of
+ * each subagent session nested in it (`<dir>/<agent>/` beside its transcript `<dir>/<agent>.jsonl`).
+ * Each directory is aged by its own session, so a revived subagent keeps its artifacts under a
+ * stale parent.
+ */
+async function collectToolOutputArtifacts(dir: string, out: ToolOutputArtifacts[]): Promise<void> {
+	const entries = await entriesOf(dir);
+	const dirMtime = await mtimeOf(dir);
+	if (!dirMtime) return;
+	const transcriptMtime = await mtimeOf(`${dir}.jsonl`);
+	const lastUsed = transcriptMtime && transcriptMtime > dirMtime ? transcriptMtime : dirMtime;
+	const files = entries
+		.filter(entry => entry.isFile() && isToolOutputArtifact(entry.name))
+		.map(entry => path.join(dir, entry.name));
+	if (files.length > 0) out.push({ files, lastUsed });
+	const transcripts = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
+	for (const entry of entries) {
+		if (entry.isDirectory() && transcripts.has(`${entry.name}.jsonl`)) {
+			await collectToolOutputArtifacts(path.join(dir, entry.name), out);
+		}
+	}
+}
+
+/**
+ * Tool-output artifacts of every session under `sessionsDir`. Sessions live in one folder per
+ * project (`<project>/<session>.jsonl`), each with its artifact directory beside it
+ * (`<project>/<session>/`). Only tool-output artifacts are disposable: transcripts at any depth,
+ * subagent outputs and sidecars their revival reads, and plugin state are never listed.
+ */
+async function listToolOutputArtifacts(sessionsDir: string): Promise<ToolOutputArtifacts[]> {
+	const found: ToolOutputArtifacts[] = [];
+	for (const project of await entriesOf(sessionsDir)) {
+		if (!project.isDirectory() || project.name.startsWith(".")) continue;
+		const projectDir = path.join(sessionsDir, project.name);
+		for (const session of await entriesOf(projectDir)) {
+			if (!session.isDirectory() || session.name.startsWith(".")) continue;
+			await collectToolOutputArtifacts(path.join(projectDir, session.name), found);
+		}
+	}
+	return found;
+}
+
+/** Count, total size, and oldest session last use of the tool-output artifacts under `sessionsDir`. */
+export async function getArtifactCacheStats(
+	sessionsDir: string,
+): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
+	let count = 0;
+	let totalSize = 0;
+	let oldestDate: Date | null = null;
+	for (const group of await listToolOutputArtifacts(sessionsDir)) {
+		for (const file of group.files) {
 			try {
-				total += (await fs.stat(path.join(entry.parentPath, entry.name))).size;
+				totalSize += (await fs.stat(file)).size;
+				count++;
 			} catch {
 				// Removed while scanning
 			}
 		}
-	} catch {
-		// Inaccessible directory
+		if (!oldestDate || group.lastUsed < oldestDate) oldestDate = group.lastUsed;
 	}
-	return total;
+	return { count, totalSize, oldestDate };
 }
 
-/** Count, total size, and oldest last use of the session artifact directories under `sessionsDir`. */
-export async function getArtifactCacheStats(
-	sessionsDir: string,
-): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
-	const dirs = await listArtifactDirs(sessionsDir);
-	let totalSize = 0;
-	let oldestDate: Date | null = null;
-	for (const dir of dirs) {
-		totalSize += await directorySize(dir.path);
-		if (!oldestDate || dir.lastUsed < oldestDate) oldestDate = dir.lastUsed;
-	}
-	return { count: dirs.length, totalSize, oldestDate };
-}
-
-/** Remove session artifact directories whose session was last used more than `daysOld` days ago; transcripts stay. */
+/** Remove the tool-output artifacts of sessions last used more than `daysOld` days ago; nothing else is touched. */
 export async function clearArtifactCache(sessionsDir: string, daysOld: number = 30): Promise<{ removed: number }> {
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
-	for (const dir of await listArtifactDirs(sessionsDir)) {
-		if (dir.lastUsed >= cutoff) continue;
-		try {
-			await fs.rm(dir.path, { recursive: true, force: true });
-			removed++;
-		} catch {
-			// Skip directories that cannot be removed
+	for (const group of await listToolOutputArtifacts(sessionsDir)) {
+		if (group.lastUsed >= cutoff) continue;
+		for (const file of group.files) {
+			try {
+				await fs.rm(file, { force: true });
+				removed++;
+			} catch {
+				// Skip files that cannot be removed
+			}
 		}
 	}
 	return { removed };
