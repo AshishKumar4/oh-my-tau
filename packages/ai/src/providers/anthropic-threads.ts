@@ -240,8 +240,8 @@ export class AnthropicThreadTurn {
 		} else {
 			// A thread past its reuse window still leaves the previous request's
 			// prompt-cache entry alive (1 h on subscriber sessions). The full body's
-			// tail breakpoint reaches it only when the turn appended fewer blocks than
-			// the ~20-block lookback, so mark the first appended block as a continue does.
+			// tail breakpoint reaches it only when the reply and this turn's input
+			// span fewer blocks than the ~20-block lookback, so mark where it ends.
 			const previous = this.#claimed ?? this.#chain.anchor;
 			const messages =
 				previous &&
@@ -491,25 +491,29 @@ function headBreakpoints(params: MessageCreateParamsStreaming): number {
  * The previous request's cache entry outlives the thread, but the full body's
  * breakpoints sit on the tail and on decimation checkpoints; when the turn
  * appended more blocks than the ~20-block lookback, none of them reaches the
- * entry and the whole conversation is written again. This adds a breakpoint on
- * the first block after the stored response, keeps the newest one, and keeps
- * older ones newest first while the request stays within its breakpoint limit.
- * Messages without a breakpoint (caching off) pass through.
+ * entry and the whole conversation is written again. A reply of many tool calls
+ * alone outruns the lookback. This adds a breakpoint on the previous request's
+ * last cacheable input block, where its own tail breakpoint wrote the entry
+ * (`storedLength` counts that request's messages and the stored reply), keeps
+ * the newest one, and keeps older ones newest first while the request stays
+ * within its breakpoint limit. Messages without a breakpoint (caching off) pass
+ * through.
  */
 function bridgeBreakpoints(params: MessageCreateParamsStreaming, storedLength: number): MessageParam[] {
 	const messages = params.messages;
+	const requestLength = storedLength - 1;
 	let template: CacheControlEphemeral | undefined;
-	let first: [number, number] | undefined;
+	let bridge: [number, number] | undefined;
 	const marks: Array<[number, number]> = [];
 	for (let m = 0; m < messages.length; m++) {
 		const content = messages[m].content;
 		if (typeof content === "string") {
-			if (m >= storedLength) first ??= [m, 0];
+			if (m < requestLength) bridge = [m, 0];
 			continue;
 		}
 		for (let b = 0; b < content.length; b++) {
 			const block = content[b];
-			if (m >= storedLength && !first && isCacheable(block)) first = [m, b];
+			if (m < requestLength && isCacheable(block)) bridge = [m, b];
 			if ("cache_control" in block && block.cache_control) {
 				marks.push([m, b]);
 				if (isCacheable(block)) template = block.cache_control;
@@ -517,8 +521,8 @@ function bridgeBreakpoints(params: MessageCreateParamsStreaming, storedLength: n
 		}
 	}
 	const budget = MAX_REQUEST_BREAKPOINTS - headBreakpoints(params);
-	if (!template || !first || marks.length === 0 || budget < 2) return messages;
-	const [fm, fb] = first;
+	if (!template || !bridge || marks.length === 0 || budget < 2) return messages;
+	const [fm, fb] = bridge;
 	if (marks.some(([m, b]) => m === fm && b === fb)) return messages;
 	const keep = new Set<string>([`${fm}:${fb}`]);
 	for (let i = marks.length - 1; i >= 0 && keep.size < budget; i--) keep.add(`${marks[i][0]}:${marks[i][1]}`);

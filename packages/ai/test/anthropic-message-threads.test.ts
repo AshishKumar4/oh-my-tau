@@ -282,11 +282,10 @@ describe("anthropic message threads", () => {
 	});
 
 	// Contract: a turn of many tool calls after the thread window expired still reads the previous
-	// request's prompt-cache entry instead of writing the whole conversation again.
-	it("keeps a long turn cache-reachable when it replays an expired thread", async () => {
-		// Twelve parallel calls after the thread expired: the full replay's tail
-		// breakpoint cannot look back past the results to the previous entry.
-		const calls = Array.from({ length: 12 }, (_, n) => ({ type: "tool_use", id: `toolu_${n}`, name: "lookup" }));
+	// request's prompt-cache entry instead of writing the whole conversation again. Past ~20 calls
+	// the reply alone outruns the lookback, so the bridge sits where that request ended.
+	it.each([12, 24])("keeps a %d-call turn cache-reachable when it replays an expired thread", async count => {
+		const calls = Array.from({ length: count }, (_, n) => ({ type: "tool_use", id: `toolu_${n}`, name: "lookup" }));
 		const { fetch, sent } = endpoint([textResponse("msg_1", "one"), sseResponse("msg_2", calls, "tool_use")]);
 		const chat = session(fetch);
 
@@ -307,17 +306,23 @@ describe("anthropic message threads", () => {
 		setSystemTime(new Date("2026-11-03T10:09:00Z"));
 		await chat.turn("third");
 
-		const [create, , replay] = sent.map(request => request.body);
+		const [create, fanOut, replay] = sent.map(request => request.body);
 		expect(replay.thread).toEqual({ type: "create" });
-		const blocks = replay.messages.flatMap((message): ContentBlockParam[] =>
-			typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
-		);
-		const marked = blocks.flatMap((block, index) => ("cache_control" in block && block.cache_control ? [index] : []));
-		const firstResult = blocks.findIndex(block => block.type === "tool_result");
-		// The first block after the stored fan-out reads the previous request's entry;
-		// the newest block writes this turn.
-		expect(marked).toContain(firstResult);
-		expect(marked).toContain(blocks.length - 1);
+		const flatten = (messages: MessageCreateParams["messages"]): ContentBlockParam[] =>
+			messages.flatMap((message): ContentBlockParam[] =>
+				typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
+			);
+		const marks = (blocks: ContentBlockParam[]): number[] =>
+			blocks.flatMap((block, index) => ("cache_control" in block && block.cache_control ? [index] : []));
+		// The fan-out request (a thread continue) wrote its entry at its last block, the "fan out" input.
+		const fanOutBlocks = flatten(fanOut.messages);
+		expect(fanOutBlocks.at(-1)).toMatchObject({ type: "text", text: "fan out" });
+		expect(marks(fanOutBlocks)).toContain(fanOutBlocks.length - 1);
+		// The replay reads that entry at the same block and writes this turn at its newest one.
+		const blocks = flatten(replay.messages);
+		const fanOutEnd = blocks.findIndex(block => block.type === "text" && block.text === "fan out");
+		expect(marks(blocks)).toContain(fanOutEnd);
+		expect(marks(blocks)).toContain(blocks.length - 1);
 		const breakpoints = (value: unknown): number =>
 			(JSON.stringify(value ?? null).match(/"cache_control":\{/g) ?? []).length;
 		expect(breakpoints(replay.system) + breakpoints(replay.tools) + breakpoints(replay.messages)).toBeLessThanOrEqual(
