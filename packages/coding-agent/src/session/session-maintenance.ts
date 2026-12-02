@@ -5007,18 +5007,17 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether Antigravity CLI would receive all of this session's history when it has no
-	 * conversation of its own to resume: agy is seeded from a replay of the transcript, and a
-	 * replay over its byte budget leaves the oldest history out
-	 * (`antigravityCliReplayKeepsHistory`). True for any other model, and for agy while a report
-	 * of its own anchors the context (a live, reusable conversation).
+	 * Whether Antigravity CLI would receive all of this session's history when it has no live
+	 * conversation to resume: agy is seeded from a replay of the context it reads (its own view:
+	 * after another model's native compaction it reads the history behind it), a replay over its
+	 * byte budget leaves the oldest history out, and a long message is cut
+	 * (`antigravityCliReplayKeepsHistory`). A report of agy's own does not prove the conversation
+	 * is still live, so the replay is always judged. True for any other model.
 	 */
 	#replayKeepsHistory(model: Model): boolean {
 		if (model.api !== "antigravity-acp") return true;
-		const contextWindow = model.contextWindow ?? 0;
-		const reader = { model, tokenizer: this.#tokenizerFor(model) };
-		if (this.#host.getContextBreakdown({ contextWindow, reader })?.anchored) return true;
-		const messages = this.#messagesAsRead(this.#host.messages(), this.#host.sessionManager.getBranchView(), model);
+		const view = this.#host.buildDisplaySessionContext(model).messages;
+		const messages = this.#messagesAsRead(view, this.#host.sessionManager.getBranchView(), model);
 		return antigravityCliReplayKeepsHistory(this.#host.convertToLlmForSideRequest(messages));
 	}
 

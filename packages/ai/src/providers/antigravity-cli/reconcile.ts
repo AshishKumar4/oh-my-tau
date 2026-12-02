@@ -94,10 +94,15 @@ const REPLAYED_MESSAGE_BYTES = 24_000;
 
 /**
  * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
- * The newest history that fits the budget is kept; `omitted` counts the earliest messages left out.
+ * The newest history that fits the budget is kept; `omitted` counts the earliest messages left out,
+ * and `truncated` the kept ones cut to {@link REPLAYED_MESSAGE_BYTES}.
  * Trailing input is never cut: input over the budget alone is an error, not a silent truncation.
  */
-export function replayPrompt(replay: readonly Message[]): { blocks: ContentBlock[]; omitted: number } {
+export function replayPrompt(replay: readonly Message[]): {
+	blocks: ContentBlock[];
+	omitted: number;
+	truncated: number;
+} {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
@@ -107,39 +112,44 @@ export function replayPrompt(replay: readonly Message[]): { blocks: ContentBlock
 			`This message has ${Math.ceil(inputBytes / 1000)} KB of text; Antigravity CLI accepts at most ${REPLAY_BUDGET_BYTES / 1000} KB in one prompt.`,
 		);
 	}
-	if (split === 0) return { blocks: input, omitted: 0 };
+	if (split === 0) return { blocks: input, omitted: 0, truncated: 0 };
 	const history = replay.slice(0, split);
 	const header = (omitted: number): ContentBlock => ({
 		type: "text",
 		text: `${prompt.render(transcriptTemplate, { omitted }).trimEnd()}\n`,
 	});
 	const kept: ContentBlock[][] = [];
+	let truncated = 0;
 	let used = inputBytes + textBytes([header(history.length)]) + 64;
 	for (let index = history.length - 1; index >= 0; index--) {
-		const blocks = historyBlocks(history[index]!);
-		const size = textBytes(blocks);
+		const replayed = historyBlocks(history[index]!);
+		const size = textBytes(replayed.blocks);
 		if (used + size > REPLAY_BUDGET_BYTES) break;
-		kept.unshift(blocks);
+		kept.unshift(replayed.blocks);
+		if (replayed.truncated) truncated++;
 		used += size;
 	}
 	const omitted = history.length - kept.length;
 	return {
 		blocks: [header(omitted), ...kept.flat(), { type: "text", text: "</conversation-checkpoint>" }, ...input],
 		omitted,
+		truncated,
 	};
 }
 
 /**
  * Whether agy, with no live conversation to resume, would receive all of `messages`: the turn
  * is planned as {@link planTurn} plans it without a ledger, restoring a recorded checkpoint or
- * starting fresh, and its replay must keep every message within {@link REPLAY_BUDGET_BYTES}.
- * A replay over budget leaves the oldest history out, and input over it alone is refused.
+ * starting fresh, and its replay must keep every message whole. A replay over
+ * {@link REPLAY_BUDGET_BYTES} leaves the oldest history out, a message over
+ * {@link REPLAYED_MESSAGE_BYTES} is cut, and input over the budget alone is refused.
  */
 export function antigravityCliReplayKeepsHistory(messages: readonly Message[]): boolean {
 	const plan = planTurn(messages, undefined);
 	if (plan.kind === "resume") return true;
 	try {
-		return replayPrompt(plan.replay).omitted === 0;
+		const { omitted, truncated } = replayPrompt(plan.replay);
+		return omitted === 0 && truncated === 0;
 	} catch {
 		return false;
 	}
@@ -154,7 +164,8 @@ function isCancelledReply(message: Message): boolean {
 	);
 }
 
-function historyBlocks(message: Message): ContentBlock[] {
+/** A history message's replay blocks, and whether its text was cut to {@link REPLAYED_MESSAGE_BYTES}. */
+function historyBlocks(message: Message): { blocks: ContentBlock[]; truncated: boolean } {
 	const tag = message.role === "toolResult" ? "tool_result" : message.role;
 	const attrs =
 		message.role === "toolResult"
@@ -182,11 +193,14 @@ function historyBlocks(message: Message): ContentBlock[] {
 					break;
 			}
 		}
-	return [
-		{ type: "text", text: `<${tag}${attrs}>` },
-		...capText(body, REPLAYED_MESSAGE_BYTES),
-		{ type: "text", text: `</${tag}>` },
-	];
+	return {
+		blocks: [
+			{ type: "text", text: `<${tag}${attrs}>` },
+			...capText(body, REPLAYED_MESSAGE_BYTES),
+			{ type: "text", text: `</${tag}>` },
+		],
+		truncated: textBytes(body) > REPLAYED_MESSAGE_BYTES,
+	};
 }
 
 /** Keep each text block's head within `limit` bytes for the message, marking what was cut. */

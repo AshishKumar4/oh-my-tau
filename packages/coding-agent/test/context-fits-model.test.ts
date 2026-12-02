@@ -352,22 +352,57 @@ describe("SessionMaintenance.switchCompaction", () => {
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("preferred");
 	});
-	// Contract: agy with no conversation of its own is seeded from a replay of the transcript, and
-	// a replay over its byte budget drops the oldest history; a live conversation it resumes counts
-	// by its own report instead.
-	it("compacts first for agy when its cold replay would leave history out", () => {
-		const long: AgentMessage[] = Array.from({ length: 40 }, (_, i) => ({
-			role: "user",
-			content: `${i}: ${"y".repeat(6_000)}`,
-			timestamp: i,
-		}));
+	// Contract: agy with no live conversation is seeded from a replay of the context it reads. A
+	// replay over its byte budget drops the oldest history and a message over its per-message cap is
+	// cut; either way agy cannot compact what it never received, so the current model compacts first.
+	// A report of agy's own does not prove that conversation is still live.
+	describe("a switch onto agy", () => {
 		const agy = getBundledModel("antigravity-cli", "gemini-4-neon");
 		if (!agy) throw new Error("Expected bundled antigravity-cli/gemini-4-neon");
 
-		expect(maintenance(long).switchCompaction(agy)).toBe("required");
-		expect(maintenance(long, { readerReportTokens: 60_000 }).switchCompaction(agy)).toBeUndefined();
-		// Control: a transcript the replay holds whole needs no pass.
-		expect(maintenance(long.slice(0, 10)).switchCompaction(agy)).toBeUndefined();
+		/** A stored GPT conversation of `turns` exchanges whose user messages carry `bytes` each. */
+		function stored(turns: number, bytes: number): SessionManager {
+			const sessionManager = SessionManager.inMemory();
+			for (let i = 0; i < turns; i++) {
+				sessionManager.appendMessage({ role: "user", content: `${i}: ${"y".repeat(bytes)}`, timestamp: 2 * i });
+				sessionManager.appendMessage(codexTurn(`ok ${i}`, 2 * i + 1));
+			}
+			return sessionManager;
+		}
+		const live = (sessionManager: SessionManager) => sessionManager.buildSessionContext({ model: active }).messages;
+
+		it("compacts first when the replay would leave history out, a report of its own or not", () => {
+			const over = stored(40, 6_000);
+			expect(maintenance(live(over), { sessionManager: over }).switchCompaction(agy)).toBe("required");
+			expect(
+				maintenance(live(over), { sessionManager: over, readerReportTokens: 60_000 }).switchCompaction(agy),
+			).toBe("required");
+			// Control: a conversation the replay holds whole needs no pass.
+			const fits = stored(10, 6_000);
+			expect(maintenance(live(fits), { sessionManager: fits }).switchCompaction(agy)).toBeUndefined();
+		});
+
+		it("compacts first when the replay would cut one message, though the whole fits the budget", () => {
+			const cut = stored(1, 30_000);
+			expect(maintenance(live(cut), { sessionManager: cut }).switchCompaction(agy)).toBe("required");
+		});
+
+		it("judges the history behind another model's native compaction, which agy reads", () => {
+			const sessionManager = stored(40, 6_000);
+			const keptId = sessionManager.appendMessage(codexTurn("Compacted answer.", 100));
+			const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+			sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: active.provider,
+						replacementHistory: [compactionItem],
+						compactionItem,
+					},
+				},
+			});
+			// GPT reads only the compaction; agy reads the 240 KB behind it.
+			expect(maintenance(live(sessionManager), { sessionManager }).switchCompaction(agy)).toBe("required");
+		});
 	});
 
 	// Contract: with no report of the target's own, its context is sized as a request is billed —
