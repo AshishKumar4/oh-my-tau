@@ -1,0 +1,220 @@
+import { describe, expect, it } from "bun:test";
+import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+
+const MODEL = buildModel({
+	id: "claude-fable-5-1",
+	name: "claude-fable-5-1",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	baseUrl: "https://api.anthropic.com",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 128_000,
+});
+
+type WireMessage = { role: string; content: unknown; output_config?: { effort?: string } };
+type Payload = {
+	output_config?: { effort?: string };
+	messages: WireMessage[];
+	tools?: { name: string; defer_loading?: boolean }[];
+};
+
+let clock = 1;
+function user(text: string, steering?: boolean): Message {
+	return { role: "user", content: [{ type: "text", text }], attribution: "user", steering, timestamp: clock++ };
+}
+function assistant(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: MODEL.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: clock++,
+	};
+}
+function reply(text: string): AssistantMessage {
+	return assistant(
+		[
+			{ type: "thinking", thinking: `thinking about ${text}`, thinkingSignature: `sig-${text}` },
+			{ type: "text", text },
+		],
+		"stop",
+	);
+}
+function tool(name: string): NonNullable<Context["tools"]>[number] {
+	return { name, description: `${name} tool`, parameters: { type: "object", properties: {} } };
+}
+
+type Turn = { payload: Payload; message: AssistantMessage };
+
+/**
+ * Builds one request through the real param path. `message` is the terminal
+ * message; its `requestControls` go on the reply appended for the next turn.
+ */
+async function capture(
+	messages: Message[],
+	reasoning: Effort,
+	options: { sessionId?: string; tools?: Context["tools"]; inactiveTools?: Context["tools"] } = {},
+): Promise<Turn> {
+	let payload: Payload | undefined;
+	const controller = new AbortController();
+	controller.abort();
+	const message = await streamAnthropic(
+		MODEL,
+		{
+			systemPrompt: ["Stable system prompt."],
+			messages,
+			tools: options.tools ?? [tool("read")],
+			inactiveTools: options.inactiveTools,
+		},
+		{
+			apiKey: "sk-ant-oat-test",
+			isOAuth: true,
+			signal: controller.signal,
+			thinkingEnabled: true,
+			reasoning,
+			sessionId: options.sessionId ?? "session",
+			onPayload: captured => {
+				payload = captured as Payload;
+			},
+		},
+	).result();
+	if (!payload) throw new Error("expected a built payload");
+	return { payload, message };
+}
+
+/** `message` as the response to `turn`'s request. */
+function answering<T extends AssistantMessage>(message: T, turn: Turn): T {
+	return { ...message, requestControls: turn.message.requestControls };
+}
+
+/** Wire tool name `turn` declared for `name` (OAuth prefixes tool names). */
+function wireName(turn: Turn, index: number): string {
+	const name = turn.payload.tools?.[index]?.name;
+	if (!name) throw new Error(`expected declared tool ${index}`);
+	return name;
+}
+
+function referencesTool(payload: Payload, name: string): boolean {
+	return payload.messages.some(
+		message =>
+			Array.isArray(message.content) &&
+			message.content.some(
+				(block: { tool?: { type?: string; name?: string } }) =>
+					block.tool?.type === "tool_reference" && block.tool.name === name,
+			),
+	);
+}
+
+/** Cache breakpoints move with the request; everything else must be byte-identical. */
+function withoutCacheControl(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(withoutCacheControl);
+	if (value && typeof value === "object") {
+		const source = value as Record<string, unknown>;
+		const out: Record<string, unknown> = {};
+		for (const key in source) {
+			if (key !== "cache_control") out[key] = withoutCacheControl(source[key]);
+		}
+		return out;
+	}
+	return value;
+}
+
+/**
+ * A continuation must keep the top-level effort and replay every wire message
+ * the earlier request already sent (materialized `role: "system"` controls
+ * included) byte for byte; cache breakpoints may move.
+ */
+function expectCacheStableContinuation(earlier: Payload, later: Payload): void {
+	expect(later.output_config?.effort).toBe(earlier.output_config?.effort);
+	const serialize = (message: WireMessage) => JSON.stringify(withoutCacheControl(message));
+	expect(later.messages.slice(0, earlier.messages.length).map(serialize)).toEqual(earlier.messages.map(serialize));
+}
+
+/** Anthropic rejects a `system` message with content unless an assistant turn (or the end) follows. */
+function expectValidSystemPlacement(payload: Payload): void {
+	payload.messages.forEach((message, index) => {
+		if (message.role !== "system" || !Array.isArray(message.content) || message.content.length === 0) return;
+		const next = payload.messages.slice(index + 1).find(later => later.role !== "system");
+		expect(next?.role ?? "end").not.toBe("user");
+	});
+}
+
+describe("Anthropic controls derived from the transcript", () => {
+	it("emits no control for a self-deferred tool a record from before the fix listed active", async () => {
+		const deferredTool = { ...tool("web"), deferLoading: true };
+		const tools = [tool("read"), deferredTool];
+		const turn0 = [user("start")];
+		const first = await capture(turn0, Effort.High, { tools });
+		const controls = first.message.requestControls;
+		if (!controls?.tools) throw new Error("expected a tool record");
+		// The shape earlier builds recorded: every declared tool active, self-deferred ones too.
+		const legacy = {
+			...first.message,
+			requestControls: { ...controls, tools: { ...controls.tools, active: [...controls.tools.declared] } },
+		};
+		const turn1 = [...turn0, answering(reply("ready"), { ...first, message: legacy }), user("continue")];
+		const next = await capture(turn1, Effort.High, { tools });
+
+		expect(next.payload.tools?.map(declared => declared.defer_loading)).toEqual([undefined, true]);
+		expect(referencesTool(next.payload, wireName(first, 1))).toBe(false);
+		const after = await capture([...turn1, answering(reply("done"), next), user("again")], Effort.High, { tools });
+		expect(referencesTool(after.payload, wireName(first, 1))).toBe(false);
+		expectCacheStableContinuation(next.payload, after.payload);
+	});
+
+	it("still activates an ordinary tool added mid-conversation beside a self-deferred one", async () => {
+		const deferredTool = { ...tool("web"), deferLoading: true };
+		const turn0 = [user("start")];
+		const first = await capture(turn0, Effort.High, { tools: [tool("read"), deferredTool] });
+		const turn1 = [...turn0, answering(reply("ready"), first), user("continue")];
+		const gained = await capture(turn1, Effort.High, { tools: [tool("read"), deferredTool, tool("grep")] });
+
+		const grep = gained.payload.tools?.find(declared => declared.name.endsWith("grep"));
+		expect(grep?.defer_loading).toBe(true);
+		expect(referencesTool(gained.payload, grep?.name ?? "")).toBe(true);
+		expect(referencesTool(gained.payload, wireName(first, 1))).toBe(false);
+	});
+
+	it("keeps two interrupted requests' tool changes in the order they were made", async () => {
+		const turn0 = [user("start")];
+		const first = await capture(turn0, Effort.Low, { tools: [tool("read"), tool("grep")] });
+		const grep = wireName(first, 1);
+		const history: Message[] = [...turn0, answering(reply("ready"), first), user("drop grep")];
+		const withdrawn = { tools: [tool("read")], inactiveTools: [tool("grep")] };
+		const removal = await capture(history, Effort.Low, withdrawn);
+		history.push(answering(assistant([], "aborted"), removal), user("actually keep grep", true));
+		const restored = { tools: [tool("read"), tool("grep")] };
+		const addition = await capture(history, Effort.Low, restored);
+		history.push(answering(assistant([], "aborted"), addition), user("go on", true));
+
+		// Both interrupted replies are dropped; their changes replay in order, so grep ends up active.
+		const next = await capture(history, Effort.Low, restored);
+		const grepChanges = next.payload.messages.flatMap(message =>
+			Array.isArray(message.content)
+				? message.content.flatMap((block: { type?: string; tool?: { name?: string } }) =>
+						block.tool?.name === grep && (block.type === "tool_removal" || block.type === "tool_addition")
+							? [block.type]
+							: [],
+					)
+				: [],
+		);
+		expect(grepChanges).toEqual(["tool_removal", "tool_addition"]);
+		expectValidSystemPlacement(next.payload);
+	});
+});
