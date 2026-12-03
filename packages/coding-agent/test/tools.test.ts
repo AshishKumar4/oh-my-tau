@@ -530,7 +530,8 @@ describe("Coding Agent Tools", () => {
 			);
 
 			const output = getTextOutput(await artifactReadTool.execute("read", { path: "local://7.log:3-4" }));
-			expect(output).toContain("[Showing lines 2-2 of 4 (50.0KB limit)]");
+			// A spill read is one 32 KiB page, whatever the line budget.
+			expect(output).toContain("[Showing lines 2-2 of 4 (32.0KB limit)]");
 			expect(output).toContain("Line 3 is 60.0KB");
 			expect(output).toContain("local://7.log:raw:3-3");
 			expect(output).not.toContain("Use :3- to continue");
@@ -639,15 +640,19 @@ describe("Coding Agent Tools", () => {
 			expect(truncation?.outputBytes).toBeLessThanOrEqual(20 * 1024);
 			expect(getTextOutput(linePage)).toContain(`Use :${truncation?.nextOffset}- to continue`);
 
-			// local:// files (spills included) are re-readable with selectors: a page keeps
-			// the full budget and is never copied into another spill.
+			// local:// files are re-readable with selectors and never copied into another spill.
+			// A spill page stops at 32 KiB and names its continuation; any other file keeps the full budget.
 			const artifactId = await manager.saveArtifact(payload);
 			const saveArtifact = vi.spyOn(manager, "saveArtifact");
-			for (const target of [`${spillUrl(artifactId!)}:1-3000`, "local://big.md:1-3000"]) {
-				const page = await run(target, urlReadTool);
-				expect(page.details?.meta?.truncation?.artifactId).toBeUndefined();
-				expect(getTextOutput(page)).toContain("payload line 2999");
-			}
+			const spillPage = await run(`${spillUrl(artifactId!)}:1-3000`, urlReadTool);
+			const spillTruncation = spillPage.details?.meta?.truncation;
+			expect(spillTruncation?.artifactId).toBeUndefined();
+			expect(spillTruncation?.outputBytes).toBeLessThanOrEqual(32 * 1024);
+			expect(getTextOutput(spillPage)).not.toContain("payload line 2999");
+			expect(getTextOutput(spillPage)).toContain(`Use :${spillTruncation?.nextOffset}- to continue`);
+			const filePage = await run("local://big.md:1-3000", urlReadTool);
+			expect(filePage.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(getTextOutput(filePage)).toContain("payload line 2999");
 			expect(saveArtifact).not.toHaveBeenCalled();
 		});
 
