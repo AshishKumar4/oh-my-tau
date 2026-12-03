@@ -17,6 +17,12 @@ export function conversationStorePath(geminiDir: string, id: string): string {
 	return path.join(geminiDir, "antigravity-cli", "conversations", `${id}.db`);
 }
 
+/** Path of agy's per-call log for a validated conversation UUID: one JSON record per line. */
+export function conversationCallLogPath(geminiDir: string, id: string): string {
+	if (!UUID.test(id)) throw new Error("Invalid Antigravity CLI conversation id");
+	return path.join(geminiDir, "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
+}
+
 /** Read and record a nonempty turn-end checkpoint bound to this exact transcript digest. */
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
@@ -154,20 +160,21 @@ function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint
 	return undefined;
 }
 
+/**
+ * Hash of the conversation history a checkpoint covers. Metadata tables are left out: agy
+ * rewrites earlier `gen_metadata` rows after later turns (it trims a stored request copy),
+ * so hashing them would refuse every fork once the conversation moved on.
+ */
 function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): string {
 	const hash = createHash("sha256");
 	const tables = [
 		["steps", checkpoint.steps],
 		["parent_references", checkpoint.steps],
-		["gen_metadata", checkpoint.generations],
-		["executor_metadata", checkpoint.executions],
 	] as const;
 	for (const [table, end] of tables) {
 		hash.update(table);
-		// agy compacts generation blobs in place after recording later generations.
-		const columns = table === "gen_metadata" ? "idx" : "*";
 		for (const row of db
-			.query<Record<string, unknown>, [number]>(`SELECT ${columns} FROM ${table} WHERE idx < ? ORDER BY idx`)
+			.query<Record<string, unknown>, [number]>(`SELECT * FROM ${table} WHERE idx < ? ORDER BY idx`)
 			.iterate(end)) {
 			for (const key of Object.keys(row).sort()) {
 				hash.update(JSON.stringify(key));

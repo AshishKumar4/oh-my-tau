@@ -20,8 +20,12 @@ export type AnthropicHeaderOptions = {
 	claudeCodeBetas?: readonly string[];
 	/** Per-request attribution the OAuth branch sends as Claude Code's `x-claude-*` headers. */
 	claudeCodeTurn?: ClaudeCodeTurn;
+	/** Served claude-code capture's `clientVersion`; see {@link getClaudeCodeVersion}. */
+	servedClaudeCodeVersion?: string;
 	/** Allow explicit fingerprint headers to replace OAuth defaults on non-official endpoints. */
 	allowAnthropicHeaderOverrides?: boolean;
+	/** API key only: the workspace a key not scoped to one names (`anthropic-workspace-id`). */
+	workspaceId?: string;
 	/** Leave Claude Code's `x-app` and browser-access headers off API-key requests. */
 	omitClaudeCodeAppHeaders?: boolean;
 };
@@ -250,7 +254,9 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 	}
 
 	if (oauthToken) {
-		const userAgent = isClaudeCodeClientUserAgent(incomingUserAgent) ? incomingUserAgent : getClaudeCodeUserAgent();
+		const userAgent = isClaudeCodeClientUserAgent(incomingUserAgent)
+			? incomingUserAgent
+			: getClaudeCodeUserAgent(options.servedClaudeCodeVersion);
 		const headers = {
 			...modelHeaders,
 			Accept: acceptHeader,
@@ -269,7 +275,12 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 			...(incomingApiKey ? { "X-Api-Key": incomingApiKey } : {}),
 		};
 		return allowAnthropicHeaderOverrides ? mergeHeaders(headers, anthropicHeaderOverrides) : headers;
-	} else if (!isOfficialAnthropicApiUrl(options.baseUrl)) {
+	}
+	// The key's own workspace outranks a configured one in any casing: it is what that key needs.
+	const workspaceHeader: Record<string, string> = options.workspaceId
+		? { "anthropic-workspace-id": options.workspaceId }
+		: {};
+	if (!isOfficialAnthropicApiUrl(options.baseUrl)) {
 		// A keyless provider (`auth: none`) resolves to the `N/A` sentinel
 		// rather than a real key; custom endpoints that authenticate via their
 		// own headers may reject a bogus bearer, so send no Authorization —
@@ -277,18 +288,22 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 		// Authorization in `model.headers` still wins.
 		const bearer =
 			incomingAuthorization ?? (options.apiKey !== NO_AUTH_SENTINEL ? `Bearer ${options.apiKey}` : undefined);
-		return {
-			...modelHeaders,
-			Accept: acceptHeader,
-			...(bearer ? { Authorization: bearer } : {}),
-			...apiKeyHeaders,
-			"anthropic-version": apiVersion,
-			...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
-			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
-			...(incomingApiKey ? { "X-Api-Key": incomingApiKey } : {}),
-		};
-	} else {
-		return {
+		return mergeHeaders(
+			{
+				...modelHeaders,
+				Accept: acceptHeader,
+				...(bearer ? { Authorization: bearer } : {}),
+				...apiKeyHeaders,
+				"anthropic-version": apiVersion,
+				...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
+				...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
+				...(incomingApiKey ? { "X-Api-Key": incomingApiKey } : {}),
+			},
+			workspaceHeader,
+		);
+	}
+	return mergeHeaders(
+		{
 			...modelHeaders,
 			Accept: acceptHeader,
 			...apiKeyHeaders,
@@ -297,8 +312,9 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
 			...(incomingAuthorization ? { Authorization: incomingAuthorization } : {}),
 			"X-Api-Key": incomingApiKey ?? options.apiKey,
-		};
-	}
+		},
+		workspaceHeader,
+	);
 }
 
 /** Maps Node's platform identifier to the Stainless wire value. */

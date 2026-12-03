@@ -61,16 +61,16 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 		// Bedrock cross-region inference profiles exercise dotted-prefix identity classification.
 		"us.anthropic.claude-haiku-4-5-20251001-v1:0",
 		"global.anthropic.claude-opus-4-8",
-	])("renders demoted foreign reasoning as bare prose for Claude target %s", id => {
+	])("drops foreign reasoning for Claude target %s: Claude never receives another model's reasoning", id => {
 		const turn = geminiTurn([{ type: "thinking", thinking: REASONING, thinkingSignature: "google-sig" }, REPLY]);
-		expect(renderDemotedThinking(id, REASONING)).toBe(REASONING);
-		expect(transformedContent(turn, claude(id))).toMatchObject([{ type: "text", text: REASONING }, REPLY]);
+		expect(renderDemotedThinking(id, REASONING)).toBe("");
+		expect(transformedContent(turn, claude(id))).toMatchObject([REPLY]);
 	});
 
 	it.each([
-		["a demoted block that becomes final after empty thinking blocks drop", [`${REASONING}\n`, " \n\t"], REASONING],
-		["whitespace already trailing bare demoted thinking", ["The plan is complete.\n \t"], "The plan is complete."],
-	])("trims %s", (_, thoughts, expected) => {
+		["a demoted block that becomes final after empty thinking blocks drop", [`${REASONING}\n`, " \n\t"]],
+		["whitespace already trailing bare demoted thinking", ["The plan is complete.\n \t"]],
+	])("drops %s for a Claude target", (_, thoughts) => {
 		const turn = geminiTurn(
 			thoughts.map((thinking, i) => ({
 				type: "thinking",
@@ -78,7 +78,9 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 				thinkingSignature: i === 0 ? "google-sig" : "",
 			})),
 		);
-		expect(transformedContent(turn, claude())).toMatchObject([{ type: "text", text: expected }]);
+		expect(transformedContent(turn, claude()).filter(block => block.type === "text" && block.text.trim())).toEqual(
+			[],
+		);
 	});
 
 	it("keeps the native thinking block for a same-provider/same-model continuation", () => {

@@ -43,6 +43,28 @@
 - `thinkingProgressUpdates` stream option: on Claude models that write progress updates between tool calls, show those instead of thinking summaries.
 - `anthropicCacheKeepalive` stream option: keeps a Claude subscription session's 1-hour prompt cache warm while the session is active, where Anthropic offers it.
 - The Anthropic connection warm-up now probes `/api/hello` like Claude Code instead of the API root, so warm-ups no longer log a `cowork transport rejected` 404.
+### Added
+
+- `antigravityCliReplayKeepsHistory` reports whether agy, with no live conversation to resume, would receive a whole transcript within its replay budget
+
+### Fixed
+
+- Antigravity CLI treats agy's third-party quota notice (`⚠ Third-party quota reached. …`) that ends a turn as a rate limit and switches accounts, like the individual-quota and coded notices; other final warnings stay reply text
+- Antigravity CLI moves to another signed-in account when agy rejects a model the current account's tier does not list (`Unknown model ID`), blocking only that model on the account
+- OpenAI Responses turns retry once without earlier encrypted reasoning when a gateway in front of Bedrock refuses it as created for a different account or provider
+- Anthropic sessions no longer rewrite their whole prompt cache when a turn of many tool calls follows a pause longer than the message-thread window (~4.5 min); agent-end advisors hit this on nearly every long turn
+- Manual model-family holds keep subscriptions and API keys out of that family's routing, even during fallback or after a quota reset.
+- Managed Antigravity CLI can retain a verified pinned release instead of replacing it with stock agy.
+- Antigravity CLI reports quota exhaustion as a rate limit and carries images from tool results into the next request.
+- Antigravity CLI stops silent agy quota retries and switches accounts on quota warnings, including agy 1.5.20 warnings without an error code.
+- Antigravity CLI tells the model that native restart notices do not report the state of OMP jobs or remote services.
+- Loop detection accepts repeated structure in valid tables, code, and JSON.
+- Recover readable credentials and manual holds from a quarantined auth database.
+- Codex preserves WebSocket turn routing from metadata and uses the `session-id` header for cache affinity.
+- Antigravity CLI keeps the ACP process and native conversation open during local OAuth access-token renewal. A grant change that requires a reload still resumes the saved conversation.
+- Anthropic declares standby tools as deferred on the first request, so activating them keeps the cached prefix intact.
+- Supported Anthropic endpoints can refresh a prompt cache with zero output tokens.
+- Antigravity CLI selects advertised effort-suffixed models and skips the reasoning selector for fixed-effort models ([#19638](https://github.com/can1357/oh-my-pi/issues/19638)).
 
 ## [19.4.2] - 2026-12-03
 

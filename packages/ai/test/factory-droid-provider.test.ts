@@ -56,12 +56,12 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 			const eu = {
 				apiKey: "eu-token",
 				credentialId: 1,
-				oauthIdentity: { orgId: "org-eu", region: "eu", inferenceRegion: "global" as const },
+				credentialScope: { orgId: "org-eu", region: "eu", inferenceRegion: "global" as const },
 			};
 			const global = {
 				apiKey: "global-token",
 				credentialId: 2,
-				oauthIdentity: { orgId: "org-global", region: "global", inferenceRegion },
+				credentialScope: { orgId: "org-global", region: "global", inferenceRegion },
 			};
 			const result = await streamSimple(model, prompt("hi"), {
 				apiKey: async context => (context.error ? global : eu),
@@ -93,7 +93,7 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 			completionsChunks("OK", "kimi-k3"),
 			{
 				apiKey: workosJwt({ external_org_id: "org-global" }),
-				oauthIdentity: { orgId: "org-global", region: "global", inferenceRegion: "global" },
+				credentialScope: { orgId: "org-global", region: "global", inferenceRegion: "global" },
 				reasoning: Effort.High,
 			},
 		);
@@ -105,21 +105,37 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 	});
 
 	it("refuses global GLM-5.2 replay into a narrower EU window", async () => {
-		const model = glm52Global(["baseten"]);
+		const model = buildModel(
+			buildFactoryDroidModel(glm52, {
+				apiProviders: ["baseten"],
+				region: "global",
+				inferenceRegion: "global",
+				orgId: "org-global",
+			}),
+		);
 		// No cached route: each attempt takes its identity's registry rotation
 		// (global Baseten, then EU Mistral), so only the window can refuse it.
 		model.factoryDroidApiProviders = undefined;
 		const captured: CapturedRequest[] = [];
-		const result = await streamSimple(model, prompt("hello"), {
-			apiKey: async context =>
-				context.error
-					? { apiKey: "eu-token", oauthIdentity: { orgId: "org-eu", region: "eu", inferenceRegion: "eu" } }
-					: {
-							apiKey: "global-token",
-							oauthIdentity: { orgId: "org-global", region: "global", inferenceRegion: "global" },
-						},
-			fetch: forbiddenFirst(captured, completionsChunks("UNEXPECTED", model.id), true),
-		}).result();
+		const result = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{
+				apiKey: async context =>
+					context.error
+						? { apiKey: "eu-token", credentialScope: { orgId: "org-eu", region: "eu", inferenceRegion: "eu" } }
+						: {
+								apiKey: "global-token",
+								credentialScope: { orgId: "org-global", region: "global", inferenceRegion: "global" },
+							},
+				fetch: async (url, init) => {
+					await captureFetch(captured, completionsChunks("UNEXPECTED", model.id))(url, init);
+					return new Response(JSON.stringify({ error: { message: "Forbidden", type: "authentication_error" } }), {
+						status: 403,
+					});
+				},
+			},
+		).result();
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain(`${glm52.policy.euLimits.contextWindow}-token context window`);
 		expect(result.errorMessage).toContain("Rediscover and select the regional model");
@@ -139,7 +155,7 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 			const captured: CapturedRequest[] = [];
 			const result = await streamSimple(model, prompt("hello"), {
 				apiKey: "eu-token",
-				oauthIdentity: { orgId: "org-eu", region: "eu", inferenceRegion: "eu" },
+				credentialScope: { orgId: "org-eu", region: "eu", inferenceRegion: "eu" },
 				maxTokens,
 				fetch: captureFetch(captured, completionsChunks("EU_OK", model.id)),
 			}).result();
@@ -159,7 +175,7 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 			const captured: CapturedRequest[] = [];
 			const result = await streamSimple(model, prompt("hello"), {
 				apiKey: "new-token",
-				oauthIdentity: {},
+				credentialScope: {},
 				fetch: captureFetch(captured, completionsChunks("UNEXPECTED", model.id)),
 			}).result();
 			expect(result.stopReason).toBe("error");
@@ -172,12 +188,18 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		const model = kimiK3();
 		model.baseUrl = "https://gateway.example/factory/v1";
 		model.factoryDroidOrgId = "previous-org";
-		const { request } = await factoryTurn(model, completionsChunks("OK", model.id), {
-			apiKey: "token",
-			oauthIdentity: {},
-		});
-		expect(request.url).toBe("https://gateway.example/factory/v1/chat/completions");
-		expect(request.headers["x-factory-org-id"]).toBeUndefined();
+		const captured: CapturedRequest[] = [];
+		await streamFactoryDroid(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			{
+				apiKey: "token",
+				credentialScope: {},
+				fetch: captureFetch(captured, completionsChunks("OK", model.id)),
+			},
+		).result();
+		expect(captured[0].url).toBe("https://gateway.example/factory/v1/chat/completions");
+		expect(captured[0].headers["x-factory-org-id"]).toBeUndefined();
 	});
 
 	it("fails with sign-in guidance before any request when no Droid session exists", async () => {

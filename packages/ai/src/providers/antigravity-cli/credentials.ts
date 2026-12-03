@@ -134,14 +134,15 @@ export function agyCredentialKey(apiKey: string): string {
 	return createHash("sha256").update(account).digest("hex");
 }
 
-/** Revision of the credential source cached by agy; native grants refresh in-process. */
-export function agyCredentialVersion(apiKey: string): string {
-	const credentials = parseAgyApiKey(apiKey);
-	const source =
-		credentials.refresh === REMOTE_REFRESH_SENTINEL
-			? [credentials.refresh, credentials.access, credentials.expires]
-			: [credentials.refresh];
-	return createHash("sha256").update(JSON.stringify(source)).digest("hex");
+/** Renewing a native access token does not replace agy's refresh source. */
+export function agyCredentialRevision(apiKey: string): { credentialVersion: string; credentialExpiresAt: number } {
+	const { access, refresh, expires } = parseAgyApiKey(apiKey);
+	// Brokered grants carry only an access token, so agy must reload to use the next one.
+	const source = refresh === REMOTE_REFRESH_SENTINEL ? [refresh, access, expires] : [refresh];
+	return {
+		credentialVersion: createHash("sha256").update(JSON.stringify(source)).digest("hex"),
+		credentialExpiresAt: expires,
+	};
 }
 
 /**
@@ -161,7 +162,7 @@ export function agyCredentialEnv(): Record<string, string> {
  * stage cannot swap the shared token file between the rename and the check.
  * The caller must use agyCredentialEnv and agyCredentialKey-isolated directories.
  * Broker refresh sentinels are NEVER sent to Google: the host must reload its
- * persisted conversation when agyCredentialVersion changes after broker refresh.
+ * persisted conversation when the grant revision changes.
  */
 export async function stageAgyCredentials(apiKey: string, geminiDir: string): Promise<void> {
 	const credentials = parseAgyApiKey(apiKey);

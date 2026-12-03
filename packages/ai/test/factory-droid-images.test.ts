@@ -170,26 +170,27 @@ describe("Factory Droid image generation", () => {
 	});
 
 	it("sends a rotated sibling's request to that account's region host", async () => {
-		const urls: string[] = [];
+		const captured: CapturedRequest[] = [];
 		const euToken = workosJwt({ external_org_id: "org-eu" });
+		const fetchImpl: FetchImpl = async url => {
+			captured.push({ url: String(url), headers: {}, body: {} });
+			return String(url).startsWith("https://api.factory.ai")
+				? Response.json({ detail: "usage limit reached" }, { status: 429 })
+				: Response.json(imagesResponse);
+		};
 		let calls = 0;
 		const result = await generateImage(
-			factoryModel(GPT),
+			factoryModel("gpt-image-2.5-flare"),
 			{ prompt: "a cat" },
 			{
 				apiKey: () =>
 					calls++ === 0
-						? { apiKey: WORKOS_TOKEN, oauthIdentity: { region: "global", inferenceRegion: "global" } }
-						: { apiKey: euToken, oauthIdentity: { region: "eu", inferenceRegion: "eu", orgId: "org-eu" } },
-				fetch: async url => {
-					urls.push(String(url));
-					return String(url).startsWith("https://api.factory.ai")
-						? Response.json({ detail: "usage limit reached" }, { status: 429 })
-						: Response.json(imagesResponse);
-				},
+						? { apiKey: WORKOS_TOKEN, credentialScope: { region: "global", inferenceRegion: "global" } }
+						: { apiKey: euToken, credentialScope: { region: "eu", inferenceRegion: "eu", orgId: "org-eu" } },
+				fetch: fetchImpl,
 			},
 		);
-		expect(urls).toEqual([
+		expect(captured.map(request => request.url)).toEqual([
 			"https://api.factory.ai/api/llm/o/v1/images/generations",
 			"https://api.eu.factory.ai/api/llm/o/v1/images/generations",
 		]);

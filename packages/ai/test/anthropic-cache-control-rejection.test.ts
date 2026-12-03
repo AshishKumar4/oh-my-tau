@@ -433,8 +433,8 @@ describe("Anthropic cache_control rejection fallback", () => {
 
 		expect(message.stopReason).toBe("stop");
 		expect(message.errorMessage).toBeUndefined();
-		// OAuth on an official endpoint defaults to 1h, so the retention rung goes first.
-		expect(breakpointTtls(capture.bodies[0])).toEqual(["1h"]);
+		// OAuth on an official endpoint holds the head for 1h (the tail writes 5m), so the retention rung goes first.
+		expect(breakpointTtls(capture.bodies[0])).toEqual(["1h", "default"]);
 		expect(breakpointCounts(capture)).toEqual(["bp", "bp", "none"]);
 		// prompt-caching-scope governs `scope`, so neither rung may keep claiming it.
 		expect(capture.betaHeaders[0]).toContain(SCOPE);

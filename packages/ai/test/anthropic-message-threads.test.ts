@@ -253,9 +253,11 @@ describe("anthropic message threads", () => {
 				blocks(body).flatMap((block, i) => ("cache_control" in block && block.cache_control ? [i] : []));
 			const last = bodies.at(-1)!;
 			const content = blocks(last);
-			const firstResult = content.findIndex(block => block.type === "tool_result");
+			// A recreated thread bridges on the previous request's last input block, where that
+			// request's tail breakpoint wrote the entry: the 12-call reply alone outruns the lookback.
+			const previousEnd = content.findIndex(block => block.type === "tool_use") - 1;
 			expect(marked(last)).toEqual(
-				continued ? [0, content.length - 1] : expect.arrayContaining([firstResult, content.length - 1]),
+				continued ? [0, content.length - 1] : expect.arrayContaining([previousEnd, content.length - 1]),
 			);
 			if (continued) expect(marked(bodies[1])).toEqual([0]);
 			else expect(userTexts(last)).toEqual(expect.arrayContaining(["first", "one", "fan out", "third"]));
@@ -351,7 +353,7 @@ describe("anthropic message threads", () => {
 
 		await chat.turn("first");
 		const reminder: Message = { role: "developer", content: "per-call reminder", timestamp: 99 };
-		markPerCallContextMessage(reminder);
+		markPerCallContextMessage(reminder, "added");
 		await chat.turn("second", [reminder]);
 		await chat.turn("third");
 

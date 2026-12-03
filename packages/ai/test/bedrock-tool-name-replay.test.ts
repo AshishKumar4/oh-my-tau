@@ -1,44 +1,92 @@
 import { expect, it } from "bun:test";
-import type { Context, ToolCall } from "@oh-my-pi/pi-ai/types";
-import { bedrockTestModel } from "./helpers/bedrock-stream";
-import { assistant } from "./helpers/tai7";
+import type { Context, AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
 import { toolResult } from "./helpers/tai8";
-import { bedrockRequest } from "./helpers/uai4";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 
 it("replays only Bedrock-valid tool names and their paired results", async () => {
-	const cases = [
-		["call_colon", "ns.tool:v1", false],
-		["call_url", "proc://*", false],
-		["call_long", "t".repeat(65), false],
-		["call_limit", "t".repeat(64), true],
-		["call_read", "read", true],
-	] as const;
-	const calls = cases.map(([id, name]): ToolCall => ({ type: "toolCall", id, name, arguments: {} }));
+	const assistant: AssistantMessage = {
+		role: "assistant",
+		api: "google-generative-ai",
+		provider: "google",
+		model: "gemini-2.5-pro",
+		content: [
+			{ type: "toolCall", id: "call_colon", name: "ns.tool:v1", arguments: {} },
+			{ type: "toolCall", id: "call_url", name: "proc://*", arguments: {} },
+			{ type: "toolCall", id: "call_long", name: "t".repeat(65), arguments: {} },
+			{ type: "toolCall", id: "call_limit", name: "t".repeat(64), arguments: {} },
+			{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "a.txt" } },
+		],
+		stopReason: "toolUse",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		timestamp: 2,
+	};
 	const context: Context = {
 		messages: [
 			{ role: "user", content: "Read a.txt", timestamp: 1 },
-			assistant(calls, {
-				api: "google-generative-ai",
-				provider: "google",
-				model: "gemini-2.5-pro",
-				stopReason: "toolUse",
-				timestamp: 2,
-			}),
-			...cases.map(([id, name, valid]) =>
-				toolResult(id, valid ? "file contents" : "tool not found", {
-					toolName: name,
-					isError: !valid,
-					timestamp: 3,
-				}),
-			),
+			assistant,
+			toolResult("call_colon", "ns.tool:v1"),
+			toolResult("call_url", "proc://*"),
+			toolResult("call_long", "t".repeat(65)),
+			{ ...toolResult("call_limit", "t".repeat(64)), isError: false },
+			{ ...toolResult("call_read", "read"), isError: false, content: [{ type: "text", text: "file contents" }] },
 			{ role: "user", content: "Continue", timestamp: 4 },
 		],
 	};
-	const payload = await bedrockRequest<{ messages: unknown[] }>(bedrockTestModel(), context);
-	const valid = cases.filter(([, , valid]) => valid);
-	expect(payload.messages.slice(0, 3)).toMatchObject([
+	const controller = new AbortController();
+	controller.abort();
+	const { promise, resolve } = Promise.withResolvers<unknown>();
+	void streamBedrock(model, context, {
+		bearerToken: "test-token",
+		signal: controller.signal,
+		onPayload: payload => resolve(payload),
+	});
+
+	const payload = await promise;
+	if (
+		typeof payload !== "object" ||
+		payload === null ||
+		!("messages" in payload) ||
+		!Array.isArray(payload.messages)
+	) {
+		throw new Error("Missing Bedrock messages");
+	}
+	expect(payload.messages.slice(0, 2)).toMatchObject([
 		{ role: "user", content: [{ text: "Read a.txt" }] },
-		{ role: "assistant", content: valid.map(([toolUseId, name]) => ({ toolUse: { name, toolUseId } })) },
-		{ role: "user", content: valid.map(([toolUseId]) => ({ toolResult: { toolUseId, status: "success" } })) },
+		{
+			role: "assistant",
+			content: [
+				{ toolUse: { name: "t".repeat(64), toolUseId: "call_limit" } },
+				{ toolUse: { name: "read", toolUseId: "call_read" } },
+			],
+		},
 	]);
+	// Converse rejects adjacent user turns, so on Claude the following prompt
+	// folds into the tool-result turn after its results.
+	expect(payload.messages).toHaveLength(3);
+	expect(payload.messages[2]).toMatchObject({ role: "user" });
+	expect(payload.messages[2].content.slice(0, 3)).toMatchObject([
+		{ toolResult: { toolUseId: "call_limit", status: "success" } },
+		{ toolResult: { toolUseId: "call_read", status: "success" } },
+		{ text: "Continue" },
+	]);
+});
+const model: Model<"bedrock-converse-stream"> = buildModel({
+	id: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+	name: "Haiku",
+	api: "bedrock-converse-stream",
+	provider: "amazon-bedrock",
+	baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 8192,
 });

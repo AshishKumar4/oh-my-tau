@@ -48,13 +48,13 @@ import {
 	type ComputerAction,
 	type ComputerToolCallMetadata,
 	type Context,
+	getPremiumServiceTierRequests,
 	type ImageContent,
 	type Message,
 	type MessageAttribution,
 	type Model,
 	type ProviderInputTransformation,
 	OPENAI_MAX_OUTPUT_TOKENS,
-	getPremiumServiceTierRequests,
 	parseServiceTier,
 	type ServiceTier,
 	type StopReason,
@@ -143,7 +143,13 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
-import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
+import {
+	declaredToolNames,
+	facadeToolCallReplay,
+	isMalformedToolCallName,
+	isValidToolCallId,
+	transformMessages,
+} from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -464,7 +470,7 @@ export function scaleUsageCost(usage: Usage, multiplier: number): void {
  * counts the premium request the tier bills.
  */
 export function applyOpenAIResponsesServiceTierCost(
-	model: Pick<Model, "provider" | "serviceTierCost" | "api" | "identity">,
+	model: Pick<Model, "provider" | "api" | "identity" | "serviceTierCost">,
 	usage: AssistantMessage["usage"],
 	responseServiceTier: unknown,
 	requestServiceTier: ServiceTier | null | undefined,
@@ -473,8 +479,11 @@ export function applyOpenAIResponsesServiceTierCost(
 	// The response echo is authoritative when present (OpenAI may downgrade a
 	// requested priority/flex turn to default under load); only fall back to the
 	// requested tier when the response omits the echo entirely.
-	const served = parseServiceTier(responseServiceTier) ?? requestServiceTier ?? undefined;
-	usage.premiumRequests ??= getPremiumServiceTierRequests(served, model);
+	const served =
+		typeof responseServiceTier === "string"
+			? (parseServiceTier(responseServiceTier) ?? "default")
+			: (requestServiceTier ?? "default");
+	usage.premiumRequests ??= getPremiumServiceTierRequests(served, model, { served: true });
 	const multiplier = getOpenAIResponsesServiceTierCostMultiplier(model, served);
 	if (multiplier === 1) return served;
 	scaleUsageCost(usage, multiplier);
@@ -2039,16 +2048,11 @@ export function convertResponsesInputContent(
  * Built once per request; `apply_patch` → `edit` is the OMP default.
  */
 function buildCustomToolWireNameMap(tools: readonly Tool[] | undefined): ReadonlyMap<string, string> | undefined {
-	if (!tools?.length) return undefined;
-	const map = new Map<string, string>();
-	for (const tool of tools) {
+	const map = new Map<string, string>([["apply_patch", "edit"]]);
+	for (const tool of tools ?? []) {
 		if (tool.customWireName) map.set(tool.customWireName, tool.name);
 	}
 	return map.size > 0 ? map : undefined;
-}
-
-function resolveReplayCustomToolName(wireName: string, wireNameMap: ReadonlyMap<string, string> | undefined): string {
-	return wireNameMap?.get(wireName) ?? (wireName === "apply_patch" ? "edit" : wireName);
 }
 
 /**
@@ -2073,7 +2077,7 @@ function adaptResponsesReplayItemsForModel(
 				type: "function_call",
 				...(item.id ? { id: item.id } : {}),
 				call_id: item.call_id,
-				name: resolveReplayCustomToolName(item.name, wireNameMap),
+				name: wireNameMap?.get(item.name) ?? item.name,
 				arguments: JSON.stringify({ input: item.input }),
 				...(item.namespace ? { namespace: item.namespace } : {}),
 			});
@@ -2375,6 +2379,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	const customToolWireNameMap = supportsCustomToolCalls
 		? undefined
 		: buildCustomToolWireNameMap(options.context.tools);
+	const declaredNames = declaredToolNames(options.context.tools);
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
@@ -2556,6 +2561,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 										false,
 										false,
 										options.toolNaming,
+										declaredNames,
 									),
 								]
 							: nativeItems;
@@ -2603,6 +2609,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				options.requiresReasoningReplayForAllTurns ?? false,
 				options.requiresReasoningReplayForToolCalls ?? false,
 				options.toolNaming,
+				declaredNames,
 			);
 			const outputItems = suppressHiddenEmptyFallback
 				? sanitizeOpenAIResponsesAssistantFallbackItemsForReplay(convertedOutputItems)
@@ -2778,6 +2785,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 	requiresReasoningReplayForAllTurns = false,
 	requiresReasoningReplayForToolCalls = false,
 	toolNaming?: ResponsesToolNaming,
+	declaredNames?: ReadonlySet<string>,
 ): ResponseInput {
 	const outputItems: ResponseInput = [];
 	let unsignedTextBlocks = 0;
@@ -2919,17 +2927,19 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			} as ResponseInput[number]);
 			continue;
 		}
+		const facade = facadeToolCallReplay(block, declaredNames);
 		const functionName =
 			block.customWireName && !supportsCustomToolCalls
-				? resolveReplayCustomToolName(block.customWireName, customToolWireNameMap)
-				: block.name;
+				? (customToolWireNameMap?.get(block.customWireName) ?? block.customWireName)
+				: (facade?.name ?? block.wireName ?? block.name);
+		const namespace = facade?.native ? undefined : block.namespace;
 		outputItems.push({
 			type: "function_call",
 			...(itemId ? { id: itemId } : {}),
 			call_id: normalized.callId,
 			name: encodeResponsesToolName(functionName, toolNaming),
-			...(block.namespace ? { namespace: block.namespace } : {}),
-			arguments: stringifyJson(block.arguments) ?? "null",
+			arguments: stringifyJson(facade?.arguments ?? block.arguments) ?? "null",
+			...(namespace ? { namespace } : {}),
 		});
 	}
 
@@ -3133,14 +3143,20 @@ export function computerCallStreamingBlock(item: ResponseComputerToolCall): Resp
  * name (e.g. `apply_patch`) is kept: the agent-loop dispatcher matches it
  * against both `Tool.name` and `Tool.customWireName`, so it stays wire-accurate
  * through history replay. The raw input string accumulates in `partialJson`.
+ * A harness that renames or namespaces the tool passes the local name and the
+ * resolved wire name.
  */
-export function customToolCallStreamingBlock(item: ResponseCustomToolCall): ResponsesToolCallBlock {
+export function customToolCallStreamingBlock(
+	item: ResponseCustomToolCall,
+	name = item.name,
+	wireName = item.name,
+): ResponsesToolCallBlock {
 	return {
 		type: "toolCall",
 		id: encodeResponsesToolCallId(item.call_id, item.id),
-		name: item.name,
+		name,
 		arguments: { input: item.input ?? "" },
-		customWireName: item.name,
+		customWireName: wireName,
 		...(item.namespace ? { namespace: item.namespace } : {}),
 		[kStreamingPartialJson]: item.input ?? "",
 	};
@@ -3553,7 +3569,7 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
 
 export interface ProcessResponsesStreamOptions {
 	onFirstToken?: () => void;
-	onOutputItemDone?: (item: ResponseOutputItem) => void;
+	onOutputItemDone?: (item: ResponseOutputItem, toolCall?: ToolCall) => void;
 	/**
 	 * Called when a terminal `response.completed`, `response.incomplete`, or
 	 * `response.done` event is successfully processed. Only invoked on the
@@ -4045,6 +4061,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.output_item.done") {
 			const item = cloneJsonTree(event.item);
+			let finalizedToolCall: ToolCall | undefined;
 			const entry =
 				item.type === "function_call" || item.type === "custom_tool_call"
 					? lookupOpenItem({ output_index: event.output_index, item_id: item.id ?? item.call_id })
@@ -4112,6 +4129,7 @@ export async function processResponsesStream<TApi extends Api>(
 					// throttled delta parser may have skipped the last partial parse,
 					// leaving block.arguments stale (often `{}`); the emitted toolCall
 					// and the persisted block must agree.
+					block.id = toolCall.id;
 					block.arguments = args;
 					if (item.namespace) block.namespace = item.namespace;
 				}
@@ -4124,6 +4142,7 @@ export async function processResponsesStream<TApi extends Api>(
 					item.call_id,
 					prefixedFunctionCallItemKey(item.call_id),
 				);
+				finalizedToolCall = block ?? toolCall;
 			} else if (item.type === "computer_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				const toolCall: ToolCall = {
@@ -4138,6 +4157,7 @@ export async function processResponsesStream<TApi extends Api>(
 					block.providerMetadata = toolCall.providerMetadata;
 				}
 				endToolCall(block, toolCall, entry, event.output_index, item.id, item.call_id);
+				finalizedToolCall = block ?? toolCall;
 			} else if (item.type === "custom_tool_call") {
 				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
 				// A supplied null/non-string terminal input is malformed; an empty or
@@ -4167,6 +4187,7 @@ export async function processResponsesStream<TApi extends Api>(
 				};
 				if (block) {
 					// Persist the final input on the stored block, mirroring the function_call branch above.
+					block.id = toolCall.id;
 					block.arguments = { input: rawInput };
 					if (item.namespace) block.namespace = item.namespace;
 				}
@@ -4179,6 +4200,7 @@ export async function processResponsesStream<TApi extends Api>(
 					item.call_id,
 					prefixedFunctionCallItemKey(item.call_id),
 				);
+				finalizedToolCall = block ?? toolCall;
 			} else if (item.type === "web_search_call" && (item.status === undefined || item.status === "completed")) {
 				// A completed provider-hosted web search is progress evidence even when
 				// the model never surfaced an answer; the agent loop continues from it.
@@ -4187,7 +4209,7 @@ export async function processResponsesStream<TApi extends Api>(
 				appendResponsesImageResult(output, stream, item.result);
 			}
 			// After the branches so the native history item carries any normalization above.
-			options?.onOutputItemDone?.(item);
+			options?.onOutputItemDone?.(item, finalizedToolCall);
 		} else if (terminalEvent) {
 			const response = terminalEvent.response;
 			const shouldPromoteIncompleteToolUse =
@@ -4210,7 +4232,7 @@ export async function processResponsesStream<TApi extends Api>(
 			output.serviceTier = applyOpenAIResponsesServiceTierCost(
 				model,
 				output.usage,
-				(response as { service_tier?: unknown } | undefined)?.service_tier,
+				response && typeof response === "object" && "service_tier" in response ? response.service_tier : undefined,
 				options?.requestServiceTier,
 			);
 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);

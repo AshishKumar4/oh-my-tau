@@ -166,24 +166,42 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 			model.factoryDroidRefusalFallbacks = ["claude-opus-5"];
 			return model;
 		};
-		const orgA = { apiKey: "token-a", credentialId: 1, oauthIdentity: { orgId: "org-a", region: "global" } };
-		const orgB = { apiKey: "token-b", credentialId: 2, oauthIdentity: { orgId: "org-b", region: "global" } };
+		const orgA = { apiKey: "token-a", credentialId: 1, credentialScope: { orgId: "org-a", region: "global" } };
+		const orgB = { apiKey: "token-b", credentialId: 2, credentialScope: { orgId: "org-b", region: "global" } };
+
 		// Org A's credential is refused, so the same model rotates to org B's.
 		const rotated: CapturedRequest[] = [];
-		const forbidden = () =>
-			Response.json({ error: { message: "Forbidden", type: "authentication_error" } }, { status: 403 });
-		const result = await streamSimple(discovered(), prompt("hello"), {
-			apiKey: async context => (context.error ? orgB : orgA),
-			fetch: failFirst(rotated, forbidden),
-		}).result();
+		const capture = captureFetch(rotated, anthropicChunks("OK"));
+		const result = await streamSimple(
+			discovered(),
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{
+				apiKey: async context => (context.error ? orgB : orgA),
+				fetch: async (url, init) => {
+					const response = await capture(url, init);
+					return rotated.length === 1
+						? new Response(JSON.stringify({ error: { message: "Forbidden", type: "authentication_error" } }), {
+								status: 403,
+							})
+						: response;
+				},
+			},
+		).result();
 		expect(result.stopReason).toBe("stop");
 		expect(rotated.map(request => [request.headers["x-factory-org-id"], request.body.fallbacks])).toEqual([
 			["org-a", [{ model: "claude-opus-5" }]],
 			["org-b", undefined],
 		]);
-		expect(betas(rotated[1])).not.toContain(FALLBACK_BETAS[0]);
+		expect(rotated[1]!.headers["anthropic-beta"] ?? "").not.toContain("server-side-fallback-2026-06-01");
+
 		// Org B's credential on the first attempt gets none either.
-		expect((await send(discovered(), orgB)).body.fallbacks).toBeUndefined();
+		const direct: CapturedRequest[] = [];
+		await streamFactoryDroid(
+			discovered(),
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{ ...orgB, fetch: captureFetch(direct, anthropicChunks("OK")) },
+		).result();
+		expect(direct[0]!.body.fallbacks).toBeUndefined();
 	});
 
 	it.each([
