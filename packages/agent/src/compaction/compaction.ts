@@ -72,6 +72,7 @@ import {
 import type { CompactionEntry, SessionEntry } from "./entries";
 import { NativeCompactionError } from "./errors";
 import {
+	type CompactionSummaryMessage,
 	type ConvertToLlm,
 	createCompactionSummaryMessage,
 	defaultConvertToLlm,
@@ -95,6 +96,7 @@ import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { typ
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
+import handoffDocumentFormat from "./prompts/handoff-document-format.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
 import {
@@ -348,15 +350,15 @@ function getAssistantUsage(msg: AgentMessage): Usage | undefined {
 }
 
 /**
- * Find the last non-aborted assistant message usage from session entries.
+ * Usage of the last non-aborted assistant message in session entries, when `reader` counts it
+ * ({@link Tokenizer.countsUsageOf}): another model's newest report is in another accounting.
  */
-export function getLastAssistantUsage(entries: SessionEntry[]): Usage | undefined {
+export function getLastAssistantUsage(entries: SessionEntry[], reader: Tokenizer): Usage | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type === "message") {
-			const usage = getAssistantUsage(entry.message);
-			if (usage) return usage;
-		}
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		const usage = getAssistantUsage(entry.message);
+		if (usage) return reader.countsUsageOf(entry.message) ? usage : undefined;
 	}
 	return undefined;
 }
@@ -390,6 +392,22 @@ export function resolveBudgetReserveTokens(contextWindow: number, settings: Comp
 	const reserveExceedsWindow = reserveTokens >= contextWindow;
 
 	return defaultReserveIsEffectivelyImpossible || reserveExceedsWindow ? proportionalReserveTokens : reserveTokens;
+}
+
+/**
+ * Most tokens a compaction may keep verbatim on a `contextWindow` model. The compacted
+ * context (kept tail + summary/prompt overhead) must land in the recovery band under the
+ * configured trigger, or it fires again at once. The trigger is the user's choice, so the
+ * kept tail gives way, not the trigger: it gets what the band leaves after the reserve
+ * floor (an upper bound on the summary), or half the band when the floor alone fills it.
+ */
+export function keptTailBudget(contextWindow: number, settings: CompactionSettings): number {
+	const recoveryBand = Math.floor(resolveThresholdTokens(contextWindow, settings) * COMPACTION_RECOVERY_BAND);
+	const reserveFloor = Math.min(
+		resolveBudgetReserveTokens(contextWindow, settings),
+		settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
+	);
+	return Math.max(1, recoveryBand > reserveFloor ? recoveryBand - reserveFloor : Math.floor(recoveryBand / 2));
 }
 
 /**
@@ -646,7 +664,9 @@ const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt)
 
 const SHORT_SUMMARY_PROMPT = prompt.render(compactionShortSummaryPrompt);
 
-const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
+/** The document structure a handoff must follow; a document without its `## Goal` is rejected. */
+const HANDOFF_DOCUMENT_FORMAT = prompt.render(handoffDocumentFormat).trimEnd();
+const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt, { format: HANDOFF_DOCUMENT_FORMAT });
 
 export const AUTO_HANDOFF_THRESHOLD_FOCUS = prompt.render(autoHandoffThresholdFocusPrompt);
 
@@ -757,8 +777,19 @@ export interface SummaryOptions {
 		model: Model,
 	) => Promise<Context>;
 	/**
+	 * The previous compaction's snapcompact summary as a live turn sends it to
+	 * `model`: its text and its archive's history blocks, frames as images for a
+	 * reader with image input and the reader's text copy otherwise. Server-side
+	 * compaction leads its request with it, so the archive costs what the live
+	 * request pays for it. Without it (or without an archive), the archive's
+	 * source text is merged into the summary, which can outgrow the window the
+	 * frames fit in.
+	 */
+	readPreviousSummary?: (model: Model) => Promise<CompactionSummaryMessage | undefined>;
+	/**
 	 * Whether a message is a turn the user wrote. Remote Compaction V2 keeps these
-	 * next to the compaction item. Defaults to `role === "user"`; hosts whose
+	 * next to the compaction item, selected before wire conversion erases their
+	 * origin. Defaults to a user message not attributed to the agent; hosts whose
 	 * user-initiated turns also arrive as custom messages (e.g. skill invocations)
 	 * widen it.
 	 */
@@ -1197,11 +1228,26 @@ export interface HandoffOptions {
 	thinkingLevel?: ThinkingLevel;
 }
 
-export function renderHandoffPrompt(customInstructions?: string): string {
-	if (!customInstructions) return HANDOFF_DOCUMENT_PROMPT;
-	return prompt.render(handoffDocumentPrompt, {
+/**
+ * The handoff request's prompt. A `session.compacting` hook's `promptOverride` and `extraContext`
+ * shape it as they shape a summary request: the override replaces the document prompt, and the
+ * context precedes it. The required document structure always follows, override or not, then
+ * any focus instructions: the session rejects a handoff without it.
+ */
+export function renderHandoffPrompt(
+	customInstructions?: string,
+	hook?: { promptOverride?: string; extraContext?: string[] },
+): string {
+	const context = formatAdditionalContext(hook?.extraContext);
+	if (hook?.promptOverride) {
+		const focus = customInstructions ? `\n\nAdditional focus: ${customInstructions}` : "";
+		return `${context}${hook.promptOverride}\n\n${HANDOFF_DOCUMENT_FORMAT}${focus}`;
+	}
+	if (!customInstructions) return `${context}${HANDOFF_DOCUMENT_PROMPT}`;
+	return `${context}${prompt.render(handoffDocumentPrompt, {
+		format: HANDOFF_DOCUMENT_FORMAT,
 		additionalFocus: customInstructions,
-	});
+	})}`;
 }
 
 export interface HandoffFromContextOptions {
@@ -1560,16 +1606,18 @@ export function findReadableCompactionIndex(
  * full-branch estimate walk hits its memo; the cold default is for one-shot
  * callers that have no live agent. A cold walk over a long branch blocks the
  * event loop for hundreds of milliseconds, so it runs as the
- * `compaction.prepare` loop phase.
+ * `compaction.prepare` loop phase. `tailTokenizer` sizes the kept tail for the
+ * model that will read it: a switch target counts its tail in its own tokens.
  */
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	tailTokenizer: Tokenizer = tokenizer,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, tailTokenizer),
 	);
 }
 
@@ -1578,6 +1626,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	tailTokenizer: Tokenizer,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1658,25 +1707,15 @@ function prepareCompactionUnlabeled(
 	const postCompactionStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;
 	const lastUsage = getLastAssistantUsage(
 		postCompactionStart > 0 ? pathEntries.slice(postCompactionStart) : pathEntries,
+		tokenizer,
 	);
 	const tokensBefore = lastUsage ? calculateContextTokens(lastUsage) : 0;
 	let keepRecentTokens = settings.keepRecentTokens;
 	if (activeModel?.contextWindow && activeModel.contextWindow > 0) {
-		// The compacted context (kept tail + summary/prompt overhead) must land in
-		// the recovery band under the configured trigger, or it fires again at once.
-		// The trigger is the user's choice, so the kept tail gives way, not the trigger:
-		// it gets what the band leaves after the reserve floor (an upper bound on the
-		// summary), or half the band when the floor alone fills it.
-		const contextWindow = activeModel.contextWindow;
-		const recoveryBand = Math.floor(resolveThresholdTokens(contextWindow, settings) * COMPACTION_RECOVERY_BAND);
-		const reserveFloor = Math.min(
-			resolveBudgetReserveTokens(contextWindow, settings),
-			settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
-		);
-		const tailBudget = recoveryBand > reserveFloor ? recoveryBand - reserveFloor : Math.floor(recoveryBand / 2);
-		keepRecentTokens = Math.min(keepRecentTokens, Math.max(1, tailBudget));
+		keepRecentTokens = Math.min(keepRecentTokens, keptTailBudget(activeModel.contextWindow, settings));
 	}
-	if (lastUsage) {
+	// The active model's usage scales only a tail counted in its own tokens.
+	if (lastUsage && tailTokenizer === tokenizer) {
 		const estimatedTokens = tokenizer.countMessages(compactionMessages);
 		const promptTokens = calculatePromptTokens(lastUsage);
 		const ratio = estimatedTokens > 0 ? promptTokens / estimatedTokens : 0;
@@ -1685,7 +1724,7 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const cutPoint = findCutPoint(compactionEntries, tailTokenizer, 0, compactionEntries.length, keepRecentTokens);
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -1942,21 +1981,32 @@ export async function compact(
 	const previousSnapcompactArchiveText = previousSnapcompactArchive
 		? snapcompact.archiveSourceText(previousSnapcompactArchive)
 		: undefined;
+	// The local summarizer reads the archive as text inside its prompt.
 	const previousSummaryForCompaction = mergePreviousSummaryWithSnapcompactArchive(
 		previousSummaryForReader,
 		previousSnapcompactArchiveText,
 	);
-	const snapcompactArchiveMigrationMessage = previousSnapcompactArchiveText
-		? createSnapcompactArchiveMigrationMessage(previousSnapcompactArchiveText)
-		: undefined;
+	// Server-side compaction reads the archive as the live request sends it to
+	// this model (frames, or the reader's text copy); its source text is several
+	// times the frames' tokens and can never fit once the archive is large.
+	const previousSummaryAsRead =
+		storedSnapcompactArchive && shouldUseProviderNativeCompaction(model, settings)
+			? await options?.readPreviousSummary?.(model)
+			: undefined;
+	signal?.throwIfAborted();
+	const snapcompactArchiveMigrationMessage =
+		previousSnapcompactArchiveText && !previousSummaryAsRead
+			? createSnapcompactArchiveMigrationMessage(previousSnapcompactArchiveText)
+			: undefined;
 	const previousNativeHistory =
 		getCompactionV2PreserveData(previousPreserveData) ?? getPreservedOpenAiRemoteCompactionData(previousPreserveData);
 	// A local summary has no native payload to carry it into the first remote
 	// request. Encode it as history; do not resend opaque native placeholders.
 	const previousSummaryMigrationMessage =
-		settings.remoteEnabled !== false && previousSummaryForReader && !previousNativeHistory
+		previousSummaryAsRead ??
+		(settings.remoteEnabled !== false && previousSummaryForReader && !previousNativeHistory
 			? createCompactionSummaryMessage(previousSummaryForReader, tokensBefore, new Date().toISOString())
-			: undefined;
+			: undefined);
 
 	let preserveData = withAnthropicCompactionPreserveData(
 		withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined),
@@ -2026,7 +2076,9 @@ export async function compact(
 		// migrations, and custom/hook messages can serialize as user-role items
 		// too, so pick the user's own messages before serialization erases that,
 		// then serialize each one exactly as the request does.
-		const isUserAuthored = summaryOptions.isUserAuthored ?? ((message: AgentMessage) => message.role === "user");
+		const isUserAuthored =
+			summaryOptions.isUserAuthored ??
+			((message: AgentMessage) => message.role === "user" && message.attribution !== "agent");
 		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
 		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
 			const messages = convertToLlm(includeTail ? remoteMessages : remotePrefixMessages);
@@ -2286,38 +2338,37 @@ export async function compact(
 	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
 		// Lead with the previous summary as the live context renders it:
-		// natively when this provider wrote it, as text otherwise.
-		// A prior snapcompact archive is already merged into that summary
-		// text. Like the live context, the summary keeps its commit time and
-		// predates its rewrite marker before all replayed messages, so
-		// retained thinking stays bound to the original prefix.
+		// natively when this provider wrote it, a prior snapcompact archive as
+		// the live request sends it to this model, as text otherwise. Like the
+		// live context, the summary keeps its commit time and predates its
+		// rewrite marker before all replayed messages, so retained thinking
+		// stays bound to the original prefix.
 		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
-		const previousSummaryMessage = previousSummaryForCompaction
-			? createCompactionSummaryMessage(
-					previousSummaryForCompaction,
-					tokensBefore,
-					preparation.previousSummaryTimestamp ?? new Date().toISOString(),
-					{
-						historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
-						providerPayload:
-							previousNative?.provider === model.provider
-								? {
-										type: "anthropicCompaction",
-										provider: previousNative.provider,
-										content: previousNative.content,
-										...(previousNative.signature ? { signature: previousNative.signature } : {}),
-										...(previousNative.encryptedContent
-											? { encryptedContent: previousNative.encryptedContent }
-											: {}),
-										...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
-										...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
-										...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
-										...(previousNative.exactTail ? { exactTail: true as const } : {}),
-									}
-								: undefined,
-					},
-				)
-			: undefined;
+		const historyRewriteAt = firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined;
+		const providerPayload: CompactionSummaryMessage["providerPayload"] =
+			previousNative?.provider === model.provider
+				? {
+						type: "anthropicCompaction",
+						provider: previousNative.provider,
+						content: previousNative.content,
+						...(previousNative.signature ? { signature: previousNative.signature } : {}),
+						...(previousNative.encryptedContent ? { encryptedContent: previousNative.encryptedContent } : {}),
+						...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
+						...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
+						...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
+						...(previousNative.exactTail ? { exactTail: true as const } : {}),
+					}
+				: undefined;
+		const previousSummaryMessage: CompactionSummaryMessage | undefined = previousSummaryAsRead
+			? { ...previousSummaryAsRead, historyRewriteAt, providerPayload }
+			: previousSummaryForCompaction
+				? createCompactionSummaryMessage(
+						previousSummaryForCompaction,
+						tokensBefore,
+						preparation.previousSummaryTimestamp ?? new Date().toISOString(),
+						{ historyRewriteAt, providerPayload },
+					)
+				: undefined;
 		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
 		const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);

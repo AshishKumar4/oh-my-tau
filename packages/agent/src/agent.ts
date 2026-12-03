@@ -27,6 +27,7 @@ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Laps, logger } from "@oh-my-pi/pi-utils";
 import {
@@ -36,6 +37,7 @@ import {
 	agentLoopContinue,
 	createSyntheticToolResultMessage,
 	lastContextMessage,
+	injectsIntent,
 	type NormalizeToolsOptions,
 	normalizeMessagesForProvider,
 	normalizeTools,
@@ -272,6 +274,12 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 */
 	dialectResolver?: (model: Model) => Dialect | undefined;
 	/**
+	 * The session's effective harness profile for the model being requested (`null`: native).
+	 * Unset, the catalog's profile for the model applies. Forwarded to the loop's
+	 * {@link AgentLoopConfig.getHarnessProfile}.
+	 */
+	harnessProfileResolver?: (model: Model) => HarnessProfile | null;
+	/**
 	 * When owned tool calling is active and the model fabricates a tool result
 	 * mid-turn: `true` (default) aborts the provider request immediately; `false`
 	 * drains the request and discards the fabricated continuation. Forwarded to
@@ -486,6 +494,7 @@ export class Agent {
 	#inheritedToolDescriptions?: InheritedToolDescriptions;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
+	#harnessProfileResolver?: (model: Model) => HarnessProfile | null;
 	#abortOnFabricatedToolResult?: boolean;
 	#getToolChoice?: () => ToolChoiceDirective | undefined;
 	#onToolChoiceUnavailable?: () => void;
@@ -610,6 +619,7 @@ export class Agent {
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
 		this.#dialect = opts.dialect;
 		this.#dialectResolver = opts.dialectResolver;
+		this.#harnessProfileResolver = opts.harnessProfileResolver;
 		this.#abortOnFabricatedToolResult = opts.abortOnFabricatedToolResult;
 		this.#getToolChoice = opts.getToolChoice;
 		this.#onToolChoiceUnavailable = opts.onToolChoiceUnavailable;
@@ -953,8 +963,8 @@ export class Agent {
 	/**
 	 * Swap the tokenizer only when the encoding, image or thinking-replay
 	 * pricing, replayed-reasoning reader or native-history replay state
-	 * actually changes, so the warm
-	 * per-message memo survives same-pricing model switches.
+	 * actually changes, so the warm per-message memo survives same-pricing
+	 * model switches.
 	 */
 	#syncTokenizer(model: Model | null | undefined): void {
 		const options = { nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) };
@@ -1002,12 +1012,20 @@ export class Agent {
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
 		signal?: AbortSignal,
+		opts?: { harnessProfile?: HarnessProfile | null },
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
 		const ownedDialect = this.#ownedDialect(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
-		const toolOptions = this.#toolOptions();
+		const toolOptions: NormalizeToolsOptions = {
+			...this.#toolOptions(),
+			injectIntent: injectsIntent(
+				this.#intentTracing,
+				model,
+				opts?.harnessProfile !== undefined ? opts.harnessProfile : this.#harnessProfileResolver?.(model),
+			),
+		};
 		const tools = ownedDialect ? [] : (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
 		const standby = ownedDialect ? undefined : normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
@@ -2142,6 +2160,7 @@ export class Agent {
 			inheritedToolDescriptions: this.#inheritedToolDescriptions,
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
+			getHarnessProfile: this.#harnessProfileResolver,
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
 			appendOnlyContext: this.#appendOnlyContext,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,

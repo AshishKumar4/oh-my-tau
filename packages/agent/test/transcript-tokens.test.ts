@@ -25,8 +25,9 @@ function assistant(text: string, overrides: Partial<AssistantMessage> = {}): Ass
 // turn or double-counts the anchored prefix into a false compaction trigger.
 describe("findTranscriptUsageAnchor", () => {
 	test("anchors on the newest settled assistant with usable usage", () => {
+		const older = assistant("older");
 		const newer = assistant("newer");
-		const anchor = findTranscriptUsageAnchor([user("a"), assistant("older"), user("b"), newer, user("c")]);
+		const anchor = findTranscriptUsageAnchor([user("a"), older, user("b"), newer, user("c")], tokenizer);
 		expect(anchor?.message).toBe(newer);
 		expect(anchor?.index).toBe(3);
 		expect(anchor?.tokens).toBeGreaterThan(0);
@@ -39,21 +40,21 @@ describe("findTranscriptUsageAnchor", () => {
 			assistant("aborted", { stopReason: "aborted" }),
 			assistant("errored", { stopReason: "error" }),
 		];
-		expect(findTranscriptUsageAnchor(messages)?.message).toBe(good);
+		expect(findTranscriptUsageAnchor(messages, tokenizer)?.message).toBe(good);
 	});
 
 	test("rejects usage carrying no usable context numbers and non-assistant roles", () => {
 		const empty = assistant("empty", { usage: usage() });
 		expect(isTranscriptUsageAnchor(empty)).toBe(false);
-		expect(findTranscriptUsageAnchor([empty])).toBeUndefined();
+		expect(findTranscriptUsageAnchor([empty], tokenizer)).toBeUndefined();
 		expect(isTranscriptUsageAnchor(user("hi"))).toBe(false);
 	});
 
 	test("fromIndex hides stale pre-compaction usage from the scan", () => {
 		const stale = assistant("summarized away");
 		const messages = [stale, user("kept")];
-		expect(findTranscriptUsageAnchor(messages)?.message).toBe(stale);
-		expect(findTranscriptUsageAnchor(messages, 1)).toBeUndefined();
+		expect(findTranscriptUsageAnchor(messages, tokenizer)?.message).toBe(stale);
+		expect(findTranscriptUsageAnchor(messages, tokenizer, 1)).toBeUndefined();
 	});
 });
 
@@ -61,12 +62,13 @@ describe("estimateTranscriptTokens", () => {
 	test("charges provider usage for the prefix and tokenizes only the tail", () => {
 		const anchorMessage = assistant("anchored turn");
 		const tail = user("x".repeat(4_000));
-		const anchorTokens = findTranscriptUsageAnchor([anchorMessage])?.tokens ?? 0;
-		expect(anchorTokens).toBeGreaterThan(0);
-		// The pre-anchor "ancient" message is already inside the report.
-		expect(estimateTranscriptTokens([user("ancient"), anchorMessage, tail], tokenizer)).toBe(
-			anchorTokens + tokenizer.countMessages([tail]),
-		);
+		const anchored = estimateTranscriptTokens([user("ancient"), anchorMessage, tail], tokenizer);
+
+		// Provider report for the prefix, plus a local count of the tail only —
+		// the pre-anchor "ancient" message is already inside the report.
+		const anchorTokens = findTranscriptUsageAnchor([anchorMessage], tokenizer)?.tokens ?? 0;
+		expect(anchored).toBeGreaterThan(anchorTokens);
+		expect(anchored).toBe(anchorTokens + tokenizer.countMessages([tail]));
 	});
 
 	test("the local floor ignores provider usage so it cannot be deflated", () => {

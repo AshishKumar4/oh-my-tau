@@ -11,6 +11,22 @@
 ### Fixed
 
 - Setting `Agent.pruneToolDescriptions` during a run applies to the next provider call, so a mid-run model switch sends that model's tool descriptions ([#21651](https://github.com/can1357/oh-my-pi/pull/21651) by [@akhosravian](https://github.com/akhosravian))
+### Added
+
+- `SummaryOptions.readPreviousSummary`: the host's reading of a previous snapcompact summary, which server-side compaction (Anthropic native, OpenAI remote V1/V2) leads with instead of the archive's source text
+- `prepareCompaction` takes a `tailTokenizer` that sizes the kept tail for the model that will read it
+- `conservativeLocalTokens` sizes a locally counted request as a provider bills it (tokenizer margin plus per-message framing)
+- `renderHandoffPrompt` takes a compaction hook's `promptOverride` and `extraContext`
+
+### Breaking Changes
+
+- `findTranscriptUsageAnchor`, `findRequestUsageAnchor` and `getLastAssistantUsage` take the reading `Tokenizer`: the newest usage report anchors only the model that reported it (`Tokenizer.countsUsageOf`)
+
+### Fixed
+
+- After a model switch, transcript sizing and compaction preparation count the context in the new model's tokenizer until it reports its own usage, instead of reading the previous model's figure in its units
+- Fixed the context figure that the status line and compaction read leaving out `$` Python output, `@file` mentions and a `!` command's terminal images, and counting `!!` output that no request carries
+- Fixed token counting throwing on a stored custom message whose content is neither text nor blocks
 
 ## [19.4.2] - 2026-12-03
 

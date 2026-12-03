@@ -22,6 +22,7 @@ import type {
 	ToolResultProviderMetadata,
 	TSchema,
 } from "@oh-my-pi/pi-ai";
+import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AppendOnlyContextManager } from "./append-only-context";
@@ -546,6 +547,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * `undefined` = native tool calling) replaces the static {@link dialect}.
 	 */
 	getDialect?: (model: Model) => Dialect | undefined;
+	/**
+	 * Per-call harness profile for the model being requested (`null`: native). Authoritative
+	 * when set: replaces the static {@link SimpleStreamOptions.harnessProfile}.
+	 */
+	getHarnessProfile?: (model: Model) => HarnessProfile | null;
 	/**
 	 * When owned (in-band) tool calling is active and the model starts
 	 * fabricating a tool result inside its own turn, control how the loop reacts:
@@ -1130,8 +1136,21 @@ export interface AgentTool<
 	 */
 	openArgStream?: (init: AgentToolArgStreamInit) => AgentToolArgStream | undefined;
 	hidden?: boolean;
+	persistAs?: string;
+	/**
+	 * Project validated wire-shaped arguments into the persisted identity's
+	 * shape. A tool that dispatches under one name while persisting under
+	 * another (see `persistAs`) maps wire args to target args here. The result
+	 * is recorded on the persisted toolCall as `nativeArguments` (so provider
+	 * replay can re-emit the omp identity once this tool is gone) and carried
+	 * by name-keyed event surfaces (`tool_execution_start`/`update`) filed under
+	 * the omp name. A throw or a non-record return records nothing and events
+	 * fall back to the raw args.
+	 */
+	toNativeArgs?: (args: Record<string, unknown>) => unknown;
 	/** If true, the tool can read `skill://<name>` instruction content; prompt builders gate skill guidance on it. */
 	readsSkillUris?: boolean;
+
 	/** If true, tool can stage a pending action that requires explicit resolution via the resolve tool. */
 	deferrable?: boolean;
 	/** How an enabled tool is presented. See {@link ToolLoadMode}. Omitted is treated as `"essential"` for built-ins; custom-tool adapters normalize omission to `"discoverable"`. */

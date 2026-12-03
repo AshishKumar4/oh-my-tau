@@ -37,6 +37,8 @@ const codexModel: Model = { ...baseModel, api: "openai-codex-responses", provide
 const TRANSIENT = AIError.create(AIError.Flag.Transient);
 const interrupted = AIError.create(AIError.Flag.UserInterrupt);
 const codexRejection = () => new Error(`code=${AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE}`);
+// The refusal is session state, recovered as a stale item (see `CODEX_NATIVE_INFLIGHT_PATTERN`), not a transient fault.
+const CODEX_REFUSAL = AIError.classify(codexRejection(), "openai-codex-responses");
 const valueSchema = type({ value: type("string") });
 const emptySchema = type({});
 type ValueTool = AgentTool<typeof valueSchema, { value: string }>;
@@ -601,7 +603,7 @@ describe("Agent", () => {
 						{ ...gatewayModel, api: "openai-codex-responses" },
 					),
 				),
-			expected: { stopReason: "error", errorId: TRANSIENT },
+			expected: { stopReason: "error", errorId: CODEX_REFUSAL },
 		},
 		{
 			label: "a mid-response stall wrapping a 502, keeping the partial content",
@@ -720,7 +722,7 @@ describe("Agent", () => {
 				api: codexModel.api,
 				provider: codexModel.provider,
 				model: codexModel.id,
-				errorId: TRANSIENT,
+				errorId: CODEX_REFUSAL,
 			});
 		}
 

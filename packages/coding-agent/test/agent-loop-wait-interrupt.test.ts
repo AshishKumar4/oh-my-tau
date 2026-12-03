@@ -172,7 +172,7 @@ it.each(deliveries)("delivers a %s wake exactly once when %s %j", async (source,
 	if (stage.startsWith("queued")) expect(execute.mock.calls[0][2]?.reason).toBe(TOOL_INTERRUPT_ABORT_REASON);
 	if (source === "background") {
 		expect(manager.isJobResultConsumed(jobId)).toBe(true);
-		expect(consumed.mock.calls.filter(([ids]) => ids.includes(jobId))).toHaveLength(1);
+		expect(consumed.mock.calls.filter(([jobs]) => jobs.some(job => job.id === jobId))).toHaveLength(1);
 	} else {
 		// A message never rides in the wait's result: it arrives as a user turn after it.
 		expect(result.details).toMatchObject({ interrupted: true });
