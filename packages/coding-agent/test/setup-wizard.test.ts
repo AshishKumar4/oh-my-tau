@@ -1,7 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, mock, vi } from "bun:test";
+import { afterEach, describe, expect, it, mock, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgSetupVersion, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -62,11 +61,6 @@ async function withScene<T>(
 }
 
 describe("setup wizard scene selection", () => {
-	// Tests run from a source checkout, which never updates itself; pin a self-updating install.
-	beforeEach(() => {
-		vi.spyOn(updateCli, "canSelfUpdate").mockResolvedValue(true);
-	});
-
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
@@ -97,14 +91,6 @@ describe("setup wizard scene selection", () => {
 		const gates = { setupWizardEnabled: false, skipEnv: "1", resuming: true, force: true };
 		expect(await mounted(CURRENT_SETUP_VERSION, { ...gates, isTTY: true })).toEqual([...ALL_SCENES]);
 		expect(await mounted(0, { ...gates, isTTY: false })).toEqual([]);
-	});
-
-	it("skips the auto-update question where omp cannot update itself (Tern, Nix, a source checkout)", async () => {
-		vi.spyOn(updateCli, "canSelfUpdate").mockResolvedValue(false);
-		const scenes = await mounted(0, { isTTY: true });
-		expect(scenes.map(scene => scene.id)).toEqual(
-			ALL_SCENES.map(scene => scene.id).filter(id => id !== "auto-update"),
-		);
 	});
 
 	it("drops the glyph scene once the terminal renders omp's bundled icons in-band", async () => {

@@ -19,7 +19,6 @@ import {
 	type SetupScene,
 	type ThemeLook,
 	themeScene,
-	updatesScene,
 } from "../../../src/ui/setup";
 import { corpusSuite, type Driver, type Mounted, settle } from "./harness";
 import { corpusModel, type FakeHostOptions, fakeHost, sceneContext } from "./host";
@@ -30,7 +29,7 @@ afterAll(() => setCurrentTheme(restoreTheme));
 
 interface SceneInputs {
 	readonly maxLines: number | null;
-	readonly host: { readonly composerShape: string; readonly autoUpdate: boolean };
+	readonly host: { readonly composerShape: string };
 }
 
 function mountScene(
@@ -40,7 +39,7 @@ function mountScene(
 	steps: (view: SceneView) => Mounted["steps"] = () => ({}),
 ): Mounted {
 	const inputs = corpusCase.inputs as SceneInputs;
-	const host = fakeHost({ composerShape: inputs.host.composerShape, autoUpdate: inputs.host.autoUpdate, ...options });
+	const host = fakeHost({ composerShape: inputs.host.composerShape, ...options });
 	const view = scene.mount(sceneContext(host, inputs.maxLines ?? undefined));
 	return {
 		view: () => view.body,
@@ -52,7 +51,6 @@ function mountScene(
 }
 
 corpusSuite({ dir: "setup/glyph", mount: (_name, corpusCase) => mountScene(glyphScene, corpusCase) });
-corpusSuite({ dir: "setup/updates", mount: (_name, corpusCase) => mountScene(updatesScene, corpusCase) });
 corpusSuite({ dir: "setup/composer", mount: (_name, corpusCase) => mountScene(composerScene, corpusCase) });
 
 /** Previews apply to the whole UI: the paint environment and the runtime theme the scene's texts read. */

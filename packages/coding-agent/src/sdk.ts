@@ -38,8 +38,24 @@ import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
+import { isAgentClient, resolveHarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
+import {
+	loadHarnessPrompt,
+	servedHarnessPrompt,
+	servedToolSearch,
+	type ToolSearchSurface,
+	type VendorTool,
+} from "./harness/capture";
+import {
+	defersUnderToolSearch,
+	ensureToolSearchTool,
+	listDeferredTools,
+	renderDeferredToolsAnnouncement,
+	TOOL_SEARCH_TOOL_NAME,
+} from "./tools/tool-search";
+import { effectiveHarnessProfile, harnessProfileCandidate } from "./harness/effective-profile";
+import { type HarnessSurface, harnessSurface } from "./harness/facades";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -253,10 +269,18 @@ import {
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
+	createForkJournalStateReader,
+	type ForkRequestSnapshot,
+	forkAnchorIsCurrent,
+	forkPrefixMessageCount,
+	fingerprintForkMessages,
+	recordForkRequestSnapshot,
+	resolveForkCredentialId,
+} from "./session/fork-context";
+import {
 	type CustomMessage,
 	convertToLlm,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
-	replaceLlmImagesWithText,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
@@ -296,6 +320,7 @@ import {
 	type SettingsGatedToolDelta,
 	type SystemPromptRebuilder,
 	standbyTools,
+	isEvalPreludeGuidance,
 } from "./session/session-tools";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import {
@@ -317,8 +342,10 @@ import {
 	buildSystemPrompt as buildSystemPromptInternal,
 	cfgSystemPromptInputs,
 	composeAppendPrompt,
+	discoverSystemPromptOverride,
 	loadProjectContextFiles as loadContextFilesInternal,
 	projectSystemPromptToolMetadata,
+	SYSTEM_PROMPT_PREP_TIMEOUT_MS,
 	withoutAgentsMd,
 } from "./system-prompt";
 import type { AgentDefinition } from "./task/types";
@@ -363,6 +390,7 @@ import {
 	HIDDEN_TOOLS,
 	isBuiltinTaskPlanned,
 	resolveBuiltinToolPlan,
+	SESSION_MANAGED_BUILTIN_TOOL_NAMES,
 	SETTINGS_GATED_BUILTIN_TOOL_NAMES,
 	type Tool,
 	type ToolSession,
@@ -370,6 +398,7 @@ import {
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
 import { supportsExternalThinking } from "./tools/think";
 import {
+	deferredToolPresentation,
 	isMountableAsToolCommand,
 	listToolCommands,
 	planToolCommandPromptDocs,
@@ -478,7 +507,6 @@ import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
 	cfgImagesNoAutoResize,
-	cfgImagesBlockImages,
 	cfgStartupQuiet,
 	cfgTuiReactions,
 	cfgTuiAutoGraph,
@@ -508,6 +536,7 @@ import {
 	cfgWorkspaceAdditionalDirectories,
 } from "./session/context-settings";
 import { cfgTaskBatch, cfgTaskCrossInstance, cfgTaskDisabledAgents, cfgTaskEager, ovnfsCommand } from "./task/settings";
+import { applyImagePolicy } from "./utils/image-policy";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
 
@@ -671,6 +700,12 @@ export interface CreateAgentSessionOptions {
 	inheritedNamedSecrets?: readonly NamedSecretEntry[];
 	/** Child key scope for reconstructing the same keyed tokens as the parent. */
 	inheritedSecretKeyDir?: string;
+	/**
+	 * Definitions this session's own spawns use ahead of discovery, matched by
+	 * name. A host pins a worker's contract (tools, prompt, output schema) so
+	 * project or user agent files cannot replace it. Not inherited by children.
+	 */
+	pinnedAgents?: readonly AgentDefinition[];
 
 	/** Auth storage for credentials. Default: discoverAuthStorage(agentDir) */
 	authStorage?: AuthStorage;
@@ -802,7 +837,13 @@ export interface CreateAgentSessionOptions {
 	planYolo?: PlanYolo;
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
-	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
+	systemPrompt?:
+		| string
+		| string[]
+		| ((
+				defaultPrompt: string[],
+				context?: { model: Model | undefined; toolRefs?: Readonly<Record<string, string>> },
+		  ) => string | string[]);
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
@@ -1002,6 +1043,8 @@ export interface CreateAgentSessionOptions {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether to include the yield tool by default */
 	requireYieldTool?: boolean;
+	/** Internal: a forked worker keeps independent planning tools (`todo`) despite the yield-tool session policy. */
+	conversationFork?: boolean;
 	/**
 	 * Whether this top-level session takes over, until disposed, the process-global state that
 	 * follows one settings instance: setting effects and capability provider toggles. Helper
@@ -1026,9 +1069,15 @@ export interface CreateAgentSessionOptions {
 	agentDisplayName?: string;
 	/**
 	 * Agent definition name used to evaluate rule `agents` scoping. Defaults to
-	 * "main" for a top-level session / "sub" for a subagent.
+	 * `agentDefinition.name`, else "main" for a top-level session / "sub" for a subagent.
 	 */
 	agentName?: string;
+	/**
+	 * The agent definition a subagent session runs under. Per-agent session
+	 * policy (e.g. Fusion's `sidekick: true`) reads from here; the top-level
+	 * session has none.
+	 */
+	agentDefinition?: AgentDefinition;
 	/** Optional shared agent registry for IRC routing. Default: AgentRegistry.global(). */
 	agentRegistry?: AgentRegistryApi;
 	/**
@@ -1072,6 +1121,13 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
+
+	/**
+	 * Provider-native request a forked child inherits for prompt-cache prefix
+	 * reuse. When absent, a `subagent_fork_request` journal marker seeded by the
+	 * executor supplies the same state for restarts and nested forks.
+	 */
+	forkRequest?: ForkRequestSnapshot;
 
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
@@ -1384,6 +1440,9 @@ export interface BuildSystemPromptOptions {
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	appendPrompt?: string;
+	model?: Model;
+	/** Session settings carrying `harness.mode`; omitted resolves the model's catalog profile. */
+	settings?: Settings;
 	inlineToolDescriptors?: boolean;
 	includeWorkspaceTree?: boolean;
 	/** Include the read-only security:// resource inventory entry. Default: false. */
@@ -1407,6 +1466,13 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 				options.inlineToolDescriptors ? { mode: "full" } : { mode: "compact", toolNames: toolNames ?? [] },
 			)
 		: undefined;
+	const promptModelOption = options.model;
+	const harnessProfile =
+		promptModelOption === undefined
+			? undefined
+			: options.settings === undefined
+				? resolveHarnessProfile(promptModelOption)
+				: effectiveHarnessProfile(options.settings, promptModelOption);
 	return await buildSystemPromptInternal({
 		cwd: options.cwd,
 		customPrompt: options.customPrompt,
@@ -1420,9 +1486,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		evalPreludes: options.evalPreludes,
 		toolNames,
 		tools: promptTools,
+		...(harnessProfile && { harnessProfile }),
 	});
 }
-
 // Internal Helpers
 
 function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
@@ -1454,9 +1520,6 @@ function isLegacyBuiltinToolDefinition(tool: CustomTool | ToolDefinition): boole
 const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
 /** Matches the truncation applied to per-server instructions inside `rebuildSystemPrompt`. */
 const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
-/** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
-const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
-
 let sshCleanupRegistered = false;
 
 async function cleanupSshResources(): Promise<void> {
@@ -1706,6 +1769,8 @@ const CAPTURE_ADVERTISED_KEYS = [
 	"deferrable",
 	"delegationGuidance",
 	"lenientArgValidation",
+	"namespace",
+	"persistAs",
 ] as const satisfies readonly (keyof AgentTool)[];
 
 /** `AgentTool` keys that run code or let a call reach an effect; a refused copy has none of them. */
@@ -1728,6 +1793,7 @@ const CAPTURE_DROPPED_KEYS = [
 	"approvalRestrictionPaths",
 	"renderCall",
 	"renderResult",
+	"toNativeArgs",
 ] as const satisfies readonly (keyof AgentTool)[];
 
 // A new `AgentTool` key must be sorted into one of the lists above before this compiles.
@@ -1829,7 +1895,9 @@ export function createAutoLearnCaptureRunner(
 		// One snapshot of the source turn before any await: the primary keeps running while a capture is built.
 		const source = options.sourceAgent.state;
 		const sourceModel = source.model;
-		if (!sourceModel) return;
+		// An agent client's capture would be a separate client conversation, paying a full
+		// uncached prompt every turn instead of sharing the primary's cache prefix.
+		if (!sourceModel || isAgentClient(sourceModel)) return;
 		const sourceSystemPrompt = [...source.systemPrompt];
 		const sourceThinkingLevel = source.thinkingLevel;
 		const sourceDisableReasoning = source.disableReasoning;
@@ -2314,6 +2382,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		await sessionManager.setAdditionalDirectories(merged);
 	}
 	const providerSessionId = options.providerSessionId ?? sessionManager.getSessionId();
+	// Two distinct concepts, kept strictly separate:
+	//
+	// 1. inherited origin — the journal-certified fork marker this session was
+	//    created on. `forkJournal` re-reads the active branch so a mid-session
+	//    reset_boundary kills the origin and a newer compaction/branch rewrite
+	//    withholds raw-prefix replay. `options.forkRequest` seeds the marker
+	//    exactly once at construction, only when the journal shows neither a
+	//    marker (even malformed — a marker occupies the origin slot) nor a
+	//    boundary — afterwards the journal is the only origin authority, so a
+	//    `/clear` or a stale caller option can never re-arm it.
+	// 2. produced request — this session's last completed provider request,
+	//    owner-bound at dispatch (agent object, agent.sessionId, journal session
+	//    id, branch-leaf anchor). Served ONLY to future `fork: "all"` spawns via
+	//    getForkRequestSnapshot; it never becomes this session's own codexFork,
+	//    so a root session can never self-fork.
+	const forkJournal = createForkJournalStateReader(sessionManager);
+	const initialForkState = forkJournal();
+	if (!initialForkState.hasMarker && !initialForkState.hasBoundary && options.forkRequest !== undefined) {
+		recordForkRequestSnapshot(sessionManager, options.forkRequest);
+	}
+	/** The origin this session was forked from — undefined for non-forked sessions, always. */
+	const inheritedForkOrigin: ForkRequestSnapshot | undefined = forkJournal().snapshot;
+	/** This session's latest completed provider request, for future children only. */
+	let producedForkRequest:
+		| {
+				snapshot: ForkRequestSnapshot;
+				agent: Agent;
+				agentSessionId: string | undefined;
+				journalSessionId: string;
+				anchorId: string | null;
+		  }
+		| undefined;
 	const taskPromptCacheKey = options.taskPromptCacheKey ?? sessionManager.getHeader()?.taskPromptCacheKey;
 	if (taskPromptCacheKey !== undefined) await sessionManager.setTaskPromptCacheKey(taskPromptCacheKey);
 	if (options.credentialSourceSessionId) {
@@ -2331,13 +2431,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	}
 	// From here on the session resolves every key through its pools; see
 	// SessionAccountPoolScope. A startup failure leaves no session to lift them.
+	// A nested agent without pools of its own still runs inside its parent's:
+	// it takes a scope of its own over the pools its inherited registry enforces.
 	const accountPoolScope = options.oauthAccountPools
 		? new SessionAccountPoolScope(modelRegistry.authStorage, options.oauthAccountPools, providerSessionId)
-		: undefined;
+		: SessionAccountPoolScope.inherited(modelRegistry, providerSessionId);
 	if (accountPoolScope) {
 		modelRegistry = accountPoolScope.registry(modelRegistry);
 		startupCleanup.defer(() => accountPoolScope.release());
 	}
+
 	const forkCacheShapeChanged =
 		options.model !== undefined ||
 		options.modelPattern !== undefined ||
@@ -2877,11 +2980,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			outputSchema: options.outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			requireYieldTool: options.requireYieldTool,
+			conversationFork: options.conversationFork,
 			get prewalkArmed() {
 				return prewalk !== undefined || deferredPrewalk !== undefined;
 			},
-			taskDepth: options.taskDepth ?? 0,
+			taskDepth,
 			tanFork: options.tanFork === true,
+			agentDefinition: options.agentDefinition,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
@@ -2889,13 +2994,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			assertEvalExecutionAllowed: () => session?.assertEvalExecutionAllowed(),
 			trackEvalExecution: (execution, abortController) =>
 				session ? session.trackEvalExecution(execution, abortController) : execution,
-			getSessionId: () => sessionManager.getSessionId?.() ?? null,
+			// Tools look credentials up under this id with the raw authStorage, so a
+			// pooled session restricts it as it hands it out (idempotent per id).
+			getSessionId: () => {
+				const id = sessionManager.getSessionId?.() ?? null;
+				if (id) accountPoolScope?.restrict(id);
+				return id;
+			},
 			getRootSessionId: () => options.rootSessionId,
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
 			getAgentSession: () => session,
+			// Newest request this session produced — the snapshot a future
+			// `fork: "all"` spawn inherits. Owner-verified per call: the agent
+			// object and both session ids must still match dispatch, and no
+			// reset_boundary may sit between the dispatch anchor and the branch
+			// leaf. Cloned so a queued spawn never observes later mutation.
+			getForkRequestSnapshot: () => {
+				const produced = producedForkRequest;
+				if (
+					produced === undefined ||
+					produced.agent !== agent ||
+					produced.agentSessionId !== agent.sessionId ||
+					produced.journalSessionId !== sessionManager.getSessionId() ||
+					!forkAnchorIsCurrent(sessionManager, produced.anchorId)
+				) {
+					return undefined;
+				}
+				return structuredClone(produced.snapshot);
+			},
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;
@@ -2906,7 +3035,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
 			getToolByName: name => session?.getToolByName(name),
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
+			getEvalBridgeToolNames: () => session?.getEvalBridgeToolNames() ?? [],
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
+			getCodeModeDirectToolNames: () => session?.getCodeModeDirectToolNames(),
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
 			// onto a caller-supplied registry would report a cancel while releasing an
@@ -2914,6 +3045,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// dispose + unregister on the session's own registry.
 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
 			getSessionSpawns: () => options.spawns ?? "*",
+			pinnedAgents: options.pinnedAgents,
 			getSessionAgents: () => session?.getSessionAgents() ?? [],
 			getNamedSecrets: () => (secrets.enabled ? (secrets.obfuscator?.getNamedSecrets() ?? []) : []),
 			secretKeyDir,
@@ -2966,6 +3098,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				});
 			},
 			getTodoPhases: () => session.getTodoPhases(),
+			getPromptCacheStatus: () => session?.getPromptCacheStatus(),
+			deliverMonitorEvent: event => session?.deliverMonitorEvent(event),
 			setTodoPhases: phases => session.setTodoPhases(phases),
 			commitTodoPhases: phases => session.commitTodoPhases(phases),
 			applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
@@ -3084,6 +3218,57 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// SessionTools owns the advertised snapshot; before it exists the base
 		// prompt is built from, and therefore advertises, the live set.
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
+		// What the effective harness profile presents over a set of enabled
+		// tools: the computation SessionTools presents with, so the initial
+		// prompt, the tool predicates and `toolRefs` see the surface the wire
+		// carries before the session exists.
+		/** The served capture's declaration for a wire name, under the active model's effective profile. */
+		const servedVendorTool = (wireName: string): VendorTool | undefined => {
+			const promptModel = toolSession.getActiveModel?.();
+			const profile = promptModel ? effectiveHarnessProfile(settings, promptModel) : undefined;
+			return servedHarnessPrompt(promptModel, profile ?? null)?.tools[wireName];
+		};
+		/** Whether the active model's capture defers tools behind ToolSearch. */
+		const servedToolSearchSurface = (): ToolSearchSurface | undefined => {
+			const promptModel = toolSession.getActiveModel?.();
+			return servedToolSearch(promptModel, promptModel ? effectiveHarnessProfile(settings, promptModel) : undefined);
+		};
+		const harnessPromptSurface = (names: readonly string[]): HarnessSurface => {
+			const promptModel = toolSession.getActiveModel?.();
+			const profile = promptModel ? effectiveHarnessProfile(settings, promptModel) : undefined;
+			const host = {
+				settings,
+				session: toolSession,
+				vendorTool: servedVendorTool,
+			};
+			return harnessSurface(profile, names, host, name => toolRegistry.has(name));
+		};
+		/**
+		 * Loads the capture the prompt build will serve before the surface is read.
+		 * Whether TaskOutput mounts, and so the name `wait` is reached by, depends
+		 * on it: read before the build loads it, the first prompt would name `wait`
+		 * while the tools presented afterwards offer TaskOutput, and the next
+		 * rebuild would rewrite the cached prompt. Memoized per profile and
+		 * model; skipped exactly when the build serves no capture (a caller-owned or
+		 * discovered SYSTEM.md prompt) and bounded like the build's own load.
+		 */
+		const loadServedHarnessPrompt = async (cwd: string): Promise<void> => {
+			const promptModel = toolSession.getActiveModel?.();
+			// The candidate, not the effective profile: `auto` serves a capture-gated
+			// profile only once this load has found its capture.
+			const profile = promptModel ? harnessProfileCandidate(settings, promptModel) : undefined;
+			if (!promptModel || profile === undefined || servedHarnessPrompt(promptModel, profile)) return;
+			if (options.customSystemPrompt !== undefined || options.systemPromptTemplate !== undefined) return;
+			if ((await discoverSystemPromptOverride(cwd)) !== undefined) return;
+			const deadline = Promise.withResolvers<null>();
+			const timer = setTimeout(() => deadline.resolve(null), SYSTEM_PROMPT_PREP_TIMEOUT_MS);
+			try {
+				await Promise.race([loadHarnessPrompt(profile, promptModel.id).catch(() => null), deadline.promise]);
+			} finally {
+				clearTimeout(timer);
+			}
+		};
+		toolSession.getToolRefs = () => session?.getToolRefs() ?? harnessPromptSurface([...activeToolNames]).toolRefs;
 
 		// Wire process-wide internal URL singletons owned by their real classes.
 		// Top-level sessions install the active snapshots; subagents inherit them.
@@ -4628,8 +4813,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolNames,
 			tools,
 			toolCommands,
+			rebuildOptions,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
+			// The prompt's `toolRefs` name what the wire carries — with the served
+			// capture loaded first, so this prompt is the one later rebuilds reproduce.
+			await loadServedHarnessPrompt(promptCwd);
+			const surface = harnessPromptSurface(toolNames);
 			let activeRepoContext = initialActiveRepoContext;
 			// Re-discover rules and context files from disk on every session-scoped
 			// rebuild. The rule buckets are otherwise frozen at
@@ -4744,13 +4934,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// List each mounted MCP tool once. A routed tool that the command catalog
 			// would list carries its catalog summary on the route line and gets no
 			// catalog line; a tool the route bound omits keeps its catalog line.
-			const toolCommandPromptDocs = toolCommands
-				? planToolCommandPromptDocs(
-						toolCommands,
-						cfgToolsCommandDocs.get(settings),
-						cfgToolsCommandInline.get(settings),
-					)
-				: undefined;
+			const toolSearch = toolCommands ? servedToolSearchSurface() : undefined;
+			const toolCommandPromptDocs =
+				toolCommands && toolSearch === undefined
+					? planToolCommandPromptDocs(
+							toolCommands,
+							cfgToolsCommandDocs.get(settings),
+							cfgToolsCommandInline.get(settings),
+						)
+					: undefined;
 			const projection = projectMountedMCPToolCommandGuidance(
 				collectMountedMCPToolRoutes(toolCommands ? listToolCommands(toolCommands) : []),
 			);
@@ -4789,7 +4981,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
-			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
+			const promptModel = agent?.state.model ?? model;
+			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), promptModel) === undefined;
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(settings);
 			if (includeWorkspaceTree && !options.workspaceTree) {
 				const treeRoot = path.resolve(promptCwd);
@@ -4838,10 +5031,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
 				noContextFiles: options.noContextFiles,
 				excludeAgentsMd,
-				mountedCommands: toolCommands ? toolCommandEntries(toolCommands) : [],
+				mountedCommands: toolCommands && toolSearch === undefined ? toolCommandEntries(toolCommands) : [],
 				toolCommandDocs: toolCommandPromptDocs
 					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
 					: "",
+				toolSearch:
+					toolCommands && toolSearch && toolCommands.mountedNames.size > 0
+						? {
+								announcement: renderDeferredToolsAnnouncement(
+									toolSearch,
+									listDeferredTools(toolCommands, servedVendorTool),
+								),
+								names: [...toolCommands.mountedNames],
+							}
+						: undefined,
 				resolvedCustomPrompt: options.customSystemPrompt,
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
@@ -4850,6 +5053,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				contextFiles,
 				tools: promptTools,
 				toolNames,
+				directToolNames: rebuildOptions?.directToolNames,
 				rules: rulebookRules,
 				alwaysApplyRules,
 				resolvedAppendSystemPrompt: appendPrompt,
@@ -4891,12 +5095,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				reactions: agentKind === "main" && options.hasUI === true && cfgTuiReactions.get(settings),
 				encourageEdits: cfgEncourageEdits.get(settings),
 				activeRepoContext,
+				...(promptModel && {
+					harnessProfile: effectiveHarnessProfile(settings, promptModel),
+					clientOwnsPrompt: isAgentClient(promptModel),
+				}),
+				harnessToolRefs: surface.toolRefs,
 			});
-
+			// `systemPrompt` may now also be a literal string or template, which the
+			// builder already resolved — only a function needs applying here.
 			if (typeof options.systemPrompt !== "function") {
 				return defaultPrompt;
 			}
-			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt, {
+				model: promptModel,
+				toolRefs: surface.toolRefs,
+			});
 			return {
 				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
 				// The viewer attributes only default blocks the callback left unchanged.
@@ -5031,22 +5244,41 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// when `bash` starts enabled and a tool that can run them is still there.
 		const commandTransportActive =
 			toolSession.toolCommands !== undefined && commandHostAvailable() && initialToolNames.includes("bash");
+		// The initial predicates read the surface too, and the capture decides
+		// whether deferred tools are tool commands or ToolSearch's: load it first.
+		await loadServedHarnessPrompt(sessionManager.getCwd());
+		// Under tool search the provider carries deferred tools itself; no transport is needed.
+		// A client that owns the prompt gets every tool directly.
+		const toolSearch = toolSession.toolCommands ? servedToolSearchSurface() : undefined;
+		const presentsDirectly =
+			deferredToolPresentation(toolSession.getActiveModel?.(), toolSearch !== undefined) === "direct";
 		if (toolSession.toolCommands) {
 			const topLevelToolNames: string[] = [];
 			const mountedNames: string[] = [];
 			for (const name of initialToolNames) {
 				const tool = toolRegistry.get(name);
 				const explicitlyRequested = presentationPinnedToolNames?.has(name) === true;
-				if (tool && commandTransportActive && !explicitlyRequested && isMountableAsToolCommand(tool))
-					mountedNames.push(name);
+				const defers =
+					!presentsDirectly &&
+					tool !== undefined &&
+					!explicitlyRequested &&
+					(toolSearch
+						? defersUnderToolSearch(tool, toolSearch)
+						: commandTransportActive && isMountableAsToolCommand(tool));
+				if (defers) mountedNames.push(name);
 				else topLevelToolNames.push(name);
 			}
 			toolSession.toolCommands.mountedNames.clear();
 			for (const name of mountedNames) toolSession.toolCommands.mountedNames.add(name);
 			initialToolNames = topLevelToolNames;
+			if (toolSearch && mountedNames.length > 0) {
+				ensureToolSearchTool(toolRegistry, toolSession.toolCommands, servedVendorTool);
+				initialToolNames.push(TOOL_SEARCH_TOOL_NAME);
+			}
 		}
-		// Without the command transport, the special tools present top-level.
-		if (!commandTransportActive) {
+		// Without the command transport (or under tool search, which runs none, or when every tool presents
+		// directly), the special tools present top-level.
+		if (!commandTransportActive || toolSearch !== undefined || presentsDirectly) {
 			const topLevelTools = initialToolNames.flatMap(name => {
 				const tool = toolRegistry.get(name);
 				return tool ? [tool] : [];
@@ -5058,7 +5290,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 		}
-
 		setSessionActiveToolNames(initialToolNames);
 		const { systemPrompt, sources: systemPromptSources } = await logger.time(
 			"buildSystemPrompt",
@@ -5081,32 +5312,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
-		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const converted = convertToLlm(messages, reader, secrets.obfuscator);
-			if (cfgImagesBlockImages.get(settings)) {
-				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
-			}
-			const activeModel = agent?.state.model ?? model;
-			// Leave images in place when `images.describeForTextModels` will replace them in
-			// `transformProviderContext`. Stripping first leaves only the omitted placeholder,
-			// so this turn (and later ones) never see the vision description.
-			if (
-				activeModel &&
-				!sendsImageInputOnWire(activeModel) &&
-				!shouldDescribeImagesForTextModel(activeModel, settings)
-			) {
-				return replaceLlmImagesWithText(
-					converted,
-					"[image omitted: the active model does not support image input]",
-				);
-			}
-			return converted;
-		};
-
-		// Final convertToLlm: live provider replay drops API-level refusal errors,
-		// then applies secret obfuscation to the remaining outbound context.
 		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages, reader));
+			const activeModel = agent?.state.model ?? model;
+			// Agent clients already omit host eval guidance from their base prompt.
+			// Apply that policy to injected notices and saved history before flattening their types.
+			const modelMessages =
+				activeModel && isAgentClient(activeModel)
+					? messages.filter(message => !isEvalPreludeGuidance(message))
+					: messages;
+			// One image policy for every route (see `utils/image-policy`); live replay also drops API-level refusals.
+			// Images `images.describeForTextModels` will describe stay for `transformProviderContext`: stripping
+			// them first leaves only the omitted placeholder, so no turn would see the description.
+			const converted = applyImagePolicy(
+				filterProviderReplayMessages(convertToLlm(modelMessages, reader, secrets.obfuscator)),
+				settings,
+				shouldDescribeImagesForTextModel(activeModel, settings) ? undefined : activeModel,
+			);
 			const obfuscator = secrets.obfuscator;
 			if (!obfuscator?.hasSecrets()) return converted;
 			return obfuscateMessages(obfuscator, converted);
@@ -5440,6 +5661,35 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						});
 					}
 				}
+				// Owner identity for the produced-snapshot contract: captured at
+				// dispatch (agent object, live agent.sessionId, journal id, branch
+				// leaf, context fingerprints) so a callback from a superseded session
+				// or a mutated context can never be relabeled as current.
+				const dispatchAgent = agent;
+				const dispatchAgentSessionId = agent.sessionId;
+				const dispatchJournalId = sessionManager.getSessionId();
+				const dispatchAnchorId = sessionManager.getLeafId();
+				// Fingerprinting is Codex-only bookkeeping: every other provider
+				// skips the stable-JSON hashing over the whole context.
+				const dispatchFingerprints =
+					streamModel.api === "openai-codex-responses" ? fingerprintForkMessages(context.messages ?? []) : [];
+				// The inherited origin comes ONLY from the journal marker: a plain
+				// session never sets codexFork, and a forked child keeps using the
+				// journal origin even after its own produced request exists — the
+				// produced snapshot is reserved for future children.
+				const forkState = forkJournal();
+				const origin = forkState.snapshot;
+				const prefixCount =
+					origin !== undefined && forkState.replayable && context.messages !== undefined
+						? forkPrefixMessageCount(origin, context.messages)
+						: undefined;
+				const codexFork =
+					origin !== undefined
+						? {
+								source: origin.request,
+								...(prefixCount !== undefined ? { messageCount: prefixCount } : {}),
+							}
+						: undefined;
 				const externalThinking =
 					cfgExternalThinking.get(settings) &&
 					agent.state.tools.some(tool => tool.name === "think") &&
@@ -5459,6 +5709,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+					...(codexFork !== undefined ? { codexFork } : {}),
+					onCodexRequestSnapshot: snapshot => {
+						// A late response from a previous session/agent must not be
+						// relabeled as the current session's produced request.
+						if (
+							dispatchAgent !== agent ||
+							dispatchAgentSessionId !== agent.sessionId ||
+							dispatchJournalId !== sessionManager.getSessionId()
+						) {
+							return;
+						}
+						// Store our own clone BEFORE the caller's callback runs — a
+						// mutating observer must not corrupt the produced request.
+						const credentialId =
+							resolveForkCredentialId(authStorage, snapshot, dispatchAgentSessionId) ?? undefined;
+						producedForkRequest = {
+							snapshot: {
+								request: structuredClone(snapshot),
+								messageFingerprints: dispatchFingerprints,
+								...(credentialId !== undefined ? { credentialId } : {}),
+							},
+							agent: dispatchAgent,
+							agentSessionId: dispatchAgentSessionId,
+							journalSessionId: dispatchJournalId,
+							anchorId: dispatchAnchorId,
+						};
+						streamOptions?.onCodexRequestSnapshot?.(snapshot);
+					},
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
 						return onPayload?.(payload, payloadModel, signal);
@@ -5526,6 +5804,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Per request against the model actually requested, so `tools.format`
 			// changes and model switches reach the next provider call.
 			dialectResolver: dialectModel => resolveDialect(cfgToolsFormat.get(settings), dialectModel),
+			harnessProfileResolver: profileModel => effectiveHarnessProfile(settings, profileModel) ?? null,
 			abortOnFabricatedToolResult: cfgToolsAbortOnFabricatedResult.get(settings),
 			speculativeToolExecution,
 			getToolChoice: () => session?.nextToolChoiceDirective(),
@@ -5600,6 +5879,42 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
+		// Fresh-fork credential affinity: a child created via options.forkRequest
+		// may reuse the parent's account so the provider's source-account check
+		// passes on the first request. Construction-time only, and only while
+		// the child has no credential choice of its own — a journal pin or an
+		// already-active session-sticky account (e.g. a revived child that was
+		// re-pinned before) must never be clobbered by the parent's credential.
+		// The pin is the parent's automatic affinity as of now, not a user pin,
+		// so the provider's warm window still decides when the child re-ranks.
+		// A held or unidentifiable account just declines; the request falls back
+		// to whatever key the session resolves.
+		const forkPinProvider = inheritedForkOrigin?.request.provider;
+		if (
+			options.forkRequest !== undefined &&
+			inheritedForkOrigin !== undefined &&
+			forkPinProvider !== undefined &&
+			model !== undefined &&
+			model.provider === forkPinProvider &&
+			!sessionManager.getCredentialPins().has(forkPinProvider) &&
+			!authStorage.oauth.accounts(forkPinProvider, providerSessionId).some(account => account.active)
+		) {
+			try {
+				const credentialId =
+					inheritedForkOrigin.credentialId ??
+					resolveForkCredentialId(authStorage, inheritedForkOrigin.request, providerSessionId);
+				if (credentialId !== undefined) {
+					authStorage.sessions.pin(inheritedForkOrigin.request.provider, providerSessionId, credentialId, {
+						restoredAtMs: Date.now(),
+					});
+				}
+			} catch (err) {
+				logger.warn("fork credential pinning failed", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+
 		// Advisors share this session's extension runner (for the approval gate
 		// below), so their tool calls must name the advisor as `ctx.agent`; the
 		// runner's own identity would report them as this session's agent.
@@ -5645,7 +5960,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisor: true,
 			getSessionId: () => {
 				const id = sessionManager.getSessionId?.();
-				return id ? `${id}-advisor` : null;
+				if (!id) return null;
+				const advisorId = `${id}-advisor`;
+				accountPoolScope?.restrict(advisorId);
+				return advisorId;
 			},
 			// Its spawns join the subagent tree of the session it advises, not one named by its own session id.
 			getRootSessionId: () => spawnRootSessionId(toolSession),
@@ -5843,6 +6161,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionRunner,
 			getEvalPreludes,
 			evalToolSession: toolSession,
+			eventBus,
+			subagentEventBus,
 			customCommands: customCommandsResult.commands,
 			skills,
 			mcpNamespaces,
@@ -5864,7 +6184,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			allowRestrictedExtensionTools,
 			memoryEnabled: !restrictToolNames,
 			memoryAgentDir: agentDir,
-			memoryTaskDepth: taskDepth,
 			createMemoryTools: restrictToolNames
 				? undefined
 				: async () => {
@@ -5874,6 +6193,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						return tools.filter((tool): tool is AgentTool => tool !== null);
 					},
 			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
+			createSidekickTool: restrictToolNames
+				? undefined
+				: async () => (await BUILTIN_TOOLS.sidekick(toolSession)) ?? null,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
 					? () => {
@@ -5894,6 +6216,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			loadHarnessPrompt: () => loadServedHarnessPrompt(sessionManager.getCwd()),
 			systemPromptSources,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
@@ -5924,6 +6247,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			secrets,
 			agentId: resolvedAgentId,
 			agentKind,
+			taskDepth,
+			agentDefinition: options.agentDefinition,
 			agentRegistry,
 			providerSessionId: options.providerSessionId,
 			accountPoolScope,
@@ -6480,6 +6805,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `.api` equality doesn't narrow the generic; the guard makes this cast sound.
 			const codexModel = prewarmModel as Model<"openai-codex-responses">;
 			if (isOpenAICodexWebSocketPreferred(codexModel, { preferWebsockets: session.preferWebsockets })) {
+				const prewarmOwner = session.sessionId;
+				const prewarmTranscript = sessionManager.getSessionId();
 				void (async () => {
 					try {
 						// Resolve as the first request will, tier included, so the
@@ -6494,15 +6821,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								serviceTier,
 							),
 						);
-						if (!codexPrewarmApiKey) return;
+						if (
+							!codexPrewarmApiKey ||
+							session.isDisposed ||
+							session.isSessionTransitioning ||
+							session.sessionId !== prewarmOwner ||
+							sessionManager.getSessionId() !== prewarmTranscript
+						)
+							return;
 						// Load the transport only for an actual Codex prewarm, not unrelated session setup.
 						const { prewarmOpenAICodexResponses } =
 							await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
+						// A forked child must warm the socket under the shared root
+						// lineage — WS headers are fixed at handshake, so an unwarmed-
+						// fork connection can never be reused by the real request.
+						const prewarmForkSource = forkJournal().snapshot?.request;
 						await logger.time("prewarmOpenAICodexResponses", prewarmOpenAICodexResponses, codexModel, {
 							apiKey: codexPrewarmApiKey,
 							sessionId: providerSessionId,
 							preferWebsockets: session.preferWebsockets,
 							providerSessionState: session.providerSessionState,
+							...(prewarmForkSource !== undefined ? { codexFork: { source: prewarmForkSource } } : {}),
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
 							serviceTier,
 						});
@@ -6871,6 +7210,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (startDeferredMCPDiscovery) {
 			const startDiscovery = startDeferredMCPDiscovery.bind(undefined, session);
 			session.setPendingMCPDiscovery(options.deferInteractiveStartupWork ? startDiscovery : startDiscovery());
+		}
+
+		// Route the initial tool surface through the Code Mode-aware path when the
+		// session starts directly on a Codex Code Mode model (`codeMode` `on`, or
+		// `auto` matching the model's `code_mode_only` flag): the Agent above was
+		// handed the unrestricted `initialTools`, so without this the first and all
+		// subsequent turns would expose the full direct tool surface until an
+		// unrelated model/setting/tool-selection change reconciled.
+		try {
+			await session.initializeCodeMode();
+		} catch (error) {
+			logger.warn("Code Mode initialization at session startup failed", { error: String(error) });
 		}
 
 		startupCleanup.move();

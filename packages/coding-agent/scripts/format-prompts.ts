@@ -4,6 +4,13 @@ import { Glob } from "bun";
 
 const SOURCE_DIR = `${import.meta.dir}/../src`;
 
+/**
+ * Vendor texts the harness profiles serve byte-exact (Claude Code and Codex tool
+ * descriptions, codex-rs's `exec` template), relative to a `prompts/` directory. Formatting
+ * would rewrite the vendor's bytes (`...` to `…`, compacted tables).
+ */
+const VERBATIM_PROMPTS = [new Glob("tools/harness/**"), new Glob("tools/eval-codex-exec.md")];
+
 const PROMPT_FORMAT_OPTIONS = {
 	renderPhase: "pre-render",
 	replaceAsciiSymbols: true,
@@ -16,6 +23,8 @@ async function main() {
 	const check = process.argv.includes("--check");
 
 	for await (const fullPath of glob.scan({ cwd: SOURCE_DIR, absolute: true })) {
+		const promptPath = fullPath.slice(fullPath.indexOf("/prompts/") + "/prompts/".length);
+		if (VERBATIM_PROMPTS.some(verbatim => verbatim.match(promptPath))) continue;
 		const original = await Bun.file(fullPath).text();
 		const formatted = prompt.format(original, PROMPT_FORMAT_OPTIONS);
 

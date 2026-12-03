@@ -1,7 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type ResolvedApiKey } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
 import { $which, type FetchImpl, formatBytes, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
@@ -84,7 +84,7 @@ export interface ImagesCliDependencies {
 	readonly openAuthStorage: () => Promise<AuthStorage>;
 	readonly createProviderFileClient: (
 		provider: ProviderFileProvider,
-		credential: string,
+		credential: ResolvedApiKey,
 		fetchImpl: FetchImpl,
 	) => ProviderFileClient | null;
 	readonly queryStatus: typeof queryBlobBrokerStatus;
@@ -226,14 +226,18 @@ const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
 		return storage;
 	},
 	createProviderFileClient: (provider, credential, fetchImpl) => {
-		const create =
-			provider === "openai"
-				? createOpenAIFileClient
-				: provider === "anthropic"
-					? createAnthropicFileClient
-					: createGeminiProviderFileClient;
 		for (const model of getBundledModels(provider)) {
-			const client = create(model, credential, fetchImpl);
+			const client =
+				provider === "openai"
+					? createOpenAIFileClient(model, credential.apiKey, fetchImpl)
+					: provider === "anthropic"
+						? createAnthropicFileClient(
+								model,
+								credential.apiKey,
+								fetchImpl,
+								credential.credentialScope?.workspaceId,
+							)
+						: createGeminiProviderFileClient(model, credential.apiKey, fetchImpl);
 			if (client) return client;
 		}
 		return null;
@@ -480,7 +484,11 @@ async function collectProbe({ projectDir, config, deps, flags }: ImagesContext):
 	};
 }
 
-async function credentialForEntry(storage: AuthStorage, entry: ProviderFileCacheEntry): Promise<string | undefined> {
+/** The stored credential that uploaded `entry`, with the request scope its requests carry (a key's workspace). */
+async function credentialForEntry(
+	storage: AuthStorage,
+	entry: ProviderFileCacheEntry,
+): Promise<ResolvedApiKey | undefined> {
 	const values = storage.credentials
 		.list(entry.provider)
 		.flatMap(({ credential }) =>
@@ -492,7 +500,10 @@ async function credentialForEntry(storage: AuthStorage, entry: ProviderFileCache
 	} catch {
 		// A failed refresh is reported as skipped authentication, never with credential detail.
 	}
-	return values.find(value => hashProviderFileCredential(value) === entry.credentialHash);
+	const apiKey = values.find(value => hashProviderFileCredential(value) === entry.credentialHash);
+	return apiKey === undefined
+		? undefined
+		: { apiKey, credentialScope: storage.keys.requestScope(entry.provider, apiKey) };
 }
 
 async function purgeProviderFiles(
@@ -525,7 +536,7 @@ async function purgeProviderFiles(
 			}
 			try {
 				await client.delete(entry.handle);
-				cache.delete(entry.provider, credential, entry.contentHash);
+				cache.delete(entry.provider, credential.apiKey, entry.contentHash);
 				result.deleted++;
 			} catch (error) {
 				result.errors.push(`${entry.provider}: ${safeDetail(error)}`);

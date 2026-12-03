@@ -8,6 +8,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample, TSchema } from "@oh-my-pi/pi-ai";
 import { renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import type { DelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
+import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
 import {
 	$env,
 	getAgentDir,
@@ -28,10 +29,14 @@ import { expandAtImports } from "./discovery/at-imports";
 import type { EvalPreludeDefinition } from "./eval/preludes";
 import { renderSkillDescriptions } from "./extensibility/skill-descriptions";
 import { isSkillListed, loadSkills, type Skill } from "./extensibility/skills";
+import { buildFusionPromptData, SIDEKICK_TOOL_NAME } from "./fusion/config";
+import { type HarnessPrompt, loadHarnessPrompt } from "./harness/capture";
+import { harnessRefsFollowSurface } from "./harness/manifest";
 import { InternalUrlRouter } from "./internal-urls/router";
 import type { SchemeHost } from "./internal-urls/types";
 import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" with { type: "text" };
 import customSystemPromptTemplate from "./prompts/system/custom-system-prompt.md" with { type: "text" };
+import fusionLeadTemplate from "./prompts/system/fusion-lead.md" with { type: "text" };
 import defaultPersonality from "./prompts/system/personalities/default.md" with { type: "text" };
 import friendlyPersonality from "./prompts/system/personalities/friendly.md" with { type: "text" };
 import pragmaticPersonality from "./prompts/system/personalities/pragmatic.md" with { type: "text" };
@@ -246,7 +251,7 @@ function renderActiveRepoContextPrompt(activeRepoContext: ActiveRepoContext | nu
 		.trim();
 }
 
-const SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000;
+export const SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000;
 /** Workstation facts the model needs to pick commands and paths: platform/release and CPU architecture. */
 function getEnvironmentInfo(): Array<{ label: string; value: string }> {
 	return [
@@ -539,6 +544,13 @@ export interface BuildSystemPromptOptions {
 	tools?: Map<string, SystemPromptToolMetadata>;
 	/** Tool names to include in prompt. */
 	toolNames?: string[];
+	/**
+	 * Names actually exposed as provider-callable tools. Defaults to `toolNames`.
+	 * Code Mode passes its direct keep-set so the rendered tool inventory matches
+	 * the wire surface while capability and safety gates still see every
+	 * bridge-reachable tool in `toolNames`.
+	 */
+	directToolNames?: readonly string[];
 	/** Text to append to system prompt. */
 	appendSystemPrompt?: string;
 	/** Already-loaded append prompt text; bypasses path resolution. */
@@ -639,10 +651,27 @@ export interface BuildSystemPromptOptions {
 	mountedCommands?: Array<{ name: string; summary: string; dynamic?: boolean }>;
 	/** Inlined `--help` sections and the one-line catalog for mounted commands. */
 	toolCommandDocs?: string;
+	/** Deferred tools under a tool-search harness, in place of tool commands: the client's announcement naming them, and their omp names. */
+	toolSearch?: { readonly announcement: string; readonly names: readonly string[] };
 	/** Whether Auto-QA grievance reporting is enabled; renders the `report_issue` note. */
 	autoQaEnabled?: boolean;
 	/** ovnfs command when its binary is found (`ovnfsCommand`); renders the separate-checkout guidance. */
 	ovnfs?: string;
+	harnessProfile?: HarnessProfile;
+	/**
+	 * Whether the model's client builds the system prompt itself (see
+	 * `isAgentClient`). The render then carries only the footer:
+	 * user customization, skills, rules, and project context, never omp's
+	 * operating directives or eval prelude guidance.
+	 */
+	clientOwnsPrompt?: boolean;
+	/**
+	 * `toolRefs` of the surface the harness profile presents (see
+	 * `harnessSurface`): wire names of the reachable tools and the mounted
+	 * facades. Under `claude-code` they override the tool-name refs, so the
+	 * footer names Skill, TaskOutput-for-`wait` and the like only while mounted.
+	 */
+	harnessToolRefs?: Readonly<Record<string, string>>;
 	/**
 	 * Whether this prompt is for a subagent session. Replaces the Verify workflow with a hand-off:
 	 * the main agent verifies once after all subagents land, so parallel children don't storm the CPU.
@@ -730,6 +759,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		nativeTools = true,
 		skillsSettings,
 		toolNames: providedToolNames,
+		directToolNames,
 		cwd,
 		additionalWorkspaceRoots = [],
 		contextFiles: providedContextFiles,
@@ -769,10 +799,14 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		encourageEdits = true,
 		mountedCommands = [],
 		toolCommandDocs = "",
+		toolSearch,
 		autoQaEnabled = false,
 		ovnfs,
 		subagent = false,
 		activeRepoContext: providedActiveRepoContext,
+		harnessProfile,
+		clientOwnsPrompt = false,
+		harnessToolRefs,
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
@@ -883,6 +917,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const systemPromptCustomizationPromise: Promise<string | null> = callerControlsCustomPrompt
 		? Promise.resolve(null)
 		: logger.time("loadSystemPromptFiles", loadSystemPromptFiles, { cwd: resolvedCwd });
+	const harnessPromptPromise: Promise<HarnessPrompt | null> =
+		harnessProfile === undefined || callerControlsCustomPrompt || clientOwnsPrompt
+			? Promise.resolve(null)
+			: logger.time("loadHarnessPrompt", loadHarnessPrompt, harnessProfile, model);
 	const contextFilesPromise = (async () => {
 		const primary = providedContextFiles
 			? providedContextFiles
@@ -948,6 +986,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		workspaceTree,
 		activeRepoContext,
 		personalityBlock,
+		harnessPrompt,
 	] = await Promise.all([
 		withDeadline(
 			"customPrompt",
@@ -971,6 +1010,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		withDeadline("buildWorkspaceTree", workspaceTreePromise, prepDefaults.workspaceTree),
 		withDeadline("resolveActiveRepoContext", activeRepoContextPromise, prepDefaults.activeRepoContext),
 		withDeadline("loadPersonalityOverride", personalityPromise, bundledPersonality),
+		withDeadline("loadHarnessPrompt", harnessPromptPromise, null),
 	]);
 	clearTimeout(deadlineTimer);
 	const agentsMdFiles = noContextFiles
@@ -1023,14 +1063,28 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	for (const mounted of mountedCommands) {
 		if (!toolPromptNames.has(mounted.name)) toolPromptNames.set(mounted.name, mounted.name);
 	}
-	const toolRefs = Object.fromEntries(toolPromptNames.entries());
+	const toolRefs: Record<string, string> = Object.fromEntries(toolPromptNames.entries());
+	// Under Claude Code and Gemini CLI the presented surface names the tools:
+	// renamed built-ins and the facades that mounted (Skill, SendMessage,
+	// TaskOutput for `wait`; list_directory, web_fetch).
+	if (harnessRefsFollowSurface(harnessProfile) && harnessToolRefs) Object.assign(toolRefs, harnessToolRefs);
+	// The sidekick tool mounts only for a Fusion lead, so its presence IS the
+	// Fusion signal: the lead section renders with the same presented names the
+	// rest of the prompt uses.
+	const fusion = toolPromptNames.has(SIDEKICK_TOOL_NAME)
+		? buildFusionPromptData({ profile: harnessProfile, toolRefs })
+		: undefined;
 	const mountedCommandNames = new Set(mountedCommands.map(mounted => mounted.name));
 	// A direct custom tool can share a name with a mounted tool command.
 	// Presence in both toolNames and tools proves it still has a top-level definition.
+	// Bridge-only Code Mode tools stay out of the callable inventory: the eval
+	// description documents their `tool.*` access path instead.
+	const directSet = directToolNames === undefined ? undefined : new Set(directToolNames);
+	const directInventoryNames = directSet === undefined ? toolNames : toolNames.filter(name => directSet.has(name));
 	const inventoryToolNames =
 		mountedCommandNames.size === 0
-			? toolNames
-			: toolNames.filter(name => tools?.has(name) || !mountedCommandNames.has(name));
+			? directInventoryNames
+			: directInventoryNames.filter(name => tools?.has(name) || !mountedCommandNames.has(name));
 	const toolInfo = inventoryToolNames.map(name => ({
 		name: toolPromptNames.get(name) ?? name,
 		internalName: name,
@@ -1077,15 +1131,27 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],
 	);
 
+	// The bundled pi prompt carries a `{{cwd}}` placeholder — the one
+	// per-environment scalar its vendor prompt injects — while recorded
+	// captures arrive fully materialized. Render only when the placeholder is
+	// literally present so capture text passes through byte-identical.
+	const harnessPromptText =
+		harnessPrompt?.text === undefined
+			? undefined
+			: harnessPrompt.text.includes("{{cwd}}")
+				? prompt.render(harnessPrompt.text, { cwd: promptCwd })
+				: harnessPrompt.text;
 	const effectiveSystemPromptCustomization = dedupePromptSource(systemPromptCustomization, [
 		resolvedCustomPrompt,
 		resolvedAppendPrompt,
+		harnessPromptText,
 	]);
 	const contextPromptSources = contextFiles.map(file => file.content);
 	const promptSources = [
 		effectiveSystemPromptCustomization,
 		resolvedCustomPrompt,
 		resolvedAppendPrompt,
+		harnessPromptText,
 		...contextPromptSources,
 	];
 	const injectedAlwaysApplyRules = dedupeAlwaysApplyRules(alwaysApplyRules, promptSources);
@@ -1110,13 +1176,17 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			path: skill.filePath,
 		})),
 	];
-	const selectedTemplate = resolvedCustomPrompt
+	// A served vendor prompt, or one the client builds itself, renders the
+	// footer-only template too: the same branch as a literal custom prompt.
+	const footerOnly = harnessPromptText !== undefined || clientOwnsPrompt;
+	const usesCustomTemplate = Boolean(resolvedCustomPrompt) || footerOnly;
+	const selectedTemplate = usesCustomTemplate
 		? customSystemPromptTemplate
 		: (resolvedSystemPromptTemplate ?? systemPromptTemplate);
 	const environment = getEnvironmentInfo();
 	const data = {
 		systemPromptCustomization: effectiveSystemPromptCustomization,
-		customPrompt: resolvedCustomPrompt,
+		customPrompt: resolvedCustomPrompt ?? "",
 		appendPrompt: resolvedAppendPrompt ?? "",
 		tools: [...new Set([...toolNames, ...mountedCommands.map(mounted => mounted.name)])],
 		toolInfo,
@@ -1124,6 +1194,14 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		inlineToolDescriptors,
 		toolListMode,
 		toolRefs,
+		fusion,
+		// The Fusion lead section, rendered once from the same data the prompt uses.
+		fusionLead: fusion
+			? prompt.render(fusionLeadTemplate, {
+					fusion,
+					browserEnabled: evalPreludes.some(prelude => prelude.name === "browser"),
+				})
+			: "",
 		environment,
 		contextFiles: promptContextFiles,
 		agentsMdSearch: { files: agentsMdFiles },
@@ -1162,9 +1240,23 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		mountedCommands,
 		hasDynamicToolCommands: mountedCommands.some(mounted => mounted.dynamic === true),
 		toolCommandDocs,
+		deferredToolsAnnouncement: toolSearch?.announcement,
 		autoQaEnabled,
 		// The guidance pastes it into shell commands: always single-quoted, so no path character splits or expands it.
 		ovnfs: ovnfs && quotePosixArgument(ovnfs),
+		// A served or client-built prompt carries its own operating directives;
+		// the footer then keeps environment facts only.
+		vendorPrompt: footerOnly,
+		// An agent client's own prompt does not know omp's internal URLs, which
+		// carry lane messaging (`agent://`) and job control (`proc://`).
+		agentClient: clientOwnsPrompt,
+		// Codex-profiled turns send `parallel_tool_calls: false`, so guidance that
+		// pairs calls in one response cannot be followed there.
+		serialToolCalls: harnessProfile === "codex",
+		// A vendor prompt is served under a profile whose prompts name tools as its
+		// surface presents them, so the footer names only the tools that surface
+		// serves. Without a capture the native prompt is served, byte for byte.
+		vendorToolNames: harnessPromptText !== undefined && harnessRefsFollowSurface(harnessProfile),
 		subagent,
 	};
 	let rendered: prompt.TrackedRender;
@@ -1186,11 +1278,19 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		resolvedSystemPromptTemplate = undefined;
 		rendered = prompt.renderTracked(systemPromptTemplate, data, sourceItems);
 	}
-	const systemPrompt = [rendered.text];
-	const sources = trackedSources(rendered, 0, sourceIdentities);
-	for (const prelude of evalPreludes) {
-		const guidance = prelude.guidance?.trim();
-		if (guidance) systemPrompt.push(guidance);
+	// The vendor prompt owns block 0 so the wire matches the impersonated
+	// harness; our own render follows it as the environment footer.
+	const systemPrompt: string[] = harnessPromptText === undefined ? [] : [harnessPromptText];
+	const keepRender = !footerOnly || rendered.text.trim().length > 0;
+	const sources = keepRender ? trackedSources(rendered, systemPrompt.length, sourceIdentities) : [];
+	if (keepRender) systemPrompt.push(rendered.text);
+	// Prelude guidance is omp's own direction for eval, which a client-built
+	// prompt never carries; the eval tool's description still documents it.
+	if (!clientOwnsPrompt) {
+		for (const prelude of evalPreludes) {
+			const guidance = prelude.guidance?.trim();
+			if (guidance) systemPrompt.push(guidance);
+		}
 	}
 	// Working-directory content (context files with their paths, workspace
 	// tree/roots, active repo) and session append text form one trailing
@@ -1205,12 +1305,15 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		systemPrompt.push(projectPrompt.text);
 	}
 
-	// Claim delivery only when the rendered block 0 actually carries the tool-command
-	// catalog, so a template that references {{toolCommandDocs}} keeps mount-notice
-	// dedupe while one that omits it stays honest.
+	// Claim delivery only when the render actually carries the tool-command catalog, so a template
+	// that references {{toolCommandDocs}} keeps mount-notice dedupe while one that omits it stays
+	// honest. Under a harness prompt the render is block 1 rather than block 0, but it is still
+	// delivered whenever it is non-empty.
 	const toolCommandCatalogNames =
 		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
 			? mountedCommands.map(mounted => mounted.name)
-			: undefined;
+			: toolSearch !== undefined && rendered.text.includes(toolSearch.announcement)
+				? [...toolSearch.names]
+				: undefined;
 	return { systemPrompt, toolCommandCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
 }

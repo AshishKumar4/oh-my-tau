@@ -44,7 +44,6 @@ export interface FakeHostOptions {
 	models?: Model[];
 	current?: Model;
 	composerShape?: string;
-	autoUpdate?: boolean;
 	refreshModels?: () => Promise<void>;
 	selectModel?: (model: Model, selector: string) => Promise<void>;
 	login?: (provider: string, callbacks: unknown) => Promise<void>;
@@ -78,14 +77,12 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
 		symbolPreset: "unicode",
 		colorBlindMode: false,
 		themeName: "dark",
-		autoUpdate: options.autoUpdate ?? true,
 		disabledProviders: [],
 		authStorage,
 		agentDir: "/corpus-home/.omp/agent",
 		previewSymbolPreset: options.previewSymbolPreset,
 		saveSymbolPreset: preset => void events.push(`saveSymbolPreset ${preset}`),
 		saveComposerShape: async shape => void events.push(`saveComposerShape ${shape}`),
-		saveAutoUpdate: async enabled => void events.push(`saveAutoUpdate ${enabled}`),
 		previewTheme: options.previewTheme,
 		saveTheme: (slot, name) => void events.push(`saveTheme ${slot} ${name}`),
 		applyTheme: options.previewTheme,

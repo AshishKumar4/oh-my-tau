@@ -195,6 +195,32 @@
 - Tool approvals answered in an ACP client are now saved in the session file like terminal approvals, so `omp stats` and session observers can see them and tell when a session is waiting on the client's permission dialog
 - Pasting a file name or readable slug such as `PrayStation_POEM_6_DOME_v2.mp4` no longer triggers "Secret detected (High-entropy token)" ([#21586](https://github.com/can1357/oh-my-pi/issues/21586))
 - A project's `AGENTS.md` or `CLAUDE.md` now loads when the repository root (or the working directory, outside a repository) has a name starting with `.`, such as a dotfiles repository cloned to `~/.dotfiles` ([#21590](https://github.com/can1357/oh-my-pi/issues/21590))
+- Server-side compaction after a snapcompact compaction sends the archive as the live request does (frames for a model with image input, its text copy otherwise) instead of the archive's full source text, which could never fit once the archive was large and left every later compaction on snapcompact.
+- `images.blockImages` now also keeps images out of side requests and compaction requests, and a snapcompact archive is read as its text copy while images are blocked instead of losing its frames to placeholders.
+- Missing artifact errors no longer list every artifact ID. Reads of stored artifacts page large results instead of sending the whole selection.
+- Keep OMP eval notices out of native agent-client requests so Antigravity no longer rejects them as quota errors.
+- GPT-6.2 keeps already-sent tool results unchanged on Responses routes.
+- Oversized handoffs skip the provider request. Non-retriable speculative compaction failures stop repeated attempts.
+- Restore leaves completed turns alone and reports orphaned background jobs as having an unknown outcome.
+- Loop and goal continuations wait for paused runs to end.
+- The model picker refreshes stale discovery without discarding cooldowns. Built-in discovery does not send pi-native gateway credentials to providers.
+- Structured tasks let their own reminder handle an empty stop after a successful incremental yield. Generic recovery no longer rewrites that turn.
+- Compaction decisions between tool calls ignore usage from before the latest compaction and account for subsequent history reductions.
+- Date and directory reminders use the first persistent user message, so a transient hook message does not move the reminder.
+- Every model switch (`/switch`, `/model`, Alt+P and its quick roles, the `/model` hub, Ctrl+P, the ACP model setter, and a focused agent's switch, which now runs in the session that owns it) compacts with the current model first whenever the new model, counting the context it would read, would land over its own compaction point, so a switch no longer compacts again on its first request. A failed pass still switches unless the new model's window cannot hold the context. Overlapping selections run one at a time; a later one replaces an earlier one still compacting and cancels its compaction (a turn that compaction interrupted resumes once the later selection lands), and a model or role cycle (Ctrl+P included) steps from the model the switch before it lands on. RPC `set_model`, `cycle_model` and a model-bearing `open_session` still switch directly, leaving the context to the new model's own maintenance
+- A compact-first switch applies the new model before input queued during the pass runs (a steer arriving while the model is being applied included), so that input goes to the new model; a `/switch` queued with Ctrl+Enter during another switch's compaction runs after it instead of hanging the TUI, and input queued while that `/switch` compacts waits behind the prompts queued before it
+- A compact-first switch no longer stops early after a `session_before_compact` rewrite that fits only the current model; it hands off while the new model would still read the expanded history
+- A compact-first handoff receives the `session.compacting` hook's prompt and extra context, as the summary does, and keeps the required document structure under the hook's prompt
+- Switches with no provider report of the new model's own size the context as a billed request (local count margin plus per-message framing), and pre-prompt compaction with no report adds per-message framing for the messages it sends to the active model's own count (replayed reasoning included), so long histories of short messages and thinking-heavy histories no longer read as fitting
+- Switching to Antigravity CLI compacts first when the replay that seeds it would leave history out or cut a long message, judged on the history Antigravity CLI reads (including history behind another model's native compaction)
+- The tail a compact-first switch keeps is counted in the new model's tokens, so the new model's context lands inside its own compaction band
+- After a model switch the context figure and compaction decisions count the transcript in the new model's tokenizer until it reports its own usage, instead of reusing the previous model's figure.
+- Cache warming no longer sends a refresh after sleep or another timer delay leaves less than ten seconds before cache expiry ([#20366](https://github.com/can1357/oh-my-pi/issues/20366))
+- Avoided Google Cloud Code 429 quota exhaustion and provider prompt blocklists by removing fingerprint-matched identity and tool catalog phrases ([#19570](https://github.com/can1357/oh-my-pi/pull/19570) by [@KaifKol](https://github.com/KaifKol)).
+
+### Added
+
+- When cache warming is enabled, it weighs refresh cost against expiry or compaction during long tool calls. Existing cache-warming settings still apply.
 
 ## [19.4.2] - 2026-12-03
 
