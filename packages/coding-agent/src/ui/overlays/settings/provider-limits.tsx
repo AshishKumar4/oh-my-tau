@@ -82,19 +82,21 @@ export function createProviderLimitsEditor(
 		callbacks.onClose();
 	};
 
+	// One provider's entry alone: the other entries, from any layer, stay where they are.
 	const submit = (id: string): void => {
 		const value = line().text.trim();
-		const next = { ...limits() };
-		if (value === "") delete next[id];
-		else {
-			const limit = Number(value);
-			if (!Number.isFinite(limit) || limit <= 0) {
+		let limit: number | undefined;
+		if (value !== "") {
+			const parsed = Number(value);
+			if (!Number.isFinite(parsed) || parsed <= 0) {
 				error.set("Limit must be a positive number.");
 				return;
 			}
-			next[id] = Math.max(1, Math.floor(limit));
+			limit = Math.max(1, Math.floor(parsed));
 		}
-		apply(next);
+		settings.setEntry("providers.maxInFlightRequests", id, limit);
+		callbacks.onChange(settings.normalizeProviderLimits(settings.get("providers.maxInFlightRequests")));
+		callbacks.onClose();
 	};
 
 	const key = (key: KeyEvent): void => {

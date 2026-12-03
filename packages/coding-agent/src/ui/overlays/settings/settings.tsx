@@ -44,6 +44,7 @@ import { sanitizeDisplayLineField, sanitizeDisplaySingleLine } from "../../../ex
 import type { PluginSettingsHost } from "../../../modes/view-model/overlays/plugin-settings";
 import { fuzzyRank } from "../../../utils/fuzzy";
 import { editLine, type LineState } from "./line-edit";
+import { createProviderChoiceEditor, providerChoices } from "./provider-choice";
 import { createProviderLimitsEditor, type ProviderLimitsEditor } from "./provider-limits";
 import { SETTINGS_PAGES } from "./pages";
 import "../../styles/settings/settings";
@@ -389,6 +390,10 @@ export function SettingsWindow(props: {
 				return { ...base, shown: def.secret ? (value ? "••••••••" : "") : textValue(value) };
 			case "providerLimits":
 				return { ...base, shown: limitsValue(value) };
+			case "providerChoice": {
+				const pairs = Object.entries(providerChoices(value)).sort(([a], [b]) => a.localeCompare(b));
+				return { ...base, shown: pairs.length === 0 ? "default" : pairs.map(([p, c]) => `${p}: ${c}`).join(", ") };
+			}
 			case "multiselect":
 				return { ...base, shown: multiValue(def, value) };
 		}
@@ -674,6 +679,19 @@ export function SettingsWindow(props: {
 					editor: createProviderLimitsEditor(settings, context.providers, {
 						onChange: value => {
 							callbacks.onChange("providers.maxInFlightRequests", value);
+							bump();
+						},
+						onClose: closeEditor,
+					}),
+				});
+				return;
+			case "providerChoice":
+				editing.set({
+					kind: "limits",
+					row: id,
+					editor: createProviderChoiceEditor(settings, def, context.providers, {
+						onChange: value => {
+							callbacks.onChange(def.path, value);
 							bump();
 						},
 						onClose: closeEditor,
@@ -1115,6 +1133,7 @@ export function SettingsWindow(props: {
 					mono: !def.secret && MONO_TEXT_SETTING.test(def.path) ? true : undefined,
 				};
 			case "providerLimits":
+			case "providerChoice":
 				return { k: "action", label: "Edit…", act: "edit" };
 			case "multiselect":
 				return {

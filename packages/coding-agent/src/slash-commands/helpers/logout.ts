@@ -1,3 +1,4 @@
+import { maskApiKey } from "@oh-my-pi/pi-ai";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../modes/view-model/chrome/format";
@@ -19,7 +20,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 
 function oauthLabel(row: StoredAuthCredential): string {
 	const credential = row.credential;
-	if (credential.type !== "oauth") return `API key #${row.id}`;
+	if (credential.type !== "oauth") return `API key ${maskApiKey(credential.key)}`;
 	const base =
 		nonEmpty(credential.email) ??
 		nonEmpty(credential.accountId) ??
@@ -34,7 +35,8 @@ function oauthLabel(row: StoredAuthCredential): string {
 
 function oauthDetail(provider: string, row: StoredAuthCredential, label: string): string {
 	const credential = row.credential;
-	if (credential.type === "api_key") return `stored API key #${row.id}`;
+	if (credential.type === "api_key")
+		return `stored API key #${row.id}${credential.source === "login" ? " (pooled)" : ""}`;
 	const parts: string[] = [];
 	// Signed in, but the grant lacks the provider's `required-scope`.
 	if (providerAccessOff(provider, credential.scope)) parts.push(`${connectedProviderName(provider)} off`);
