@@ -34,6 +34,16 @@ import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, type Truncat
 import { toolResult } from "./tool-result";
 
 import { cfgReadRenderMarkdown } from "./settings";
+import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
+import type { LineNumbering } from "./details/read";
+import { effectiveHarnessProfile } from "../harness/effective-profile";
+import { numberedLine } from "./details/read";
+function prependLineNumbers(text: string, startNum: number, numbering: LineNumbering): string {
+	return text
+		.split("\n")
+		.map((line, i) => numberedLine(startNum + i, line, numbering))
+		.join("\n");
+}
 
 export function toReadTruncationStats(result: TruncationResult): ReadTruncationStats {
 	const { content: _content, ...stats } = result;
@@ -53,12 +63,6 @@ export function appendReadNotice(text: string, notice: string, details: ReadTool
 export function markRawSuffixResolution(resolution: ReadToolDetails["suffixResolution"], raw: boolean): void {
 	if (resolution && raw) resolution.raw = true;
 }
-
-function prependLineNumbers(text: string, startNum: number): string {
-	const textLines = text.split("\n");
-	return textLines.map((line, i) => `${startNum + i}|${line}`).join("\n");
-}
-
 export interface HashlineHeaderContext {
 	header: string;
 	tag: string;
@@ -141,25 +145,34 @@ export function formatTextWithMode(
 	startNum: number,
 	shouldAddHashLines: boolean,
 	shouldAddLineNumbers: boolean,
+	numbering: LineNumbering = "pipe",
 ): string {
 	if (shouldAddHashLines) return formatNumberedLines(text, startNum);
-	if (shouldAddLineNumbers) return prependLineNumbers(text, startNum);
+	if (shouldAddLineNumbers) return prependLineNumbers(text, startNum, numbering);
 	return text;
 }
 
 export const BRACKET_CONTEXT_ELLIPSIS = "…";
 
-function formatLineEntryWithMode(entry: LineEntry, shouldAddHashLines: boolean, shouldAddLineNumbers: boolean): string {
+function formatLineEntryWithMode(
+	entry: LineEntry,
+	shouldAddHashLines: boolean,
+	shouldAddLineNumbers: boolean,
+	numbering: LineNumbering,
+): string {
 	if (entry.kind === "ellipsis") return BRACKET_CONTEXT_ELLIPSIS;
-	return formatSingleLine(entry.lineNumber, entry.text, shouldAddHashLines, shouldAddLineNumbers);
+	return formatSingleLine(entry.lineNumber, entry.text, shouldAddHashLines, shouldAddLineNumbers, numbering);
 }
 
 export function formatLineEntriesWithMode(
 	entries: readonly LineEntry[],
 	shouldAddHashLines: boolean,
 	shouldAddLineNumbers: boolean,
+	numbering: LineNumbering = "pipe",
 ): string {
-	return entries.map(entry => formatLineEntryWithMode(entry, shouldAddHashLines, shouldAddLineNumbers)).join("\n");
+	return entries
+		.map(entry => formatLineEntryWithMode(entry, shouldAddHashLines, shouldAddLineNumbers, numbering))
+		.join("\n");
 }
 
 /** Line count of file content: 0 for empty text, otherwise N newlines ⇒ N+1 lines. */
@@ -275,6 +288,51 @@ function lineNumbersFromEntries(entries: readonly LineEntry[]): number[] {
 	return lines;
 }
 
+/**
+ * A vendor read tool a profile serves in place of omp's `read`: it pages by
+ * `offset`/`limit` and has no inline selector syntax, so read hints name its
+ * parameters instead of asking for something the model cannot send.
+ */
+export interface VendorRead {
+	/** The tool's wire name, as hints name it. */
+	readonly tool: string;
+	/** The `offset` that names a file's first line: Claude Code counts from 1, Gemini CLI from 0. */
+	readonly firstOffset: 0 | 1;
+}
+
+const VENDOR_READS: Partial<Readonly<Record<HarnessProfile, VendorRead>>> = {
+	"claude-code": { tool: "Read", firstOffset: 1 },
+	"gemini-cli": { tool: "read_file", firstOffset: 0 },
+};
+
+/** The vendor read the model reads through under the active profile, if any. */
+export function vendorRead(session: ToolSession): VendorRead | undefined {
+	const model = session.getActiveModel?.();
+	const profile = model === undefined ? undefined : effectiveHarnessProfile(session.settings, model);
+	return profile === undefined ? undefined : VENDOR_READS[profile];
+}
+
+/** The `offset` value that names 1-based `line` under `read`. */
+export function vendorOffset(read: VendorRead, line: number): number {
+	return line - 1 + read.firstOffset;
+}
+
+/** Continuation hint for the line after a window; `selectorBase` prefixes the native selector. */
+export function formatContinueHint(session: ToolSession, selectorBase: string, nextLine: number): string {
+	const read = vendorRead(session);
+	return read
+		? `Use offset=${vendorOffset(read, nextLine)} to continue`
+		: `Use ${selectorBase}:${nextLine}- to continue`;
+}
+
+/** Recovery hint for a start line past the last of `totalLines`. */
+export function formatBeyondEndHint(session: ToolSession, selectorBase: string, totalLines: number): string {
+	const read = vendorRead(session);
+	return read
+		? `Use offset=${vendorOffset(read, 1)} to read from the start, or offset=${vendorOffset(read, totalLines)} to read the last line.`
+		: `Use ${selectorBase}:1- to read from the start, or ${selectorBase}:${totalLines} to read the last line.`;
+}
+
 /** Sample ranges shown in the footer to demonstrate the multi-range syntax. */
 const FOOTER_RANGE_SAMPLES = 2;
 
@@ -284,14 +342,22 @@ const FOOTER_RANGE_SAMPLES = 2;
  * markers or burn a turn guessing the right selector (see issue #1046). The
  * footer demonstrates the multi-range selector syntax with concrete sample
  * ranges drawn from the actual elision so the model re-reads only what it
- * needs instead of falling back to `:raw` or whole-file reads.
+ * needs instead of falling back to `:raw` or whole-file reads. `byOffset`
+ * `read` phrases the sample as that vendor read's `offset`/`limit` arguments, one range per call.
  */
 export function formatSummaryElisionFooter(
 	readPath: string,
 	elidedRanges: ReadonlyArray<ElidedRange>,
 	elidedLines: number,
+	read?: VendorRead,
 ): string {
-	if (elidedRanges.length === 0) return "";
+	const first = elidedRanges[0];
+	if (!first) return "";
+	if (read) {
+		const example = `offset=${vendorOffset(read, first.start)} limit=${first.end - first.start + 1}`;
+		const tail = elidedRanges.length > 1 ? `, e.g. ${example}` : ` with ${example}`;
+		return `[…${elidedLines}ln elided; re-read needed ranges${tail}]`;
+	}
 	const sampleCount = Math.min(elidedRanges.length, FOOTER_RANGE_SAMPLES);
 	const selector = elidedRanges
 		.slice(0, sampleCount)
@@ -400,13 +466,15 @@ export async function buildInMemoryTextResult(
 	// when offset>1, trailing context when a finite limit was set. Raw mode
 	// never expands — without line numbers the padding is indistinguishable
 	// from requested content, so `raw:31-31` must return line 31 and nothing
-	// else (verbatim-extraction contract).
+	// else (verbatim-extraction contract). A vendor read returns exactly the
+	// window its own read tool would.
+	const padRange = !rawDisplay && vendorRead(session) === undefined;
 	const expanded = expandRangeWithContext(
 		requestedStart,
 		requestedEnd,
 		totalLines,
-		!rawDisplay && offset !== undefined && offset > 1,
-		!rawDisplay && limit !== undefined,
+		padRange && offset !== undefined && offset > 1,
+		padRange && limit !== undefined,
 	);
 	let startLine = expanded.startLine;
 	const endLine = expanded.endLine;
@@ -432,9 +500,7 @@ export async function buildInMemoryTextResult(
 
 	if (requestedStart >= totalLines) {
 		const suggestion =
-			totalLines === 0
-				? `The ${options.entityLabel} is empty.`
-				: `Use :1- to read from the start, or :${totalLines} to read the last line.`;
+			totalLines === 0 ? `The ${options.entityLabel} is empty.` : formatBeyondEndHint(session, "", totalLines);
 		const notice = `Line ${requestedStart + 1} is beyond end of ${options.entityLabel} (${totalLines} lines total). ${suggestion}`;
 		return resultBuilder.text(appendReadNotice("", notice, details)).done();
 	}
@@ -491,7 +557,13 @@ export async function buildInMemoryTextResult(
 			lineNumbers: Array.from({ length: lineCount }, (_, i) => startNum + i),
 		};
 		if (shouldAddHashLines) seenLines = contiguousLineNumbers(startNum, lineCount);
-		const formatted = formatTextWithMode(content, startNum, shouldAddHashLines, shouldAddLineNumbers);
+		const formatted = formatTextWithMode(
+			content,
+			startNum,
+			shouldAddHashLines,
+			shouldAddLineNumbers,
+			displayMode.numbering,
+		);
 		if (!hashContext || emittedHashlineHeader) return formatted;
 		emittedHashlineHeader = true;
 		return prependHashlineHeader(formatted, hashContext);
@@ -507,7 +579,12 @@ export async function buildInMemoryTextResult(
 			lineNumbers: entries.map(entry => (entry.kind === "line" ? entry.lineNumber : null)),
 		};
 		if (shouldAddHashLines) seenLines = lineNumbersFromEntries(entries);
-		const formatted = formatLineEntriesWithMode(entries, shouldAddHashLines, shouldAddLineNumbers);
+		const formatted = formatLineEntriesWithMode(
+			entries,
+			shouldAddHashLines,
+			shouldAddLineNumbers,
+			displayMode.numbering,
+		);
 		if (!hashContext || emittedHashlineHeader) return formatted;
 		emittedHashlineHeader = true;
 		return prependHashlineHeader(formatted, hashContext);
@@ -575,7 +652,8 @@ export async function buildInMemoryTextResult(
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		}
-		outputText += `\n\n[${remaining} more lines in ${options.entityLabel}. Use :${nextOffset}- to continue]`;
+		const continueHint = formatContinueHint(session, "", nextOffset);
+		outputText += `\n\n[${remaining} more lines in ${options.entityLabel}. ${continueHint}]`;
 	} else {
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, endLine - startLine);
@@ -688,7 +766,12 @@ export async function buildInMemoryMultiRangeResult(
 				lineNumbers: entries.map(entry => (entry.kind === "line" ? entry.lineNumber : null)),
 			};
 		}
-		const formatted = formatLineEntriesWithMode(entries, shouldAddHashLines, shouldAddLineNumbers);
+		const formatted = formatLineEntriesWithMode(
+			entries,
+			shouldAddHashLines,
+			shouldAddLineNumbers,
+			displayMode.numbering,
+		);
 		outputText = hashContext && !emittedHashlineHeader ? prependHashlineHeader(formatted, hashContext) : formatted;
 		if (hashContext) emittedHashlineHeader = true;
 	}

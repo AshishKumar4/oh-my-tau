@@ -60,6 +60,7 @@ import {
 } from "../internal-urls/url-filesystem";
 import { PipeTextSources, TextTap } from "../job-widgets";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
+import claudeCodeBashDescription from "../prompts/tools/harness/claude-code-bash.md" with { type: "text" };
 import type {
 	ClientBridgeTerminalExitStatus,
 	ClientBridgeTerminalHandle,
@@ -77,7 +78,7 @@ import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-intera
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
-import { bashInterception } from "./bash-interceptor";
+import { bashInterception, type InterceptorMessageData } from "./bash-interceptor";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
@@ -127,6 +128,12 @@ import { sessionShellSpeech } from "../tts/shell-speech";
 import { nativeShapingOff, shapeToolText, shapingExperiment } from "../spotlight";
 import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
 import type { SpotlightDetails } from "./details/spotlight";
+import type { HarnessBridges } from "../harness/bridge";
+import geminiCliRunShellCommand from "../prompts/tools/harness/gemini-cli-run-shell-command.md" with { type: "text" };
+import { harnessDescription } from "../harness/bridge";
+import { harnessParameters } from "../harness/bridge";
+import { harnessParams } from "../harness/bridge";
+import { sessionToolRefs } from "../harness/effective-profile";
 
 const BASH_PATTERN_APPROVAL_VALUES = new Set(["allow", "deny", "prompt"]);
 
@@ -583,13 +590,54 @@ const bashSchemaWithAsyncAndService = type({
 const bashSchemaBaseNoPty = bashSchemaBase.omit("pty");
 const bashSchemaWithAsyncNoPty = bashSchemaWithAsync.omit("pty");
 
-type BashToolSchema =
+type BashNativeSchema =
 	| typeof bashSchemaBase
 	| typeof bashSchemaWithAsync
 	| typeof bashSchemaWithService
 	| typeof bashSchemaWithAsyncAndService
 	| typeof bashSchemaBaseNoPty
 	| typeof bashSchemaWithAsyncNoPty;
+
+// Claude Code's own `Bash` shape. A served capture presents the vendor's exact
+// declaration instead; this mirror is the schema while no capture is served, so
+// both agree on the field set and on `timeout` being milliseconds. Neither
+// carries the vendor's `dangerouslyDisableSandbox`: omp has no sandbox to lift.
+const claudeCodeBashSchema = type({
+	command: type("string").describe("The command to execute"),
+	"timeout?": type("number").describe(`Optional timeout in milliseconds (max ${TOOL_TIMEOUTS.bash.max * 1000})`),
+	"description?": type("string").describe("Clear, concise description of what this command does in 5-10 words"),
+	"run_in_background?": type("boolean").describe("Set to true to run this command in the background"),
+});
+
+// Gemini CLI's own `run_shell_command` shape, the schema while no capture is served.
+const geminiCliShellSchema = type({
+	command: type("string").describe("The shell command to run"),
+	"description?": type("string").describe("A short description of the command for the user"),
+	"dir_path?": type("string").describe("The directory to run the command in; defaults to the project root"),
+});
+
+type BashToolSchema = BashNativeSchema | typeof claudeCodeBashSchema | typeof geminiCliShellSchema;
+
+const BASH_BRIDGES: HarnessBridges<BashToolInput, typeof claudeCodeBashSchema | typeof geminiCliShellSchema> = {
+	"gemini-cli": {
+		parameters: geminiCliShellSchema,
+		description: geminiCliRunShellCommand,
+		// The shell runs from the session cwd; a directory is a leading `cd`, as omp's own Bash takes it.
+		toParams: (args: typeof geminiCliShellSchema.infer) => ({
+			command:
+				args.dir_path === undefined ? args.command : `cd ${quotePosixArgument(args.dir_path)} && ${args.command}`,
+		}),
+	},
+	"claude-code": {
+		parameters: claudeCodeBashSchema,
+		toParams: (args: typeof claudeCodeBashSchema.infer) => ({
+			command: args.command,
+			// Vendor milliseconds to omp seconds; the clamp floor keeps a sub-second value alive.
+			...(args.timeout !== undefined ? { timeout: Math.ceil(args.timeout / 1000) } : {}),
+			...(args.run_in_background !== undefined ? { async: args.run_in_background } : {}),
+		}),
+	},
+};
 
 export interface BashToolInput {
 	command: string;
@@ -897,6 +945,22 @@ class ToolCommandRecorder {
 const SIGNAL_NUMBERS: ReadonlyMap<string, number> = new Map(Object.entries(os.constants.signals));
 
 /**
+ * The session identity a command sees, read when its tool call starts (see
+ * `BashTool.#sessionEnv`): every key set, so an empty value replaces a stale
+ * one inherited from a parent omp process.
+ */
+export function toolCallSessionEnv(session: ToolSession, toolCallId: string): Record<string, string> {
+	const sessionId = owningSessionId(session) ?? "";
+	return {
+		...sessionShellEnv({ id: sessionId, file: session.getSessionFile() }),
+		// Membership tag for processes the call leaves running, scoped to this omp process
+		// (session-processes.ts).
+		[BASH_SESSION_ENV]: bashSessionTag(sessionId),
+		PI_TOOL_CALL_ID: toolCallId,
+	};
+}
+
+/**
  * Bash tool implementation.
  *
  * Executes bash commands with optional timeout and working directory.
@@ -917,21 +981,48 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
+	/** What the interceptor's rule messages render against for this session's presented Bash. */
+	#interceptionMessageData(): InterceptorMessageData {
+		const nativeBash = this.parameters !== claudeCodeBashSchema;
+		return {
+			toolRefs: sessionToolRefs(this.session),
+			nativeBash,
+			backgroundField: !nativeBash && cfgAsyncEnabled.get(this.session.settings),
+		};
+	}
+
 	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
-		const input = (args ?? {}) as Partial<BashToolInput>;
+		const input: Partial<BashToolInput> = harnessParams(this.session, BASH_BRIDGES, args ?? {});
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
+		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
+		const managed = name !== undefined || (this.parameters === claudeCodeBashSchema && input.async === true);
+		return this.commandApproval(command, managed, ctx, query);
+	};
+
+	/**
+	 * Approval for running `command` in this session's shell: interception,
+	 * the user's bash patterns, and critical commands. A `managed` command (a
+	 * service, a background job, a monitor) is exempt from the rules that route
+	 * foreground reads to dedicated tools.
+	 */
+	commandApproval(
+		command: string,
+		managed: boolean,
+		ctx?: AgentToolContext,
+		query?: ToolApprovalQuery,
+	): ToolApprovalDecision {
 		// An intercepted call is refused outright; asking first would only approve a doomed call.
 		const cwdCommand = extractLeadingCdTarget(command)?.rest ?? command;
-		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
 		const toolCommands = new Set(toolCommandNames(this.session));
 		const interception = bashInterception(
 			this.session.settings,
 			command,
 			cwdCommand,
-			name,
+			managed,
 			ctx?.toolNames ?? [],
 			toolCommands,
+			this.#interceptionMessageData(),
 		);
 		if (interception) {
 			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
@@ -1018,7 +1109,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
 		return "exec";
-	};
+	}
 	/**
 	 * `bash.patterns` rules and env allowlist for the session (`session`) and for the operator layers
 	 * alone (`authority`, from `Settings.grantAuthority()`); `authority` is `session` when they agree.
@@ -1138,14 +1229,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly label = "Bash";
 	readonly loadMode = "essential";
 	get description(): string {
+		const bridged = harnessDescription(this.session, BASH_BRIDGES);
+		if (bridged !== undefined) return bridged;
+		// With no vendor declaration to serve, Claude Code's `Bash` still describes
+		// its own fields: omp's text names `cwd`, `pty` and `async`, which that
+		// schema cannot carry.
+		if (this.parameters === claudeCodeBashSchema) {
+			return prompt.render(claudeCodeBashDescription, {
+				defaultTimeoutMs: TOOL_TIMEOUTS.bash.default * 1000,
+				maxTimeoutMs: TOOL_TIMEOUTS.bash.max * 1000,
+			});
+		}
 		const shellConfig = this.session.settings.getShellConfig();
 		const approvalPatternsActive =
 			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
 			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
 		return prompt.render(bashDescription, {
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
-			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
-			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
 			autoBackgroundEnabled: cfgBashAutoBackgroundEnabled.get(this.session.settings),
 			autoBackgroundSeconds: cfgBashAutoBackgroundThresholdMs.get(this.session.settings) / 1000,
 			approvalPatternsActive,
@@ -1158,8 +1258,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			builtins: shellBuiltins(shellConfig.env),
 		});
 	}
-	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
+
 	get parameters(): BashToolSchema {
+		return harnessParameters(this.session, BASH_BRIDGES, this.#nativeParameters);
+	}
+
+	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
+	get #nativeParameters(): BashNativeSchema {
 		const variant = this.#schemaVariant();
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		if (!(maxTimeout > 0)) return variant;
@@ -1170,14 +1275,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// Same shape as the variant, only the description differs; merge on a union loses the inference.
 			const schema = variant.merge({
 				"timeout?": type("number").describe(description),
-			}) as unknown as BashToolSchema;
+			}) as unknown as BashNativeSchema;
 			this.#cappedParams = { variant, maxTimeout, schema };
 		}
 		return this.#cappedParams.schema;
 	}
-	#cappedParams?: { variant: BashToolSchema; maxTimeout: number; schema: BashToolSchema };
+	#cappedParams?: { variant: BashNativeSchema; maxTimeout: number; schema: BashNativeSchema };
 
-	#schemaVariant(): BashToolSchema {
+	#schemaVariant(): BashNativeSchema {
 		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
 		if (this.#launchEnabled) return asyncEnabled ? bashSchemaWithAsyncAndService : bashSchemaWithService;
 		if (this.#ptyAvailable) return asyncEnabled ? bashSchemaWithAsync : bashSchemaBase;
@@ -1193,6 +1298,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	get #ptyAvailable(): boolean {
 		return this.session.hasUI && $env.PI_NO_PTY !== "1";
 	}
+	readonly intent = (
+		args: Partial<BashToolInput | typeof claudeCodeBashSchema.infer | typeof geminiCliShellSchema.infer>,
+	): string | undefined =>
+		"description" in args && typeof args.description === "string" ? args.description : undefined;
 	readonly strict = true;
 
 	constructor(private readonly session: ToolSession) {}
@@ -1278,14 +1387,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * cell.
 	 */
 	#sessionEnv(toolCallId: string): Record<string, string> {
-		const sessionId = owningSessionId(this.session) ?? "";
-		return {
-			...sessionShellEnv({ id: sessionId, file: this.session.getSessionFile() }),
-			// Membership tag for processes the call leaves running, scoped to this omp process
-			// (session-processes.ts).
-			[BASH_SESSION_ENV]: bashSessionTag(sessionId),
-			PI_TOOL_CALL_ID: toolCallId,
-		};
+		return toolCallSessionEnv(this.session, toolCallId);
 	}
 
 	/**
@@ -1977,11 +2079,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 	async execute(
 		toolCallId: string,
-		input: BashToolInput,
+		input: BashToolInput | typeof claudeCodeBashSchema.infer | typeof geminiCliShellSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
+		const params = harnessParams(this.session, BASH_BRIDGES, input);
+		if (params.async && !cfgAsyncEnabled.get(this.session.settings) && "run_in_background" in input) {
+			throw new ToolError("Bash.run_in_background is not available: async.enabled is off in this session.");
+		}
 		// The directory the command actually ran in, set once resolved. A hoisted
 		// `cd <dir>; …` runs only the remainder, so renderers drawing the executed
 		// script read the directory from here instead of re-parsing the command.
@@ -1992,7 +2098,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				: { ...details, cwd: ran.cwd, ...(ran.cdSeparator ? { cdSeparator: ran.cdSeparator } : {}) };
 		const result = await this.#execute(
 			toolCallId,
-			input,
+			params,
 			ran,
 			signal,
 			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
@@ -2099,13 +2205,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const toolCommandNameList = toolCommandNames(this.session);
 		const toolCommands = new Set(toolCommandNameList);
+		const managed = name !== undefined || (this.parameters === claudeCodeBashSchema && asyncRequested);
 		const interception = bashInterception(
 			this.session.settings,
 			rawCommand,
 			command,
-			name,
+			managed,
 			ctx?.toolNames ?? [],
 			toolCommands,
+			this.#interceptionMessageData(),
 		);
 		if (interception) throw new ToolError(interception);
 		// Tool commands exist only in the embedded shell: a line naming one never leaves it.
@@ -2250,17 +2358,43 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 
-		// A timeout of 0 is an explicit long-running-command contract: the user
-		// must still cancel the call or job, but OMP does not impose a deadline.
-		// A positive `tools.maxTimeout` caps it like any other value (#21164).
-		const requestedTimeoutSec = rawTimeout ?? 300;
+		// The client-bridge terminal provides a live terminal card in the editor;
+		// when available it wins over auto-backgrounding (both are opt-in, and
+		// auto-background would otherwise silently disable the terminal route).
+		// A line naming a tool command stays on the embedded shell, the only one that has them.
+		const clientBridge = asyncRequested ? undefined : this.session.getClientBridge?.();
+		const bridgeTerminalAvailable = Boolean(
+			clientBridge?.capabilities.terminal &&
+			clientBridge.createTerminal &&
+			!pty &&
+			virtualCwd === undefined &&
+			invokedCommand === undefined,
+		);
+		const autoBgManager = this.session.asyncJobManager;
+		const autoBackgroundEligible =
+			!asyncRequested &&
+			cfgBashAutoBackgroundEnabled.get(this.session.settings) &&
+			!pty &&
+			!bridgeTerminalAvailable &&
+			autoBgManager !== undefined &&
+			!autoBgManager.atCapacity;
+
+		// A run that may background after starting gets no default deadline that would survive
+		// that promotion (0, as an explicit `timeout: 0`); caller-supplied limits still apply,
+		// and a positive `tools.maxTimeout` caps every run, an open-ended one included (#21164).
+		const requestedTimeoutSec =
+			rawTimeout ?? (asyncRequested || autoBackgroundEligible ? 0 : TOOL_TIMEOUTS.bash.default);
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
 		const timeoutSec = timeoutDisabled
 			? undefined
 			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
-		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
+		if (
+			timeoutSec !== undefined &&
+			timeoutSec !== requestedTimeoutSec &&
+			(rawTimeout !== undefined || requestedTimeoutSec !== 0)
+		) {
 			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
 		}
 
@@ -2293,29 +2427,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			});
 		}
 
-		// The client-bridge terminal provides a live terminal card in the editor;
-		// when available it wins over auto-backgrounding (both are opt-in, and
-		// auto-background would otherwise silently disable the terminal route).
-		// A line naming a tool command stays on the embedded shell, the only one that has them.
-		const clientBridge = this.session.getClientBridge?.();
-		const bridgeTerminalAvailable = Boolean(
-			clientBridge?.capabilities.terminal &&
-			clientBridge.createTerminal &&
-			!pty &&
-			virtualCwd === undefined &&
-			invokedCommand === undefined,
-		);
-
-		const autoBgManager = this.session.asyncJobManager;
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up.
-		if (
-			cfgBashAutoBackgroundEnabled.get(this.session.settings) &&
-			!pty &&
-			!bridgeTerminalAvailable &&
-			autoBgManager &&
-			!autoBgManager.atCapacity
-		) {
+		if (autoBackgroundEligible && autoBgManager) {
 			const autoBackgroundWaitMs = resolveAutoBackgroundWaitMs(
 				Math.floor(cfgBashAutoBackgroundThresholdMs.get(this.session.settings)),
 				timeoutMs,

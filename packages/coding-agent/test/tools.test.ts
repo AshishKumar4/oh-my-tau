@@ -1362,18 +1362,41 @@ describe("Coding Agent Tools", () => {
 		});
 
 		it("should keep short commands inline when auto-background is enabled", async () => {
-			const { tool, asyncJobManager, deliveries } = autoBackgroundBash(2_000);
+			const deliveries: string[] = [];
+			const asyncJobManager = new AsyncJobManager({
+				onJobComplete: async (_jobId, text) => {
+					deliveries.push(text);
+				},
+			});
+			const autoBackgroundBashTool = wrapToolWithMetaNotice(
+				new BashTool(
+					createTestToolSession(
+						testDir,
+						Settings.isolated({
+							"bash.autoBackground.enabled": true,
+							"bash.autoBackground.thresholdMs": 2_000,
+						}),
+						{
+							getSessionId: () => "test-session",
+							asyncJobManager,
+						},
+					),
+				),
+			);
 
-			const result = await tool.execute("bash", { command: "echo short" });
+			const result = await autoBackgroundBashTool.execute("test-call-9-auto-inline", { command: "echo short" });
+
 			expect(getTextOutput(result)).toContain("short");
-			expect(getTextOutput(result)).not.toContain("[backgrounded as ");
-			expect(result.details?.timeoutSeconds).toBe(300);
+			// An auto-background-eligible run gets no default deadline (6e1f6e3abb), even when it finishes inline.
+			expect(result.details?.timeoutSeconds).toBeUndefined();
 			expect(result.details?.async).toBeUndefined();
 			await asyncJobManager.waitForAll();
 			await asyncJobManager.drainDeliveries({ timeoutMs: 1 });
 			// A command that finished in the foreground never becomes a background job row.
 			expect(asyncJobManager.getAllJobs()).toEqual([]);
+			expect(asyncJobManager.getJob("bg_1")).toBeUndefined();
 			expect(deliveries).toEqual([]);
+			await asyncJobManager.dispose();
 		});
 
 		it("should auto-background at the threshold even with a longer timeout", async () => {

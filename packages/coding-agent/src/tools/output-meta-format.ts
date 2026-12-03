@@ -26,6 +26,11 @@ export interface TruncationMeta {
 	artifactElidedBytes?: number;
 	/** Next offset for pagination (head truncation only) */
 	nextOffset?: number;
+	/**
+	 * The parameter a vendor read continues by (Claude Code's and Gemini CLI's `offset`),
+	 * with {@link nextOffset} in that parameter's count; omp's own read takes an inline selector.
+	 */
+	nextOffsetParam?: string;
 	/** The single shown line is a byte-capped preview of one oversized line; renders a "partial" notice. */
 	partialLine?: boolean;
 }
@@ -209,7 +214,10 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta, source?: 
 	}
 	// A partial-line preview has no continuation offset.
 	if (truncation.nextOffset != null && (truncation.direction === "middle" || !truncation.partialLine)) {
-		notice += `. Use :${truncation.nextOffset}- to continue`;
+		notice +=
+			truncation.nextOffsetParam === undefined
+				? `. Use :${truncation.nextOffset}- to continue`
+				: `. Use ${truncation.nextOffsetParam}=${truncation.nextOffset} to continue`;
 	}
 	if (truncation.artifactId != null) {
 		notice +=

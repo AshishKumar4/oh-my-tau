@@ -1,5 +1,5 @@
 export interface ToolTimeoutConfig {
-	/** Seconds used when the agent omits the field; `min`/`max` bound any value. */
+	/** Foreground fallback in seconds; background-capable tools bypass it for jobs. */
 	default: number;
 	min: number;
 	max: number;
@@ -22,6 +22,7 @@ export type ToolWithTimeout = keyof typeof TOOL_TIMEOUTS;
 /**
  * Clamp a timeout (the tool default when omitted) to the tool's range. A positive `maxTimeout`
  * (`tools.maxTimeout`) caps the resolved value, default included, before `min`/`max` apply.
+ * Background-capable tools bypass the default when no deadline was requested.
  */
 export function clampTimeout(tool: ToolWithTimeout, rawTimeout?: number, maxTimeout?: number): number {
 	const config = TOOL_TIMEOUTS[tool];

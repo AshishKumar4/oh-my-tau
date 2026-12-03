@@ -1,6 +1,8 @@
 import * as fs from "node:fs/promises";
+import geminiCliReplace from "../prompts/tools/harness/gemini-cli-replace.md" with { type: "text" };
 import * as os from "node:os";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
 	AgentToolArgStream,
@@ -11,6 +13,7 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolExample } from "@oh-my-pi/pi-ai";
+import { effectiveHarnessProfile } from "../harness/effective-profile";
 import {
 	EditSession,
 	editDescription,
@@ -106,6 +109,13 @@ import {
 	cfgLspFormatOnWrite,
 	cfgLspRequestTimeout,
 } from "../lsp/settings";
+import type { HarnessBridges } from "../harness/bridge";
+import claudeCodeEditDescription from "../prompts/tools/harness/claude-code-edit.md" with { type: "text" };
+import { codexExecNestedSummary } from "../harness/codex-nested";
+import { harnessDescription } from "../harness/bridge";
+import { harnessParameters } from "../harness/bridge";
+import { harnessParams } from "../harness/bridge";
+import { resolveToCwd } from "../tools/path-utils";
 
 export type {
 	EditRenderContext,
@@ -118,8 +128,45 @@ export * from "./schemas";
 export * from "./store";
 export { type EditMode } from "../tools/details/edit";
 
+const claudeCodeEditSchema = type({
+	file_path: "string",
+	old_string: "string",
+	new_string: "string",
+	replace_all: "boolean = false",
+});
+type ClaudeCodeEditParams = typeof claudeCodeEditSchema.inferIn;
+
+// Gemini CLI's `replace`. `instruction` only feeds Gemini CLI's own edit-repair
+// model, so omp ignores it; `expected_replacements` above 1 replaces every match.
+const geminiCliReplaceSchema = type({
+	file_path: type("string").describe("The path to the file to modify"),
+	"instruction?": type("string").describe("What the change does and why"),
+	old_string: type("string").describe("The exact text to replace"),
+	new_string: type("string").describe("The text to replace old_string with"),
+	"expected_replacements?": type("number").describe("Number of occurrences to replace; defaults to 1"),
+});
+
+const REPLACE_BRIDGES: HarnessBridges<ReplaceParams, typeof claudeCodeEditSchema | typeof geminiCliReplaceSchema> = {
+	"claude-code": {
+		parameters: claudeCodeEditSchema,
+		toParams: ({ file_path, ...rest }: ClaudeCodeEditParams) => ({ path: file_path, ...rest }),
+	},
+	"gemini-cli": {
+		parameters: geminiCliReplaceSchema,
+		description: geminiCliReplace,
+		toParams: (args: typeof geminiCliReplaceSchema.infer) => ({
+			path: args.file_path,
+			old_string: args.old_string,
+			new_string: args.new_string,
+			...((args.expected_replacements ?? 1) > 1 ? { replace_all: true } : {}),
+		}),
+	},
+};
+
 type TInput =
 	| typeof replaceEditSchema
+	| typeof claudeCodeEditSchema
+	| typeof geminiCliReplaceSchema
 	| typeof patchEditSchema
 	| typeof hashlineEditParamsSchema
 	| typeof applyPatchSchema
@@ -128,12 +175,72 @@ type TInput =
 
 type EditParams =
 	| ReplaceParams
+	| ClaudeCodeEditParams
+	| typeof geminiCliReplaceSchema.infer
 	| ReplaceBatchParams
 	| PatchParams
 	| HashlineParams
 	| ApplyPatchParams
 	| SloppyParams
 	| MagicEditParams;
+
+class StreamedKeyRename {
+	#depth = 0;
+	#inString = false;
+	#escaped = false;
+	#expectKey = false;
+	#key: string | undefined;
+
+	constructor(
+		private readonly from: string,
+		private readonly to: string,
+	) {}
+
+	push(delta: string): string {
+		let out = "";
+		for (const ch of delta) {
+			if (this.#key !== undefined) {
+				if (this.#escaped) {
+					this.#escaped = false;
+				} else if (ch === "\\") {
+					this.#escaped = true;
+				} else if (ch === '"') {
+					out += `"${this.#key === this.from ? this.to : this.#key}"`;
+					this.#key = undefined;
+					continue;
+				}
+				this.#key += ch;
+				continue;
+			}
+			if (this.#inString) {
+				if (this.#escaped) this.#escaped = false;
+				else if (ch === "\\") this.#escaped = true;
+				else if (ch === '"') this.#inString = false;
+				out += ch;
+				continue;
+			}
+			if (ch === '"') {
+				if (this.#depth === 1 && this.#expectKey) {
+					this.#key = "";
+					continue;
+				}
+				this.#inString = true;
+			} else if (ch === "{" || ch === "[") {
+				this.#depth++;
+				this.#expectKey = ch === "{";
+			} else if (ch === "}" || ch === "]") {
+				this.#depth--;
+				this.#expectKey = false;
+			} else if (ch === ",") {
+				this.#expectKey = this.#depth === 1;
+			} else if (ch === ":") {
+				this.#expectKey = false;
+			}
+			out += ch;
+		}
+		return out;
+	}
+}
 
 const PATCH_EXAMPLES = [
 	{
@@ -551,14 +658,33 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	get description(): string {
 		if (this.#magic) return prompt.render(magicEditDescription);
-		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
+		// With no vendor declaration to serve, Claude Code's `Edit` still describes
+		// its own fields; omp's replace prompt also claims a read-before-edit gate
+		// replace mode does not have.
+		if (this.parameters === claudeCodeEditSchema) return prompt.render(claudeCodeEditDescription);
+		const bridged = this.mode === "replace" ? harnessDescription(this.session, REPLACE_BRIDGES) : undefined;
+		if (bridged !== undefined) return bridged;
+		const mode = this.mode;
+		const model = this.session.getActiveModel?.();
+		const rendered = resolveEditToolDescription(mode, model);
+		// Codex trains on the freeform apply_patch shape; when the capture is
+		// served, lead with the vendor's own nested summary for that tool.
+		if (mode === "apply_patch" && model && effectiveHarnessProfile(this.session.settings, model) === "codex") {
+			const vendor = codexExecNestedSummary(
+				model,
+				"apply_patch",
+				effectiveHarnessProfile(this.session.settings, model),
+			);
+			if (vendor) return `${vendor}\n\n${rendered}`;
+		}
+		return rendered;
 	}
 
 	get parameters(): TInput {
 		if (this.#magic) return magicEditSchema;
 		switch (this.mode) {
 			case "replace":
-				return replaceEditSchema;
+				return harnessParameters(this.session, REPLACE_BRIDGES, replaceEditSchema);
 			case "patch":
 				return patchEditSchema;
 			case "apply_patch":
@@ -660,6 +786,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		// verbatim; JSON function calls stream JSON text.
 		const rawInput = init.customWireName !== undefined;
 		let settled: Promise<void> = Promise.resolve();
+		const vendorReplace = this.parameters === claudeCodeEditSchema || this.parameters === geminiCliReplaceSchema;
+		const rename = !rawInput && vendorReplace ? new StreamedKeyRename("file_path", "path") : undefined;
 		const open = this.#openSession(rawInput, undefined, (error, batch) => {
 			if (error) {
 				logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
@@ -697,14 +825,16 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 		return {
 			push: delta => {
-				streamed += delta;
+				const piece = rename ? rename.push(delta) : delta;
+				streamed += piece;
 				open.argsVersion++;
-				editSession.push(delta);
+				editSession.push(piece);
 			},
 			end: args => {
 				editSession.finish();
 				this.#streamedArgs.set(init.toolCallId, JSON.stringify(args));
 			},
+
 			cancel: () => {
 				editSession.close();
 				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
@@ -715,16 +845,20 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	async execute(
 		toolCallId: string,
-		params: EditParams,
+		input: EditParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
+		const params = this.#params(input);
 		// After the batch's earlier commands and its earlier calls on these files (or on files they cannot name);
 		// edits to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
 		// flush covers their files.
 		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
 		if (earlier) await earlier;
+		if ("expected_replacements" in input && input.expected_replacements !== undefined) {
+			await this.#checkExpectedReplacements(input.file_path, input.old_string, input.expected_replacements);
+		}
 		if (this.#magic && "input" in params) {
 			return runMagicEdit({
 				session: this.session,
@@ -885,7 +1019,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
+			inspection = editInspect(this.mode, JSON.stringify(this.#params(args) ?? {}));
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [] };
 		}
@@ -898,6 +1032,32 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			});
 		}
 		return inspection;
+	}
+
+	/**
+	 * Gemini CLI's `replace` fails unless `old_string` occurs exactly `expected` times. omp's
+	 * replace carries no count, so the count is checked against the file before anything is applied.
+	 */
+	async #checkExpectedReplacements(filePath: string, oldString: string, expected: number): Promise<void> {
+		let text: string;
+		try {
+			text = await Bun.file(resolveToCwd(filePath, this.session.cwd)).text();
+		} catch {
+			// Unreadable or not a local file: the edit itself reports it.
+			return;
+		}
+		const found = oldString.length === 0 ? 0 : text.split(oldString).length - 1;
+		if (found !== expected) {
+			throw new ToolError(
+				`Expected ${expected} occurrence${expected === 1 ? "" : "s"} of old_string in ${filePath}, found ${found}; nothing was replaced.`,
+			);
+		}
+	}
+
+	#params(args: EditParams): EditParams;
+	#params(args: unknown): unknown;
+	#params(args: unknown): unknown {
+		return this.mode === "replace" ? harnessParams(this.session, REPLACE_BRIDGES, args) : args;
 	}
 
 	/**

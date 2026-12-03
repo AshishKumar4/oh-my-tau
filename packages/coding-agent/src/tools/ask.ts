@@ -63,6 +63,11 @@ import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } 
 import type { ToolSession } from ".";
 import { ToolAbortError } from "./tool-errors";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { HarnessBridges, HarnessSchemaBridge } from "../harness/bridge";
+import claudeCodeAskDescription from "../prompts/tools/harness/claude-code-ask.md" with { type: "text" };
+import codexAskDescription from "../prompts/tools/harness/codex-request-user-input.md" with { type: "text" };
+import { harnessParameters } from "../harness/bridge";
+import { harnessParams } from "../harness/bridge";
 
 /** Returned to a headless fork's model instead of aborting its run. */
 const HEADLESS_FORK_ASK_ERROR = prompt.render(askHeadlessForkMessage);
@@ -84,6 +89,102 @@ const askSchema = arkType({
 
 export type AskParams = typeof askSchema.infer;
 
+/** Claude Code's `AskUserQuestion`: one to four multiple-choice questions. */
+const claudeCodeAskSchema = arkType({
+	questions: arkType({
+		question: arkType("string").describe("question text"),
+		header: arkType("string").describe("short display chip (max 12 chars)"),
+		options: arkType({
+			label: arkType("string").describe("display label"),
+			description: arkType("string").describe("explanatory text displayed below the label"),
+			"preview?": arkType("string").describe("optional rich preview content"),
+		})
+			.array()
+			.atLeastLength(2)
+			.atMostLength(4)
+			.describe("available options"),
+		multiSelect: arkType("boolean").describe("allow multiple selections").default(false),
+	})
+		.array()
+		.atLeastLength(1)
+		.atMostLength(4)
+		.describe("questions to ask (1-4)"),
+});
+/** Codex's `request_user_input`: one to three multiple-choice questions, answered by their ids. */
+const codexAskSchema = arkType({
+	questions: arkType({
+		id: arkType("string").describe("stable identifier for mapping answers (snake_case)"),
+		header: arkType("string").describe("short header label shown in the UI (12 or fewer chars)"),
+		question: arkType("string").describe("single-sentence prompt shown to the user"),
+		options: arkType({
+			label: arkType("string").describe("user-facing label (1-5 words)"),
+			description: arkType("string").describe("one short sentence explaining impact/tradeoff if selected"),
+		})
+			.array()
+			.describe("2-3 mutually exclusive choices; the client adds a free-form Other"),
+	})
+		.array()
+		.atLeastLength(1)
+		.atMostLength(3)
+		.describe("questions to show the user; prefer 1 and do not exceed 3"),
+});
+type AskInputSchema = typeof askSchema | typeof claudeCodeAskSchema | typeof codexAskSchema;
+
+/** One group of a vendor's question form: answered under `name`. */
+interface VendorQuestion {
+	name: string;
+	header: string;
+	question: string;
+	multi: boolean;
+	options: readonly { label: string; description: string; preview?: string }[];
+}
+
+/**
+ * The form `ask` shows for a vendor's multiple-choice questions: one group per
+ * question, answered under its `name`, ending with a free-text `<name>_other`
+ * field, since both vendors' pickers always offer "Other" and their tool
+ * descriptions promise it.
+ */
+function vendorQuestionForm(questions: readonly VendorQuestion[]): string {
+	const groups = questions.map(question => {
+		const type = question.multi ? "checkbox" : "radio";
+		const name = Bun.escapeHTML(question.name);
+		const options = question.options.map(option => {
+			const label = `<label><input type="${type}" name="${name}" value="${Bun.escapeHTML(option.label)}"> ${Bun.escapeHTML(option.label)}: ${Bun.escapeHTML(option.description)}</label>`;
+			return option.preview ? `${label}\n<pre>${Bun.escapeHTML(option.preview)}</pre>` : label;
+		});
+		const legend = `${Bun.escapeHTML(question.header)}: ${Bun.escapeHTML(question.question)}`;
+		const other = `<label>Other <input type="text" name="${name}_other"></label>`;
+		return `<fieldset>\n<legend>${legend}</legend>\n${options.join("\n")}\n${other}\n</fieldset>`;
+	});
+	return `<form>\n${groups.join("\n")}\n</form>`;
+}
+
+/** Claude Code's questions carry no ids: they are named `q1`…`q4` in order and answered by position. */
+function claudeCodeAskForm(questions: (typeof claudeCodeAskSchema.infer)["questions"]): string {
+	return vendorQuestionForm(
+		questions.map((question, index) => ({ ...question, name: `q${index + 1}`, multi: question.multiSelect })),
+	);
+}
+
+/** Codex's questions are answered under their own ids; each is single-choice. */
+function codexAskForm(questions: (typeof codexAskSchema.infer)["questions"]): string {
+	return vendorQuestionForm(questions.map(question => ({ ...question, name: question.id, multi: false })));
+}
+
+const CLAUDE_CODE_ASK: HarnessSchemaBridge<AskParams, typeof claudeCodeAskSchema> = {
+	parameters: claudeCodeAskSchema,
+	toParams: args => ({ html: claudeCodeAskForm(args.questions) }),
+};
+const CODEX_ASK: HarnessSchemaBridge<AskParams, typeof codexAskSchema> = {
+	parameters: codexAskSchema,
+	toParams: args => ({ html: codexAskForm(args.questions) }),
+};
+const ASK_BRIDGES: HarnessBridges<AskParams, typeof claudeCodeAskSchema | typeof codexAskSchema> = {
+	"claude-code": CLAUDE_CODE_ASK,
+	codex: CODEX_ASK,
+};
+
 /**
  * The form an `ask` call asks: its `html`, a bare string, or the pre-HTML `questions` list
  * (`[{id, question, options: [{label, description?}], multi?, recommended?}]`) rebuilt as a form.
@@ -94,6 +195,11 @@ export function recoverAskHtml(toolCallArguments: unknown): string | undefined {
 	if (!isRecord(toolCallArguments)) return undefined;
 	const html = toolCallArguments.html;
 	if (typeof html === "string") return html;
+	// A call recorded under a vendor profile carries that vendor's questions.
+	const codex = codexAskSchema(toolCallArguments);
+	if (!(codex instanceof arkType.errors)) return codexAskForm(codex.questions);
+	const claudeCode = claudeCodeAskSchema(toolCallArguments);
+	if (!(claudeCode instanceof arkType.errors)) return claudeCodeAskForm(claudeCode.questions);
 	const questions = toolCallArguments.questions;
 	return Array.isArray(questions) && questions.length > 0 ? legacyQuestionsHtml(questions) : undefined;
 }
@@ -485,7 +591,7 @@ async function askFieldByField(
 // =============================================================================
 
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
-export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
+export class AskTool implements AgentTool<AskInputSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
 	readonly approval = "read" as const;
 	/** Touches no file: later edits run while the user answers. */
@@ -494,7 +600,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	}
 	readonly label = "Ask";
 	readonly summary = "Ask the user to fill in a form";
-	readonly parameters = askSchema;
+	get parameters(): AskInputSchema {
+		return harnessParameters(this.session, ASK_BRIDGES, askSchema);
+	}
 	readonly strict = true;
 	// Raw args reach execute() on schema failure, so a bare string or a legacy `questions` list still asks.
 	readonly lenientArgValidation = true;
@@ -510,7 +618,14 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 
 	constructor(private readonly session: ToolSession) {}
 
-	readonly description = prompt.render(askDescription);
+	readonly #nativeDescription = prompt.render(askDescription);
+	/** A vendor's question tool describes its own fields when no vendor declaration is served. */
+	get description(): string {
+		const parameters = this.parameters;
+		if (parameters === claudeCodeAskSchema) return prompt.render(claudeCodeAskDescription);
+		if (parameters === codexAskSchema) return prompt.render(codexAskDescription);
+		return this.#nativeDescription;
+	}
 
 	static createIf(session: ToolSession): AskTool | null {
 		return (session.canPromptUser ?? session.hasUI) || session.advertiseHeadlessAsk ? new AskTool(session) : null;
@@ -574,7 +689,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 
 	async execute(
 		_toolCallId: string,
-		params: AskParams,
+		input: AskParams | typeof claudeCodeAskSchema.infer | typeof codexAskSchema.infer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
 		context?: AgentToolContext,
@@ -591,6 +706,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			throw new ToolAbortError("Ask tool requires interactive mode");
 		}
 
+		const params = harnessParams(this.session, ASK_BRIDGES, input);
 		const html = recoverAskHtml(params);
 		if (html === undefined) {
 			return { content: [{ type: "text", text: INVALID_ASK_ERROR }], details: { answers: [] }, isError: true };

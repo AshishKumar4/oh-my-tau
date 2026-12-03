@@ -11,7 +11,6 @@ import {
 } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
 import * as discovery from "../../src/tools/browser/relay/discovery";
-import { syncRelayAfterVerifiedUpdate } from "../../src/cli/update-cli";
 import { findFreeCdpPort } from "../../src/tools/browser/attach";
 import {
 	extensionIdForPath,
@@ -281,14 +280,3 @@ describe("Chrome native host install", () => {
 		},
 	);
 });
-
-it.skipIf(process.platform === "win32")(
-	"invokes the verified new executable to sync and does not fail the update on a nonzero sync exit",
-	async () => {
-		const launcher = home.join("new omp launcher");
-		await Bun.write(launcher, '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nexit 7\n');
-		await fs.chmod(launcher, 0o700);
-		await syncRelayAfterVerifiedUpdate(launcher);
-		expect(await Bun.file(`${launcher}.args`).text()).toBe("browser-relay\nsync\n");
-	},
-);

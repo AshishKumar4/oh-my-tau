@@ -137,6 +137,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		await createSession([hook], 2);
 
 		const result = await session.compact();
+		if (!result) throw new Error("Expected a result");
 
 		expect(result.summary).toBe(summary);
 		expect(result.tokensBefore).toBe(999);
@@ -152,6 +153,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		await createSession([hook]);
 
 		const result = await session.compact();
+		if (!result) throw new Error("Expected a result");
 
 		expect(typeof result.summary).toBe("string");
 		expect(compactEvents()).toHaveLength(1);

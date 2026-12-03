@@ -161,7 +161,7 @@ describe("proc:// background jobs", () => {
 		const manager = new AsyncJobManager({});
 		const id = manager.register("bash", "pod install", async () => "installed", { id: "bg_98", ownerId: "Main" });
 		await manager.getJob(id)?.promise;
-		manager.consumeJobResults([id]);
+		manager.consumeJobResults([id].flatMap(id => manager.getJob(id) ?? []));
 		manager.evictCompletedJobs({ ownerId: "Main" });
 		const session = toolSession(undefined, manager, { launch: false });
 		const protocol = new ProcProtocolHandler();
