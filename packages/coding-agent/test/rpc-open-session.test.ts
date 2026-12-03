@@ -32,7 +32,7 @@ function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession;
 			return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 		},
 		model: undefined,
-		async setModel() {
+		async selectModel() {
 			transitions.push("setModel");
 			return { switched: true };
 		},

@@ -31,6 +31,7 @@ import { identityThreadService } from "../../src/thread/services/identity";
 
 /** What the worker-side session reports about itself. */
 export interface FocusSessionReport {
+	modelId: string | undefined;
 	configuredThinkingLevel: string | undefined;
 	steering: string[];
 	followUp: string[];
@@ -161,6 +162,7 @@ const probe: FocusProbe = {
 	report: async id => {
 		const session = local(id);
 		return {
+			modelId: session.model?.id,
 			configuredThinkingLevel: session.configuredThinkingLevel(),
 			steering: [...session.getQueuedMessages().steering],
 			followUp: [...session.getQueuedMessages().followUp],

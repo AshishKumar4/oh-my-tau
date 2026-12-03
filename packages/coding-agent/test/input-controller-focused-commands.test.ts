@@ -172,7 +172,7 @@ describe("focused subagent view slash commands", () => {
 	it("cycles the focused agent's thinking level and role model, not the main session's", async () => {
 		const cycles = () => ({
 			cycleThinkingLevel: vi.fn(() => "high"),
-			cycleRoleModels: vi.fn(async () => ({ role: "slow" })),
+			selectModel: vi.fn(async () => ({ switched: true, role: "slow" })),
 		});
 		const main = cycles();
 		const t = createFocused(cycles(), { statusLine: { refresh: vi.fn() }, showModelCycleTrack: vi.fn() }, main);
@@ -185,9 +185,9 @@ describe("focused subagent view slash commands", () => {
 			restoreSettingsTestState(settingsState);
 		}
 		expect(t.view.cycleThinkingLevel).toHaveBeenCalledTimes(1);
-		expect(t.view.cycleRoleModels).toHaveBeenCalledTimes(1);
+		expect(t.view.selectModel).toHaveBeenCalledTimes(1);
 		expect(main.cycleThinkingLevel).not.toHaveBeenCalled();
-		expect(main.cycleRoleModels).not.toHaveBeenCalled();
+		expect(main.selectModel).not.toHaveBeenCalled();
 	});
 
 	it.each(["/compact", "/usage reset", "/usage reset anthropic/active", "/jobs kill all", "/jobs kill job-1"])(
