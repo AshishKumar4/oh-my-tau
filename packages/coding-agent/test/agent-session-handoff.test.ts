@@ -142,7 +142,8 @@ describe("AgentSession handoff", () => {
 	}
 
 	function useMock(responses: MockModelOptions["responses"]): MockModel {
-		const mock = createMockModel({ responses });
+		// The turns carry the session model's identity: another model's usage is in another accounting.
+		const mock = createMockModel({ responses, id: session.model?.id, provider: session.model?.provider });
 		session.agent.streamFn = mock.stream;
 		session.agent.getApiKey = () => "test-key";
 		return mock;
@@ -243,6 +244,7 @@ describe("AgentSession handoff", () => {
 		const spy = mockHandoff(handoffText);
 
 		const result = await session.compact(undefined, { mode: "handoff" });
+		if (!result) throw new Error("Expected a result");
 		await drainMaintenance();
 
 		expect(spy).toHaveBeenCalledTimes(1);
@@ -335,6 +337,7 @@ describe("AgentSession handoff", () => {
 		const spy = mockHandoff(`## Goal\nKeep ${placeholder}`);
 
 		const result = await session.compact(`preserve ${HANDOFF_SECRET}`, { mode: "handoff" });
+		if (!result) throw new Error("Expected a result");
 
 		// Instructions are obfuscated and appended as the trailing context message.
 		const trailingText = JSON.stringify(spy.mock.calls[0]?.[0].messages.at(-1)?.content);

@@ -10,6 +10,7 @@ import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import type { ModelSelection, ModelSelectionResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand as run } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import * as sshConfigWriter from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
@@ -118,6 +119,12 @@ function createRuntime() {
 		},
 		setModel: async (_model: unknown) => {},
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},
+		// The session's one switch: nothing to compact here, so it applies at once.
+		async selectModel(selection: ModelSelection): Promise<ModelSelectionResult> {
+			if (selection.kind === "session") await session.setModelTemporary(selection.model, selection.thinkingLevel);
+			else if (selection.kind === "model") await session.setModel(selection.model);
+			return { switched: true };
+		},
 		setModelSpeed: (_speed: string) => true,
 		getSessionStats: (): Pick<SessionStats, "aiu"> => ({}),
 	};
@@ -671,6 +678,53 @@ describe("ACP builtin slash commands", () => {
 			await run("/switch gpt-fake-9000", runtime);
 			expect(setModelTemporary).not.toHaveBeenCalled();
 			expect(output[0]).toContain("Unknown model: gpt-fake-9000");
+		});
+
+		// Contract: /switch and /model outside the TUI hand the selection to the session's one switch,
+		// which may compact first, and report its result: a kept model fails the command with the reason,
+		// a failed pass the target did not need is reported before the switch, and a host interrupt keeps
+		// the model without an out-of-turn message.
+		describe("through the session's switch", () => {
+			function switchRuntime(result: ModelSelectionResult) {
+				const harness = withModels();
+				const selections: ModelSelection[] = [];
+				harness.session.selectModel = async selection => {
+					selections.push(selection);
+					return result;
+				};
+				return { ...harness, selections };
+			}
+
+			it.each([
+				["/switch opus", "session"],
+				["/model opus", "model"],
+			] as const)("%s keeps the current model when the session keeps it", async (text, kind) => {
+				const { output, runtime, selections } = switchRuntime({
+					switched: false,
+					reason: "compaction-failed",
+					detail: "summarizer down",
+				});
+				expect(await run(text, runtime)).toEqual(FAILED);
+				expect(selections).toMatchObject([{ kind, model: opus }]);
+				expect(output.join("\n")).toContain("summarizer down");
+			});
+
+			it("reports a failed pass the target did not need, then reports the switch", async () => {
+				const { output, runtime, selections } = switchRuntime({
+					switched: true,
+					compactionError: "summarizer down",
+				});
+				await run("/switch opus", runtime);
+				expect(selections).toMatchObject([{ kind: "session", model: opus }]);
+				expect(output[0]).toContain("summarizer down");
+				expect(output[1]).toContain("claude-opus-4-5");
+			});
+
+			it("keeps the current model without a message when the host interrupts the pass", async () => {
+				const { output, runtime } = switchRuntime({ switched: false, reason: "cancelled", interrupted: true });
+				expect(await run("/switch opus", runtime)).toEqual(CONSUMED);
+				expect(output).toEqual([]);
+			});
 		});
 	});
 });

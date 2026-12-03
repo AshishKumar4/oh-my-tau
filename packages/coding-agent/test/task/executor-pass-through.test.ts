@@ -790,6 +790,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 						getSessionId: () => "live-session",
 					},
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+					// The child's parent is the root: its session-local agents join discovery.
+					getSessionAgents: () => [],
 				} as unknown as AgentSession;
 				const reviver = await createPersistedSubagentReviverFactory({
 					session: owner,

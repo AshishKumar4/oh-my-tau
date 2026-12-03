@@ -106,6 +106,8 @@ describe("AgentSession.resume", () => {
 
 	it("returns an uncredentialed prompt for retry and refuses context-free resume", async () => {
 		const getApiKey = spyOn(harness.modelRegistry, "getApiKey").mockResolvedValue(undefined);
+		// No key and none configured: a configured credential would retry on the request path instead.
+		const configured = spyOn(harness.modelRegistry, "hasConfiguredAuth").mockReturnValue(false);
 		const { session, mock } = createSession();
 		mock.push({ content: ["answer"] });
 		const dropped: string[] = [];
@@ -117,6 +119,7 @@ describe("AgentSession.resume", () => {
 		expect(mock.calls).toHaveLength(0);
 		expect(session.agent.state.messages).toEqual([]);
 		getApiKey.mockResolvedValue("test-key");
+		configured.mockRestore();
 		await session.prompt(dropped[0]);
 		await session.waitForIdle();
 		expect(transcript(session)).toEqual(["user: finish this request", "assistant: answer"]);

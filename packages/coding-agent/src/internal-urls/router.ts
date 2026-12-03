@@ -23,6 +23,7 @@ import { GitProtocolHandler } from "./git-protocol";
 import { HelpProtocolHandler } from "./help-protocol";
 import { HistoryProtocolHandler } from "./history-protocol";
 import { IssueProtocolHandler, PrProtocolHandler } from "./issue-pr-protocol";
+import { LegacyArtifactProtocolHandler } from "./legacy-artifact-protocol";
 import { LocalProtocolHandler } from "./local-protocol";
 import { McpProtocolHandler } from "./mcp-protocol";
 import { MemoryProtocolHandler } from "./memory-protocol";
@@ -114,6 +115,8 @@ export class InternalUrlRouter {
 		this.register(new HistoryProtocolHandler());
 		this.register(new SessionProtocolHandler());
 		this.register(new LocalProtocolHandler());
+		// Transcripts from before local:// spills still name artifact://<id>.
+		this.register(new LegacyArtifactProtocolHandler());
 		this.register(new ProcProtocolHandler());
 		this.register(new CfgProtocolHandler());
 		this.register(new SshProtocolHandler());

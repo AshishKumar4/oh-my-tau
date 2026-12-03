@@ -51,7 +51,7 @@ import type {
 	ToolApproval,
 	ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
-import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import type { CompactionResult, CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
@@ -625,6 +625,13 @@ export interface CompactOptions {
 	 * skipped, so the switch does not land on a placeholder summary.
 	 */
 	readerModel?: Model;
+	/**
+	 * Runs once the pass settles, with its outcome, before the session releases what waited on it:
+	 * steers and follow-ups queued during the pass drain, parked prompts proceed and an interrupted
+	 * turn resumes only after it. A model switch that compacts first applies the new model here, so
+	 * all of that runs on the new model. A rejection does not stop the release.
+	 */
+	beforeRelease?: (outcome: CompactionOutcome) => Promise<void>;
 }
 
 /**
@@ -1926,6 +1933,7 @@ export type {
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
 	SessionCompactingResult,
+	SessionHistoryRewrite,
 } from "../shared-events";
 
 // ============================================================================

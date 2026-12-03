@@ -26,6 +26,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession compaction e2e", 
 			await session.prompt("What is 3+3? Reply with just the number.");
 
 			const result = await session.compact();
+			if (!result) throw new Error("Expected a result");
 
 			expect(result.summary.length).toBeGreaterThan(0);
 			expect(result.tokensBefore).toBeGreaterThan(0);

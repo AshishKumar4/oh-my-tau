@@ -222,6 +222,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 
 		if (mode === "manual") {
 			const result = await session.compact(undefined, { mode: "snapcompact" });
+			if (!result) throw new Error("Expected a result");
 			const rpc = encodeRpcFrame({ id: "c1", type: "response", command: "compact", success: true, data: result });
 			expect(JSON.parse(rpc)).toMatchObject({ success: true });
 			expect(result.preserveData).toEqual({ extensionState: "keep-me" });

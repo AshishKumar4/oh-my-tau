@@ -246,6 +246,9 @@ describe("AgentSession session stats", () => {
 			...calls.map(call => toolResult(call.id, "x".repeat(13_558), { toolName: "bash", timestamp: 2_000 })),
 		]);
 
-		expect(createTestSession({ sessionManager }).session.getContextUsage()?.tokens).toBe(183_384);
+		// The session reads on the turn's own model: another model's figure is in another accounting.
+		const cursor = getBundledModel("cursor", "gemini-4-neon");
+		if (!cursor) throw new Error("Expected bundled cursor/gemini-4-neon");
+		expect(createTestSession({ sessionManager, model: cursor }).session.getContextUsage()?.tokens).toBe(183_384);
 	});
 });

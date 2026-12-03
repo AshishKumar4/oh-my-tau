@@ -145,7 +145,7 @@ describe("compaction prefers the current session model over modelRoles.default",
 			return key(model) === key(fallback) ? "fallback summary" : unexpected(model);
 		});
 
-		expect((await session!.compact()).summary).toBe("fallback summary");
+		expect((await session!.compact())?.summary).toBe("fallback summary");
 		expect(attempts).toEqual([key(current), key(fallback)]);
 	});
 
@@ -162,7 +162,7 @@ describe("compaction prefers the current session model over modelRoles.default",
 			model.id === current.id ? new AIError.AwsCredentialsError("credential failure", "resolution") : "fallback",
 		);
 
-		expect((await session!.compact()).summary).toBe("fallback");
+		expect((await session!.compact())?.summary).toBe("fallback");
 		expect(attempts).toEqual([key(current), key(sameProvider)]);
 	});
 
@@ -397,7 +397,7 @@ describe("compaction candidate fallback after native and auth failures", () => {
 			return key(model) === key(same) ? "same-provider manual summary" : unexpected(model);
 		});
 
-		expect((await session!.compact()).summary).toBe("same-provider manual summary");
+		expect((await session!.compact())?.summary).toBe("same-provider manual summary");
 		expect(attempts).toEqual([key(current), key(same)]);
 	});
 
@@ -462,7 +462,7 @@ describe("compaction candidate fallback after native and auth failures", () => {
 		const { current, fallback } = await createCodexSession(true);
 		const { compactSpy, fetchMock } = stubRejectedRemote(rejection, current, fallback);
 
-		expect((await session!.compact()).summary).toBe("fallback summary");
+		expect((await session!.compact())?.summary).toBe("fallback summary");
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(compactSpy.mock.calls.map(([, model]) => key(model))).toEqual([key(current), key(current), key(fallback)]);
 	});

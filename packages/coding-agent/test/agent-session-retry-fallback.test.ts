@@ -673,6 +673,11 @@ describe("AgentSession retry fallback", () => {
 		vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
 			model.provider === "anthropic" && !primaryCredential ? Promise.resolve(undefined) : getApiKey(model, ...rest),
 		);
+		// A configured credential whose refresh failed retries on the request path; logged out means none configured.
+		const hasConfiguredAuth = h.registry.hasConfiguredAuth.bind(h.registry);
+		vi.spyOn(h.registry, "hasConfiguredAuth").mockImplementation(model =>
+			model.provider === "anthropic" && !primaryCredential ? false : hasConfiguredAuth(model),
+		);
 		const { session, requested, events } = h.fallback({ chains: { "anthropic/*": [GPT4O] } });
 
 		await turn(session, "Work while the primary is logged out");
@@ -2342,7 +2347,13 @@ describe("AgentSession retry fallback", () => {
 			const run: FallbackRun = h.fallback({
 				model: primary,
 				chains: [...(nonTargetFirst ? ["anthropic/claude-opus-5-5"] : []), fallback],
-				settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
+				// Native surface: catalog harness profiles differ across these Claude models, and a swap onto
+				// another profile rebuilds the prompt, which (rightly) forfeits redemption.
+				settings: {
+					"retry.maxRetries": 1,
+					"retry.fallbackRevertPolicy": "cooldown-expiry",
+					"harness.mode": "native",
+				},
 				respond: (model, { context }) => {
 					if (run.requested.length === 3) redemption = run.session.consumeActiveFallbackCreditRedemption(model);
 					anthropicMock.push(script[run.requested.length - 1]);

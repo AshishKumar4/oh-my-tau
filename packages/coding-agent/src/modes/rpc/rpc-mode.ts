@@ -137,6 +137,8 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ExtensionTheme } from "../../extensibility/extensions/render-types";
 import { extensionTheme } from "../../ui/extensions/render-output";
+import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
+import { requireSwitched } from "../../session/model-switch";
 
 const INVALID_TEXT_CURSOR_ERROR = "cursor must be an integer UTF-16 offset within text";
 
@@ -941,9 +943,22 @@ export async function handleRpcSessionChange(
 
 type RpcSessionLookup = Pick<AgentSession["sessionManager"], "getCwd" | "getSessionDir">;
 
+/**
+ * RPC's model selection (`set_model`, `open_session`/`switch_session` with a model): the session's
+ * one switch, directly, with no compact-first pass; the target's own maintenance handles the
+ * context. A switch the session keeps (a later selection superseded it) is an error to the client.
+ */
+export async function selectRpcModel(
+	session: Pick<AgentSession, "selectModel">,
+	model: Model,
+	role?: string,
+): Promise<void> {
+	requireSwitched(await session.selectModel({ kind: "model", model, ...(role ? { role } : {}) }, false));
+}
+
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
-	"newSession" | "switchSession" | "sessionFile" | "messages" | "model" | "setModel"
+	"newSession" | "switchSession" | "sessionFile" | "messages" | "model" | "selectModel"
 > & {
 	sessionManager: RpcSessionLookup & Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable">;
 };
@@ -1026,7 +1041,7 @@ export async function openRpcSession(
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
 	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !routedModelsAreEqual(session.model, model)) await session.setModel(model);
+	if (!cancelled && model && !routedModelsAreEqual(session.model, model)) await selectRpcModel(session, model);
 	return {
 		cancelled,
 		resumed: !cancelled && resume !== null,
@@ -2890,13 +2905,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await session.setModel(model, command.role);
+				await selectRpcModel(session, model, command.role);
 				if (command.thinkingLevel !== undefined) session.setThinkingLevel(command.thinkingLevel);
 				return success(id, "set_model", model);
 			}
 
 			case "cycle_model": {
-				const result = await session.cycleModel();
+				const result = await session.cycleModel("forward", { compact: false });
 				if (!result) {
 					return success(id, "cycle_model", null);
 				}
@@ -2970,7 +2985,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "compact": {
 				const result = await session.compact(command.customInstructions);
-				return success(id, "compact", result);
+				return success(id, "compact", result ?? null);
 			}
 
 			case "set_auto_compaction": {
@@ -3138,7 +3153,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Track whether onAuth has fired. Providers that require interactive
 				// input before a browser URL cannot be satisfied headlessly; after
 				// onAuth, prompt input is the pasted OAuth code/redirect URL path.
-				// The login-warning acceptance is the exception: a plain yes/no the host can show.
+				// The login-warning acceptance and the stored-login choice are the exceptions: plain answers the host can show.
 				let authEmitted = false;
 				try {
 					await session.modelRegistry.authStorage.oauth.login(command.providerId, {
@@ -3174,7 +3189,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									),
 								);
 							}
-							return (await uiCtx.input(prompt.message, prompt.placeholder, { timeout: 600_000 })) ?? "";
+							const answer = await uiCtx.input(prompt.message, prompt.placeholder, { timeout: 600_000 });
+							// A cancelled or timed-out prompt ends the login; "" stays an explicit blank answer,
+							// which a stored-login choice reads as "sign in again".
+							if (answer === undefined) throw new LoginCancelledError();
+							return answer;
 						},
 					});
 					await session.refreshAfterLogin(command.providerId);

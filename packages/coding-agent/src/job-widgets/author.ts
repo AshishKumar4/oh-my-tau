@@ -215,7 +215,7 @@ export async function completeWidgetRequest(
 	};
 	// The system prompt and tools are the reusable prefix (cached by the provider). The job's text
 	// never repeats, so a cache breakpoint on it would only bill a cache write.
-	markPerCallContextMessage(message);
+	markPerCallContextMessage(message, "added");
 	const context = { systemPrompt: [request.systemPrompt], messages: [message], tools: request.tools };
 	let pool: Model[] = [];
 	if (!cfgOffline.get(settings)) {

@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
@@ -171,6 +171,17 @@ type ReviewRound = (
 	dialog: ReviewDialog,
 	options: readonly { id: string }[],
 ) => string | undefined | Promise<string | undefined>;
+
+function usageWithInput(input: number): Usage {
+	return {
+		input,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: input,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
 
 describe("InteractiveMode plan review rendering", () => {
 	let tempDir: TempDir;
@@ -1095,10 +1106,18 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("ignores aborted zero-usage assistant messages when estimating context usage", () => {
-		session.agent.appendMessage(assistantWithUsage({}, 7320));
-		session.agent.appendMessage(assistantWithUsage({ stopReason: "aborted" }));
+		// The session's own model reported the usage.
+		const model = session.model;
+		if (!model) throw new Error("Expected a session model");
+		const reporter = { provider: model.provider, model: model.id };
+		session.agent.appendMessage(assistantWithUsage({ ...reporter, usage: usageWithInput(7320), stopReason: "stop" }));
+		session.agent.appendMessage(assistantWithUsage({ ...reporter, usage: usageWithInput(0), stopReason: "aborted" }));
 
-		expect(session.getContextUsage({ contextWindow: 10000 })).toMatchObject({ tokens: 7320, percent: 73.2 });
+		expect(session.getContextUsage({ contextWindow: 10000 })).toMatchObject({
+			tokens: 7320,
+			contextWindow: 10000,
+			percent: 73.2,
+		});
 	});
 
 	it("measures keep-context approval against the execution model restored after plan mode", async () => {

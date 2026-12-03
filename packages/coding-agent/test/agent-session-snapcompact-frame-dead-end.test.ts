@@ -36,7 +36,8 @@ const CJK_DRAWABLE = (await snapcompact.scanRenderability(`¶user: 第0轮 ${CJK
 const SONNET = pinnedModel("anthropic", "claude-sonnet-4-5");
 /** End a threshold-tripping turn against the 60k trigger; `resume` runs maintenance without extending the branch. */
 function maintain(session: AgentSession, resume = true): Promise<void> {
-	return endTurn(session, assistant(SONNET, "Done.", 190_000, 1000), { resume });
+	// The session's own model reports the usage: another model's count is in another accounting.
+	return endTurn(session, assistant(session.model ?? SONNET, "Done.", 190_000, 1000), { resume });
 }
 
 const harness = useSnapcompactSessions();

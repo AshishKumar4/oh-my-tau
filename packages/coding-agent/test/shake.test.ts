@@ -959,7 +959,10 @@ describe("AgentSession shake", () => {
 				},
 			},
 		]);
+		// The turns carry the session model's identity: another model's usage is in another accounting.
 		session.agent.streamFn = createMockModel({
+			id: session.model?.id,
+			provider: session.model?.provider,
 			responses: [
 				{
 					content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }],

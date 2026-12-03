@@ -10,12 +10,12 @@
  * {@link buildAsyncNotifyBatchMessage} folds whatever queued between two
  * injections into one message.
  */
+import { escapeHarnessText } from "../harness/content";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { ASYNC_NOTIFY_MESSAGE_TYPE, type AsyncNotifyDetails, type AsyncNotifyReport } from "./transcript/messages";
 import { NOTIFY_MAX_LINES, type NotifyBatch } from "../async/notify";
 import asyncNotifyTemplate from "../prompts/tools/async-notify.md" with { type: "text" };
 import { commandIdentity } from "./async-job-delivery";
-import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 
 /** What a notice reports on: a background job, or a supervised service. */
@@ -85,9 +85,9 @@ export function buildAsyncNotifyBatchMessage(entries: AsyncNotifyEntry[]): Custo
 		reports: blocks.map(({ command, report }) => ({
 			...report,
 			service: report.type === "service",
-			command: command === undefined ? undefined : escapeHarnessTags(commandIdentity(command)),
-			pattern: escapeHarnessTags(report.pattern),
-			lines: report.lines.map(line => escapeHarnessTags(line)),
+			command: command === undefined ? undefined : escapeHarnessText(commandIdentity(command)),
+			pattern: escapeHarnessText(report.pattern),
+			lines: report.lines.map(line => escapeHarnessText(line)),
 		})),
 	});
 	return {
