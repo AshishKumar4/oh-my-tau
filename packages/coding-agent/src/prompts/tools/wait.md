@@ -4,6 +4,7 @@ Nothing you started running and no answer owed? Returns at once; so does a wait 
 - MUST wait only on your own jobs/services, or rarely the answer to a question that blocks you.
 - NEVER wait for another agent's progress or for messages nobody owes you.
 - Agent you wait on is waiting on you? Answer it first.
+- Open items? Work on them instead: a running job wakes you with its result when it finishes. With open todo items, `wait` hands them back once; call it again only if every item needs the result.
 - Result in, other jobs still running? SHOULD act on it before waiting again.
 - Waiting on something no job of yours reports (a CI run, a deploy, a set time)? Start one async `bash` watcher that exits once it holds (`until <check>; do sleep 60; done`), its `timeout` the longest wait worth having, then {% if endTurn %}end your turn: its finish starts your next one{% else %}call `wait`: its finish ends the wait{% endif %}. NEVER ask the user to check back later instead.
 {% if endTurn %}
