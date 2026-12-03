@@ -235,9 +235,11 @@ describe("token accounting", () => {
 	it("finds the last non-aborted assistant usage", () => {
 		const aborted: AssistantMessage = { ...assistant("Aborted", usage(300, 150)), stopReason: "aborted" };
 		const entries = [msg(user("Hello")), msg(assistant("Hi", usage(100, 50)))];
-		expect(getLastAssistantUsage([...entries, msg(assistant("Good", usage(200, 100)))])!.input).toBe(200);
-		expect(getLastAssistantUsage([...entries, msg(aborted)])!.input).toBe(100);
-		expect(getLastAssistantUsage([msg(user("Hello"))])).toBeUndefined();
+		// A tokenizer without a model identity accepts every report.
+		const reader = new Tokenizer();
+		expect(getLastAssistantUsage([...entries, msg(assistant("Good", usage(200, 100)))], reader)?.input).toBe(200);
+		expect(getLastAssistantUsage([...entries, msg(aborted)], reader)?.input).toBe(100);
+		expect(getLastAssistantUsage([msg(user("Hello"))], reader)).toBeUndefined();
 	});
 
 	it.each([

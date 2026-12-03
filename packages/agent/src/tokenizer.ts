@@ -413,15 +413,8 @@ export class Tokenizer {
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
 		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
 		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
-		const compat = model?.compat;
-		this.#readsDeploymentSignatures =
-			model?.api === "anthropic-messages" &&
-			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
-				model.thinking?.prefixBinding === true);
-		this.#factoryGeminiWire =
-			model?.api === "factory-droid-agent" &&
-			model.id !== undefined &&
-			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
+		this.#readsDeploymentSignatures = readsDeploymentSignatures(model);
+		this.#factoryGeminiWire = factoryGeminiWire(model);
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
@@ -567,8 +560,34 @@ export class Tokenizer {
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);
-		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
+		const measured = this.#withPayloadSignatures(message, plan);
+		if (!hasOpaqueThinkingSignature(measured)) return this.#counter.count(measured, plan);
+		return this.#countAssistantWithOpaqueReplay(measured, plan, excludeEncryptedReasoning, latestTurn);
+	}
+
+	/**
+	 * A saved turn leaves out the thinking signatures its native payload's reasoning items stand
+	 * for, and the items still go on the wire. With no reported reasoning tokens to price the
+	 * replay, each item prices as the signature it stood for before the save.
+	 */
+	#withPayloadSignatures(message: AssistantMessage, plan: natives.ReplayPlan): AssistantMessage {
+		if (!plan.signatures || this.#replayedReasoningTokens(message) !== null) return message;
+		if (message.content.some(block => block.type === "thinking" && block.thinkingSignature)) return message;
+		// The items as the turn recorded them, which is what each signature carried.
+		const items = getNativeResponsesHistoryItems(message, this.#reasoningReader) ?? [];
+		const signatures = items.flatMap(item => (item.type === "reasoning" ? [stringifyJson(item) ?? ""] : []));
+		if (signatures.length === 0) return message;
+		let next = 0;
+		const content = message.content.map(block =>
+			block.type === "thinking" && next < signatures.length
+				? { ...block, thinkingSignature: signatures[next++] }
+				: block,
+		);
+		// Reasoning items without a thinking block of their own ride on bare ones.
+		const unplaced = signatures
+			.slice(next)
+			.map(thinkingSignature => ({ type: "thinking" as const, thinking: "", thinkingSignature }));
+		return { ...message, content: [...unplaced, ...content] };
 	}
 
 	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */
@@ -750,7 +769,45 @@ export class Tokenizer {
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
 			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
+			readsDeploymentSignatures(model) === this.#readsDeploymentSignatures &&
+			factoryGeminiWire(model) === this.#factoryGeminiWire &&
+			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
+			sameModelIdentity(modelIdentity(model), this.#model)
 		);
 	}
+
+	/**
+	 * Whether a provider usage figure reported for `turn`'s model is in this tokenizer's
+	 * accounting: the model it counts for (provider and id, as a turn's overflow is attributed)
+	 * reported it. Another model's figure is in another tokenizer's units and describes another
+	 * request (its own replayed reasoning, prompt and schemas), so it cannot stand for this
+	 * model's context. A tokenizer built without a model identity accepts every report.
+	 */
+	countsUsageOf(turn: Pick<AssistantMessage, "provider" | "model">): boolean {
+		const model = this.#model;
+		return model === undefined || (turn.provider === model.provider && turn.model === model.id);
+	}
+}
+
+/** Whether a Claude turn's signed reasoning replays only on the deployment that signed it. */
+function readsDeploymentSignatures(model: TokenizerModel | null | undefined): boolean {
+	const compat = model?.compat;
+	return (
+		model?.api === "anthropic-messages" &&
+		((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint === true) ||
+			model.thinking?.prefixBinding === true)
+	);
+}
+
+/** Factory's Gemini generate wire, whose replay keeps only Google-origin reasoning. */
+function factoryGeminiWire(model: TokenizerModel | null | undefined): boolean {
+	return (
+		model?.api === "factory-droid-agent" &&
+		model.id !== undefined &&
+		isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId })
+	);
+}
+
+function sameModelIdentity(left: ModelIdentity | undefined, right: ModelIdentity | undefined): boolean {
+	return left?.api === right?.api && left?.provider === right?.provider && left?.id === right?.id;
 }
