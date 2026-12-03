@@ -1,15 +1,18 @@
 import { scheduler } from "node:timers/promises";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEnvApiKey } from "../env-api-key";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { isUsageLimitOutcome } from "../error/rate-limit";
+import { calculateRateLimitBackoffMs, isAccountBillingExhaustion, isUsageLimitOutcome } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
+import { HOUR_MS } from "../usage/shared";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
 import {
 	ACCOUNT_POLICY_BLOCK_SCOPE,
+	ACCOUNT_WIDE_BLOCK_SCOPE,
 	AUTH_BLOCK_SCOPE,
 	DEFAULT_BLOCK_MS,
 	credentialBlockScopesForRequest,
@@ -22,11 +25,13 @@ import {
 import type { CredentialBlocks } from "./blocks";
 import type { KeyOverrides } from "./cascade";
 import type { SessionAffinity } from "./affinity";
+import { type AccountPolicies, isPoolCredential, oauthEntitlementFilter } from "./policy";
 import type { CredentialPool } from "./pool";
 import type { AuthCredentialStore } from "./store";
 import {
 	type AuthCredential,
 	type CredentialBlockStatus,
+	type CredentialPoolSummary,
 	type CredentialRotation,
 	type InvalidateCredentialMatchingOptions,
 	type LimitsApi,
@@ -38,6 +43,7 @@ import {
 } from "./types";
 import type { UsageService } from "./usage";
 import {
+	isLiveUsageReport,
 	isUsageLimitExhausted,
 	isUsageLimitReached,
 	scopedUsageLimits,
@@ -45,6 +51,8 @@ import {
 	windowResetAt,
 } from "./usage-report";
 
+/** Standing denials need a setting change: bounded so fixing it self-heals, far past a rotate-and-retry. */
+const STANDING_DENIAL_BLOCK_MS = 6 * HOUR_MS;
 /**
  * Longest sibling block {@link RateLimits.rotate} sleeps out instead of giving
  * up. Covers capacity 429s ("Resets in 0s", sub-second `retryDelay`) that
@@ -64,6 +72,8 @@ export type CredentialBlockRouting = {
 	rankingContext: CredentialRankingContext;
 	blockScope: string | undefined;
 	siblingBlockScopes: readonly string[];
+	/** The request model's account entitlements, which cross-pool OAuth candidates must match. */
+	accountIds?: readonly string[];
 };
 
 /** Dependencies for rate-limit marking and credential rotation. */
@@ -75,6 +85,7 @@ export interface RateLimitsDeps {
 	affinity: SessionAffinity;
 	usage: UsageService;
 	strategies: RankingStrategyResolver;
+	policies: AccountPolicies;
 }
 
 /** Usage-limit marking, credential rotation after failures, and bearer-matched invalidation. */
@@ -96,17 +107,19 @@ export class RateLimits implements LimitsApi {
 		const entries = pool.entries(provider);
 		const result: CredentialBlockStatus[] = [];
 		let priority = Infinity;
+		// The two stored pools rank in the configured pool order; a static key comes last.
+		const poolOrder = this.#deps.policies.poolOrder(provider);
 		for (const [index, { id, credential }] of entries.entries()) {
-			if (!affinity.allows(provider, sessionId, credential)) continue;
+			if (!affinity.allows(provider, sessionId, credential) || blocks.isHeld(provider, index, modelId)) continue;
 			let rank: number;
 			if (credential.type === "oauth") {
 				if (!credential.access && !credential.refresh) continue;
-				rank = 0;
+				rank = poolOrder.indexOf("oauth");
 			} else {
 				if (!credential.key || credential.key === keyless) continue;
-				if (credential.source === "login") rank = 1;
+				if (credential.source === "login") rank = poolOrder.indexOf("api_key");
 				else if (overrides.fallbackKey(provider) !== undefined || getEnvApiKey(provider)) continue;
-				else rank = 2;
+				else rank = poolOrder.length;
 			}
 			if (rank > priority) continue;
 			if (rank < priority) {
@@ -129,11 +142,7 @@ export class RateLimits implements LimitsApi {
 
 	/** Replaces the provider's pool entries with the store's current rows. */
 	#resyncPool(provider: string): void {
-		const latestRows = this.#deps.store.listAuthCredentials(provider);
-		this.#deps.pool.replace(
-			provider,
-			latestRows.map(row => ({ id: row.id, credential: row.credential })),
-		);
+		this.#deps.pool.reloadProvider(provider);
 	}
 
 	/** Marks a credential suspect through the broker hook (reloading the pool when none is wired), then resyncs the pool. */
@@ -153,10 +162,42 @@ export class RateLimits implements LimitsApi {
 		sessionId: string | undefined,
 		failed: { type: AuthCredential["type"]; index: number; explicit: boolean },
 	): void {
+		// Pins are per pool: only the pool the failed credential served from is released.
 		const sticky = this.#deps.affinity.get(provider, sessionId);
-		if (!failed.explicit || (sticky?.type === failed.type && sticky.index === failed.index)) {
+		if (sticky?.type !== failed.type) return;
+		if (!failed.explicit || sticky.index === failed.index) {
 			this.#deps.affinity.clear(provider, sessionId);
 		}
+	}
+
+	/**
+	 * The provider's stored pools in serving order with member and blocked counts; see {@link LimitsApi.pools}.
+	 */
+	pools(provider: string, modelId?: string, sessionId?: string): CredentialPoolSummary[] {
+		const entries = this.#deps.pool.credentials(provider).map((credential, index) => ({ credential, index }));
+		const summaries: CredentialPoolSummary[] = [];
+		for (const kind of this.#deps.policies.poolOrder(provider)) {
+			const routing = this.#credentialBlockRouting(provider, kind, modelId);
+			const members = entries.filter(
+				entry =>
+					entry.credential.type === kind &&
+					isPoolCredential(provider, entry.credential) &&
+					!this.#deps.blocks.isHeld(provider, entry.index) &&
+					this.#deps.affinity.allows(provider, sessionId, entry.credential),
+			);
+			if (members.length === 0) continue;
+			const deadlines = members.map(entry =>
+				this.#deps.blocks.blockedUntil(provider, routing.providerKey, entry.index, routing.siblingBlockScopes),
+			);
+			const blockedDeadlines = deadlines.filter((deadline): deadline is number => deadline !== undefined);
+			summaries.push({
+				kind,
+				members: members.length,
+				blocked: blockedDeadlines.length,
+				...(blockedDeadlines.length === members.length ? { retryAtMs: Math.min(...blockedDeadlines) } : {}),
+			});
+		}
+		return summaries;
 	}
 
 	async #resolveCredentialTarget(
@@ -194,16 +235,69 @@ export class RateLimits implements LimitsApi {
 		const sessionCredential = this.#deps.affinity.get(provider, sessionId);
 		return sessionCredential ? { ...sessionCredential, explicit: false } : undefined;
 	}
+
+	/**
+	 * Credentials a request can rotate to after `targetIndex` fails: its own pool's
+	 * siblings, then the provider's other stored pool (OAuth subscriptions or
+	 * pooled API keys). Static or migrated keys stay outside rotation: they serve
+	 * only after both pools, so they cannot mask an exhausted pool.
+	 *
+	 * A cross-pool OAuth candidate must pass the same account filter the strict
+	 * OAuth pass applies: when the model names entitled accounts and one is
+	 * stored, only those count. Otherwise rotation would report a switch the next
+	 * resolve refuses, and the request would retry the exhausted key. A session
+	 * restricted to an account pool rotates only inside it.
+	 */
+	#rotationCandidates(
+		provider: string,
+		sessionId: string | undefined,
+		credentialType: AuthCredential["type"],
+		targetIndex: number,
+		accountIds: readonly string[] | undefined,
+		modelId: string | undefined,
+	): Array<{ credential: AuthCredential; index: number }> {
+		const credentials = this.#deps.pool.credentials(provider);
+		const failed = credentials[targetIndex];
+		// A pooled credential rotates only within the pools; a static key is never a
+		// sibling of one, since selection serves it only after both pools are spent.
+		const pooled = failed === undefined || isPoolCredential(provider, failed);
+		// Entitlement counts only the accounts this session may use, as selection counts them.
+		const entitled = oauthEntitlementFilter(
+			credentials.filter(credential => this.#deps.affinity.allows(provider, sessionId, credential)),
+			accountIds,
+		);
+		const eligible = (credential: AuthCredential): boolean =>
+			credential.type === "oauth"
+				? entitled === undefined || entitled(credential)
+				: !pooled || isPoolCredential(provider, credential);
+		const candidates = credentials
+			.map((credential, index) => ({ credential, index }))
+			.filter(
+				entry =>
+					entry.index !== targetIndex &&
+					!this.#deps.blocks.isHeld(provider, entry.index, modelId) &&
+					(entry.credential.type === credentialType || pooled) &&
+					eligible(entry.credential) &&
+					this.#deps.affinity.allows(provider, sessionId, entry.credential),
+			);
+		// Same-pool siblings first: rotation stays in the serving pool while it can.
+		return [
+			...candidates.filter(entry => entry.credential.type === credentialType),
+			...candidates.filter(entry => entry.credential.type !== credentialType),
+		];
+	}
 	#credentialBlockRouting(
 		provider: string,
 		credentialType: AuthCredential["type"],
 		modelId: string | undefined,
 		blockScopeOverride?: string,
+		accountIds?: readonly string[],
 	): CredentialBlockRouting {
 		const providerKey = providerTypeKey(provider, credentialType);
 		const strategy = this.#deps.strategies(provider);
 		const rankingContext: CredentialRankingContext = { modelId };
 		const defaultBlockScope = strategy?.blockScope?.(rankingContext);
+		// An empty override writes the unscoped key, which every request checks.
 		const blockScope = blockScopeOverride ?? defaultBlockScope;
 		const requestBlockScopes = credentialBlockScopesForRequest(strategy, rankingContext, defaultBlockScope);
 		const siblingBlockScopes =
@@ -216,6 +310,7 @@ export class RateLimits implements LimitsApi {
 			rankingContext,
 			blockScope,
 			siblingBlockScopes,
+			accountIds,
 		};
 	}
 	async #blockCredentialForRotation(
@@ -264,23 +359,24 @@ export class RateLimits implements LimitsApi {
 					blockedUntil)
 				: blockedUntil;
 
-		const remainingCredentials = this.#deps.pool
-			.credentials(provider)
-			.map((credential, index) => ({ credential, index }))
-			.filter(
-				(entry): entry is { credential: AuthCredential; index: number } =>
-					entry.credential.type === credentialType &&
-					entry.index !== targetIndex &&
-					this.#deps.affinity.allows(provider, sessionId, entry.credential),
-			);
-
-		let availability = this.#siblingAvailability(provider, routing, remainingCredentials);
+		const siblings = this.#rotationCandidates(
+			provider,
+			sessionId,
+			credentialType,
+			targetIndex,
+			routing.accountIds,
+			routing.rankingContext.modelId,
+		);
+		let availability = this.#siblingAvailability(provider, credentialType, routing, siblings);
 		// Selection re-checks live usage for a blocked account whose block a
 		// healthy report may lift; rotation must judge siblings the same way, or
 		// a stale block reports "no sibling" while the next resolve would happily
 		// serve that account.
-		if (!availability.free && (await this.#probeHealableSiblings(provider, routing, remainingCredentials, probe))) {
-			availability = this.#siblingAvailability(provider, routing, remainingCredentials);
+		if (
+			!availability.free &&
+			(await this.#probeHealableSiblings(provider, credentialType, routing, siblings, probe))
+		) {
+			availability = this.#siblingAvailability(provider, credentialType, routing, siblings);
 		}
 		return availability.free
 			? { switched: true, blockedUntilMs: mergedBlockedUntil, priorBlockedUntilMs, priorBlockedUntilTimed }
@@ -307,6 +403,18 @@ export class RateLimits implements LimitsApi {
 		return poolUnavailableReason ? { switched: false, poolUnavailableReason } : { switched: false };
 	}
 
+	/** Block routing a sibling is judged by: the failed credential's, or its own pool's. */
+	#siblingRouting(
+		provider: string,
+		credentialType: AuthCredential["type"],
+		routing: CredentialBlockRouting,
+		sibling: { credential: AuthCredential },
+	): CredentialBlockRouting {
+		return sibling.credential.type === credentialType
+			? routing
+			: this.#credentialBlockRouting(provider, sibling.credential.type, routing.rankingContext.modelId);
+	}
+
 	/**
 	 * Whether any sibling is unblocked under the scopes selection reads; else the
 	 * earliest unblock. A sibling refused by model or organization policy adds
@@ -314,6 +422,7 @@ export class RateLimits implements LimitsApi {
 	 */
 	#siblingAvailability(
 		provider: string,
+		credentialType: AuthCredential["type"],
 		routing: CredentialBlockRouting,
 		siblings: readonly { credential: AuthCredential; index: number }[],
 	): { free: boolean; retryAtMs?: number } {
@@ -322,22 +431,23 @@ export class RateLimits implements LimitsApi {
 		for (const sibling of siblings) {
 			// Sibling availability must use the same scope set selection reads, or
 			// this reports a sibling as free that selection will then refuse.
+			const siblingRouting = this.#siblingRouting(provider, credentialType, routing, sibling);
 			const siblingBlockedUntil = this.#deps.blocks.blockedUntil(
 				provider,
-				routing.providerKey,
+				siblingRouting.providerKey,
 				sibling.index,
-				routing.siblingBlockScopes,
+				siblingRouting.siblingBlockScopes,
 			);
 			if (siblingBlockedUntil === undefined) return { free: true };
 			if (
 				this.#deps.blocks.isScopeBlocked(
 					provider,
-					routing.providerKey,
+					siblingRouting.providerKey,
 					sibling.index,
 					OAUTH_ORG_POLICY_BLOCK_SCOPE,
 				) ||
 				(modelPolicyScope !== undefined &&
-					this.#deps.blocks.isScopeBlocked(provider, routing.providerKey, sibling.index, modelPolicyScope))
+					this.#deps.blocks.isScopeBlocked(provider, siblingRouting.providerKey, sibling.index, modelPolicyScope))
 			) {
 				continue;
 			}
@@ -352,6 +462,7 @@ export class RateLimits implements LimitsApi {
 	 */
 	async #probeHealableSiblings(
 		provider: string,
+		credentialType: AuthCredential["type"],
 		routing: CredentialBlockRouting,
 		siblings: readonly { credential: AuthCredential; index: number }[],
 		probe: { baseUrl?: string; signal?: AbortSignal },
@@ -360,16 +471,17 @@ export class RateLimits implements LimitsApi {
 			Promise.all(
 				siblings
 					.filter(sibling => sibling.credential.type === "oauth")
-					.map(sibling =>
-						this.#deps.usage.probeBlocked(
+					.map(sibling => {
+						const siblingRouting = this.#siblingRouting(provider, credentialType, routing, sibling);
+						return this.#deps.usage.probeBlocked(
 							provider,
-							routing.providerKey,
+							siblingRouting.providerKey,
 							sibling.index,
 							sibling.credential,
-							routing.siblingBlockScopes,
+							siblingRouting.siblingBlockScopes,
 							probe,
-						),
-					),
+						);
+					}),
 			),
 			probe.signal,
 			"usage fetch aborted",
@@ -404,9 +516,22 @@ export class RateLimits implements LimitsApi {
 		// A limit stated for the requested model alone blocks only that model; the
 		// account keeps serving its other models and must not read as depleted.
 		const modelLimitScope = options?.modelScoped ? modelUsageLimitBlockScope(options.modelId) : undefined;
-		const routing = this.#credentialBlockRouting(provider, credentialType, options?.modelId, modelLimitScope);
+		// Exhausted credits or a spend cap stop the account for every model and do
+		// not lift within a retry window. A model quota window (`tier:fable`,
+		// Cursor `pool:api`) keeps its own scope and the short default block.
+		const billingExhausted = options?.errorMessage !== undefined && isAccountBillingExhaustion(options.errorMessage);
+		const routing = this.#credentialBlockRouting(
+			provider,
+			credentialType,
+			options?.modelId,
+			billingExhausted ? ACCOUNT_WIDE_BLOCK_SCOPE : modelLimitScope,
+			options?.accountIds,
+		);
 		const now = Date.now();
-		const requestedBlockedUntilMs = now + (options?.retryAfterMs ?? DEFAULT_BLOCK_MS);
+		// Without a provider hint, billing exhaustion takes the quota-exhausted
+		// backoff turn recovery uses, so a spent key is not re-tried a minute later.
+		const fallbackBlockMs = billingExhausted ? calculateRateLimitBackoffMs("QUOTA_EXHAUSTED") : DEFAULT_BLOCK_MS;
+		const requestedBlockedUntilMs = now + (options?.retryAfterMs ?? fallbackBlockMs);
 		let blockedUntil = requestedBlockedUntilMs;
 		// Heuristic/default fallbacks are guesses; provider-stated hints and
 		// report-derived extensions are timed.
@@ -427,15 +552,20 @@ export class RateLimits implements LimitsApi {
 				options?.signal,
 				"usage fetch aborted",
 			);
-			if (report) {
-				const scopedLimits = scopedUsageLimits(routing.strategy, report, routing.rankingContext);
+			// A failed fetch serves the last good report, however old. Only a live
+			// one may stretch this block past the provider's own retry hint: a
+			// report from before a saved reset (or before the window rolled)
+			// still shows the account exhausted until its old reset, and would
+			// re-block a recovered account for days.
+			const nowMs = Date.now();
+			if (report && isLiveUsageReport(report, nowMs)) {
+				const scopedLimits = scopedUsageLimits(routing.strategy, report, routing.rankingContext, nowMs);
 				if (isUsageLimitReached(scopedLimits)) {
-					const resetAtMs = usageResetAtMs(scopedLimits, Date.now());
+					const resetAtMs = usageResetAtMs(scopedLimits, nowMs);
 					if (resetAtMs && resetAtMs > blockedUntil) {
 						blockedUntil = resetAtMs;
 						providerTimed = true;
 					}
-					const nowMs = Date.now();
 					const exhaustedLimits = scopedLimits.filter(limit => isUsageLimitExhausted(limit));
 					const futureResets = exhaustedLimits
 						.map(limit => windowResetAt(limit.window))
@@ -463,6 +593,7 @@ export class RateLimits implements LimitsApi {
 			providerTimed,
 			{ baseUrl: options?.baseUrl, signal: options?.signal },
 		);
+		logSetAside(provider, targetCredentialId, "usage limit", rotation.blockedUntilMs, options?.errorMessage);
 		return {
 			...rotation,
 			requestedBlockedUntilMs,
@@ -576,7 +707,8 @@ export class RateLimits implements LimitsApi {
 	 *   block only that requested model, then rotate. A denial naming another model or provider changes nothing.
 	 * - exact OAuth organization denial → persist a longer account-wide block.
 	 * - other account-scoped policy denial → temporarily block that account
-	 *   without marking its credential suspect, then rotate through siblings.
+	 *   without marking its credential suspect, then rotate through siblings; an
+	 *   org-wide OAuth denial blocks it provider-wide for six hours.
 	 * - otherwise (hard 401 / auth failure) → mark the credential suspect (or
 	 *   reload when no broker hook is wired) and block it, then drop matching
 	 *   sticky state.
@@ -611,6 +743,8 @@ export class RateLimits implements LimitsApi {
 				modelScoped: AIError.isModelScopedLimit(error),
 				baseUrl: options?.baseUrl,
 				modelId: options?.modelId,
+				accountIds: options?.accountIds,
+				errorMessage: message,
 				apiKey: options?.apiKey,
 				credentialId: options?.credentialId,
 				signal: options?.signal,
@@ -631,6 +765,7 @@ export class RateLimits implements LimitsApi {
 				sessionCredential?.type ?? "oauth",
 				options?.modelId,
 				modelPolicyScope,
+				options?.accountIds,
 			);
 			if (!sessionCredential) {
 				// A request-layer recovery may have already recorded the refusal and dropped the pin.
@@ -643,16 +778,32 @@ export class RateLimits implements LimitsApi {
 				AIError.isAnthropicOAuthOrganizationDenial(provider, error);
 			routing.blockScope =
 				modelPolicyScope ?? (orgPolicy ? OAUTH_ORG_POLICY_BLOCK_SCOPE : ACCOUNT_POLICY_BLOCK_SCOPE);
+			// A standing denial (a key rejected for its workspace) holds until someone
+			// changes a setting and denies every model, so re-selecting the credential
+			// each minute only spends a failed request per minute. A per-request content
+			// denial keeps the short window.
+			const blockMs = orgPolicy
+				? OAUTH_ORG_POLICY_BLOCK_MS
+				: AIError.isAnthropicWorkspaceDenial(error)
+					? STANDING_DENIAL_BLOCK_MS
+					: DEFAULT_BLOCK_MS;
 			this.#releaseAffinity(provider, sessionId, sessionCredential);
 			const mark = await this.#blockCredentialForRotation(
 				provider,
 				sessionId,
 				sessionCredential.type,
 				sessionCredential.index,
-				Date.now() + (orgPolicy ? OAUTH_ORG_POLICY_BLOCK_MS : DEFAULT_BLOCK_MS),
+				Date.now() + blockMs,
 				routing,
 				false,
 				{ signal: options?.signal },
+			);
+			logSetAside(
+				provider,
+				this.#deps.pool.entries(provider)[sessionCredential.index]?.id,
+				modelPolicy ? "model policy" : "account policy",
+				mark.blockedUntilMs,
+				message,
 			);
 			const rotation = await awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
 			if (rotation.switched || sessionCredential.type !== "oauth") return rotation;
@@ -663,15 +814,21 @@ export class RateLimits implements LimitsApi {
 		const providerKey = providerTypeKey(provider, sessionCredential.type);
 		// Snapshot sibling availability before mutating so a soft-deleting
 		// suspect hook can't reindex the answer out from under us.
-		const hasSibling = this.#deps.pool
-			.credentials(provider)
-			.some(
-				(credential, index) =>
-					credential.type === sessionCredential.type &&
-					index !== sessionCredential.index &&
-					!this.#deps.blocks.isBlocked(provider, providerKey, index) &&
-					this.#deps.affinity.allows(provider, sessionId, credential),
-			);
+		const hasSibling = this.#rotationCandidates(
+			provider,
+			sessionId,
+			sessionCredential.type,
+			sessionCredential.index,
+			options?.accountIds,
+			options?.modelId,
+		).some(
+			candidate =>
+				!this.#deps.blocks.isBlocked(
+					provider,
+					providerTypeKey(provider, candidate.credential.type),
+					candidate.index,
+				),
+		);
 		const target = this.#deps.pool.entries(provider)[sessionCredential.index];
 		this.#releaseAffinity(provider, sessionId, sessionCredential);
 		this.#deps.blocks.mark(
@@ -680,6 +837,14 @@ export class RateLimits implements LimitsApi {
 			sessionCredential.index,
 			Date.now() + DEFAULT_BLOCK_MS,
 			AUTH_BLOCK_SCOPE,
+		);
+		// The block map keeps the longest block, so report the one it now holds.
+		logSetAside(
+			provider,
+			target?.id,
+			"auth failure",
+			this.#deps.blocks.blockedUntil(provider, providerKey, sessionCredential.index, AUTH_BLOCK_SCOPE),
+			message,
 		);
 
 		if (target && AIError.isInvalidatedOAuthTokenError(error)) {
@@ -693,6 +858,26 @@ export class RateLimits implements LimitsApi {
 
 		return { switched: hasSibling };
 	}
+}
+
+/**
+ * Records why a provider error set a credential aside. The provider's own words
+ * reach no session journal, and the transport logs only the status.
+ */
+function logSetAside(
+	provider: string,
+	credentialId: number | undefined,
+	reason: string,
+	blockedUntilMs: number | undefined,
+	providerMessage: string | undefined,
+): void {
+	logger.warn("Credential set aside after a provider error", {
+		provider,
+		credentialId,
+		reason,
+		blockedUntil: blockedUntilMs === undefined ? undefined : new Date(blockedUntilMs).toISOString(),
+		providerMessage: providerMessage?.slice(0, 500),
+	});
 }
 
 /**

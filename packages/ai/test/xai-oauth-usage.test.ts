@@ -243,14 +243,14 @@ describe("xai-oauth usage provider", () => {
 		expect(report.limits[0]?.amount).toMatchObject({ used: 9624, limit: 9516 });
 		expect(report.limits[0]?.notes?.[0]).toContain("enforcement uncertain");
 		expect(xaiOauthRankingStrategy.scopeLimits?.(report, { modelId: "grok-4.7" })).toEqual([]);
-		expect(reserveUsageLimits(xaiOauthRankingStrategy, report, { modelId: "grok-4.7" })).toEqual([]);
+		expect(reserveUsageLimits(xaiOauthRankingStrategy, report, { modelId: "grok-4.7" }, Date.now())).toEqual([]);
 		expect(xaiOauthRankingStrategy.findWindowLimits(report).secondary).toBeUndefined();
 
 		const monthlyOnly = await usage({ config: { isUnifiedBillingUser: true } });
 		expect(isUsageLimitReached(xaiOauthRankingStrategy.scopeLimits?.(monthlyOnly) ?? [])).toBe(true);
-		expect(reserveUsageLimits(xaiOauthRankingStrategy, monthlyOnly, { modelId: "grok-4.7" })[0]?.status).toBe(
-			"exhausted",
-		);
+		expect(
+			reserveUsageLimits(xaiOauthRankingStrategy, monthlyOnly, { modelId: "grok-4.7" }, Date.now())[0]?.status,
+		).toBe("exhausted");
 
 		const explicitWeekly = await usage({ config: { ...credits.config, creditUsagePercent: 2 } });
 		expect(isUsageLimitReached(xaiOauthRankingStrategy.scopeLimits?.(explicitWeekly) ?? [])).toBe(true);

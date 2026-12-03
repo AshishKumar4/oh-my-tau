@@ -30,6 +30,7 @@ const builtInOAuthProviders: OAuthProviderInfo[] = PROVIDER_REGISTRY.filter(
 		name: policy?.loginWarning === undefined ? provider.name : `${provider.name} (at your own risk)`,
 		available: provider.available ?? true,
 		storeCredentialsAs: provider.storeCredentialsAs,
+		acceptsApiKey: provider.acceptsApiKey,
 		...(policy?.loginGroup ? { loginGroup: policy.loginGroup } : {}),
 	};
 });

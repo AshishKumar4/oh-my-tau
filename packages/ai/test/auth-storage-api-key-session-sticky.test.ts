@@ -113,7 +113,7 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 		expect(await authStorage.keys.get("opencode-go", "session-1")).toBe("oc-key-b");
 	});
 
-	test("a provider without a ranking strategy keeps its hashed key order once a block expires", async () => {
+	test("a provider without a ranking strategy keeps a session on its failover key once the block expires", async () => {
 		if (!authStorage) throw new Error("test setup failed");
 		const start = Date.now();
 
@@ -127,11 +127,12 @@ describe("AuthStorage OpenCode Go API-key session stickiness", () => {
 
 		// A 429 blocks the key the session is on, so it moves to the next key in its hashed order.
 		await authStorage.limits.markReached("deepseek", "session-1", { apiKey: first, retryAfterMs: 10 * MINUTE_MS });
-		expect(await authStorage.keys.get("deepseek", "session-1")).not.toBe(first);
+		const failover = await authStorage.keys.get("deepseek", "session-1");
+		expect(failover).not.toBe(first);
 
-		// Once the block expires the session is back on its first key: no pin holds it on the failover key.
+		// Once the block expires the session's pin keeps it on the key its cache is warm on.
 		vi.spyOn(Date, "now").mockReturnValue(start + HOUR_MS);
-		expect(await authStorage.keys.get("deepseek", "session-1")).toBe(first);
+		expect(await authStorage.keys.get("deepseek", "session-1")).toBe(failover);
 	});
 
 	test("re-ranks a session whose pin has sat idle past the provider's warm window", async () => {

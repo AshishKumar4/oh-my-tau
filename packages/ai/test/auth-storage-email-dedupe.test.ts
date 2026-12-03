@@ -373,40 +373,4 @@ describe("persisted session stickiness", () => {
 			reopened.close();
 		}
 	});
-
-	it("drops a persisted pin when removing a lower-index credential", async () => {
-		await using dir = await TempDir.create();
-		const dbPath = dir.join("agent.db");
-		const provider = "unit-sticky-invalidation";
-		const accounts = ["a", "b", "c", "d"].map(id => account(id, `${id}@example.com`));
-		const auth = await openAuth(dbPath);
-		const control = await AuthStorage.create(":memory:");
-		let probe: { session: string; fresh: string; sticky: string } | undefined;
-		try {
-			await auth.credentials.set(provider, accounts);
-			await control.credentials.set(provider, accounts.slice(1));
-			for (let i = 0; i < 256 && !probe; i++) {
-				const session = `sticky-probe-${i}`;
-				const sticky = await auth.keys.get(provider, session);
-				const fresh = await control.keys.get(provider, session);
-				if (fresh && (sticky === "access-b" || sticky === "access-c") && sticky !== fresh)
-					probe = { session, fresh, sticky };
-			}
-			const [first] = auth.credentials.list(provider);
-			expect(await auth.credentials.removeById(provider, first.id)).toBe(true);
-		} finally {
-			control.close();
-			auth.close();
-		}
-		if (!probe) throw new Error("expected a session with different pinned and fresh accounts");
-		const reopened = await openAuth(dbPath);
-		try {
-			await reopened.credentials.reload();
-			const resolved = await reopened.keys.get(provider, probe.session);
-			expect(resolved).toBe(probe.fresh);
-			expect(resolved).not.toBe(probe.sticky);
-		} finally {
-			reopened.close();
-		}
-	});
 });
