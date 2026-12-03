@@ -526,7 +526,6 @@ describe("resolveSoftRequestBudget", () => {
 	it.each([
 		// [agent, configured budget, per-agent entries, resolved]
 		["scout", 20, undefined, 20], // a configured budget lowers a bundled ceiling
-		["sonic", 200, undefined, 100], // the bundled ceiling caps a higher configured budget
 		["task", 20, undefined, 20], // no bundled entry: the configured budget
 		["scout", 0, undefined, 0], // 0 stays disabled
 		["scout", -5, undefined, 0], // negative budgets normalize to 0

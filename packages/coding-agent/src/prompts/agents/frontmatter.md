@@ -23,5 +23,11 @@ advisor: {{ advisor | tojson }}
 {% if autoloadSkills %}
 autoloadSkills: {{ autoloadSkills | tojson }}
 {% endif %}
+{% if sidekick %}
+sidekick: true
+{% endif %}
+{% if pinModel %}
+pinModel: true
+{% endif %}
 ---
 {{body}}

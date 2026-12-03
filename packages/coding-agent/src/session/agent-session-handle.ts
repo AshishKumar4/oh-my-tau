@@ -39,14 +39,13 @@ import type {
 	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
-	ResolvedRoleModel,
 	RoleModelCycle,
-	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
+import type { ModelSelection, ModelSelectionResult } from "./model-switch";
 import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
@@ -156,6 +155,8 @@ export interface AgentSessionHandle {
 	getAdvisorStatusOverview(): AgentSessionAdvisorOverview;
 	/** Session-local general-purpose agents pinned to user-tagged models. */
 	getSessionAgents(): AgentDefinition[];
+	/** Names the session's harness profile presents omp's tools under (`read` → `Read`). */
+	getToolRefs(): Readonly<Record<string, string>>;
 	/** Whether a message from `from` still waits for a turn of its own. */
 	hasQueuedIrcFrom(from: string): boolean;
 	/** Whether a queued IRC message, injected as a user turn at the next step boundary, ends a `wait`. */
@@ -337,21 +338,13 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	/** Switch model without persisting it as the default. */
-	setModelTemporary(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
-	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;
-	/** Cycle through role models. */
-	cycleRoleModels(
-		roleOrder: readonly string[],
-		direction?: "forward" | "backward",
-	): Promise<RoleModelCycleResult | undefined>;
-	/** Apply a resolved role model. */
-	applyRoleModel(entry: ResolvedRoleModel): Promise<void>;
+	/**
+	 * Apply a user's model selection in the session that owns this one, through its switch policy
+	 * (`AgentSession.selectModel`): it may compact first, and may keep the current model.
+	 */
+	selectModel(selection: ModelSelection): Promise<ModelSelectionResult>;
 	/** Service tier in effect for `model`. */
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	/** Whether fast mode is active. */

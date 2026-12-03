@@ -7,7 +7,8 @@ import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { IrcBus } from "../irc/bus";
 import { deriveJobSlug, sanitizeJobSlug } from "./job-id";
-
+import { renderedEnvelopeOf, withRenderedEnvelope } from "../harness/content";
+import type { SafeString } from "../harness/content";
 import { yieldQueueStaleMessage } from "../session/yield-queue";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
@@ -66,7 +67,7 @@ const DEFAULT_MAX_RUNNING_JOBS = 15;
 export const ASYNC_JOB_MANAGER_SHUTDOWN_REASON = Symbol("AsyncJobManager shutdown");
 
 /** Kind of work a managed job runs; drives job-row badges and delivery labels. */
-export type AsyncJobType = "bash" | "task" | "eval";
+export type AsyncJobType = "bash" | "task" | "eval" | "monitor";
 
 /** Settled job-body payload: delivery text plus its parsed structured output. */
 export interface AsyncJobRunResult {
@@ -410,7 +411,7 @@ export interface AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: { id?: string; ownerId?: string; agentId?: string; deliver?: boolean },
 	): string;
 	/** Cancel one running job; a filter whose owner does not match reads as not-found. */
 	cancel(id: string, filter?: AsyncJobFilter): boolean;
@@ -431,8 +432,11 @@ export interface AsyncJobManagerApi {
 	/** Stop watching jobs, re-enqueueing skipped deliveries. */
 	unwatchJobs(jobIds: string[]): number;
 	acknowledgeDeliveries(jobIds: string[]): number;
-	/** Mark settled job results as recovered by a foreground snapshot. */
-	consumeJobResults(jobIds: string[]): number;
+	/**
+	 * Mark settled job results as recovered by a foreground snapshot. Each instance names
+	 * the job its caller read; one whose id now names a later job is skipped.
+	 */
+	consumeJobResults(jobs: readonly AsyncJobInstance[]): number;
 	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
@@ -448,6 +452,8 @@ export interface AsyncJobManagerApi {
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean>;
+	/** Cancel `jobIds`, then wait until `deadlineAt`; unknown ids are skipped. */
+	cancelAndReapJobs(jobIds: readonly string[], deadlineAt: number): Promise<AsyncJobReapResult>;
 	/** Cancel every job owned by `ownerId`, then wait until `deadlineAt`. */
 	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult>;
 	drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean>;
@@ -462,6 +468,9 @@ export interface AsyncJobManagerApi {
 function distinctJobIds(jobIds: string[]): string[] {
 	return Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
 }
+
+/** One job, by id and start: an id can name a later job once this one's row is evicted. */
+export type AsyncJobInstance = Pick<AsyncJob, "id" | "startTime">;
 
 export class AsyncJobManager implements AsyncJobManagerApi {
 	static #instance: AsyncJobManager | undefined;
@@ -676,6 +685,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				});
 				job.endTime = Date.now();
 				const text = typeof outcome === "string" ? outcome : outcome.text;
+				if (typeof outcome !== "string") withRenderedEnvelope(job, renderedEnvelopeOf(outcome, text));
 				const structured = typeof outcome === "string" ? undefined : outcome.structured;
 				if (structured) job.structured = structured;
 				if (typeof outcome !== "string" && outcome.agentOutputPublished !== undefined) {
@@ -693,6 +703,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				job.endTime = Date.now();
 				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
 				const errorText = error instanceof Error ? error.message : String(error);
+				if (error instanceof Error) withRenderedEnvelope(job, renderedEnvelopeOf(error, errorText));
 				job.errorText = errorText;
 				if (job.status !== "cancelled") {
 					job.status = "failed";
@@ -743,6 +754,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				agentOutputPublished: result.agentOutputPublished,
 			},
 			result.text,
+			renderedEnvelopeOf(result, result.text),
 		);
 	}
 
@@ -754,19 +766,24 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		type: AsyncJobType,
 		label: string,
 		errorText: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: { id?: string; ownerId?: string; agentId?: string; deliver?: boolean },
 	): string {
 		return this.#publishSettled(type, label, options, { status: "failed", errorText }, errorText);
 	}
 
-	/** Record an already-settled job outside the running slots, then queue its delivery and eviction. */
+	/**
+	 * Record an already-settled job outside the running slots, then queue its delivery and eviction.
+	 * With `deliver: false` the result stays readable but is never pushed to the owner.
+	 */
 	#publishSettled(
 		type: AsyncJobType,
 		label: string,
-		options: { id?: string; ownerId?: string; agentId?: string },
+		options: { id?: string; ownerId?: string; agentId?: string; deliver?: boolean },
 		settled: Pick<AsyncJob, "status" | "resultText" | "errorText" | "structured" | "agentOutputPublished">,
 		deliveryText: string,
+		envelope?: SafeString,
 	): string {
+		const deliver = options.deliver !== false;
 		if (this.#disposed) throw new Error("Async job manager is disposed");
 		const now = Date.now();
 		const job: AsyncJob = {
@@ -781,10 +798,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			agentId: options.agentId,
 			...settled,
 		};
+		withRenderedEnvelope(job, envelope);
 		this.#jobs.set(job.id, job);
 		this.#evicted.delete(job.id);
 		this.#recordAgentReply(job);
-		this.#enqueueDelivery(job.id, deliveryText);
+		if (deliver) this.#enqueueDelivery(job.id, deliveryText);
+		else this.#suppressedDeliveries.add(job.id);
 		this.#scheduleEviction(job.id);
 		this.#notifyJobsChanged(job.id);
 		return job.id;
@@ -944,8 +963,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Suppresses queued delivery and marks retained bodies as consumed so later
 	 * snapshots report execution state without replaying the same result.
 	 */
-	consumeJobResults(jobIds: string[]): number {
-		const uniqueJobIds = distinctJobIds(jobIds);
+	consumeJobResults(jobs: readonly AsyncJobInstance[]): number {
+		// Once a job's row is evicted its id may name a later job, even another owner's,
+		// whose result is not the caller's to consume or to keep from delivery.
+		const uniqueJobIds = Array.from(
+			new Set(jobs.filter(job => this.#jobs.get(job.id)?.startTime === job.startTime).map(job => job.id)),
+		);
 		// Record the superseded push BEFORE acknowledging: acknowledgement drops
 		// the queued entry, so `isDeliveryPending` is false by the time the
 		// per-job consume below runs, and the delivery line could no longer tell a
@@ -1075,23 +1098,27 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Cancel every job owned by `ownerId`, then wait only until `deadlineAt`.
-	 * The returned completion keeps waiting for actual process settlement when
-	 * the deadline expires, so callers can move that cleanup out of the
-	 * user-visible Task wait without losing ownership of the live work.
+	 * Cancel the given jobs, then wait only until `deadlineAt` for them to
+	 * settle. The returned completion keeps waiting for actual process
+	 * settlement when the deadline expires, so callers can move that cleanup
+	 * out of the user-visible wait without losing ownership of the live work.
+	 * Unknown ids are skipped.
 	 */
-	async cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult> {
-		this.cancelAll({ ownerId });
-		const timeoutMs = Math.max(0, deadlineAt - Date.now());
-		const settled = await this.waitForOwnerJobs(ownerId, { timeoutMs });
-		if (settled) {
+	async cancelAndReapJobs(jobIds: readonly string[], deadlineAt: number): Promise<AsyncJobReapResult> {
+		const jobs = jobIds.flatMap(id => this.#jobs.get(id) ?? []);
+		for (const job of jobs) this.cancel(job.id);
+		const completion = Promise.all(jobs.map(job => job.promise)).then(() => {});
+		const unsettled = () => jobs.filter(job => job.endTime === undefined).map(job => job.id);
+		if (unsettled().length === 0 || (await this.#waitForDeliveryPromise(completion, deadlineAt))) {
 			return { settled: true, pendingJobIds: [], completion: Promise.resolve() };
 		}
-		const pendingJobIds = this.#filterJobs(this.#jobs.values(), { ownerId })
-			.filter(job => job.status === "running" || job.status === "cancelled")
-			.map(job => job.id);
-		const completion = this.waitForOwnerJobs(ownerId).then(() => {});
-		return { settled: false, pendingJobIds, completion };
+		return { settled: false, pendingJobIds: unsettled(), completion };
+	}
+
+	/** {@link cancelAndReapJobs} for every job `ownerId` registered. */
+	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult> {
+		const jobIds = this.#filterJobs(this.#jobs.values(), { ownerId }).map(job => job.id);
+		return this.cancelAndReapJobs(jobIds, deadlineAt);
 	}
 
 	async #waitForAllUntil(deadline: number): Promise<boolean> {
@@ -1537,18 +1564,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			nextAttemptAt: Date.now(),
 			ownerId: job?.ownerId,
 			jobSnapshot: job
-				? {
-						type: job.type,
-						status: job.status,
-						startTime: job.startTime,
-						endTime: job.endTime,
-						label: job.label,
-						intent: job.intent,
-						structured: job.structured,
-						agentId: job.agentId,
-						agentOutputPublished: job.agentOutputPublished,
-						latestDetails: job.latestDetails,
-					}
+				? withRenderedEnvelope(
+						{
+							type: job.type,
+							status: job.status,
+							startTime: job.startTime,
+							endTime: job.endTime,
+							label: job.label,
+							intent: job.intent,
+							structured: job.structured,
+							agentId: job.agentId,
+							agentOutputPublished: job.agentOutputPublished,
+							latestDetails: job.latestDetails,
+						},
+						renderedEnvelopeOf(job, text),
+					)
 				: undefined,
 		});
 		this.#ensureDeliveryLoop();
@@ -1685,22 +1715,25 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#reconstructEvictedJob(delivery: AsyncJobDelivery): AsyncJob | undefined {
 		const snapshot = delivery.jobSnapshot;
 		if (!snapshot) return undefined;
-		return {
-			id: delivery.jobId,
-			type: snapshot.type,
-			status: snapshot.status,
-			startTime: snapshot.startTime,
-			endTime: snapshot.endTime,
-			label: snapshot.label,
-			intent: snapshot.intent,
-			abortController: new AbortController(),
-			promise: Promise.resolve(),
-			resultText: delivery.text,
-			structured: snapshot.structured,
-			agentId: snapshot.agentId,
-			agentOutputPublished: snapshot.agentOutputPublished,
-			latestDetails: snapshot.latestDetails,
-		};
+		return withRenderedEnvelope(
+			{
+				id: delivery.jobId,
+				type: snapshot.type,
+				status: snapshot.status,
+				startTime: snapshot.startTime,
+				endTime: snapshot.endTime,
+				label: snapshot.label,
+				intent: snapshot.intent,
+				abortController: new AbortController(),
+				promise: Promise.resolve(),
+				resultText: delivery.text,
+				structured: snapshot.structured,
+				agentId: snapshot.agentId,
+				agentOutputPublished: snapshot.agentOutputPublished,
+				latestDetails: snapshot.latestDetails,
+			},
+			renderedEnvelopeOf(snapshot, delivery.text),
+		);
 	}
 
 	#queueDelivery(delivery: AsyncJobDelivery): void {

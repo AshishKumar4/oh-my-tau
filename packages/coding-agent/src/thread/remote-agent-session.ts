@@ -79,9 +79,7 @@ import type {
 	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
-	ResolvedRoleModel,
 	RoleModelCycle,
-	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -95,6 +93,7 @@ import {
 } from "../session/async-job-views";
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
+import type { ModelSelection, ModelSelectionResult } from "../session/model-switch";
 import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
 import type { ServingModel } from "../session/retry-fallback-chains";
@@ -106,6 +105,7 @@ import {
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import { harnessToolRefs } from "../harness/manifest";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
@@ -167,6 +167,9 @@ export function emptyMirrorState(): SessionMirrorState {
 			subagentCost: 0,
 			aiuNano: 0,
 			aiuUnknownCalls: 0,
+			conversationInput: 0,
+			conversationCacheRead: 0,
+			conversationCacheWrite: 0,
 		},
 		forkBaseline: undefined,
 		sessionStats: {
@@ -183,6 +186,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		},
 		advisorOverview: { configured: false, advisors: [] },
 		sessionAgents: [],
+		toolRefs: harnessToolRefs(undefined),
 		hindsightActive: false,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 	};
@@ -551,6 +555,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.sessionAgents;
 	}
 
+	getToolRefs(): Readonly<Record<string, string>> {
+		return this.#state.toolRefs;
+	}
+
 	hasQueuedIrcFrom(from: string): boolean {
 		return this.#state.ircQueuedFrom.includes(from);
 	}
@@ -627,14 +635,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return next;
 	}
 
-	setModelTemporary(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
-	): Promise<void> {
-		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
-	}
-
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
 		return resolveRoleModelCycle(
 			this.settings,
@@ -645,15 +645,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		);
 	}
 
-	cycleRoleModels(
-		roleOrder: readonly string[],
-		direction?: "forward" | "backward",
-	): Promise<RoleModelCycleResult | undefined> {
-		return this.#command("cycleRoleModels", roleOrder, direction);
-	}
-
-	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		return this.#command("applyRoleModel", toWireData(entry));
+	selectModel(selection: ModelSelection): Promise<ModelSelectionResult> {
+		return this.#command("selectModel", toWireData(selection));
 	}
 
 	effectiveServiceTier(model: Model): ServiceTier | undefined {

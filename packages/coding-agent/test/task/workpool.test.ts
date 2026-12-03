@@ -330,7 +330,7 @@ describe("WorkPool dispatch", () => {
 		expect(jobs?.map(job => [job.id, job.status])).toEqual([["waiter", "completed"]]);
 		expect(workpool.peek().pending).toBe(0);
 		expect(workpool.peek().batches).toHaveLength(1);
-		expect(consume).toHaveBeenCalledWith([workpool.batches[0]!.jobId]);
+		expect(consume).toHaveBeenCalledWith([expect.objectContaining({ id: workpool.batches[0]?.jobId })]);
 	});
 
 	it("auto-delivers one aggregate completion under the pool id", async () => {

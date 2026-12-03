@@ -34,6 +34,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { laneRuns } from "@oh-my-pi/pi-coding-agent/task/lane-runs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
@@ -60,7 +61,12 @@ interface SessionHarness {
  * terminal `yield`, and `subscribeRunState` never fires — the run-state mirror
  * omits `idle`, which is exactly the leak the acceptance boundary must cover.
  */
-function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: AsyncJobManager }): SessionHarness {
+function createHarness(options?: {
+	hangPrompt?: boolean;
+	asyncJobManager?: AsyncJobManager;
+	/** Enabled tools; a list without `yield` is a message-result (`structured: false`) session. */
+	tools?: string[];
+}): SessionHarness {
 	const messages: AssistantMessage[] = [];
 	const promptEntered = Promise.withResolvers<void>();
 	let seq = 0;
@@ -104,10 +110,16 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			trackIrcReply: () => {},
 			hasIrcInterrupts: () => false,
 			asyncJobManager: options?.asyncJobManager,
+			getEnabledToolNames: () => options?.tools ?? ["yield"],
 		},
 	});
 	harness.session = fake.session;
 	return harness;
+}
+
+/** A wake's turn settle only lets its lane run go on; the run ends once it has driven the session to rest. */
+async function laneRunReleased(session: AgentSession): Promise<void> {
+	await laneRuns.get(session)?.released;
 }
 
 const registerRunning = (session: AgentSession) =>
@@ -330,6 +342,7 @@ describe("runSubprocess result acceptance", () => {
 
 		harness.emitTerminalYield({ report: "answered while woken" });
 		await finish(undefined);
+		await laneRunReleased(harness.session);
 
 		expectTerminalized();
 	});
@@ -359,7 +372,7 @@ describe("runSubprocess result acceptance", () => {
 	});
 
 	it("reads the latest message-result completion after an IRC wake instead of the first result", async () => {
-		const harness = createHarness();
+		const harness = createHarness({ tools: ["read"] });
 		const observer = idleChild(harness, artifactsDir);
 		// A completed first run left a structured payload on disk.
 		const round1 = '{"reports":[{"verdict":"round-1"}]}';
@@ -368,6 +381,7 @@ describe("runSubprocess result acceptance", () => {
 		const finish = observer([ircRecord("Parent", "review the revised patch")]);
 		harness.emitAssistantText('{"reports":[{"verdict":"round-2"}]}');
 		await finish?.(undefined);
+		await laneRunReleased(harness.session);
 		AgentRegistry.global().setStatus(AGENT_ID, "idle");
 
 		const resolved = await InternalUrlRouter.instance().resolve(`agent://${AGENT_ID}`);
@@ -410,7 +424,7 @@ describe("runSubprocess result acceptance", () => {
 		jobs.registerDeliverySink("Parent", (_jobId, text) => {
 			delivered.push(text);
 		});
-		const harness = createHarness({ asyncJobManager: jobs });
+		const harness = createHarness({ asyncJobManager: jobs, tools: ["read"] });
 		const observer = idleChild(harness, artifactsDir);
 		// The initial run died on a provider error before reporting.
 		await writeAccepted(artifactsDir, "", undefined);
@@ -425,7 +439,10 @@ describe("runSubprocess result acceptance", () => {
 				},
 			]);
 			harness.emitAssistantText("## Report\nroot cause found");
+			// The run settles after its turn's settle callback, which never waits on it.
+			const run = laneRuns.get(harness.session);
 			await finish?.(undefined);
+			await run?.released;
 			expect(jobs.atCapacity).toBe(true);
 			await jobs.drainDeliveries({ timeoutMs: 1000 });
 			AgentRegistry.global().setStatus(AGENT_ID, "idle");

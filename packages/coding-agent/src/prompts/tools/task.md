@@ -15,11 +15,9 @@ Run one agent synchronously.
 {% endif %}
 {% endif %}
 {% if asyncEnabled %}
-{% if structured or hasStructuredAgents %}
 
 # Results
-{{ "`outputSchema`" if structured else "STRUCTURED agents'" }} parsed payload, even invalid: agent://<id> (field /<field>, nested /reports/0/data); invalid preview inline.
-{% endif %}
+`outputSchema`{% if hasStructuredAgents %} or STRUCTURED agent{% endif %} parsed payload, even invalid: agent://<id> (field /<field>, nested /reports/0/data); invalid preview inline.
 
 {{asyncGuidance}}
 {% endif %}
@@ -39,13 +37,13 @@ Run one agent synchronously.
   - First step carries `# Target` files/non-goals{% if batchEnabled %} beyond `context`{% endif %}.
   - Each step: one `# Change` stage.
   - Last step adds `# Acceptance` observable result.
-  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+  - Children start blank{% if not batchEnabled %} unless `fork` inherits yours{% endif %};{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
   - Independent work → separate tasks.
 {% else %}
 - `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
-  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+  - Children start blank{% if not batchEnabled %} unless `fork` inherits yours{% endif %};{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
 {% endif %}
-- `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{% if structured %} `outputSchema` overrides agent/session schemas.{% endif %}
+- `name`: CamelCase ≤32, auto-generated if omitted; address agent by name. `outputSchema` overrides agent/session schemas.
 - `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.
   - Volume of work does not widen it; NEVER mention sibling agents or coordination.
   - Examples: `one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`;
@@ -77,8 +75,9 @@ Run one agent synchronously.
   - Requested model unavailable → stop and report; NEVER substitute another.
   - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
 {% endif %}
-{% if structured %}
 - `schemaMode`: default permissive warns after retries; strict fails.
+{% if not batchEnabled %}
+- `fork`: inherit your conversation: `"all"` (every turn) or a positive integer (the last N turns); omit for a blank start.
 {% endif %}
 {% if isolationEnabled %}
 {% if applyIsolatedChanges %}

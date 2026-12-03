@@ -1,1 +1,1 @@
-Tip: this call spawned {{count}} generic workers ({{agents}}). Check the agent list for a closer specialist type{% if scoutAvailable %} — e.g. read-only research belongs on `agent: "scout"`, which runs on a faster model{% endif %}.
+Tip: this call spawned {{count}} generic workers ({{agents}}). Check the agent list for a closer specialist type{% if scoutAvailable %} — e.g. read-only research belongs on {% if toolRefs.Agent %}`subagent_type: "scout"`{% else %}`agent: "scout"`{% endif %}, which runs on a faster model{% endif %}.

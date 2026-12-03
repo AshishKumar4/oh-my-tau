@@ -190,6 +190,8 @@ class RemoteCredentials
 			reload: "call",
 			poll: "call",
 			revalidate: "call",
+			addApiKey: "call",
+			pooledApiKeys: "callSync",
 			get: "callSync",
 			all: "callSync",
 			list: "callSync",
@@ -230,6 +232,8 @@ class RemoteKeys
 	extends remoteClass<AuthStorageProtocol>()(
 		{
 			get: "call",
+			isOAuthBearer: "callSync",
+			requestScope: "callSync",
 			prefetchUsage: "call",
 			getWithCredential: "call",
 			peek: "call",
@@ -341,7 +345,7 @@ interface RemoteLease {
 
 class RemoteSessions
 	extends remoteClass<AuthStorageProtocol>()(
-		{ pin: "callSync", permits: "callSync", release: "callSync" },
+		{ pin: "callSync", permits: "callSync", release: "callSync", isRestricted: "callSync" },
 		"sessions.",
 	)
 	implements SessionsApi
@@ -475,6 +479,7 @@ class RemoteLimits
 	extends remoteClass<AuthStorageProtocol>()(
 		{
 			credentialBlocks: "callSync",
+			pools: "callSync",
 			markReached: "call",
 			rotate: "call",
 			markServiceTierUnavailable: "call",
@@ -525,7 +530,11 @@ class RemoteBlocks
  * main thread: {@link replaceStore} is refused and {@link close} is a no-op.
  */
 export class RemoteAuthStorageBackend
-	extends remoteClass<AuthStorageProtocol>()({ setAccountPolicies: "callSync" })
+	extends remoteClass<AuthStorageProtocol>()({
+		setAccountPolicies: "callSync",
+		holdCredential: "callSync",
+		releaseCredential: "callSync",
+	})
 	implements AuthStorageBackend
 {
 	readonly credentials: CredentialsApi;

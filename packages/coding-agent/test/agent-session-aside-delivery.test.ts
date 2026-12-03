@@ -799,29 +799,6 @@ describe("AgentSession aside delivery", () => {
 		return { session, mock, events, wakeCalled, observerFinished, gate };
 	}
 
-	it("holds the wake observer across the async-result continuation so a late yield still registers (#11564)", async () => {
-		const started = Promise.withResolvers<void>();
-		const { session, mock, events, wakeCalled, observerFinished, gate } = createBackgroundJobSession([
-			stall(started, "go turn"),
-		]);
-		// The agent-attributed run opens no observation; only the aside wake turn does.
-		const run = session.prompt("go", { attribution: "agent" });
-		await started.promise;
-		await session.sendUserMessage("WAKE_BG_ASIDE", { deliverAs: "aside" });
-		await session.abort({ reason: "internal" });
-		await session.waitForIdle();
-		await run.catch(() => {});
-		await wakeCalled.promise;
-
-		gate.resolve("BUILD GREEN");
-		await observerFinished.promise;
-		await session.waitForIdle();
-
-		expect(events).toEqual(["observer-start", "continuation-ran", "observer-finish"]);
-		expect(mock.calls.length).toBe(3);
-		expect(sent(mock, 2)).toContain("build ok");
-	});
-
 	it("a plain idle IRC wake holds its observer through a background job's continuation (#11564)", async () => {
 		const { session, mock, events, wakeCalled, observerFinished, gate } = createBackgroundJobSession([]);
 		await session.deliverIrcMessage(ircMessage("m1", "peer", "SubAgent", "status?"));

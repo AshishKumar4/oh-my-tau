@@ -14,7 +14,6 @@ import {
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
-	getModelMatchPreferences,
 	resolveModelOverride,
 } from "../config/model-resolver";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
@@ -37,7 +36,7 @@ import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-h
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
-import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
+import { AUTO_THINKING } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { isIrcEnabled } from "../irc/messaging";
@@ -97,7 +96,10 @@ import {
 	parentModelGrantPattern,
 	PerCallModelError,
 	type PerCallModelGrants,
+	spawnModelGrants,
 } from "./model-approval";
+import type { ForkSnapshot } from "./fork";
+import type { SpawnEffort } from "../thinking/levels";
 
 /** A selected schema paired with its source and enforcement mode. */
 export interface StructuredSubagentSchemaResolution {
@@ -135,6 +137,13 @@ export interface StructuredSubagentRequest {
 	steps?: string[];
 	agent?: string;
 	/**
+	 * A pre-resolved definition that bypasses agent discovery and the session's
+	 * `spawns` allow-list. The caller owns its spawnability (e.g. the Fusion
+	 * sidekick, which `task` must never list); every other policy, including
+	 * `task.maxRecursionDepth`, still applies.
+	 */
+	agentDefinition?: AgentDefinition;
+	/**
 	 * Model chosen by host code (SDK callers, `omp cleanse --model`).
 	 * Not gated by `task.perCallModel`.
 	 */
@@ -150,16 +159,24 @@ export interface StructuredSubagentRequest {
 	outputSchema?: unknown;
 	schemaMode?: StructuredSubagentSchemaMode;
 	/**
-	 * `false` = ignore caller, agent, and session output schemas (`task.structured`
-	 * off); an agent declaring `structured: true` keeps them. Default `true`.
-	 * Without a resolved schema the child has no `yield` tool and its final
-	 * assistant message is its result.
+	 * `false` = honor only a declared schema: this request's `outputSchema`, or
+	 * the agent's (see {@link declaresStructuredResult}); session output schemas
+	 * are ignored (`task.structured` off). Default `true`. Without a resolved
+	 * schema the child has no `yield` tool and its final assistant message is
+	 * its result.
 	 */
 	structured?: boolean;
 	/** Per-spawn thinking effort mapped onto the resolved model's supported range; overrides the agent's default selector. */
-	effort?: TaskEffort;
+	effort?: SpawnEffort;
 	/** Caller's description of how open-ended the work is; steers the child's `auto` thinking classification. */
 	solutionSpace?: string;
+	/**
+	 * Resolved parent history for a forked spawn, seeded into the child's
+	 * journal before its first prompt (Codex `fork_turns` / Claude Code
+	 * `subagent_type: "fork"`). Captured by the caller via `forkMessages` at
+	 * spawn-call time.
+	 */
+	fork?: ForkSnapshot;
 	identity?: StructuredSubagentIdentity;
 	index?: number;
 	parentToolCallId?: string;
@@ -230,7 +247,7 @@ export interface EffectiveSubagentPolicy {
 	enableLsp: boolean;
 	enableIrc: boolean;
 	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
-	effort?: TaskEffort;
+	effort?: SpawnEffort;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -296,6 +313,14 @@ function spawnPrompts(
 function trimToUndefined(value: string | undefined): string | undefined {
 	const trimmed = value?.trim();
 	return trimmed || undefined;
+}
+
+/**
+ * Whether an agent's definition declares a result contract: an `output` schema
+ * or `structured: true`. Such an agent keeps `yield` under `task.structured` off.
+ */
+export function declaresStructuredResult(agent: AgentDefinition): boolean {
+	return agent.output !== undefined || agent.structured === true;
 }
 
 function resolveSchema(
@@ -422,14 +447,12 @@ function preflightPerCallModel(
 	});
 	if (selectorProblem) fail(selectorProblem);
 	const perCallModel = selector as string;
-	const grants: PerCallModelGrants = {
-		settings,
+	const grants = spawnModelGrants(settings, {
 		agentName: agent.name,
 		agentModel: agent.model,
 		agentSource: agent.source,
 		parentModelPattern,
-		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
-	};
+	});
 	// A cold registry is checked again in the executor once models are loaded.
 	const available = modelRegistry?.getAvailable("all");
 	if (!modelRegistry || !available?.length) return grants;
@@ -496,16 +519,21 @@ export async function resolveEffectiveSubagentPolicy(
 		includeParents: request.perCallModel !== undefined,
 	});
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
-	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
+	const agentName = request.agentDefinition?.name ?? (request.agent?.trim() || spawnPolicy.defaultAgent);
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	assertPlanControlsAllowed(request, planMode);
-	const denial = spawnDenial(request.session, agentName, request.blockedAgent);
+	// A caller-supplied definition owns its spawnability (the Fusion sidekick is never listed by `task`);
+	// the depth and recursion checks still apply.
+	const denial = spawnDenial(request.session, agentName, request.blockedAgent, request.agentDefinition === undefined);
 	if (denial) throw new StructuredSubagentError("preflight", denial);
 
 	const discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
-	const agent = getAgent(agents, agentName);
+	const agent =
+		request.agentDefinition ??
+		request.session.pinnedAgents?.find(pinned => pinned.name === agentName) ??
+		getAgent(agents, agentName);
 	if (!agent) {
 		const available = agents.map(candidate => candidate.name).join(", ") || "none";
 		const searched = discovery.searchedDirs?.map(dir => shortenPath(dir)).join(", ") || "none";
@@ -525,11 +553,13 @@ export async function resolveEffectiveSubagentPolicy(
 		);
 	}
 	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
-	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
+	// A declared schema keeps the result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
 		request,
 		effectiveAgent,
-		request.structured !== false || effectiveAgent.structured === true,
+		request.structured !== false ||
+			Object.hasOwn(request, "outputSchema") ||
+			declaresStructuredResult(effectiveAgent),
 	);
 	const structured = usesYield(schema.schema);
 	if (schema.source === "caller" || (schema.source !== "none" && schema.mode === "strict")) {
@@ -750,6 +780,7 @@ function buildExecutorOptions(
 		assignment: request.assignment.trim(),
 		context: request.context?.trim() || undefined,
 		planReference: undefined,
+		fork: request.fork,
 		// Task `name` is the spawn handle (id allocation). Eval `label` is a
 		// real UI description. Copy it only for eval so generateTaskLabel can run.
 		description: request.invocationKind === "eval" ? trimToUndefined(request.identity?.label) : undefined,

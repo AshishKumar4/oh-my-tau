@@ -2,18 +2,20 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { MessageChannel } from "node:worker_threads";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
+import type { MainThreadLink, SubagentMainApi, SubagentWorkerApi } from "../../src/thread/protocol";
+import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService, WorkerPeer } from "../../src/thread/services";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { EventBus } from "../../src/utils/event-bus";
-import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
 
 /** Main-side view of the fixture's probe: every call is async across the link. */
 type Probe = (op: string, ...args: unknown[]) => Promise<unknown>;
@@ -53,10 +55,32 @@ function newManager(): AsyncJobManager {
 }
 
 async function startWorker(): Promise<Probe> {
+	const spawned = new Worker(new URL("../fixtures/runtime-service-worker.ts", import.meta.url).href, {
+		type: "module",
+	});
+	const channel = new MessageChannel();
+	const counter = new SharedArrayBuffer(4);
+	const { promise: ready, resolve } = Promise.withResolvers<void>();
+	const onReady = (event: MessageEvent): void => {
+		if (event.data?.ready) {
+			spawned.removeEventListener("message", onReady);
+			resolve();
+		}
+	};
+	spawned.addEventListener("message", onReady);
+	spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
+	await ready;
 	const threadId = `w${nextWorker++}` as const;
-	const { worker: spawned, link } = await spawnLinkedWorker(
-		new URL("../fixtures/runtime-service-worker.ts", import.meta.url),
-		`main↔${threadId}`,
+	const link: MainThreadLink = new RpcLink<SubagentMainApi, SubagentWorkerApi>(
+		{
+			send: frame => spawned.postMessage(frame),
+			listen: handler => {
+				const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
+				spawned.addEventListener("message", listener);
+				return () => spawned.removeEventListener("message", listener);
+			},
+		},
+		{ name: `main↔${threadId}`, syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
 	);
 	link.handle("ping", nonce => nonce);
 	const peer: WorkerPeer = { threadId, link };
@@ -161,6 +185,40 @@ describe("runtime thread services: async jobs", () => {
 				{ kind: "agent", id: second, status: "completed", text: "second done" },
 			],
 		});
+	});
+
+	it("does not take another owner's job that reuses an evicted id as the waited job", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		const first = await jobId(probe, manager, "Worker");
+		const second = await jobId(probe, manager, "Worker");
+
+		const waited = probe("evalWait", manager, "Worker", first, second);
+		await probe("awaitWaitStart", first);
+		await probe("finish", first, "first done");
+		await probe("awaitJob", manager, first);
+		expect(manager.evictCompletedJobs({ ownerId: "Worker" })).toBe(1);
+		// Main reuses the evicted id for a running job of another owner.
+		const other = Promise.withResolvers<string>();
+		expect(manager.register("bash", "other", () => other.promise, { id: first, ownerId: "Other" })).toBe(first);
+		const delivered: string[] = [];
+		const stopDelivery = manager.registerDeliverySink("Other", (jobId, text) => {
+			delivered.push(`${jobId}: ${text}`);
+		});
+		await probe("finish", second, "second done");
+
+		expect(await waited).toEqual({
+			items: [
+				{ kind: "agent", id: first, status: "completed", text: "first done" },
+				{ kind: "agent", id: second, status: "completed", text: "second done" },
+			],
+		});
+		// The wait consumed its own first job, not the other owner's: that result still reaches its owner.
+		other.resolve("other done");
+		await manager.getJob(first)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: "Other" } });
+		stopDelivery();
+		expect(delivered).toEqual([`${first}: other done`]);
 	});
 
 	it("cancels the worker body from main and keeps the shutdown reason a symbol", async () => {

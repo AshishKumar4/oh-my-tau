@@ -5,6 +5,7 @@ import {
 	AsyncJobError,
 	AsyncJobManager,
 	type AsyncJobManagerOptions,
+	type AsyncJob,
 } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
@@ -88,6 +89,13 @@ async function waitForLogPayload(spy: { mock: { calls: unknown[][] } }, message:
 const STALE_ASYNC_RESULT = yieldQueueStaleMessage("async-result");
 const DELIVERY_FAILED = "Async job completion delivery failed";
 const STRUCTURED = { source: "caller", mode: "permissive", status: "valid", data: { count: 7 } } as const;
+
+/** The row of a job the test registered: a consumer names the job it read. */
+function jobRow(manager: AsyncJobManager, id: string): AsyncJob {
+	const job = manager.getJob(id);
+	if (!job) throw new Error(`Expected job ${id}`);
+	return job;
+}
 
 describe("AsyncJobManager", () => {
 	afterEach(() => {
@@ -209,6 +217,7 @@ describe("AsyncJobManager", () => {
 					label: "agent task",
 					schema: STRUCTURED,
 					durationMs: expect.any(Number),
+					startedAt: expect.any(Number),
 				},
 			},
 		]);
@@ -450,7 +459,7 @@ describe("AsyncJobManager", () => {
 			vi.advanceTimersByTime(1_000);
 			expect(manager.getJob(jobId)?.resultText).toBe("orphan result");
 
-			expect(manager.consumeJobResults([jobId])).toBe(1);
+			expect(manager.consumeJobResults([jobRow(manager, jobId)])).toBe(1);
 			vi.advanceTimersByTime(25);
 			expect(manager.getJob(jobId)).toBeUndefined();
 		}));
@@ -469,7 +478,7 @@ describe("AsyncJobManager", () => {
 				await manager.waitForAll();
 				await waitForCondition(() => manager.getDeliveryState({ ownerId: "Main" }).delivering);
 
-				expect(manager.consumeJobResults([jobId])).toBe(1);
+				expect(manager.consumeJobResults([jobId].flatMap(id => manager.getJob(id) ?? []))).toBe(1);
 				vi.advanceTimersByTime(advance);
 				if (retentionMs === undefined) expect(manager.getJob(jobId)?.status).toBe("completed");
 				expect(manager.isDeliverySuppressed(jobId)).toBe(true);
@@ -753,7 +762,7 @@ describe("AsyncJobManager", () => {
 		await manager.getJob(id)?.promise;
 		await waitForCondition(() => queue.has("async-result"));
 
-		expect(manager.consumeJobResults([id])).toBe(1);
+		expect(manager.consumeJobResults([id].flatMap(id => manager.getJob(id) ?? []))).toBe(1);
 		expect(manager.isDeliverySuperseded(id)).toBe(true);
 		await queue.flush("idle");
 

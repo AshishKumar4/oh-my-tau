@@ -41,6 +41,7 @@ import type {
 } from "./types";
 
 import { cfgLaunchEnabled } from "../tools/settings";
+import { sessionToolRefs } from "../harness/effective-profile";
 
 type ProcTarget =
 	| { id: string; action: "stdin" | "mode" | "kill" }
@@ -245,7 +246,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				}),
 				...runningAgentsOutsideJobs(session).map(
 					agent =>
-						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
+						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent, sessionToolRefs(session))}`,
 				),
 				...services.map(service => serviceStatus(service)),
 				...(servicesError ? [`Services unavailable (daemon): ${servicesError}`] : []),
@@ -298,7 +299,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (agent)
 			return textResource(
 				url,
-				`${agent.id} [task] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}`,
+				`${agent.id} [task] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent, sessionToolRefs(session))}\nhistory://${agent.id}`,
 				undefined,
 				false,
 				{ agents: [agent] },

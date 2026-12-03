@@ -13,11 +13,14 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 
+import { type HarnessBridges, harnessDescription, harnessParameters, harnessParams } from "../harness/bridge";
+import { effectiveHarnessProfile } from "../harness/effective-profile";
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import type { SessionEntry } from "../session/session-entries";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import geminiCliWriteTodos from "../prompts/tools/harness/gemini-cli-write-todos.md" with { type: "text" };
 
 /** Whether an unknown value is a persisted todo phase. */
 export function isTodoPhase(value: unknown): value is TodoPhase {
@@ -73,6 +76,42 @@ type TodoParams = TodoSchema;
 type TodoSchema = typeof todoSchema.infer;
 /** A single todo op entry (the params object itself). */
 type TodoOpEntryValue = TodoParams;
+
+// Gemini CLI's `write_todos` sends the whole list on every call, each item
+// with its status; the schema while no capture is served.
+const geminiCliWriteTodosSchema = type({
+	todos: type({
+		description: type("string").describe("The task"),
+		status: type("'pending' | 'in_progress' | 'completed' | 'cancelled'").describe("The task's status"),
+	})
+		.array()
+		.describe("The complete list; it replaces the current one"),
+});
+
+/** A whole list as one batch of ops, applied together: the bridged form of `write_todos`. */
+interface TodoListReplacement {
+	readonly replace: TodoOpEntryValue[];
+}
+
+/** `write_todos` as omp ops: rebuild the list, then set each status. An empty list clears it. */
+function writeTodosOps(args: typeof geminiCliWriteTodosSchema.infer): TodoListReplacement {
+	const { todos } = args;
+	if (todos.length === 0) return { replace: [{ op: "rm" }] };
+	const withStatus = (status: string) => todos.filter(todo => todo.status === status).map(todo => todo.description);
+	const replace: TodoOpEntryValue[] = [{ op: "init", items: todos.map(todo => todo.description) }];
+	const completed = withStatus("completed");
+	if (completed.length > 0) replace.push({ op: "done", task: completed });
+	const cancelled = withStatus("cancelled");
+	if (cancelled.length > 0) replace.push({ op: "drop", task: cancelled });
+	// omp keeps one task in progress, as Gemini CLI asks of the model.
+	const [active] = withStatus("in_progress");
+	if (active !== undefined) replace.push({ op: "start", task: active });
+	return { replace };
+}
+
+const TODO_BRIDGES: HarnessBridges<TodoParams | TodoListReplacement, typeof geminiCliWriteTodosSchema> = {
+	"gemini-cli": { parameters: geminiCliWriteTodosSchema, description: geminiCliWriteTodos, toParams: writeTodosOps },
+};
 
 // =============================================================================
 // State helpers
@@ -754,7 +793,9 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 // Tool Class
 // =============================================================================
 
-export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, FileTouchingTool {
+export class TodoTool
+	implements AgentTool<typeof todoSchema | typeof geminiCliWriteTodosSchema, TodoToolDetails>, FileTouchingTool
+{
 	readonly name = "todo";
 	readonly approval = "read" as const;
 	/** Touches no file: later edits and reads need not wait for it. */
@@ -763,21 +804,28 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 	}
 	readonly label = "Todo";
 	readonly summary = "Write a structured todo list to track progress within a session";
-	readonly description: string;
-	readonly parameters = todoSchema;
+	get parameters(): typeof todoSchema | typeof geminiCliWriteTodosSchema {
+		return harnessParameters(this.session, TODO_BRIDGES, todoSchema);
+	}
 	readonly strict = true;
 	// Raw args reach execute() on schema failure; resolveTodoParams re-validates
 	// and repairs the one recoverable shape (missing `op`, unambiguous payload).
 	readonly lenientArgValidation = true;
 
 	readonly loadMode = "discoverable";
-	constructor(private readonly session: ToolSession) {
-		this.description = prompt.render(todoDescription);
+	constructor(private readonly session: ToolSession) {}
+
+	/** Codex-profiled turns serialize tool calls, so the advice to send `todo` beside another call is left out. */
+	get description(): string {
+		const bridged = harnessDescription(this.session, TODO_BRIDGES);
+		if (bridged !== undefined) return bridged;
+		const profile = effectiveHarnessProfile(this.session.settings, this.session.getActiveModel?.());
+		return prompt.render(todoDescription, { serialToolCalls: profile === "codex" });
 	}
 
 	async execute(
 		_toolCallId: string,
-		params: TodoParams,
+		input: TodoParams | typeof geminiCliWriteTodosSchema.infer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<TodoToolDetails>,
 		context?: AgentToolContext,
@@ -790,7 +838,20 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		if (earlier) await earlier;
 		const previousPhases = clonePhases(this.session.getTodoPhases?.() ?? []);
 		const storage = this.session.getSessionFile() ? "session" : "memory";
-		const resolved = resolveTodoParams(params, previousPhases.length > 0);
+		// Schema-invalid arguments reach here (lenientArgValidation); Gemini CLI's list
+		// replaces the whole list, so it is validated before anything is rebuilt.
+		if (this.parameters === geminiCliWriteTodosSchema) {
+			const checked = geminiCliWriteTodosSchema(input);
+			if (checked instanceof type.errors) {
+				return {
+					content: [{ type: "text", text: `Invalid write_todos arguments: ${checked.summary}` }],
+					details: { phases: previousPhases, storage },
+					isError: true,
+				};
+			}
+		}
+		const params = harnessParams(this.session, TODO_BRIDGES, input);
+		const resolved = "replace" in params ? params : resolveTodoParams(params, previousPhases.length > 0);
 		if (typeof resolved === "string") {
 			return {
 				content: [{ type: "text", text: resolved }],
@@ -798,13 +859,15 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 				isError: true,
 			};
 		}
-		const entry = resolved;
-		const op = entry.op;
+		// A replaced list reports as `init`: the whole list was written anew.
+		const op = "replace" in resolved ? "init" : resolved.op;
 		// Pure-view calls are reads: no normalization, no state write.
 		const readOnly = op === "view";
 		const { phases: updated, errors } = readOnly
 			? { phases: previousPhases, errors: [] as string[] }
-			: applyParams(clonePhases(previousPhases), entry);
+			: "replace" in resolved
+				? applyOpsToPhases(previousPhases, resolved.replace)
+				: applyParams(clonePhases(previousPhases), resolved);
 		let current = previousPhases;
 		let uncommitted: TodoToolDetails["uncommitted"];
 		if (op !== "view" && errors.length === 0) {

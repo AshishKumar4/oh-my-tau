@@ -271,7 +271,16 @@ describe("structured subagent policy", () => {
 			{ schema: { source: "session", mode: "strict", outputSchemaOverridesAgent: false } },
 		],
 		["an invalid agent schema permissively", { agent: { output: false } }, { schema: PERMISSIVE_AGENT }],
-		["no result contract when the caller opts out", { call: { structured: false } }, { structured: false }],
+		[
+			"no result contract when the caller opts out of an agent declaring none",
+			{ agent: { output: undefined }, call: { structured: false } },
+			{ structured: false },
+		],
+		[
+			"the agent's declared output schema when the caller opts out",
+			{ call: { structured: false } },
+			{ structured: true, schema: { source: "agent", schema: AGENT.output } },
+		],
 		[
 			"the agent's own contract when it opts in past the caller",
 			{ agent: { structured: true }, call: { structured: false } },

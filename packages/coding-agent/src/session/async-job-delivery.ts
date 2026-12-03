@@ -10,11 +10,11 @@
  * every completion — regardless of owner — into the first top-level session.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
+import { escapeHarnessText, getRenderedEnvelope } from "../harness/content";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "../task/task-details";
-import { escapeHarnessTags } from "./harness-tags";
 import {
 	type CustomMessage,
 	type NormalizedCustomMessagePayload,
@@ -66,6 +66,8 @@ type AsyncResultJobDetails = {
 	/** A command's exit code. */
 	exitCode?: number;
 	durationMs?: number;
+	/** When the job started, in epoch ms; see `JobSnapshot.startedAt`. */
+	startedAt?: number;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
@@ -161,7 +163,7 @@ export function buildTanResultMessages(
 	};
 	const record = prompt.render(tanResultTemplate, {
 		agentId,
-		request: escapeHarnessTags(request),
+		request: escapeHarnessText(request),
 		failed,
 		showAgentUrl: taskAgentHandles(jobId, job, agentId) !== "history",
 	});
@@ -206,23 +208,24 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
-			result: escapeHarnessTags(entry.result),
+			result: entry.result,
 			type: entry.job?.type,
 			status: entry.job?.status,
 			agentId: entry.job?.agentId,
 			label: entry.job?.label,
 			intent: entry.job?.intent,
 			exitCode: typeof exitCode === "number" ? exitCode : undefined,
-			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
+			headerLabel: headerLabel ? escapeHarnessText(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
+			startedAt: entry.job?.startTime,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
-			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
+			structuredJson,
 			hasStructuredData,
 			schemaStatus: structured?.status,
 			schemaStatusLabel: structured ? structuredStatusLabel(structured.status) : undefined,
-			schemaError: structured?.error === undefined ? undefined : escapeHarnessTags(structured.error),
+			schemaError: structured?.error,
 			schemaValid: structured?.status === "valid",
 		};
 	});
@@ -237,13 +240,24 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			...(job.intent ? { intent: job.intent } : {}),
 			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
+			startedAt: job.startedAt,
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
 		})),
 	};
 	const text = prompt.render(asyncResultTemplate, {
 		multiple: jobs.length > 1,
-		jobs,
+		jobs: jobs.map((job, index) => ({
+			...job,
+			jobId: escapeHarnessText(job.jobId),
+			agentUrlId: escapeHarnessText(job.agentUrlId),
+			label: job.label === undefined ? undefined : escapeHarnessText(job.label),
+			headerLabel: job.headerLabel === undefined ? undefined : escapeHarnessText(job.headerLabel),
+			// An envelope the producer rendered is already escaped; raw text is escaped here.
+			result: getRenderedEnvelope(entries[index].job, job.result) ?? escapeHarnessText(job.result),
+			schemaError: job.schemaError === undefined ? undefined : escapeHarnessText(job.schemaError),
+			structuredJson: job.structuredJson === undefined ? undefined : escapeHarnessText(job.structuredJson),
+		})),
 	});
 	const images = entries.flatMap(entry => entry.job?.latestDetails?.images ?? []);
 	return {
