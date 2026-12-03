@@ -129,6 +129,8 @@ import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/sche
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { CompactMode } from "../session/compact-modes";
+import type { ModelSelection, ModelSelectionResult } from "../session/model-switch";
+import { presentModelSelection } from "./model-selection";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
@@ -227,7 +229,6 @@ import {
 	VibeSessionRegistry,
 } from "../vibe/runtime";
 
-import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import {
 	type PlanReviewAnnotationState,
@@ -291,12 +292,14 @@ import type {
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
+	ModelSelectionPresentation,
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ResumeSessionOptions,
 	ShowStatusOptions,
 	SubmittedUserInput,
 	YieldCompaction,
+	CompactCommandOptions,
 } from "./types";
 import type { ConversationPosition } from "./utils/conversation-position";
 import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
@@ -6910,15 +6913,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.applyPending();
 	}
 
-	showNewVersionNotification(newVersion: string): void {
-		this.#uiHelpers.showNewVersionNotification(newVersion);
-	}
-
-	/** Show (or with `null`, clear) background auto-update progress after the welcome banner's version. */
-	showVersionUpdate(update: VersionUpdate | null): void {
-		this.#frame.welcome.update.set(update);
-	}
-
 	/** Add this launch's release notes below the welcome header (nothing when quiet or hidden). */
 	showStartupChangelog(selection: StartupChangelogSelection): void {
 		const mode = cfgStartupChangelogMode.get(settings);
@@ -7394,9 +7388,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: CompactCommandOptions,
 	): Promise<CompactionOutcome> {
 		return this.#commandController.handleCompactCommand(customInstructions, mode, beforeFlush, options);
+	}
+
+	selectModel(selection: ModelSelection, options?: ModelSelectionPresentation): Promise<ModelSelectionResult> {
+		return presentModelSelection(this, selection, options);
 	}
 
 	handleShakeCommand(mode: ShakeMode): Promise<void> {
@@ -7456,6 +7454,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showUserMessageSelector(startAt?: string): Promise<void> {
 		return this.#selectorController.showUserMessageSelector(startAt);
+	}
+
+	undoLastTurn(): Promise<void> {
+		return this.#selectorController.undoLastTurn();
 	}
 
 	showCopySelector(): Promise<void> {

@@ -116,3 +116,19 @@ export function ServedModelMarker(props: { info: ServedModelMismatch }): JSXNode
 		/>
 	);
 }
+
+/** The row above a live transcript tail that stands for the `count` messages left out of it. */
+export function EarlierHistoryMarker(props: { count: number }): JSXNode {
+	const label = `${formatNumber(props.count)} earlier ${props.count === 1 ? "message" : "messages"} not shown`;
+	return (
+		<MessageDivider
+			label={`${label} · /branch to browse them`}
+			labelColor="muted"
+			ruleColor="dim"
+			ruleWidth={10}
+			role="omp.marker.earlier-history"
+			native={{ icon: "history", label }}
+			truncateWhenNarrow={false}
+		/>
+	);
+}

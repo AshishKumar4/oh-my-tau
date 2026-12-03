@@ -44,6 +44,7 @@ import type { CompactMode } from "../session/compact-modes";
 import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
+import type { ModelSelection, ModelSelectionResult } from "../session/model-switch";
 import type { SessionContext } from "../session/session-context";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
@@ -407,6 +408,8 @@ export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/** Messages of a long session left out of the rendered tail; a marker row above the tail counts them. */
+	earlierMessages?: number;
 }
 
 export interface RenderInitialMessagesOptions {
@@ -449,6 +452,25 @@ export interface AgentHubOpenOptions {
 	/** The agents-hub key: on a native host showing tray cards, focus moves into the tray instead. */
 	trayFirst?: boolean;
 }
+
+/** How `InteractiveModeContext.selectModel` presents a selection. */
+export interface ModelSelectionPresentation {
+	/** Select for the main session even while a subagent is focused (the model hub edits its roles). */
+	main?: boolean;
+	/** Runs only when a compact-first pass starts: closes a picker so the pass's loader shows. */
+	beforeCompact?: () => void;
+	/** Presents the outcome before input queued during the pass is flushed. */
+	onResult?: (result: ModelSelectionResult) => void;
+}
+
+/** Options of a `/compact` a host runs on the user's behalf. */
+export type CompactCommandOptions = Pick<CompactOptions, "internalGuidance" | "readerModel" | "beforeRelease"> & {
+	/**
+	 * False leaves input queued during the pass (`queueCompactionMessage`) for the caller to flush:
+	 * a model switch flushes it once its transaction is released, since a queued `/switch` waits on it.
+	 */
+	flushQueue?: boolean;
+};
 
 export interface InteractiveModeContext {
 	// UI access
@@ -850,7 +872,6 @@ export interface InteractiveModeContext {
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;
 	/** The provider's `active-notice` line when the viewed session moves onto a new model of that provider. */
 	showActiveModelNotice(): void;
-	showNewVersionNotification(newVersion: string): void;
 	clearEditor(): void;
 	updatePendingMessagesDisplay(): void;
 	queueCompactionMessage(
@@ -1030,8 +1051,16 @@ export interface InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: CompactCommandOptions,
 	): Promise<CompactionOutcome>;
+	/**
+	 * Applies a user's model `selection` through the owning session's `selectModel`: the viewed
+	 * session (a focused agent's through its handle), or the main session for `main` (the model
+	 * hub). The main session compacts first with this mode's `/compact` (loader, Esc);
+	 * `beforeCompact` runs only when that compaction starts (closing a picker so the loader shows).
+	 * A switch that kept the model is reported here unless `/compact` already reported it.
+	 */
+	selectModel(selection: ModelSelection, options?: ModelSelectionPresentation): Promise<ModelSelectionResult>;
 	handleShakeCommand(mode: ShakeMode): Promise<void>;
 	handleMoveCommand(targetPath?: string): Promise<void>;
 	/** `/wt`: fork the checkout into a new worktree (keeping changes unless `keepChanges` is false) and move there. */
@@ -1074,6 +1103,8 @@ export interface InteractiveModeContext {
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
 	showUserMessageSelector(startAt?: string): Promise<void>;
+	/** Drop the last turn, putting its prompt back in the editor; see `/undo`. */
+	undoLastTurn(): Promise<void>;
 	showCopySelector(): Promise<void>;
 	showTreeSelector(): Promise<void>;
 	/** Open the `/effort` picker over the levels the current model accepts. */

@@ -77,6 +77,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	test("persists manual compaction", async () => {
 		await client.promptAndWait("Say hello");
 		const result = await client.compact();
+		if (!result) throw new Error("Expected a result");
 		expect(result.tokensBefore).toBeGreaterThan(0);
 		expect(result.summary).not.toBe("");
 		const entries = (await journal()).filter(entry => entry.type === "compaction");

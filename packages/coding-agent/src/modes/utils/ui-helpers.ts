@@ -45,6 +45,7 @@ import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../sla
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
+import { EarlierHistoryMarker } from "../../ui/transcript/messages/markers";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { normalizeBlobExtension } from "../../utils/image-format";
@@ -80,7 +81,7 @@ import { stripDraftPrefix } from "../view-model/prompt/queue-input";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
 import { displaceableBy } from "./displaceable";
-import { UpdateNotice } from "../interactive/update-notice";
+import { RECENT_TRANSCRIPT_LIMIT, isUserRequestMessage } from "../../session/transcript/transcript-entry";
 
 /** What a history replay draws into and reads: the live mode, or a replica with a transcript of its own. */
 export type ReplayTarget = Pick<
@@ -130,9 +131,31 @@ const TRANSCRIPT_RENDER_CHUNK_MS = 8;
  */
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 
-/** The assistant replies of `context` (their prose links resolve before a replay). */
-function assistantMessages(context: SessionContext): AssistantMessage[] {
-	return context.messages.filter((message): message is AssistantMessage => message.role === "assistant");
+/**
+ * Where the recent tail of `messages` starts: at most {@link RECENT_TRANSCRIPT_LIMIT}
+ * messages, from its earliest user request or, when the latest turn alone is longer,
+ * its earliest assistant message, so every tool result renders with its call. A
+ * window holding only results (one parallel batch longer than the limit) starts at
+ * the call that issued them.
+ */
+function recentTailStart(messages: readonly AgentMessage[]): number {
+	const floor = messages.length - RECENT_TRANSCRIPT_LIMIT;
+	if (floor <= 0) return 0;
+	for (let index = floor; index < messages.length; index++) {
+		if (isUserRequestMessage(messages[index]!)) return index;
+	}
+	for (let index = floor; index < messages.length; index++) {
+		if (messages[index]!.role === "assistant") return index;
+	}
+	for (let index = floor - 1; index > 0; index--) {
+		if (messages[index]!.role === "assistant") return index;
+	}
+	return 0;
+}
+
+/** The assistant messages of `omitted` followed by `tail`: the whole transcript a replay resolves links for. */
+function assistantMessages(omitted: readonly AgentMessage[], tail: readonly AgentMessage[]): AssistantMessage[] {
+	return [...omitted, ...tail].filter((message): message is AssistantMessage => message.role === "assistant");
 }
 
 function waitForImmediate(): Promise<void> {
@@ -241,6 +264,10 @@ export class UiHelpers {
 	#replayGeneration = 0;
 	/** Requested replays that have not settled yet. */
 	#replaysInFlight = 0;
+	/** Set while {@link flushCompactionQueue} drains; a nested flush only asks it to drain again. */
+	#drainingCompactionQueue = false;
+	/** A flush requested during the drain, with its options. */
+	#compactionQueueFlushRequested: { willRetry?: boolean } | undefined;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
 	#chatRenderedBeforeReplay = false;
 	/** Bumped by {@link restartTranscriptReplay}; a replay pass that saw it move rebuilds again. */
@@ -453,6 +480,8 @@ export class UiHelpers {
 			ctx.statusLine.refresh();
 			ctx.updateEditorBorderColor();
 		}
+		if (options.earlierMessages)
+			transcript.append(() => jsx(EarlierHistoryMarker, { count: options.earlierMessages ?? 0 }));
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
@@ -941,6 +970,71 @@ export class UiHelpers {
 	}
 
 	/**
+	 * The transcript the live chat shows: history before the latest compaction
+	 * collapsed unless the user keeps it inline, and of a long session only its
+	 * recent tail. A relaunch, `/tree` or rewind then rebuilds, and writes into
+	 * native scrollback, a bounded number of rows instead of the whole history.
+	 * Views without a history browser (a focused subagent, a collab guest) keep
+	 * the whole transcript: `/branch` cannot reach what the tail leaves out.
+	 */
+	buildLiveTranscript(options: { keepInFlightToolCalls?: boolean } = {}): {
+		context: SessionContext & ReplayContext;
+		/** Messages before the tail; the replay still resolves their link targets, which pickers show. */
+		omitted: readonly AgentMessage[];
+	} {
+		const context = this.ctx.viewSession.buildTranscriptSessionContext({
+			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+			keepInFlightToolCalls: options.keepInFlightToolCalls,
+		});
+		if (this.ctx.focusedAgentId !== undefined || this.ctx.collabGuest) return { context, omitted: [] };
+		const { messages } = context;
+		const start = this.#earliestLiveToolCall(messages, recentTailStart(messages));
+		if (start <= 0) return { context, omitted: [] };
+		return {
+			context: {
+				...context,
+				messages: messages.slice(start),
+				cacheMissExplainedAt: context.cacheMissExplainedAt?.slice(start),
+				clipped: true,
+			},
+			omitted: messages.slice(0, start),
+		};
+	}
+
+	/**
+	 * `start`, or the earlier assistant message whose returned background call is
+	 * still live, as the replay judges it: an unsettled job frame or a running job.
+	 * A rebuild re-attaches live progress only to cards it renders, so their calls
+	 * stay in the tail however old.
+	 */
+	#earliestLiveToolCall(messages: readonly AgentMessage[], start: number): number {
+		const running = new Set(
+			this.ctx.viewSession
+				.activeToolExecutionUpdates?.()
+				.filter(event => !isSettledJobFrame(event.partialResult?.details))
+				.map(event => event.toolCallId),
+		);
+		const jobs = new Set(this.ctx.viewSession.getAsyncJobSnapshot?.()?.running.map(job => job.id));
+		if (running.size === 0 && jobs.size === 0) return start;
+		for (let index = 0; index < start; index++) {
+			const message = messages[index]!;
+			if (message.role !== "toolResult") continue;
+			const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+			if (!running.has(message.toolCallId) && (jobId === undefined || !jobs.has(jobId))) continue;
+			for (let call = index - 1; call >= 0; call--) {
+				const candidate = messages[call]!;
+				if (
+					candidate.role === "assistant" &&
+					candidate.content.some(block => block.type === "toolCall" && block.id === message.toolCallId)
+				) {
+					return call;
+				}
+			}
+		}
+		return start;
+	}
+
+	/**
 	 * Rebuild the transcript from the view session. Calls run one at a time; a call
 	 * superseded by a newer one before or during its replay rolls back without
 	 * committing or clearing terminal history, so only the latest request paints.
@@ -972,12 +1066,8 @@ export class UiHelpers {
 		const ctx = this.ctx;
 		const transcript = ctx.shell.transcript;
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
-		const buildContext = (): SessionContext =>
-			ctx.viewSession.buildTranscriptSessionContext({
-				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-				keepInFlightToolCalls: ctx.viewSession.isStreaming,
-			});
-		let context = buildContext();
+		const buildContext = () => this.buildLiveTranscript({ keepInFlightToolCalls: ctx.viewSession.isStreaming });
+		let { context, omitted } = buildContext();
 		let replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
 
 		// Build off-screen: incremental construction still yields to terminal input, while the
@@ -986,12 +1076,12 @@ export class UiHelpers {
 		const previousPendingTools = ctx.pendingTools;
 		const previousLastAssistantUsage = ctx.lastAssistantUsage;
 		const previousServedModelTracker = ctx.servedModelTracker;
-		const renderOptions = { updateFooter: true };
+		const renderOptions = { updateFooter: true, earlierMessages: omitted.length };
 		let committed = false;
 		let replayAttempts = 0;
 		try {
 			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
-			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(omitted, context.messages));
 			if (generation !== this.#replayGeneration) return;
 
 			transcript.stage();
@@ -1030,9 +1120,9 @@ export class UiHelpers {
 				// changed, while the transcript replay yielded. The display callback stayed gated by
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
-				context = buildContext();
+				({ context, omitted } = buildContext());
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
-				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(omitted, context.messages));
 				if (generation !== this.#replayGeneration) return;
 				transcript.abort();
 				transcript.stage();
@@ -1106,10 +1196,6 @@ export class UiHelpers {
 				? () => jsx(ToolActivity, { visible: () => this.ctx.toolActivity !== "hidden", children: line() })
 				: line,
 		);
-	}
-
-	showNewVersionNotification(newVersion: string): void {
-		this.ctx.present(() => jsx(UpdateNotice, { version: newVersion }));
 	}
 
 	/** Feed the queued-message band: the session's steering and follow-ups, plus the compaction queue. */
@@ -1245,17 +1331,44 @@ export class UiHelpers {
 		return this.ctx.fileSlashCommands.has(commandName);
 	}
 
+	/**
+	 * Drains the compaction queue in the order it was typed. One drain owns the queue: a flush
+	 * requested while it runs (a queued `/switch` it delivers compacting, then flushing, with more
+	 * input queued meanwhile) only asks it to drain again once its own batch is out, so input
+	 * queued during that nested pass stays behind the prompts still in the batch.
+	 */
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+		if (this.#drainingCompactionQueue) {
+			this.#compactionQueueFlushRequested = options ?? {};
+			return;
+		}
+		this.#drainingCompactionQueue = true;
+		try {
+			let request: { willRetry?: boolean } | undefined = options ?? {};
+			while (request) {
+				this.#compactionQueueFlushRequested = undefined;
+				// A batch put back after a failed delivery waits for the next flush, not this loop.
+				if (!(await this.#flushCompactionBatch(request))) return;
+				request = this.#compactionQueueFlushRequested;
+			}
+		} finally {
+			this.#drainingCompactionQueue = false;
+			this.#compactionQueueFlushRequested = undefined;
+		}
+	}
+
+	/** One drain of the compaction queue; false when the batch went back (to the queue or the editor). */
+	async #flushCompactionBatch(options: { willRetry?: boolean }): Promise<boolean> {
 		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first.
-		if (this.ctx.yieldCompaction) return;
+		if (this.ctx.yieldCompaction) return false;
 		const origin = this.ctx.compactionQueueOrigin;
 		this.ctx.compactionQueueOrigin = undefined;
-		if (this.ctx.compactionQueuedMessages.length === 0) return;
+		if (this.ctx.compactionQueuedMessages.length === 0) return true;
 		// Held behind the queued compaction that just ran: a switch or tree move while it summarized
 		// means they belong to a conversation that is no longer live, so they go back to the editor.
 		if (origin && !continuesConversation(this.ctx.sessionManager, origin)) {
 			this.ctx.restoreCompactionQueueToEditor();
-			return;
+			return false;
 		}
 
 		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
@@ -1296,17 +1409,18 @@ export class UiHelpers {
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
 			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
-			this.ctx.compactionQueuedMessages = batch;
+			// Input queued while this batch was out (a nested pass a delivered `/switch` ran) is newer: it stays, behind the batch.
+			this.ctx.compactionQueuedMessages = [...batch, ...this.ctx.compactionQueuedMessages];
 			reportFailure(batch.length, error);
 		};
 
 		try {
-			if (options?.willRetry) {
+			if (options.willRetry) {
 				for (const message of queuedMessages) {
 					await this.#deliverQueuedMessage(message, onDelivered);
 				}
 				this.ctx.updatePendingMessagesDisplay();
-				return;
+				return true;
 			}
 
 			let firstPromptIndex = -1;
@@ -1321,7 +1435,7 @@ export class UiHelpers {
 				for (const message of queuedMessages) {
 					await this.#deliverQueuedMessage(message, onDelivered);
 				}
-				return;
+				return true;
 			}
 
 			const preCommands = queuedMessages.slice(0, firstPromptIndex);
@@ -1433,15 +1547,17 @@ export class UiHelpers {
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {
 					this.ctx.session.dropQueuedMessages(deliveredByFlush);
-					return;
+					return false;
 				}
 			}
 			this.ctx.updatePendingMessagesDisplay();
 			// The dispatch above bypasses `getUserInput`, so nothing would schedule
 			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
+			return !restored;
 		} catch (error) {
 			restoreQueue(error);
+			return false;
 		}
 	}
 

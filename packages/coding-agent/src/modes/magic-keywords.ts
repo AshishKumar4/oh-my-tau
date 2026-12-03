@@ -1,5 +1,6 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import chillaxNotice from "../prompts/system/chillax-notice.md" with { type: "text" };
+import { harnessToolRefs } from "../harness/manifest";
 import jevifyNotice from "../prompts/system/jevify-notice.md" with { type: "text" };
 import orchestrateNotice from "../prompts/system/orchestrate-notice.md" with { type: "text" };
 import ultrathinkNotice from "../prompts/system/ultrathink-notice.md" with { type: "text" };
@@ -18,8 +19,10 @@ import workflowNotice from "../prompts/system/workflow-notice.md" with { type: "
 
 /** Session facts a keyword notice may render against. */
 export interface MagicKeywordContext {
-	/** Enabled tool names for the turn. */
+	/** Tool names the model can reach this turn (a harness profile's withheld tools excluded). */
 	tools: readonly string[];
+	/** Presented names of those tools (`toolRefs`); literal omp names when omitted. */
+	toolRefs?: Readonly<Record<string, string>>;
 	/** Whether the `scout` agent can be dispatched. */
 	scoutAvailable: boolean;
 	/** `eval.tools.enabled`: whether `@tool`-defined kernel tools exist. */
@@ -63,9 +66,12 @@ export const CHILLAX_NOTICE: string = chillaxNotice.trim();
 /** Hidden notice for "jevify": bulk classification through the eval kernel's `judge()`. */
 export const JEVIFY_NOTICE: string = jevifyNotice.trim();
 
-/** Hidden notice for "orchestrate", naming only the tools the session actually exposes. */
-export function renderOrchestrateNotice({ tools }: Pick<MagicKeywordContext, "tools">): string {
-	return prompt.render(orchestrateNotice, { tools }).trim();
+/** Hidden notice for "orchestrate", naming only the tools the session actually exposes, as it presents them. */
+export function renderOrchestrateNotice({
+	tools,
+	toolRefs = harnessToolRefs(undefined),
+}: Pick<MagicKeywordContext, "tools" | "toolRefs">): string {
+	return prompt.render(orchestrateNotice, { tools, toolRefs }).trim();
 }
 
 /** Hidden notice for "workflowz", shaped by the active task/eval capabilities. */
@@ -76,8 +82,14 @@ export function renderWorkflowNotice({
 	js,
 	freshAgents,
 	perCallModel,
-}: Pick<MagicKeywordContext, "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel">): string {
-	return prompt.render(workflowNotice, { scoutAvailable, evalTools, py, js, freshAgents, perCallModel }).trim();
+	toolRefs = harnessToolRefs(undefined),
+}: Pick<
+	MagicKeywordContext,
+	"scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel" | "toolRefs"
+>): string {
+	return prompt
+		.render(workflowNotice, { scoutAvailable, evalTools, py, js, freshAgents, perCallModel, toolRefs })
+		.trim();
 }
 
 export const MAGIC_KEYWORDS = [
