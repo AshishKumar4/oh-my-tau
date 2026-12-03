@@ -5398,9 +5398,10 @@ pub mod fast_io {
 // Zero-copy line-based I/O
 //
 // Abstractions that allow file lines to be processed and output
-// straight from an owned in-memory copy of the input file.  By
-// coalescing output requests a single write can be issued for adjacent
-// input lines, bypassing per-line copies into owned strings.
+// straight from an owned, shared in-memory copy of the input file. Each
+// line holds the copy alive, so output it queues can never outlive its
+// bytes. By coalescing output requests a single write can be issued for
+// adjacent input lines, bypassing per-line copies into owned strings.
 // Search for "main" to see a usage example.
 //
 // SPDX-License-Identifier: MIT
@@ -5411,8 +5412,8 @@ pub mod fast_io {
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-#[cfg(not(unix))]
-use std::marker::PhantomData;
+#[cfg(unix)]
+use std::{ops::Range, rc::Rc};
 use std::{
 	cell::Cell,
 	io::{self, BufRead, BufReader, BufWriter, Read, Write},
@@ -5427,32 +5428,33 @@ use crate::host::Host;
 use crate::sed::error_handling::{SedResult, read_error};
 
 // Define two cursors for iterating over lines:
-// - SliceLineCursor over a file read whole into memory,
+// - SliceLineCursor over an owned, shared file snapshot,
 // - ReadLineCursor based on BufReader.
 
-/// Cursor for zero-copy iteration over an in-memory file snapshot.
+/// Cursor for zero-copy iteration over an owned, shared file snapshot.
 #[cfg(unix)]
-pub struct SliceLineCursor<'a> {
-	data:      &'a [u8], // Snapshot data
+pub struct SliceLineCursor {
+	data:      Rc<Vec<u8>>, // Snapshot data, shared with every line served from it
 	pos:       usize,
 	separator: u8,
 }
 
 #[cfg(unix)]
-/// Represents the get_line return: one line plus whether it was the last.
-pub struct NextSliceLine<'a> {
-	pub content:   &'a [u8],
-	pub full_span: &'a [u8],
+/// Represents the get_line return: one line of the snapshot it keeps alive.
+pub struct NextSliceLine {
+	data:      Rc<Vec<u8>>,
+	content:   Range<usize>,
+	full_span: Range<usize>,
 }
 
 #[cfg(unix)]
-impl<'a> SliceLineCursor<'a> {
-	fn new(data: &'a [u8], separator: u8) -> Self {
-		Self { data, pos: 0, separator }
+impl SliceLineCursor {
+	fn new(data: Vec<u8>, separator: u8) -> Self {
+		Self { data: Rc::new(data), pos: 0, separator }
 	}
 
 	/// Return the next line, if available, or None.
-	fn get_line(&mut self) -> io::Result<Option<NextSliceLine<'a>>> {
+	fn get_line(&mut self) -> io::Result<Option<NextSliceLine>> {
 		if self.pos >= self.data.len() {
 			return Ok(None);
 		}
@@ -5463,10 +5465,7 @@ impl<'a> SliceLineCursor<'a> {
 			.map_or(self.data.len(), |pos| start + pos);
 		let end = content_end + usize::from(content_end < self.data.len());
 		self.pos = end;
-		Ok(Some(NextSliceLine {
-			content: &self.data[start..content_end],
-			full_span: &self.data[start..end],
-		}))
+		Ok(Some(NextSliceLine { data: Rc::clone(&self.data), content: start..content_end, full_span: start..end }))
 	}
 
 	/// Return true if the previously returned line was the last one.
@@ -5515,14 +5514,14 @@ impl ReadLineCursor {
 
 /// A chunk of data that is input and can be output, often very efficiently
 #[derive(Debug, PartialEq, Eq)]
-pub struct IOChunk<'a> {
+pub struct IOChunk {
 	utf8_valid: Cell<Option<bool>>,
-	content:       IOChunkContent<'a>,
+	content:       IOChunkContent,
 }
 
-impl<'a> IOChunk<'a> {
+impl IOChunk {
 	/// Construct an IOChunk from the given content
-	fn from_content(content: IOChunkContent<'a>) -> Self {
+	fn from_content(content: IOChunkContent) -> Self {
 		Self { utf8_valid: Cell::new(None), content }
 	}
 
@@ -5551,7 +5550,7 @@ impl<'a> IOChunk<'a> {
 		match &self.content {
 			IOChunkContent::Owned { terminated, .. } => *terminated,
 			#[cfg(unix)]
-			IOChunkContent::SliceInput { content, full_span } => content.len() < full_span.len(),
+			IOChunkContent::SliceInput { content, full_span, .. } => content.len() < full_span.len(),
 		}
 	}
 
@@ -5603,16 +5602,17 @@ impl<'a> IOChunk<'a> {
 	pub fn as_bytes(&self) -> &[u8] {
 		match &self.content {
 			#[cfg(unix)]
-			IOChunkContent::SliceInput { content, .. } => content,
+			IOChunkContent::SliceInput { data, content, .. } => &data[content.clone()],
 			IOChunkContent::Owned { content, .. } => content,
 		}
 	}
 
-	/// Convert a borrowed snapshot line to owned bytes on the first mutation.
+	/// Convert a snapshot line to owned bytes on the first mutation.
 	pub fn fields_mut(&mut self) -> (&mut Vec<u8>, &mut bool) {
 		#[cfg(unix)]
-		if let IOChunkContent::SliceInput { content, full_span } = &self.content {
-			self.content = IOChunkContent::new_owned(content.to_vec(), content.len() < full_span.len());
+		if let IOChunkContent::SliceInput { data, content, full_span } = &self.content {
+			self.content =
+				IOChunkContent::new_owned(data[content.clone()].to_vec(), content.len() < full_span.len());
 		}
 		self.utf8_valid.set(None);
 		match &mut self.content {
@@ -5623,38 +5623,27 @@ impl<'a> IOChunk<'a> {
 	}
 }
 
-/// Data to be written to a file. It can come from an in-memory input
-/// snapshot, in which case it is tracked to allow coalescing
-/// and bypassing BufWriter, or it can be other data from the process's
-/// memory space.
+/// Data to be written to a file. It can come from an input snapshot,
+/// in which case it is tracked to allow coalescing and bypassing
+/// BufWriter, or it can be other data from the process's memory space.
 #[derive(Debug, PartialEq, Eq)]
-enum IOChunkContent<'a> {
+enum IOChunkContent {
 	#[cfg(unix)]
 	SliceInput {
-		content:   &'a [u8], // Record without its separator
-		full_span: &'a [u8], // Record with its original separator, if any
+		data:      Rc<Vec<u8>>,  // The snapshot, kept alive while the record is
+		content:   Range<usize>, // Record without its separator
+		full_span: Range<usize>, // Record with its original separator, if any
 	},
 	Owned {
 		content:    Vec<u8>, // Record without its separator
 		terminated: bool,
-		#[cfg(not(unix))]
-		_phantom:    PhantomData<&'a ()>, // Silence E0392 warning
 	},
 }
 
-impl IOChunkContent<'_> {
+impl IOChunkContent {
 	/// Construct a new Owned chunk.
 	pub fn new_owned(content: Vec<u8>, terminated: bool) -> Self {
-		#[cfg(unix)]
-		return IOChunkContent::Owned { content, terminated };
-
-		#[cfg(not(unix))]
-		return IOChunkContent::Owned {
-			content,
-			terminated,
-			// Avoid E0063 missing _phantom initialization errors
-			_phantom: std::marker::PhantomData,
-		};
+		IOChunkContent::Owned { content, terminated }
 	}
 
 	/// Return the content's length in bytes.
@@ -5672,36 +5661,29 @@ impl IOChunkContent<'_> {
 // driving write(2)/copy_file_range(2) output fast paths) is removed, because
 // the output writer is a plain `Write` handle without a file descriptor.
 
-/// Unified reader: regular host files are read whole into memory and served
-/// zero-copy; everything else streams through a buffered reader.
-pub enum LineReader<'a> {
+/// Unified reader: regular host files are read whole into an owned, shared
+/// snapshot and served zero-copy; everything else streams through a buffered
+/// reader.
+pub enum LineReader {
 	#[cfg(unix)]
-	SliceInput {
-		_data:  Vec<u8>, // Owns the bytes `cursor` borrows
-		cursor: SliceLineCursor<'a>,
-	},
+	SliceInput(SliceLineCursor),
 	ReadInput(ReadLineCursor),
-	#[cfg(not(unix))]
-	_Phantom(std::marker::PhantomData<&'a ()>),
 }
 
 /// Stream an open input using the specified record separator.
-fn line_reader_read_input(file: impl Read + 'static, separator: u8, unbuffered: bool) -> LineReader<'static> {
+fn line_reader_read_input(file: impl Read + 'static, separator: u8, unbuffered: bool) -> LineReader {
 	LineReader::ReadInput(ReadLineCursor::new(file, separator, unbuffered))
 }
 
 /// Return a LineReader that serves all of `file`, read into memory up front.
 #[cfg(unix)]
-fn line_reader_slice_input(mut file: impl Read, separator: u8) -> io::Result<LineReader<'static>> {
+fn line_reader_slice_input(mut file: impl Read, separator: u8) -> io::Result<LineReader> {
 	let mut data = Vec::new();
 	file.read_to_end(&mut data)?;
-	// SAFETY: the heap buffer of `data` is never mutated or reallocated, and it
-	// lives in the same variant as the cursor borrowing it.
-	let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
-	Ok(LineReader::SliceInput { _data: data, cursor: SliceLineCursor::new(slice, separator) })
+	Ok(LineReader::SliceInput(SliceLineCursor::new(data, separator)))
 }
 
-impl<'a> LineReader<'a> {
+impl LineReader {
 	/// Open the specified file for line input.
 	// Use "-" to read from the standard input.
 	pub fn open_with_host(path: &PathBuf, host: &Host, separator: u8, unbuffered: bool) -> io::Result<Self> {
@@ -5743,12 +5725,12 @@ impl<'a> LineReader<'a> {
 	}
 
 	/// Return the next line, if available.
-	pub fn get_line(&mut self) -> io::Result<Option<IOChunk<'a>>> {
+	pub fn get_line(&mut self) -> io::Result<Option<IOChunk>> {
 		match self {
 			#[cfg(unix)]
-			LineReader::SliceInput { cursor, .. } => {
-				if let Some(NextSliceLine { content, full_span }) = cursor.get_line()? {
-					let chunk = IOChunk::from_content(IOChunkContent::SliceInput { content, full_span });
+			LineReader::SliceInput(cursor) => {
+				if let Some(NextSliceLine { data, content, full_span }) = cursor.get_line()? {
+					let chunk = IOChunk::from_content(IOChunkContent::SliceInput { data, content, full_span });
 
 					Ok(Some(chunk))
 				} else {
@@ -5764,9 +5746,6 @@ impl<'a> LineReader<'a> {
 					Ok(None)
 				}
 			},
-
-			#[cfg(not(unix))]
-			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
 		}
 	}
 
@@ -5779,7 +5758,7 @@ impl<'a> LineReader<'a> {
 	}
 
 	/// Recover the last owned pattern as the buffer for the next input line.
-	pub fn recycle(&mut self, chunk: IOChunk<'a>) {
+	pub fn recycle(&mut self, chunk: IOChunk) {
 		if let Self::ReadInput(cursor) = self {
 			match chunk.content {
 				IOChunkContent::Owned { content, .. } => cursor.buffer = content,
@@ -5793,12 +5772,9 @@ impl<'a> LineReader<'a> {
 	pub fn last_line(&mut self) -> io::Result<bool> {
 		match self {
 			#[cfg(unix)]
-			LineReader::SliceInput { cursor, .. } => cursor.last_line(),
+			LineReader::SliceInput(cursor) => cursor.last_line(),
 
 			LineReader::ReadInput(cursor) => cursor.last_line(),
-
-			#[cfg(not(unix))]
-			LineReader::_Phantom(_) => unreachable!("_Phantom should never be constructed"),
 		}
 	}
 }
@@ -5809,12 +5785,13 @@ impl<'a> LineReader<'a> {
 pub trait OutputWrite: Write {}
 impl<T: Write> OutputWrite for T {}
 
-/// A pending output span of contiguous lines from an input snapshot.
+/// A pending output span of contiguous lines from an input snapshot, which
+/// it keeps alive until the span is written.
 #[cfg(unix)]
 #[derive(Clone)]
 struct SliceOutput {
-	out_ptr: *const u8, // Start of the output data chunk
-	len:     usize,     // Output data chunk size
+	data:  Rc<Vec<u8>>,
+	range: Range<usize>,
 }
 
 /// Abstraction for outputting data, potentially from an input snapshot.
@@ -6035,20 +6012,17 @@ impl OutputBuffer {
 		}
 
 		match &new_chunk.content {
-			IOChunkContent::SliceInput { full_span, .. } => {
-				let new_ptr = full_span.as_ptr();
-				let new_len = full_span.len();
-
+			IOChunkContent::SliceInput { data, full_span, .. } => {
 				// Set whether a flush is needed and whether the
 				// slice_chunk needs to be reset to the new input.
 				// This avoids calling slice_chunk (which borrows self)
 				// when old_chunk is already borrowed.
 				let (flush_action, reset) = if let Some(old_chunk) = self.slice_chunk.as_mut() {
-					// Coalesce if adjacent.
-					if unsafe { old_chunk.out_ptr.add(old_chunk.len) } == new_ptr {
+					// Coalesce if the span continues the pending one in the same snapshot.
+					if Rc::ptr_eq(&old_chunk.data, data) && old_chunk.range.end == full_span.start {
 						// Coalesce.
-						old_chunk.len += new_len;
-						if old_chunk.len > self.max_pending_write {
+						old_chunk.range.end = full_span.end;
+						if old_chunk.range.len() > self.max_pending_write {
 							// Too much data; flush some full blocks.
 							(WriteRange::Blocks, false)
 						} else {
@@ -6067,7 +6041,7 @@ impl OutputBuffer {
 					self.flush_slice(flush_action)?;
 				}
 				if reset {
-					self.slice_chunk = Some(SliceOutput { out_ptr: new_ptr, len: new_len });
+					self.slice_chunk = Some(SliceOutput { data: Rc::clone(data), range: full_span.clone() });
 				}
 				self.pending_separator = !new_chunk.is_terminated();
 			},
@@ -6093,11 +6067,10 @@ impl OutputBuffer {
 	fn flush_slice(&mut self, _cover: WriteRange) -> io::Result<()> {
 		if let Some(chunk) = self.slice_chunk.take() {
 			#[cfg(test)]
-			if chunk.len >= MIN_DIRECT_WRITE {
+			if chunk.range.len() >= MIN_DIRECT_WRITE {
 				self.low_level_flushes += 1;
 			}
-			let slice = unsafe { std::slice::from_raw_parts(chunk.out_ptr, chunk.len) };
-			self.out.write_all(slice)?;
+			self.out.write_all(&chunk.data[chunk.range])?;
 		}
 		Ok(())
 	}
@@ -6166,9 +6139,15 @@ mod tests {
 		buf
 	}
 
+	/// Snapshot content holding `full_span`, whose record (without its separator) is `content`.
 	#[cfg(unix)]
-	pub fn new_content_slice_input<'a>(content: &'a [u8], full_span: &'a [u8]) -> IOChunkContent<'a> {
-		IOChunkContent::SliceInput { content, full_span }
+	pub fn new_content_slice_input(content: &[u8], full_span: &[u8]) -> IOChunkContent {
+		assert!(full_span.starts_with(content));
+		IOChunkContent::SliceInput {
+			data:      Rc::new(full_span.to_vec()),
+			content:   0..content.len(),
+			full_span: 0..full_span.len(),
+		}
 	}
 
 	#[test]
@@ -6488,14 +6467,14 @@ mod tests {
 
 		// Verify the reader's operation
 		if let Some(IOChunk {
-			content: IOChunkContent::SliceInput { content, full_span, .. },
+			content: IOChunkContent::SliceInput { data, content, full_span },
 			utf8_valid,
 			..
 		}) = reader.get_line()?
 		{
-			assert_eq!(content, b"first line");
+			assert_eq!(&data[content.clone()], b"first line");
 			assert_eq!(content.len(), 10);
-			assert_eq!(full_span, b"first line\n");
+			assert_eq!(&data[full_span], b"first line\n");
 			assert_eq!(utf8_valid.get(), None);
 			assert!(!reader.last_line().unwrap());
 		} else {
@@ -6503,13 +6482,13 @@ mod tests {
 		}
 
 		if let Some(IOChunk {
-			content: IOChunkContent::SliceInput { content, full_span, .. },
+			content: IOChunkContent::SliceInput { data, content, full_span },
 			utf8_valid,
 			..
 		}) = reader.get_line()?
 		{
-			assert_eq!(content, b"second line");
-			assert_eq!(full_span, b"second line\n");
+			assert_eq!(&data[content], b"second line");
+			assert_eq!(&data[full_span], b"second line\n");
 			assert_eq!(utf8_valid.get(), None);
 			assert!(!reader.last_line().unwrap());
 		} else {
@@ -6676,21 +6655,21 @@ mod tests {
 		(buf, file)
 	}
 
+	/// A chunk over `range` of the snapshot `data`, its record ending before a final newline.
 	#[cfg(unix)]
-	fn make_slice_chunk(bytes: &'static [u8]) -> IOChunk<'static> {
-		let content = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-		IOChunk::from_content(IOChunkContent::SliceInput { content, full_span: bytes })
+	fn make_slice_chunk(data: &Rc<Vec<u8>>, range: Range<usize>) -> IOChunk {
+		let content_end = if data[range.clone()].ends_with(b"\n") { range.end - 1 } else { range.end };
+		IOChunk::from_content(IOChunkContent::SliceInput {
+			data:      Rc::clone(data),
+			content:   range.start..content_end,
+			full_span: range,
+		})
 	}
 
-	fn make_owned_chunk(s: &str, has_nl: bool) -> IOChunk<'_> {
+	fn make_owned_chunk(s: &str, has_nl: bool) -> IOChunk {
 		IOChunk {
 			utf8_valid: Cell::new(Some(true)),
-			content:       IOChunkContent::Owned {
-				content:                    s.as_bytes().to_vec(),
-				terminated:                has_nl,
-				#[cfg(not(unix))]
-				_phantom:                   std::marker::PhantomData,
-			},
+			content:    IOChunkContent::Owned { content: s.as_bytes().to_vec(), terminated: has_nl },
 		}
 	}
 
@@ -6699,11 +6678,12 @@ mod tests {
 	fn slice_new_chunk_single() {
 		let (mut outbuf, _file) = new_for_test(); // OutputBuffer
 
-		let c1 = make_slice_chunk(b"abc");
+		let backing = Rc::new(b"abc".to_vec());
+		let c1 = make_slice_chunk(&backing, 0..3);
 
 		outbuf.write_chunk(&c1).unwrap();
 
-		assert_eq!(outbuf.slice_chunk.as_ref().unwrap().len, 3);
+		assert_eq!(outbuf.slice_chunk.as_ref().unwrap().range.len(), 3);
 	}
 
 	#[cfg(unix)]
@@ -6711,31 +6691,29 @@ mod tests {
 	fn slice_new_chunk_and_coalesce() {
 		let (mut outbuf, _file) = new_for_test(); // OutputBuffer
 
-		let backing = b"abc\nefg\n"; // contiguous buffer, newline-terminated lines
-		let c1 = make_slice_chunk(&backing[0..4]); // "abc\n"
-		let c2 = make_slice_chunk(&backing[4..8]); // "efg\n"
+		let backing = Rc::new(b"abc\nefg\n".to_vec()); // contiguous buffer, newline-terminated lines
+		let c1 = make_slice_chunk(&backing, 0..4); // "abc\n"
+		let c2 = make_slice_chunk(&backing, 4..8); // "efg\n"
 
 		outbuf.write_chunk(&c1).unwrap();
 		outbuf.write_chunk(&c2).unwrap();
 
-		assert_eq!(outbuf.slice_chunk.as_ref().unwrap().len, 8);
+		assert_eq!(outbuf.slice_chunk.as_ref().unwrap().range.len(), 8);
 	}
 
 	#[test]
 	#[cfg(unix)]
 	fn slice_not_contiguous_triggers_flush() {
 		let (mut buf, _file) = new_for_test();
-		let backing = b"abcdefghi";
-		let c1 = make_slice_chunk(&backing[0..4]); // "abcd"
-		// Guaranteed non-coalescable.  Surprisingly, on macOS
-		// passing two strings resulted in coalescible data.
-		let c2 = make_slice_chunk(&backing[5..9]); // "fghi"
+		let backing = Rc::new(b"abcdefghi".to_vec());
+		let c1 = make_slice_chunk(&backing, 0..4); // "abcd"
+		let c2 = make_slice_chunk(&backing, 5..9); // "fghi", not adjacent
 
 		buf.write_chunk(&c1).unwrap();
-		assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 4);
+		assert_eq!(buf.slice_chunk.as_ref().unwrap().range, 0..4);
 		buf.write_chunk(&c2).unwrap();
-		// No coalescing
-		assert_eq!(buf.slice_chunk.as_ref().unwrap().len, 4);
+		// No coalescing: the pending span is c2's alone.
+		assert_eq!(buf.slice_chunk.as_ref().unwrap().range, 5..9);
 	}
 
 	#[test]
@@ -6743,14 +6721,70 @@ mod tests {
 	fn slice_coalesce_and_flush_blocks() {
 		let (mut buf, _file) = new_for_test();
 		buf.max_pending_write = 4;
-		let backing = b"abcde\nfgh\n"; // contiguous newline-terminated lines
-		let c1 = make_slice_chunk(&backing[0..6]); // "abcde\n"
-		let c2 = make_slice_chunk(&backing[6..10]); // "fgh\n"
+		let backing = Rc::new(b"abcde\nfgh\n".to_vec()); // contiguous newline-terminated lines
+		let c1 = make_slice_chunk(&backing, 0..6); // "abcde\n"
+		let c2 = make_slice_chunk(&backing, 6..10); // "fgh\n"
 
 		buf.write_chunk(&c1).unwrap();
 		buf.write_chunk(&c2).unwrap();
 		// Exceeding max_pending_write flushes and clears the saved snapshot span.
 		assert!(buf.slice_chunk.is_none());
+	}
+
+	/// A span still pending in the coalescer when sed moves on to the next input
+	/// file, its reader and every line it served dropped, keeps that file's
+	/// snapshot alive: the bytes written are the file's own, not whatever reuses
+	/// the freed buffer, and a span of the next snapshot never joins it.
+	#[test]
+	#[cfg(unix)]
+	fn pending_span_outlives_its_reader_across_input_files() -> io::Result<()> {
+		let directory = tempfile::tempdir()?;
+		let bodies: Vec<Vec<u8>> = (b'a'..=b'd')
+			.map(|letter| [vec![letter; 4095], b"\n".to_vec(), vec![letter; 4095], b"\n".to_vec()].concat())
+			.collect();
+		let output_path = directory.path().join("output");
+		let mut out = OutputBuffer::new(Box::new(File::create(&output_path)?), false, b'\n');
+		let mut snapshots = Vec::new();
+		let mut fillers = Vec::new();
+		for (index, body) in bodies.iter().enumerate() {
+			let path = directory.path().join(format!("input-{index}"));
+			fs::write(&path, body)?;
+			let mut reader = LineReader::open(&path)?;
+			while let Some(chunk) = reader.get_line()? {
+				if let IOChunkContent::SliceInput { data, .. } = &chunk.content {
+					snapshots.push(Rc::downgrade(data));
+				}
+				out.write_chunk(&chunk)?;
+			}
+			drop(reader);
+			// Only the coalescer holds the snapshot now; claim memory the size of its buffer.
+			assert!(snapshots.last().is_some_and(|snapshot| snapshot.upgrade().is_some()));
+			fillers.push(vec![b'#'; body.len()]);
+		}
+		out.flush()?;
+		drop(fillers);
+
+		assert_eq!(fs::read(&output_path)?, bodies.concat());
+		assert_eq!(snapshots.len(), 8);
+		assert!(snapshots.iter().all(|snapshot| snapshot.upgrade().is_none()), "written spans release their snapshots");
+		// One coalesced write per file, never one spanning two snapshots.
+		assert_eq!(out.low_level_flushes, bodies.len());
+		Ok(())
+	}
+
+	/// Spans of two snapshots stay apart even when the second's range continues
+	/// where the first's ended.
+	#[test]
+	#[cfg(unix)]
+	fn spans_of_different_snapshots_never_coalesce() {
+		let (mut buf, _file) = new_for_test();
+		let first = Rc::new(b"abcd".to_vec());
+		let second = Rc::new(b"abcdefgh".to_vec());
+		buf.write_chunk(&make_slice_chunk(&first, 0..4)).unwrap();
+		buf.write_chunk(&make_slice_chunk(&second, 4..8)).unwrap();
+		let pending = buf.slice_chunk.as_ref().unwrap();
+		assert!(Rc::ptr_eq(&pending.data, &second));
+		assert_eq!(pending.range, 4..8);
 	}
 
 	#[test]
@@ -7771,6 +7805,9 @@ mod tests {
 		path::Path,
 	};
 
+	#[cfg(unix)]
+	use crate::sed::fast_io::LineReader;
+
 	fn minimal_context() -> ProcessingContext {
 		ProcessingContext {
 			in_place: false,
@@ -7792,6 +7829,33 @@ mod tests {
 			.read_to_string(&mut contents)
 			.unwrap();
 		contents
+	}
+
+	/// In-place editing queues a file's lines for its temporary file until `end`:
+	/// a span still pending after the file's reader and lines are dropped, as sed
+	/// drops them before moving to the next file, writes the file's own bytes.
+	#[test]
+	#[cfg(unix)]
+	fn in_place_edits_write_spans_their_readers_no_longer_hold() {
+		let temp = TempDir::new().unwrap();
+		let mut ctx = minimal_context();
+		ctx.in_place = true;
+		let mut inplace = InPlace::new(ctx);
+		for (index, letter) in ['x', 'y', 'z'].into_iter().enumerate() {
+			let file = temp.child(&format!("file-{index}.txt"));
+			let original = format!("{}\n{}", letter.to_string().repeat(4095), letter.to_string().repeat(4096));
+			write_original(file.path(), &original);
+			let mut reader = LineReader::open(&file.path().to_path_buf()).unwrap();
+			let output = inplace.begin(file.path(), file.path()).unwrap();
+			while let Some(chunk) = reader.get_line().unwrap() {
+				output.write_chunk(&chunk).unwrap();
+			}
+			drop(reader);
+			let filler = vec![b'#'; original.len()];
+			inplace.end().unwrap();
+			drop(filler);
+			assert_eq!(read_file(file.path()), original);
+		}
 	}
 
 	#[test]
@@ -9131,7 +9195,7 @@ fn open_next_input<'p>(
 	paths: &mut std::slice::Iter<'p, PathBuf>,
 	host: &mut Host,
 	context: &ProcessingContext,
-) -> (Vec<(&'p PathBuf, io::Error)>, Option<(&'p PathBuf, LineReader<'static>)>) {
+) -> (Vec<(&'p PathBuf, io::Error)>, Option<(&'p PathBuf, LineReader)>) {
 	let mut directories = Vec::new();
 	for path in paths.by_ref() {
 		match LineReader::open_with_host(path, host, context.separator(), context.unbuffered) {
