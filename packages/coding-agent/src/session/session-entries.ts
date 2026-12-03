@@ -609,4 +609,11 @@ export interface UsageStatistics {
 	aiuNano: number;
 	/** Own calls whose model declares a billing frame that never arrived; positive makes `aiuNano` a lower bound. */
 	aiuUnknownCalls: number;
+	/**
+	 * Prompt tokens of the session's own model turns: no side requests (titles, captions,
+	 * job widgets) and no subagent results. The status line's cache hit rate reads these.
+	 */
+	conversationInput: number;
+	conversationCacheRead: number;
+	conversationCacheWrite: number;
 }

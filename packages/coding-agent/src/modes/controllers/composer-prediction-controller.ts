@@ -18,6 +18,7 @@ import {
 	recordPredictionResolved,
 	recordPredictionShown,
 } from "./composer-prediction-telemetry";
+import { isAgentClient } from "@oh-my-pi/pi-catalog/compat/harness";
 
 /** Reply the prediction prompt asks for when the model has no confident guess. */
 const SKIP_REPLY = "NO_PREDICTION";
@@ -260,7 +261,10 @@ export class ComposerPredictionController {
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
 		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		// An agent client would answer in a separate cold conversation, not the cached one.
+		if (!model || isAgentClient(model) || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) {
+			return;
+		}
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {

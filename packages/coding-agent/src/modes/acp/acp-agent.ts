@@ -124,6 +124,7 @@ import {
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
+import { requireSwitched } from "../../session/model-switch";
 
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
@@ -2566,7 +2567,7 @@ export class AcpAgent implements Agent {
 		if (!model) {
 			throw new Error(`Unknown ACP model: ${modelId}`);
 		}
-		await session.setModel(model);
+		requireSwitched(await session.selectModel({ kind: "model", model }));
 	}
 
 	#setThinkingLevelById(session: AgentSession, value: string): void {
@@ -2938,21 +2939,7 @@ export class AcpAgent implements Agent {
 	}
 
 	#cloneUsageStatistics(usage: UsageStatistics): UsageStatistics {
-		return {
-			input: usage.input,
-			output: usage.output,
-			cacheRead: usage.cacheRead,
-			cacheWrite: usage.cacheWrite,
-			totalTokens: usage.totalTokens,
-			orchestrationInput: usage.orchestrationInput,
-			orchestrationOutput: usage.orchestrationOutput,
-			orchestrationCacheRead: usage.orchestrationCacheRead,
-			premiumRequests: usage.premiumRequests,
-			cost: usage.cost,
-			subagentCost: usage.subagentCost,
-			aiuNano: usage.aiuNano,
-			aiuUnknownCalls: usage.aiuUnknownCalls,
-		};
+		return { ...usage };
 	}
 
 	#buildTurnUsage(previous: UsageStatistics, current: UsageStatistics): Usage | undefined {
