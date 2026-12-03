@@ -13,6 +13,10 @@ import {
 } from "../config/model-resolver";
 import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
 import type { Settings } from "../config/settings";
+import { describeSidekickOwner, listSidekickRefs, resolveSidekickModel } from "../fusion/config";
+import { cfgFusionEnabled, cfgFusionSidekickModel, cfgFusionSidekickThinking } from "../fusion/settings";
+import { servedHarnessPrompt } from "../harness/capture";
+import { effectiveHarnessProfile } from "../harness/effective-profile";
 import {
 	applyModelPreset,
 	deleteModelPreset,
@@ -27,14 +31,16 @@ import {
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
+import type { AgentRef } from "../registry/agent-registry";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
+import { ratchetAskToolName } from "../ratchet/prelude-definition";
 import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { parseSubcommand, usage } from "./helpers/parse";
+import { parseSubcommand, usage, commandConsumed } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
@@ -45,6 +51,10 @@ import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
 import { formatKeyHint } from "../ui/keys/hints";
+import type { ModelSelection } from "../session/model-switch";
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-ai";
+import { keptModelSwitchMessage } from "../session/model-switch";
+import { shortenPath } from "../utils/render-utils";
 
 /**
  * Resolve a `/model` / `/switch` / `/prewalk` selector the way `omp bench` and
@@ -77,6 +87,27 @@ function resolveModelSwitch(selector: string, session: AgentSession, settings: S
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
+/**
+ * Runs a `/model` or `/switch` outside the TUI through `AgentSession.selectModel`, which may
+ * compact with the current model first. `true` once switched; otherwise the command's result:
+ * a kept model is a usage failure, except after a host interrupt (RPC `abort`, ACP
+ * `session/cancel`), whose client already shows the interrupt it sent.
+ */
+async function selectSessionModel(
+	runtime: SlashCommandRuntime,
+	selection: ModelSelection,
+): Promise<true | SlashCommandResult> {
+	const result = await runtime.session.selectModel(selection);
+	if (!result.switched) {
+		if (result.interrupted) return commandConsumed();
+		return usage(keptModelSwitchMessage(result), runtime);
+	}
+	if (result.compactionError !== undefined) {
+		await runtime.output(`Compaction before the switch failed (${result.compactionError}); switched anyway.`);
+	}
+	return true;
+}
+
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
 	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
@@ -105,17 +136,27 @@ function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): Res
 
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
 	const model = runtime.session.model;
-	await runtime.output(model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected.");
+	const lines = [model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected."];
+	const harness = servedHarnessPrompt(model, effectiveHarnessProfile(runtime.settings, model) ?? null);
+	if (harness !== undefined) {
+		lines.push(
+			`Harness prompt: ${harness.clientVersion} vendor capture, replacing omp's base prompt (${shortenPath(harness.path)})`,
+		);
+	}
+	await runtime.output(lines.join("\n"));
 }
 
 /** Apply a model change, report it, and notify the host; failures are reported as `<failure>: <error>`. */
 async function changeModel(
 	runtime: SlashCommandRuntime,
 	failure: string,
-	apply: () => Promise<string>,
+	apply: () => Promise<string | SlashCommandResult>,
 ): Promise<SlashCommandResult> {
 	try {
-		await runtime.output(await apply());
+		const outcome = await apply();
+		// A switch that kept the model already carries the command's result.
+		if (typeof outcome !== "string") return outcome;
+		await runtime.output(outcome);
 		await runtime.notifyTitleChanged?.();
 		await runtime.notifyConfigChanged?.();
 	} catch (err) {
@@ -205,6 +246,73 @@ function runSlowCommand(args: string, session: AgentSession): string | undefined
 		: "Slow mode on: when your Claude subscription hits its session limit and Anthropic offers low priority, requests switch to it after any wrap-up allowance.";
 }
 
+/** One live sidekick for `/fusion status`: id, owner (top-level or the subagent lead's label), status, usage. */
+function formatSidekickRef(ref: AgentRef): string {
+	const stats = ref.session?.getSessionStats();
+	const usage = stats
+		? `${stats.tokens.total.toLocaleString()} tokens, $${stats.cost.toFixed(4)}`
+		: ref.history?.metrics
+			? `${ref.history.metrics.tokens.toLocaleString()} tokens, $${ref.history.metrics.cost.toFixed(4)}`
+			: "usage unavailable";
+	return `${ref.id} (${describeSidekickOwner(ref)}, ${ref.status}, ${usage})`;
+}
+
+/**
+ * `/fusion status`: lead model, sidekick model/thinking, and every live
+ * sidekick with its owner. There is one per lead: the top-level session and
+ * each subagent whose agent definition opted in with `sidekick: true`.
+ */
+function formatFusionStatus(session: AgentSession): string {
+	const { settings } = session;
+	const lead = session.model;
+	const sidekick = resolveSidekickModel(settings, session.modelRegistry);
+	const lines = [
+		`Fusion: ${cfgFusionEnabled.get(settings) ? "enabled" : "disabled"}`,
+		`lead: ${lead ? formatModelString(lead) : "none selected"}`,
+		`sidekick: ${sidekick.model ? formatModelString(sidekick.model) : `${sidekick.pattern} (${sidekick.error})`} · thinking ${cfgFusionSidekickThinking.get(settings)}`,
+	];
+	const refs = listSidekickRefs();
+	lines.push(
+		refs.length === 0
+			? "sidekick agent: not spawned"
+			: `sidekick agent${refs.length === 1 ? "" : "s"}: ${refs.map(formatSidekickRef).join(", ")}`,
+	);
+	return lines.join(" · ");
+}
+
+/**
+ * Apply a `/fusion` argument (`on`, `off`, empty = toggle, or a sidekick model
+ * selector which also enables) and remount the tool + lead prompt in place.
+ */
+async function applyFusionCommand(session: AgentSession, settings: Settings, args: string): Promise<string> {
+	const arg = args.trim();
+	const lowered = arg.toLowerCase();
+	if (lowered === "status") return formatFusionStatus(session);
+	let enable: boolean;
+	if (!arg || lowered === "toggle") {
+		enable = !cfgFusionEnabled.get(settings);
+	} else if (lowered === "on" || lowered === "off") {
+		enable = lowered === "on";
+	} else {
+		const resolved = resolveSessionModelSelector(arg, session, settings);
+		if (!resolved.model) throw new Error(resolved.error ?? `Unknown model: ${arg}`);
+		cfgFusionSidekickModel.set(settings, formatModelString(resolved.model));
+		const suffixEffort = THINKING_EFFORTS.find(effort => effort === resolved.thinkingLevel);
+		if (suffixEffort !== undefined) cfgFusionSidekickThinking.set(settings, suffixEffort);
+		enable = true;
+	}
+	cfgFusionEnabled.set(settings, enable);
+	const mounted = await session.applyFusionMode();
+	if (!enable) return "Fusion mode disabled.";
+	if (!mounted) {
+		const sidekick = resolveSidekickModel(settings, session.modelRegistry);
+		return `Fusion mode enabled, but the sidekick tool is not mounted: ${sidekick.error ?? "unavailable in this session"}`;
+	}
+	return `Fusion mode enabled. ${formatFusionStatus(session)}`;
+}
+
+const FUSION_USAGE = "Usage: /fusion [on|off|status|<sidekick model>]";
+
 /** Tools the ratchet loop needs: the eval kernel hosts `ratchet()`, `task` runs its analyzer. */
 const RATCHET_REQUIRED_TOOLS = ["eval", "task"] as const;
 
@@ -222,7 +330,15 @@ function prepareRatchet(session: AgentSession, request: string): { kickoff: stri
 		if (!previous) cfgRatchetEnabled.override(session.settings, previous);
 		return { error: "The ratchet eval prelude is unavailable in this session." };
 	}
-	return { kickoff: prompt.render(ratchetKickoffPrompt, { request: request.trim() || undefined, tools }).trim() };
+	return {
+		kickoff: prompt
+			.render(ratchetKickoffPrompt, {
+				request: request.trim() || undefined,
+				tools,
+				askTool: ratchetAskToolName(session.getToolRefs()),
+			})
+			.trim(),
+	};
 }
 
 function shortDetail(value: string, limit = 48): string {
@@ -430,7 +546,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const speedError = speed && modelSpeedError(match, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to set model", async () => {
-				await runtime.session.setModel(match);
+				const switched = await selectSessionModel(runtime, { kind: "model", model: match });
+				if (switched !== true) return switched;
 				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
@@ -466,7 +583,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const speedError = speed && modelSpeedError(model, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to switch model", async () => {
-				await runtime.session.setModelTemporary(model, thinkingLevel);
+				const switched = await selectSessionModel(runtime, { kind: "session", model, thinkingLevel });
+				if (switched !== true) return switched;
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Session-only model: ${formatModelString(model)}.`;
 			});
@@ -557,6 +675,39 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			return `Computer use ${enable ? "enabled" : "disabled"} for this session.`;
 		}).handle,
+	},
+	{
+		name: "fusion",
+		icon: "swap",
+		description: "Toggle Fusion mode (lead plans and reviews; one persistent sidekick implements and verifies)",
+		acpDescription: "Toggle Fusion mode",
+		acpInputHint: "[on|off|status|<sidekick model>]",
+		inlineHint: "[on|off|status|<sidekick model>]",
+		subcommands: [
+			{ name: "on", description: "Enable Fusion mode and mount the sidekick tool" },
+			{ name: "off", description: "Disable Fusion mode and unmount the sidekick tool" },
+			{ name: "status", description: "Show lead and sidekick models and every live sidekick with its owner" },
+		],
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => `Fusion: ${cfgFusionEnabled.get(runtime.ctx.settings) ? "on" : "off"}`,
+		handle: async (command, runtime) => {
+			try {
+				await runtime.output(await applyFusionCommand(runtime.session, runtime.settings, command.args));
+				await runtime.notifyConfigChanged?.();
+				return commandConsumed();
+			} catch (err) {
+				return usage(`${errorMessage(err)}\n${FUSION_USAGE}`, runtime);
+			}
+		},
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			try {
+				runtime.ctx.showStatus(await applyFusionCommand(runtime.ctx.session, runtime.ctx.settings, command.args));
+				runtime.ctx.statusLine.refresh();
+			} catch (err) {
+				runtime.ctx.showError(`${errorMessage(err)}\n${FUSION_USAGE}`);
+			}
+		},
 	},
 	{
 		name: "ratchet",

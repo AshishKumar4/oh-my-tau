@@ -143,7 +143,8 @@ describe("UiHelpers.renderInitialMessages", () => {
 
 		expect(harness.transcriptSpy).toHaveBeenCalledWith(expect.objectContaining({ collapseCompactedHistory: true }));
 		expect(llmContextSpy).not.toHaveBeenCalled();
-		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true });
+		// The bounded replay reports how many earlier messages it left out; none here.
+		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true, earlierMessages: 0 });
 		expect(harness.commits()).toEqual([false]);
 	});
 

@@ -57,21 +57,23 @@ export function transcriptEntryMessage(entry: TranscriptEntryLike): AgentMessage
 	return entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
 }
 
+/** Whether `message` is a user-authored request: a prompt, or a custom message that starts a user turn. */
+export function isUserRequestMessage(message: AgentMessage): boolean {
+	return message.role === "user" || (message.role === "custom" && isUserTurnInitiator(message));
+}
+
 /** Identify user-authored requests among transcript and metadata entries. */
 export function isUserRequestEntry(entry: TranscriptEntryLike | { type: string }): boolean {
-	if (entry.type === "message" && "message" in entry) {
-		if (entry.message.role === "user") return true;
-		return entry.message.role === "custom" && isUserTurnInitiator(entry.message);
-	}
+	if (entry.type === "message" && "message" in entry) return isUserRequestMessage(entry.message);
 	if (entry.type === "custom_message" && "content" in entry) {
 		const message = customMessageEntryMessage(entry);
-		return message !== undefined && isUserTurnInitiator(message);
+		return message !== undefined && isUserRequestMessage(message);
 	}
 	return false;
 }
 
 /** How many trailing entries a transcript selector replays at open; older history loads on demand. */
-const RECENT_ENTRIES = 600;
+export const RECENT_TRANSCRIPT_LIMIT = 600;
 
 /** Whether `entry` opens a selector turn: any message but a tool result, which folds into the call before it. */
 function opensTurn(entry: TranscriptEntryLike): boolean {
@@ -80,13 +82,13 @@ function opensTurn(entry: TranscriptEntryLike): boolean {
 }
 
 /**
- * The tail of a long branch for replay: at most {@link RECENT_ENTRIES} entries, from the first
+ * The tail of a long branch for replay: at most {@link RECENT_TRANSCRIPT_LIMIT} entries, from the first
  * that opens a turn, so calls and their results stay together. Only when the whole window is
  * tool results does it reach back to the call they belong to; the whole branch when it is short.
  */
 export function recentTranscriptEntries<T extends TranscriptEntryLike>(entries: readonly T[]): readonly T[] {
-	if (entries.length <= RECENT_ENTRIES) return entries;
-	const cut = entries.length - RECENT_ENTRIES;
+	if (entries.length <= RECENT_TRANSCRIPT_LIMIT) return entries;
+	const cut = entries.length - RECENT_TRANSCRIPT_LIMIT;
 	for (let index = cut; index < entries.length; index++) {
 		if (opensTurn(entries[index]!)) return entries.slice(index);
 	}

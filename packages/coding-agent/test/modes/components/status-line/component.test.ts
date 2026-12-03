@@ -5,6 +5,7 @@ import type { AgentViewSession } from "../../../../src/session/agent-session-han
 import { SessionManager } from "../../../../src/session/session-manager";
 import { statusSegs } from "../../../../src/ui/status/status-line";
 import { StatusLineTestComponents } from "../../../helpers/status-line";
+import { cfgFusionEnabled, cfgFusionSidekickModel } from "../../../../src/fusion/settings";
 
 const statusLines = new StatusLineTestComponents();
 
@@ -112,5 +113,29 @@ describe("session status line", () => {
 		const solo = statusText(makeSession(false, { cost: 2.67, usingSubscription: true }));
 		expect(solo).toContain("2.67");
 		expect(solo).not.toContain("0.41");
+	});
+});
+
+describe("model segment fusion indicator", () => {
+	// The host resolves the pair from the session's own settings.
+	function fusionSession(values: { enabled: boolean; sidekickModel: string }): AgentViewSession {
+		const settings = Settings.isolated();
+		cfgFusionEnabled.set(settings, values.enabled);
+		cfgFusionSidekickModel.set(settings, values.sidekickModel);
+		return Object.assign(makeSession(), { settings });
+	}
+
+	it("shows the lead paired with the sidekick id when fusion is enabled", () => {
+		const text = statusText(fusionSession({ enabled: true, sidekickModel: "devin/swe-2:high" }));
+		// Provider prefix and thinking suffix are stripped; the pair reads "<lead> <glyph> <sidekick>".
+		expect(text).toContain("swe-2");
+		expect(text).not.toContain("devin/");
+		expect(text).not.toContain(":high");
+	});
+
+	it("shows only the lead when fusion is disabled or has no sidekick", () => {
+		expect(statusText(fusionSession({ enabled: false, sidekickModel: "devin/swe-2" }))).not.toContain("swe-2");
+		const noSidekick = new SessionStatusLine(fusionSession({ enabled: true, sidekickModel: "" }));
+		expect(statusLines.track(noSidekick).facts().fusionSidekick).toBeUndefined();
 	});
 });

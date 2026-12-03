@@ -3238,7 +3238,9 @@ type SessionStats struct {
 	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
 	// Failed edits by the engine's `errorKind`.
 	EditRejections map[string]float64 `json:"editRejections,omitempty"`
-	ContextUsage   *ContextUsage      `json:"contextUsage,omitempty"`
+	// Prompt-cache totals per harness profile that served this session's requests.
+	PromptCacheByHarness map[string]HarnessCacheStats `json:"promptCacheByHarness,omitempty"`
+	ContextUsage         *ContextUsage                `json:"contextUsage,omitempty"`
 }
 
 func (v *SessionStats) UnmarshalJSON(data []byte) error {
@@ -3262,7 +3264,36 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("aiu", &out.Aiu)
 	d.optional("routedModels", &out.RoutedModels)
 	d.optional("editRejections", &out.EditRejections)
+	d.optional("promptCacheByHarness", &out.PromptCacheByHarness)
 	d.optional("contextUsage", &out.ContextUsage)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type HarnessCacheStats struct {
+	Requests   int64 `json:"requests"`
+	Input      int64 `json:"input"`
+	CacheRead  int64 `json:"cacheRead"`
+	CacheWrite int64 `json:"cacheWrite"`
+	// Cache-read tokens over all prompt tokens, as a percentage, weighted by tokens.
+	HitPct float64 `json:"hitPct"`
+}
+
+func (v *HarnessCacheStats) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "HarnessCacheStats", v.decodeFrom)
+}
+
+func (v *HarnessCacheStats) decodeFrom(raw map[string]json.RawMessage) error {
+	var out HarnessCacheStats
+	d := fieldDecoder{raw: raw, owner: "HarnessCacheStats"}
+	d.required("requests", &out.Requests)
+	d.required("input", &out.Input)
+	d.required("cacheRead", &out.CacheRead)
+	d.required("cacheWrite", &out.CacheWrite)
+	d.required("hitPct", &out.HitPct)
 	if d.err != nil {
 		return d.err
 	}
@@ -3770,6 +3801,7 @@ const (
 	AutoCompactionActionHandoff     AutoCompactionAction = "handoff"
 	AutoCompactionActionShake       AutoCompactionAction = "shake"
 	AutoCompactionActionSnapcompact AutoCompactionAction = "snapcompact"
+	AutoCompactionActionRewrite     AutoCompactionAction = "rewrite"
 )
 
 func (v *AutoCompactionAction) UnmarshalJSON(data []byte) error {
@@ -3778,7 +3810,7 @@ func (v *AutoCompactionAction) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := AutoCompactionAction(s); value {
-	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSnapcompact:
+	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSnapcompact, AutoCompactionActionRewrite:
 		*v = value
 		return nil
 	}
@@ -4290,7 +4322,9 @@ type ManualCompactionEndEvent struct {
 	// Present when the compaction committed.
 	Result *CompactionResult `json:"result,omitempty"`
 	// There was nothing to compact; `errorMessage` says why.
-	Skipped      *bool   `json:"skipped,omitempty"`
+	Skipped *bool `json:"skipped,omitempty"`
+	// A `session_before_compact` hook rewrote history in place and no boundary was needed.
+	Rewritten    *bool   `json:"rewritten,omitempty"`
 	ErrorMessage *string `json:"errorMessage,omitempty"`
 }
 
@@ -4305,6 +4339,7 @@ func (v *ManualCompactionEndEvent) decodeFrom(raw map[string]json.RawMessage) er
 	d.required("aborted", &out.Aborted)
 	d.optional("result", &out.Result)
 	d.optional("skipped", &out.Skipped)
+	d.optional("rewritten", &out.Rewritten)
 	d.optional("errorMessage", &out.ErrorMessage)
 	if d.err != nil {
 		return d.err
@@ -8633,9 +8668,9 @@ type CompactCommand struct {
 	CustomInstructions *string `json:"customInstructions,omitempty"`
 }
 
-// Compact sends "compact": Compact the conversation.
-func (c Commands) Compact(ctx context.Context, p CompactCommand) (CompactionResult, error) {
-	var out CompactionResult
+// Compact sends "compact": Compact the conversation; null when an extension rewrote history in place and wrote no boundary.
+func (c Commands) Compact(ctx context.Context, p CompactCommand) (*CompactionResult, error) {
+	var out *CompactionResult
 	err := c.call(ctx, "compact", p, 0, &out)
 	return out, err
 }

@@ -9,7 +9,6 @@ import {
 import {
 	getEnvApiKey,
 	getProviderDetails,
-	type Model,
 	type ProviderDetails,
 	resolveUsedFraction,
 	type UsageLimit,
@@ -21,7 +20,7 @@ import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, Snowflake, sanitizeText, formatPercent } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
@@ -40,12 +39,14 @@ import {
 	seedAlreadyExists,
 	summarizeMentalModel,
 } from "../../hindsight";
+import { servedHarnessPrompt } from "../../harness/capture";
+import { effectiveHarnessProfile } from "../../harness/effective-profile";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
 import { jobDisplayLabel } from "../../async/job-label";
 import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
-import type { InteractiveModeContext } from "../../modes/types";
+import type { InteractiveModeContext, CompactCommandOptions } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
@@ -138,6 +139,8 @@ import {
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
+import { promptTokenTotal } from "../../session/prompt-cache-stats";
+import { shortenPath } from "../../utils/render-utils";
 
 /** How long `/fork` waits for Tern to open the fork's pane. */
 const TERN_FORK_TIMEOUT_MS = 10_000;
@@ -660,6 +663,10 @@ export class CommandController {
 				providerSessionState: this.ctx.session.providerSessionState,
 			});
 			info += renderProviderSection(providerDetails, currentTheme());
+			const harness = servedHarnessPrompt(model, effectiveHarnessProfile(this.ctx.session.settings, model) ?? null);
+			if (harness !== undefined) {
+				info += `${currentTheme().fg("dim", "Harness Prompt:")} ${replaceTabs(sanitizeText(shortenPath(harness.path)))} ${currentTheme().fg("dim", `(${replaceTabs(sanitizeText(harness.clientVersion))})`)}\n`;
+			}
 			if (stats.routedModels !== undefined) {
 				const routed = Object.entries(stats.routedModels)
 					.sort(([aId, aCount], [bId, bCount]) => bCount - aCount || aId.localeCompare(bId))
@@ -706,6 +713,12 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Cache Write:")} ${stats.tokens.cacheWrite.toLocaleString()}\n`;
 		}
 		info += `${currentTheme().fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
+		if (stats.promptCacheByHarness !== undefined) {
+			for (const [label, entry] of Object.entries(stats.promptCacheByHarness)) {
+				const prompt = promptTokenTotal(entry);
+				info += `${currentTheme().fg("dim", `Cache Hit (${label}):`)} ${formatPercent(entry.hitPct / 100)} ${currentTheme().fg("dim", `${entry.cacheRead.toLocaleString()}/${prompt.toLocaleString()} over ${entry.requests.toLocaleString()} req`)}\n`;
+			}
+		}
 
 		const cacheStatus = this.ctx.session.getPromptCacheStatus();
 		if (cacheStatus) {
@@ -2142,7 +2155,7 @@ export class CommandController {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: CompactCommandOptions,
 	): Promise<CompactionOutcome> {
 		const entries = this.ctx.sessionManager.getEntries();
 		const messageCount = entries.filter(e => e.type === "message").length;
@@ -2166,10 +2179,10 @@ export class CommandController {
 				false,
 				beforeFlush,
 				mode,
-				options.readerModel,
+				options,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options);
 	}
 
 	/**
@@ -2284,14 +2297,21 @@ export class CommandController {
 		isAuto = false,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
-		readerModel?: Model,
+		readerOptions?: Pick<CompactCommandOptions, "readerModel" | "beforeRelease" | "flushQueue">,
 	): Promise<CompactionOutcome> {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
+		const readerModel = readerOptions?.readerModel;
+		const beforeRelease = readerOptions?.beforeRelease;
 		const options =
-			baseOptions || effectiveMode || readerModel
-				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
+			baseOptions || effectiveMode || readerModel || beforeRelease
+				? {
+						...baseOptions,
+						mode: effectiveMode,
+						readerModel: readerModel ?? baseOptions?.readerModel,
+						...(beforeRelease ? { beforeRelease } : {}),
+					}
 				: undefined;
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
@@ -2354,7 +2374,7 @@ export class CommandController {
 		}
 		// A plan approval may switch models before queued input can dispatch.
 		if (beforeFlush) await beforeFlush(outcome);
-		if (!background) await this.ctx.flushCompactionQueue({ willRetry: false });
+		if (!background && readerOptions?.flushQueue !== false) await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
 	}
 }

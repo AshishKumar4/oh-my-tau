@@ -1,5 +1,4 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
@@ -14,6 +13,7 @@ import {
 	logger,
 	normalizePathForComparison,
 	sanitizeText,
+	getAgentDbPath,
 } from "@oh-my-pi/pi-utils";
 import { ADVISOR_DEFAULT_TOOL_NAMES } from "../../advisor/advise-tool";
 import { loadWatchdogConfigFile, resolveAdvisorConfigEditPath, saveWatchdogConfigFile } from "../../advisor/config";
@@ -36,7 +36,7 @@ import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
 import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
-import { settings } from "../../config/settings";
+import { settings, type SettingProvenance, type Settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
 import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
@@ -183,14 +183,23 @@ import { cfgTaskAgentModelOverrides } from "../../task/settings";
 import { previewTheme } from "../../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { listThemes } from "@oh-my-pi/pi-tui/theme/loader";
+import { maskApiKey } from "@oh-my-pi/pi-ai/auth-storage";
 
 /** First-use boundary for the provider auth catalog. */
 async function loadProviderAuthUi() {
-	const [{ PASTE_CODE_LOGIN_PROVIDERS }, oauth] = await Promise.all([
+	const [
+		{ buildAnthropicAuthConfig, PASTE_CODE_LOGIN_PROVIDERS },
+		{ ANTHROPIC_WORKSPACES_URL, resolveAnthropicKeyWorkspace },
+		oauth,
+	] = await Promise.all([
 		import("@oh-my-pi/pi-ai"),
+		import("@oh-my-pi/pi-ai/registry/api-key-validation"),
 		import("@oh-my-pi/pi-ai/oauth"),
 	]);
 	return {
+		ANTHROPIC_WORKSPACES_URL,
+		buildAnthropicAuthConfig,
+		resolveAnthropicKeyWorkspace,
 		PASTE_CODE_LOGIN_PROVIDERS,
 		getOAuthProviders: oauth.getOAuthProviders,
 		getOAuthCredentialProvider: oauth.getOAuthCredentialProvider,
@@ -222,6 +231,37 @@ function treeSize(roots: readonly SessionTreeNode[]): number {
 		for (const child of node.children) pending.push(child);
 	}
 	return size;
+}
+
+const LOGIN_WITH_BROWSER = "Sign in with browser";
+const LOGIN_WITH_API_KEY = "Add API key";
+
+const SHADOWING_ROLE_SOURCE: Record<Exclude<SettingProvenance, "global" | "default">, string> = {
+	env: "an environment variable",
+	runtime: "a runtime override (CLI flag)",
+	overlay: "a --config overlay",
+	project: "this project's settings (.omp/config.yml)",
+};
+
+/**
+ * A role assignment written to one settings layer can stay invisible because a
+ * higher layer still sets the role (e.g. a project `.omp/config.yml` pin under
+ * global role storage). Returns the warning to show instead of a success
+ * status, or undefined when the assigned value is what now applies.
+ */
+export function shadowedModelRoleNotice(
+	roleSettings: Settings,
+	role: string,
+	assigned: string,
+	roleLabel: string,
+): string | undefined {
+	const effective = roleSettings.getModelRole(role);
+	if (effective === assigned) return undefined;
+	const provenance = roleSettings.getModelRoleProvenance(role);
+	if (provenance === "global" || provenance === "default") return undefined;
+	const hint =
+		provenance === "project" ? " Remove it there, or set modelRoleStorage: project to assign per project." : "";
+	return `${roleLabel} saved as ${assigned}, but ${SHADOWING_ROLE_SOURCE[provenance]} still sets it to ${effective ?? "none"} here.${hint}`;
 }
 
 /** Menus that open at most once: a repeat request focuses the open one. */
@@ -847,21 +887,17 @@ export class SelectorController {
 
 	/**
 	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
-	 * applies the resolved model without persisting it. Compacts first when the
-	 * transcript exceeds the target's context window, mirroring an over-context
-	 * pick in the alt+p picker. A `speed` sets the main session's tier once the
-	 * switch lands, like `/fast` does. Failures surface as status errors.
+	 * applies the resolved model without persisting it, compacting first exactly as a pick in the
+	 * alt+p picker does. A `speed` sets the main session's tier once the switch lands, like `/fast`
+	 * does. Failures surface as status errors.
 	 */
 	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
 			return;
 		}
-		const contextTokens = this.ctx.viewSession.getContextUsage()?.tokens ?? 0;
-		const contextWindow = model.contextWindow ?? 0;
-		const overContext = contextWindow > 0 && contextTokens > contextWindow;
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, overContext);
+			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
 			// A cancelled compaction keeps the old model, whose tier the speed must not touch.
 			if (speed && modelsAreEqual(this.ctx.session.model, model)) {
 				this.ctx.session.setModelSpeed(speed);
@@ -873,55 +909,35 @@ export class SelectorController {
 	}
 
 	/**
-	 * Apply a session-only model to the viewed session: update agent state but
-	 * never persist to settings. `compactFirst` runs compaction with the current
-	 * model before switching (the target cannot fit the transcript); the switch
-	 * runs in the before-flush hook so any prompt queued during compaction
-	 * executes on the target model, and the idempotent post-return call covers
-	 * the early "nothing to compact" return that skips the hook. A cancelled or
-	 * failed compaction keeps the current model. A focused subagent switches
-	 * directly: `/compact` drives the main session, and the agent's own context
-	 * maintenance recovers an oversized transcript on its next turn.
-	 * A failed `nativeOverrun` pass still switches; the target then compacts that history itself.
+	 * Select a session-only model for the viewed session, never persisted, through its owning
+	 * session's switch (`InteractiveModeContext.selectModel`); `beforeCompact` closes a picker
+	 * before a compaction so its loader shows.
 	 */
 	async #applySessionModel(
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
-		compactFirst: boolean,
 		beforeCompact?: () => void,
 	): Promise<void> {
-		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		const apply = async () => {
+		await this.ctx.selectModel(
 			// Without a slider level, the session's level carries over (clamped to the model).
-			await target.setModelTemporary(model, thinkingLevel);
-			this.ctx.statusLine.refresh();
-			this.ctx.updateEditorBorderColor();
-			if (focusedAgentId) {
-				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
-				return;
-			}
-			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
-			this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
-		};
-		const nativeOverrun = !compactFirst && !focusedAgentId && this.ctx.session.switchOverrunsNativeCompaction(model);
-		if ((!compactFirst && !nativeOverrun) || focusedAgentId) {
-			await apply();
-			return;
-		}
-		beforeCompact?.();
-		let switched = false;
-		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome === "cancelled" || (outcome === "failed" && !nativeOverrun)) return;
-			switched = true;
-			await apply();
-		};
-		// The target reads what this pass writes: no provider-native method it cannot replay.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
-			readerModel: model,
-		});
-		await switchAfterCompaction(outcome);
+			{ kind: "session", model, thinkingLevel },
+			{
+				beforeCompact,
+				onResult: result => {
+					if (!result.switched) return;
+					this.ctx.statusLine.refresh();
+					this.ctx.updateEditorBorderColor();
+					if (focusedAgentId) {
+						this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
+						return;
+					}
+					const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
+					this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
+				},
+			},
+		);
 	}
 
 	/**
@@ -981,20 +997,28 @@ export class SelectorController {
 		const source = createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model));
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
-			onPick: (model, selector, { overContext, thinkingLevel }) =>
+			onPick: (model, selector, { thinkingLevel }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
 					// The picker closes before a compaction so its loader is visible.
-					await this.#applySessionModel(model, selector, thinkingLevel, overContext, done);
+					await this.#applySessionModel(model, selector, thinkingLevel, done);
 					if (isLatest()) done();
 				}),
 			onPickRole: entry =>
 				queuePick(`role:${entry.role}`, async isLatest => {
-					await this.ctx.viewSession.applyRoleModel(entry);
-					this.ctx.statusLine.refresh();
-					this.ctx.updateEditorBorderColor();
-					this.ctx.showModelCycleTrack(
-						quickRoleOrder.map(role => ({ label: role })),
-						quickRoleOrder.indexOf(entry.role),
+					await this.ctx.selectModel(
+						{ kind: "role", entry },
+						{
+							beforeCompact: done,
+							onResult: result => {
+								if (!result.switched) return;
+								this.ctx.statusLine.refresh();
+								this.ctx.updateEditorBorderColor();
+								this.ctx.showModelCycleTrack(
+									quickRoleOrder.map(role => ({ label: role })),
+									quickRoleOrder.indexOf(entry.role),
+								);
+							},
+						},
 					);
 					if (isLatest()) done();
 				}),
@@ -1117,11 +1141,18 @@ export class SelectorController {
 								cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
 							}
 						} else {
-							const { switched } = await this.ctx.session.setModel(model, role, {
-								selector,
-								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
-								persist: targetScope === "global",
-							});
+							// The hub closes before a compaction so its loader is visible.
+							const { switched } = await this.ctx.selectModel(
+								{
+									kind: "model",
+									model,
+									role,
+									selector,
+									thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
+									persist: targetScope === "global",
+								},
+								{ main: true, beforeCompact: done },
+							);
 							if (!switched) return false;
 							if (targetScope === "project") {
 								this.ctx.settings.setProjectModelRole(
@@ -1141,9 +1172,10 @@ export class SelectorController {
 							this.ctx.settings.setModelRole(role, modelRoleValue);
 						}
 						const roleInfo = getRoleInfo(role, settings);
-						this.ctx.showStatus(
-							`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id}`,
-						);
+						const roleLabel = `${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model`;
+						const shadowed = shadowedModelRoleNotice(this.ctx.settings, role, modelRoleValue, roleLabel);
+						if (shadowed) this.ctx.showWarning(shadowed);
+						else this.ctx.showStatus(`${roleLabel}: ${selector ?? model.id}`);
 					}
 					return true;
 				} catch (error) {
@@ -1205,12 +1237,18 @@ export class SelectorController {
 									}
 								}
 								const effectiveIsAuto = isAuto || isAutoFromDefault;
-								const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
-									persist: false,
-									thinkingLevel: effectiveIsAuto
-										? ThinkingLevel.Inherit
-										: (concreteThinking ?? ThinkingLevel.Inherit),
-								});
+								const { switched } = await this.ctx.selectModel(
+									{
+										kind: "model",
+										model: fallbackModel,
+										role: "default",
+										persist: false,
+										thinkingLevel: effectiveIsAuto
+											? ThinkingLevel.Inherit
+											: (concreteThinking ?? ThinkingLevel.Inherit),
+									},
+									{ main: true, beforeCompact: done },
+								);
 								if (!switched) return;
 								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
 								this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
@@ -1394,7 +1432,7 @@ export class SelectorController {
 
 	/** /login round-trip for a locked provider; reopen the hub on that provider only after a successful login. */
 	async #loginThenReopenModelHub(providerId: string): Promise<void> {
-		const succeeded = await this.#handleOAuthLogin(providerId);
+		const succeeded = await this.#handleProviderLogin(providerId);
 		if (succeeded) {
 			this.#showModelHub({ initialProviderId: providerId });
 		}
@@ -1520,6 +1558,23 @@ export class SelectorController {
 				{ focus: layerDock },
 			);
 		});
+	}
+
+	/**
+	 * Drop the last turn: the esc-esc rewind with the latest user request picked,
+	 * so the old conversation stays on disk and the prompt returns to the composer.
+	 * A turn still running stops first, as the first Esc of esc-esc stops it.
+	 */
+	async undoLastTurn(): Promise<void> {
+		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
+		const last = this.ctx.sessionManager
+			.getBranch()
+			.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
+		if (!last) {
+			this.ctx.showStatus("Nothing to undo");
+			return;
+		}
+		await this.#rewindFromTranscript(last.id, () => {});
 	}
 
 	/**
@@ -2408,6 +2463,126 @@ export class SelectorController {
 	}
 
 	/**
+	 * Mount a cancellable login dialog in the composer's place. Esc aborts
+	 * `dialog.signal`, which rejects any pending prompt, and brings the composer
+	 * back at once; `restoreEditor` closes it when the flow ends.
+	 */
+	#openLoginDialog(providerId: string): { dialog: LoginDialogState; restoreEditor: () => void } {
+		const restoreEditor = () => handle.close();
+		const dialog = new LoginDialogState(
+			providerId,
+			(_success, message) => {
+				// Fires on Esc: unblock the composer at once; the aborted flow's
+				// rejection settles the awaited login.
+				restoreEditor();
+				if (message) this.ctx.showStatus(message);
+			},
+			openPath,
+		);
+		const handle = this.ctx.showEditorAreaDialog(() => LoginDialog({ state: dialog }));
+		return { dialog, restoreEditor };
+	}
+
+	/**
+	 * `/login` for one provider. A provider whose API also accepts a plain API key
+	 * first asks what to add: a browser sign-in (subscription) or a key for its key
+	 * pool. Returns true when a credential was stored.
+	 */
+	async #handleProviderLogin(providerId: string): Promise<boolean> {
+		const provider = (await loadProviderAuthUi()).getOAuthProviders().find(entry => entry.id === providerId);
+		if (provider?.acceptsApiKey) {
+			const choice = await this.ctx.showHookSelector(`Log in to ${provider.name}`, [
+				{ label: LOGIN_WITH_BROWSER, description: "Your subscription account" },
+				{ label: LOGIN_WITH_API_KEY, description: "Joins the key pool; keys rotate when one runs out" },
+			]);
+			if (choice === undefined) {
+				this.ctx.showStatus("Login cancelled");
+				return false;
+			}
+			if (choice === LOGIN_WITH_API_KEY) return this.#handleApiKeyLogin(provider.storeCredentialsAs ?? providerId);
+		}
+		return this.#handleOAuthLogin(providerId);
+	}
+
+	/**
+	 * Read one API key through a masked prompt and add it to the provider's key
+	 * pool. An Anthropic key that is not scoped to a workspace also gets the
+	 * workspace its requests name: its only one, a pick among several, or a typed ID.
+	 */
+	async #handleApiKeyLogin(providerId: string): Promise<boolean> {
+		const { dialog, restoreEditor } = this.#openLoginDialog(providerId);
+		try {
+			const key = (await dialog.showPrompt({ message: `Paste an API key for ${providerId}:`, secret: true })).trim();
+			// Enter and Esc in one input batch: the prompt resolved, then the dialog
+			// was cancelled before this continuation ran. The cancel wins.
+			if (dialog.signal.aborted) return false;
+			if (!key) {
+				this.ctx.showStatus("No API key entered");
+				return false;
+			}
+			let scope: { workspaceId?: string } | undefined = {};
+			if (providerId === "anthropic") {
+				const { ANTHROPIC_WORKSPACES_URL, buildAnthropicAuthConfig, resolveAnthropicKeyWorkspace } =
+					await loadProviderAuthUi();
+				dialog.showProgress("Checking the key…");
+				scope = await resolveAnthropicKeyWorkspace(
+					key,
+					{
+						pick: async workspaces => {
+							// The selector takes the composer's place; the dialog has nothing left to ask.
+							restoreEditor();
+							const idByLabel = new Map(workspaces.map(({ id, name }) => [`${name} (${id})`, id]));
+							const choice = await this.ctx.showHookSelector(
+								"This key is not scoped to a workspace. Pick the one its requests use",
+								[...idByLabel.keys()],
+							);
+							return choice === undefined ? undefined : idByLabel.get(choice);
+						},
+						ask: () =>
+							dialog.showPrompt({
+								message: `This key is not scoped to a workspace and may not list them. Workspace ID (wrkspc_…), from ${ANTHROPIC_WORKSPACES_URL}:`,
+								secret: false,
+							}),
+					},
+					{ baseUrl: buildAnthropicAuthConfig(key).baseUrl, signal: dialog.signal },
+				);
+				if (dialog.signal.aborted) return false;
+			}
+			if (!scope) {
+				this.ctx.showStatus("No workspace chosen; the API key was not added");
+				return false;
+			}
+			const authStorage = this.ctx.session.modelRegistry.authStorage;
+			const pooledBefore = new Set(authStorage.credentials.pooledApiKeys(providerId).map(row => row.id));
+			const row = await authStorage.credentials.addApiKey(providerId, key, scope);
+			await this.ctx.session.refreshAfterLogin(providerId);
+			this.ctx.statusLine.refresh();
+			const total = authStorage.credentials.pooledApiKeys(providerId).length;
+			const outcome = pooledBefore.has(row.id) ? "updated for" : "added to";
+			const workspace = scope.workspaceId ? `, workspace ${scope.workspaceId}` : "";
+			this.ctx.present(() =>
+				outcomeLinesView([
+					[
+						"success",
+						successText(
+							`API key ${maskApiKey(key)} ${outcome} ${providerId}${workspace} (${total} pooled key${total === 1 ? "" : "s"})`,
+						),
+					],
+					["dim", `Credentials saved to ${getAgentDbPath()}`],
+				]),
+			);
+			return true;
+		} catch (error: unknown) {
+			// User-cancelled: the dialog already restored the composer and said so.
+			if (dialog.signal.aborted) return false;
+			this.ctx.showError(`Adding API key failed: ${error instanceof Error ? error.message : String(error)}`);
+			return false;
+		} finally {
+			restoreEditor();
+		}
+	}
+
+	/**
 	 * Run the OAuth login flow for `providerId` inside a cancellable login
 	 * dialog in the composer's place. Esc aborts: the dialog's abort signal
 	 * reaches the provider flow, any pending prompt rejects, and the composer
@@ -2592,7 +2767,7 @@ export class SelectorController {
 	async showOAuthSelector(mode: "login" | "logout", providerId?: string): Promise<void> {
 		if (providerId) {
 			if (mode === "login") {
-				await this.#handleOAuthLogin(providerId);
+				await this.#handleProviderLogin(providerId);
 			} else {
 				await this.#showOAuthLogoutAccountSelector(providerId);
 			}
@@ -2646,7 +2821,7 @@ export class SelectorController {
 				authState,
 				onSelect: selectedProviderId => {
 					close();
-					if (mode === "login") void this.#handleOAuthLogin(selectedProviderId);
+					if (mode === "login") void this.#handleProviderLogin(selectedProviderId);
 					else void this.#showOAuthLogoutAccountSelector(selectedProviderId);
 				},
 				onCancel: close,
