@@ -3742,25 +3742,54 @@ export class InputController {
 		}
 	}
 
+	/**
+	 * Ctrl+P: step the viewed session through the configured role models, through its owning
+	 * session's switch (`InteractiveModeContext.selectModel`).
+	 */
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
 		try {
 			const cycleOrder = cfgCycleOrder.get(settings);
-			const result = await this.ctx.viewSession.cycleRoleModels(cycleOrder, direction);
-			if (!result) {
-				this.ctx.showStatus("Only one role model available");
+			// A focused subagent cycles its own session; the main session goes through its one switch.
+			if (this.ctx.focusedAgentId !== undefined) {
+				const result = await this.ctx.viewSession.selectModel({
+					kind: "role-cycle",
+					roleOrder: cycleOrder,
+					direction,
+				});
+				if (!result.switched) {
+					if (result.reason === "no-alternative") this.ctx.showStatus("Only one role model available");
+					return;
+				}
+				this.ctx.statusLine.refresh();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.showModelCycleTrack(
+					cycleOrder.map(role => ({ label: role })),
+					result.role === undefined ? -1 : cycleOrder.indexOf(result.role),
+				);
 				return;
 			}
-
-			this.ctx.statusLine.refresh();
-			this.ctx.updateEditorBorderColor();
-			// The status line already reports the resolved model + thinking level, so
-			// the cycle status is just a status-line-style chip track (active role
-			// filled), matching the plan-approval model slider. It renders into its
-			// own anchored container above the editor (cleared+rebuilt each cycle),
-			// so it updates in place instead of stacking duplicates in the scrollback.
-			this.ctx.showModelCycleTrack(
-				cycleOrder.map(role => ({ label: role })),
-				cycleOrder.indexOf(result.role),
+			// The step is taken when the switch's turn comes, from the model the switch ahead of it left.
+			await this.ctx.selectModel(
+				{ kind: "role-cycle", roleOrder: cycleOrder, direction },
+				{
+					onResult: result => {
+						if (!result.switched) {
+							if (result.reason === "no-alternative") this.ctx.showStatus("Only one role model available");
+							return;
+						}
+						this.ctx.statusLine.refresh();
+						this.ctx.updateEditorBorderColor();
+						// The status line already reports the resolved model + thinking level, so
+						// the cycle status is just a status-line-style chip track (active role
+						// filled), matching the plan-approval model slider. It renders into its
+						// own anchored container above the editor (cleared+rebuilt each cycle),
+						// so it updates in place instead of stacking duplicates in the scrollback.
+						this.ctx.showModelCycleTrack(
+							cycleOrder.map(role => ({ label: role })),
+							result.role === undefined ? -1 : cycleOrder.indexOf(result.role),
+						);
+					},
+				},
 			);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

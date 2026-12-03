@@ -48,6 +48,8 @@ import { vi } from "bun:test";
 import type { FigureCell } from "../../src/ui/transcript/figures/svg";
 import { isSettingsInitialized, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { presentModelSelection } from "@oh-my-pi/pi-coding-agent/modes/model-selection";
+import type { ModelSelection } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -57,6 +59,7 @@ import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-m
 import { cfgTerminalShowImages, type ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
+	ModelSelectionPresentation,
 	PresentOptions,
 	StatusLineModel,
 	WorkingKind,
@@ -481,6 +484,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		flushPendingModelSwitch: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
+		// The mode's one switch path, over this context's session.
+		selectModel: (selection: ModelSelection, options?: ModelSelectionPresentation) =>
+			presentModelSelection(ctx as unknown as InteractiveModeContext, selection, options),
 	};
 	layer(ctx, overrides, RESOLVED_AHEAD);
 	displays.set(ctx, display);
