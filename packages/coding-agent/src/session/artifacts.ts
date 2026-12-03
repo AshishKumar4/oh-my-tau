@@ -6,9 +6,8 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
+import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { LOCAL_ROOT_DIR, SPILL_LEDGER_FILE } from "./artifacts-dir-entries";
 
 /**
  * Whether `fileName` is a tool-output spill from before `local://` spills: `<id>.<toolType>.log`
@@ -17,28 +16,6 @@ import { LOCAL_ROOT_DIR, SPILL_LEDGER_FILE } from "./artifacts-dir-entries";
  */
 export function isLegacyToolOutputArtifact(fileName: string): boolean {
 	return /^\d+\..+\.log$/.test(fileName);
-}
-
-/**
- * The spill ledger of the session whose artifacts directory is `sessionDir`: the ids the allocator
- * claimed at its `local://` root, one per line. The root is shared with the agent's own writes, so
- * only the ledger tells a spill from a model-written `<N>.log`.
- */
-export function spillLedgerPath(sessionDir: string): string {
-	return path.join(sessionDir, SPILL_LEDGER_FILE);
-}
-
-/** Spill files the ledger in `sessionDir` records, at its `local://` root; `[]` without a ledger. */
-export async function recordedSpillFiles(sessionDir: string): Promise<string[]> {
-	let text: string;
-	try {
-		text = await Bun.file(spillLedgerPath(sessionDir)).text();
-	} catch (error) {
-		if (isEnoent(error)) return [];
-		throw error;
-	}
-	const ids = new Set(text.split("\n").filter(line => /^\d+$/.test(line)));
-	return [...ids].map(id => path.join(sessionDir, LOCAL_ROOT_DIR, spillFileName(id)));
 }
 
 /**
@@ -119,8 +96,6 @@ export class ArtifactManager implements ArtifactManagerApi {
 	#nextId = 0;
 	readonly #dir: string;
 	readonly #sessionDir: string | null;
-	/** Where claimed ids are recorded; undefined for a root outside the session (nothing cleans it). */
-	readonly #ledger: string | undefined;
 	#dirCreated = false;
 	#initPromise: Promise<void> | null = null;
 	readonly #ready: Promise<void> | undefined;
@@ -136,10 +111,6 @@ export class ArtifactManager implements ArtifactManagerApi {
 		this.#dir = dir;
 		this.#sessionDir = sessionDir;
 		this.#ready = ready;
-		this.#ledger =
-			sessionDir !== null && path.resolve(dir) === path.resolve(sessionDir, LOCAL_ROOT_DIR)
-				? spillLedgerPath(sessionDir)
-				: undefined;
 	}
 
 	get dir(): string {
@@ -186,25 +157,10 @@ export class ArtifactManager implements ArtifactManagerApi {
 			try {
 				const handle = await fs.open(filePath, "wx");
 				await handle.close();
+				return { id, path: filePath };
 			} catch (err) {
 				if (!isEexist(err)) throw err;
-				continue;
 			}
-			await this.#record(id);
-			return { id, path: filePath };
-		}
-	}
-
-	/**
-	 * Record a claimed id in the ledger. Unrecorded, the spill is only never cleaned up, so a failed
-	 * append does not fail the spill.
-	 */
-	async #record(id: string): Promise<void> {
-		if (!this.#ledger) return;
-		try {
-			await fs.appendFile(this.#ledger, `${id}\n`);
-		} catch (error) {
-			logger.warn("Failed to record a spill in the ledger", { ledger: this.#ledger, error: toError(error).message });
 		}
 	}
 

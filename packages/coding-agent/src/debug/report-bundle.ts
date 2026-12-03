@@ -8,18 +8,9 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
-import {
-	APP_NAME,
-	getLogPath,
-	getLogsDir,
-	getReportsDir,
-	isEnoent,
-	localDay,
-	logger,
-} from "@oh-my-pi/pi-utils";
+import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
-import { isLegacyToolOutputArtifact, recordedSpillFiles, spillLedgerPath } from "../session/artifacts";
-import { SPILL_LEDGER_FILE } from "../session/artifacts-dir-entries";
+import { isLegacyToolOutputArtifact } from "../session/artifacts";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -379,8 +370,6 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
 /** A session artifact directory's tool-output artifacts, and when that session was last used. */
 interface ToolOutputArtifacts {
 	files: string[];
-	/** The spill ledger naming this session's `local://` spills, removed once they are. */
-	ledger?: string;
 	/** Newer of the directory's and its transcript's (`<dir>.jsonl`) mtime; a resumed session stays fresh. */
 	lastUsed: Date;
 }
@@ -417,14 +406,9 @@ async function collectToolOutputArtifacts(dir: string, out: ToolOutputArtifacts[
 	const files = entries
 		.filter(entry => entry.isFile() && isLegacyToolOutputArtifact(entry.name))
 		.map(entry => path.join(dir, entry.name));
-	// Spills since local:// share the session's local:// root with the agent's own files: only the ids
-	// the allocator recorded are spills, never a `<N>.log` the model wrote.
-	const spills = await recordedSpillFiles(dir);
-	for (const file of spills) if (await mtimeOf(file)) files.push(file);
-	const ledger = entries.some(entry => entry.isFile() && entry.name === SPILL_LEDGER_FILE)
-		? spillLedgerPath(dir)
-		: undefined;
-	if (files.length > 0 || ledger) out.push({ files, lastUsed, ...(ledger && { ledger }) });
+	// Spills since local:// are `<N>.log` in the session's local:// root, which the agent writes too, and a
+	// session move can leave a spill behind while another file takes its name: nothing there is cleared.
+	if (files.length > 0) out.push({ files, lastUsed });
 	const transcripts = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
 	for (const entry of entries) {
 		if (entry.isDirectory() && transcripts.has(`${entry.name}.jsonl`)) {
@@ -480,18 +464,14 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number = 
 	let removed = 0;
 	for (const group of await listToolOutputArtifacts(sessionsDir)) {
 		if (group.lastUsed >= cutoff) continue;
-		let kept = false;
 		for (const file of group.files) {
 			try {
 				await fs.rm(file, { force: true });
 				removed++;
 			} catch {
 				// Skip files that cannot be removed
-				kept = true;
 			}
 		}
-		// The ledger outlives its spills only while one of them could not be removed.
-		if (group.ledger && !kept) await fs.rm(group.ledger, { force: true }).catch(() => {});
 	}
 	return { removed };
 }
