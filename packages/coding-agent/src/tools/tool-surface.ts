@@ -108,14 +108,17 @@ export function projectToolSurface(input: ToolSurfaceInput): ToolSurface {
 			direct: new Set(withSpecials.map(({ name }) => name)),
 		};
 	}
-	// Under Code Mode the special tools are host actions, never declarations of their own: the
-	// captured Codex surface has none of them. They run as `bash` commands, so `bash` stays direct
-	// while plan approval or a staged preview needs them, as `write` once carried xd:// devices.
+	// Under Code Mode the special tools keep exactly one transport. Where `bash` runs tool commands they
+	// are its commands, never declarations of their own (the captured Codex surface has none of them),
+	// and `bash` stays direct while plan approval or a staged preview needs it, as `write` once carried
+	// xd:// devices. Without that transport they are declared directly: nothing else could settle them.
 	const direct = new Set(topLevel.filter(({ name }) => codeMode.directToolNames.has(name)).map(({ name }) => name));
 	const transportNeeded = input.planModeEnabled || sessionTools.some(tool => tool.deferrable === true);
 	if (commandTransport && transportNeeded) direct.add("bash");
+	const specialsDirect = commandTransport ? [] : specials;
+	for (const { name } of specialsDirect) direct.add(name);
 	return {
-		topLevel,
+		topLevel: [...topLevel, ...specialsDirect],
 		mounted,
 		evalBound,
 		transportDemoted,
