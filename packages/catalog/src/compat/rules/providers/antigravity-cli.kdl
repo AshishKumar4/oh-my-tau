@@ -97,10 +97,11 @@ provider "antigravity-cli" {
 		thinking-efforts "low" "medium" "high" "xhigh"
 		thinking-default-level "medium"
 	}
-	// Unlike its siblings, agy 1.5.12 opens a Neon session at `high`.
+	// agy 1.5.12 opens a Neon session at `high`; omp starts it at `medium`, like
+	// its siblings, to spend less of the agy quota.
 	models "gemini-4-neon" {
 		thinking-mode "effort"
 		thinking-efforts "low" "medium" "high" "xhigh"
-		thinking-default-level "high"
+		thinking-default-level "medium"
 	}
 }
