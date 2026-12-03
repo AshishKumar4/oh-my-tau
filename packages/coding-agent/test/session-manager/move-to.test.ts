@@ -470,7 +470,8 @@ describe("SessionManager.moveTo", () => {
 
 		expect(await session.getArtifactPath(id)).toBe(spillPath(home, id));
 		expect(await fsp.readFile(spillPath(home, id), "utf8")).toBe("written by a stale writer");
-		expect((await fsp.readdir(home)).sort()).toEqual(["Sub", "local", "unique.md"]);
+		// The spill ledger recording the id moves with the rest of the session's entries.
+		expect((await fsp.readdir(home)).sort()).toEqual(["Sub", "local", "local-spills", "unique.md"]);
 		expect(await fsp.readFile(path.join(home, "Sub", "same.md"), "utf8")).toBe("home copy");
 		expect((await fsp.readdir(away)).sort()).toEqual(["Sub", "local"]);
 		expect(await fsp.readFile(spillPath(away, id), "utf8")).toBe("written while away");
@@ -562,7 +563,7 @@ describe("SessionManager.moveTo", () => {
 		await withSpies([readdirSpy], () => session.moveTo(cwdA));
 
 		expect(artifactsOf(session)).toBe(home);
-		expect((await fsp.readdir(home)).sort()).toEqual(["local", "unique.md"]);
+		expect((await fsp.readdir(home)).sort()).toEqual(["local", "local-spills", "unique.md"]);
 		expect(await fsp.readdir(homeLocal)).toEqual(["stale.md"]);
 		expect(await fsp.readdir(path.join(away, "local"))).toEqual([spillFileName(id)]);
 	});

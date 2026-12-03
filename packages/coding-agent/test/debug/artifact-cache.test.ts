@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { clearArtifactCache, getArtifactCacheStats } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const DAY_MS = 86_400_000;
@@ -90,16 +91,36 @@ describe("artifact cache", () => {
 		}
 	});
 
-	it("removes a stale session's local:// spills beside its legacy tool output", async () => {
+	it("removes a stale session's recorded local:// spills, never a `<N>.log` the agent wrote", async () => {
 		const root = sessionsRoot();
 		const stale = await session(path.join(root, "-project", "stale"), 60);
-		await Bun.write(path.join(stale, "local", "3.log"), "spill");
-		await Bun.write(path.join(stale, "local", "notes.md"), "kept");
+		const localRoot = path.join(stale, "local");
+		// The agent writes `local://7.log` itself before any spill: the allocator skips that id.
+		await Bun.write(path.join(localRoot, "7.log"), "the model's notes");
+		await Bun.write(path.join(localRoot, "notes.md"), "kept");
+		const spills = new ArtifactManager(localRoot, stale);
+		const first = await spills.save("spill one");
+		const second = await spills.save("spill two");
+		expect([first, second]).toEqual(["8", "9"]);
 		await age(stale, 60);
 
-		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 2 });
-		expect(await exists(path.join(stale, "local", "3.log"))).toBe(false);
-		expect(await exists(path.join(stale, "local", "notes.md"))).toBe(true);
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 3 });
+		expect(await exists(path.join(localRoot, "8.log"))).toBe(false);
+		expect(await exists(path.join(localRoot, "9.log"))).toBe(false);
+		expect(await exists(path.join(localRoot, "7.log"))).toBe(true);
+		expect(await exists(path.join(localRoot, "notes.md"))).toBe(true);
+		// The ledger goes with the spills it recorded.
+		expect(await exists(path.join(stale, "local-spills"))).toBe(false);
+	});
+
+	it("keeps an unrecorded `<N>.log` at a stale session's local:// root", async () => {
+		const root = sessionsRoot();
+		const stale = await session(path.join(root, "-project", "stale"), 60);
+		await Bun.write(path.join(stale, "local", "3.log"), "written by the agent");
+		await age(stale, 60);
+
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+		expect(await exists(path.join(stale, "local", "3.log"))).toBe(true);
 	});
 
 	it("keeps tool output of a session whose transcript was written recently", async () => {
