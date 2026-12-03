@@ -17,5 +17,6 @@ export const SETTINGS_PAGES: Readonly<Record<SettingTab, SettingsPage>> = {
 	shell: { label: "Shell", lead: "The bash tool and the eval runtimes." },
 	tools: { label: "Tools", lead: "Which tools the model has, their limits and the external integrations." },
 	tasks: { label: "Tasks", lead: "Modes, subagents, isolation and custom commands." },
+	fusion: { label: "Fusion", lead: "The lead model paired with a sidekick subagent that implements and verifies." },
 	providers: { label: "Providers", lead: "Services, provider protocols, timeouts and privacy." },
 };

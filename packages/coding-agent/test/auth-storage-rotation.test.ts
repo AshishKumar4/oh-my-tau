@@ -233,7 +233,7 @@ describe("AuthStorage account rotation", () => {
 		expect(Date.now() - startedAt).toBeLessThan(1_000);
 	});
 
-	test("provider login invalidates only that provider's persisted session stickiness", async () => {
+	test("provider login keeps every session on its warm account and leaves other providers alone", async () => {
 		tempDir = path.join(os.tmpdir(), `pi-test-auth-rotation-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		const dbPath = path.join(tempDir, "testauth.db");
@@ -267,9 +267,10 @@ describe("AuthStorage account rotation", () => {
 		authStorage.close();
 		authStorage = await createRotationStorage(dbPath);
 		await authStorage.credentials.reload();
+		// A new account ranks for new sessions; a running session keeps the account its cache is warm on.
 		const reloadedTargetKey = await authStorage.keys.get(targetProvider, found.sessionId);
-		expect(reloadedTargetKey).toBe(found.freshKey);
-		expect(reloadedTargetKey).not.toBe(found.stickyKey);
+		expect(reloadedTargetKey).toBe(found.stickyKey);
+		expect(reloadedTargetKey).not.toBe(found.freshKey);
 		expect(await authStorage.keys.get(unrelatedProvider, "unrelated-session")).toBe(unrelatedStickyKey);
 	});
 });

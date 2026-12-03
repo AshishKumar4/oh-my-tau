@@ -45,6 +45,13 @@ export function buildSettings(corpus: CorpusCase): Driven {
 		get: p => values.get(p),
 		set: (p, value) => void values.set(p, value),
 		unset: p => void values.set(p, entries.find(entry => entry.path === p)?.defaultValue),
+		setEntry: (p, key, value) => {
+			const current = values.get(p);
+			const record: Record<string, unknown> = typeof current === "object" && current !== null ? { ...current } : {};
+			if (value === undefined) delete record[key];
+			else record[key] = value;
+			values.set(p, record);
+		},
 		normalizeProviderLimits: normalize,
 		validateProviderLimits: normalize,
 	};

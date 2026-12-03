@@ -1,7 +1,11 @@
-import type { AuthStorage, Model } from "@oh-my-pi/pi-ai";
+import type { AuthStorage, Model, ResolvedApiKey } from "@oh-my-pi/pi-ai";
+import type { AuthApiKeyOptions } from "@oh-my-pi/pi-ai/auth-storage";
 
-/** Resolve the current account credential for a model without retaining it. */
-export type ProviderFileCredentialResolver = (model: Model) => Promise<string | undefined>;
+/**
+ * Resolve the current account credential for a model without retaining it, with the request
+ * scope its requests carry (an Anthropic key's workspace).
+ */
+export type ProviderFileCredentialResolver = (model: Model) => Promise<ResolvedApiKey | undefined>;
 
 /** OAuth scope a provider's Files API needs of a subscription grant. */
 const FILE_UPLOAD_SCOPES: Partial<Record<string, string>> = { anthropic: "user:file_upload" };
@@ -15,17 +19,24 @@ const FILE_UPLOAD_SCOPES: Partial<Record<string, string>> = { anthropic: "user:f
 export async function resolveProviderFileCredential(
 	registry: {
 		authStorage: AuthStorage;
-		getApiKey(model: Model, sessionId?: string): Promise<string | undefined>;
+		getApiKeyWithCredentialForProvider(
+			provider: string,
+			sessionId?: string,
+			options?: AuthApiKeyOptions,
+		): Promise<ResolvedApiKey | undefined>;
 	},
 	model: Model,
 	sessionId?: string,
-): Promise<string | undefined> {
-	const key = await registry.getApiKey(model, sessionId);
+): Promise<ResolvedApiKey | undefined> {
+	const resolved = await registry.getApiKeyWithCredentialForProvider(model.provider, sessionId, {
+		baseUrl: model.baseUrl,
+		modelId: model.id,
+	});
 	const scope = FILE_UPLOAD_SCOPES[model.provider];
-	if (!key || !scope) return key;
+	if (!resolved?.apiKey || !scope) return resolved;
 	for (const { credential } of registry.authStorage.credentials.list(model.provider)) {
-		if (credential.type !== "oauth" || credential.access !== key) continue;
-		return credential.scope === undefined || credential.scope.split(" ").includes(scope) ? key : undefined;
+		if (credential.type !== "oauth" || credential.access !== resolved.apiKey) continue;
+		return credential.scope === undefined || credential.scope.split(" ").includes(scope) ? resolved : undefined;
 	}
-	return key;
+	return resolved;
 }
