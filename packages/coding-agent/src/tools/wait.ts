@@ -13,6 +13,7 @@ import { parsePeerAddress } from "../irc/mesh-protocol";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
 import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { type: "text" };
+import waitKeepWorkingTemplate from "../prompts/tools/wait-keep-working.md" with { type: "text" };
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { buildJobResult, describeEvictedJob, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
@@ -20,6 +21,8 @@ import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletio
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
+import { readToolExecutionStart } from "../session/exit-diagnostics";
+import type { SessionEntry } from "../session/session-entries";
 import { stalledWaiters } from "../session/stalled-waiters";
 import type { IrcMessage } from "../irc/irc-types";
 import { earlierCalls, everyCall } from "./earlier-calls";
@@ -283,6 +286,28 @@ function elapsedReport(
 	return `${what} within ${formatDuration(span.ms)}. ${next}`;
 }
 
+/**
+ * Whether the transcript records a tool start other than `waitName` after the
+ * entry `entryId`, in journal order. A cursor no longer on the branch (a rewind)
+ * counts as work in between.
+ */
+function workedSince(branch: readonly SessionEntry[], entryId: string | undefined, waitName: string): boolean {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.id === entryId) return false;
+		const start = readToolExecutionStart(entry);
+		if (start && start.toolName !== waitName) return true;
+	}
+	return entryId !== undefined;
+}
+
+/** The caller's open todo items: work it could do instead of waiting. */
+function openTodoItems(session: ToolSession): string[] {
+	return (session.getTodoPhases?.() ?? []).flatMap(phase =>
+		phase.tasks.flatMap(task => (task.status === "pending" || task.status === "in_progress" ? [task.content] : [])),
+	);
+}
+
 /** Whether `session` has the `wait` tool active, so prompts may point blocked callers at it. */
 export function hasWaitTool(session: ToolSession): boolean {
 	return session.isToolActive?.("wait") ?? true;
@@ -328,6 +353,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	readonly loadMode = "essential";
 	readonly intent = "optional";
 	#idle: IdleStreak | undefined;
+	/** The transcript's last entry when this tool last handed back open items; see {@link #keepWorking}. */
+	#offeredAfter: { entryId: string | undefined } | undefined;
 	/** The top-level interactive session: every result and message starts its next turn, so it ends its turn instead of waiting. */
 	readonly #endTurn: boolean;
 	/** A `/tan` fork runs one assignment: an idle wait keeps waiting while that assignment is blocked. */
@@ -486,6 +513,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				};
 			}
 		}
+		const keepWorking = this.#keepWorking(jobs, serviceRunning);
+		if (keepWorking) return keepWorking;
 		return this.#blockUntilWake({
 			jobs,
 			manager,
@@ -497,6 +526,29 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			startedAtMs: callStartedAt,
 			settledAtEntry,
 		});
+	}
+
+	/**
+	 * A caller with open items works on them instead of blocking: its jobs and
+	 * services wake it with their results, and answers arrive as messages. The
+	 * first wait in a row hands the items back; a wait straight after that, with
+	 * no other tool run in between, means everything left needs the result, so
+	 * it blocks.
+	 */
+	#keepWorking(jobs: AsyncJob[], serviceRunning: boolean): AgentToolResult<CoordinationDetails> | undefined {
+		// Without a transcript the tool cannot tell work in between from a repeat wait.
+		const branch = this.session.sessionManager?.getBranch();
+		if (!branch) return undefined;
+		const items = openTodoItems(this.session);
+		if (items.length === 0) return undefined;
+		if (this.#offeredAfter && !workedSince(branch, this.#offeredAfter.entryId, this.name)) return undefined;
+		this.#offeredAfter = { entryId: branch.at(-1)?.id };
+		const text = prompt.render(waitKeepWorkingTemplate, {
+			jobs: jobs.map(job => ({ id: job.id, label: job.intent ?? job.label })),
+			service: serviceRunning,
+			items,
+		});
+		return { content: [{ type: "text", text }], details: { op: "wait", jobs: [] } };
 	}
 
 	/**
