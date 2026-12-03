@@ -15,6 +15,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
+import { applyImagePolicy } from "../utils/image-policy";
 import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
 import { type CustomMessage, convertToLlm } from "./messages";
@@ -213,9 +214,9 @@ export class SessionProviderBoundary {
 		return stripPendingSecretPlaceholderSuffix(deobfuscated);
 	}
 
-	/** Converts side-request messages through the session's secret boundary. */
+	/** Converts side-request messages through the session's image policy and secret boundary. */
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[] {
-		const converted = convertToLlm(messages);
+		const converted = applyImagePolicy(convertToLlm(messages), this.#host.settings);
 		const obfuscator = this.#host.obfuscator();
 		return obfuscator ? obfuscateMessages(obfuscator, converted) : converted;
 	}

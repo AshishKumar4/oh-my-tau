@@ -93,6 +93,7 @@ import { customMessageEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entr
 import { computeNonMessageTokens, type NonMessageTokenSource } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
+import { requestCarriesImages } from "../utils/image-policy";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown, HandoffResult, SessionHandoffOptions } from "./agent-session-types";
@@ -608,15 +609,15 @@ export interface SessionMaintenanceHost {
 interface ArchiveReader {
 	/** Its classifier refuses quoted reasoning ({@link snapcompact.readerIncludesThinking}). */
 	excludeThinking: boolean;
-	/** It takes no image input, so frames would reach it as placeholders. */
+	/** Requests to it carry no images (no image input, or images disabled), so frames would reach it as placeholders. */
 	withoutFrames: boolean;
 	/** Both flags as one value, for caches and scan bookkeeping. */
 	key: `${boolean}:${boolean}`;
 }
 
-function archiveReader(model: Model): ArchiveReader {
+function archiveReader(model: Model, settings: Settings): ArchiveReader {
 	const excludeThinking = !snapcompact.readerIncludesThinking(model);
-	const withoutFrames = !sendsImageInputOnWire(model);
+	const withoutFrames = !requestCarriesImages(settings, model);
 	return { excludeThinking, withoutFrames, key: `${excludeThinking}:${withoutFrames}` };
 }
 
@@ -5382,7 +5383,7 @@ export class SessionMaintenance {
 	async renderArchiveForModel(activeMessages?: AgentMessage[]): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
-		const reader = archiveReader(model);
+		const reader = archiveReader(model, this.#host.settings);
 		// The views a scan swapped in were fitted to this model's window (#viewWithoutFrames).
 		const scanKey = `${reader.key}|${model.provider}/${model.id}|${this.#archiveTextBudget(model)}`;
 		const lists = activeMessages
@@ -5426,8 +5427,8 @@ export class SessionMaintenance {
 	 * The snapcompact summary `preparation` builds on, as a live turn sends it to
 	 * `model`: the summary and its archive's blocks at `model`'s frame budget, as
 	 * the session context attaches them, in the view `model` reads
-	 * ({@link messagesForModel}: the text copy for a reader without image input,
-	 * no reasoning for one that refuses it). `undefined` when no archive backs it.
+	 * ({@link messagesForModel}: the text copy when requests to it carry no
+	 * images, no reasoning for one that refuses it). `undefined` when no archive backs it.
 	 */
 	async #previousSummaryAsRead(
 		preparation: CompactionPreparation,
@@ -5469,7 +5470,7 @@ export class SessionMaintenance {
 		...lists: (readonly AgentMessage[] | undefined)[]
 	): Promise<Map<AgentMessage, AgentMessage>> {
 		const replacements = new Map<AgentMessage, AgentMessage>();
-		const reader = archiveReader(model);
+		const reader = archiveReader(model, this.#host.settings);
 		for (const messages of lists) {
 			for (const message of messages ?? []) {
 				if (message.role !== "compactionSummary" || replacements.has(message)) continue;
@@ -5522,7 +5523,7 @@ export class SessionMaintenance {
 		model: Model | undefined = this.#model,
 	): AgentMessage[] {
 		if (!model) return messages;
-		const reader = archiveReader(model);
+		const reader = archiveReader(model, this.#host.settings);
 		let read: AgentMessage[] | undefined;
 		messages.forEach((message, index) => {
 			if (message.role !== "compactionSummary") return;

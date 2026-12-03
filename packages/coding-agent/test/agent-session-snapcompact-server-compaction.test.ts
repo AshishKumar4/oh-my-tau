@@ -180,6 +180,7 @@ describe("server-side compaction after a snapcompact archive", () => {
 		sessionManager: SessionManager,
 		model: Model,
 		sideStreamFn?: (model: Model, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream,
+		settings: Record<string, unknown> = {},
 	): AgentSession {
 		const mock = createMockModel({ handler: { content: ["ok"] } });
 		const agent = new Agent({
@@ -200,6 +201,7 @@ describe("server-side compaction after a snapcompact archive", () => {
 			settings: Settings.isolated({
 				"compaction.methodOrder": ["remote", "snapcompact"],
 				"compaction.keepRecentTokens": 1,
+				...settings,
 			}),
 			modelRegistry,
 			sideStreamFn: sideStreamFn ?? mock.stream,
@@ -325,6 +327,37 @@ describe("server-side compaction after a snapcompact archive", () => {
 		const { text, images } = responsesContent(input);
 		expect(images).toBe(0);
 		expect(text).toContain(archive.textHead?.slice(0, 200) ?? "");
+		expect(latestCompaction(sessionManager).method).toBe("remote");
+	});
+
+	// "Never send images to providers" covers compaction requests too: the archive goes as its text
+	// copy, and a screenshot in the summarized turns goes as a note.
+	it("sends OpenAI remote compaction no images when the user blocked them, and still compacts", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const archive = await seedArchive(sessionManager, smallGpt, 300);
+		sessionManager.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "Here is a screenshot." },
+				{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+			],
+			timestamp: Date.now(),
+		});
+		sessionManager.appendMessage(assistant(smallGpt, "Seen."));
+		sessionManager.appendMessage({ role: "user", content: "Latest turn.", timestamp: Date.now() });
+		const inputs = stubOpenAiCompact();
+		const session = startSession(sessionManager, smallGpt, undefined, { "images.blockImages": true });
+
+		await session.compact();
+
+		const [input] = inputs;
+		if (!input) throw new Error("Expected an OpenAI remote compaction request");
+		const { text, images } = responsesContent(input);
+		expect(images).toBe(0);
+		expect(text).toContain(archive.textHead?.slice(0, 200) ?? "");
+		// The screenshot's note only: the archive arrives as its text copy, not as frames dropped to a note.
+		expect(text.split("Image reading is disabled.").length - 1).toBe(1);
+		expect(text).toContain("Here is a screenshot.");
 		expect(latestCompaction(sessionManager).method).toBe("remote");
 	});
 });

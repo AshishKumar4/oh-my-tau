@@ -5,6 +5,7 @@
 ### Fixed
 
 - Server-side compaction after a snapcompact compaction sends the archive as the live request does (frames for a model with image input, its text copy otherwise) instead of the archive's full source text, which could never fit once the archive was large and left every later compaction on snapcompact.
+- `images.blockImages` now also keeps images out of side requests and compaction requests, and a snapcompact archive is read as its text copy while images are blocked instead of losing its frames to placeholders.
 - Missing artifact errors no longer list every artifact ID. Reads of stored artifacts page large results instead of sending the whole selection.
 - Keep OMP eval notices out of native agent-client requests so Antigravity no longer rejects them as quota errors.
 - GPT-6.2 keeps already-sent tool results unchanged on Responses routes.

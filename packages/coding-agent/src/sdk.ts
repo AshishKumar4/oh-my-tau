@@ -53,7 +53,6 @@ import {
 import { effectiveHarnessProfile, harnessProfileCandidate } from "./harness/effective-profile";
 import { type HarnessSurface, harnessSurface } from "./harness/facades";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { Component } from "@oh-my-pi/pi-tui";
@@ -260,7 +259,6 @@ import {
 	type CustomMessage,
 	convertToLlm,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
-	replaceLlmImagesWithText,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
@@ -403,6 +401,7 @@ import { ttsTool } from "./tools/tts";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
+import { applyImagePolicy } from "./utils/image-policy";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
@@ -477,7 +476,6 @@ import { cfgDisabledProviders, cfgEnabledModels, cfgEnabledProviders, cfgModelRo
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
-	cfgImagesBlockImages,
 	cfgStartupQuiet,
 	cfgTuiReactions,
 	cfgTuiAutoGraph,
@@ -5042,15 +5040,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeModel && isAgentClient(activeModel)
 					? messages.filter(message => !isEvalPreludeGuidance(message))
 					: messages;
-			let converted = filterProviderReplayMessages(convertToLlm(modelMessages));
-			if (cfgImagesBlockImages.get(settings)) {
-				converted = replaceLlmImagesWithText(converted, "Image reading is disabled.");
-			} else if (activeModel && !sendsImageInputOnWire(activeModel)) {
-				converted = replaceLlmImagesWithText(
-					converted,
-					"[image omitted: the active model does not support image input]",
-				);
-			}
+			const converted = applyImagePolicy(
+				filterProviderReplayMessages(convertToLlm(modelMessages)),
+				settings,
+				activeModel,
+			);
 			if (!obfuscator?.hasSecrets()) return converted;
 			return obfuscateMessages(obfuscator, converted);
 		};
