@@ -33,7 +33,6 @@ import {
 	type SkillWarning,
 	setActiveSkills,
 } from "../extensibility/skills";
-import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
@@ -68,7 +67,6 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../tools/to
 import {
 	type DeferredToolPresentation,
 	deferredToolPresentation,
-	isMountableAsToolCommand,
 	listToolCommands,
 	planToolCommandPromptDocs,
 	type ToolCommandState,
@@ -114,13 +112,13 @@ import {
 	cfgToolsCommandNotices,
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
-import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
+import { SPECIAL_TOOL_NAMES } from "../tools/special-tools";
+import { projectToolSurface } from "../tools/tool-surface";
 import type { HarnessSurface } from "../harness/facades";
 import { SIDEKICK_TOOL_NAME } from "../fusion/config";
 import {
 	TOOL_SEARCH_TOOL_NAME,
 	deferLoading,
-	defersUnderToolSearch,
 	ensureToolSearchTool,
 	listDeferredTools,
 	renderDeferredToolsAnnouncement,
@@ -1063,8 +1061,7 @@ export class SessionTools {
 		if (
 			!this.#toolCommands ||
 			!toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool) ||
-			// Every tool presents directly (a client-owned prompt, Code Mode): the special tools too.
-			this.#codeModeDirectToolNames !== undefined ||
+			// A client that owns the prompt gets the special tools as tools of their own.
 			this.#harnessPresentation().deferral === "direct"
 		) {
 			return undefined;
@@ -1997,59 +1994,29 @@ export class SessionTools {
 		// Under tool search the provider carries deferred tools itself, so the
 		// command transport is not needed, and the client's own deferred tools join.
 		const toolSearch = this.#servedToolSearch(profile);
-		// Tool commands run inside the `bash` tool: mounting engages only while it
-		// is enabled and a tool that can run them is still there; every mountable
-		// tool presents top-level otherwise.
-		const commandTransportActive =
-			toolSearch === undefined &&
-			this.#toolCommands !== undefined &&
-			toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool) &&
-			selectedTools.some(({ name }) => name === "bash");
-		const isPresentationPinned = (name: string): boolean =>
-			this.#presentationPinnedToolNames?.has(name) === true || this.#runtimeSelectedToolNames?.has(name) === true;
-		// The setting, not a pin, decides MCP presentation: eval namespaces replace
-		// both surfaces whenever `eval` (essential, so never mounted) is selected.
-		const evalBound = new Set(
-			this.#bindsMcpToEval?.() === true && selectedTools.some(({ name }) => name === "eval")
-				? selectedTools.filter(({ tool }) => isEvalNamespaceTool(tool)).map(({ name }) => name)
-				: [],
-		);
-		const mountEligible = selectedTools.filter(
-			({ name, tool }) =>
-				this.#toolCommands !== undefined &&
-				!evalBound.has(name) &&
-				!isPresentationPinned(name) &&
-				(toolSearch ? defersUnderToolSearch(tool, toolSearch) : isMountableAsToolCommand(tool)),
-		);
-		// Demoted tools stay reachable through the eval bridge, so nothing is
-		// mounted while code mode restricts the direct surface. A client that owns
-		// the prompt gets every tool directly instead.
-		const presentsDirectly =
-			codeMode.active || deferredToolPresentation(activeModel, toolSearch !== undefined) === "direct";
-		const mounts = !presentsDirectly && (commandTransportActive || toolSearch !== undefined);
-		const mountNames = new Set(mounts ? mountEligible.map(({ name }) => name) : []);
-		const transportDemotedNames = new Set(
-			mounts || presentsDirectly || toolSearch !== undefined ? [] : mountEligible.map(({ name }) => name),
-		);
+		const surface = projectToolSurface({
+			selected: selectedTools,
+			toolCommands: this.#toolCommands !== undefined,
+			commandHost: toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool),
+			toolSearch,
+			model: activeModel,
+			codeMode,
+			isPinned: name =>
+				this.#presentationPinnedToolNames?.has(name) === true || this.#runtimeSelectedToolNames?.has(name) === true,
+			bindsMcpToEval: this.#bindsMcpToEval?.() === true,
+			planModeEnabled: this.#host.planModeEnabled(),
+			special: name => presentedRegistry.get(name),
+		});
+		const mountNames = surface.mounted;
+		const evalBound = surface.evalBound;
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
-		for (const { name, tool } of selectedTools) {
-			if (mountNames.has(name) || evalBound.has(name)) continue;
+		for (const { name, tool } of surface.topLevel) {
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
-		// Without mounted commands, the special tools are top-level tools of their own.
-		if (!commandTransportActive || presentsDirectly) {
-			const planModeEnabled = this.#host.planModeEnabled();
-			for (const name of SPECIAL_TOOL_NAMES) {
-				const special = presentedRegistry.get(name);
-				if (!special || !specialToolApplies(name, { tools, planModeEnabled })) continue;
-				tools.push(this.#wrapToolForAcpPermission(special));
-				validToolNames.push(name);
-			}
-		}
 		// Tool search is the deferred tools' transport, as `bash` is the tool commands'.
-		if (toolSearch && profile !== undefined && this.#toolCommands && mountNames.size > 0) {
+		if (surface.searchesDeferred && profile !== undefined && this.#toolCommands) {
 			const search = ensureToolSearchTool(this.#toolRegistry, this.#toolCommands, wireName =>
 				this.#vendorTool(wireName),
 			);
@@ -2059,15 +2026,8 @@ export class SessionTools {
 			}
 		}
 
-		let appliedTools = tools;
-		let appliedNames = validToolNames;
-		if (codeMode.active) {
-			// Plan approval and deferred-action resolution are read from the direct toolResult: the
-			// special tools stay off the eval bridge.
-			for (const name of SPECIAL_TOOL_NAMES) if (validToolNames.includes(name)) codeMode.directToolNames.add(name);
-			appliedTools = tools.filter(tool => codeMode.directToolNames.has(tool.name));
-			appliedNames = validToolNames.filter(name => codeMode.directToolNames.has(name));
-		}
+		const appliedTools = codeMode.active ? tools.filter(tool => surface.direct.has(tool.name)) : tools;
+		const appliedNames = codeMode.active ? validToolNames.filter(name => surface.direct.has(name)) : validToolNames;
 		const previousMounted = new Set(this.#toolCommands?.mountedNames ?? []);
 		const previousActiveToolNames = this.getActiveToolNames();
 		const previousEnabledToolNames = this.#enabledToolNames;
@@ -2076,8 +2036,8 @@ export class SessionTools {
 		const previousCodeModeDirectToolNames = this.#codeModeDirectToolNames;
 		const previousToolPredicateNames = this.#toolPredicateNames;
 		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound]);
-		this.#evalBoundNames = evalBound;
-		this.#transportDemotedNames = transportDemotedNames;
+		this.#evalBoundNames = new Set(evalBound);
+		this.#transportDemotedNames = new Set(surface.transportDemoted);
 		this.#setMountedNames(mountNames);
 		this.#toolPredicateNames = codeMode.active ? [...this.#enabledToolNames] : appliedNames;
 		this.#setActiveToolNames?.(this.#toolPredicateNames);

@@ -141,12 +141,14 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		return mode;
 	}
 
-	it("keeps plan approval on the direct surface when plan mode starts under Code Mode", async () => {
-		// Plan approval is the `propose` tool (a `bash` tool command when that transport is on). Code
-		// Mode demotes every non-direct tool behind `eval`, and the partition keeps the approval path
-		// direct only while plan mode needs it — so plan mode state must be visible before the entry
-		// partition runs, or approval strands inside an eval result.
+	it("keeps plan approval behind `bash` when plan mode starts under Code Mode", async () => {
+		// Plan approval is the `propose` command. Code Mode demotes every non-direct tool behind `eval`
+		// and declares no host action of its own, so `bash` stays direct as the command transport while
+		// plan mode needs it — plan mode state must be visible before the entry partition runs, or
+		// approval strands inside an eval result.
 		const evalTool = { ...makeTool("eval"), supportsCodeModeTransport: () => true };
+		const bashTool = makeTool("bash");
+		const toolRegistry = new Map<string, AgentTool>([[bashTool.name, bashTool]]);
 		const created = createHarness(
 			Settings.isolated({
 				"plan.defaultOnStartup": true,
@@ -155,19 +157,24 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			}),
 			{
 				extraRegistryTools: [makeTool("write"), makeTool("propose"), evalTool],
-				builtInToolNames: ["read", "write"],
-				initialActiveTools: [evalTool],
+				builtInToolNames: ["read", "write", "bash"],
+				initialActiveTools: [evalTool, bashTool],
 				initialModel: { provider: "openai-codex", id: "gpt-5.6-sol" },
+				toolCommands: {
+					tools: toolRegistry,
+					mountedNames: new Set(),
+					builtInNames: new Set(["bash"]),
+					isActive: name => name === "bash",
+				},
 			},
 		);
 
 		await created.init({ suppressWelcomeIntro: true });
 
 		expect(created.planModeEnabled).toBe(true);
-		expect(session?.getActiveToolNames()).toContain("propose");
-		// The eval tool advertises the bridge from this set, so a direct `propose`
-		// must never appear as `tool.propose()`.
-		expect(session?.getCodeModeDirectToolNames()).toContain("propose");
+		expect(session?.getCodeModeDirectToolNames()).toContain("bash");
+		expect(session?.getActiveToolNames()).not.toContain("propose");
+		expect(session?.getCodeModeDirectToolNames()).not.toContain("propose");
 		expect(session?.getActiveToolNames()).toContain("eval");
 	});
 });
