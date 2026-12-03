@@ -293,7 +293,7 @@ Choose the setting by the desired outcome:
   - PTY mode opens a TUI overlay titled `Console` and forwards input to the PTY.
   - Background start messages note that the result is delivered automatically; use `wait` only when there is no other work.
 - Background work / cancellation
-  - Async and auto-background jobs continue after the initial tool return, until completion, cancellation, or their deadline (unless `timeout: 0` disabled it).
+  - Async and auto-background jobs continue after the initial tool return until completion, cancellation, or a caller-supplied deadline; there is no default background deadline.
   - Cancellation aborts the native run; PTY overlay dismissal also kills the PTY.
   - Every run sets `OMP_BASH_SESSION=<session id>@<omp pid>`. Descendants inherit it even across reparenting and `setsid` unless they clear it; self-managed daemons should clear it when spawning. A different live omp opening the same session leaves the original owner's processes alone. The shells also report held processes whose environment macOS hides. With `bash.reapBackground` on (the interactive default), the main agent sees one reminder per unmatched background process, but the reminder is not authorization to adopt or kill another tool's daemon. At session end, unregistered `&` processes are reaped; `nohup` processes already survive without registration.
 

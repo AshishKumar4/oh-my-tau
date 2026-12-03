@@ -82,10 +82,10 @@ Compaction/context maintenance can run in six ways:
 
 ACP sessions forward automatic maintenance as JSON-RPC extension notifications:
 
-| Method | Params |
-| --- | --- |
-| `_omp/compaction/start` | `sessionId`, `reason`, `action` |
-| `_omp/compaction/end` | `sessionId`, `action`, `aborted`, `willRetry`, optional `skipped`, `errorMessage`, `tokensBefore` |
+| Method                  | Params                                                                                            |
+| ----------------------- | ------------------------------------------------------------------------------------------------- |
+| `_omp/compaction/start` | `sessionId`, `reason`, `action`                                                                   |
+| `_omp/compaction/end`   | `sessionId`, `action`, `aborted`, `willRetry`, optional `skipped`, `errorMessage`, `tokensBefore` |
 
 Clients that do not implement them can ignore them.
 
@@ -146,7 +146,7 @@ The automatic paths are intentionally different:
 - **Threshold maintenance**
    - Trigger: successful, non-error assistant message whose adjusted context tokens exceed `resolveThresholdTokens(...)`. The measured count comes from `calculateContextTokens(...)`, which subtracts provider-side orchestration tokens (billable, but never replayed into the conversation prefix) so auto-compaction and context-promotion thresholds are not inflated by them.
    - Mid-turn maintenance also checks safe tool-loop boundaries before the next provider request when `compaction.midTurnEnabled !== false`.
-   - The initial trigger uses adjusted provider usage floored by the stored-conversation estimate; pruning does not retroactively reduce the just-billed prompt. Reclaimed tokens affect the subsequent maintenance target. Usage predating the latest compaction is ignored in favor of the live stored estimate.
+   - The initial trigger uses adjusted provider usage floored by the stored-conversation estimate; pruning does not retroactively reduce the just-billed prompt. Reclaimed tokens affect the subsequent maintenance target. Usage predating the latest compaction is ignored in favor of the live stored estimate, and so is usage another model reported: after a switch the context is counted locally in the active model's tokenizer until that model reports its own usage.
    - Context promotion is tried before post-turn compaction.
    - If promotion is unavailable, auto maintenance walks `compaction.methodOrder` with `reason: "threshold"` and `willRetry: false`.
    - Every method, `handoff` included, runs inline: post-turn maintenance generates the handoff document and commits it as a compaction entry before the run's `agent_end` settles, so the settle's `willContinue`/`yielded` reflects whether a continuation was actually scheduled.
@@ -357,7 +357,7 @@ Amazon Bedrock's OpenAI routes get both OpenAI lanes without an opt-in. The rout
 
 When a native remote compaction (V2, V1, or Anthropic) succeeds, local LLM summarization is skipped entirely. For the OpenAI lanes the durable history lives in the provider replay payload and the stored `summary` is a placeholder lead-in plus the file-operation list; the Anthropic lane stores the real summary text, so a later compaction by any provider can build on it.
 
-When native compaction starts from an ordinary local summary, that summary is included as a context message alongside the prepared conversation. Later native passes reuse the provider payload instead of re-injecting its placeholder summary. Snapcompact source text keeps its separate archive migration path.
+When native compaction starts from an ordinary local summary, that summary is included as a context message alongside the prepared conversation. Later native passes reuse the provider payload instead of re-injecting its placeholder summary. A snapcompact summary leads the request as the live request sends it to the compactor (`SummaryOptions.readPreviousSummary`): the summary and the archive's blocks, frames as images for a model with image input and its text copy otherwise. The archive's full source text is several times the frames' tokens and would not fit once the archive is large; it is sent as text only when the host provides no such reading.
 
 For speculative native compaction, `providerReplayThroughEntryId` records the snapshot's last entry, not the later commit position. Context rebuilding and the next compaction preparation both include messages appended between those positions, followed by post-commit messages. The native payload and uncovered interval are replayed once each; `/clear` discards both when it supersedes that compaction.
 
@@ -484,6 +484,9 @@ Can:
 
 - cancel compaction (`{ cancel: true }`): ends the whole attempt, skipping every remaining method in `methodOrder`; automatic attempts log the veto at debug level and report `aborted: true` on `auto_compaction_end`
 - provide full custom compaction payload (`{ compaction: CompactionResult }`)
+- rewrite kept entries in place (`{ rewrite: SessionHistoryRewrite[] }`); each item names an entry id on the branch and the message that replaces its body, with the same role. The event carries `supportsRewrite: true` on the paths that honor it, so a handler can fall back to `compaction` elsewhere
+
+A rewrite lands before any `compaction` in the same answer, so a boundary is committed over the already-reduced tail. Without `compaction`, a rewrite that changed at least one entry finishes the pass with no compaction entry when the freed headroom reaches the recovery band: `/compact` then resolves without a result (the `compact` RPC response carries no `data`), and automatic maintenance ends the pass with `action: "rewrite"`. When it does not, manual and automatic compaction alike run the selected method natively over the rewritten branch without consulting the hook again. A rewrite that matches no entry, or that would change an entry's role, is ignored. The hook is never consulted twice in one maintenance round.
 
 The hook's `customInstructions` carries only the public user focus. Internal summarizer guidance — currently the plan-mode "Approve and compact context" distillation prompt — travels a separate `internalGuidance` channel on `CompactOptions` that reaches only native summarization, never this hook or `session.compacting`; when both are set the summarizer uses `internalGuidance` while hooks still see the public `customInstructions` (issue #4359).
 
