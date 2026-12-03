@@ -210,6 +210,10 @@ function modelSeg(input: SegInput): SegView {
 	} else pieces.push({ icon: "model", s: look });
 	pieces.push({ t: name, s: look });
 	const spans: TspSpan[] = [span(name, native)];
+	if (facts.fusionSidekick) {
+		pieces.push({ icon: "fusion", s: look, space: "before" }, { t: facts.fusionSidekick, s: look });
+		spans.push(span(` ${glyph(input, "icon.fusion")} ${facts.fusionSidekick}`, native));
+	}
 	const advisor = facts.advisor;
 	if (advisor) {
 		const color = ADVISOR_COLORS[advisor.status];
@@ -516,6 +520,11 @@ function contextSeg(input: SegInput): SegView {
 	const text = percent === null && window > 0 ? formatNumber(window) : formatContextUsage(percent, window, tokens);
 	const spans: TspSpan[] = [span(text, color)];
 	const pieces: LookPiece[] = [{ icon: "context" }, { t: text, s: color }];
+	const health = facts.cacheHealth?.compact ?? facts.cacheHealth?.full;
+	if (health) {
+		spans.push(span(` ${health}`, "statusLineSpend"));
+		pieces.push({ icon: "cache", s: "statusLineSpend", space: "before" }, { t: health, s: "statusLineSpend" });
+	}
 	if (facts.autoCompact) {
 		const speculation = facts.speculation ?? "idle";
 		const lit = speculation !== "idle";

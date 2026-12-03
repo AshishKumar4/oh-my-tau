@@ -1086,7 +1086,8 @@ describe("archive helpers", () => {
 			const textTail = "¶ai: answer two";
 			const view = viewWithoutThinking(
 				THINKING_SUMMARY,
-				{ frames: [FRAME], totalChars: 100, truncatedChars: 5, text, textHead, textTail },
+				// Its cuts restated their scope, so the dropped middle holds no unlabeled reasoning.
+				{ frames: [FRAME], totalChars: 100, truncatedChars: 5, text, textHead, textTail, scopedCuts: true },
 				{ readFiles: ["src/a.ts"], modifiedFiles: [] },
 			);
 			expect(view.archive.frames).toEqual([]);

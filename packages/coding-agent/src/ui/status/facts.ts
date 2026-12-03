@@ -115,6 +115,8 @@ export interface StatusFacts {
 	/** Anthropic usage-limit stage label (wrap-up allowance, low priority). */
 	readonly slowModeLabel?: string;
 	readonly advisor?: StatusAdvisor;
+	/** Fusion sidekick model id the lead is paired with (provider and thinking suffix stripped). */
+	readonly fusionSidekick?: string;
 	/** Session title; also seeds the session accent. */
 	readonly sessionName?: string;
 	readonly sessionId?: string;
@@ -133,6 +135,11 @@ export interface StatusFacts {
 	readonly pricingPeriod?: "peak" | "off-peak";
 	readonly tokensPerSecond?: number | null;
 	readonly context: StatusContext;
+	/**
+	 * Prompt-cache health over the session's requests (EMA and P95 of each request's cache-read
+	 * share), widest form first; shown beside the context reading.
+	 */
+	readonly cacheHealth?: { readonly full: string; readonly compact?: string };
 	readonly autoCompact: boolean;
 	/** Where auto-compaction fires and where its background summary starts (percent of the window). */
 	readonly compaction?: { readonly thresholdPercent: number; readonly speculationPercent: number | null };
