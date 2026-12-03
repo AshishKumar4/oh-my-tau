@@ -7,6 +7,11 @@ import type { ToolSession } from ".";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import type { HarnessBridges } from "../harness/bridge";
+import geminiCliSaveMemory from "../prompts/tools/harness/gemini-cli-save-memory.md" with { type: "text" };
+import { harnessDescription } from "../harness/bridge";
+import { harnessParameters } from "../harness/bridge";
+import { harnessParams } from "../harness/bridge";
 
 const retainItem = {
 	content: type("string").describe("information to remember"),
@@ -30,20 +35,44 @@ const memoryRetainSchemaWithScope = type({
 		.describe("memories to retain"),
 });
 
-type MemoryRetainSchema = typeof memoryRetainSchemaBase | typeof memoryRetainSchemaWithScope;
+// Gemini CLI's `save_memory` stores one fact per call; the schema while no capture is served.
+const geminiCliSaveMemorySchema = type({
+	fact: type("string").describe("The fact to remember, as one self-contained statement"),
+});
+
+type MemoryRetainSchema =
+	| typeof memoryRetainSchemaBase
+	| typeof memoryRetainSchemaWithScope
+	| typeof geminiCliSaveMemorySchema;
 
 export type MemoryRetainParams = typeof memoryRetainSchemaWithScope.infer;
+
+const RETAIN_BRIDGES: HarnessBridges<MemoryRetainParams, typeof geminiCliSaveMemorySchema> = {
+	"gemini-cli": {
+		parameters: geminiCliSaveMemorySchema,
+		description: geminiCliSaveMemory,
+		toParams: args => ({ items: [{ content: args.fact }] }),
+	},
+};
+
 export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRetainDetails> {
 	readonly name = "retain";
 	/** A global item reaches every project's recall, so it needs the same approval as a file write. */
 	readonly approval = (args: unknown) =>
-		(args as Partial<MemoryRetainParams>).items?.some(item => item.scope === "global") ? "write" : "read";
+		harnessParams<Partial<MemoryRetainParams>>(this.session, RETAIN_BRIDGES, args).items?.some(
+			item => item.scope === "global",
+		)
+			? "write"
+			: "read";
 	readonly label = "Retain";
 	get description(): string {
+		const bridged = harnessDescription(this.session, RETAIN_BRIDGES);
+		if (bridged !== undefined) return bridged;
 		return prompt.render(retainDescription, { globalScope: isGlobalMemoryScopeAvailable(this.session) });
 	}
 	get parameters(): MemoryRetainSchema {
-		return isGlobalMemoryScopeAvailable(this.session) ? memoryRetainSchemaWithScope : memoryRetainSchemaBase;
+		const native = isGlobalMemoryScopeAvailable(this.session) ? memoryRetainSchemaWithScope : memoryRetainSchemaBase;
+		return harnessParameters(this.session, RETAIN_BRIDGES, native);
 	}
 	readonly strict = true;
 	readonly loadMode = "discoverable";
@@ -55,7 +84,11 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		return hasRecallBackend(session) ? new MemoryRetainTool(session) : null;
 	}
 
-	async execute(toolCallId: string, params: MemoryRetainParams): Promise<AgentToolResult<MemoryRetainDetails>> {
+	async execute(
+		toolCallId: string,
+		input: MemoryRetainParams | typeof geminiCliSaveMemorySchema.infer,
+	): Promise<AgentToolResult<MemoryRetainDetails>> {
+		const params = harnessParams(this.session, RETAIN_BRIDGES, input);
 		const { items } = params;
 		const count = items.length;
 		const anyGlobal = items.some(item => item.scope === "global");

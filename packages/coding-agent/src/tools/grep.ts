@@ -4,7 +4,13 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	ToolTier,
+} from "@oh-my-pi/pi-agent-core";
 import {
 	type EditStore,
 	type GrepMatch,
@@ -23,6 +29,13 @@ import {
 } from "@oh-my-pi/pi-utils/ar";
 import { normalizeToLF } from "../edit/normalize";
 import { getEditStore, NO_FULL_LINE, recordFullySeenRows } from "../edit/store";
+import {
+	type HarnessBridges,
+	harnessDescription,
+	harnessParameters,
+	harnessParams,
+	nativeParams,
+} from "../harness/bridge";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -72,6 +85,8 @@ import { toolResult } from "./tool-result";
 
 import { cfgGrepContextAfter, cfgGrepContextBefore } from "./settings";
 import { cfgTaskDisabledAgents } from "../task/settings";
+import { escapeRegex } from "./jfind/lexical";
+import geminiCliSearchFileContent from "../prompts/tools/harness/gemini-cli-search-file-content.md" with { type: "text" };
 
 const searchSchema = type({
 	pattern: type("string"),
@@ -82,6 +97,39 @@ const searchSchema = type({
 });
 
 export type GrepToolInput = typeof searchSchema.infer;
+
+// Gemini CLI's ripgrep-backed `search_file_content`, the schema while no capture
+// is served. Its non-ripgrep variant declares a subset of these fields.
+const geminiCliSearchSchema = type({
+	pattern: type("string").describe("The regular expression to search for"),
+	"dir_path?": type("string").describe("Directory or file to search; defaults to the project root"),
+	"include?": type("string").describe("Glob that filters the files searched, such as `*.ts`"),
+	"case_sensitive?": type("boolean").describe("Whether the search is case-sensitive; defaults to false"),
+	"fixed_strings?": type("boolean").describe("Treat pattern as a literal string"),
+	"no_ignore?": type("boolean").describe("Also search files that .gitignore excludes"),
+});
+
+/**
+ * Gemini CLI's search ignores case unless asked, and its bare `include` glob
+ * (`*.ts`) matches at any depth, which omp spells as a `**` glob under the directory. Its
+ * context-line fields have no per-call counterpart and are ignored.
+ */
+const GREP_BRIDGES: HarnessBridges<GrepToolInput, typeof geminiCliSearchSchema> = {
+	"gemini-cli": {
+		parameters: geminiCliSearchSchema,
+		description: geminiCliSearchFileContent,
+		toParams: args => {
+			const include = args.include?.includes("/") ? args.include : args.include && `**/${args.include}`;
+			const searchPath = include === undefined ? args.dir_path : path.join(args.dir_path ?? ".", include);
+			return {
+				pattern: args.fixed_strings ? escapeRegex(args.pattern) : args.pattern,
+				case: args.case_sensitive ?? false,
+				...(searchPath !== undefined ? { path: searchPath } : {}),
+				...(args.no_ignore !== undefined ? { gitignore: !args.no_ignore } : {}),
+			};
+		},
+	},
+};
 
 /** Maximum number of distinct files surfaced in a single response. The
  * agent paginates further pages via `skip`. */
@@ -554,9 +602,9 @@ export interface GrepToolOptions {
 	totalMatchLimit?: number;
 }
 
-export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails> {
+export class GrepTool implements AgentTool<typeof searchSchema | typeof geminiCliSearchSchema, GrepToolDetails> {
 	readonly name = "grep";
-	readonly approval = searchPathTier;
+	readonly approval = (args: unknown): ToolTier => searchPathTier(harnessParams(this.session, GREP_BRIDGES, args));
 	/**
 	 * `always-ask-cached` keys: every file and folder this grep searches, so a
 	 * folder grant recorded by a `read` covers a search of it and a search of one
@@ -566,7 +614,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	 * {@link searchApprovalCacheTargets}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
+		const a = harnessParams(this.session, GREP_BRIDGES, args) as
+			| { path?: string | string[]; paths?: string | string[] }
+			| null
+			| undefined;
 		const cwd = this.session.cwd;
 		const splitBase = (entry: string) => parseSearchPath(splitPathAndSel(entry).path).basePath;
 		const roots = toPathList(a?.path ?? a?.paths);
@@ -604,6 +655,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	readonly loadMode = "discoverable";
 	readonly summary = "Search file contents by regex";
 	get description(): string {
+		const bridged = harnessDescription(this.session, GREP_BRIDGES);
+		if (bridged !== undefined) return bridged;
 		const hasFind = findHintVisible(this.session);
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(
@@ -622,7 +675,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		}
 		return this.#description;
 	}
-	readonly parameters = searchSchema;
+	get parameters(): typeof searchSchema | typeof geminiCliSearchSchema {
+		return harnessParameters(this.session, GREP_BRIDGES, searchSchema);
+	}
 	readonly strict = true;
 
 	readonly #contextBeforeOverride?: number;
@@ -645,13 +700,15 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 
 	async execute(
 		_toolCallId: string,
-		params: SearchParams,
+		input: SearchParams | typeof geminiCliSearchSchema.infer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
 		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
+		// Marked native so a tier check on these params does not bridge them a second time.
+		const params = nativeParams({ ...harnessParams(this.session, GREP_BRIDGES, input) });
 		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
 
 		return untilAborted(signal, async () => {

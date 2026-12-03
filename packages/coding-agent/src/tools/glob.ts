@@ -1,10 +1,25 @@
 import { type GlobToolDetails, globSearchPath } from "./details/glob";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	ToolTier,
+} from "@oh-my-pi/pi-agent-core";
 import * as natives from "@oh-my-pi/pi-natives";
 import { formatGroupedPaths, hasFsCode, isEnoent, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import geminiCliGlobDescription from "../prompts/tools/harness/gemini-cli-glob.md" with { type: "text" };
+import {
+	type HarnessBridges,
+	harnessDescription,
+	harnessParameters,
+	harnessParams,
+	nativeParams,
+} from "../harness/bridge";
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
 import { InternalUrlFilesystem, type UrlFileStat } from "../internal-urls/url-filesystem";
 import globDescription from "../prompts/tools/glob.md" with { type: "text" };
@@ -46,6 +61,50 @@ export type GlobToolInput = typeof findSchema.infer;
 
 /** Every `glob` argument, plus the `pattern` models pass for the glob itself; any other key is refused, not dropped unread. */
 const GLOB_ARGUMENTS: ReadonlySet<string> = new Set(["path", "hidden", "gitignore", "limit", "pattern"]);
+
+// Gemini CLI's own `glob` shape, the schema while no capture is served.
+const geminiCliGlobSchema = type({
+	pattern: type("string").describe("The glob pattern to match, such as `**/*.ts`"),
+	"dir_path?": type("string").describe("The directory to search in; defaults to the project root"),
+	"case_sensitive?": type("boolean").describe("Whether matching is case-sensitive; defaults to false"),
+	"respect_git_ignore?": type("boolean").describe("Whether to skip .gitignore'd files; defaults to true"),
+	"respect_gemini_ignore?": type("boolean").describe("Accepted for compatibility; omp has no .geminiignore"),
+});
+
+/**
+ * `pattern` matching either case: each letter outside a `[...]` class becomes
+ * a two-letter class. omp's glob matcher is case-sensitive.
+ */
+function caseInsensitiveGlob(pattern: string): string {
+	let out = "";
+	let inClass = false;
+	for (const char of pattern) {
+		if (char === "[") inClass = true;
+		else if (char === "]") inClass = false;
+		const lower = char.toLowerCase();
+		const upper = char.toUpperCase();
+		out += !inClass && lower !== upper ? `[${lower}${upper}]` : char;
+	}
+	return out;
+}
+
+/**
+ * Gemini CLI's `glob` searches `pattern` under `dir_path`, which omp's `path`
+ * spells as one glob, and ignores case unless asked.
+ */
+const GLOB_BRIDGES: HarnessBridges<GlobToolInput, typeof geminiCliGlobSchema> = {
+	"gemini-cli": {
+		parameters: geminiCliGlobSchema,
+		description: geminiCliGlobDescription,
+		toParams: args => {
+			const pattern = args.case_sensitive === true ? args.pattern : caseInsensitiveGlob(args.pattern);
+			return {
+				path: args.dir_path === undefined ? pattern : path.join(args.dir_path, pattern),
+				...(args.respect_git_ignore !== undefined ? { gitignore: args.respect_git_ignore } : {}),
+			};
+		},
+	},
+};
 
 const DEFAULT_LIMIT = 200;
 /** Most paths one call returns; a larger `limit` is clamped to it. */
@@ -125,9 +184,10 @@ interface NativePreparedTarget {
 	result?: Array<{ path: string; mtime: number }>;
 }
 
-export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
+export class GlobTool implements AgentTool<typeof findSchema | typeof geminiCliGlobSchema, GlobToolDetails> {
 	readonly name = "glob";
-	readonly approval = (args: unknown) => searchPathTier({ path: globSearchPath(args) });
+	readonly approval = (args: unknown): ToolTier =>
+		searchPathTier({ path: globSearchPath(harnessParams(this.session, GLOB_BRIDGES, args)) });
 	/**
 	 * `always-ask-cached` keys: the folders and files this glob searches, so a
 	 * folder grant recorded by a `read` (or by a grep) covers a search inside it
@@ -136,8 +196,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	 * costs a single stat; see {@link searchApprovalCacheTargets}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const bridged = harnessParams(this.session, GLOB_BRIDGES, args);
 		return searchApprovalCacheTargets(
-			toPathList(globSearchPath(args)),
+			toPathList(globSearchPath(bridged)),
 			this.session.cwd,
 			entry => parseFindPattern(entry).basePath,
 			entry => {
@@ -151,6 +212,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	readonly loadMode = "essential";
 	readonly label = "Glob";
 	get description(): string {
+		const bridged = harnessDescription(this.session, GLOB_BRIDGES);
+		if (bridged !== undefined) return bridged;
 		const hasFind = findHintVisible(this.session);
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(
@@ -165,7 +228,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		}
 		return this.#description;
 	}
-	readonly parameters = findSchema;
+	get parameters(): typeof findSchema | typeof geminiCliGlobSchema {
+		return harnessParameters(this.session, GLOB_BRIDGES, findSchema);
+	}
 
 	readonly strict = true;
 	/**
@@ -199,13 +264,15 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 
 	async execute(
 		_toolCallId: string,
-		params: typeof findSchema.infer,
+		input: GlobToolInput | typeof geminiCliGlobSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
+		// Marked native so the tier check below does not bridge it a second time.
+		const params = nativeParams({ ...harnessParams(this.session, GLOB_BRIDGES, input) });
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
 		if (undeclared.length > 0) {
 			const keys = undeclared.map(key => `\`${key}\``).join(", ");
