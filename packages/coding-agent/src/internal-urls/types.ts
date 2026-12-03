@@ -128,6 +128,8 @@ export interface SchemeSpec {
 	 * session storage (`local://N.log` spills) that selectors re-read, so a spill would only copy it.
 	 */
 	unspilledPages?: true;
+	/** Every resource is a tool-output spill: one read returns at most a spill page, with a continuation. */
+	spills?: true;
 	/** Approval tier for reading/searching this scheme. Default `read`; ssh:// is `exec`. */
 	readTier?: ToolTier;
 	/** Read output bypasses result truncation limits (skill:// instructions). */

@@ -105,7 +105,8 @@ describe("read truncation metadata", () => {
 		const line = "é".repeat(36_000);
 		await Bun.write(path.join(root, "artifacts", "local", "0.log"), `before\n${line}\nafter`);
 		const result = persistedResult(await tool.execute("artifact-line", { path: "local://0.log:raw:2-2" }));
-		const preview = line.slice(0, DEFAULT_MAX_BYTES / 2);
+		// A spill read previews within one 32 KiB spill page; each "é" is two bytes.
+		const preview = line.slice(0, (32 * 1024) / 2);
 
 		expect(textOutput(result)).toBe(preview);
 		expect(result.details?.displayContent).toMatchObject({ text: preview, startLine: 2, lineNumbers: [2] });

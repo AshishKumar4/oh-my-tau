@@ -160,27 +160,27 @@ describe("read tool large spill handling", () => {
 		expect(formatTruncationMetaNotice(truncation)).toContain(`Use :${truncation.nextOffset}- to continue`);
 	});
 
-	it("reports an oversized selected line instead of a looping continuation, unless a wider range or raw read fits it", async () => {
+	it("reports an oversized selected line instead of a looping continuation; only a raw read returns it", async () => {
 		await Bun.write(path.join(artifactDir, "0.log"), OVERSIZED);
 		// Uncapped, so the line is charged its full size rather than its column-cut display.
 		const uncapped = new ReadTool(makeSession(testDir, Settings.isolated({ "tools.outputMaxColumns": 0 })));
 		const single = await read("local://0.log:2-2", uncapped);
 		expect(single.output).toContain("leading-context");
 		expect(single.output).toContain("Line 2 is 68.4KB");
-		expect(single.output).toContain("50.0KB read budget");
+		// A spill page is 32 KiB whatever the range, so the notice offers no wider range.
+		expect(single.output).toContain("32.0KB read budget");
 		expect(single.output).toContain("local://0.log:raw:2-2");
+		expect(single.output).not.toContain("widen the requested range");
 		const truncation = single.meta?.truncation;
 		if (!truncation) throw new Error("expected truncation metadata");
 		expect(truncation.totalBytes).toBeGreaterThan(70_000);
 		expect(truncation.nextOffset).toBeUndefined();
 		expect(formatTruncationMetaNotice(truncation)).not.toContain("Use :2- to continue");
 
-		// A wider range raises the byte budget enough to return the line.
-		const wide = await read("local://0.log:2-142");
-		expect(wide.output).toContain("oversized-");
-		expect(wide.output).toContain("trailing-two");
-		expect(wide.output).not.toContain("could not fit after preceding context");
-		expect(wide.meta?.truncation).toBeUndefined();
+		// A wider range does not raise a spill page: the line still points at its raw read.
+		const wide = await read("local://0.log:2-142", uncapped);
+		expect(wide.output).not.toContain("oversized-");
+		expect(wide.output).toContain("local://0.log:raw:2-2");
 
 		// Raw reads stay context-free and byte-capped.
 		const raw = await read("local://0.log:raw:2-2");
@@ -200,16 +200,21 @@ describe("read tool large spill handling", () => {
 		expect(raw).toContain("line-400");
 	});
 
-	it("pages a spill past local://'s 1 MiB inline cap through its backing file", async () => {
+	it("pages a spill past local://'s 1 MiB inline cap through its backing file, a spill page at a time", async () => {
 		const lines = Array.from({ length: 5_000 }, (_, i) => `row-${String(i + 1).padStart(4, "0")} ${"y".repeat(300)}`);
 		await Bun.write(path.join(artifactDir, "7.log"), lines.join("\n"));
 		const head = (await read("local://7.log")).output;
 		expect(head).toContain("row-0001");
 		expect(head).not.toContain("row-5000");
 		expect(head).not.toContain("full internal resolution is blocked");
+		// A raw chunk stays verbatim, cut at a line boundary within the spill page, and says where to continue.
 		const raw = await read("local://7.log:raw:1-3000");
-		expect(raw.output).toBe(`${lines.slice(0, 3_000).join("\n")}\n`);
-		expect(raw.meta?.truncation).toBeUndefined();
+		expect(Buffer.byteLength(raw.output)).toBeLessThanOrEqual(32 * 1024);
+		const shown = raw.output.split("\n").length - 1;
+		expect(raw.output).toBe(`${lines.slice(0, shown).join("\n")}\n`);
+		const truncation = raw.meta?.truncation;
+		if (!truncation) throw new Error("expected a continuation");
+		expect(formatTruncationMetaNotice(truncation)).toContain(`Use :${shown + 1}- to continue`);
 	});
 
 	it("shortens artifact paths under the user's home dir instead of leaking the absolute path", async () => {

@@ -80,6 +80,7 @@ export class LegacyArtifactProtocolHandler implements ProtocolHandler {
 		selectors: "lines",
 		immutable: true,
 		unspilledPages: true,
+		spills: true,
 		linkable: true,
 	};
 
