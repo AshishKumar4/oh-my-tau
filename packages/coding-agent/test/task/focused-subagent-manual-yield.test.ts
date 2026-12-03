@@ -130,40 +130,6 @@ it("a focused manual prompt's yield rewrites the artifact and notifies the paren
 	}
 }, 15_000);
 
-it("a prompt typed while the previous turn awaits owned background work reports each turn's own result", async () => {
-	const child = await spawnKeptAliveChild();
-	try {
-		// Owned background work keeps the first manual turn's observation open
-		// after the turn itself returns, leaving the child idle for another prompt.
-		const gate = Promise.withResolvers<void>();
-		workspace.manager.register(
-			"bash",
-			"background build",
-			async () => {
-				await gate.promise;
-				return "build done";
-			},
-			{ ownerId: AGENT_ID, agentId: AGENT_ID },
-		);
-		await child.session.prompt("go on");
-		await child.session.prompt("finish up");
-		gate.resolve();
-
-		await child.firstDelivery;
-		await drainParentDeliveries();
-		// One completion per turn, each carrying only that turn's yield.
-		const manual = child.deliveries.filter(text => text.includes("manual result"));
-		const final = child.deliveries.filter(text => text.includes("final result"));
-		expect(child.deliveries).toHaveLength(2);
-		expect(manual).toHaveLength(1);
-		expect(final).toHaveLength(1);
-		expect(manual[0]).not.toContain("final result");
-		expect(await Bun.file(child.artifact).text()).toContain("final result");
-	} finally {
-		child.close();
-	}
-}, 15_000);
-
 it("publishes a consumed parent injection during a peer wake without publishing peer-only replies", async () => {
 	const peerStarted = Promise.withResolvers<void>();
 	const releasePeer = Promise.withResolvers<void>();

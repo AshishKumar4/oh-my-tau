@@ -136,6 +136,7 @@ describe("history:// protocol", () => {
 		expect(resource.contentType).toBe("text/markdown");
 		expect(resource.content).toContain("# Agents");
 		expect(resource.content).toContain("| HubAgent | idle | sub |");
+		expect(resource.content).toContain("Read a transcript with `read history://<id>`.");
 	});
 
 	it("history://<id> resolves a live transcript case-insensitively", async () => {

@@ -25,7 +25,7 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { cfgTaskDisabledAgents, cfgTaskEnableEffort, cfgTaskStructured } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -180,41 +180,6 @@ describe("task.batch schema gating", () => {
 		const planned = await taskTool(settings, { planMode: true });
 		expect(itemProperties(planned).isolated).toBeUndefined();
 		expect(planned.description).not.toContain("`isolated`");
-	});
-
-	it("hides outputSchema and schemaMode from the wire shape and description unless task.structured is on", async () => {
-		const flat = await taskTool({ "task.batch": false });
-		expect(wireProperties(flat).outputSchema).toBeUndefined();
-		expect(wireProperties(flat).schemaMode).toBeUndefined();
-		expect(flat.description).not.toContain("outputSchema");
-
-		const batch = await taskTool({ "task.batch": true, "async.enabled": true });
-		expect(itemProperties(batch).outputSchema).toBeUndefined();
-		expect(itemProperties(batch).schemaMode).toBeUndefined();
-		expect(batch.description).not.toContain("outputSchema");
-	});
-
-	it("explains structured result navigation with task.structured off only while a visible agent opts in", async () => {
-		mockDiscovery([
-			taskAgent,
-			{ ...taskAgent, name: "reporter", description: "Reports a verdict", structured: true },
-		]);
-		const session = createSession({ "task.batch": true, "async.enabled": true });
-		const tool = await TaskTool.create(session);
-		const navigation = "nested /reports/0/data";
-
-		expect(tool.description).toContain(navigation);
-		expect(tool.description).toContain("- `reporter` (STRUCTURED; schema result): Reports a verdict");
-		expect(tool.description).not.toContain("outputSchema");
-		expect(tool.description).not.toContain("schemaMode");
-
-		cfgTaskDisabledAgents.override(session.settings, ["reporter"]);
-		expect(tool.description).not.toContain(navigation);
-
-		cfgTaskDisabledAgents.override(session.settings, []);
-		cfgTaskStructured.override(session.settings, true);
-		expect(tool.description).toContain("`outputSchema` parsed payload, even invalid");
-		expect(tool.description).not.toContain("STRUCTURED");
 	});
 });
 
@@ -540,24 +505,6 @@ describe("task.batch spawning", () => {
 			outputSchemaSource: "caller",
 			outputSchemaOverridesAgent: true,
 		});
-	});
-
-	it("spawns schema-less, yield-less children by default even with caller and agent schemas", async () => {
-		mockDiscovery({ ...taskAgent, output: { type: "object", properties: { agent: { type: "string" } } } });
-		const spawns = captureSpawns();
-		const { tool, manager } = await asyncTool();
-
-		const result = await tool.execute("tc-prose", {
-			agent: "task",
-			name: "Prose",
-			task: "Do the thing.",
-			outputSchema: { type: "object", properties: { caller: { type: "number" } } },
-			schemaMode: "strict",
-		} as TaskParams);
-
-		await manager.getJob(result.details?.async?.jobId ?? "")?.promise;
-		expect(spawns[0]?.outputSchema).toBeUndefined();
-		expect(spawns[0]?.outputSchemaSource).toBeUndefined();
 	});
 
 	it("blocks batch execution when async.enabled is false even with a job manager", async () => {

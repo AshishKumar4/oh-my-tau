@@ -49,13 +49,12 @@ import type {
 	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
-	ResolvedRoleModel,
 	RestoredQueuedMessage,
-	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
+import type { ModelSelection, ModelSelectionResult } from "../session/model-switch";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
@@ -194,6 +193,7 @@ export interface SessionMirrorState {
 	sessionStats: SessionStats;
 	advisorOverview: AgentSessionAdvisorOverview;
 	sessionAgents: AgentDefinition[];
+	toolRefs: Readonly<Record<string, string>>;
 	hindsightActive: boolean;
 	effectiveExtensionRoots: EffectiveExtensionRoots;
 }
@@ -376,15 +376,7 @@ export type SessionHostProtocol = {
 	retry: RpcMethod<[], boolean>;
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
-	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
-		void
-	>;
-	cycleRoleModels: RpcMethod<
-		[roleOrder: readonly string[], direction?: "forward" | "backward"],
-		RoleModelCycleResult | undefined
-	>;
-	applyRoleModel: RpcMethod<[entry: ResolvedRoleModel], void>;
+	selectModel: RpcMethod<[selection: ModelSelection], ModelSelectionResult>;
 	fetchUsageReports: RpcMethod<[signal?: AbortSignal], UsageReport[] | null>;
 	runEphemeralTurn: RpcMethod<[args: EphemeralTurnOptions], EphemeralTurnResult>;
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
@@ -470,6 +462,7 @@ export const SESSION_STATE_READERS: {
 	sessionStats: session => toWireData(session.getSessionStats()),
 	advisorOverview: session => toWireData(session.getAdvisorStatusOverview()),
 	sessionAgents: session => toWireData(session.getSessionAgents()),
+	toolRefs: session => ({ ...session.getToolRefs() }),
 	hindsightActive: session => session.hindsightActive,
 	effectiveExtensionRoots: session => toWireData(session.effectiveExtensionRoots),
 };

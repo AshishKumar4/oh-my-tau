@@ -62,11 +62,15 @@ export function resolveSpawnPolicy(parentSpawns: string | boolean | null | undef
 	};
 }
 
-/** Why a session cannot use an agent kind under its depth, recursion, and spawn policy. */
+/**
+ * Why a session cannot use an agent kind under its depth, recursion, and spawn policy. Without
+ * `checkSpawns` the spawn policy is skipped: the caller owns the agent's spawnability.
+ */
 export function spawnDenial(
 	session: Pick<ToolSession, "settings" | "taskDepth" | "getSessionSpawns">,
 	agent: string,
 	blockedAgent = $env.PI_BLOCKED_AGENT,
+	checkSpawns = true,
 ): string | undefined {
 	const depth = session.taskDepth ?? 0;
 	const maxDepth = cfgTaskMaxRecursionDepth.get(session.settings);
@@ -76,6 +80,7 @@ export function spawnDenial(
 	if (blockedAgent && blockedAgent === agent) {
 		return `Cannot spawn ${blockedAgent} agent from within itself (recursion prevention). Use a different agent type.`;
 	}
+	if (!checkSpawns) return undefined;
 	const policy = resolveSpawnPolicy(session.getSessionSpawns());
 	if (!policy.enabled || (policy.allowedAgents !== null && !policy.allowedAgents.includes(agent))) {
 		return `Cannot spawn '${agent}'. Allowed: ${policy.allowedErrorText}`;

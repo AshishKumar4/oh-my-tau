@@ -1,392 +1,297 @@
-import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+/**
+ * `omp --restore` runs `/recover`'s implementation as the session starts: one
+ * recovery path, so a restored session restarts a cut-off subagent once,
+ * starts its own turn from the recovery notice, and a second restore (or a
+ * later `/recover`) finds the interruption handled.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { createSessionOpenData, SESSION_OPEN_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { RECOVER_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/recovery-journal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
-import { taskResult } from "../helpers/Ucodingagen10";
 
-function assistant(fields: Partial<AssistantMessage>): AssistantMessage {
-	return { ...createAssistantMessage("all done"), model: "claude-sonnet-4-5", ...fields };
-}
-
-/** A turn the process died in, mid tool call (no result, no exit record). */
-const cutOff: Message[] = [
-	{ role: "user", content: "work", timestamp: Date.now() },
-	assistant({
-		content: [{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.ts" } }],
+function toolTurn(id: string, name: string, args: Record<string, unknown>): AssistantMessage {
+	return {
+		...createAssistantMessage(""),
+		content: [{ type: "toolCall", id, name, arguments: args }],
 		stopReason: "toolUse",
-	}),
-];
-/** A turn that ended on the model's own answer. */
-const finished: Message[] = [{ role: "user", content: "work", timestamp: Date.now() }, assistant({})];
-
-/** Writes subagent `id`'s transcript under the main session `mainFile`, with its spawn contract. */
-async function writeSubagent(
-	mainFile: string,
-	cwd: string,
-	id: string,
-	messages: Message[],
-	agent?: string,
-	parentToolCallId?: string,
-): Promise<string> {
-	const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
-	const manager = await SessionManager.open(file, undefined, undefined, {
-		initialCwd: cwd,
-		parentSession: mainFile,
-		suppressBreadcrumb: true,
-	});
-	manager.appendSessionInit({
-		systemPrompt: ["sub prompt"],
-		task: `${id} task`,
-		tools: ["read", "yield"],
-		agent,
-		parentToolCallId,
-	});
-	for (const message of messages) manager.appendMessage(message);
-	await manager.close();
-	return file;
+	};
 }
+
+function toolResult(toolCallId: string, toolName: string, details?: Record<string, unknown>): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text: "ok" }],
+		isError: false,
+		details,
+		timestamp: Date.now(),
+	};
+}
+
+const laneReport: SingleResult = {
+	index: 0,
+	id: "Lane",
+	agent: "task",
+	agentSource: "bundled",
+	task: "fix the lane",
+	exitCode: 0,
+	output: "lane report",
+	stderr: "",
+	truncated: false,
+	durationMs: 1,
+	tokens: 1,
+	requests: 1,
+};
 
 describe("restoreSession (omp --restore)", () => {
-	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid"];
-	let root: AgentSession | undefined;
-	let authStorage: AuthStorage | undefined;
-	let tempDir: TempDir | undefined;
-	let manager: AsyncJobManager | undefined;
+	let dir: TempDir;
+	let main: SessionManager;
+	let jobs: AsyncJobManager;
+
+	beforeEach(() => {
+		dir = TempDir.createSync("@pi-restore-");
+		main = SessionManager.create(dir.path(), path.join(dir.path(), "sessions"));
+		jobs = new AsyncJobManager({ retentionMs: 0 });
+		AgentRegistry.resetGlobalForTests();
+	});
 
 	afterEach(async () => {
-		setSystemTime();
 		vi.restoreAllMocks();
-		await root?.dispose();
-		root = undefined;
-		authStorage?.close();
-		authStorage = undefined;
-		for (const id of ids) AgentRegistry.global().unregister(id);
-		await manager?.dispose({ timeoutMs: 1000 });
-		manager = undefined;
-		tempDir?.removeSync();
-		tempDir = undefined;
+		await jobs.dispose();
+		await main.close();
+		AgentRegistry.resetGlobalForTests();
+		dir.removeSync();
 	});
 
-	async function createRoot(sessionManager: SessionManager): Promise<AgentSession> {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected a bundled test model");
-		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		manager = new AsyncJobManager({});
-		root = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model, systemPrompt: ["Test"], tools: [] },
-				streamFn: createMockModel({ handler: () => ({ content: ["done"] }) }).stream,
-			}),
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage),
-			ownedAsyncJobManager: manager,
-		});
-		return root;
+	/** The session surface `/recover` works through, plus the notice turn `--restore` starts. */
+	function session(): { session: AgentSession; notices: Array<{ customType: string; content: unknown }> } {
+		const bus = new EventBus();
+		const notices: Array<{ customType: string; content: unknown }> = [];
+		const host = {
+			sessionManager: main,
+			asyncJobManager: jobs,
+			eventBus: bus,
+			subagentEventBus: bus,
+			agent: { replaceMessages: () => {} },
+			buildDisplaySessionContext: () => main.buildSessionContext(),
+			getAgentId: () => "Main",
+			settings: Settings.isolated(),
+			sendCustomMessage: async (message: { customType: string; content: unknown }) => {
+				notices.push(message);
+				return true;
+			},
+		};
+		return { session: host as unknown as AgentSession, notices };
 	}
 
-	async function recoverSubagents(): Promise<string[]> {
-		if (!root) throw new Error("Expected a root agent session");
-		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue({
-			index: 0,
-			id: "Fresh",
-			agent: "Fresh",
-			agentSource: "user",
-			task: "Fresh task",
-			exitCode: 0,
-			output: "done",
-			stderr: "",
-			truncated: false,
-			durationMs: 1,
-			tokens: 0,
-			requests: 1,
+	it("restarts a cut-off subagent through /recover, starts the notice turn, and is handled the second time", async () => {
+		// The subagent's transcript: the previous process died inside its bash call.
+		const lane = SessionManager.create(dir.path(), path.join(dir.path(), "children"));
+		lane.appendMessage(toolTurn("lane_call", "bash", { command: "bun test lane" }));
+		await lane.flush();
+		const laneFile = lane.getSessionFile();
+		await lane.close();
+		if (!laneFile) throw new Error("subagent session has no file");
+		AgentRegistry.global().register({
+			id: "Lane",
+			displayName: "Lane",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile: laneFile,
+			status: "parked",
 		});
-		const outcome = await restoreSession(root);
-		const job = manager?.getJob("Fresh");
-		if (!job) throw new Error("Expected restored subagent job");
-		await job.promise;
-		return outcome.subagents;
-	}
+		// The parent's journal: it spawned the lane and heard nothing back.
+		main.appendMessage(toolTurn("spawn", "task", { tasks: [] }));
+		main.appendMessage(
+			toolResult("spawn", "task", {
+				async: { state: "running", jobId: "Lane", type: "task" },
+				progress: [{ id: "Lane", status: "running", description: "fix the lane" }],
+			}),
+		);
+		main.appendMessage(createAssistantMessage("lane running"));
+		main.appendCustomEntry(SESSION_OPEN_CUSTOM_TYPE, createSessionOpenData());
+		const delivered: Array<{ id: string; text: string }> = [];
+		jobs.registerDeliverySink("Main", (id, text) => {
+			delivered.push({ id, text });
+		});
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(laneReport);
+		const { session: restored, notices } = session();
+
+		const outcome = await restoreSession(restored);
+		await jobs.waitForAll();
+		await jobs.drainDeliveries({ timeoutMs: 1000 });
+
+		expect(outcome).toEqual({ turn: true, subagents: ["Lane"] });
+		expect(followUp).toHaveBeenCalledTimes(1);
+		// Resumed with /recover's message, not by running the cut-off call again.
+		expect(followUp.mock.calls[0]?.[0]).toMatchObject({ id: "Lane", resultOwnerId: "Main" });
+		expect(followUp.mock.calls[0]?.[0].message).toContain("A system glitch stopped OMP and interrupted your run");
+		expect(delivered.some(delivery => delivery.id === "Lane" && delivery.text.includes("lane report"))).toBe(true);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]?.customType).toBe(RECOVER_CUSTOM_TYPE);
+		expect(String(notices[0]?.content)).toContain("- `Lane` (fix the lane)");
+
+		// The run is recorded: a second restore restarts nothing and starts no turn.
+		expect(await restoreSession(restored)).toEqual({ turn: false, subagents: [] });
+		expect(followUp).toHaveBeenCalledTimes(1);
+		expect(notices).toHaveLength(1);
+	});
+
+	it("goes on with a main turn a crash cut off before the answer, with nothing pending", async () => {
+		// The previous process recorded the request and a tool's result, then died
+		// before answering: no open call, job or subagent.
+		main.appendMessage({ role: "user", content: "run the tests", timestamp: Date.now() });
+		main.appendMessage(toolTurn("tests", "bash", { command: "bun test" }));
+		main.appendMessage(toolResult("tests", "bash"));
+		main.appendCustomEntry(SESSION_OPEN_CUSTOM_TYPE, createSessionOpenData());
+		const entries = main.getBranch().length;
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn");
+		const { session: restored, notices } = session();
+
+		expect(await restoreSession(restored)).toEqual({ turn: true, subagents: [] });
+		expect(followUp).not.toHaveBeenCalled();
+		expect(notices).toHaveLength(1);
+		expect(String(notices[0]?.content)).toContain("Your last turn was cut off before you answered it.");
+		// Only the /recover record: the finished tool call does not run again.
+		expect(
+			main
+				.getBranch()
+				.slice(entries)
+				.map(entry => entry.type),
+		).toEqual(["custom"]);
+		expect(await restoreSession(restored)).toEqual({ turn: false, subagents: [] });
+	});
+
+	it("restarts a live subagent the parent's message woke when the crash cut that run off", async () => {
+		// The child had finished its spawn and was idle; the parent's message woke
+		// it ("woken", not "revived") and the process died inside the new run.
+		const lane = SessionManager.create(dir.path(), path.join(dir.path(), "children"));
+		lane.appendMessage(createAssistantMessage("The first fix is in."));
+		await Bun.sleep(5);
+		main.appendMessage(toolTurn("wake", "write", { path: "agent://Lane" }));
+		main.appendMessage(
+			toolResult("wake", "write", {
+				message: { op: "send", from: "Main", to: "Lane", receipts: [{ to: "Lane", outcome: "woken" }] },
+			}),
+		);
+		main.appendMessage(createAssistantMessage("Lane is on the flaky test."));
+		lane.appendCustomMessageEntry("irc:incoming", "Now fix the flaky test.", true, {
+			id: "wake-msg",
+			from: "Main",
+			message: "Now fix the flaky test.",
+		});
+		lane.appendMessage(toolTurn("rerun", "bash", { command: "bun test --rerun-each 20" }));
+		await lane.flush();
+		const laneFile = lane.getSessionFile();
+		await lane.close();
+		if (!laneFile) throw new Error("subagent session has no file");
+		AgentRegistry.global().register({
+			id: "Lane",
+			displayName: "Lane",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile: laneFile,
+			status: "parked",
+		});
+		main.appendCustomEntry(SESSION_OPEN_CUSTOM_TYPE, createSessionOpenData());
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(laneReport);
+		const { session: restored, notices } = session();
+
+		const outcome = await restoreSession(restored);
+		await jobs.waitForAll();
+
+		expect(outcome).toEqual({ turn: true, subagents: ["Lane"] });
+		expect(followUp).toHaveBeenCalledTimes(1);
+		expect(followUp.mock.calls[0]?.[0]).toMatchObject({ id: "Lane", resultOwnerId: "Main" });
+		expect(String(notices[0]?.content)).toContain("Restarted subagents");
+	});
 
 	it("goes on with each subagent cut off mid-turn as a job its parent receives, not with finished or killed ones", async () => {
-		setSystemTime(new Date("2026-10-09T00:00:00Z"));
-		tempDir = TempDir.createSync("@pi-restore-subagents-");
-		const cwd = tempDir.path();
-		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(main);
-		setSystemTime();
-		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+		// Upstream's --restore scenario (2051670f54) on the merged path: three
+		// spawned subagents, transcripts under the main session, the parent heard
+		// from none. One was cut off mid tool call, one finished with its own
+		// answer, one was cut off and then killed (its tombstone sits beside it).
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
-		await writeSubagent(mainFile, cwd, "Cut", cutOff, "scout");
-		await writeSubagent(mainFile, cwd, "Done", finished);
-		const killed = await writeSubagent(mainFile, cwd, "Killed", cutOff);
-		await Bun.write(getAgentTombstonePath(killed), "");
-		recordSessionActivation(main);
-		await main.ensureOnDisk();
-		await main.close();
-		const active = await SessionManager.open(mainFile);
-
-		manager = new AsyncJobManager({});
-		const delivered: string[] = [];
-		manager.registerDeliverySink(MAIN_AGENT_ID, jobId => {
-			delivered.push(jobId);
+		const cutOff: Message[] = [
+			{ role: "user", content: "work", timestamp: Date.now() },
+			toolTurn("call_1", "read", { path: "a.ts" }),
+		];
+		const finished: Message[] = [
+			{ role: "user", content: "work", timestamp: Date.now() },
+			createAssistantMessage("all done"),
+		];
+		const writeSubagent = async (id: string, messages: Message[]): Promise<string> => {
+			const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
+			const sub = await SessionManager.open(file, undefined, undefined, {
+				initialCwd: dir.path(),
+				parentSession: mainFile,
+				suppressBreadcrumb: true,
+			});
+			sub.appendSessionInit({ systemPrompt: ["sub prompt"], task: `${id} task`, tools: ["read"] });
+			for (const message of messages) sub.appendMessage(message);
+			await sub.close();
+			return file;
+		};
+		main.appendMessage(toolTurn("spawn", "task", { tasks: [] }));
+		main.appendMessage(
+			toolResult("spawn", "task", {
+				async: { state: "running", jobId: "Cut", type: "task" },
+				progress: ["Cut", "Done", "Killed"].map(id => ({ id, status: "running", description: `${id} task` })),
+			}),
+		);
+		main.appendMessage(createAssistantMessage("fanned out"));
+		// The children ran after the spawn.
+		await Bun.sleep(5);
+		await writeSubagent("Cut", cutOff);
+		await writeSubagent("Done", finished);
+		await fs.writeFile(getAgentTombstonePath(await writeSubagent("Killed", cutOff)), "");
+		main.appendCustomEntry(SESSION_OPEN_CUSTOM_TYPE, createSessionOpenData());
+		const delivered: Array<{ id: string; text: string }> = [];
+		jobs.registerDeliverySink("Main", (id, text) => {
+			delivered.push({ id, text });
 		});
-		const result = taskResult("Cut", "Cut", {
-			agentSource: "user",
-			task: "Cut task",
-			output: "finished after the restart",
-		});
-		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(result);
-		const restoreTurn = vi.fn(async () => true);
-		const session = {
-			sessionManager: active,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: restoreTurn,
-		} as unknown as AgentSession;
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(laneReport);
+		const { session: restored } = session();
 
-		const outcome = await restoreSession(session);
+		const outcome = await restoreSession(restored);
+		await jobs.waitForAll();
+		await jobs.drainDeliveries({ timeoutMs: 1000 });
 
-		expect(outcome).toEqual({ turn: true, subagents: ["Cut"] });
-		expect(followUp).toHaveBeenCalledTimes(1);
-		expect(followUp.mock.calls[0]![0]).toMatchObject({
-			id: "Cut",
-			agent: { name: "Cut" },
-			restore: true,
-			message: "Cut task",
-			softRequestBudget: 100,
-		});
-		await manager.getJob("Cut")!.promise;
-		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
-		expect(delivered).toEqual(["Cut"]);
-		await active.close();
+		// Only the cut-off one runs again; the killed one stays killed. The
+		// finished one is not restarted: its answer, which never reached the
+		// parent, is delivered once instead.
+		expect(followUp.mock.calls.map(([options]) => options.id)).toEqual(["Cut"]);
+		expect(outcome.subagents.toSorted()).toEqual(["Cut", "Done"]);
+		expect(delivered.map(delivery => delivery.id).toSorted()).toEqual(["Cut", "Done"]);
+		expect(delivered.find(delivery => delivery.id === "Done")?.text).toContain("all done");
 	});
 
-	it("does not restart an abandoned subagent after the parent ran a replacement in a later process", async () => {
-		setSystemTime(new Date("2026-10-10T00:00:00Z"));
-		tempDir = TempDir.createSync("@pi-restore-stale-");
-		const cwd = tempDir.path();
-		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		const mainFile = main.getSessionFile();
-		if (!mainFile) throw new Error("Expected a persisted session file");
-		recordSessionActivation(main);
-		await writeSubagent(mainFile, cwd, "Cut", cutOff);
-		setSystemTime(new Date("2026-10-11T00:00:00Z"));
-		recordSessionActivation(main);
-		await writeSubagent(mainFile, cwd, "Done", finished);
-		setSystemTime(new Date("2026-10-11T00:01:00Z"));
-		await writeSubagent(mainFile, cwd, "Fresh", cutOff);
-		setSystemTime(new Date("2026-10-22T00:00:00Z"));
-		recordSessionActivation(main);
-		await main.ensureOnDisk();
-		await main.close();
-		const active = await SessionManager.open(mainFile);
-		setSystemTime();
+	it("starts no turn when the previous process left nothing unfinished", async () => {
+		main.appendMessage(createAssistantMessage("all done"));
+		main.appendCustomEntry(SESSION_OPEN_CUSTOM_TYPE, createSessionOpenData());
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn");
+		const { session: restored, notices } = session();
 
-		manager = new AsyncJobManager({});
-		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue({
-			index: 0,
-			id: "Fresh",
-			agent: "Fresh",
-			agentSource: "user",
-			task: "Fresh task",
-			exitCode: 0,
-			output: "done",
-			stderr: "",
-			truncated: false,
-			durationMs: 1,
-			tokens: 0,
-			requests: 1,
-		});
-		const session = {
-			sessionManager: active,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: async () => false,
-		} as unknown as AgentSession;
-
-		const outcome = await restoreSession(session);
-		expect(outcome.subagents).toEqual(["Fresh"]);
-		expect(followUp).toHaveBeenCalledTimes(1);
-		await active.close();
-	});
-
-	it("tells each parent which of its spawning calls continue as restored children, so it does not spawn them again", async () => {
-		setSystemTime(new Date("2026-10-12T00:00:00Z"));
-		tempDir = TempDir.createSync("@pi-restore-continuing-");
-		const cwd = tempDir.path();
-		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		const mainFile = main.getSessionFile();
-		if (!mainFile) throw new Error("Expected a persisted session file");
-		recordSessionActivation(main);
-		setSystemTime(new Date("2026-10-12T00:01:00Z"));
-		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff, undefined, "call_cut");
-		await writeSubagent(cut, cwd, "Kid", cutOff, undefined, "call_kid");
-		recordSessionActivation(main);
-		await main.ensureOnDisk();
-		await main.close();
-		const active = await SessionManager.open(mainFile);
-		setSystemTime();
-
-		manager = new AsyncJobManager({});
-		const followUp = vi
-			.spyOn(executorModule, "runSubagentFollowUpTurn")
-			.mockImplementation(async ({ id }) => taskResult(id, id, { agentSource: "user", task: `${id} task` }));
-		const restoreTurn = vi.fn(async () => true);
-		const session = {
-			sessionManager: active,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: restoreTurn,
-		} as unknown as AgentSession;
-
-		expect((await restoreSession(session)).subagents).toEqual(["Cut", "Kid"]);
-		expect(restoreTurn).toHaveBeenCalledWith({ call_cut: ["Cut"] });
-		await Promise.all([manager.getJob("Cut")!.promise, manager.getJob("Kid")!.promise]);
-		const continuing = Object.fromEntries(followUp.mock.calls.map(([options]) => [options.id, options.continuing]));
-		expect(continuing).toEqual({ Cut: { call_kid: ["Kid"] }, Kid: {} });
-		await active.close();
-	});
-
-	it("recovers a revived subagent when another process exits before its turn is written", async () => {
-		tempDir = TempDir.createSync("@pi-restore-revival-crash-");
-		const cwd = tempDir.path();
-		setSystemTime(new Date("2026-10-09T00:00:00Z"));
-		const original = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		original.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
-		recordSessionActivation(original);
-		await original.ensureOnDisk();
-		const mainFile = original.getSessionFile();
-		if (!mainFile) throw new Error("Expected a persisted session file");
-		setSystemTime(new Date("2026-10-09T00:01:00Z"));
-		await writeSubagent(mainFile, cwd, "Cut", cutOff);
-		await original.close();
-
-		setSystemTime(new Date("2026-10-22T00:00:00Z"));
-		const first = await SessionManager.open(mainFile);
-		recordSessionActivation(first);
-		const result = taskResult("Cut", "Cut", { agentSource: "user", task: "Cut task", output: "done" });
-		const pending = Promise.withResolvers<typeof result>();
-		const followUp = vi
-			.spyOn(executorModule, "runSubagentFollowUpTurn")
-			.mockImplementationOnce(() => pending.promise)
-			.mockResolvedValue(result);
-		manager = new AsyncJobManager({});
-		const firstRun = {
-			sessionManager: first,
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: async () => false,
-		} as unknown as AgentSession;
-		try {
-			expect((await restoreSession(firstRun)).subagents).toEqual(["Cut"]);
-			expect(followUp).toHaveBeenCalledTimes(1);
-			await manager.dispose({ timeoutMs: 0 });
-			await first.close();
-
-			setSystemTime(new Date("2026-10-23T00:00:00Z"));
-			const second = await SessionManager.open(mainFile);
-			try {
-				recordSessionActivation(second);
-				manager = new AsyncJobManager({});
-				const secondRun = {
-					sessionManager: second,
-					asyncJobManager: manager,
-					settings: Settings.isolated(),
-					restoreInterruptedTurn: async () => false,
-				} as unknown as AgentSession;
-				expect((await restoreSession(secondRun)).subagents).toEqual(["Cut"]);
-				const job = manager.getJob("Cut");
-				if (!job) throw new Error("Expected restored subagent job");
-				await job.promise;
-				expect(followUp).toHaveBeenCalledTimes(2);
-			} finally {
-				await second.close();
-			}
-		} finally {
-			pending.resolve(result);
-			await first.close();
-		}
-	});
-
-	it("restores a cut-off subagent from a session created with /new in this process", async () => {
-		tempDir = TempDir.createSync("@pi-restore-new-session-");
-		const cwd = tempDir.path();
-		const current = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(current);
-		const active = await createRoot(current);
-		expect(await active.newSession()).toBe(true);
-		const newFile = current.getSessionFile();
-		if (!newFile) throw new Error("Expected a persisted new session");
-
-		setSystemTime(new Date(Date.now() + 60_000));
-		await writeSubagent(newFile, cwd, "Fresh", cutOff);
-		setSystemTime(new Date(Date.now() + 60_000));
-		recordSessionActivation(current);
-
-		expect(await recoverSubagents()).toEqual(["Fresh"]);
-	});
-
-	it("restores only work started after switching back to a previously abandoned session", async () => {
-		tempDir = TempDir.createSync("@pi-restore-switch-session-");
-		const cwd = tempDir.path();
-		setSystemTime(new Date("2026-10-09T00:00:00Z"));
-		const target = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(target);
-		const targetFile = target.getSessionFile();
-		if (!targetFile) throw new Error("Expected a persisted target session");
-		setSystemTime(new Date("2026-10-10T00:00:00Z"));
-		await writeSubagent(targetFile, cwd, "Cut", cutOff);
-		await target.close();
-
-		const current = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		recordSessionActivation(current);
-		const active = await createRoot(current);
-		setSystemTime(new Date("2026-10-11T00:00:00Z"));
-		expect(await active.switchSession(targetFile)).toBe(true);
-		setSystemTime(new Date("2026-10-11T00:01:00Z"));
-		await writeSubagent(targetFile, cwd, "Fresh", cutOff);
-		setSystemTime(new Date("2026-10-22T00:00:00Z"));
-		recordSessionActivation(current);
-
-		expect(await recoverSubagents()).toEqual(["Fresh"]);
-	});
-
-	it("does not guess which legacy subagents were running without a recorded process boundary", async () => {
-		tempDir = TempDir.createSync("@pi-restore-legacy-");
-		const cwd = tempDir.path();
-		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		const mainFile = main.getSessionFile();
-		if (!mainFile) throw new Error("Expected a persisted session file");
-		await writeSubagent(mainFile, cwd, "Cut", cutOff);
-		recordSessionActivation(main);
-		await main.close();
-
-		manager = new AsyncJobManager({});
-		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => main.getEntries() },
-			asyncJobManager: manager,
-			restoreInterruptedTurn: async () => true,
-		} as unknown as AgentSession;
-
-		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+		expect(await restoreSession(restored)).toEqual({ turn: false, subagents: [] });
+		expect(followUp).not.toHaveBeenCalled();
+		expect(notices).toEqual([]);
 	});
 });

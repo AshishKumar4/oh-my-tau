@@ -12,10 +12,6 @@ describe("buildSpecializationAdvisory", () => {
 	])("stays silent for $agents (spawn capacity: $capacity)", ({ agents, capacity }) => {
 		expect(buildSpecializationAdvisory([...agents], capacity)).toBeUndefined();
 	});
-
-	it("counts sonic as generic alongside task", () => {
-		expect(buildSpecializationAdvisory(["sonic", "task"], true)).toContain("2 generic workers (`sonic`, `task`)");
-	});
 });
 
 describe("task tool spawn advisory", () => {

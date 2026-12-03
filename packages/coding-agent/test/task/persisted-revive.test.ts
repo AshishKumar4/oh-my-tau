@@ -953,10 +953,11 @@ describe("persisted subagent revival", () => {
 		expect(shouldCompact(144_001, 200_000, revivedCompaction)).toBe(true);
 	});
 
-	it("caps a revived subagent's cache warming at streaming, like a fresh spawn, so it never warms once settled", async () => {
+	it("revives a subagent without prompt-cache warming, like a fresh spawn", async () => {
 		const created = stubCreate();
 		await revivePersisted({}, { settings: Settings.isolated({ "providers.cacheWarming": "idle" }) });
-		expect(created.options?.cacheWarming).toBe("streaming");
+		// This build's subagents never schedule warming.
+		expect(created.options?.cacheWarming).toBe("off");
 	});
 
 	it("reinstalls the spawn's subagent fallback chain so it still routes at a changed effort (#13789)", async () => {

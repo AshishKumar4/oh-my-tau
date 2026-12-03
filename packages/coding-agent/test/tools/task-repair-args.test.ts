@@ -49,13 +49,13 @@ describe("task review findings and agents", () => {
 		expect(parseFindingDetails({ ...finding, priority: "P1" })).toBeUndefined();
 	});
 
-	it("isReadOnlyAgent: bundled scout is the only read-only agent; `wait` keeps it, any exec-tier tool loses it", () => {
+	it("isReadOnlyAgent: no bundled agent's tool list is read-only; `wait` keeps a list read-only, any exec-tier tool loses it", () => {
 		const agents = loadBundledAgents();
-		const scout = agents.find(agent => agent.name === "scout")!;
-		expect(isReadOnlyAgent(scout)).toBe(true);
-		for (const name of ["task", "sonic", "reviewer"]) {
-			expect(isReadOnlyAgent(agents.find(agent => agent.name === name)!)).toBe(false);
-		}
+		const scout = agents.find(agent => agent.name === "scout");
+		if (!scout) throw new Error("Expected the bundled scout");
+		// Scout runs read-only shell commands, which its tool list cannot prove read-only.
+		for (const agent of agents)
+			expect({ name: agent.name, readOnly: isReadOnlyAgent(agent) }).toEqual({ name: agent.name, readOnly: false });
 		expect(isReadOnlyAgent({ ...scout, tools: ["read", "grep", "wait", "yield"] })).toBe(true);
 		expect(isReadOnlyAgent({ ...scout, tools: ["read", "grep", "wait", "bash"] })).toBe(false);
 	});

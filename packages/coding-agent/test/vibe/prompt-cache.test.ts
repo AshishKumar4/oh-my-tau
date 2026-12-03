@@ -99,10 +99,11 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 			await job.promise;
 			expect(job.status, job.errorText ?? job.resultText).toBe("completed");
 		}
+		// A fast worker is the task agent on the smol tier, so it routes with its task siblings.
 		expect(requests.map(request => request.key)).toEqual([
 			"parent-cache-lineage:task",
 			"parent-cache-lineage:task",
-			"parent-cache-lineage:sonic",
+			"parent-cache-lineage:task",
 		]);
 		expect(new Set(requests.map(request => request.sessionId)).size).toBe(3);
 	} finally {

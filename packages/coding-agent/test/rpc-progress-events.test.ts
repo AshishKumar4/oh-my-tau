@@ -20,6 +20,7 @@ test("manual RPC compaction opens and closes its own progress events on success 
 		await rpc.promptAndWait("second turn");
 		events.length = 0;
 		const result = await rpc.compact();
+		if (!result) throw new Error("Expected a result");
 		expect(result.summary).toBe("compacted by the test hook");
 		expect(events).toEqual([
 			{ type: "manual_compaction_start" },

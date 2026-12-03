@@ -5,9 +5,10 @@ import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { ty
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
-import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
+import { escapeHarnessText, escapeMarkup, renderedEnvelopeOf, withRenderedEnvelope } from "../harness/content";
+import { harnessToolRefs } from "../harness/manifest";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
 export interface IrcBridgeHost {
@@ -18,6 +19,8 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	/** Tool names under the session's harness profile, for the incoming-message text. */
+	toolRefs?(): Readonly<Record<string, string>>;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -270,33 +273,39 @@ export class IrcBridge {
 		// The body is agent-authored (a peer's message, or a wake relay's
 		// `<task-result>` around a subagent's output), so it must not close the
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
-		// steer. `details.message` keeps the raw body for the transcript card and inbox.
-		const envelopeBody = escapeHarnessTags(msg.body);
+		// steer; only a harness-rendered envelope (a wake relay's `<task-result>`)
+		// passes through. `details.message` keeps the raw body for the transcript card and inbox.
+		const rendered = renderedEnvelopeOf(msg, msg.body);
+		const body = rendered?.toString() ?? escapeHarnessText(msg.body);
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:incoming",
 			content: prompt.render(ircIncomingTemplate, {
-				from: msg.from,
-				message: envelopeBody,
-				replyTo: msg.replyTo ?? "",
+				from: escapeMarkup(msg.from),
+				message: body,
+				replyTo: escapeMarkup(msg.replyTo ?? ""),
 				progress: msg.progress === true,
 				interrupting: streaming && !quiet,
 				relayOnStop,
+				toolRefs: this.#host.toolRefs?.() ?? harnessToolRefs(undefined),
 			}),
 			// The parent steer becomes the transcript card when consumed; keep this
 			// observation available to listeners without also painting a live card.
 			display: !(streaming && fromParent && !peerMessage),
-			details: {
-				id: msg.id,
-				from: msg.from,
-				...(msg.fromLabel ? { fromLabel: msg.fromLabel } : {}),
-				message: msg.body,
-				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
-				...(msg.wakeRelay ? { wakeRelay: true } : {}),
-				...(msg.broadcast ? { broadcast: true } : {}),
-				...(msg.progress ? { progress: true } : {}),
-				...(fromParent ? { fromParent: true } : {}),
-			},
+			details: withRenderedEnvelope(
+				{
+					id: msg.id,
+					...(msg.fromLabel ? { fromLabel: msg.fromLabel } : {}),
+					from: msg.from,
+					message: msg.body,
+					...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
+					...(msg.wakeRelay ? { wakeRelay: true } : {}),
+					...(msg.broadcast ? { broadcast: true } : {}),
+					...(msg.progress ? { progress: true } : {}),
+					...(fromParent ? { fromParent: true } : {}),
+				},
+				rendered,
+			),
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
@@ -306,7 +315,7 @@ export class IrcBridge {
 			if (fromParent && !peerMessage) {
 				const steer: AgentMessage = {
 					role: "user",
-					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),
+					content: prompt.render(parentIrcSteerTemplate, { from: escapeMarkup(msg.from), message: body }),
 					parentIrc: { from: msg.from, body: msg.body },
 					attribution: "agent",
 					timestamp: msg.ts,

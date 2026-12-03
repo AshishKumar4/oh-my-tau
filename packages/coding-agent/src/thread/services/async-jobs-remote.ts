@@ -25,12 +25,14 @@ import type {
 	AsyncJobDeliverySink,
 	AsyncJobDetails,
 	AsyncJobFilter,
+	AsyncJobInstance,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
 	AsyncJobType,
 } from "../../async/job-manager";
+import { carryRenderedEnvelope, getRenderedEnvelope } from "../../harness/content";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import { type RemoteObject, remoteClass } from "../rpc";
 import {
@@ -43,6 +45,7 @@ import {
 	type WireJobFeed,
 	type WireJobRun,
 	type WireRegisterOptions,
+	WIRE_RENDERED_ERROR_FIELD,
 } from "./async-jobs-protocol";
 import { ignoreSettle, localUnsubscribe } from "./support";
 
@@ -148,6 +151,8 @@ export class RemoteAsyncJob implements AsyncJob {
 			local?.process ??
 			(wire.process ? { command: wire.process.command, cwd: wire.process.cwd, pids: () => pids } : undefined);
 		this.widgetInputs = local?.widgetInputs;
+		// Main's row may carry a producer's rendered envelope; deliveries here read it off this row.
+		carryRenderedEnvelope(wire, this);
 	}
 
 	/** Settles when main's run promise settles; never rejects. */
@@ -218,13 +223,13 @@ export class RemoteAsyncJobManager
 		watchJobs: "callSync",
 		unwatchJobs: "callSync",
 		acknowledgeDeliveries: "callSync",
-		consumeJobResults: "callSync",
 		isJobResultConsumed: "callSync",
 		evictCompletedJobs: "callSync",
 		getEvictedJob: "callSync",
 		getEvictedJobs: "callSync",
 		waitForAll: "call",
 		waitForOwnerJobs: "call",
+		cancelAndReapJobs: "call",
 		cancelAndReapOwnerJobs: "call",
 		drainDeliveries: "call",
 		isDeliverySuppressed: "callSync",
@@ -275,6 +280,11 @@ export class RemoteAsyncJobManager
 					reportProgress: ctx.reportProgress,
 					markRunning: () => ignoreSettle(ctx.markRunning()),
 				});
+			} catch (error) {
+				if (error instanceof Error && getRenderedEnvelope(error, error.message)) {
+					Object.defineProperty(error, WIRE_RENDERED_ERROR_FIELD, { value: true, configurable: true });
+				}
+				throw error;
 			} finally {
 				// Sent ahead of the result, so main's final widget read sees the job's last output.
 				if (feed && ctx.pushFeed) ignoreSettle(ctx.pushFeed(feed.delta()));
@@ -295,6 +305,14 @@ export class RemoteAsyncJobManager
 		const id = this.#remote.callSync("register", type, label, wired, wireOptions);
 		if (local) this.#local.set(id, local);
 		return id;
+	}
+
+	consumeJobResults(jobs: readonly AsyncJobInstance[]): number {
+		// Rows here are worker-side objects; the main thread needs only each job's identity.
+		return this.#remote.callSync(
+			"consumeJobResults",
+			jobs.map(job => ({ id: job.id, startTime: job.startTime })),
+		);
 	}
 
 	getJob(id: string): AsyncJob | undefined {

@@ -4,6 +4,7 @@ Your `yield` recorded; {{ count }} background job{{ "s" if multiple }} you own {
 This run completes once they settle. Job no longer needed? Write `proc://<id>/kill` with empty `content` to cancel.
 {% else %}
 This run completes only after jobs settle AND you submit a fresh `yield` that accounts for results. Job results arrive as follow-up messages; a result after your `yield` supersedes it — it will NOT be accepted as final report. Decide now:
-- Job no longer needed? Write `proc://<id>/kill` with empty `content` to cancel; re-yield.
-- Otherwise stand by; when each result arrives, submit a fresh `yield` that incorporates it (repeat report unchanged if result does not affect it).
+{% if toolRefs.TaskStop %}- Job no longer needed? Call `{{ toolRefs.TaskStop }}` with its id to cancel; re-yield.
+- Otherwise stand by; when each result arrives{% else %}{% if toolRefs.deviceWrite %}- Job no longer needed? Write `proc://<id>/kill` with empty `content` to cancel; re-yield.
+- Otherwise stand by; when each result arrives{% else %}- Stand by; when each result arrives{% endif %}{% endif %}, submit a fresh `yield` that incorporates it (repeat report unchanged if result does not affect it).
 {% endif %}

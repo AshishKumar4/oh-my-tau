@@ -20,5 +20,11 @@ prewalk: {{ prewalk | tojson }}
 {% if advisor %}
 advisor: {{ advisor | tojson }}
 {% endif %}
+{% if sidekick %}
+sidekick: true
+{% endif %}
+{% if pinModel %}
+pinModel: true
+{% endif %}
 ---
 {{body}}

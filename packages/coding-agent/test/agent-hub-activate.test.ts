@@ -137,6 +137,22 @@ function renderedRosterEntry(hub: MountedHub, id: string): string {
 	return entry.join("\n");
 }
 
+function liveAgentSession(manager: SessionManager, model: Model, modelRegistry: ModelRegistry): AgentSession {
+	return new AgentSession({
+		agent: new Agent({
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: manager.buildSessionContext().messages,
+			},
+		}),
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry,
+	});
+}
+
 describe("Agent hub Enter activation", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
@@ -295,7 +311,8 @@ describe("Agent hub Enter activation", () => {
 		expect(workerEntry).not.toContain("$0.000");
 		const scoutEntry = renderedRosterEntry(hub, "Scout").replace(/\s+/g, " ");
 		for (const part of ["SMOL", "$0.123", "1m30s", "1 req", "2 tools", "135 tok"]) expect(scoutEntry).toContain(part);
-		expect(hub.text()).toContain("Read-only · 0 LoC");
+		// Scout runs read-only shell commands, which its tool list cannot prove read-only.
+		expect(hub.text()).toContain("Shared workspace · per-agent LoC");
 		hub.dispose();
 	});
 
@@ -350,7 +367,7 @@ describe("Agent hub Enter activation", () => {
 				action: "spawn",
 				id,
 				cli: "fast",
-				agent: "sonic",
+				agent: "task",
 				childSessionFile: `${id}.jsonl`,
 				createdAt: Date.now(),
 			});
@@ -623,19 +640,60 @@ describe("Agent hub data refresh coalescing", () => {
 	});
 
 	it("refreshes live cost for a late off-branch model_usage entry without a message change", async () => {
-		const { liveSession, probeUsage } = await billingModel();
-		const manager = SessionManager.inMemory();
-		const { session, assistantId } = liveSession(manager, 0.6);
-		const activeLeaf = manager.appendMessage({ role: "user", content: "successor turn", timestamp: 3 });
-		const registry = new AgentRegistry();
-		const { aggregate } = metricsAggregator([registry.register(subAgent("LateProbe", { session }))]);
-		expect(aggregate(false).cost).toBeCloseTo(0.6);
+		const authStorage = await AuthStorage.create(":memory:");
+		let session: AgentSession | undefined;
+		try {
+			const modelRegistry = new ModelRegistry(authStorage);
+			const model = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
+			if (!model) throw new Error("Expected a bundled model");
 
-		probeUsage(manager, assistantId);
+			const manager = SessionManager.inMemory();
+			manager.appendMessage({ role: "user", content: "initial turn", timestamp: 1 });
+			const ownerParent = manager.appendMessage(assistantTurn(model, 0.6, 2));
+			manager.appendMessage({ role: "user", content: "successor turn", timestamp: 3 });
+			session = liveAgentSession(manager, model, modelRegistry);
+			// A live session records its session_open marker after the successor turn; that is the active leaf.
+			const activeLeaf = manager.getLeafId();
+			const registry = new AgentRegistry();
+			const ref = registry.register({
+				id: "LateProbe",
+				displayName: "Late probe",
+				kind: "sub",
+				parentId: "Main",
+				session,
+				status: "running",
+			});
+			const sessionMetrics = new WeakMap<object, { metrics: AgentMetrics | undefined }>();
+			const run = () =>
+				aggregateMetrics({
+					rows: [ref],
+					observedById: new Map(),
+					metricsFor: (row, observed) => hubRowMetrics(row, observed, sessionMetrics),
+					fallbackStatsSession: hubFallbackStatsSession,
+					sessionMetrics,
+					refreshFallback: false,
+				}).metrics.cost;
 
-		expect(manager.getLeafId()).toBe(activeLeaf);
-		expect(manager.getBranch().some(entry => entry.type === "model_usage")).toBe(false);
-		expect(manager.getUsageStatistics().cost).toBeCloseTo(0.65);
-		expect(aggregate(false).cost).toBeCloseTo(0.65);
+			expect(run()).toBeCloseTo(0.6);
+			manager.appendModelUsage(
+				{
+					purpose: "task-completion-probe",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: billedUsage(0.05),
+					stopReason: "stop",
+				},
+				{ sessionId: manager.getSessionId(), parentId: ownerParent },
+			);
+
+			expect(manager.getLeafId()).toBe(activeLeaf);
+			expect(manager.getBranch().some(entry => entry.type === "model_usage")).toBe(false);
+			expect(manager.getUsageStatistics().cost).toBeCloseTo(0.65);
+			expect(run()).toBeCloseTo(0.65);
+		} finally {
+			await session?.dispose();
+			authStorage.close();
+		}
 	});
 });
