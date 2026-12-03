@@ -47,7 +47,6 @@ import {
 	type VendorTool,
 } from "./harness/capture";
 import {
-	defersUnderToolSearch,
 	ensureToolSearchTool,
 	listDeferredTools,
 	renderDeferredToolsAnnouncement,
@@ -213,7 +212,7 @@ import {
 } from "./mcp";
 import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
-import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
+import { MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
@@ -395,10 +394,10 @@ import {
 	type Tool,
 	type ToolSession,
 } from "./tools/registry";
-import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
+import { SPECIAL_TOOL_NAMES } from "./tools/special-tools";
 import { supportsExternalThinking } from "./tools/think";
+import { projectToolSurface } from "./tools/tool-surface";
 import {
-	deferredToolPresentation,
 	isMountableAsToolCommand,
 	listToolCommands,
 	planToolCommandPromptDocs,
@@ -5231,63 +5230,33 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
-		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
-		// namespace methods (same rule as `SessionTools` applies on every later change).
-		if (bindsMcpToEval() && initialToolNames.includes("eval")) {
-			initialEvalBoundToolNames = initialToolNames.filter(name => isEvalNamespaceTool(toolRegistry.get(name)));
-			const evalBound = new Set(initialEvalBoundToolNames);
-			initialToolNames = initialToolNames.filter(name => !evalBound.has(name));
-		}
-		// Partition the initial enabled set for the command transport. Tool instances
-		// remain in the canonical map; only presentation names move between layers.
-		// Tools run as commands inside the `bash` tool, so mounting engages only
-		// when `bash` starts enabled and a tool that can run them is still there.
-		const commandTransportActive =
-			toolSession.toolCommands !== undefined && commandHostAvailable() && initialToolNames.includes("bash");
-		// The initial predicates read the surface too, and the capture decides
-		// whether deferred tools are tool commands or ToolSearch's: load it first.
+		// The capture decides whether deferred tools are tool commands or ToolSearch's: load it first.
 		await loadServedHarnessPrompt(sessionManager.getCwd());
-		// Under tool search the provider carries deferred tools itself; no transport is needed.
-		// A client that owns the prompt gets every tool directly.
-		const toolSearch = toolSession.toolCommands ? servedToolSearchSurface() : undefined;
-		const presentsDirectly =
-			deferredToolPresentation(toolSession.getActiveModel?.(), toolSearch !== undefined) === "direct";
-		if (toolSession.toolCommands) {
-			const topLevelToolNames: string[] = [];
-			const mountedNames: string[] = [];
-			for (const name of initialToolNames) {
+		// The same projection every later tool change runs (`SessionTools`). Code Mode narrows only the
+		// names declared to the model, so the session applies it once constructed (`initializeCodeMode`).
+		const initialSurface = projectToolSurface({
+			selected: initialToolNames.flatMap(name => {
 				const tool = toolRegistry.get(name);
-				const explicitlyRequested = presentationPinnedToolNames?.has(name) === true;
-				const defers =
-					!presentsDirectly &&
-					tool !== undefined &&
-					!explicitlyRequested &&
-					(toolSearch
-						? defersUnderToolSearch(tool, toolSearch)
-						: commandTransportActive && isMountableAsToolCommand(tool));
-				if (defers) mountedNames.push(name);
-				else topLevelToolNames.push(name);
-			}
+				return tool ? [{ name, tool }] : [];
+			}),
+			toolCommands: toolSession.toolCommands !== undefined,
+			commandHost: commandHostAvailable(),
+			toolSearch: toolSession.toolCommands ? servedToolSearchSurface() : undefined,
+			model: toolSession.getActiveModel?.(),
+			codeMode: { active: false, directToolNames: new Set(initialToolNames) },
+			isPinned: name => presentationPinnedToolNames?.has(name) === true,
+			bindsMcpToEval: bindsMcpToEval(),
+			planModeEnabled: toolSession.getPlanModeState?.()?.enabled === true,
+			special: name => toolRegistry.get(name),
+		});
+		initialEvalBoundToolNames = [...initialSurface.evalBound];
+		initialToolNames = initialSurface.topLevel.map(({ name }) => name);
+		if (toolSession.toolCommands) {
 			toolSession.toolCommands.mountedNames.clear();
-			for (const name of mountedNames) toolSession.toolCommands.mountedNames.add(name);
-			initialToolNames = topLevelToolNames;
-			if (toolSearch && mountedNames.length > 0) {
+			for (const name of initialSurface.mounted) toolSession.toolCommands.mountedNames.add(name);
+			if (initialSurface.searchesDeferred) {
 				ensureToolSearchTool(toolRegistry, toolSession.toolCommands, servedVendorTool);
 				initialToolNames.push(TOOL_SEARCH_TOOL_NAME);
-			}
-		}
-		// Without the command transport (or under tool search, which runs none, or when every tool presents
-		// directly), the special tools present top-level.
-		if (!commandTransportActive || toolSearch !== undefined || presentsDirectly) {
-			const topLevelTools = initialToolNames.flatMap(name => {
-				const tool = toolRegistry.get(name);
-				return tool ? [tool] : [];
-			});
-			const planModeEnabled = toolSession.getPlanModeState?.()?.enabled === true;
-			for (const name of SPECIAL_TOOL_NAMES) {
-				if (toolRegistry.has(name) && specialToolApplies(name, { tools: topLevelTools, planModeEnabled })) {
-					initialToolNames.push(name);
-				}
 			}
 		}
 		setSessionActiveToolNames(initialToolNames);

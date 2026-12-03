@@ -536,7 +536,10 @@ describe("Code Mode session startup", () => {
 
 		const active = session.getActiveToolNames();
 		expect(active).toContain("eval");
-		expect(active).not.toContain("bash");
+		// `bash` stays direct only as the special commands' transport: the enabled `ast_edit` stages
+		// previews `resolve`/`reject` act on, and no special tool is declared of its own.
+		expect(session.getEnabledToolNames()).toContain("ast_edit");
+		expect(session.getCodeModeDirectToolNames()?.toSorted()).toEqual(["bash", "eval", "todo"]);
 		// Harness facades report the omp identity they persist as (the codex
 		// list_agents facade persists as `read`), so demotion is checked on the
 		// declared surface.
