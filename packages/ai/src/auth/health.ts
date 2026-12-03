@@ -128,6 +128,10 @@ export class CredentialHealth implements HealthApi {
 					this.#deps.affinity.allows(provider, options.sessionId, entry.credential),
 			);
 		if (pool.length === 0) return { state: "unknown", accounts: [] };
+		// Selection never serves an account held for this model (the hold or its family's); neither
+		// does health count one. A known pool held whole is unavailable, as no eligible account is.
+		const eligible = pool.filter(({ index }) => !this.#deps.blocks.isHeld(provider, index, options.modelId));
+		if (eligible.length === 0) return { state: "depleted", accounts: [] };
 		const sessionCredential = this.#deps.affinity.get(provider, options.sessionId);
 		const selectedCredentialId =
 			sessionCredential !== undefined ? this.#deps.pool.entries(provider)[sessionCredential.index]?.id : undefined;
@@ -152,7 +156,7 @@ export class CredentialHealth implements HealthApi {
 		};
 		const nowMs = Date.now();
 		let accounts = await Promise.all(
-			pool.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
+			eligible.map(async ({ entry, index }): Promise<ModelUsageAccountHealth> => {
 				const credentialType = entry.credential.type;
 				const providerKey = providerTypeKey(provider, credentialType);
 				let blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);

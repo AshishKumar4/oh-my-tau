@@ -7,14 +7,19 @@ import {
 	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
+import { isManualCredentialHoldScope } from "@oh-my-pi/pi-ai/auth/types";
 import type { CredentialRankingStrategy, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
 import { logger } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { oauthCredential, seededAuthStore } from "./helpers/uai1";
 
+/** A store whose persisted usage blocks are `blocked`; it holds no account (a hold is its own scope). */
 function makeStore(rows: StoredAuthCredential[], blocked?: Map<number, number>) {
-	return seededAuthStore(rows, { getCredentialBlock: id => blocked?.get(id) });
+	return seededAuthStore(rows, {
+		getCredentialBlock: (id, _providerKey, scope) =>
+			isManualCredentialHoldScope(scope) ? undefined : blocked?.get(id),
+	});
 }
 function oauthRow(id: number, provider = "anthropic"): StoredAuthCredential {
 	return { id, provider, credential: oauthCredential(id, { accountId: `account-${id}` }), disabledCause: null };
