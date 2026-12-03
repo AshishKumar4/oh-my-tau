@@ -42,7 +42,7 @@ const healthyUsage: UsageProvider = {
 };
 
 // Contract: a model-family hold (`hold:family:<family>`) takes an account out of every path that
-// judges it for that model, as request selection does.
+// judges it for that model, as request selection does: usage health and rotation siblings too.
 describe("model-family holds beyond request selection", () => {
 	let dir: string;
 	const storages: AuthStorage[] = [];
@@ -98,5 +98,27 @@ describe("model-family holds beyond request selection", () => {
 		const health = await storage.health.model(PROVIDER, { modelId: FABLE, reserveFraction: 0.1 });
 		expect(health.state).toBe("healthy");
 		expect(health.accounts).toHaveLength(1);
+	});
+
+	it("rotates a spent pooled key to an unheld account when the only listed one is held", async () => {
+		const { storage, holdForFable } = await open([
+			oauthCredential("listed"),
+			oauthCredential("unlisted"),
+			{ type: "api_key", key: "paid-key", source: "login" },
+		]);
+		holdForFable(0);
+		// Selection drops the held listed account before applying the model's account list, so the
+		// entitlement filter does not engage and the unlisted account serves.
+		expect(await storage.keys.get(PROVIDER, "selection", { modelId: FABLE, accountIds: ["account-listed"] })).toBe(
+			"access-unlisted",
+		);
+
+		const mark = await storage.limits.markReached(PROVIDER, "spent", {
+			apiKey: "paid-key",
+			modelId: FABLE,
+			accountIds: ["account-listed"],
+			retryAfterMs: 60_000,
+		});
+		expect(mark.switched).toBe(true);
 	});
 });
