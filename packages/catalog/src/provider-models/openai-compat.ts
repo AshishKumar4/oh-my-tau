@@ -380,12 +380,14 @@ function mapAnthropicModelsDev(payload: unknown, baseUrl: string): ModelSpec<"an
 	return models.sort((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record<string, string> {
+function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string, workspaceId?: string): Record<string, string> {
 	return {
 		"anthropic-version": resolveAnthropicApiVersion(baseUrl),
 		"anthropic-dangerous-direct-browser-access": "true",
 		"anthropic-beta": ANTHROPIC_OAUTH_BETA,
-		...(isAnthropicOAuthToken(apiKey) ? { Authorization: `Bearer ${apiKey}` } : { "x-api-key": apiKey }),
+		...(isAnthropicOAuthToken(apiKey)
+			? { Authorization: `Bearer ${apiKey}` }
+			: { "x-api-key": apiKey, ...(workspaceId ? { "anthropic-workspace-id": workspaceId } : {}) }),
 	};
 }
 
@@ -4864,7 +4866,9 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 	};
 }
 
-export function anthropicModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"anthropic-messages"> {
+export function anthropicModelManagerOptions(
+	config?: ProviderConfig & { workspaceId?: string },
+): ModelManagerOptions<"anthropic-messages"> {
 	const apiKey = config?.apiKey;
 	// Bundled rows use both `https://api.anthropic.com` and `.../v1`: discovery always hits `/v1/models`
 	// while model rows keep the provider base (#6563).
@@ -4886,7 +4890,7 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					api: "anthropic-messages",
 					provider: "anthropic",
 					baseUrl: discoveryBaseUrl,
-					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
+					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl, config?.workspaceId),
 					mapModel: (entry, defaults) => ({
 						...(references.get(defaults.id) ?? defaults),
 						id: defaults.id,

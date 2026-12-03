@@ -62,6 +62,9 @@
 ### Fixed
 
 - Enabled the semantic thinking-loop guard across MiniMax's own endpoints and tightened MiniMax Anthropic endpoint handling (`supports-context-management #false`, `supports-forced-tool-choice #false`, `supports-none-tool-choice #false` omitting `tools`/`tool_choice` when opting out, 10 MB per-image cap, 200-image official-endpoint budget, and 120 MB inline-image / 128 MB request-body clamp) ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
+### Fixed
+
+- Antigravity CLI models show as included in the Google AI plan instead of free in the model browser, can be picked as the cheapest vision fallback when configured roles do not resolve, and report $0 instead of unavailable cost in OTLP telemetry ([#20577](https://github.com/can1357/oh-my-pi/pull/20577) by [@SuperUserA](https://github.com/SuperUserA))
 
 ## [19.4.2] - 2026-12-03
 
