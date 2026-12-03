@@ -238,7 +238,7 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 			{ role: "user", content: "Keep this turn.", timestamp: 2 },
 		];
 		const harness = createHarness({ provider: "aimlapi", id: AIML_CLAUDE, seed });
-		expect((await harness.session.compact()).summary).toBe("compacted");
+		expect((await harness.session.compact())?.summary).toBe("compacted");
 		expect(harness.compact).toHaveBeenCalledTimes(1);
 		expect(harness.notices.some(m => m.includes("no installed font covers the whole transcript"))).toBe(true);
 	});

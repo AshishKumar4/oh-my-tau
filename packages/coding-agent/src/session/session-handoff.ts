@@ -23,6 +23,7 @@ import { journalCompletion } from "./model-usage-journal";
 import type { SessionManager } from "./session-manager";
 
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "./context-settings";
+import { effectiveHarnessProfile } from "../harness/effective-profile";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -48,6 +49,10 @@ export interface HandoffGenerationOptions {
 	autoTriggered?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
+	/** A `session.compacting` hook's prompt, replacing the handoff prompt as it replaces the summary prompt. */
+	promptOverride?: string;
+	/** A `session.compacting` hook's extra context, given to the handoff as to a summary. */
+	extraContext?: string[];
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -87,7 +92,15 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{
+			model,
+			signal: cancelSignal,
+			messages,
+			autoTriggered,
+			onAttempt,
+			promptOverride,
+			extraContext,
+		}: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -111,7 +124,10 @@ export class SessionHandoff {
 			// Both can diverge from this.#host.sessionId() (tan/subagent/shared sessions), so
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
-			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions), {
+				promptOverride,
+				extraContext,
+			});
 			const handoffSnapshot: AgentMessage[] = [
 				...(messages ?? this.#host.agent.state.messages),
 				{
@@ -136,6 +152,7 @@ export class SessionHandoff {
 				handoffLlmMessages,
 				this.#host.baseSystemPrompt(),
 				signal,
+				{ harnessProfile: effectiveHarnessProfile(this.#host.settings, model) ?? null },
 			);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{

@@ -211,7 +211,7 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 				text: "Preserve the rollback decision.",
 			});
 			cfgCompactionExperimentalContextManagement.override(session.settings, false);
-			expect((await session.compact()).summary).toBe("compacted");
+			expect((await session.compact())?.summary).toBe("compacted");
 			expect(JSON.stringify(session.agent.state.messages)).toContain("Preserve the rollback decision.");
 		});
 	}

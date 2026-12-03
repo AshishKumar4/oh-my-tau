@@ -242,6 +242,8 @@ describe("AgentSession prompt admission racing abort", () => {
 			await keyGate.wait();
 			return undefined;
 		});
+		// No key and none configured: a configured credential would retry on the request path instead.
+		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValue(false);
 
 		await session.prompt("turn one");
 		const failing = session.prompt("turn two");

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { type Context, type Model, type SimpleStreamOptions, streamSimple, type ImageContent } from "@oh-my-pi/pi-ai";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -201,10 +201,15 @@ describe("createSettingsAwareStreamFn", () => {
 
 	it("fits the output cap at the called model's prices, not an earlier model's", () => {
 		// Gemini bills any image a flat 1,120 tokens; GPT-6.1 bills this one 4,763.
-		const gemini = getBundledModel("google", "gemini-3-pro-preview") as Model;
+		const gemini = getBundledModel("google", "gemini-3-pro-preview");
 		const codex: Model = { ...getBundledModel("openai-codex", "gpt-6.1-sol"), contextWindow: 10_000 };
-		const image = { type: "image", data: pngWithSize(2000, 2000), mimeType: "image/png", detail: "original" };
-		const context = { messages: [{ role: "user", content: [image], timestamp: 0 }] } as unknown as Context;
+		const image: ImageContent = {
+			type: "image",
+			data: pngWithSize(2000, 2000),
+			mimeType: "image/png",
+			detail: "original",
+		};
+		const context: Context = { messages: [{ role: "user", content: [image], timestamp: 0 }] };
 		const { fn: base, calls } = captureBase();
 		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
 		const fresh = captureBase();

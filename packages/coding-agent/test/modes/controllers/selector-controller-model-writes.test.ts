@@ -14,10 +14,12 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ModelSelection } from "@oh-my-pi/pi-coding-agent/session/model-switch";
+import { presentModelSelection } from "@oh-my-pi/pi-coding-agent/modes/model-selection";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext, ModelSelectionPresentation } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import * as modelHubModule from "../../../src/ui/overlays/pickers/model-hub";
@@ -89,6 +91,10 @@ describe("SelectorController model selector writes", () => {
 			showStatus: () => {},
 			showWarning: () => {},
 			showError,
+			// The mode's presentation of a selection, over the session's one switch.
+			selectModel: (selection: ModelSelection, options?: ModelSelectionPresentation) =>
+				presentModelSelection(ctx, selection, options),
+			flushCompactionQueue: async () => {},
 		} as unknown as InteractiveModeContext;
 		const controller = new SelectorController(ctx);
 		return { controller, showError };

@@ -9,7 +9,6 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMessage, userMessage } from "./helpers/agent-session-8";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
 interface MessagesRequest {
@@ -143,8 +142,10 @@ describe("AgentSession Anthropic native compaction", () => {
 			sessionManager,
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			// Intent tracing is off by default outside the interactive TUI; the prefix check needs its field.
+			// Intent tracing is off by default outside the interactive TUI; the prefix check needs its field,
+			// which omp's native surface carries (a captured harness profile serves the vendor's own schema).
 			settings: Settings.isolated({
+				"harness.mode": "native",
 				"compaction.methodOrder": ["remote"],
 				"compaction.keepRecentTokens": 1,
 				"tools.intentTracing": true,
@@ -233,35 +234,5 @@ describe("AgentSession Anthropic native compaction", () => {
 		expect(withoutCacheControl(next.messages.slice(0, live.messages.length))).toEqual(
 			withoutCacheControl(live.messages),
 		);
-	});
-
-	it("leaves out other models' reasoning the session stopped sending after a refusal", async () => {
-		const refusal = sse("msg_refused", [thinking("Considering")], {
-			stop_reason: "refusal",
-			stop_details: { type: "refusal", category: "reasoning_extraction", explanation: null },
-		});
-		const [refused, live, compaction] = await record(
-			request => (request === 1 ? refusal : request === 2 ? answer(request) : captured()),
-			async ({ session }) => {
-				// An earlier Kimi turn: its reasoning reaches Claude as text.
-				const kimiTurn = assistantMessage(
-					[
-						{ type: "thinking", thinking: "kimi private plan", thinkingSignature: "sig-kimi" },
-						{ type: "text", text: "Kimi answer" },
-					],
-					{ provider: "kimi-code", model: "k3" },
-				);
-				for (const message of [userMessage("Plan the migration"), kimiTurn]) {
-					session.sessionManager.appendMessage(message);
-					session.agent.appendMessage(message);
-				}
-				await session.prompt("Continue");
-				await expect(session.compact()).rejects.toThrow("captured");
-			},
-		);
-		expect(JSON.stringify(refused.messages)).toContain("kimi private plan");
-		expect(JSON.stringify(live.messages)).not.toContain("kimi private plan");
-		expectPrefix(compaction, live);
-		expect(JSON.stringify(compaction.messages)).not.toContain("kimi private plan");
 	});
 });

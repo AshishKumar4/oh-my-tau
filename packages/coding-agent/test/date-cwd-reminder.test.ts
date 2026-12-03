@@ -28,7 +28,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage as ai } from "./helpers/agent-session-setup";
+import { createAssistantMessage as ai, createAssistantMessage } from "./helpers/agent-session-setup";
 
 const D14 = "2026-08-14";
 const D15 = "2026-08-15";
@@ -51,8 +51,6 @@ const toolResult = (text: string, timestamp: number, toolCallId = "call-1"): Mes
 });
 const send = (injector: DateCwdReminderInjector, messages: Message[], date: string, systemPrompt = ["system"]) =>
 	injector.transform({ systemPrompt, messages }, date, "/work");
-const datesIn = (messages: Message[]) =>
-	messages.flatMap(message => JSON.stringify(message.content).match(/2026-08-1\d/) ?? []);
 
 /** Every request resends the bytes of the one before it as its prefix. */
 function expectAppendOnly(requests: string[][]): void {
@@ -382,12 +380,6 @@ describe("DateCwdReminderInjector", () => {
 			};
 			return { placements, journal, loads: () => loads };
 		};
-		/** A per-call status message a context hook rebuilds for every request with a fixed timestamp. */
-		const status = (perCall: boolean): Message => {
-			const message = user("STATUS", 0);
-			if (perCall) markPerCallContextMessage(message);
-			return message;
-		};
 
 		it("sends an earlier injector's turns with the reminders they were sent with", () => {
 			const { journal } = createJournal();
@@ -429,59 +421,125 @@ describe("DateCwdReminderInjector", () => {
 
 		it("moves an earlier injector's control off a per-call message, so today's reminder stays last and is placed once", () => {
 			const { placements, journal } = createJournal();
-			const result = toolResult("notes", 3);
-			const history = [user("task", 1), ai("calling a tool"), result];
-			// An injector from before per-call messages were excluded anchored the day-two control on the status.
+			const first: Message = { role: "user", content: "task", timestamp: 1 };
+			const call = createAssistantMessage("calling a tool");
+			const result: Message = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "notes" }],
+				isError: false,
+				timestamp: 3,
+			};
+			const history = [first, call, result];
+			// A context hook's status message, rebuilt for every request with a fixed timestamp.
+			const status = (): Message => ({ role: "user", content: "STATUS", timestamp: 0 });
+			// An injector from before per-call messages were excluded saw it as a sent turn and
+			// anchored the day-two control on it: the journal such a session carries.
 			const earlier = new DateCwdReminderInjector(journal);
-			send(earlier, [...history, status(false)], D14);
-			send(earlier, [...history, status(false)], D15);
+			earlier.transform({ systemPrompt: ["system"], messages: [...history, status()] }, "2026-08-14", "/work");
+			earlier.transform({ systemPrompt: ["system"], messages: [...history, status()] }, "2026-08-15", "/work");
 			expect(placements.at(-1)).toMatchObject({ turn: "user:0:", placement: "control" });
 
 			const resumed = new DateCwdReminderInjector(journal);
+			const reminderDates: string[][] = [];
 			const journalSizes: number[] = [];
 			for (let request = 0; request < 3; request++) {
-				expect(datesIn(send(resumed, [...history, status(true)], D16).messages)).toEqual([D14, D15, D16]);
+				const tail = status();
+				markPerCallContextMessage(tail, "added");
+				const out = resumed.transform(
+					{ systemPrompt: ["system"], messages: [...history, tail] },
+					"2026-08-16",
+					"/work",
+				);
+				reminderDates.push(
+					out.messages.flatMap(message => {
+						const match = JSON.stringify(message.content).match(/2026-08-1\d/);
+						return match ? [match[0]] : [];
+					}),
+				);
 				journalSizes.push(placements.length);
 			}
+
+			for (const dates of reminderDates) expect(dates).toEqual(["2026-08-14", "2026-08-15", "2026-08-16"]);
 			expect(new Set(journalSizes).size).toBe(1);
 
-			// Reopen after the conversation grew: the journaled move keeps day two right after the turn it moved to.
-			const later = [...history, ai("calling another tool"), toolResult("notes", 5, "call-2")];
+			// Reopen after the conversation grew: the move was journaled, so the day-two control stays
+			// right after the turn it was moved to instead of re-deriving from the new request shape.
+			const later: Message[] = [
+				...history,
+				createAssistantMessage("calling another tool"),
+				{ ...result, toolCallId: "call-2", timestamp: 5 },
+			];
 			const sizeBeforeReopen = placements.length;
 			const reopened = new DateCwdReminderInjector(journal);
 			for (let request = 0; request < 2; request++) {
-				const out = send(reopened, [...later, status(true)], D16);
-				expect(datesIn(out.messages)).toEqual([D14, D15, D16]);
-				const dayTwo = out.messages.findIndex(message => JSON.stringify(message.content).includes(D15));
-				expect(out.messages[dayTwo - 1]).toBe(result);
+				const tail = status();
+				markPerCallContextMessage(tail, "added");
+				const out = reopened.transform(
+					{ systemPrompt: ["system"], messages: [...later, tail] },
+					"2026-08-16",
+					"/work",
+				);
+				const dated = out.messages.flatMap((message, index) => {
+					const match = JSON.stringify(message.content).match(/2026-08-1\d/);
+					return match ? [{ date: match[0], index }] : [];
+				});
+				expect(dated.map(entry => entry.date)).toEqual(["2026-08-14", "2026-08-15", "2026-08-16"]);
+				// The day-two control follows the first tool result, before the later turns.
+				expect(out.messages[dated[1]!.index - 1]).toBe(result);
 			}
 			expect(placements.length).toBe(sizeBeforeReopen);
 		});
 
 		it("keeps a moved control ahead of a newer control already at its new turn when the session reopens", () => {
 			const { placements, journal } = createJournal();
-			const history = [user("task", 1), ai("calling a tool"), toolResult("notes", 3)];
+			const first: Message = { role: "user", content: "task", timestamp: 1 };
+			const result: Message = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "notes" }],
+				isError: false,
+				timestamp: 3,
+			};
+			const history = [first, createAssistantMessage("calling a tool"), result];
+			const status = (): Message => ({ role: "user", content: "STATUS", timestamp: 0 });
+			// An earlier injector anchored the day-two control on the hook's status message...
 			const earlier = new DateCwdReminderInjector(journal);
-			send(earlier, [...history, status(false)], D14);
-			send(earlier, [...history, status(false)], D15);
+			earlier.transform({ systemPrompt: ["system"], messages: [...history, status()] }, "2026-08-14", "/work");
+			earlier.transform({ systemPrompt: ["system"], messages: [...history, status()] }, "2026-08-15", "/work");
 			// ...and the day-three control already sits after the tool result.
 			journal.record({
 				conversation: "user:1:",
 				turn: "toolResult:3",
-				reminder: renderDateCwdReminder(D16, "/work"),
+				reminder: renderDateCwdReminder("2026-08-16", "/work"),
 				placement: "control",
 			});
-			const datesOf = (withStatus = true) =>
-				datesIn(
-					send(new DateCwdReminderInjector(journal), withStatus ? [...history, status(true)] : history, D16)
-						.messages,
+			const datesOf = (injector: DateCwdReminderInjector, withStatus = true) => {
+				const tail = status();
+				markPerCallContextMessage(tail, "added");
+				const out = injector.transform(
+					{ systemPrompt: ["system"], messages: withStatus ? [...history, tail] : history },
+					"2026-08-16",
+					"/work",
 				);
+				return out.messages.flatMap(message => {
+					const match = JSON.stringify(message.content).match(/2026-08-1\d/);
+					return match ? [match[0]] : [];
+				});
+			};
 			// The resume moves day two after the tool result, ahead of day three, and journals the move.
-			expect(datesOf()).toEqual([D14, D15, D16]);
+			expect(datesOf(new DateCwdReminderInjector(journal))).toEqual(["2026-08-14", "2026-08-15", "2026-08-16"]);
 			const sizeAfterMove = placements.length;
-			// A reopen replays the journal: day two keeps its place, with or without the old anchor.
-			expect(datesOf()).toEqual([D14, D15, D16]);
-			expect(datesOf(false)).toEqual([D14, D15, D16]);
+			// A reopen replays the journal, the move last: day two keeps its place, with or without the
+			// per-call message the old control was anchored on.
+			expect(datesOf(new DateCwdReminderInjector(journal))).toEqual(["2026-08-14", "2026-08-15", "2026-08-16"]);
+			expect(datesOf(new DateCwdReminderInjector(journal), false)).toEqual([
+				"2026-08-14",
+				"2026-08-15",
+				"2026-08-16",
+			]);
 			expect(placements.length).toBe(sizeAfterMove);
 		});
 
@@ -668,7 +726,7 @@ describe("DateCwdReminderInjector", () => {
 				const { placements, journal } = createJournal();
 				const task: Message = { role: "user", content: "task", attribution: "agent", timestamp: 1 };
 				const leading = user("per-call context", 2);
-				markPerCallContextMessage(leading);
+				markPerCallContextMessage(leading, "added");
 				const earlier = new DateCwdReminderInjector(journal);
 				const sent = send(earlier, [leading, task], D14);
 				// An IRC wake: the next request starts with the task itself.

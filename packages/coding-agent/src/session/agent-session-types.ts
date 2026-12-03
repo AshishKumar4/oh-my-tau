@@ -40,6 +40,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
+import type { EventBus } from "../utils/event-bus";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
@@ -55,6 +56,7 @@ import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
+import type { HarnessCacheStats } from "./prompt-cache-stats";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
@@ -279,6 +281,10 @@ export interface AgentSessionConfig {
 	getEvalPreludes?: () => readonly EvalPreludeDefinition[];
 	/** Tool bridge context used by user-initiated Python cells to project enabled eval preludes. */
 	evalToolSession?: ToolSession;
+	/** Session event bus; subagent lifecycle and progress frames on it feed the UI's running-subagents list. */
+	eventBus?: EventBus;
+	/** Separate bus for subagent frames when the host splits them from {@link eventBus}. */
+	subagentEventBus?: EventBus;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
@@ -298,12 +304,12 @@ export interface AgentSessionConfig {
 	memoryEnabled?: boolean;
 	/** Agent directory used when changing memory backends in a live session. */
 	memoryAgentDir?: string;
-	/** Recursion depth used to suppress live backend replacement in subagents. */
-	memoryTaskDepth?: number;
 	/** Creates built-in memory tools for the current backend. */
 	createMemoryTools?: () => Promise<AgentTool[]>;
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
+	/** Creates the Fusion `sidekick` tool for runtime setting changes; null when it cannot mount. */
+	createSidekickTool?: () => Promise<AgentTool | null>;
 	/** Model registry for API key resolution and model discovery. */
 	modelRegistry: ModelRegistry;
 	/**
@@ -382,6 +388,8 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** Loads the active model's harness capture before tools are presented; see `SessionToolsOptions`. */
+	loadHarnessPrompt?: () => Promise<void>;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
 	/** Tools mounted as bash commands, for `/tools` display. */
@@ -416,6 +424,10 @@ export interface AgentSessionConfig {
 	agentKind?: "main" | "sub";
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */
 	agentRegistry?: AgentRegistryApi;
+	/** Task recursion depth (0 = top-level). Default: 0. Gates Fusion leadership and live memory-backend replacement. */
+	taskDepth?: number;
+	/** The agent definition a subagent session runs under; undefined for the top-level session. */
+	agentDefinition?: AgentDefinition;
 	/** Provider-facing session ID override. */
 	providerSessionId?: string;
 	/** OAuth account pools enforced on the session's key lookups; the session lifts them on dispose. */
@@ -664,6 +676,7 @@ export interface SessionStats {
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
 	editRejections?: Record<string, number>;
+	promptCacheByHarness?: Record<string, HarnessCacheStats>;
 	contextUsage?: ContextUsage;
 }
 

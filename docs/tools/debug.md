@@ -158,7 +158,7 @@ Side-channel artifacts outside the model tool result:
 - `protocols`: fires a test desktop notification (unless suppressed), then mounts `ProtocolProbeComponent` with a sample image
 - `open-artifacts`: open the current session artifact directory if it exists
 - `transcript`: delegates to `ctx.handleDebugTranscriptCommand()`
-- `clear-cache`: show confirmation, then remove artifact directories older than 30 days with `clearArtifactCache()`
+- `clear-cache`: show confirmation, then remove tool-output artifacts of sessions unused for 30 days with `clearArtifactCache()`
 
 ## Modes / Variants
 
@@ -274,7 +274,7 @@ GDB example for an OpenOCD remote target:
    - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
    - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
    - Log source reads daily log files from the logs dir.
-   - Artifact-cache cleanup removes session artifact directories older than the cutoff.
+   - Artifact-cache cleanup removes tool-output artifacts (`{id}.{tool}.log`) of sessions unused past the cutoff.
    - `resolveRawSseDebugBuffer()` reuses an explicit `rawSseDebugBuffer` property on the owner when present, otherwise caches a buffer under a private `Symbol("debug.rawSseBuffer")` key (silently skipped when the owner is non-extensible).
 - Network
    - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.

@@ -465,7 +465,10 @@ describe("ExtensionRunner", () => {
 				),
 			});
 			const kept = { role: "user" as const, content: "kept", timestamp: 1 };
-			expect(await runner.emitContext([kept])).toEqual([kept]);
+			// The handler's copy of the history message carries its history position (provenance).
+			const delivered = await runner.emitContext([kept]);
+			expect(delivered).toHaveLength(1);
+			expect(delivered[0]).toMatchObject(kept);
 			expect(errors).toMatchObject([
 				{ event: "context", error: expect.stringContaining("1 message(s) without valid content") },
 			]);

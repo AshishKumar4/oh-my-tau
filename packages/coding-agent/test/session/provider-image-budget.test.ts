@@ -30,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "../helpers/settings-test-state";
+import { contextIdentity } from "@oh-my-pi/pi-ai/utils/block-symbols";
 
 const SPEC_BASE = {
 	reasoning: true,
@@ -244,12 +245,24 @@ async function anthropicRequestBody(model: Model<"anthropic-messages">, context:
 	return JSON.stringify(await promise);
 }
 
+/**
+ * How many of `total` images the count cap keeps: the oldest go in steps of a quarter of the
+ * cap, so a growing conversation rewrites its cached prompt once per step, not once per image.
+ */
+function keptUnderCap(total: number, limit: number): number {
+	const step = Math.max(1, Math.floor(limit / 4));
+	return total - Math.ceil((total - limit) / step) * step;
+}
+
 describe("provider context image budgets", () => {
 	it("drops the oldest images above the provider count cap, noting them beside preserved text", () => {
 		const context = ctx(seq(31, i => user([text(`text-${i}`), image(`image-${i}`)], i)));
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
-		expect(imageData(clamped)).toEqual(seq(10, i => `image-${i + 21}`));
-		expect(textData(clamped)).toEqual(seq(31, i => (i < 21 ? [`text-${i}`, omitted()] : [`text-${i}`])).flat());
+		const kept = keptUnderCap(31, 10);
+		expect(imageData(clamped)).toEqual(seq(kept, i => `image-${i + 31 - kept}`));
+		expect(textData(clamped)).toEqual(
+			seq(31, i => (i < 31 - kept ? [`text-${i}`, omitted()] : [`text-${i}`])).flat(),
+		);
 		expect(imageData(context)).toEqual(seq(31, i => `image-${i}`));
 
 		const underCap = ctx([user([text("ok"), ...seq(10, i => image(`image-${i}`))])]);
@@ -273,7 +286,10 @@ describe("provider context image budgets", () => {
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
 	] as const)("keeps the newest images up to the count %s allows", (_label, model, budget) => {
 		const context = ctx(seq(budget + 1, i => user([image(`image-${i}`)], i)));
-		expect(imageData(clampProviderContextImages(context, model))).toEqual(seq(budget, i => `image-${i + 1}`));
+		const kept = keptUnderCap(budget + 1, budget);
+		expect(imageData(clampProviderContextImages(context, model))).toEqual(
+			seq(kept, i => `image-${i + budget + 1 - kept}`),
+		);
 	});
 
 	it("drops the oldest images over DeepSeek's 40 MiB inline-image budget", () => {
@@ -303,10 +319,27 @@ describe("provider context image budgets", () => {
 	});
 
 	it("keeps image-only tool results meaningful when every image block is dropped", () => {
-		const context = ctx(seq(11, i => toolResult(i, [image(`image-${i}`)], { toolName: "read" })));
+		const context: Context = {
+			systemPrompt: [],
+			tools: [],
+			messages: Array.from({ length: 11 }, (_, index) => ({
+				role: "toolResult",
+				toolCallId: `call-${index}`,
+				toolName: "read",
+				content: [image(`image-${index}`)],
+				isError: false,
+				timestamp: index,
+			})),
+		};
+
 		const clamped = clampProviderContextImages(context, UMANS_MODEL);
-		expect(imageData(clamped)).toEqual(seq(10, i => `image-${i + 1}`));
-		expect(clamped.messages[0]?.content).toEqual([text(IMAGE_OMITTED)]);
+		const firstMessage = clamped.messages[0];
+
+		const kept = imageData(clamped);
+		expect(kept.length).toBeLessThanOrEqual(10);
+		expect(kept).toEqual(imageData(context).slice(-kept.length));
+		expect(firstMessage?.role).toBe("toolResult");
+		expect(firstMessage?.content).toEqual([text("[image omitted: provider image limit]")]);
 	});
 
 	it.each([
@@ -353,7 +386,8 @@ describe("provider context image budgets", () => {
 
 		const inputs = ctx([user([text("all of these"), ...seq(202, i => image(`input-${i}`))])]);
 		const clampedInputs = clampProviderContextImages(inputs, OPENAI_RESPONSES_MODEL);
-		expect(imageData(clampedInputs)).toEqual(seq(200, i => `input-${i + 2}`));
+		const kept = keptUnderCap(202, 200);
+		expect(imageData(clampedInputs)).toEqual(seq(kept, i => `input-${i + 202 - kept}`));
 	});
 
 	it("retains exactly the configured inline byte budget, then drops oldest images without mutating the context", () => {
@@ -371,7 +405,10 @@ describe("provider context image budgets", () => {
 
 		const overBudget = ctx([...context.messages, user([text("new"), image("AAAA")], 2)]);
 		const clamped = clampProviderContextImageBytes(overBudget, ANTHROPIC_MODEL);
-		expect(clamped.messages[0]).toEqual({ role: "user", content: [text("old"), text(omitted())], timestamp: 0 });
+		const oldTurn = clamped.messages[0];
+		expect(oldTurn).toMatchObject({ role: "user", content: [text("old"), text(omitted())], timestamp: 0 });
+		// The clamped turn stands for the one it was copied from.
+		expect(oldTurn && contextIdentity(oldTurn)).toBe(overBudget.messages[0]);
 		expect(clamped.messages[1]).toBe(overBudget.messages[1]);
 		expect(clamped.messages[2]).toBe(overBudget.messages[2]);
 		expect(imageData(clamped)).toEqual([HALF_ANTHROPIC_IMAGE_BUDGET, "AAAA"]);
@@ -384,9 +421,13 @@ describe("provider context image budgets", () => {
 		const context = ctx(shots(240, "A".repeat(534_000)));
 		const clamped = clampProviderContextImageBytes(context, ANTHROPIC_MODEL);
 		const keptImages = imageData(clamped);
-		expect(keptImages).toHaveLength(224);
-		expect(keptImages.reduce((size, data) => size + data.length, 0)).toBe(119_616_000);
-		expect(textData(clamped)).toEqual(seq(240, i => (i < 16 ? [`result-${i}`, omitted()] : [`result-${i}`])).flat());
+		// The oldest go in quarter-budget steps: at least the 16 the budget requires, never the newest.
+		const dropped = 240 - keptImages.length;
+		expect(dropped).toBeGreaterThanOrEqual(16);
+		expect(keptImages.reduce((size, data) => size + data.length, 0)).toBeLessThanOrEqual(120_000_000);
+		expect(textData(clamped)).toEqual(
+			seq(240, i => (i < dropped ? [`result-${i}`, omitted()] : [`result-${i}`])).flat(),
+		);
 		expect(imageData(context)).toHaveLength(240);
 
 		const decorated = decorateContextImages(context, () => "https://images.example/frame.png");
@@ -414,13 +455,14 @@ describe("provider context image budgets", () => {
 			...seq(12, i => user([text(`shot-${i}`), image(screenshot)], i + 1)),
 			user([text("next")], 13),
 		]);
-		// 114 MB of images fit the 120 MB image budget, but not beside 20 MB of text.
+		// 114 MB of images fit the 120 MB image budget, but not beside 20 MB of text: the room
+		// left (about 108 MB) is exceeded, and one quarter-room step (three images) goes.
 		const clamped = clampProviderContextImageBytes(context, ANTHROPIC_MODEL);
-		expect(imageData(clamped)).toHaveLength(11);
+		expect(imageData(clamped)).toHaveLength(9);
 		expect(clamped.messages[1]?.content).toEqual([text("shot-0"), text(omitted())]);
 		const body = await anthropicRequestBody(ANTHROPIC_MODEL, clamped);
 		expect(Buffer.byteLength(body)).toBeLessThan(ANTHROPIC_BODY_LIMIT);
-		expect(body.split(screenshot)).toHaveLength(12);
+		expect(body.split(screenshot)).toHaveLength(10);
 	});
 
 	const factoryShot = "A".repeat(600_000);
@@ -781,8 +823,9 @@ describe("provider context image budgets", () => {
 			seq(11, i => user([text(`ref-${i}`), { ...reference, url: `https://x.example/${i}.png` }], i)),
 		);
 		const countClamped = clampProviderContextImages(references, UMANS_MODEL);
-		expect(imageData(countClamped)).toHaveLength(10);
-		expect(textData(countClamped)).toEqual(["ref-0", omitted(), ...seq(10, i => `ref-${i + 1}`)]);
+		// Stepped: a quarter of the cap goes at once.
+		expect(imageData(countClamped)).toHaveLength(9);
+		expect(textData(countClamped)).toEqual(["ref-0", omitted(), "ref-1", omitted(), ...seq(9, i => `ref-${i + 2}`)]);
 	});
 
 	const half = image(HALF_ANTHROPIC_IMAGE_BUDGET);
@@ -853,6 +896,8 @@ describe("provider context image budgets", () => {
 		expect(imageData(capped).map(data => data[0])).toEqual(["C", "D"]);
 		const summary = capped.messages[0]?.content;
 		expect(Array.isArray(summary) && summary.map(block => block.type)).toEqual(["text", "text", "image", "text"]);
+		// The capped summary stands for the one it was copied from.
+		expect(capped.messages[0] && contextIdentity(capped.messages[0])).toBe(context.messages[0]);
 		expect(textData(capped)).toContainEqual(expect.stringContaining("2 archived image frames could not be included"));
 		expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
 	});

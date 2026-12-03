@@ -285,7 +285,8 @@ describe("AgentSession retry recovery", () => {
 		["socket drop with no same-model budget uses the chain", sonnetToGpt, [drop], 0, ["fallback"]],
 		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
 		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
-		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
+		// With no same-model budget a Codex steer refusal ends the turn: see the fork suite
+		// (agent-session-retry-recovery.fork.test.ts), which keeps it off the fallback chain.
 	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
 		const routes: Record<Route, string> = {
 			primary: `${models.primary.provider}/${models.primary.id}`,

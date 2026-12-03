@@ -72,7 +72,7 @@ describe.each([
 	it("falls back to LLM compaction on the active model instead of throwing", async () => {
 		const { session, model, snapcompactSpy, compactSpy, compactionEntry } = setup();
 
-		expect((await session.compact()).summary).toBe("llm summary");
+		expect((await session.compact())?.summary).toBe("llm summary");
 
 		expect(snapcompactSpy).not.toHaveBeenCalled();
 		const [, firstCandidate] = compactSpy.mock.calls[0]!;
@@ -84,6 +84,7 @@ describe.each([
 		const { session, snapcompactSpy, compactSpy } = setup(["remote", "snapcompact", "shake", "handoff"]);
 
 		const result = await session.compact(undefined, { internalGuidance: "distill the plan" });
+		if (!result) throw new Error("Expected a result");
 
 		expect(result.summary).toBe("llm summary");
 		expect(snapcompactSpy).not.toHaveBeenCalled();

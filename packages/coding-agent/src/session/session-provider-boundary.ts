@@ -6,6 +6,7 @@ import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOption
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
+import { effectiveHarnessProfile } from "../harness/effective-profile";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -30,6 +31,7 @@ import {
 	cfgProvidersOpenrouterVariant,
 	validateProviderMaxInFlightRequests,
 } from "./settings";
+import { applyImagePolicy } from "../utils/image-policy";
 
 type NormalizableContentBlock = AssistantMessage["content"][number] | TextContent | ImageContent;
 
@@ -189,7 +191,7 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Converts side-request messages through the session's secret boundary. With `withImageDescriptions`, each
+	 * Converts side-request messages through the session's image policy and secret boundary. With `withImageDescriptions`, each
 	 * image with a description {@link prepareImageDescriptions} made is replaced by it, before obfuscation so
 	 * secrets read off an image are redacted too.
 	 */
@@ -199,7 +201,8 @@ export class SessionProviderBoundary {
 		options?: { withImageDescriptions: boolean },
 	): Message[] {
 		const obfuscator = this.#host.obfuscator();
-		let converted = convertToLlm(messages, reader, obfuscator);
+		// Only the user's opt-out applies: the side request's own transport decides what its target accepts.
+		let converted = applyImagePolicy(convertToLlm(messages, reader, obfuscator), this.#host.settings);
 		const descriptions = this.#host.imageDescriptions;
 		if (options?.withImageDescriptions && descriptions) {
 			converted = converted.map(message => descriptions.withDescriptions(message));
@@ -255,6 +258,9 @@ export class SessionProviderBoundary {
 				toolCallReminder: cfgModelLoopGuardToolCallReminder.get(this.#host.settings),
 				...options.loopGuard,
 			},
+			...("harnessProfile" in options
+				? {}
+				: { harnessProfile: effectiveHarnessProfile(this.#host.settings, this.#host.model()) ?? null }),
 		};
 
 		if (sessionMetadata && !options.metadata) {

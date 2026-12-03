@@ -16,6 +16,8 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
+import { servedHarnessPrompt } from "../harness/capture";
+import { effectiveHarnessProfile } from "../harness/effective-profile";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
 
 import {
@@ -93,9 +95,9 @@ export function createSettingsAwareStreamFn(
 	base: StreamFn = streamSimple,
 	slowModeContext?: SettingsStreamSlowModeContext,
 ): StreamFn {
-	// One tokenizer per reading model and native-history replay state, so
-	// per-message counts are reused across requests: its prices (images,
-	// replayed thinking and reasoning) belong to that model and request state.
+	// One tokenizer per accounting policy (reading model and native-history
+	// replay state), so per-message counts are reused across requests and a
+	// model replaced under the same id gets its own.
 	const tokenizers = new Map<string, Tokenizer>();
 	return (model, context, streamOptions) => {
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
@@ -162,11 +164,27 @@ export function createSettingsAwareStreamFn(
 			openAIResponsesReplaysNativeHistory(model, streamOptions?.providerSessionState);
 		const tokenizerKey = `${model.provider}\0${model.api}\0${model.id}\0${nativeHistoryReplay}`;
 		let tokenizer = tokenizers.get(tokenizerKey);
-		if (!tokenizer) {
+		// A same-id replacement (a models.yml override, a registry refresh) can count history
+		// differently, such as a changed prefix binding; it needs its own tokenizer.
+		if (!tokenizer?.countsAlike(model, { nativeHistoryReplay })) {
 			tokenizer = new Tokenizer(model, { nativeHistoryReplay });
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
 		const maxTokens = fitOutputTokensToContextWindow(model, context, streamOptions?.maxTokens, tokenizer);
+		// Session effective harness profile: `auto` resolves the catalog
+		// profile (byte-identical to omitting the override), `native` sends
+		// `null` (providers run native), and a forced profile threads through
+		// to wire naming, head caching, replay, and the Codex request shape.
+		// Caller-supplied overrides win so tests and embeddings can pin the wire.
+		const harnessOverride =
+			streamOptions !== undefined && "harnessProfile" in streamOptions
+				? (streamOptions.harnessProfile ?? null)
+				: (effectiveHarnessProfile(settings, model) ?? null);
+		// The capture serving this profile's prompt and tools names the client
+		// release the wire claims (Claude Code's User-Agent and billing header).
+		// Native sessions serve no capture, so their wire keeps the pinned version.
+		const harnessClientVersion =
+			streamOptions?.harnessClientVersion ?? servedHarnessPrompt(model, harnessOverride)?.clientVersion;
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,
@@ -196,6 +214,8 @@ export function createSettingsAwareStreamFn(
 				: {}),
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
+			harnessProfile: harnessOverride,
+			...(harnessClientVersion !== undefined ? { harnessClientVersion } : {}),
 		};
 		return base(model, context, merged);
 	};

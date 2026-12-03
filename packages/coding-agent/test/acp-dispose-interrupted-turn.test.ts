@@ -11,8 +11,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { type Client, ClientSideConnection } from "@oh-my-pi/pi-utils/acp";
+import { waitFor } from "./helpers/t-coding-agen-34";
 
 const testClient: Client = {
 	requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
@@ -131,7 +133,10 @@ describe("AcpAgent.dispose under a running turn", () => {
 
 			const { session: second, mock } = open(reopened, [{ content: ["done after restore"], stopReason: "stop" }]);
 			try {
-				expect({ reason, restored: await second.restoreInterruptedTurn() }).toEqual({ reason, restored });
+				// The fork's recovery: `omp --restore` / `/recover` resume an interrupted turn from a notice.
+				expect({ reason, restored: (await restoreSession(second)).turn }).toEqual({ reason, restored });
+				// The resumed turn starts on its own, like `/recover`'s.
+				if (restored) await waitFor(() => mock.calls.length > 0);
 				await second.waitForIdle();
 				expect({ reason, calls: mock.calls.length }).toEqual({ reason, calls: restored ? 1 : 0 });
 			} finally {

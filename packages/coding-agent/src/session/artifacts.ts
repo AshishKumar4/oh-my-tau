@@ -10,6 +10,15 @@ import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh
 import { replaceFileAtomically } from "../utils/atomic-file";
 
 /**
+ * Whether `fileName` is a tool-output spill from before `local://` spills: `<id>.<toolType>.log`
+ * in the artifact directory. Disposable, unlike everything else there (subagent transcripts,
+ * their outputs and sidecars, plugin state).
+ */
+export function isLegacyToolOutputArtifact(fileName: string): boolean {
+	return /^\d+\..+\.log$/.test(fileName);
+}
+
+/**
  * Persist an artifact only when the filesystem confirms the complete payload is
  * readable, then swap it into place atomically.
  *

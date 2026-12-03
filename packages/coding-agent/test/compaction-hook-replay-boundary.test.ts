@@ -63,6 +63,7 @@ it("persists and returns the boundary a session_before_compact hook reports", as
 	});
 	try {
 		const result = await session.compact();
+		if (!result) throw new Error("Expected a result");
 		expect(boundary).toBeDefined();
 		expect(result.providerReplayThroughEntryId).toBe(boundary);
 		const entry = sessionManager.getBranch().findLast((c): c is CompactionEntry => c.type === "compaction");

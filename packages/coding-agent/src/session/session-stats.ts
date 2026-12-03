@@ -19,8 +19,9 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
+import { harnessLabel, PromptCacheRollup } from "./prompt-cache-stats";
 import { getLatestCompactionEntry } from "./session-context";
-import type { SessionEntry } from "./session-entries";
+import type { ModelUsageEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 /** Non-message accounting recorded with a provider prompt. */
@@ -30,11 +31,22 @@ interface NonMessageSnapshot {
 	toolSchemaTokens?: number;
 }
 
+/**
+ * The model a context figure is counted for when it is not the active one (a switch
+ * target): its tokenizer, and its own tool-schema policy for the non-message part.
+ */
+export interface ContextReader {
+	model: Model;
+	tokenizer: Tokenizer;
+}
+
 interface PendingContextSnapshot {
 	promptTokens: number;
 	nonMessageTokens: number;
 	toolSchemaTokens: number;
 	cutoffCount: number;
+	/** The model whose accounting `promptTokens` is in (`Tokenizer.countsUsageOf`). */
+	counter: Pick<AssistantMessage, "provider" | "model"> | undefined;
 	/**
 	 * Compaction epoch at rebase time. Distinguishes a genuinely fresh in-turn
 	 * anchor (same epoch) from a post-cutoff anchor that predates a mid-run
@@ -68,7 +80,7 @@ function isUsageWindowBoundary(entry: SessionEntry): boolean {
 }
 
 /** Model calls belonging to the same active transcript window as `agent.state.messages`. */
-function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
+function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (entry: ModelUsageEntry) => void): void {
 	const latestCompaction = getLatestCompactionEntry(branch);
 	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
 	let resetIndex = -1;
@@ -88,7 +100,7 @@ function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage:
 	}
 	for (let index = startIndex; index < branch.length; index++) {
 		const entry = branch[index];
-		if (entry.type === "model_usage") visit(entry.usage);
+		if (entry.type === "model_usage") visit(entry);
 	}
 }
 
@@ -174,7 +186,7 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), entry => addUsage(entry.usage));
 		return tokens;
 	}
 
@@ -199,7 +211,8 @@ export class SessionStatsTracker {
 		let hasCredits = false;
 		const routedModels: Record<string, number> = {};
 		const editRejections: Record<string, number> = {};
-		const addUsage = (usage: Usage): void => {
+		const promptCache = new PromptCacheRollup();
+		const addUsage = (usage: Usage, label?: string): void => {
 			totalInput += usage.input;
 			totalOutput += usage.output;
 			totalReasoning += usage.reasoningTokens ?? 0;
@@ -215,6 +228,7 @@ export class SessionStatsTracker {
 				committedCreditCost += credits.committedCost ?? 0;
 				committedAcuCost += credits.acuCost ?? 0;
 			}
+			if (label !== undefined) promptCache.add(label, usage);
 		};
 		for (const message of state.messages) {
 			if (message.role === "user") {
@@ -239,13 +253,16 @@ export class SessionStatsTracker {
 				// Persisted and imported transcripts can predate usage metadata despite the current message type.
 				const usage = message.usage;
 				if (!usage) continue;
-				addUsage(usage);
+				addUsage(usage, harnessLabel(message.provider, message.model));
 				if (message.upstreamModel !== undefined) {
 					routedModels[message.upstreamModel] = (routedModels[message.upstreamModel] ?? 0) + 1;
 				}
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), entry =>
+			addUsage(entry.usage, harnessLabel(entry.provider, entry.model)),
+		);
+		const promptCacheByHarness = promptCache.toRecord();
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionManager.getSessionId(),
@@ -275,6 +292,7 @@ export class SessionStatsTracker {
 				: undefined),
 			...(Object.keys(routedModels).length > 0 ? { routedModels } : undefined),
 			...(Object.keys(editRejections).length > 0 ? { editRejections } : undefined),
+			...(promptCacheByHarness !== undefined ? { promptCacheByHarness } : undefined),
 			contextUsage: this.getContextUsage(),
 		};
 	}
@@ -292,13 +310,19 @@ export class SessionStatsTracker {
 		let anchored = false;
 		const pendingTokens =
 			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
-		const pending = this.#pendingContextSnapshot;
+		// The in-flight estimate and the newest report stand only for the model whose accounting
+		// they are in (`Tokenizer.countsUsageOf`).
+		const snapshot = this.#pendingContextSnapshot;
+		const pending =
+			snapshot && (snapshot.counter === undefined || tokenizer.countsUsageOf(snapshot.counter))
+				? snapshot
+				: undefined;
 
 		let anchorEntry: SessionMessageEntry | undefined;
 		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
 			const entry = branchEntries[index];
 			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			anchorEntry = entry;
+			if (tokenizer.countsUsageOf(entry.message)) anchorEntry = entry;
 			break;
 		}
 
@@ -346,7 +370,7 @@ export class SessionStatsTracker {
 		}
 
 		if (!anchored && !pending && branchEntries.length === 0) {
-			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
+			const liveAnchor = findTranscriptUsageAnchor(activeMessages, tokenizer);
 			if (liveAnchor) {
 				usedTokens = this.#anchoredUsedTokens(
 					correctedPromptTokens(liveAnchor.message),
@@ -366,21 +390,36 @@ export class SessionStatsTracker {
 		return { usedTokens, anchored };
 	}
 
-	/** Returns the current provider-context token breakdown. */
+	/**
+	 * Returns the provider-context token breakdown for the active model, or for `reader`
+	 * (a switch target) in its own accounting.
+	 */
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
+		reader?: ContextReader;
 	}): ContextUsageBreakdown | undefined {
 		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
 		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
-		const tokenizer = this.#tokenizer;
-		const revision = this.#host.session.settings?.revision;
+		const session = this.#host.session;
+		const reader = options?.reader;
+		const tokenizer = reader?.tokenizer ?? this.#tokenizer;
+		const revision = session.settings?.revision;
+		// The reader's own tool-schema policy decides which schemas its prompt carries.
+		const source: NonMessageTokenSource = reader
+			? {
+					model: reader.model,
+					systemPrompt: session.systemPrompt,
+					agent: session.agent,
+					systemPromptSources: session.systemPromptSources,
+				}
+			: session;
 		const { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens, systemPromptTokens } =
-			computeNonMessageBreakdown(this.#host.session, tokenizer, revision);
+			computeNonMessageBreakdown(source, tokenizer, revision);
 		const categoryNonMessageTokens =
 			skillsTokens + instructionFilesTokens + toolsTokens + systemContextTokens + systemPromptTokens;
 		const current = {
-			nonMessageTokens: computeNonMessageTokens(this.#host.session, tokenizer, revision),
+			nonMessageTokens: computeNonMessageTokens(source, tokenizer, revision),
 			toolSchemaTokens: toolsTokens,
 		};
 		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
@@ -397,8 +436,17 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/** Returns current context tokens, capacity, and percentage. */
-	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
+	/** Returns current context tokens, capacity, and percentage; see {@link getContextBreakdown} for `reader`. */
+	getContextUsage(options?: { contextWindow?: number; reader?: ContextReader }): ContextUsage | undefined {
+		if (options?.reader) {
+			const breakdown = this.getContextBreakdown(options);
+			if (!breakdown) return undefined;
+			return {
+				tokens: breakdown.usedTokens,
+				contextWindow: breakdown.contextWindow,
+				percent: breakdown.contextWindow > 0 ? (breakdown.usedTokens / breakdown.contextWindow) * 100 : 0,
+			};
+		}
 		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
 		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
 		const tokenizer = this.#tokenizer;
@@ -480,10 +528,18 @@ export class SessionStatsTracker {
 		}
 	}
 
-	/** Sets or clears the in-flight context snapshot. */
-	setPendingSnapshot(snapshot: Omit<PendingContextSnapshot, "epoch" | "toolSchemaTokens"> | undefined): void {
+	/** Sets or clears the in-flight context snapshot, counted in the active model's accounting. */
+	setPendingSnapshot(
+		snapshot: Omit<PendingContextSnapshot, "epoch" | "toolSchemaTokens" | "counter"> | undefined,
+	): void {
+		const model = this.#host.model();
 		this.#pendingContextSnapshot = snapshot
-			? { ...snapshot, toolSchemaTokens: this.#currentToolSchemaTokens(), epoch: this.#compactionEpoch }
+			? {
+					...snapshot,
+					toolSchemaTokens: this.#currentToolSchemaTokens(),
+					epoch: this.#compactionEpoch,
+					counter: model && { provider: model.provider, model: model.id },
+				}
 			: undefined;
 		this.#contextUsageRevision++;
 	}

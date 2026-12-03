@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import type { ModelSelection, ModelSelectionResult } from "@oh-my-pi/pi-coding-agent/session/model-switch";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -291,6 +292,12 @@ class FakeAgentSession {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
 		this.model = model;
 		if (changing) this.emit({ type: "model_changed" });
+	}
+
+	/** The session's one switch: a fake context never needs a compaction first. */
+	async selectModel(selection: ModelSelection): Promise<ModelSelectionResult> {
+		if (selection.kind === "model") await this.setModel(selection.model);
+		return { switched: true };
 	}
 
 	async retry(): Promise<boolean> {

@@ -14,6 +14,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SafeString, withRenderedEnvelope } from "@oh-my-pi/pi-coding-agent/harness/content";
 import type { DaemonCompletionEvent } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -394,11 +395,33 @@ describe("AgentSession owner-routed async delivery", () => {
 	});
 
 	it("delivers a background task's whole inline report without cutting it again", async () => {
-		const { mock, manager } = await startSession({ agentId: "Lead" });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "Lead",
+			asyncJobManager: manager,
+		});
+
 		// The largest report the envelope inlines whole, ending in a finding the
 		// parent must see: async delivery must not cut the envelope a second time.
 		const ending = "FINAL FINDING: the cache key omits the locale.";
 		const output = "finding detail ".repeat(1000).slice(0, INLINE_OUTPUT_CHARS - ending.length) + ending;
+		expect(output.length).toBe(INLINE_OUTPUT_CHARS);
 		const envelope = formatTaskResultSummary(
 			{
 				index: 0,
@@ -418,11 +441,26 @@ describe("AgentSession owner-routed async delivery", () => {
 			},
 			{ totalDurationMs: 1000 },
 		);
-		manager.register("task", "review", async () => envelope, { id: "Reviewer", ownerId: "Lead" });
+		expect(envelope).toContain("<output>");
+		// The task job hands over its envelope as rendered, the way `task` does.
+		manager.register(
+			"task",
+			"review",
+			async () => withRenderedEnvelope({ text: envelope }, new SafeString(envelope)),
+			{
+				id: "Reviewer",
+				ownerId: "Lead",
+			},
+		);
 		await settleOwnedJobs(manager);
 
 		const delivered = mock.calls
-			.flatMap(call => call.context.messages.map(message => textOf(message.content)))
+			.flatMap(call => call.context.messages)
+			.map(message =>
+				typeof message.content === "string"
+					? message.content
+					: message.content.map(block => (block.type === "text" ? block.text : "")).join("\n"),
+			)
 			.find(text => text.includes("<task-result"));
 		expect(delivered).toContain(`${ending}\n</output>`);
 		expect(delivered).toContain("</task-result>");
