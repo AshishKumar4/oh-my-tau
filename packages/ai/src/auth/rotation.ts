@@ -261,9 +261,14 @@ export class RateLimits implements LimitsApi {
 		// A pooled credential rotates only within the pools; a static key is never a
 		// sibling of one, since selection serves it only after both pools are spent.
 		const pooled = failed === undefined || isPoolCredential(provider, failed);
-		// Entitlement counts only the accounts this session may use, as selection counts them.
+		// Entitlement counts only the accounts selection would: unheld for this model, and ones this
+		// session may use. A held listed account must not narrow the siblings to none.
 		const entitled = oauthEntitlementFilter(
-			credentials.filter(credential => this.#deps.affinity.allows(provider, sessionId, credential)),
+			credentials.filter(
+				(credential, index) =>
+					!this.#deps.blocks.isHeld(provider, index, modelId) &&
+					this.#deps.affinity.allows(provider, sessionId, credential),
+			),
 			accountIds,
 		);
 		const eligible = (credential: AuthCredential): boolean =>
