@@ -144,10 +144,10 @@ describe("EvalTool auto-background", () => {
 		expect(result.details?.async).toMatchObject({ state: "running", type: "eval" });
 		const text = textOf(result);
 		expect(text).toContain("[backgrounded as ");
-		// No `timeout` given, backgrounded after its foreground wait: the deadline is eval's 30 s
-		// default active-runtime window, not time left or a kill that already happened (#21227).
-		expect(text).toContain("deadline 30s total");
-		expect(text).not.toContain("killed at 30s total");
+		// No `timeout` given: a cell that may background gets no default deadline that would
+		// survive the promotion, so the notice says so rather than naming a kill time.
+		expect(text).toContain("no deadline");
+		expect(text).not.toContain("killed at");
 		// The snapshot keeps the running cell (with its streamed tail) for the transcript.
 		expect(result.details?.cells?.[0]?.status).toBe("running");
 

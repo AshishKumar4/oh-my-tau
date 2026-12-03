@@ -287,15 +287,24 @@ export function canMergeBracePair(headLine: string, tailLine: string): boolean {
 	return BRACE_TAIL_TRAILING_RE.test(tail.slice(closer.length));
 }
 
+/** How plain line numbers prefix a row: `N|text`, or Claude Code's `cat -n` layout. */
+export type LineNumbering = "pipe" | "cat";
+
+/** `text` as row `line` under `numbering`. */
+export function numberedLine(line: number | string, text: string, numbering: LineNumbering): string {
+	return numbering === "cat" ? `${String(line).padStart(6)}\t${text}` : `${line}|${text}`;
+}
+
 /** Format one summary line with the selected line-prefix mode. */
 export function formatSingleLine(
 	line: number,
 	text: string,
 	shouldAddHashLines: boolean,
 	shouldAddLineNumbers: boolean,
+	numbering: LineNumbering = "pipe",
 ): string {
 	if (shouldAddHashLines) return formatNumberedLine(line, text);
-	if (shouldAddLineNumbers) return `${line}|${text}`;
+	if (shouldAddLineNumbers) return numberedLine(line, text, numbering);
 	return text;
 }
 
@@ -307,20 +316,21 @@ export function formatMergedBraceLine(
 	tailText: string,
 	shouldAddHashLines: boolean,
 	shouldAddLineNumbers: boolean,
+	numbering: LineNumbering = "pipe",
 ): { model: string; display: string } {
 	const merged = `${headText.trimEnd()} … ${tailText.trim()}`;
 	if (shouldAddHashLines) {
 		return { model: `${startLine}-${endLine}:${merged}`, display: merged };
 	}
 	if (shouldAddLineNumbers) {
-		return { model: `${startLine}-${endLine}|${merged}`, display: merged };
+		return { model: numberedLine(`${startLine}-${endLine}`, merged, numbering), display: merged };
 	}
 	return { model: merged, display: merged };
 }
 
 /** Format a structural summary using the supplied file-display preferences. */
 export function formatReadSummary(
-	displayMode: { hashLines: boolean; lineNumbers: boolean },
+	displayMode: { hashLines: boolean; lineNumbers: boolean; numbering?: LineNumbering },
 	summary: SummaryResult,
 ): {
 	text: string;
@@ -403,6 +413,7 @@ export function formatReadSummary(
 				unit.tailText,
 				shouldAddHashLines,
 				shouldAddLineNumbers,
+				displayMode.numbering,
 			);
 			modelParts.push(formatted.model);
 			displayParts.push(formatted.display);
@@ -413,7 +424,9 @@ export function formatReadSummary(
 			elidedLines += Math.max(0, unit.endLine - unit.startLine - 1);
 			continue;
 		}
-		modelParts.push(formatSingleLine(unit.line, unit.text, shouldAddHashLines, shouldAddLineNumbers));
+		modelParts.push(
+			formatSingleLine(unit.line, unit.text, shouldAddHashLines, shouldAddLineNumbers, displayMode.numbering),
+		);
 		displayParts.push(unit.text);
 	}
 

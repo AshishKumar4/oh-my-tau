@@ -35,6 +35,8 @@ import { getEditStore, recordFullySeenRows } from "../edit/store";
 import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
+import claudeCodeReadDescription from "../prompts/tools/harness/claude-code-read.md" with { type: "text" };
+import geminiCliReadFile from "../prompts/tools/harness/gemini-cli-read-file.md" with { type: "text" };
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -55,7 +57,7 @@ import {
 	warmBlockContext,
 } from "../utils/block-context";
 import { isCpuProfilePath, renderCpuProfile } from "../utils/cpuprofile";
-import { resolveFileDisplayMode } from "../utils/file-display-mode";
+import { type FileDisplayMode, resolveFileDisplayMode } from "../utils/file-display-mode";
 import {
 	loadHeifImageInput,
 	loadImageInput,
@@ -109,6 +111,8 @@ import {
 	buildInMemoryTextResult,
 	contiguousLineNumbers,
 	countTextLines,
+	formatBeyondEndHint,
+	formatContinueHint,
 	formatLineEntriesWithMode,
 	formatReadHashlineHeader,
 	formatSummaryElisionFooter,
@@ -126,7 +130,11 @@ import {
 	READ_CHUNK_SIZE,
 	readHashlineHeaderContext,
 	toReadTruncationStats,
+	type VendorRead,
+	vendorOffset,
+	vendorRead,
 } from "./read-format";
+import { type HarnessBridges, harnessDescription, harnessParameters, harnessParams } from "../harness/bridge";
 import {
 	findSuffixMatchCached,
 	isNotFoundError,
@@ -331,11 +339,17 @@ function omittedRequestedLine(
 function formatOmittedRequestedLineNotice(
 	line: NonNullable<ReadLineWindow["byteLimitLine"]>,
 	maxBytes: number,
-	rawTarget: string,
+	selectorBase: string,
+	read: VendorRead | undefined,
 ): string {
-	return `[Line ${line.index + 1} is ${formatBytes(
+	const lineNumber = line.index + 1;
+	// A vendor read has no raw selector; a one-line window reads the line without context.
+	const target = read
+		? `offset=${vendorOffset(read, lineNumber)} limit=1`
+		: `${selectorBase}:raw:${lineNumber}-${lineNumber}`;
+	return `[Line ${lineNumber} is ${formatBytes(
 		line.byteLength,
-	)} and could not fit after preceding context in the ${formatBytes(maxBytes)} read budget. Use ${rawTarget} to read that line without context (byte-capped if it exceeds the budget), or widen the requested range to increase the budget.]`;
+	)} and could not fit after preceding context in the ${formatBytes(maxBytes)} read budget. Use ${target} to read that line without context (byte-capped if it exceeds the budget), or widen the requested range to increase the budget.]`;
 }
 
 /**
@@ -916,8 +930,17 @@ interface FilesystemReadOptions {
  * Workflow hint for a large located file: page it through its URL, search/copy its backing
  * file. `rawBlocked` explains a refused whole-file `:raw` read.
  */
-function formatLocatedFileNotice(url: string, backingPath: string, size: number, rawBlocked: boolean): string {
-	const workflows = `Use ${url}:raw:1-3000 for bounded verbatim chunks, ${url}:1-3000 for numbered exploration, and the backing file path for search/copy workflows`;
+function formatLocatedFileNotice(
+	url: string,
+	backingPath: string,
+	size: number,
+	rawBlocked: boolean,
+	read: VendorRead | undefined,
+): string {
+	// A vendor read pages by `offset`/`limit`; it has no inline selectors to name.
+	const workflows = read
+		? `Use offset/limit windows (e.g. offset=${vendorOffset(read, 1)} limit=3000) for numbered exploration, and the backing file path for search/copy workflows`
+		: `Use ${url}:raw:1-3000 for bounded verbatim chunks, ${url}:1-3000 for numbered exploration, and the backing file path for search/copy workflows`;
 	return rawBlocked
 		? `Unbounded raw read blocked for ${url} (${formatBytes(size)}). Reading the whole file verbatim can exhaust memory. ${workflows}: ${shortenPath(backingPath)}`
 		: `Backing file: ${shortenPath(backingPath)} (${formatBytes(size)}). ${workflows}.`;
@@ -959,6 +982,45 @@ const readSchema = type({
 });
 
 export type ReadToolInput = typeof readSchema.infer;
+
+const claudeCodeReadSchema = type({
+	file_path: type("string").describe("absolute path to the file to read"),
+	"offset?": type("number").describe("line number to start reading from"),
+	"limit?": type("number").describe("number of lines to read"),
+});
+
+// Gemini CLI's own `read_file` shape, the schema while no capture is served.
+const geminiCliReadSchema = type({
+	file_path: type("string").describe("The path to the file to read"),
+	"offset?": type("number").describe("0-based line to start reading from; requires limit"),
+	"limit?": type("number").describe("Maximum number of lines to read"),
+});
+
+type ReadInputSchema = typeof readSchema | typeof claudeCodeReadSchema | typeof geminiCliReadSchema;
+
+/** omp's line-window selector for a 1-based `start` line and a line `limit`. */
+function lineWindowSelector(start: number | undefined, limit: number | undefined): string {
+	if (start === undefined && limit === undefined) return "";
+	const first = Math.max(1, Math.trunc(start ?? 1));
+	return limit === undefined ? `:${first}-` : `:${first}+${Math.max(1, Math.trunc(limit))}`;
+}
+
+const READ_BRIDGES: HarnessBridges<ReadToolInput, typeof claudeCodeReadSchema | typeof geminiCliReadSchema> = {
+	"claude-code": {
+		parameters: claudeCodeReadSchema,
+		toParams: (args: typeof claudeCodeReadSchema.infer) => ({
+			path: `${args.file_path}${lineWindowSelector(args.offset, args.limit)}`,
+		}),
+	},
+	// Gemini CLI counts `offset` from 0.
+	"gemini-cli": {
+		parameters: geminiCliReadSchema,
+		description: geminiCliReadFile,
+		toParams: (args: typeof geminiCliReadSchema.infer) => ({
+			path: `${args.file_path}${lineWindowSelector(args.offset === undefined ? undefined : args.offset + 1, args.limit)}`,
+		}),
+	},
+};
 
 type ReadParams = ReadToolInput;
 
@@ -1120,6 +1182,19 @@ const REPEAT_READ_HINT_THRESHOLD = 3;
 const REPEAT_READ_TRACKER_CAP = 64;
 
 /**
+ * Put an internal resource's warnings ahead of its content, each in its own
+ * text block, so the content block stays exactly what the resource resolved to.
+ */
+function withResourceWarnings(
+	result: AgentToolResult<ReadToolDetails>,
+	warnings: readonly string[] | undefined,
+): AgentToolResult<ReadToolDetails> {
+	if (!warnings?.length) return result;
+	const blocks: TextContent[] = warnings.map(text => ({ type: "text", text }));
+	return { ...result, content: [...blocks, ...result.content] };
+}
+
+/**
  * Append a loop-breaking hint when the same read selector returns
  * byte-identical output repeatedly. Weak models re-issue an unchanged read
  * dozens of times (observed: 29 bare re-reads of one file, ~645k tokens);
@@ -1163,8 +1238,16 @@ function repeatReadNotice(
 	}
 	entry.count++;
 	if (entry.count < REPEAT_READ_HINT_THRESHOLD) return;
-	const next = acceptsLineSelector(path) ? "use a narrower selector (path:A-B), or proceed" : "proceed";
-	return `[You have received this identical output ${entry.count} times. Re-reading '${path}' will not change it — ${next} with the edit.]`;
+	// Under a vendor read the tracked path carries the bridged selector,
+	// syntax that schema cannot express, so the hint names the parameters instead.
+	const byOffset = vendorRead(session) !== undefined;
+	const next = byOffset
+		? "use a narrower `offset`/`limit` range, or proceed"
+		: acceptsLineSelector(path)
+			? "use a narrower selector (path:A-B), or proceed"
+			: "proceed";
+	const target = byOffset ? "it" : `'${path}'`;
+	return `[You have received this identical output ${entry.count} times. Re-reading ${target} will not change it — ${next} with the edit.]`;
 }
 
 /**
@@ -1196,12 +1279,12 @@ function isSingleWebUrl(readPath: string): boolean {
  * Reads files with support for images, converted documents (via markit), and text.
  * Directories return a formatted listing with modification times.
  */
-export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, FileTouchingTool {
+export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails>, FileTouchingTool {
 	readonly name = "read";
 	readonly readsSkillUris = true;
 	readonly approval = (args: unknown): ToolTier => {
-		let readPath = "";
-		if (args && typeof args === "object" && "path" in args) readPath = String(args.path ?? "");
+		const rawPath = harnessParams(this.session, READ_BRIDGES, args).path;
+		let readPath = typeof rawPath === "string" ? rawPath : "";
 		const urlTier = InternalUrlRouter.instance().readTier(readPath);
 		if (urlTier !== "read") return urlTier;
 		readPath = splitImageQuestionTarget(readPath).path;
@@ -1220,7 +1303,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * its remembered grant is what silences the prompt.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
+		const bridgedPath = harnessParams(this.session, READ_BRIDGES, args).path;
+		const rawPath = typeof bridgedPath === "string" ? bridgedPath : "";
 		if (rawPath.length === 0) return undefined;
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
 		const router = InternalUrlRouter.instance();
@@ -1256,6 +1340,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	readonly loadMode = "essential";
 	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
 	get description(): string {
+		const bridged = harnessDescription(this.session, READ_BRIDGES);
+		if (bridged !== undefined) return bridged;
+		// With no vendor declaration to serve, Claude Code's `Read` still describes
+		// its own fields rather than omp's inline selectors.
+		if (this.parameters === claudeCodeReadSchema) return prompt.render(claudeCodeReadDescription);
 		const displayMode = resolveFileDisplayMode(this.session);
 		return prompt.render(readDescription, {
 			IS_HL_MODE: displayMode.hashLines,
@@ -1277,7 +1366,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.join("\n"),
 		};
 	}
-	readonly parameters = readSchema;
+	get parameters(): ReadInputSchema {
+		return harnessParameters(this.session, READ_BRIDGES, readSchema);
+	}
 	readonly strict = true;
 
 	constructor(
@@ -1572,9 +1663,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			];
 			// Under `images.questionRouting: active` a text-only active model cannot answer `?q=` either.
 			if (cfgImagesQuestionRouting.get(this.session.settings) !== "active") {
+				const imageReader = vendorRead(this.session);
 				metadataLines.push(
 					"",
-					`To analyze the image, read \`${imageQuestionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,
+					imageReader
+						? `To analyze the image, call ${imageReader.tool} with \`file_path\` set to \`${imageQuestionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`
+						: `To analyze the image, read \`${imageQuestionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,
 				);
 			}
 			return { content: [{ type: "text", text: metadataLines.join("\n") }], details: {}, sourcePath: absolutePath };
@@ -1655,7 +1749,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		fileSize: number,
 		buffered: BufferedFileText | undefined,
 		parsed: ParsedSelector,
-		displayMode: { hashLines: boolean; lineNumbers: boolean },
+		displayMode: FileDisplayMode,
 		suffixResolution: { from: string; to: string } | undefined,
 		/** Target the in-body continuation hints name (a located read's URL, else empty). */
 		selectorBase: string,
@@ -1811,7 +1905,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 				if (!fullLines || rawSelector) {
 					const blockText = displayLines.join("\n") + (rawSelector && endsTerminated ? "\n" : "");
-					blocks.push(formatTextWithMode(blockText, range.startLine, shouldAddHashLines, shouldAddLineNumbers));
+					blocks.push(
+						formatTextWithMode(
+							blockText,
+							range.startLine,
+							shouldAddHashLines,
+							shouldAddLineNumbers,
+							displayMode.numbering,
+						),
+					);
 				}
 			}
 			if (budgetSpent) break;
@@ -1834,7 +1936,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				startLine: firstLine?.kind === "line" ? firstLine.lineNumber : (visibleSpans[0]?.startLine ?? 1),
 				lineNumbers: entries.map(entry => (entry.kind === "line" ? entry.lineNumber : null)),
 			};
-			outputText = formatLineEntriesWithMode(entries, shouldAddHashLines, shouldAddLineNumbers);
+			outputText = formatLineEntriesWithMode(
+				entries,
+				shouldAddHashLines,
+				shouldAddLineNumbers,
+				displayMode.numbering,
+			);
 		} else {
 			// Raw blocks carry their own terminators, so they concatenate to the selected bytes.
 			outputText = blocks.join(rawSelector ? "" : "\n\n…\n\n");
@@ -1868,11 +1975,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 	async execute(
 		toolCallId: string,
-		params: ReadParams,
+		input: ReadParams | typeof claudeCodeReadSchema.infer | typeof geminiCliReadSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		const params: ReadParams = harnessParams(this.session, READ_BRIDGES, input);
 		// Beside an earlier call that may change files (a `bash` before this read in the same message), wait for it
 		// so the read returns the file as it left it. The model sees the batch's results only after every call ends,
 		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.
@@ -1905,6 +2013,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				);
 		const displayTarget = InternalUrlRouter.instance().locateSync(params.path);
 		if (displayTarget && result.details) result.details.displayTarget = displayTarget;
+		// The truncation notice renders from this meta once execute returns; a vendor read continues by
+		// its `offset` parameter, not an inline selector, so the offset is restated in that parameter's count.
+		const truncation = result.details?.meta?.truncation;
+		const pagingRead = vendorRead(this.session);
+		if (truncation?.nextOffset !== undefined && pagingRead) {
+			truncation.nextOffsetParam = "offset";
+			truncation.nextOffset = vendorOffset(pagingRead, truncation.nextOffset);
+		}
 		appendRepeatReadHint(this.session, params.path, result);
 		return result;
 	}
@@ -2411,7 +2527,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			fileSize > MAX_URL_RAW_INLINE_BYTES
 		) {
 			return toolResult<ReadToolDetails>({ resolvedPath: absolutePath })
-				.text(formatLocatedFileNotice(located.url, absolutePath, fileSize, true))
+				.text(formatLocatedFileNotice(located.url, absolutePath, fileSize, true, vendorRead(this.session)))
 				.done();
 		}
 
@@ -2608,7 +2724,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })
 					.text(
 						prependSuffixResolutionNotice(
-							`[Cannot read binary file '${resolvedDisplayPath}' (${formatBytes(fileSize)}); not valid UTF-8 text. Use ':raw' to read bytes verbatim.]`,
+							vendorRead(this.session)
+								? `[Cannot read binary file '${resolvedDisplayPath}' (${formatBytes(fileSize)}); not valid UTF-8 text.]`
+								: `[Cannot read binary file '${resolvedDisplayPath}' (${formatBytes(fileSize)}); not valid UTF-8 text. Use ':raw' to read bytes verbatim.]`,
 							suffixResolution,
 						),
 					)
@@ -2644,6 +2762,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						resolvedDisplayPath,
 						renderedSummary.elidedRanges,
 						renderedSummary.elidedLines,
+						vendorRead(this.session),
 					);
 					const summaryDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
 					const summaryHashContext = displayMode.hashLines
@@ -2737,8 +2856,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// return line 31 and nothing else.
 					const rawSelector = isRawSelector(sel);
 					const requestedStart = offset ? Math.max(0, offset - 1) : 0;
-					const expandStart = !rawSelector && offset !== undefined && offset > 1;
-					const expandEnd = !rawSelector && limit !== undefined;
+					// Context padding is omp's convention; a vendor read returns
+					// exactly the window the vendor's own read tool would.
+					const padRange =
+						!rawSelector && displayMode.numbering === "pipe" && vendorRead(this.session) === undefined;
+					const expandStart = padRange && offset !== undefined && offset > 1;
+					const expandEnd = padRange && limit !== undefined;
 					let leadingContext = expandStart ? Math.min(requestedStart, RANGE_LEADING_CONTEXT_LINES) : 0;
 					const trailingContext = expandEnd ? RANGE_TRAILING_CONTEXT_LINES : 0;
 					let startLine = requestedStart - leadingContext;
@@ -2857,7 +2980,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						const suggestion =
 							totalFileLines === 0
 								? "The file is empty."
-								: `Use ${selectorBase}:1- to read from the start, or ${selectorBase}:${totalFileLines} to read the last line.`;
+								: formatBeyondEndHint(this.session, selectorBase, totalFileLines);
 						const boundsDetails: ReadToolDetails = {
 							resolvedPath: absolutePath,
 							suffixResolution,
@@ -2986,7 +3109,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							startLine: startNum,
 							lineNumbers: Array.from({ length: lineCount }, (_, i) => startNum + i),
 						};
-						const formatted = formatTextWithMode(text, startNum, shouldAddHashLines, shouldAddLineNumbers);
+						const formatted = formatTextWithMode(
+							text,
+							startNum,
+							shouldAddHashLines,
+							shouldAddLineNumbers,
+							displayMode.numbering,
+						);
 						if (!hashContext || emittedHashlineHeader) return formatted;
 						emittedHashlineHeader = true;
 						return prependHashlineHeader(formatted, hashContext);
@@ -3005,7 +3134,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							startLine: firstLine?.kind === "line" ? firstLine.lineNumber : startLineDisplay,
 							lineNumbers: entries.map(entry => (entry.kind === "line" ? entry.lineNumber : null)),
 						};
-						const formatted = formatLineEntriesWithMode(entries, shouldAddHashLines, shouldAddLineNumbers);
+						const formatted = formatLineEntriesWithMode(
+							entries,
+							shouldAddHashLines,
+							shouldAddLineNumbers,
+							displayMode.numbering,
+						);
 						if (!hashContext || emittedHashlineHeader) return formatted;
 						emittedHashlineHeader = true;
 						return prependHashlineHeader(formatted, hashContext);
@@ -3053,27 +3187,27 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						const nextOffset = startLine + userLimitedLines + 1;
 						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
 						if (omittedSelectedLine) {
-							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
 								omittedSelectedLine,
 								maxBytesForRead,
-								`${selectorBase}:raw:${lineNumber}-${lineNumber}`,
+								selectorBase,
+								vendorRead(this.session),
 							)}`;
 						} else if (!rawSelector || limit === undefined || userLimitedLines < limit) {
 							outputText += `\n\n[More lines in file (${formatBytes(
 								fileSize,
-							)} total; not scanned to EOF). Use ${selectorBase}:${nextOffset}- to continue]`;
+							)} total; not scanned to EOF). ${formatContinueHint(this.session, selectorBase, nextOffset)}]`;
 						}
 						details = {};
 						sourcePath = absolutePath;
 					} else if (truncation?.truncated) {
 						outputText = formatBracketAwareText() ?? formatText(truncation.content, startLineDisplay);
 						if (omittedSelectedLine) {
-							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
 								omittedSelectedLine,
 								maxBytesForRead,
-								`${selectorBase}:raw:${lineNumber}-${lineNumber}`,
+								selectorBase,
+								vendorRead(this.session),
 							)}`;
 						}
 						details = { truncation: toReadTruncationStats(truncation) };
@@ -3094,7 +3228,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
 						outputText += `\n\n[${
 							totalFileLines - (startLine + userLimitedLines)
-						} more lines in file. Use ${selectorBase}:${nextOffset}- to continue]`;
+						} more lines in file. ${formatContinueHint(this.session, selectorBase, nextOffset)}]`;
 						details = {};
 						sourcePath = absolutePath;
 					} else {
@@ -3218,7 +3352,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (located && immutable && !isRawSelector(parsed) && fileSize > MAX_URL_RAW_INLINE_BYTES) {
 				const firstText = content.find((c): c is TextContent => c.type === "text");
 				if (firstText) {
-					firstText.text += `\n\n[${formatLocatedFileNotice(located.url, absolutePath, fileSize, false)}]`;
+					const notice = formatLocatedFileNotice(
+						located.url,
+						absolutePath,
+						fileSize,
+						false,
+						vendorRead(this.session),
+					);
+					firstText.text += `\n\n[${notice}]`;
 				}
 			}
 		}
@@ -3359,7 +3500,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				throw new ToolError("Cannot combine query extraction with line selectors");
 			}
 			if (parsedSel.kind === "raw") details.raw = true;
-			return toolResult(details).text(resource.content).sourceInternal(url).done();
+			return withResourceWarnings(
+				toolResult(details).text(resource.content).sourceInternal(url).done(),
+				resource.warnings,
+			);
 		}
 
 		// A remote file `edit` can patch is tagged through its local mirror, under its canonical
@@ -3379,17 +3523,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			new URL(canonical).pathname.toLowerCase().endsWith(".ipynb") &&
 			!isRawSelector(parsedSel);
 		const text = notebook ? notebookToEditableText(resource.content, canonical) : resource.content;
-		return buildInMemorySelectorResult(this.session, text, parsedSel, {
-			details,
-			sourcePath: mirror ?? resource.sourcePath,
-			hashlinePath: canonical,
-			sourceStartLine: resource.sourceStartLine,
-			sourceInternal: url,
-			entityLabel: notebook ? "notebook" : "resource",
-			ignoreResultLimits:
-				(resource.unbounded ?? spec.unbounded === true) || (programmatic && isRawSelector(parsedSel)),
-			immutable: resource.immutable,
-		});
+		return withResourceWarnings(
+			await buildInMemorySelectorResult(this.session, text, parsedSel, {
+				details,
+				sourcePath: mirror ?? resource.sourcePath,
+				hashlinePath: canonical,
+				sourceStartLine: resource.sourceStartLine,
+				sourceInternal: url,
+				entityLabel: notebook ? "notebook" : "resource",
+				ignoreResultLimits:
+					(resource.unbounded ?? spec.unbounded === true) || (programmatic && isRawSelector(parsedSel)),
+				immutable: resource.immutable,
+			}),
+			resource.warnings,
+		);
 	}
 
 	/**
@@ -3442,9 +3589,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const start = offset ? Math.max(0, offset - 1) : 0;
 			if (start >= allLines.length) {
 				const suggestion =
-					allLines.length === 0
-						? "The listing is empty."
-						: `Use :1- to read from the start, or :${allLines.length} to read the last line.`;
+					allLines.length === 0 ? "The listing is empty." : formatBeyondEndHint(this.session, "", allLines.length);
 				return toolResult(details)
 					.text(`Line ${start + 1} is beyond end of listing (${allLines.length} lines total). ${suggestion}`)
 					.sourcePath(tree.rootPath)
@@ -3456,7 +3601,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			let text = sliced;
 			if (end < allLines.length) {
 				const remaining = allLines.length - end;
-				text += `\n\n[${remaining} more lines in listing. Use :${end + 1}- to continue]`;
+				text += `\n\n[${remaining} more lines in listing. ${formatContinueHint(this.session, "", end + 1)}]`;
 			}
 			return resultBuilder.text(text).done();
 		}

@@ -78,6 +78,12 @@ import {
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
+import type { HarnessBridges } from "../harness/bridge";
+import claudeCodeWriteDescription from "../prompts/tools/harness/claude-code-write.md" with { type: "text" };
+import geminiCliWriteFile from "../prompts/tools/harness/gemini-cli-write-file.md" with { type: "text" };
+import { harnessDescription } from "../harness/bridge";
+import { harnessParameters } from "../harness/bridge";
+import { harnessParams } from "../harness/bridge";
 
 const EXECUTABLE_NOTICE = "[Notice: Made executable via chmod +x]";
 const STRIPPED_NOTE = "Note: auto-stripped hashline display prefixes from content before writing.";
@@ -151,6 +157,31 @@ function stringArg(args: unknown, key: keyof WriteToolInput): string | undefined
 	const value = (args as Partial<WriteToolInput> | null | undefined)?.[key];
 	return typeof value === "string" ? value : undefined;
 }
+
+const claudeCodeWriteSchema = type({
+	file_path: type("string").describe("absolute file path"),
+	content: type("string").describe("file content"),
+});
+
+// Gemini CLI's `write_file` takes the same two fields as Claude Code's `Write`.
+const geminiCliWriteSchema = type({
+	file_path: type("string").describe("The path to the file to write to"),
+	content: type("string").describe("The content to write to the file"),
+});
+
+type WriteInputSchema = typeof writeSchema | typeof claudeCodeWriteSchema | typeof geminiCliWriteSchema;
+
+const WRITE_BRIDGES: HarnessBridges<WriteToolInput, typeof claudeCodeWriteSchema | typeof geminiCliWriteSchema> = {
+	"claude-code": {
+		parameters: claudeCodeWriteSchema,
+		toParams: args => ({ path: args.file_path, content: args.content }),
+	},
+	"gemini-cli": {
+		parameters: geminiCliWriteSchema,
+		description: geminiCliWriteFile,
+		toParams: args => ({ path: args.file_path, content: args.content }),
+	},
+};
 
 /** A `read` notice that its projection is incomplete: truncation, or the column cap cutting long lines. */
 function isReadProjectionNotice(line: string): boolean {
@@ -388,22 +419,26 @@ function writeSqliteRow(db: Database, table: string, key: string | undefined, co
 }
 
 /** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
-export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails>, FileTouchingTool {
+export class WriteTool implements AgentTool<WriteInputSchema, WriteToolDetails>, FileTouchingTool {
 	readonly name = "write";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
-		const rawPath = stringArg(args, "path");
+		const params = harnessParams(this.session, WRITE_BRIDGES, args);
+		const rawPath = stringArg(params, "path");
 		if (rawPath === undefined) return "write";
 		// Unwrap a hashline `[path#TAG]` wrapper (parity with execute) so it gets the bare URL's tier.
 		const router = InternalUrlRouter.instance();
-		return router.writeTier(unwrapHashlineHeaderPath(rawPath), stringArg(args, "content"), this.session);
+		return router.writeTier(unwrapHashlineHeaderPath(rawPath), stringArg(params, "content"), this.session);
 	};
-	readonly formatApprovalDetails = (args: unknown): string[] => [
-		`Path: ${truncateForPrompt(stringArg(args, "path") ?? "(missing)")}`,
-		`Content:\n${truncateForPrompt(stringArg(args, "content") ?? "")}`,
-	];
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const params = harnessParams(this.session, WRITE_BRIDGES, args);
+		return [
+			`Path: ${truncateForPrompt(stringArg(params, "path") ?? "(missing)")}`,
+			`Content:\n${truncateForPrompt(stringArg(params, "content") ?? "")}`,
+		];
+	};
 	/** `always-ask-cached` key: the unwrapped target path, so all writes to one file share a grant. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const rawPath = stringArg(args, "path");
+		const rawPath = stringArg(harnessParams(this.session, WRITE_BRIDGES, args), "path");
 		if (!rawPath) return undefined;
 		const key = approvalTargetKey(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
 		return key === undefined ? undefined : [key];
@@ -414,16 +449,23 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 	readonly label = "Write";
 	get description(): string {
+		const bridged = harnessDescription(this.session, WRITE_BRIDGES);
+		if (bridged !== undefined) return bridged;
+		// With no vendor declaration to serve, Claude Code's `Write` still names its
+		// own `file_path` and `Read`, not omp's `path` and `read`.
+		if (this.parameters === claudeCodeWriteSchema) return prompt.render(claudeCodeWriteDescription);
 		// The archive/SQLite target grammar lives in `help://read/sources`; inline it when that doc is unreachable.
 		return prompt.render(writeDescription, { readActive: docTopicsReadable(this.session) });
 	}
-	readonly parameters = writeSchema;
+	get parameters(): WriteInputSchema {
+		return harnessParameters(this.session, WRITE_BRIDGES, writeSchema);
+	}
 	readonly strict = true;
 	readonly loadMode = "essential";
 
 	/** Stream matchers should see the real file content, not its JSON-escaped argument encoding. */
 	matcherDigest(args: unknown): string | undefined {
-		return stringArg(args, "content");
+		return stringArg(harnessParams(this.session, WRITE_BRIDGES, args), "content");
 	}
 
 	readonly #deferredDiagnostics: DeferredDiagnostics | undefined;
@@ -590,11 +632,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 	async execute(
 		toolCallId: string,
-		{ path: rawPath, content }: WriteToolInput,
+		input: WriteToolInput | typeof claudeCodeWriteSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<WriteToolDetails>> {
+		const { path: rawPath, content } = harnessParams(this.session, WRITE_BRIDGES, input);
 		// After the batch's earlier commands and its earlier calls on this file (or on files they cannot name);
 		// writes to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
 		// flush covers their files.

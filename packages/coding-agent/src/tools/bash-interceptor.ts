@@ -4,6 +4,7 @@ import {
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
+import { prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import {
 	type BashInterceptorRule,
@@ -11,6 +12,7 @@ import {
 	cfgBashInterceptorPatterns,
 	DEFAULT_BASH_INTERCEPTOR_RULES,
 } from "../exec/settings";
+import { harnessToolRefs } from "../harness/manifest";
 
 export interface InterceptionResult {
 	/** If true, the bash command should be blocked */
@@ -19,6 +21,40 @@ export interface InterceptionResult {
 	message?: string;
 	/** Suggested tool to use instead */
 	suggestedTool?: string;
+}
+
+/**
+ * What a rule message renders against; see {@link BashInterceptorRule}. A type
+ * alias, not an interface, so it satisfies the renderer's indexable context.
+ */
+export type InterceptorMessageData = {
+	/** Names the session presents its tools under (`toolRefs`). */
+	toolRefs: Readonly<Record<string, string>>;
+	/** Bash takes omp's own schema: its native wording (service `name`, `proc://`) applies. */
+	nativeBash: boolean;
+	/** A harness Bash schema whose `run_in_background` is live: the managed alternative to name. */
+	backgroundField: boolean;
+};
+
+/** omp's own Bash under omp's own tool names: the wording every rule message had before templating. */
+const NATIVE_MESSAGE_DATA: InterceptorMessageData = {
+	toolRefs: harnessToolRefs(undefined),
+	nativeBash: true,
+	backgroundField: false,
+};
+
+/**
+ * A rule message rendered for the presented surface. A message without template
+ * syntax (every custom rule written before templating) passes through
+ * untouched, as does one that fails to render.
+ */
+function renderRuleMessage(message: string, data: InterceptorMessageData): string {
+	if (!message.includes("{{")) return message;
+	try {
+		return prompt.render(message, data);
+	} catch {
+		return message;
+	}
 }
 
 function interceptionCandidates(command: string): string[] {
@@ -39,6 +75,7 @@ export function checkBashInterception(
 	availableTools: string[],
 	rules: BashInterceptorRule[] = DEFAULT_BASH_INTERCEPTOR_RULES,
 	originalCommand = command,
+	messageData: InterceptorMessageData = NATIVE_MESSAGE_DATA,
 ): InterceptionResult {
 	const candidates = interceptionCandidates(command);
 	for (const rule of rules) {
@@ -55,7 +92,7 @@ export function checkBashInterception(
 			if (!regex.test(candidate)) continue;
 			return {
 				block: true,
-				message: `Blocked: ${rule.message}\n\nOriginal command: ${originalCommand}`,
+				message: `Blocked: ${renderRuleMessage(rule.message, messageData)}\n\nOriginal command: ${originalCommand}`,
 				suggestedTool: rule.tool,
 			};
 		}
@@ -66,22 +103,24 @@ export function checkBashInterception(
 /**
  * The interceptor's message for a shell command, or undefined when it may run. Checks both the raw
  * command and `command` (after a leading `cd … &&`); commands led by a session tool command pass,
- * and `name` (a bash service) drops rules redirecting to `bash`.
+ * and a `managed` run drops rules redirecting to `bash`.
  */
 export function bashInterception(
 	settings: Settings,
 	rawCommand: string,
 	command: string,
-	name: string | undefined,
+	managed: boolean,
 	toolNames: string[],
 	toolCommands: ReadonlySet<string>,
+	messageData?: InterceptorMessageData,
 ): string | undefined {
 	if (!cfgBashInterceptorEnabled.get(settings)) return undefined;
-	const rules = cfgBashInterceptorPatterns.get(settings).filter(rule => !name || rule.tool !== "bash");
+	// A managed run (a named service, a background job, a monitor) is the form the `bash` rules steer toward.
+	const rules = cfgBashInterceptorPatterns.get(settings).filter(rule => !managed || rule.tool !== "bash");
 	for (const commandToCheck of rawCommand === command ? [command] : [rawCommand, command]) {
 		const first = tokenizeShellSegments(commandToCheck)[0]?.[0];
 		if (first !== undefined && toolCommands.has(first)) continue;
-		const interception = checkBashInterception(commandToCheck, toolNames, rules, rawCommand);
+		const interception = checkBashInterception(commandToCheck, toolNames, rules, rawCommand, messageData);
 		if (interception.block) return interception.message ?? "Command blocked";
 	}
 	return undefined;

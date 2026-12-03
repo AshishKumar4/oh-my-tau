@@ -20,6 +20,7 @@ import type {
 	TodoBackendChange,
 } from "../extensibility/extensions/types";
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
+import { isFusionLead } from "../fusion/config";
 import type { GoalModeState, GoalRuntime } from "../goals";
 import { GoalTool } from "../goals/tools/goal-tool";
 import type { HindsightSessionState } from "../hindsight/state";
@@ -39,7 +40,10 @@ import type { PromptCacheEntry } from "../session/cache-warmer";
 import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notify";
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
+import type { ForkRequestSnapshot } from "../session/fork-context";
 import type { CustomMessage } from "../session/messages";
+import type { MonitorEvent } from "../session/monitor-events";
+import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
@@ -75,7 +79,9 @@ import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
 import { wrapToolWithMetaNotice } from "./output-meta";
+import { MonitorTool } from "./monitor";
 import { ReadTool } from "./read";
+import { SidekickTool } from "./sidekick";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
@@ -102,6 +108,7 @@ import {
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
+	cfgToolsDisabled,
 	cfgWebSearchEnabled,
 } from "./settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
@@ -312,6 +319,9 @@ export interface ToolSession {
 	/** Session starts with a prewalk hand-off armed. Keeps `todo` in yield-gated
 	 *  (subagent) registries: the prewalk plan nudge + todo gate need it. */
 	prewalkArmed?: boolean;
+	/** Session is a forked conversation worker: keeps independent planning
+	 *  tools (`todo`) even though `requireYieldTool` sessions normally omit them. */
+	conversationFork?: boolean;
 	/**
 	 * Constrain the active set to the caller's explicit built-in names (plus a
 	 * required yield tool). Suppresses automatic tool-set expansion.
@@ -321,6 +331,8 @@ export interface ToolSession {
 	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** The agent definition a subagent session runs under; undefined for the top-level session. */
+	agentDefinition?: AgentDefinition;
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
 	 * assignment is blocked on a job or service, instead of steering it away
@@ -334,8 +346,10 @@ export interface ToolSession {
 	/** Get session file */
 	getSessionFile: () => string | null;
 	/**
-	 * Owning journal; full SDK managers also supply registered identity and the
-	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
+	 * Owning journal; full SDK managers also supply registered identity, the
+	 * cost ledger (`appendModelUsage`) and the resolved LLM context
+	 * (`buildSessionContext`, absent on advisor-local journals) without
+	 * changing advisor-local IDs.
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
 		Partial<
@@ -347,8 +361,11 @@ export interface ToolSession {
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "branchNavigationRevision"
+				| "buildSessionContext"
 			>
 		>;
+	/** Latest Codex request snapshot captured by this session's main loop; a cloned copy so a queued fork never observes later mutation. */
+	getForkRequestSnapshot?: () => ForkRequestSnapshot | undefined;
 	/**
 	 * Session-owned raw SSE capture, shared with the `/debug` report. Optional:
 	 * helper and standalone contexts without one simply forgo `/debug` capture.
@@ -392,12 +409,22 @@ export interface ToolSession {
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
+	/** Names currently authorized for invocation through the eval bridge. */
+	getEvalBridgeToolNames?: () => readonly string[];
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
 	getAdvertisedEvalToolNames?: () => readonly string[];
+	/** Direct partition of the active Code Mode surface; undefined when Code Mode is inactive. */
+	getCodeModeDirectToolNames?: () => readonly string[] | undefined;
 	/** Return whether a built-in tool is active in this turn's tool set. */
 	isToolActive?: (name: string) => boolean;
 	/** Update the active built-in tool predicate when a session changes tools mid-run. */
 	setActiveToolNames?: (names: Iterable<string>) => void;
+	/**
+	 * Tool names for omp's own prompt templates (`toolRefs`): the tools the
+	 * session presents, keyed by native name. Literal names natively; under a
+	 * harness profile only what the wire carries (see `harnessSurface`).
+	 */
+	getToolRefs?: () => Readonly<Record<string, string>>;
 	/** Canonical map containing every registered tool exactly once. */
 	toolRegistry?: Map<string, Tool>;
 	/** Tool command presentation state backed by {@link toolRegistry}: which tools run as bash commands. */
@@ -414,6 +441,8 @@ export interface ToolSession {
 	allocateOutputArtifact?: () => Promise<{ id?: string; path?: string }>;
 	/** Get session spawns */
 	getSessionSpawns: () => string | null;
+	/** Definitions this session's own spawns use ahead of discovery, matched by name. */
+	pinnedAgents?: readonly AgentDefinition[];
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
 	/** Explicit grants passed into the child registry, never into its task prompt. */
@@ -492,6 +521,10 @@ export interface ToolSession {
 	getClientBridge?: () => ClientBridge | undefined;
 	/** Get cached todo phases for this session. */
 	getTodoPhases?: () => TodoPhase[];
+	/** Deliver a monitor's events to this session; see `AgentSession.deliverMonitorEvent`. */
+	deliverMonitorEvent?: (event: MonitorEvent) => void;
+	/** What the next request finds in the prompt cache; see `AgentSession.getPromptCacheStatus`. */
+	getPromptCacheStatus?: () => PromptCacheStatus | undefined;
 	/** Replace cached todo phases for this session. */
 	setTodoPhases?: (phases: TodoPhase[]) => void;
 	/**
@@ -634,6 +667,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	new_context: NewContextTool.createIf,
 	task: s => TaskTool.create(s),
 	wait: s => new WaitTool(s),
+	monitor: s => new MonitorTool(s),
 	todo: s => new TodoTool(s),
 	web_search: s => new WebSearchTool(s),
 	write: s => new WriteTool(s),
@@ -643,6 +677,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	reflect: MemoryReflectTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
+	sidekick: SidekickTool.createIf,
 };
 
 export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
@@ -661,6 +696,19 @@ export type ToolName = BuiltinToolName;
 export const SETTINGS_GATED_BUILTIN_TOOL_NAMES: readonly BuiltinToolName[] = (
 	Object.keys(BUILTIN_TOOLS) as BuiltinToolName[]
 ).filter(name => name === "learn" || !(MEMORY_BACKEND_TOOL_NAMES as readonly string[]).includes(name));
+
+/**
+ * Builtins `createTools` force-includes from settings rather than the caller's
+ * list. A session that names its tools explicitly still gets these activated,
+ * else the registry carries a tool the prompt tells the model to use and the
+ * active set never offers.
+ */
+export const SESSION_MANAGED_BUILTIN_TOOL_NAMES: readonly string[] = [
+	"manage_skill",
+	"context_notes",
+	"new_context",
+	...MEMORY_BACKEND_TOOL_NAMES,
+];
 
 /** Built-in tool selection {@link createTools} constructs for a session under its current settings. */
 export interface BuiltinToolPlan {
@@ -805,6 +853,12 @@ async function buildBuiltinToolPlan(
 		// active still exposes the tools the nudge points at. Gated to top-level
 		// (taskDepth 0): the controller only runs there, so a subagent's explicit
 		// tool whitelist must never be silently widened with write-capable tools.
+		// A Fusion lead's `sidekick` tool rides the same rule: gated on
+		// `isFusionLead` (top-level, or an agent definition with `sidekick: true`),
+		// force-included into an explicit list.
+		if (isFusionLead(session) && !requestedTools.includes("sidekick")) {
+			requestedTools.push("sidekick");
+		}
 		if (cfgAutolearnEnabled.get(session.settings) && (session.taskDepth ?? 0) === 0) {
 			if (!requestedTools.includes("manage_skill")) requestedTools.push("manage_skill");
 			if (
@@ -815,8 +869,10 @@ async function buildBuiltinToolPlan(
 			}
 		}
 	}
+	const disabledTools = new Set(cfgToolsDisabled.get(session.settings));
 	const editDisabled = cfgEditMode.get(session.settings) === "none";
 	const isToolAllowed = (name: string) => {
+		if (disabledTools.has(name)) return false;
 		// Never in the default set. Explicitly activatable while goal.enabled and
 		// no goal record exists yet — /guided-goal enables it so the agent can
 		// finish the interview with `goal create`, which turns goal mode on. Once
@@ -834,7 +890,13 @@ async function buildBuiltinToolPlan(
 		if (name === "eval") return allowEval;
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
-			return (!includeYield || session.prewalkArmed === true) && cfgTodoEnabled.get(session.settings);
+			return (
+				cfgTodoEnabled.get(session.settings) &&
+				(!includeYield ||
+					session.prewalkArmed === true ||
+					session.conversationFork === true ||
+					requestedTools?.includes("todo") === true)
+			);
 		if (name === "glob") return cfgGlobEnabled.get(session.settings);
 		if (name === "grep") return cfgGrepEnabled.get(session.settings);
 		if (name === "find") return isFindEnabled(session);
@@ -877,6 +939,7 @@ async function buildBuiltinToolPlan(
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);
+		if (name === "sidekick") return !restrictToolNames && isFusionLead(session);
 		return true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {

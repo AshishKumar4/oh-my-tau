@@ -3,8 +3,11 @@
  * Uses Biome's CLI with JSON output instead of LSP (which has stale diagnostics issues).
  */
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs/promises";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
+import { readTextFromDisk } from "../utils";
+import { specialFileKind } from "../../tools/path-utils";
 
 /**
  * A single diagnostic from Biome's `--reporter=json` output (Biome 2.x).
@@ -69,13 +72,19 @@ export class BiomeClient implements LinterClient {
 	async format(filePath: string, content: string): Promise<string> {
 		// Keep the standalone LinterClient contract: callers supply the content to
 		// format, regardless of what is currently on disk.
+		try {
+			const kind = specialFileKind(await fs.stat(filePath));
+			if (kind) throw new Error(`Cannot format '${filePath}': it is a ${kind}, not a regular file or directory.`);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
 		await Bun.write(filePath, content);
 		const result = await runLinterCli(
 			this.#config.resolvedCommand ?? "biome",
 			["format", "--write", filePath],
 			this.#cwd,
 		);
-		return result.exitCode === 0 ? await Bun.file(filePath).text() : content;
+		return result.exitCode === 0 ? await readTextFromDisk(filePath) : content;
 	}
 
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {

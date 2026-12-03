@@ -12,10 +12,6 @@ import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-8";
 
-/**
- * An eval cell awaiting a subagent consumes its output after the delivery sink parked an async-result for it; the
- * step-boundary drain drops that stale entry, so a peek skipping the staleness check acts on a phantom notice.
- */
 describe("AgentSession peek at consumed background completions", () => {
 	const harness = useSessionHarness();
 	let manager: AsyncJobManager;
@@ -42,7 +38,7 @@ describe("AgentSession peek at consumed background completions", () => {
 			async () => {
 				job.resolve("job output");
 				await queued.promise;
-				if (opts.consume) manager.consumeJobResults([opts.consume]);
+				if (opts.consume) manager.consumeJobResults([opts.consume].flatMap(id => manager.getJob(id) ?? []));
 				return { content: [{ type: "toolCall", name: "wait", arguments: {} }] };
 			},
 			{ content: ["Done"] },
@@ -96,7 +92,7 @@ describe("AgentSession peek at consumed background completions", () => {
 		const { session, queued } = createSession(subagent);
 		subagent.resolve("subagent report");
 		await queued.promise;
-		manager.consumeJobResults(["subagent"]);
+		manager.consumeJobResults(["subagent"].flatMap(id => manager.getJob(id) ?? []));
 		expect(session.wakeSources).toBeUndefined();
 	});
 

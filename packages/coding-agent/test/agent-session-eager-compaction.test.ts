@@ -123,8 +123,14 @@ async function runToContinuation(
 		tokensBefore: preparation.tokensBefore,
 		details: {},
 	}));
+	// Usage anchors only the context of the model that reported it.
+	const model = session.model;
+	if (!model) throw new Error("Expected a session model");
 	const message = {
 		...createAssistantMessage("Done."),
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
 		usage: { ...createAssistantMessage("").usage, input: 190_000, output: 1_000, totalTokens: 191_000 },
 	};
 	session.agent.emitExternalEvent({ type: "message_end", message });
