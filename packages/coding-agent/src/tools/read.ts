@@ -215,6 +215,11 @@ import { cfgImagesNoAutoResize } from "../modes/settings";
 const MAX_PROFILE_SUMMARY_BYTES = 32 * 1024 * 1024;
 /** Largest URL-located file a bare `:raw` read inlines; bigger ones must page with bounded ranges. */
 const MAX_URL_RAW_INLINE_BYTES = DEFAULT_MAX_BYTES;
+/**
+ * Inline text one spill read returns across all its ranges. Spills never spill again, so without
+ * it a 2,000-line page would come back at the line-scaled budget, about a megabyte.
+ */
+const SPILL_PAGE_BYTES = 32 * 1024;
 /** Largest file buffered whole for the local read path. */
 export const SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 /** LF byte, scanned natively to find line boundaries in a buffered file. */
@@ -341,15 +346,18 @@ function formatOmittedRequestedLineNotice(
 	maxBytes: number,
 	selectorBase: string,
 	read: VendorRead | undefined,
+	/** A wider range raises the budget; a spill page's never does. */
+	wideningHelps: boolean,
 ): string {
 	const lineNumber = line.index + 1;
 	// A vendor read has no raw selector; a one-line window reads the line without context.
 	const target = read
 		? `offset=${vendorOffset(read, lineNumber)} limit=1`
 		: `${selectorBase}:raw:${lineNumber}-${lineNumber}`;
+	const widen = wideningHelps ? ", or widen the requested range to increase the budget" : "";
 	return `[Line ${lineNumber} is ${formatBytes(
 		line.byteLength,
-	)} and could not fit after preceding context in the ${formatBytes(maxBytes)} read budget. Use ${target} to read that line without context (byte-capped if it exceeds the budget), or widen the requested range to increase the budget.]`;
+	)} and could not fit after preceding context in the ${formatBytes(maxBytes)} read budget. Use ${target} to read that line without context (byte-capped if it exceeds the budget)${widen}.]`;
 }
 
 /**
@@ -1800,18 +1808,8 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails>, Fi
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
 		const rangeBound = (range: LineRange, start = range.startLine) =>
 			range.endLine !== undefined ? `${start}-${range.endLine}` : `${start}-`;
-		// Spill reads skip the outer inline cap, so their ranges share the budget one range of the same length gets.
-		const spillBudget = Math.max(
-			DEFAULT_MAX_BYTES,
-			Math.min(
-				ranges.reduce(
-					(sum, range) =>
-						sum + (range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit),
-					0,
-				),
-				DEFAULT_MAX_LINES,
-			) * 512,
-		);
+		// Spill reads skip the outer inline cap, so their ranges share one spill page.
+		const spillBudget = SPILL_PAGE_BYTES;
 		let spillBytes = 0;
 		let displayContent: { text: string; startLine: number; lineNumbers?: Array<number | null> } | undefined;
 
@@ -2267,8 +2265,10 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails>, Fi
 		const programmatic = toolContext?.programmatic === true;
 		const immutable = located?.spec.immutable === true;
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
-		// Spill reads (`local://<N>.log`) keep the full lines the column cap elided from the original output.
-		const spillTarget = located && parseSpillUrl(located.url) !== undefined ? located.url : undefined;
+		// Spill reads (`local://<N>.log`, legacy `artifact://<id>`) keep the full lines the column cap elided
+		// from the original output.
+		const spillTarget =
+			located && (located.spec.spills || parseSpillUrl(located.url) !== undefined) ? located.url : undefined;
 		const contextMaxColumns = resolveOutputMaxColumns(this.session.settings);
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
 		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
@@ -2871,6 +2871,7 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails>, Fi
 					// the file up to the summarizer's own caps instead of one page; the shaped text then goes
 					// through the inline cap and spill like any result.
 					const wholeFileShaping =
+						spillTarget === undefined &&
 						offset === undefined &&
 						limit === undefined &&
 						!rawSelector &&
@@ -2892,6 +2893,8 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails>, Fi
 					const budgetFor = (firstLine: number, lineCount: number): number => {
 						if (wholeFileShaping) return MAX_SUMMARY_BYTES;
 						const scaled = Math.max(DEFAULT_MAX_BYTES, lineCount * 512);
+						// A spill page stops at the spill page budget and continues by selector.
+						if (spillTarget !== undefined) return Math.min(scaled, SPILL_PAGE_BYTES);
 						if (located?.spec.unspilledPages) return scaled;
 						const threshold = resolveArtifactSpillThreshold(this.session.settings);
 						const prefixWidth =
@@ -3192,6 +3195,7 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails>, Fi
 								maxBytesForRead,
 								selectorBase,
 								vendorRead(this.session),
+								spillTarget === undefined,
 							)}`;
 						} else if (!rawSelector || limit === undefined || userLimitedLines < limit) {
 							outputText += `\n\n[More lines in file (${formatBytes(
@@ -3208,6 +3212,7 @@ export class ReadTool implements AgentTool<ReadInputSchema, ReadToolDetails>, Fi
 								maxBytesForRead,
 								selectorBase,
 								vendorRead(this.session),
+								spillTarget === undefined,
 							)}`;
 						}
 						details = { truncation: toReadTruncationStats(truncation) };
