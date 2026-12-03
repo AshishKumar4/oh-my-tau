@@ -577,7 +577,7 @@ function mergeToolUpdateContent(startContent: ToolCallContent[], resultContent: 
 }
 
 function isCommandToolName(toolName: string): boolean {
-	return toolName === "bash" || toolName === "shell" || toolName === "exec";
+	return toolName === "bash" || toolName === "monitor" || toolName === "shell" || toolName === "exec";
 }
 
 /** The brief intent label omp's TUI shows for a call: the harness intent, else an `i` still in the args. */
