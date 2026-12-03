@@ -19,6 +19,8 @@ import type { FileChange } from "../../tools/file-changes";
 import { cfgEvalAutoProvision } from "../settings";
 import { openCellTouchLog } from "../touch-log";
 import { touchHookDir } from "../touch-hook/stage";
+import { codexExecToolCatalog } from "../../harness/codex-nested";
+import { effectiveHarnessProfile } from "../../harness/effective-profile";
 
 export interface JsExecutorOptions {
 	cwd?: string;
@@ -173,6 +175,12 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				id: touchLog.id,
 				hook: await touchHookDir(),
 			},
+			codex: (() => {
+				const model = options.session.getActiveModel?.();
+				return model && effectiveHarnessProfile(options.session.settings, model) === "codex"
+					? { tools: codexExecToolCatalog(options.session) }
+					: undefined;
+			})(),
 			runState: {
 				signal,
 				onReply: options.onReply,

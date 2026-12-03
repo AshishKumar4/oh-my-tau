@@ -231,6 +231,7 @@ export async function executeInVmContext(options: {
 	timeoutMs?: number;
 	/** Where the run logs what it changes (`shared/file-tracking.ts`). */
 	touchLog?: RunTouchLog;
+	codex?: SessionSnapshot["codex"];
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
 	const { sessionKey } = options;
@@ -503,6 +504,7 @@ async function runOnce(
 		packageRoot?: string;
 		packageEnvironment?: string;
 		code: string;
+		codex?: SessionSnapshot["codex"];
 		filename: string;
 		timeoutMs?: number;
 		touchLog?: RunTouchLog;
@@ -565,6 +567,7 @@ async function runOnce(
 			cwd: options.cwd,
 			sessionId: options.sessionId,
 			localRoots: options.localRoots,
+			codex: options.codex,
 			preludes: javascriptPreludeSources(options.session),
 			packageRoot: session.packageRoot,
 			packageEnvironment: session.packageEnvironment,

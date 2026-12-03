@@ -76,7 +76,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		session.settings,
 		command,
 		extractLeadingCdTarget(command)?.rest ?? command,
-		undefined,
+		false,
 		toolContext?.toolNames ?? [],
 		new Set(names),
 	);

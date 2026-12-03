@@ -70,7 +70,7 @@ export interface ResolvedExecuteTimeApproval {
 
 type ApprovalSubject = Pick<
 	AgentTool,
-	"name" | "approval" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
+	"name" | "persistAs" | "approval" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
 > & {
 	/**
 	 * Previous public name of this tool, when a rename changed how it mints.
@@ -447,7 +447,9 @@ function resolvePolicy(
 ): ResolvedApproval {
 	// Yolo honours only a decision's explicit `policy`; every other mode may prompt on it.
 	const decision = getToolDecision(tool, args, mode === "yolo" ? NON_PROMPTING_QUERY : PROMPTING_QUERY, context);
-	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizePolicy(userConfig[tool.name]) : undefined;
+	// A harness facade (Claude Code's `Bash`, …) answers to the user policy of the tool it dispatches into.
+	const policyName = tool.persistAs ?? tool.name;
+	const userPolicy = Object.hasOwn(userConfig, policyName) ? normalizePolicy(userConfig[policyName]) : undefined;
 
 	// Legacy-name fallback for renamed tools (e.g. MCP mints that gained digits).
 	// Fail-closed: only `deny`/`prompt` carry over from the old key, so a
@@ -463,7 +465,7 @@ function resolvePolicy(
 	const inheritedPolicy = legacyPolicy === "deny" || legacyPolicy === "prompt" ? legacyPolicy : undefined;
 	const inheritedPolicyKey = inheritedPolicy !== undefined ? tool.legacyName : undefined;
 	const combinedUserPolicy = userPolicy ?? inheritedPolicy;
-	const combinedUserPolicyKey = userPolicy !== undefined ? tool.name : inheritedPolicyKey;
+	const combinedUserPolicyKey = userPolicy !== undefined ? policyName : inheritedPolicyKey;
 
 	if (decision.policy === "deny") {
 		return {

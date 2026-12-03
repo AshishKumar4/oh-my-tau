@@ -16,6 +16,7 @@ import browserPython from "./prelude.py" with { type: "text" };
 import type { BrowserKind } from "./registry";
 import { isLoopbackRelayUrl } from "./relay/kind";
 import { cfgBrowserCdpUrl, cfgBrowserEnabled, cfgBrowserRelayUrl } from "./settings";
+import browserDeclarations from "./code-mode-declarations.txt" with { type: "text" };
 
 const javascript = withPreludeArguments(browserJavascript);
 
@@ -90,6 +91,7 @@ export function createBrowserPreludeDefinition(
 		javascript,
 		python: browserPython,
 		exports: ["browser"],
+		codeModeDeclarations: browserDeclarations,
 		approval: "exec",
 		enabled: () => cfgBrowserEnabled.get(session.settings),
 		invoke: host.invoke,

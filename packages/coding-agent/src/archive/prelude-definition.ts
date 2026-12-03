@@ -22,6 +22,7 @@ import { archiveTranscript } from "./transcript";
 // @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import archiveJavascript from "./prelude.js" with { type: "text" };
 import archivePython from "./prelude.py" with { type: "text" };
+import archiveDeclarations from "./code-mode-declarations.txt" with { type: "text" };
 
 /** Listing size when a call omits `limit`. */
 const DEFAULT_LIMIT = 20;
@@ -227,6 +228,7 @@ export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefin
 		javascript: archiveJavascript,
 		python: archivePython,
 		exports: ["archive"],
+		codeModeDeclarations: archiveDeclarations,
 		approval: "read",
 		enabled: () => cfgArchiveEnabled.get(session.settings) === true,
 		invoke: async (parameters, context) => {
