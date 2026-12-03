@@ -373,12 +373,21 @@ const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
 const EVAL_PRELUDE_GUIDE_MESSAGE_TYPE = "eval-prelude-guide";
 const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
 
-export function isEvalPreludeGuidance(message: AgentMessage): boolean {
-	return (
-		message.role === "custom" &&
-		(message.customType === EVAL_PRELUDE_NOTICE_MESSAGE_TYPE ||
-			message.customType === EVAL_PRELUDE_GUIDE_MESSAGE_TYPE)
-	);
+/**
+ * Notices about omp's own tool machinery: tool roster and command mounts (the xd:// mounts of
+ * older sessions included) and eval prelude guidance. A client that owns its prompt and tools
+ * reads none of them; their text names schemes it never sees.
+ */
+const HOST_IMPLEMENTATION_NOTICE_TYPES: ReadonlySet<string> = new Set([
+	TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
+	TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE,
+	"xdev-mount-notice",
+	EVAL_PRELUDE_NOTICE_MESSAGE_TYPE,
+	EVAL_PRELUDE_GUIDE_MESSAGE_TYPE,
+]);
+
+export function isHostImplementationNotice(message: AgentMessage): boolean {
+	return message.role === "custom" && HOST_IMPLEMENTATION_NOTICE_TYPES.has(message.customType);
 }
 
 /** Custom entry holding the digest of the base prompt the branch's primary model calls are built from. */

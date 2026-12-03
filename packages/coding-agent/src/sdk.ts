@@ -315,11 +315,11 @@ import {
 } from "./spotlight/session";
 import {
 	collectMountedMCPToolRoutes,
+	isHostImplementationNotice,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
 	type SystemPromptRebuilder,
 	standbyTools,
-	isEvalPreludeGuidance,
 } from "./session/session-tools";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import {
@@ -5283,11 +5283,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// effect on the next turn.
 		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
 			const activeModel = agent?.state.model ?? model;
-			// Agent clients already omit host eval guidance from their base prompt.
-			// Apply that policy to injected notices and saved history before flattening their types.
+			// A client that owns its prompt and tools never reads omp's host notices: drop them, saved
+			// history's included, before their types flatten into developer text on its wire.
+			const readerModel = reader ?? activeModel;
 			const modelMessages =
-				activeModel && isAgentClient(activeModel)
-					? messages.filter(message => !isEvalPreludeGuidance(message))
+				readerModel && isAgentClient(readerModel)
+					? messages.filter(message => !isHostImplementationNotice(message))
 					: messages;
 			// One image policy for every route (see `utils/image-policy`); live replay also drops API-level refusals.
 			// Images `images.describeForTextModels` will describe stay for `transformProviderContext`: stripping
