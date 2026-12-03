@@ -4210,6 +4210,7 @@ export class SessionMaintenance {
 						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 						buildProviderContext: (summarized, retained, signal, model) =>
 							this.#host.buildLiveProviderContext(summarized, retained, signal, model),
+						readPreviousSummary: model => this.#previousSummaryAsRead(preparation, model),
 						isUserAuthored: isUserAuthoredMessage,
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
@@ -5422,6 +5423,38 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * The snapcompact summary `preparation` builds on, as a live turn sends it to
+	 * `model`: the summary and its archive's blocks at `model`'s frame budget, as
+	 * the session context attaches them, in the view `model` reads
+	 * ({@link messagesForModel}: the text copy for a reader without image input,
+	 * no reasoning for one that refuses it). `undefined` when no archive backs it.
+	 */
+	async #previousSummaryAsRead(
+		preparation: CompactionPreparation,
+		model: Model,
+	): Promise<CompactionSummaryMessage | undefined> {
+		if (preparation.previousSummaryTimestamp === undefined) return undefined;
+		const at = new Date(preparation.previousSummaryTimestamp).getTime();
+		const entry = this.#host.sessionManager
+			.getBranchView()
+			.findLast(
+				(entry): entry is CompactionEntry =>
+					entry.type === "compaction" && new Date(entry.timestamp).getTime() === at,
+			);
+		const archive = entry && snapcompact.getPreservedArchive(entry.preserveData);
+		if (!entry || !archive) return undefined;
+		const summary = createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, {
+			shortSummary: entry.shortSummary,
+			blocks: this.#host.sessionManager.snapcompactHistoryBlocks(archive, snapcompact.frameDataBytesBudget(model)),
+			warning: entry.warning,
+			method: entry.method,
+			tokensAfter: entry.tokensAfter,
+		});
+		const [read] = await this.messagesForModel([summary], model);
+		return read?.role === "compactionSummary" ? read : undefined;
+	}
+
+	/**
 	 * `messages` as `model` reads them: a copy with each snapcompact summary
 	 * swapped for the archive view `model` may read (see
 	 * {@link renderArchiveForModel}), or `messages` itself when none changes.
@@ -6512,10 +6545,11 @@ export class SessionMaintenance {
 					}
 
 					let attempt = 0;
+					const prepared = preparation;
 					while (true) {
 						try {
 							compactResult = await compact(
-								this.#host.obfuscatePreparationForProvider(preparation),
+								this.#host.obfuscatePreparationForProvider(prepared),
 								candidate,
 								this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
 								undefined,
@@ -6530,6 +6564,7 @@ export class SessionMaintenance {
 									convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 									buildProviderContext: (summarized, retained, signal, model) =>
 										this.#host.buildLiveProviderContext(summarized, retained, signal, model),
+									readPreviousSummary: model => this.#previousSummaryAsRead(prepared, model),
 									isUserAuthored: isUserAuthoredMessage,
 									telemetry,
 									// Honor the user's /model thinking selection on the

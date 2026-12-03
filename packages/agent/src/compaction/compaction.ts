@@ -62,6 +62,7 @@ import {
 import type { CompactionEntry, SessionEntry } from "./entries";
 import { NativeCompactionError } from "./errors";
 import {
+	type CompactionSummaryMessage,
 	type ConvertToLlm,
 	createCompactionSummaryMessage,
 	defaultConvertToLlm,
@@ -736,6 +737,16 @@ export interface SummaryOptions {
 		signal: AbortSignal | undefined,
 		model: Model,
 	) => Promise<Context>;
+	/**
+	 * The previous compaction's snapcompact summary as a live turn sends it to
+	 * `model`: its text and its archive's history blocks, frames as images for a
+	 * reader with image input and the reader's text copy otherwise. Server-side
+	 * compaction leads its request with it, so the archive costs what the live
+	 * request pays for it. Without it (or without an archive), the archive's
+	 * source text is merged into the summary, which can outgrow the window the
+	 * frames fit in.
+	 */
+	readPreviousSummary?: (model: Model) => Promise<CompactionSummaryMessage | undefined>;
 	/**
 	 * Whether a message is a turn the user wrote. Remote Compaction V2 keeps these
 	 * next to the compaction item, selected before wire conversion erases their
@@ -1891,21 +1902,32 @@ export async function compact(
 	const previousSnapcompactArchiveText = previousSnapcompactArchive
 		? snapcompact.archiveSourceText(previousSnapcompactArchive)
 		: undefined;
+	// The local summarizer reads the archive as text inside its prompt.
 	const previousSummaryForCompaction = mergePreviousSummaryWithSnapcompactArchive(
 		previousSummaryForReader,
 		previousSnapcompactArchiveText,
 	);
-	const snapcompactArchiveMigrationMessage = previousSnapcompactArchiveText
-		? createSnapcompactArchiveMigrationMessage(previousSnapcompactArchiveText)
-		: undefined;
+	// Server-side compaction reads the archive as the live request sends it to
+	// this model (frames, or the reader's text copy); its source text is several
+	// times the frames' tokens and can never fit once the archive is large.
+	const previousSummaryAsRead =
+		storedSnapcompactArchive && shouldUseProviderNativeCompaction(model, settings)
+			? await options?.readPreviousSummary?.(model)
+			: undefined;
+	signal?.throwIfAborted();
+	const snapcompactArchiveMigrationMessage =
+		previousSnapcompactArchiveText && !previousSummaryAsRead
+			? createSnapcompactArchiveMigrationMessage(previousSnapcompactArchiveText)
+			: undefined;
 	const previousNativeHistory =
 		getCompactionV2PreserveData(previousPreserveData) ?? getPreservedOpenAiRemoteCompactionData(previousPreserveData);
 	// A local summary has no native payload to carry it into the first remote
 	// request. Encode it as history; do not resend opaque native placeholders.
 	const previousSummaryMigrationMessage =
-		settings.remoteEnabled !== false && previousSummaryForReader && !previousNativeHistory
+		previousSummaryAsRead ??
+		(settings.remoteEnabled !== false && previousSummaryForReader && !previousNativeHistory
 			? createCompactionSummaryMessage(previousSummaryForReader, tokensBefore, new Date().toISOString())
-			: undefined;
+			: undefined);
 
 	let preserveData = withAnthropicCompactionPreserveData(
 		withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined),
@@ -2223,38 +2245,37 @@ export async function compact(
 	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
 		// Lead with the previous summary as the live context renders it:
-		// natively when this provider wrote it, as text otherwise.
-		// A prior snapcompact archive is already merged into that summary
-		// text. Like the live context, the summary keeps its commit time and
-		// predates its rewrite marker before all replayed messages, so
-		// retained thinking stays bound to the original prefix.
+		// natively when this provider wrote it, a prior snapcompact archive as
+		// the live request sends it to this model, as text otherwise. Like the
+		// live context, the summary keeps its commit time and predates its
+		// rewrite marker before all replayed messages, so retained thinking
+		// stays bound to the original prefix.
 		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
-		const previousSummaryMessage = previousSummaryForCompaction
-			? createCompactionSummaryMessage(
-					previousSummaryForCompaction,
-					tokensBefore,
-					preparation.previousSummaryTimestamp ?? new Date().toISOString(),
-					{
-						historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
-						providerPayload:
-							previousNative?.provider === model.provider
-								? {
-										type: "anthropicCompaction",
-										provider: previousNative.provider,
-										content: previousNative.content,
-										...(previousNative.signature ? { signature: previousNative.signature } : {}),
-										...(previousNative.encryptedContent
-											? { encryptedContent: previousNative.encryptedContent }
-											: {}),
-										...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
-										...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
-										...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
-										...(previousNative.exactTail ? { exactTail: true as const } : {}),
-									}
-								: undefined,
-					},
-				)
-			: undefined;
+		const historyRewriteAt = firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined;
+		const providerPayload: CompactionSummaryMessage["providerPayload"] =
+			previousNative?.provider === model.provider
+				? {
+						type: "anthropicCompaction",
+						provider: previousNative.provider,
+						content: previousNative.content,
+						...(previousNative.signature ? { signature: previousNative.signature } : {}),
+						...(previousNative.encryptedContent ? { encryptedContent: previousNative.encryptedContent } : {}),
+						...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
+						...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
+						...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
+						...(previousNative.exactTail ? { exactTail: true as const } : {}),
+					}
+				: undefined;
+		const previousSummaryMessage: CompactionSummaryMessage | undefined = previousSummaryAsRead
+			? { ...previousSummaryAsRead, historyRewriteAt, providerPayload }
+			: previousSummaryForCompaction
+				? createCompactionSummaryMessage(
+						previousSummaryForCompaction,
+						tokensBefore,
+						preparation.previousSummaryTimestamp ?? new Date().toISOString(),
+						{ historyRewriteAt, providerPayload },
+					)
+				: undefined;
 		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
 		const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);

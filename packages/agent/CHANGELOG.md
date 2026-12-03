@@ -4,6 +4,7 @@
 
 ### Added
 
+- `SummaryOptions.readPreviousSummary`: the host's reading of a previous snapcompact summary, which server-side compaction (Anthropic native, OpenAI remote V1/V2) leads with instead of the archive's source text
 - `prepareCompaction` takes a `tailTokenizer` that sizes the kept tail for the model that will read it
 - `conservativeLocalTokens` sizes a locally counted request as a provider bills it (tokenizer margin plus per-message framing)
 - `renderHandoffPrompt` takes a compaction hook's `promptOverride` and `extraContext`

@@ -4,6 +4,7 @@ import {
 	findAnthropicCompactionCut,
 	type CompactionPreparation,
 	compact,
+	createCompactionSummaryMessage,
 	DEFAULT_COMPACTION_SETTINGS,
 	getAnthropicCompactionPayload,
 	NativeCompactionError,
@@ -1028,6 +1029,58 @@ describe("compact() Anthropic native lane", () => {
 				usedTokens: 0,
 			},
 		});
+	});
+
+	// A prior archive's source text is several times its frames' tokens; sent
+	// as text it can outgrow the window the live request fits in.
+	test("leads with the host's reading of a prior snapcompact archive, not its source text", async () => {
+		const model = makeAnthropicModel();
+		const { calls, completeImpl } = recordingCompleteImpl(() =>
+			assistantMessage(model, {
+				providerPayload: {
+					type: "anthropicCompaction",
+					provider: "anthropic",
+					content: "after archive",
+					signature: "sig_archive",
+				},
+				stopDetails: { type: "compaction" },
+			}),
+		);
+		const archiveText = "ARCHIVE-SOURCE-SENTINEL";
+		const frame = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
+		const readers: Model[] = [];
+		const preparation = makePreparation({
+			previousSummary: "snapcompact lead-in",
+			previousSummaryTimestamp: new Date(1).toISOString(),
+			previousPreserveData: {
+				[snapcompact.PRESERVE_KEY]: {
+					frames: [],
+					totalChars: archiveText.length,
+					truncatedChars: 0,
+					text: archiveText,
+				},
+			},
+		});
+
+		await compact(preparation, model, "sk-ant-test", undefined, undefined, {
+			completeImpl,
+			readPreviousSummary: async reader => {
+				readers.push(reader);
+				return createCompactionSummaryMessage("snapcompact lead-in", 100_000, new Date(1).toISOString(), {
+					blocks: [{ type: "text", text: "HISTORY:" }, frame],
+					method: "snapcompact",
+				});
+			},
+		});
+
+		expect(readers).toEqual([model]);
+		const lead = calls[0]?.ctx.messages[0];
+		expect(lead?.role === "user" ? lead.content : undefined).toEqual([
+			{ type: "text", text: "snapcompact lead-in" },
+			{ type: "text", text: "HISTORY:" },
+			frame,
+		]);
+		expect(JSON.stringify(calls[0]?.ctx.messages)).not.toContain(archiveText);
 	});
 
 	describe("reads another model's snapcompact archive by the summarizer's reasoning policy", () => {

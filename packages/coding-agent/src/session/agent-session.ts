@@ -3092,10 +3092,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			convertToLlmForSideRequest: messages => this.#convertToLlmForSideRequest(messages),
 			buildLiveProviderContext: async (summarized, retained, signal, model) => {
-				// compact() rebuilds the previous summary message; send the live
-				// agent's own one. Conversion caches key on message identity, so a
-				// copy would re-render the bytes the live turns already sent.
-				const liveSummary = this.agent.state.messages[0];
+				// compact() rebuilds the previous summary message; when the live model
+				// compacts, send the live agent's own one. Conversion caches key on
+				// message identity, so a copy would re-render the bytes the live turns
+				// already sent. Another model reads the summary compact() built for it
+				// (an archive at its own frame budget and view).
+				const liveSummary = modelsAreEqual(this.agent.state.model, model)
+					? this.agent.state.messages[0]
+					: undefined;
 				const first = summarized[0];
 				const history =
 					first?.role === "compactionSummary" &&
