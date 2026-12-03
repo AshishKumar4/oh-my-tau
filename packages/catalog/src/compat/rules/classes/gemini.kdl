@@ -223,3 +223,17 @@ class "gemini" {
 		}
 	}
 }
+
+// Gemini CLI is the harness these lineages are post-trained against. Its
+// surface is a system instruction plus function declarations, which the
+// direct Gemini API and Vertex routes carry. Antigravity CLI runs its own
+// harness and keeps omp's native surface. Auto mode serves the profile only
+// while a valid local capture of Gemini CLI exists; without one the session
+// stays native.
+class "gemini" {
+	on "google" "google-vertex" {
+		revision ">=2.5" {
+			harness-profile "gemini-cli"
+		}
+	}
+}

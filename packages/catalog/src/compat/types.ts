@@ -658,6 +658,11 @@ export interface CompiledAuthProvider {
 	 * whose granted scope lacks it stays signed in with the provider off.
 	 */
 	requiredScope?: string;
+	/**
+	 * The provider's API also accepts a plain API key alongside the OAuth login,
+	 * so `/login` offers adding one to the provider's key pool.
+	 */
+	acceptsApiKey?: boolean;
 	storeAs?: string;
 	callbackPort?: number;
 	pasteCode?: boolean;
