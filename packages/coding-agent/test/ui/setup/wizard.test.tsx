@@ -22,7 +22,6 @@ import {
 	type SetupScene,
 	StartupSplash,
 	type ThemeLook,
-	updatesScene,
 	wizardFocus,
 } from "../../../src/ui/setup";
 import { corpusSuite, type Driver, type Mounted } from "./harness";
@@ -104,9 +103,9 @@ const GPT5 = corpusModel("openai", "gpt-5");
 
 const SCENES: Record<string, () => readonly SetupScene[]> = {
 	"all-scenes-walkthrough": () => ALL_SCENES,
-	"custom-scenes-mouse-and-resize": () => [updatesScene, plainScene(), glyphScene, modelScene],
-	"native-skip-then-ctrl-c": () => [updatesScene, plainScene(), glyphScene, modelScene],
-	"outro-without-default-model": () => [updatesScene],
+	"custom-scenes-mouse-and-resize": () => [plainScene(), glyphScene, modelScene],
+	"native-skip-then-ctrl-c": () => [plainScene(), glyphScene, modelScene],
+	"outro-without-default-model": () => [plainScene()],
 };
 
 const ROWS: Record<string, number> = { "outro-without-default-model": 24 };

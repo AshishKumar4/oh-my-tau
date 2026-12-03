@@ -1,12 +1,14 @@
 Persistent bash 5.3.
 Each call starts in the session cwd with `set -e` off{% if hasPty %}; `pty` = interactive{% endif %}.
+Foreground-only calls default to 300s. Explicit or auto-backgrounded commands have no deadline unless `timeout` is supplied; `timeout: 0` disables it.
 Internal URIs work as paths for builtins/coreutils, redirects, globs.
 In-process builtins, ahead of PATH: {{ builtins | join(", ") }}.
 {% if asyncEnabled %}
-`async` defers finite results but keeps the deadline (default {{defaultTimeoutSec}}s); `timeout: 0` = no deadline for long jobs, unless `tools.maxTimeout` caps it; watchers SHOULD set a finite `timeout`.
+`async` defers finite results; explicit timeouts still apply.
 `notify` (regex; implies `async`) sends each matching output line as a follow-up while the job runs, ahead of its result. Match only lines you'd act on: too many matches switch it off.
 {% endif %}
-Don't trunc output by habit, result will be summarized and saved as an artifact.
+For large logs, diffs, and transcripts, filter to the relevant entries at the source.
+Keep diagnostic lines. For unfiltered output that exceeds the inline limit, use the saved artifact.
 {% if approvalPatternsActive %}
 `bash.patterns` allow rules auto-approve only one plain, parseable command. These force a prompt: unquoted `|`, `;`, `&`, `<`, `>`, `(`, `)`, `{a,b}`, `#` comments or line breaks; `$` expansions (`$VAR`, `${…}`, `$(…)`, `$((…))`) or backticks outside single quotes; a `!`/`time` prefix; a glob in the command name{% if allowCompoundCommands %}. Exception: a one-line `&&` chain of literal commands that each match an allow rule (no globs, leading `~`, `cd`/`export`/other shell-state builtins, or `sh`/`env`/`sudo`-style wrappers){% endif %}. `$'…'` counts as literal. Prefer separate or parallel calls over pipes, loops and redirects; pass multi-line text single-quoted, not via heredoc or `$(…)`.
 {% endif %}
@@ -24,7 +26,7 @@ MCP servers (ephemeral, this session):
 - `o2ctl mcp mount <name>` connects a configured but disabled server; `o2ctl mcp unmount|status|reconnect <name>`, `o2ctl mcp list`.
 {% endif %}
 {% if autoBackgroundEnabled %}
-Non-`pty` calls still running after {{autoBackgroundSeconds}}s (or 1s before `timeout`, if sooner) usually move to a background job (named from the command, e.g. `cargo-test`) and keep running to `timeout`.
+Non-`pty` calls still running after {{autoBackgroundSeconds}}s (or 1s before `timeout`, if sooner) usually move to a background job (named from the command, e.g. `cargo-test`).
 No backgrounding when the client terminal runs the command or the job cap is reached.
 The result arrives automatically as a follow-up message. NEVER poll.
 {% endif %}

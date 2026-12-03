@@ -44,7 +44,6 @@ import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
-	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
@@ -326,14 +325,6 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		// Worker selectors must dispatch before the normal command graph loads.
 		const { startDaemonFromEnvironment } = await import("./daemon/server");
 		await startDaemonFromEnvironment();
-		return true;
-	}
-	if (arg === AUTO_UPDATE_WORKER_ARG) {
-		// Selector boundary keeps the updater graph out of ordinary startup. The worker
-		// downloads releases, so it needs the PI_PROXY handling ordinary commands get.
-		await installNetworkBootstrap();
-		const { runAutoUpdateWorker } = await import("./cli/auto-update");
-		await runAutoUpdateWorker();
 		return true;
 	}
 	return false;

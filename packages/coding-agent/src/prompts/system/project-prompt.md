@@ -28,15 +28,19 @@ Before changes in these directories, MUST read:
 {% endif %}
 
 {% if contextFiles or agentsMdSearch.files %}
+{% if vendorToolNames %}
+Context files above auto-loaded. NEVER search for `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, or similar agent/context files: relevant files already in context; others noise.
+{% else %}
 Context files above auto-loaded. NEVER `grep`/`glob` for `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, or similar agent/context files: relevant files already in context; others noise.
+{% endif %}
 {% endif %}
 
 {% if includeWorkspaceTree and workspaceTree.rendered %}
 <workspace-tree>
 Working-directory layout: newest mtime first; depth ≤ 3.
 {{workspaceTree.rendered}}
-{% if workspaceTree.truncated and "glob" in tools and "read" in tools %}
-Some entries elided to shorten tree — use `{{toolRefs.glob}}`/`{{toolRefs.read}}` to drill in.
+{% if workspaceTree.truncated and "read" in tools and (vendorToolNames or "glob" in tools) %}
+Some entries elided to shorten tree — use {% if "glob" in tools %}`{{toolRefs.glob}}`/{% endif %}`{{toolRefs.read}}` to drill in.
 {% endif %}
 </workspace-tree>
 {% endif %}
@@ -56,15 +60,23 @@ Additional workspace directories. This CURRENT workspace state supersedes worksp
 {% endif %}
 </project-context>
 
+{% if not vendorPrompt %}
 <critical>
 - Each response MUST advance the task; completion only stopping condition.
 - MUST default to informed action; do not ask for confirmation when tools or repo context can answer.
 {% if subagent %}
-- Changes complete → yield; verification is main agent's job. NEVER run it yourself unless your assignment explicitly instructs it.
+- Changes complete → yield; verification is main agent's job. NEVER run it yourself unless your assignment or your Role explicitly requires it.
 {% else %}
 - Before yielding, MUST verify every code change after your last edit: the cheapest checks that cover it, plus each edge case the request names. NEVER run checks while edits are still coming.
 - A reply to a code change MUST name the checks you ran after your last edit, and their results. None? You are not done: run them, then reply.
 {% endif %}
 </critical>
+{% else %}
+{% if subagent %}
+<critical>
+- Changes complete → yield; verification is main agent's job. NEVER run it yourself unless your assignment or your Role explicitly requires it.
+</critical>
+{% endif %}
+{% endif %}
 
 {% slot append %}

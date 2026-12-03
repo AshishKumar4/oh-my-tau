@@ -32,7 +32,6 @@ import { glyphScene } from "./scenes/glyph";
 import { modelScene } from "./scenes/model";
 import { signInScene } from "./scenes/sign-in";
 import { themeScene } from "./scenes/theme";
-import { updatesScene } from "./scenes/updates";
 import { isSkipKey, SPLASH_MS, SplashView } from "./splash";
 import type { SceneResult, SceneView, SetupHost, SetupScene } from "./types";
 import { actionKeyId } from "../keys/hints";
@@ -40,14 +39,7 @@ import { ActionButton } from "../overlays/panels/common";
 import { keyTitle } from "../styles/panels/common";
 
 /** Every onboarding scene, in order. */
-export const ALL_SCENES: readonly SetupScene[] = [
-	signInScene,
-	modelScene,
-	glyphScene,
-	composerScene,
-	themeScene,
-	updatesScene,
-];
+export const ALL_SCENES: readonly SetupScene[] = [signInScene, modelScene, glyphScene, composerScene, themeScene];
 
 /** How long the splash takes to dissolve into the first scene (terminal). */
 export const DISSOLVE_MS = 420;

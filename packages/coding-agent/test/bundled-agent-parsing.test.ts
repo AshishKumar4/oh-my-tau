@@ -8,32 +8,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
-import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 
 describe("bundled agent parsing", () => {
-	it("accepts security-reviewer findings with optional remediation metadata", () => {
-		const securityReviewer = getBundledAgent("security-reviewer");
-		const findingValidator = buildOutputValidator(securityReviewer?.output).validator?.validateSection.get(
-			"findings",
-		);
-
-		expect(
-			findingValidator?.({
-				rule_id: "command-injection",
-				title: "Unsanitized command input",
-				summary: "User input reaches a shell command",
-				severity: "high",
-				confidence: "high",
-				category: "injection",
-				locations: [{ path: "src/run.ts", start_line: 10 }],
-				cwe: ["CWE-78"],
-				evidence: [{ label: "data flow", explanation: "Input reaches exec" }],
-				anchor: "run",
-				remediation: "Pass arguments without a shell",
-			}).success,
-		).toBe(true);
-	});
-
 	// #4761: the configured role effort must survive alias expansion and model resolution.
 	it("resolves the configured slow-role effort suffix for reviewer", () => {
 		const gpt55 = buildModel({
@@ -76,7 +52,6 @@ describe("bundled agent parsing", () => {
 
 		for (const [name, role, model] of [
 			["task", "task", "anthropic/sonnet"],
-			["sonic", "smol", "fast/hy3"],
 			["scout", "smol", "fast/hy3"],
 			["reviewer", "slow", "codex/sol"],
 		] as const) {

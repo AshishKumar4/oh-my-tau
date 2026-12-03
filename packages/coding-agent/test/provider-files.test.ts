@@ -66,8 +66,13 @@ describe("resolveProviderFileCredential", () => {
 				login("sk-ant-oat01-regular", "a@example.test", "user:inference user:profile user:file_upload"),
 				login("sk-ant-oat01-year", "b@example.test", "user:inference user:profile"),
 			]);
-			const resolve = (key: string) =>
-				resolveProviderFileCredential({ authStorage, getApiKey: async () => key }, anthropicModel);
+			const resolve = async (key: string) =>
+				(
+					await resolveProviderFileCredential(
+						{ authStorage, getApiKeyWithCredentialForProvider: async () => ({ apiKey: key }) },
+						anthropicModel,
+					)
+				)?.apiKey;
 
 			expect(await resolve("sk-ant-oat01-regular")).toBe("sk-ant-oat01-regular");
 			expect(await resolve("sk-ant-oat01-year")).toBeUndefined();
@@ -370,7 +375,7 @@ function fileManager(dir: TempDir, beforeUpload?: (request: ProviderFileUploadRe
 			if (handle.id) deleted.push(handle.id);
 		},
 	};
-	const manager = new ProviderFileManager(cache, async () => "account-a", [
+	const manager = new ProviderFileManager(cache, async () => ({ apiKey: "account-a" }), [
 		model => (model.provider === "openai" ? client : null),
 	]);
 	return { manager, deleted, uploads: () => uploads };

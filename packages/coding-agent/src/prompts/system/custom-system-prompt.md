@@ -4,7 +4,7 @@
 {{customPrompt}}
 {% if skills %}
 Skills are specialized knowledge. Scan descriptions for your task domain.
-If a skill applies, you MUST read `skill://<name>` before proceeding.
+{% if toolRefs.Skill %}If a skill applies, you MUST load it with `{{ toolRefs.Skill }}` before proceeding.{% else %}If a skill applies, you MUST read `skill://<name>` before proceeding.{% endif %}
 <skills>
 {% for skill in skills %}
 <skill name="{{ skill.name }}">
@@ -13,11 +13,29 @@ If a skill applies, you MUST read `skill://<name>` before proceeding.
 {% endfor %}
 </skills>
 {% endif %}
+{% if agentClient %}
+# Internal URLs
+Most file and bash tools resolve these:
+{% for internalUrl in internalUrls %}
+- {{ internalUrl }}
+{% endfor %}
+{% endif %}
+{% if mountedCommands %}
+# Tool Commands
+The commands documented below run inside `{{ toolRefs.bash | default("bash") }}`: `<tool-name> <positional> [--flag value]`; `<tool-name> --help` prints usage derived from its schema.
+Raw JSON arguments object: `-j '<json>'`, `@file`, or `-` (stdin); bad arguments exit 2 with a usage hint.
+{{toolCommandDocs}}
+{% endif %}
+{% if deferredToolsAnnouncement %}
+{{ deferredToolsAnnouncement }}
+{% endif %}
+{{ fusionLead }}
 {% if hasSkillUriAccess %}
 {% if not skills %}
 Loaded skills remain addressable as `skill://<name>`.
 {% endif %}
 {% endif %}
+
 {% if alwaysApplyRules %}
 {% for rule in alwaysApplyRules %}
 {{ rule.content }}

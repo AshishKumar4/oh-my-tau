@@ -35,7 +35,6 @@ export interface SetupHost {
 	readonly colorBlindMode: boolean;
 	/** Name of the theme in use when setup started. */
 	readonly themeName: string;
-	readonly autoUpdate: boolean;
 	readonly disabledProviders: readonly string[];
 	readonly authStorage: AuthStorage;
 	/** Agent directory (custom themes live under it). */
@@ -45,7 +44,6 @@ export interface SetupHost {
 	previewSymbolPreset?(preset: GlyphPreset | null): void;
 	saveSymbolPreset(preset: GlyphPreset): void;
 	saveComposerShape(shape: string): Promise<void> | void;
-	saveAutoUpdate(enabled: boolean): Promise<void> | void;
 	/** Show a look across the whole UI without saving it (null: back to the one setup started with). */
 	previewTheme?(look: ThemeLook | null): Promise<void> | void;
 	/** Make a look the session's (after its settings were saved). */

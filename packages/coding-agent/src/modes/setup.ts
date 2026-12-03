@@ -7,7 +7,6 @@
 import { type JSXNode, jsx, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 import { getAgentDir, VERSION } from "@oh-my-pi/pi-utils";
-import { canSelfUpdate } from "../cli/update-cli";
 import { cfgDisabledProviders, cfgModelRoleStorage } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { CURRENT_SETUP_VERSION } from "../config/setup-version";
@@ -33,7 +32,6 @@ import {
 	cfgSymbolPreset,
 	cfgThemeDark,
 	cfgThemeLight,
-	cfgUpdateAuto,
 } from "./settings";
 import type { InteractiveModeContext } from "./types";
 import {
@@ -65,8 +63,6 @@ const TERMINAL_ONLY_SCENES: Record<string, true> = {
 const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 	// A terminal serving Glyph Protocol draws omp's icons without a Nerd Font.
 	"glyph-mode": () => !terminalCapabilities().glyphs,
-	// Self-update is not offered in a source checkout or a package-manager install.
-	"auto-update": () => canSelfUpdate(),
 };
 
 /** Bind application preferences and runtime effects to the setup presentation. */
@@ -92,9 +88,6 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		get disabledProviders() {
 			return cfgDisabledProviders.get(ctx.settings);
 		},
-		get autoUpdate() {
-			return cfgUpdateAuto.get(ctx.settings);
-		},
 		get authStorage() {
 			return ctx.session.modelRegistry.authStorage;
 		},
@@ -105,10 +98,6 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		},
 		saveComposerShape: async shape => {
 			cfgComposerShape.set(ctx.settings, shape);
-			await ctx.settings.flush();
-		},
-		saveAutoUpdate: async enabled => {
-			cfgUpdateAuto.set(ctx.settings, enabled);
 			await ctx.settings.flush();
 		},
 		previewTheme: async look => {
