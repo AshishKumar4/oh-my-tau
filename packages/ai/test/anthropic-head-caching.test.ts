@@ -6,7 +6,7 @@
  * asserts the budget. No network: a capturing fetch answers 400.
  */
 import { describe, expect, it } from "bun:test";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -46,7 +46,7 @@ const reply = (text: string, extra?: Partial<AssistantMessage>) =>
 const user = (content: string, extra?: object): Message => ({ role: "user", content, timestamp: 0, ...extra });
 const perCall = (content = "per-call context"): Message => {
 	const message: Message = { role: "developer", content, timestamp: 0 };
-	markPerCallContextMessage(message);
+	markPerCallContextMessage(message, "added");
 	return message;
 };
 /** `user i` / `assistant i` pairs for turns `from..to`; `turn` overrides the per-turn messages. */
@@ -95,7 +95,12 @@ async function capture(
 }
 
 /** One OAuth request aborted once built; `message.requestControls` go on the next turn's reply. */
-async function captureTurn(model: Model<"anthropic-messages">, context: Context, sessionId: string) {
+async function captureTurn(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	sessionId: string,
+	options: AnthropicOptions = {},
+) {
 	const controller = new AbortController();
 	let body: MessageCreateParams | undefined;
 	const message = await streamAnthropic(model, context, {
@@ -103,6 +108,7 @@ async function captureTurn(model: Model<"anthropic-messages">, context: Context,
 		signal: controller.signal,
 		isOAuth: true,
 		sessionId,
+		...options,
 		onPayload: payload => {
 			body = payload as unknown as MessageCreateParams;
 			controller.abort();
@@ -314,12 +320,15 @@ describe("anthropic head caching (general API-key path)", () => {
 	// stable block; the pre-decorated identity block loses its breakpoint so both rolling
 	// message breakpoints survive.
 	it("keeps the head breakpoint on the stable prefix when the recall suffix refreshes", async () => {
+		// Claude Opus 5 carries the claude-code catalog profile; a null override (`harness.mode:
+		// native`) puts it on the native placement.
 		const model = oauthModel("claude-opus-5");
 		const send = (recall: string, messages: Message[]) =>
 			captureTurn(
 				model,
 				{ systemPrompt: ["You are helpful.", "House style.", recall], messages, tools: CONTEXT.tools },
 				"sess-recall",
+				{ harnessProfile: null },
 			);
 		const first = await send("<memories>\nv1\n</memories>", [user("hello")]);
 		const { body: after } = await send("<memories>\nv2\n</memories>", [
@@ -365,6 +374,7 @@ describe("anthropic head caching (general API-key path)", () => {
 				tools: CONTEXT.tools,
 			},
 			"sess-oauth-anchor",
+			{ harnessProfile: null },
 		);
 		expect(cachedSystem(body)).toEqual([textSystem(body).length - 1]);
 		expect(cachedMessages(body)).toEqual([1, 2]);

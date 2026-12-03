@@ -225,7 +225,6 @@ describe("OpenAI GA computer contract", () => {
 		[model("openai-codex-responses", "gpt-5.3-codex-spark"), functionTool],
 		[model("openai-codex-responses", "gpt-5.6-luna"), functionTool],
 		[codex, functionTool],
-		[model("openai-codex-responses", "gpt-5.6-sol"), functionTool],
 		[nativeCodex, nativeTool],
 	] as const)("applies the correct computer tool to $id's regular and Lite requests", async (target, expected) => {
 		const otherTool: Tool = { name: "read", description: "read", parameters: type({ path: "string" }) };
@@ -244,6 +243,28 @@ describe("OpenAI GA computer contract", () => {
 		expect(lite.tools).toBeUndefined();
 		expect(lite.input?.[0]).toMatchObject({ type: "additional_tools", role: "developer", tools: [expected] });
 		expect(lite.tool_choice).toBe("required");
+	});
+
+	// GPT-5.6 Sol on the Codex route serves Codex Code Mode (harness profile "codex"): each request carries
+	// its surface as an `additional_tools` item, and a forced choice narrows it to the chosen function, so
+	// the regular and Lite requests agree.
+	test("serves gpt-5.6-sol's computer tool as a Code Mode function on regular and Lite requests", async () => {
+		const otherTool: Tool = { name: "read", description: "read", parameters: type({ path: "string" }) };
+		const context = { ...computerContext, tools: [computerTool, otherTool] };
+		const target = model("openai-codex-responses", "gpt-5.6-sol");
+		for (const responsesLite of [false, true]) {
+			const body = await buildTransformedCodexRequestBody(target, context, {
+				toolChoice: nativeTool,
+				responsesLite,
+			});
+			expect(body.tools).toBeUndefined();
+			expect(body.tool_choice).toBe("required");
+			expect(body.input?.[0]).toMatchObject({
+				type: "additional_tools",
+				role: "developer",
+				tools: [{ type: "namespace", name: "functions", tools: [functionTool] }],
+			});
+		}
 	});
 
 	test("pairs in-memory computer results for an explicit Codex native opt-in", () => {

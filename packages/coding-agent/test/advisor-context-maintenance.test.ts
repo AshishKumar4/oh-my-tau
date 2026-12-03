@@ -37,8 +37,12 @@ const count = (text: string, needle: string) => text.split(needle).length - 1;
 const responsesWire = (model: Model, context: Context) =>
 	JSON.stringify(buildParams(model as Model<"openai-responses">, context, undefined, undefined).params.input);
 
+/**
+ * A usage report from `reporter`. Usage anchors only the context of the model that reported it
+ * (`Tokenizer.countsUsageOf`), so a test anchors with the model the advisor runs.
+ */
 function usageAnchor(
-	advisorMock: MockModel,
+	reporter: Pick<Model, "api" | "provider" | "id">,
 	timestamp: number,
 	cost = 0,
 	text = "prior advisor output",
@@ -46,9 +50,9 @@ function usageAnchor(
 	return {
 		role: "assistant",
 		content: [{ type: "text", text }],
-		api: advisorMock.api,
-		provider: advisorMock.provider,
-		model: advisorMock.id,
+		api: reporter.api,
+		provider: reporter.provider,
+		model: reporter.id,
 		usage: {
 			input: 200,
 			output: 150,
@@ -94,6 +98,12 @@ function expectNativeReplay(wire: string): void {
 	expect(count(wire, "native-retained-decision")).toBe(1);
 	expect(count(wire, "advisor-native-state")).toBe(1);
 }
+
+const CACHE_READ_TOKENS = 371_200;
+
+const INPUT_TOKENS = 200;
+
+const OUTPUT_TOKENS = 150;
 
 describe("AgentSession advisor context maintenance", () => {
 	let tempDir: TempDir;
@@ -197,8 +207,8 @@ describe("AgentSession advisor context maintenance", () => {
 		const apiKeySpy = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([nativeModel, sameProviderModel, crossProviderModel]);
 		advisor.state.messages.push(
-			usageAnchor(advisorMock, Date.now() - 2_000),
-			usageAnchor(advisorMock, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now() - 2_000),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
 		);
 		return { ...opened, advisorMock, apiKeySpy, crossProviderModel, nativeModel, sameProviderModel };
 	}
@@ -206,8 +216,8 @@ describe("AgentSession advisor context maintenance", () => {
 	function seedNativeHistory(advisor: Agent, advisorMock: MockModel, provider: string): AgentMessage[] {
 		advisor.replaceMessages([
 			nativeSummary(provider),
-			usageAnchor(advisorMock, Date.now() - 1_000),
-			usageAnchor(advisorMock, Date.now()),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now()),
 		]);
 		return [...advisor.state.messages];
 	}
@@ -223,7 +233,7 @@ describe("AgentSession advisor context maintenance", () => {
 
 	it("maintains a 371,200-token cached advisor context before the 372,000-token window", async () => {
 		const { advisor, advisorMock, settings } = createHarness();
-		const anchor = usageAnchor(advisorMock, Date.now() - 1_000, 0.5);
+		const anchor = usageAnchor(advisor.state.model, Date.now() - 1_000, 0.5);
 		advisor.emitExternalEvent({ type: "message_end", message: anchor });
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 
@@ -249,7 +259,7 @@ describe("AgentSession advisor context maintenance", () => {
 			provider: "anthropic",
 			contextWindow: CONTEXT_WINDOW + 1,
 		});
-		const { advisor, advisorMock, modelRegistry } = createHarness(key(promotion), true);
+		const { advisor, advisorMock, modelRegistry } = createHarness(`${promotion.provider}/${promotion.id}`, true);
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
 		const credentialStarted = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
@@ -264,7 +274,10 @@ describe("AgentSession advisor context maintenance", () => {
 			}
 			return "test-key";
 		});
-		advisor.emitExternalEvent({ type: "message_end", message: usageAnchor(advisorMock, Date.now() - 1_000) });
+		advisor.emitExternalEvent({
+			type: "message_end",
+			message: usageAnchor(advisor.state.model, Date.now() - 1_000),
+		});
 
 		const prompt = session.prompt("trigger advisor context promotion");
 		await credentialStarted.promise;
@@ -387,8 +400,8 @@ describe("AgentSession advisor context maintenance", () => {
 		const getApiKey = vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		// Two turns so compaction summarizes older history while retaining the newest.
 		advisor.state.messages.push(
-			usageAnchor(advisorMock, Date.now() - 2_000),
-			usageAnchor(advisorMock, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now() - 2_000),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
 		);
 		const previousAdvisorMessages = [...advisor.state.messages];
 
@@ -470,7 +483,7 @@ describe("AgentSession advisor context maintenance", () => {
 
 			primaryMock.push({ content: ["second primary update complete"] });
 			advisorMock.push({ content: ["second advisor review complete"] });
-			advisor.state.messages.push(usageAnchor(advisorMock, Date.now()));
+			advisor.state.messages.push(usageAnchor(advisor.state.model, Date.now()));
 			await session.prompt("second update after native maintenance");
 			expect(requests).toHaveLength(2);
 			expectFirstReplay(JSON.stringify(requests[1].input));
@@ -505,7 +518,7 @@ describe("AgentSession advisor context maintenance", () => {
 			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 			advisor.state.messages.push(
 				{ role: "user", content: "archived readable decision", timestamp: Date.now() - 3_000 },
-				usageAnchor(advisorMock, Date.now() - 2_000),
+				usageAnchor(advisor.state.model, Date.now() - 2_000),
 				{ role: "user", content: "retained-readable-tail", timestamp: Date.now() - 1_000 },
 			);
 			vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -604,15 +617,26 @@ describe("AgentSession advisor context maintenance", () => {
 	it("keeps native history when only an incompatible summarizer has credentials", async () => {
 		const { advisor, advisorMock, nativeModel, crossProviderModel, settings, apiKeySpy } =
 			createAdvisorFallbackHarness();
-		const previousMessages = seedNativeHistory(advisor, advisorMock, nativeModel.provider);
-		settings.setModelRole("smol", key(crossProviderModel));
+		advisor.replaceMessages([
+			nativeSummary(nativeModel.provider),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now()),
+		]);
+		const previousMessages = [...advisor.state.messages];
+		settings.setModelRole("smol", `${crossProviderModel.provider}/${crossProviderModel.id}`);
 		apiKeySpy.mockImplementation(async model => (model.provider === "openai" ? undefined : "test-key"));
-		const compactSpy = mockCompactResult("unreadable history was discarded");
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "unreadable history was discarded",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: 42,
+		}));
 
 		await session.prompt("attempt maintenance with no native credentials");
 
 		expect(advisor.state.messages.slice(0, previousMessages.length)).toEqual(previousMessages);
-		expectNativeReplay(JSON.stringify(buildOpenAiNativeHistory(advisorMock.calls[0].context.messages, nativeModel)));
+		const wire = JSON.stringify(buildOpenAiNativeHistory(advisorMock.calls[0].context.messages, nativeModel));
+		expect(wire.match(/native-retained-decision/g)).toHaveLength(1);
+		expect(wire.match(/advisor-native-state/g)).toHaveLength(1);
 		expect(compactSpy).not.toHaveBeenCalled();
 	});
 
@@ -647,8 +671,8 @@ describe("AgentSession advisor context maintenance", () => {
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		advisor.state.messages.push(
 			{ role: "user", content: "original-private-advisor-decision", timestamp: Date.now() - 3_000 },
-			usageAnchor(advisorMock, Date.now() - 2_000),
-			usageAnchor(advisorMock, Date.now() - 1_000),
+			usageAnchor(advisor.state.model, Date.now() - 2_000),
+			usageAnchor(advisor.state.model, Date.now() - 1_000),
 		);
 		const previousMessages = [...advisor.state.messages];
 		mockCompactResult("unusable replacement", { preserveData: nativeSummary("openai").preserveData });
@@ -781,62 +805,97 @@ describe("AgentSession advisor context maintenance", () => {
 	it("preserves native compaction state across advisor compactions", async () => {
 		const opus46 = getBundledModel("anthropic", "claude-opus-4-6");
 		if (!opus46) throw new Error("Expected bundled opus model");
-		const advisorMock = createMockModel({
-			provider: "anthropic",
-			contextWindow: CONTEXT_WINDOW,
-			responses: ["current", "second", "third"].map(n => ({ content: [`advisor reviewed ${n} update`] })),
-		});
-		const primary = createMockModel({
+		const primaryMock = createMockModel({
 			provider: "anthropic",
 			responses: [{ content: ["primary complete"] }, { content: ["primary complete again"] }],
 		});
-		const { advisor, modelRegistry } = openSession(advisorMock, { modelRoles: { advisor: key(opus46) } }, primary);
+		const advisorMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			responses: [
+				{ content: ["advisor reviewed current update"] },
+				{ content: ["advisor reviewed second update"] },
+				{ content: ["advisor reviewed third update"] },
+			],
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "1",
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"contextPromotion.enabled": false,
+		});
+		settings.setModelRole("advisor", `${opus46.provider}/${opus46.id}`);
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorStreamFn: advisorMock.stream,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be active");
 		advisor.setModel(opus46);
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([opus46]);
-		// Opus 4-6's 1M window thresholds at 690k and only the newest usage report
-		// anchors the estimate, so each anchor must clear 690k on its own.
+		// Opus 4-6 has a 1M-token window against a reserve-based threshold, and
+		// only the newest usage report anchors the estimate — so the anchors
+		// themselves must each clear ~850k, where the shared helper's 371k
+		// suffices for the fallback harness's 400k windows.
+		const hugeAnchor = (timestamp: number): AssistantMessage => {
+			const anchor = usageAnchor(advisor.state.model, timestamp);
+			const usage = { ...anchor.usage, cacheRead: 950_000 };
+			return { ...anchor, usage: { ...usage, totalTokens: usage.input + usage.output + usage.cacheRead } };
+		};
 		const seedOverflow = (base: number): void => {
-			for (let i = 0; i < 2; i++) {
-				const anchor = usageAnchor(advisorMock, base + i);
-				advisor.state.messages.push({
-					...anchor,
-					usage: { ...anchor.usage, cacheRead: 950_000, totalTokens: 950_350 },
-				});
-			}
+			for (let i = 0; i < 2; i++) advisor.state.messages.push(hugeAnchor(base + i));
 		};
 		seedOverflow(Date.now() - 4_000);
-		const nativePayload = {
-			provider: "anthropic",
-			content: "native advisor summary",
-			encryptedContent: "enc_advisor_0",
-			filesText: "<files>\n# /repo/\nold.ts (Read)\n</files>",
-		};
 		const nativePreserveData = {
-			anthropicCompaction: { ...nativePayload, model: "claude-opus-4-6", usedTokens: 60_000 },
+			anthropicCompaction: {
+				provider: "anthropic",
+				content: "native advisor summary",
+				encryptedContent: "enc_advisor_0",
+				filesText: "<files>\n# /repo/\nold.ts (Read)\n</files>",
+				model: "claude-opus-4-6",
+				usedTokens: 60_000,
+			},
 		};
-		const compactSpy = mockCompactResult("native advisor summary", {
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "native advisor summary",
 			shortSummary: "native advisor",
+			firstKeptEntryId: preparation.firstKeptEntryId,
 			tokensBefore: 60_000,
 			preserveData: nativePreserveData,
-		});
-		const summaryAt = (index: number) => {
-			const message = advisor.state.messages[index];
-			if (message?.role !== "compactionSummary") throw new Error("Expected advisor compaction summary");
-			return message;
-		};
+		}));
 
 		await session.prompt("small current update");
 
 		// The in-memory summary replays the native block on later requests...
 		expect(compactSpy.mock.calls).toHaveLength(1);
-		const first = summaryAt(0);
-		expect(first.providerPayload).toEqual({ type: "anthropicCompaction", ...nativePayload });
-		expect("preserveData" in first && first.preserveData).toEqual(nativePreserveData);
-		// The rewrite marker predates the retained tail, keeping its bound thinking and cached prefix.
-		expect(first.historyRewriteAt).toBeLessThan(advisor.state.messages[1]!.timestamp);
-		const firstRewriteMarker = first.historyRewriteAt;
-
+		const [summaryMessage] = advisor.state.messages;
+		expect(summaryMessage?.role).toBe("compactionSummary");
+		if (summaryMessage?.role !== "compactionSummary") throw new Error("Expected advisor compaction summary");
+		expect(summaryMessage.providerPayload).toEqual({
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			content: "native advisor summary",
+			encryptedContent: "enc_advisor_0",
+			filesText: "<files>\n# /repo/\nold.ts (Read)\n</files>",
+		});
+		expect((summaryMessage as unknown as { preserveData?: unknown }).preserveData).toEqual(nativePreserveData);
+		// The native summary's rewrite marker predates the retained tail, so
+		// the next request keeps the tail's bound thinking and cached prefix.
+		const retainedTail = advisor.state.messages[1];
+		if (!retainedTail) throw new Error("Expected retained advisor tail");
+		expect(summaryMessage.historyRewriteAt).toBeLessThan(retainedTail.timestamp);
+		const firstRewriteMarker = summaryMessage.historyRewriteAt;
 		// ...and the next maintenance round feeds it back into preparation.
 		seedOverflow(Date.now());
 		await session.prompt("second update");
@@ -845,8 +904,12 @@ describe("AgentSession advisor context maintenance", () => {
 		const secondPreparation = compactSpy.mock.calls[1]?.[0];
 		expect(secondPreparation?.previousSummary).toBe("native advisor summary");
 		expect(secondPreparation?.previousPreserveData).toEqual(nativePreserveData);
-		// One stable rewrite point across compactions.
-		expect(summaryAt(0).historyRewriteAt).toBe(firstRewriteMarker);
+		// The second summary reuses the first round's marker instead of minting
+		// a fresh one, keeping one stable rewrite point across compactions.
+		const [secondSummary] = advisor.state.messages;
+		expect(secondSummary?.role).toBe("compactionSummary");
+		if (secondSummary?.role !== "compactionSummary") throw new Error("Expected second advisor summary");
+		expect(secondSummary.historyRewriteAt).toBe(firstRewriteMarker);
 	});
 
 	describe("during a running review", () => {
@@ -904,7 +967,8 @@ describe("AgentSession advisor context maintenance", () => {
 	});
 
 	it("ignores usage reported before the newest prune and anchors again on a later report", () => {
-		const { advisor, advisorMock } = createHarness();
+		const { advisor } = createHarness();
+		const anchored = CACHE_READ_TOKENS + INPUT_TOKENS + OUTPUT_TOKENS;
 		const prunedAt = Date.now() - 500;
 		const pruned = {
 			role: "toolResult",
@@ -915,10 +979,12 @@ describe("AgentSession advisor context maintenance", () => {
 			timestamp: Date.now() - 2_000,
 			prunedAt,
 		} as AgentMessage;
-		// This report predates the rewrite, so it still counts the removed bytes.
-		advisor.state.messages.push(pruned, usageAnchor(advisorMock, prunedAt - 500));
-		expect(session.getAdvisorStats().contextTokens).toBeLessThan(ANCHOR_TOKENS);
-		advisor.state.messages.push(usageAnchor(advisorMock, prunedAt + 500));
-		expect(session.getAdvisorStats().contextTokens).toBeGreaterThanOrEqual(ANCHOR_TOKENS);
+		// This report was made before the rewrite, so it still counts the removed bytes.
+		advisor.state.messages.push(pruned, usageAnchor(advisor.state.model, prunedAt - 500));
+		expect(session.getAdvisorStats().contextTokens).toBeLessThan(anchored);
+
+		// A report made after the rewrite describes the context as it is now.
+		advisor.state.messages.push(usageAnchor(advisor.state.model, prunedAt + 500));
+		expect(session.getAdvisorStats().contextTokens).toBeGreaterThanOrEqual(anchored);
 	});
 });

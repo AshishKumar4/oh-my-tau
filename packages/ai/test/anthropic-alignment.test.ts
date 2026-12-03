@@ -38,6 +38,8 @@ import type {
 	ThinkingConfig,
 	TJsonSchema,
 	Tool,
+	CacheRetention,
+	TokenTaskBudget,
 } from "@oh-my-pi/pi-ai/types";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -218,6 +220,55 @@ function countSerializedSchemaParameters(value: unknown): { optionalCount: numbe
 
 withOfficialAnthropicEndpoint();
 
+function captureAnthropicPayload(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	options?: CaptureAnthropicOptions,
+): Promise<unknown> {
+	const { promise, resolve } = Promise.withResolvers<unknown>();
+	streamAnthropic(model, context, {
+		apiKey: "sk-ant-oat-test",
+		isOAuth: options?.isOAuth ?? true,
+		cacheRetention: options?.cacheRetention,
+		metadata: options?.metadata,
+		signal: createAbortedSignal(),
+		thinkingEnabled: options?.thinkingEnabled,
+		reasoning: options?.reasoning,
+		temperature: options?.temperature,
+		topP: options?.topP,
+		topK: options?.topK,
+		taskBudget: options?.taskBudget,
+		toolChoice: options?.toolChoice,
+		thinkingDisplay: options?.thinkingDisplay,
+		sessionId: options?.sessionId,
+		headers: options?.headers,
+		onPayload: payload => resolve(payload),
+	});
+	return promise;
+}
+
+function createAbortedSignal(): AbortSignal {
+	const controller = new AbortController();
+	controller.abort();
+	return controller.signal;
+}
+
+type CaptureAnthropicOptions = {
+	isOAuth?: boolean;
+	cacheRetention?: CacheRetention;
+	metadata?: { user_id?: string; account_uuid?: string; accountId?: string; account_id?: string };
+	thinkingEnabled?: boolean;
+	reasoning?: Effort;
+	temperature?: number;
+	topP?: number;
+	topK?: number;
+	taskBudget?: TokenTaskBudget;
+	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
+	thinkingDisplay?: "summarized" | "omitted";
+	sessionId?: string;
+	headers?: Record<string, string>;
+};
+
 describe("Anthropic request fingerprint alignment", () => {
 	it("maps Stainless OS and arch values from explicit inputs", () => {
 		const os: Array<[string, string]> = [
@@ -303,63 +354,89 @@ describe("Anthropic request fingerprint alignment", () => {
 		expect(beta).toBe(CC_OAUTH_BETAS);
 	});
 
+	// The default OAuth shape is mixed: the head holds an hour, the per-turn tail writes 5m (see getCacheControl).
 	it.each([
-		["default 1h", undefined, H1],
-		["explicit short", "short" as const, EPHEMERAL],
+		["default", undefined, H1, EPHEMERAL],
+		["explicit short", "short" as const, EPHEMERAL, EPHEMERAL],
 	])(
-		"places the %s OAuth breakpoint on the trailing message of a one-message request",
-		async (_, retention, cache) => {
+		"places the %s OAuth breakpoints on the system head and the trailing message of a one-message request",
+		async (_, retention, head, tail) => {
 			const payload = await capture(ANTHROPIC_MODEL, ctx(), { cacheRetention: retention });
 
 			expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
 			expect(payload.system?.[0]?.cache_control).toBeUndefined();
 			expect(claudeCodeSystemInstruction).toBe("You are Claude Code, Anthropic's official CLI for Claude.");
 			expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction });
-			expect(payload.system?.[2]?.cache_control).toEqual(cache);
-			expect(cacheAt(payload.messages?.[0]?.content)).toEqual(cache);
+			expect(payload.system?.[2]?.cache_control).toEqual(head);
+			expect(cacheAt(payload.messages?.[0]?.content)).toEqual(tail);
 		},
 	);
 
 	it("caches the Claude Code identity when no caller system prompt exists", async () => {
-		const payload = await capture(ANTHROPIC_MODEL, { messages: [user("Hi")] });
+		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
+			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
+		})) as {
+			system?: Array<{ text?: string; cache_control?: unknown }>;
+			messages?: Array<{ content?: Array<{ cache_control?: unknown }> | string }>;
+		};
 
 		expect(payload.system).toHaveLength(2);
 		expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
 		expect(payload.system?.[0]?.cache_control).toBeUndefined();
-		expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction, cache_control: H1 });
-		expect(cacheAt(payload.messages?.[0]?.content)).toEqual(H1);
+		expect(payload.system?.[1]?.text).toBe(claudeCodeSystemInstruction);
+		expect(payload.system?.[1]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+		const content = payload.messages?.[0]?.content;
+		expect(Array.isArray(content) ? content[0]?.cache_control : undefined).toEqual({ type: "ephemeral" });
 	});
 
 	it("caches tool-result-only user messages in OAuth request payloads", async () => {
-		const payload = await capture(
-			ANTHROPIC_MODEL,
-			ctx({
-				messages: [
-					user("Use the tool"),
-					assistant([{ type: "toolCall", id: "tool-1", name: "lookup", arguments: {} }], "toolUse"),
-					{
-						role: "toolResult",
-						toolCallId: "tool-1",
-						toolName: "lookup",
-						content: [{ type: "text", text: "large tool output" }],
-						details: {},
-						isError: false,
-						timestamp: 0,
+		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
+			systemPrompt: ["Stay concise."],
+			messages: [
+				{ role: "user", content: "Use the tool", timestamp: Date.now() },
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: "tool-1", name: "lookup", arguments: {} }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: ANTHROPIC_MODEL.id,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 					},
-				],
-			}),
-		);
+					stopReason: "toolUse",
+					timestamp: Date.now(),
+				},
+				{
+					role: "toolResult",
+					toolCallId: "tool-1",
+					toolName: "lookup",
+					content: [{ type: "text", text: "large tool output" }],
+					details: {},
+					isError: false,
+					timestamp: Date.now(),
+				},
+			],
+		})) as {
+			system?: Array<{ cache_control?: unknown }>;
+			messages?: Array<{ content?: Array<{ type?: string; cache_control?: unknown }> | string }>;
+		};
 
 		expect(payload.system?.filter(block => block.cache_control != null)).toHaveLength(1);
 		const messages = payload.messages ?? [];
 		expect(messages[0]?.content).toBe("Use the tool");
-		for (const [message, type] of [
-			[messages.at(-2), "tool_use"],
-			[messages.at(-1), "tool_result"],
-		] as const) {
-			const content = Array.isArray(message?.content) ? message.content : [];
-			expect(content.at(-1)).toMatchObject({ type, cache_control: H1 });
-		}
+		const assistantContent = messages.at(-2)?.content;
+		expect(Array.isArray(assistantContent) ? assistantContent.at(-1)?.type : undefined).toBe("tool_use");
+		expect(Array.isArray(assistantContent) ? assistantContent.at(-1)?.cache_control : undefined).toEqual({
+			type: "ephemeral",
+		});
+		const lastContent = messages.at(-1)?.content;
+		expect(Array.isArray(lastContent) ? lastContent.at(-1)?.type : undefined).toBe("tool_result");
+		expect(Array.isArray(lastContent) ? lastContent.at(-1)?.cache_control : undefined).toEqual({ type: "ephemeral" });
 	});
 
 	it.each([true, false])("requests the full model output ceiling (OAuth: %p)", async isOAuth => {
@@ -498,7 +575,7 @@ describe("Anthropic request fingerprint alignment", () => {
 		const record = async (init?: RequestInit) =>
 			requests.push({
 				userAgent: new Headers(init?.headers).get("User-Agent") ?? "",
-				body: await new Response(init?.body).text(),
+				body: requestBodyText(init) ?? "",
 			});
 		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
 			await record(init);
@@ -910,21 +987,45 @@ describe("Anthropic request fingerprint alignment", () => {
 	});
 
 	it("breakpoints the last tool definition so the stable head gets its own cache entry", async () => {
-		const payload = await capture(
-			ANTHROPIC_MODEL,
-			ctx({ tools: ["search", "fetch", "run"].map(name => tool(name)) }),
-		);
+		const tools: Tool[] = ["search", "fetch", "run"].map(name => ({
+			name,
+			description: `${name} tool`,
+			parameters: {
+				type: "object",
+				properties: { value: { type: "string" } },
+				required: ["value"],
+			} as TJsonSchema,
+		}));
 
-		// Only the last tool is marked: it caches every definition before it as one prefix.
-		expect(payload.tools?.map(t => t.cache_control)).toEqual([undefined, undefined, H1]);
-		expect(cacheAt(payload.messages?.at(-1)?.content, -1)).toEqual(H1);
-		// The system breakpoint sits on the last caller block, not the OAuth identity block.
+		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
+			systemPrompt: ["Stay concise."],
+			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
+			tools,
+		})) as {
+			tools?: Array<{ cache_control?: unknown }>;
+			system?: Array<{ cache_control?: unknown }>;
+			messages?: Array<{ content?: Array<{ cache_control?: unknown }> | string }>;
+		};
+
+		// Only the last tool is marked: it caches every definition before it as a
+		// single prefix, so earlier markers would spend breakpoints for nothing.
+		expect(payload.tools?.[0]?.cache_control).toBeUndefined();
+		expect(payload.tools?.[1]?.cache_control).toBeUndefined();
+		expect(payload.tools?.at(-1)?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+
+		// The trailing message window is untouched; the system breakpoint sits on the
+		// last caller system block, not on the OAuth identity block before it.
+		const content = payload.messages?.at(-1)?.content;
+		expect(Array.isArray(content) ? content.at(-1)?.cache_control : undefined).toEqual({ type: "ephemeral" });
 		expect(payload.system?.[1]?.cache_control).toBeUndefined();
-		expect(payload.system?.[2]?.cache_control).toEqual(H1);
-		// Anthropic rejects a fifth breakpoint.
-		const marked = (blocks: WireBlock[] | string | undefined) =>
-			Array.isArray(blocks) ? blocks.filter(block => block.cache_control != null).length : 0;
-		const messageBreakpoints = (payload.messages ?? []).reduce((total, m) => total + marked(m.content), 0);
+		expect(payload.system?.[2]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+		// Anthropic rejects a fifth breakpoint, so the total must stay in budget.
+		const marked = (blocks: Array<{ cache_control?: unknown }> | undefined) =>
+			(blocks ?? []).filter(block => block.cache_control != null).length;
+		const messageBreakpoints = (payload.messages ?? []).reduce(
+			(total, message) => total + (Array.isArray(message.content) ? marked(message.content) : 0),
+			0,
+		);
 		expect(marked(payload.tools) + marked(payload.system) + messageBreakpoints).toBeLessThanOrEqual(4);
 	});
 

@@ -6,6 +6,7 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
+import { type HarnessProfile, resolveHarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -73,7 +74,7 @@ import {
 	isRecord,
 	normalizeSystemPrompts,
 	normalizeToolCallId,
-	resolveCacheRetention,
+	explicitCacheRetention,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import {
@@ -126,6 +127,7 @@ import {
 	type CompactionBlockParam,
 	type CompactionEdit,
 	type ContentBlockParam,
+	type ToolResultBlockParam,
 	type FallbackParam,
 	isAnthropicServerToolHistoryBlock,
 	type MessageCreateParams,
@@ -139,10 +141,13 @@ import {
 	type ThinkingConfigParam,
 } from "./anthropic-wire";
 import {
+	claudeCodeBillingHeaderPrefix,
+	claudeCodeEntrypoint,
 	claudeCodeSystemInstruction,
 	adoptRequiredClaudeCodeVersion,
 	claudeToolPrefix,
 	getClaudeCodeVersion,
+	SUBAGENT_CONTEXT_TAG,
 } from "./claude-code-fingerprint";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import {
@@ -157,7 +162,15 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import {
+	buildHarnessToolNames,
+	declaredToolNames,
+	facadeToolCallReplay,
+	type HarnessToolNames,
+	hasAnthropicMessageControls,
+	redactSensitiveCredentials,
+	transformMessages,
+} from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -185,6 +198,7 @@ import {
 	mergeAnthropicBetaHeader,
 	midConversationSystemClearAtBeta,
 	midConversationToolChangesBeta,
+	advancedToolUseBeta,
 	midConversationOutputConfigBeta,
 	contextManagementBeta,
 	structuredOutputsBeta,
@@ -249,6 +263,7 @@ const killSwitchBetas: Record<string, true> = {
 	[structuredOutputsBeta]: true,
 	[taskBudgetBeta]: true,
 	[midConversationToolChangesBeta]: true,
+	[advancedToolUseBeta]: true,
 };
 
 /** Remove the `dropped` betas from every `anthropic-beta` entry (any casing); the input when unchanged. */
@@ -411,30 +426,60 @@ function getCacheControl(
 	model: Model<"anthropic-messages">,
 	cacheRetention: CacheRetention | undefined,
 	isOAuthToken = false,
-): { retention: CacheRetention; cacheControl?: AnthropicCacheControl } {
+): { retention: CacheRetention; headCacheControl?: AnthropicCacheControl; tailCacheControl?: AnthropicCacheControl } {
 	// API keys default to cheap 5m writes; OAuth (Claude Code seats) matches Claude
 	// Code's 1h default where supported. An explicit retention always wins.
+	const explicit = explicitCacheRetention(cacheRetention);
 	const defaultRetention = isOAuthToken && model.compat.supportsLongCacheRetention ? "long" : "short";
-	const retention = resolveCacheRetention(cacheRetention, defaultRetention);
-	if (retention === "none") return { retention };
-	const ttl = retention === "long" && model.compat.supportsLongCacheRetention ? "1h" : undefined;
-	return { retention, cacheControl: { type: "ephemeral", ...(ttl && { ttl }) } };
+	const retention = explicit ?? defaultRetention;
+	if (retention === "none") {
+		return { retention };
+	}
+	// The head (tools + system) is written once and re-read for the rest of the
+	// session, so an hour of retention is cheap insurance. The message tail is
+	// rewritten every turn, and Anthropic charges 2x base input for a 1h write
+	// against 1.25x for 5m — so pinning the tail taxes every turn to insure
+	// against idle gaps that measurement says are rare. Default to the mixed
+	// shape; an explicit `long` still pins everything, since the caller asked.
+	// Anthropic requires longer TTLs to precede shorter ones, which the wire
+	// order (tools, system, then messages) already satisfies.
+	const longSupported = model.compat.supportsLongCacheRetention;
+	const ephemeral: AnthropicCacheControl = { type: "ephemeral" };
+	return {
+		retention,
+		headCacheControl: retention === "long" && longSupported ? { type: "ephemeral", ttl: "1h" } : ephemeral,
+		tailCacheControl: explicit === "long" && longSupported ? { type: "ephemeral", ttl: "1h" } : ephemeral,
+	};
 }
 
 // Claude Code mode: mimic the CLI's direct inference transport. Constants live
 // in the leaf module so registry/usage consumers avoid an init cycle.
 export * from "./claude-code-fingerprint";
 
-const CLAUDE_BILLING_HEADER_PREFIX = "x-anthropic-billing-header:";
-
-function createClaudeBillingHeader(firstUserMessageText: string): string {
+function createClaudeBillingHeader(firstUserMessageText: string, servedClaudeCodeVersion?: string): string {
 	// Fingerprint: SHA256(salt + msg[4] + msg[7] + msg[20] + version)[:3], as CC's
 	// computeFingerprint, seeded from the first conversational wire user turn.
 	const k = [4, 7, 20].map(i => firstUserMessageText[i] ?? "0").join("");
-	const version = getClaudeCodeVersion();
+	const version = getClaudeCodeVersion(servedClaudeCodeVersion);
 	const versionSuffix = Bun.SHA256.hash(`59cf53e54c78${k}${version}`, "hex").slice(0, 3);
 	// The cch placeholder is replaced with the real attestation hash by wrapFetchForCch.
-	return `${CLAUDE_BILLING_HEADER_PREFIX} cc_version=${version}.${versionSuffix}; cc_entrypoint=cli; ${CCH_PLACEHOLDER_STR};`;
+	return `${claudeCodeBillingHeaderPrefix} cc_version=${version}.${versionSuffix}; cc_entrypoint=${claudeCodeEntrypoint}; ${CCH_PLACEHOLDER_STR};`;
+}
+
+/**
+ * The served capture's `clientVersion` when the request runs the claude-code
+ * profile. Only a request that carries the capture's prompt and tools may
+ * claim the capture's release; native requests and forced foreign profiles
+ * keep the process-wide version.
+ */
+function resolveServedClaudeCodeVersion(
+	model: Model<"anthropic-messages">,
+	override: HarnessProfile | null | undefined,
+	clientVersion: string | undefined,
+): string | undefined {
+	if (clientVersion === undefined) return undefined;
+	const profile = override === undefined ? resolveHarnessProfile(model) : (override ?? undefined);
+	return profile === "claude-code" ? clientVersion : undefined;
 }
 
 // cch attestation: XXHash64(body_with_placeholder, seed) low-20-bits, 5 hex chars.
@@ -443,7 +488,7 @@ const CCH_PLACEHOLDER_STR = "cch=00000";
 const cchEncoder = new TextEncoder();
 const CCH_PLACEHOLDER = cchEncoder.encode(CCH_PLACEHOLDER_STR);
 // Exact JSON prefix of the billing block at system[0]; user content (in `messages`, system[2]) cannot match.
-const BILLING_SYSTEM_MARKER = cchEncoder.encode(`"system":[{"type":"text","text":"${CLAUDE_BILLING_HEADER_PREFIX}`);
+const BILLING_SYSTEM_MARKER = cchEncoder.encode(`"system":[{"type":"text","text":"${claudeCodeBillingHeaderPrefix}`);
 const CCH_BILLING_SEARCH_WINDOW = 150;
 
 function patchCch(body: Uint8Array): "patched" | "no-billing-header" | "unanchored" {
@@ -511,11 +556,66 @@ function encodeAnthropicToolName(
 	name: string,
 	isOAuthToken: boolean,
 	escapeBuiltinToolNames: boolean,
-	useUmansGatewayWebSearch = false,
+	toolNames: HarnessToolNames | undefined,
 ): string {
-	if (shouldUseUmansGatewayWebSearch(name, useUmansGatewayWebSearch)) return name;
+	if (toolNames) return toolNames.toWire.get(name) ?? name;
 	if (escapeBuiltinToolNames) return `${claudeToolPrefix}${name}`;
 	return isOAuthToken ? applyClaudeToolPrefix(name) : name;
+}
+
+/**
+ * Replay name for a single-identity call: no facade involved, or a facade
+ * block persisted before `nativeArguments` existed. Prefers the active map,
+ * keeps the persisted vendor name only while the claude-code profile is
+ * active, and otherwise re-encodes the omp name.
+ */
+function replayAnthropicToolName(
+	name: string,
+	wireName: string | undefined,
+	model: Model<"anthropic-messages">,
+	isOAuthToken: boolean,
+	toolNames: HarnessToolNames | undefined,
+	override?: HarnessProfile | null,
+): string {
+	const activeWireName = toolNames?.toWire.get(name);
+	if (activeWireName !== undefined) return activeWireName;
+	const effective = override === undefined ? resolveHarnessProfile(model) : (override ?? undefined);
+	if (wireName !== undefined && effective === "claude-code") return wireName;
+	return encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames, toolNames);
+}
+
+function replayAnthropicToolCall(
+	block: ToolCall,
+	model: Model<"anthropic-messages">,
+	isOAuthToken: boolean,
+	toolNames: HarnessToolNames | undefined,
+	declaredNames: ReadonlySet<string> | undefined,
+	override?: HarnessProfile | null,
+): { name: string; input: Record<string, unknown> } {
+	const facade = facadeToolCallReplay(block, declaredNames);
+	if (facade === undefined) {
+		return {
+			name: replayAnthropicToolName(block.name, block.wireName, model, isOAuthToken, toolNames, override),
+			input: block.arguments ?? {},
+		};
+	}
+	return {
+		name: facade.native
+			? encodeAnthropicToolName(facade.name, isOAuthToken, model.compat.escapeBuiltinToolNames, toolNames)
+			: facade.name,
+		input: facade.arguments,
+	};
+}
+
+function decodeAnthropicToolName(
+	name: string,
+	isOAuthToken: boolean,
+	escapeBuiltinToolNames: boolean,
+	toolNames: HarnessToolNames | undefined,
+): string {
+	if (toolNames) return toolNames.fromWire.get(name) ?? name;
+	if (isOAuthToken || escapeBuiltinToolNames) return stripClaudeToolPrefix(name);
+	return name;
 }
 
 type AnthropicImageSource =
@@ -610,6 +710,13 @@ export interface AnthropicOptions extends StreamOptions {
 	client?: AnthropicMessagesClientLike;
 	/** Opt-in server-side fallback chain: sent with its beta; enables served-model promotion and per-attempt pricing. */
 	fallbacks?: FallbackParam[];
+	/**
+	 * Session effective harness profile (`harness.mode`) threaded by the
+	 * session stream wrapper. Overrides the model's catalog profile for wire
+	 * naming, head caching, and replay: `null` forces native, a profile
+	 * forces that surface, omission keeps catalog behavior.
+	 */
+	harnessProfile?: HarnessProfile | null;
 }
 
 export type AnthropicClientOptionsArgs = {
@@ -636,6 +743,13 @@ export type AnthropicClientOptionsArgs = {
 	sessionId?: string;
 	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
 	parentSessionId?: string;
+	/**
+	 * Served claude-code capture's `clientVersion`. Carried unresolved so a
+	 * client rebuilt after a version rejection resolves the adopted version.
+	 */
+	servedClaudeCodeVersion?: string;
+	/** API key only: the stored key's workspace (`anthropic-workspace-id`). */
+	workspaceId?: string;
 	/** Working-identity cache key for this credential+host; undefined off the Copilot path. */
 	copilotCacheKey?: string;
 	/** Cached value the headers were built from (`null`: cache empty); `undefined` rereads it at dispatch. */
@@ -1043,6 +1157,7 @@ function compactionBlockParam(payload: AnthropicCompactionPayload): CompactionBl
 		type: "compaction",
 		content,
 		...(signature !== undefined ? { signature } : {}),
+		...(toolChanges !== undefined ? { tool_changes: toolChanges } : {}),
 		...(encryptedContent !== undefined ? { encrypted_content: encryptedContent } : {}),
 		...(toolChanges !== undefined ? { tool_changes: toolChanges } : {}),
 	};
@@ -1522,6 +1637,13 @@ const streamAnthropicOnce = (
 					: undefined;
 			// The binding-controls beta follows the finalized body per request, not the client.
 			const controlBetas = resolveAnthropicControlBetas(model);
+			// User-Agent and billing header claim the served capture's release; a
+			// version rejection is judged against it (see getClaudeCodeVersion).
+			const servedClaudeCodeVersion = resolveServedClaudeCodeVersion(
+				model,
+				options?.harnessProfile,
+				options?.harnessClientVersion,
+			);
 			const mergedCallerHeaders = mergeHeaders(model.headers, options?.headers);
 			const umansGatewayWebSearchHeader = getUmansWebSearchHeader(model, mergedCallerHeaders);
 			// An injected client's beta override seeds from the caller's header, minus abandoned/withheld betas.
@@ -1553,11 +1675,14 @@ const streamAnthropicOnce = (
 			let clientArgs: AnthropicClientOptionsArgs | undefined;
 			// The Claude Code version the current client sent, so a
 			// `claude_code_version_too_old` rejection is judged against it.
-			let sentClaudeCodeVersion = getClaudeCodeVersion();
+			let sentClaudeCodeVersion = getClaudeCodeVersion(servedClaudeCodeVersion);
 			let requestExtraBetas: readonly string[] = [];
 			let clientDefaultHeaders: Record<string, string> | undefined;
-			// Rebuilt when a retry changes the advertised beta set.
-			const resolveClient = (): { client: AnthropicMessagesClientLike; isOAuthToken: boolean } => {
+			// Rebuilt when a retry changes the advertised beta set. A client serving a
+			// frozen redemption body advertises that body's saved betas.
+			const resolveClient = (
+				servesFrozenRedemption: boolean,
+			): { client: AnthropicMessagesClientLike; isOAuthToken: boolean } => {
 				if (options?.client && !transport) return { client: options.client, isOAuthToken: false };
 				let extraBetas = normalizeExtraBetas(options?.betas);
 				if (dropCacheControl || dropCacheControlOptions) {
@@ -1569,6 +1694,7 @@ const streamAnthropicOnce = (
 				// A session that learned the endpoint rejects fast mode drops `speed` and its beta.
 				if (wantsAnthropicFastMode(model, options) && !dropFastMode) add(fastModeBeta);
 				if (options?.taskBudget) add(taskBudgetBeta);
+				if (usesToolSearch(context) && !isVertexRawPredictUrl(baseUrl)) add(advancedToolUseBeta);
 				// Effort pins on thinking-off/forced-tool turns need the beta too (#6589); never on
 				// Vertex rawPredict, whose betas live in the body (#5614).
 				const sendsAdaptiveEffortPin =
@@ -1611,13 +1737,13 @@ const streamAnthropicOnce = (
 					!dropCacheControlOptions &&
 					!vertexRawPredict &&
 					model.compat.extendedCacheTtlBeta !== false &&
-					getCacheControl(model, options?.cacheRetention, isOAuth).cacheControl?.ttl === "1h"
+					getCacheControl(model, options?.cacheRetention, isOAuth).headCacheControl?.ttl === "1h"
 				) {
 					add(extendedCacheTtlBeta);
 				}
 				if (!isOAuth && isOfficialAnthropicApiUrl(baseUrl)) add(fallbackCreditBeta);
 				// A forfeited frozen body is rebuilt fresh and keeps the betas computed above.
-				if (options?.fallbackCreditRedemption && !forfeitFrozenForKillSwitch) {
+				if (servesFrozenRedemption && options?.fallbackCreditRedemption) {
 					extraBetas = (options.fallbackCreditRedemption.betas ?? []).filter(
 						b => !b.startsWith("server-side-fallback-"),
 					);
@@ -1661,15 +1787,17 @@ const streamAnthropicOnce = (
 						extractClaudeMetadataSessionId(options?.metadata?.user_id) ??
 						options?.promptCacheKey,
 					parentSessionId: options?.parentSessionId,
+					servedClaudeCodeVersion,
+					workspaceId: options?.credentialScope?.workspaceId,
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
 				};
-				sentClaudeCodeVersion = getClaudeCodeVersion();
+				sentClaudeCodeVersion = getClaudeCodeVersion(servedClaudeCodeVersion);
 				const created = createClient(model, clientArgs);
 				clientDefaultHeaders = created.defaultHeaders;
 				return created;
 			};
-			let { client, isOAuthToken } = resolveClient();
+			let { client, isOAuthToken } = resolveClient(!forfeitFrozenForKillSwitch);
 			// Message threads: own client and session only; per-call context messages forbid one.
 			const threadSessionId = options?.sessionId;
 			const threadTurn =
@@ -1693,6 +1821,17 @@ const streamAnthropicOnce = (
 				body,
 			});
 			const preparedContext = await prepareAnthropicImageContext(context, model);
+			// The tool plan keeps withdrawn tools declared from `inactiveTools`, so
+			// the vendor renames must cover them too: a withdrawn facade tool would
+			// otherwise redeclare under its omp name and rewrite the cached head.
+			const harnessToolNames = buildHarnessToolNames(
+				model,
+				"claude-code",
+				preparedContext.inactiveTools
+					? [...(preparedContext.tools ?? []), ...preparedContext.inactiveTools]
+					: preparedContext.tools,
+				options?.harnessProfile,
+			);
 			const prepareParams = async (): Promise<MessageCreateParamsStreaming> => {
 				if (transport) rawRequestDump = undefined;
 				const built = buildParams(model, preparedContext, isOAuthToken, options, {
@@ -1707,6 +1846,8 @@ const streamAnthropicOnce = (
 					dropCacheControl,
 					dropCacheControlOptions,
 					droppedThinkingBlocks: providerSessionState?.prefixDroppedThinkingBlocks,
+					harnessToolNames,
+					...(options?.harnessProfile !== undefined ? { harnessProfile: options.harnessProfile } : {}),
 					controlRecords: (controlRecords ??= collectAnthropicControlRecords(context.messages)),
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
@@ -2281,10 +2422,12 @@ const streamAnthropicOnce = (
 								const contentIndex = openBlock(event.index, "toolCall", {
 									type: "toolCall",
 									id: contentBlock.id,
-									name:
-										isOAuthToken || model.compat.escapeBuiltinToolNames
-											? stripClaudeToolPrefix(contentBlock.name)
-											: contentBlock.name,
+									name: decodeAnthropicToolName(
+										contentBlock.name,
+										isOAuthToken,
+										model.compat.escapeBuiltinToolNames,
+										harnessToolNames,
+									),
 									arguments: contentBlock.input ?? {},
 									[kStreamingPartialJson]: "",
 									...blockIndex,
@@ -2571,6 +2714,7 @@ const streamAnthropicOnce = (
 							model: model.id,
 							version: sentClaudeCodeVersion,
 						});
+						sentClaudeCodeVersion = getClaudeCodeVersion(servedClaudeCodeVersion);
 						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
 						// The version only changes client headers; a redemption keeps its frozen body.
 						if (!usingFallbackCredit) params = await prepareParams();
@@ -2619,7 +2763,7 @@ const streamAnthropicOnce = (
 						if (providerSessionState) providerSessionState.replayUnsignedThinkingDisabled = true;
 						forceDemoteUnsignedThinking = true;
 						logger.warn(
-							"anthropic: signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying",
+							"anthropic: signing proxy detected (thinking signature rejected), disabling unsigned thinking replay and retrying",
 							{ ...routeLog, error: streamFailureMessage },
 						);
 						await replay("forfeit", "keepTransformations");
@@ -2653,16 +2797,18 @@ const streamAnthropicOnce = (
 					// A `cache_control` 400 may refuse the field or just `ttl`/`scope`: first drop the options,
 					// then (below) every breakpoint. Both rebuild the client, which carries the cache beta.
 					const cacheControlRefused = beforeContent && AIError.isCacheControlUnsupported(streamFailure);
-					const sentCacheControl = getCacheControl(model, options?.cacheRetention, isOAuthToken).cacheControl;
-					if (
-						cacheControlRefused &&
-						!dropCacheControl &&
-						!dropCacheControlOptions &&
-						(sentCacheControl?.ttl !== undefined || sentCacheControl?.scope !== undefined)
-					) {
+					// The head and tail breakpoints carry separate lifetimes; either may hold the option.
+					const { headCacheControl, tailCacheControl } = getCacheControl(
+						model,
+						options?.cacheRetention,
+						isOAuthToken,
+					);
+					const sentCacheControlOptions = [headCacheControl, tailCacheControl].some(
+						control => control !== undefined && (control.ttl !== undefined || control.scope !== undefined),
+					);
+					if (cacheControlRefused && !dropCacheControl && !dropCacheControlOptions && sentCacheControlOptions) {
 						cacheControlOptionRejectionReplayed = true;
 						dropCacheControlOptions = true;
-						({ client, isOAuthToken } = resolveClient());
 						logger.warn(
 							"anthropic: endpoint rejected cache_control, retrying with breakpoints but no ttl/scope",
 							{
@@ -2670,7 +2816,12 @@ const streamAnthropicOnce = (
 								error: streamFailureMessage,
 							},
 						);
-						await replay("fresh", "keepTransformations");
+						// A fresh body cannot carry a redemption's credit token, so it forfeits the
+						// credit, or surfaces the failure once server tools ran. Then the client: the
+						// retry must stop advertising the cache betas, and a forfeited redemption its
+						// frozen ones.
+						await replay("forfeit", "keepTransformations");
+						({ client, isOAuthToken } = resolveClient(usingFallbackCredit));
 						continue;
 					}
 					if (slowMode && beforeContent && !activeAbortTracker.wasCallerAbort()) {
@@ -2706,12 +2857,13 @@ const streamAnthropicOnce = (
 					if (cacheControlRefused && !dropCacheControl) {
 						cacheControlRejectionReplayed = true;
 						dropCacheControl = true;
-						({ client, isOAuthToken } = resolveClient());
 						logger.warn("anthropic: endpoint rejected cache_control, retrying without prompt-cache breakpoints", {
 							...routeLog,
 							error: streamFailureMessage,
 						});
-						await replay("fresh", "keepTransformations");
+						// As above: forfeit a redemption's credit, then stop advertising the cache betas.
+						await replay("forfeit", "keepTransformations");
+						({ client, isOAuthToken } = resolveClient(usingFallbackCredit));
 						continue;
 					}
 					// Undocumented thread rejections arrive as plain 400s; resend once without the thread.
@@ -2817,6 +2969,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, con
 		retryEmptyCompletion: true,
 	});
 
+/** Whether a request defers tools; only then can a tool search's references resolve. */
+function usesToolSearch(context: Context): boolean {
+	return context.tools?.some(tool => tool.deferLoading === true) === true;
+}
+
 /** Whether Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to this model's provider. */
 function experimentalBetasDisabled(model: Model<"anthropic-messages">): boolean {
 	return model.compat.honorsClaudeCodeBetaKillSwitch === true && $flag("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
@@ -2839,6 +2996,17 @@ function withholdKillSwitchFields(params: MessageCreateParamsStreaming): void {
 		if ("strict" in tool) delete tool.strict;
 		if ("defer_loading" in tool) delete tool.defer_loading;
 		if ("eager_input_streaming" in tool) delete tool.eager_input_streaming;
+	}
+	// Without `defer_loading` every tool is declared in full, so a tool search's
+	// references only name tools the model already has.
+	for (const message of params.messages) {
+		if (!Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (block.type !== "tool_result" || !Array.isArray(block.content)) continue;
+			block.content = block.content.map(part =>
+				part.type === "tool_reference" ? { type: "text", text: `Loaded ${part.tool_name}.` } : part,
+			);
+		}
 	}
 	for (const message of params.messages) {
 		if ("output_config" in message && message.output_config) withholdKillSwitchControls(message);
@@ -2890,6 +3058,8 @@ type SystemBlockOptions = {
 	extraInstructions?: string[];
 	/** Text of the first conversational wire user turn, used as the billing fingerprint seed. */
 	firstUserMessageText?: string;
+	/** Served claude-code capture's `clientVersion`, which the billing header's `cc_version` claims. */
+	servedClaudeCodeVersion?: string;
 	/** Breakpoint for the OAuth identity block; omitted → default `ephemeral`. */
 	cacheControl?: AnthropicCacheControl;
 	/** Emit no `cache_control` on any block: the endpoint rejected the field. */
@@ -2904,6 +3074,7 @@ export function buildAnthropicSystemBlocks(
 		includeClaudeCodeInstruction = false,
 		extraInstructions = [],
 		firstUserMessageText,
+		servedClaudeCodeVersion,
 		cacheControl,
 		dropCacheControl = false,
 	} = options;
@@ -2911,11 +3082,14 @@ export function buildAnthropicSystemBlocks(
 	const blocks: AnthropicSystemBlock[] = [];
 	if (
 		includeClaudeCodeInstruction &&
-		!sanitizedPrompts.some(prompt => prompt.startsWith(CLAUDE_BILLING_HEADER_PREFIX))
+		!sanitizedPrompts.some(prompt => prompt.startsWith(claudeCodeBillingHeaderPrefix))
 	) {
 		const identityBlock: AnthropicSystemBlock = { type: "text", text: claudeCodeSystemInstruction };
 		if (!dropCacheControl) identityBlock.cache_control = cacheControl ? { ...cacheControl } : { type: "ephemeral" };
-		blocks.push({ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "") }, identityBlock);
+		blocks.push(
+			{ type: "text", text: createClaudeBillingHeader(firstUserMessageText ?? "", servedClaudeCodeVersion) },
+			identityBlock,
+		);
 	}
 	for (const text of [
 		...extraInstructions.map(instruction => instruction.trim()).filter(Boolean),
@@ -2991,6 +3165,8 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		maxRetryDelayMs,
 		sessionId,
 		parentSessionId,
+		servedClaudeCodeVersion,
+		workspaceId,
 		dropPromptCacheBetas = false,
 		copilotCacheKey,
 		copilotCacheSnapshot,
@@ -3088,6 +3264,8 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		isCloudflareAiGateway: model.provider === "cloudflare-ai-gateway",
 		allowAnthropicHeaderOverrides: compat.allowAnthropicHeaderOverrides,
 		claudeCodeSessionId: sessionId,
+		servedClaudeCodeVersion,
+		workspaceId,
 		claudeCodeBetas: oauthToken
 			? buildClaudeCodeBetas({
 					agentRequest: hasTools || thinkingEnabled,
@@ -3306,25 +3484,49 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 /** Leading tags of per-session/per-turn system segments; the head breakpoint anchors before them. */
 const VOLATILE_SYSTEM_SEGMENT_MARKERS = ["<memories>", "<project-context>"];
 
-/** Anchor cache_control on the stable head (last non-deferred tool, last stable system block). */
+/**
+ * The `claude-code` profile keeps the captured client's two system breakpoints:
+ * its identity block and its last system block (`cachedSystemSlots` in the
+ * claude-code golden). Working-directory context therefore stays inside the
+ * anchored head under the profile, which forgoes sharing that head across
+ * directories; only per-turn recall, which the client never sends, sits behind
+ * the breakpoint so a refresh re-bills just the suffix. A subagent's per-spawn
+ * block (`<subagent-context>`, see {@link SUBAGENT_CONTEXT_TAG}) sits behind it
+ * too, so siblings share the vendor prompt, footer and project context.
+ */
+const CLAUDE_CODE_VOLATILE_SYSTEM_SEGMENT_MARKERS = ["<memories>", `<${SUBAGENT_CONTEXT_TAG}>`];
+
+function volatileSystemSuffixStart(systemBlocks: readonly AnthropicSystemBlock[], markers: readonly string[]): number {
+	const start = systemBlocks.findIndex(block => markers.some(marker => block.text.startsWith(marker)));
+	return start === -1 ? systemBlocks.length : start;
+}
+
+/**
+ * Anchor cache_control on the stable head (last non-deferred tool, last stable system block). The
+ * `claude-code` profile anchors no tool and keeps its identity breakpoint, as the captured client does.
+ */
 function applyHeadCaching(
 	systemBlocks: AnthropicSystemBlock[] | undefined,
 	tools: AnthropicWireTool[] | undefined,
-	cacheControl?: AnthropicCacheControl,
+	cacheControl: AnthropicCacheControl | undefined,
+	harnessProfile: HarnessProfile | undefined,
 ): void {
 	if (!cacheControl) return;
-	if (tools && !tools.some(tool => tool.cache_control != null)) {
+	if (harnessProfile !== "claude-code" && tools && !tools.some(tool => tool.cache_control != null)) {
 		// Deferred tools are not part of the checked prefix until referenced.
 		const anchorTool = tools.findLast(tool => tool && !tool.defer_loading);
 		if (anchorTool) anchorTool.cache_control = { ...cacheControl };
 	}
 	if (systemBlocks && systemBlocks.length > 0) {
-		const suffixStart = systemBlocks.findIndex(block =>
-			VOLATILE_SYSTEM_SEGMENT_MARKERS.some(marker => block.text.startsWith(marker)),
+		const claudeCode = harnessProfile === "claude-code";
+		const suffixStart = volatileSystemSuffixStart(
+			systemBlocks,
+			claudeCode ? CLAUDE_CODE_VOLATILE_SYSTEM_SEGMENT_MARKERS : VOLATILE_SYSTEM_SEGMENT_MARKERS,
 		);
 		const anchor = systemBlocks[suffixStart <= 0 ? systemBlocks.length - 1 : suffixStart - 1];
 		if (anchor && anchor.cache_control == null) {
-			for (const block of systemBlocks) delete block.cache_control;
+			// The profile's identity breakpoint takes the tool anchor's place in the budget, so it stays.
+			if (!claudeCode) for (const block of systemBlocks) delete block.cache_control;
 			anchor.cache_control = { ...cacheControl };
 		}
 	}
@@ -3373,19 +3575,33 @@ function isAdaptiveOnlyThinking(model: Model<"anthropic-messages">): boolean {
 	);
 }
 
-function extractClaudeCodeFirstWireUserMessageText(messages: readonly Message[]): string {
+const LEADING_SYSTEM_REMINDER = /^\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*/;
+
+/**
+ * Seed of the billing-header fingerprint: the first conversational turn sent
+ * as a wire user turn, a developer-first session's developer message included,
+ * so a later user message or a side turn's extra turns cannot change it.
+ * Claude Code hashes the user's own words: the `<system-reminder>` blocks it
+ * puts ahead of them are not part of the seed (2.1.284 captures: `hello` →
+ * `.b93`). `skipReminders` (the claude-code profile) seeds omp's fingerprint
+ * the same way, so the date/cwd reminder omp prepends stops pinning every
+ * session to one suffix; other profiles keep hashing the turn as sent.
+ */
+function extractClaudeCodeFirstWireUserMessageText(messages: readonly Message[], skipReminders = false): string {
 	for (const message of messages) {
 		if ((message.role !== "user" && message.role !== "developer") || anthropicControlOf(message)) continue;
 		const { content } = message;
-		if (typeof content === "string") {
-			if (content.trim()) return content;
-			continue;
+		const texts =
+			typeof content === "string"
+				? [content]
+				: Array.isArray(content)
+					? content.flatMap(block => (block.type === "text" ? [block.text] : []))
+					: [];
+		for (let text of texts) {
+			if (skipReminders) while (LEADING_SYSTEM_REMINDER.test(text)) text = text.replace(LEADING_SYSTEM_REMINDER, "");
+			if (text.trim()) return text;
 		}
-		if (!Array.isArray(content)) continue;
-		for (const block of content) {
-			if (block.type === "text" && block.text.trim()) return block.text;
-		}
-		if (content.some(block => block.type === "image")) return "";
+		if (Array.isArray(content) && content.some(block => block.type === "image")) return "";
 	}
 	return "";
 }
@@ -3485,7 +3701,9 @@ function controlRecordsOf<K extends "tools" | "effort">(
 
 /**
  * Keep top-level `tools` byte-stable: the latest declaration plus newly active
- * tools deferred; live records' active-set changes replay as controls.
+ * tools deferred; live records' active-set changes replay as controls. A tool
+ * that defers itself (tool search's deferred tools) is declared deferred but never
+ * active: only a tool search's reference loads it.
  */
 function planAnthropicToolControls(
 	context: Context,
@@ -3499,11 +3717,14 @@ function planAnthropicToolControls(
 	for (const tool of context.inactiveTools ?? []) {
 		if (!definitions.has(tool.name)) definitions.set(tool.name, tool);
 	}
-	const activeNames = context.tools.map(tool => tool.name);
+	// A tool that defers itself (tool search's deferred tools) is declared but never
+	// active: only a tool search's reference loads it, so no control ever adds it.
+	const selfDeferred = new Set(context.tools.filter(tool => tool.deferLoading === true).map(tool => tool.name));
+	const activeNames = context.tools.filter(tool => !selfDeferred.has(tool.name)).map(tool => tool.name);
 	const toolRecords = controlRecordsOf(records, "tools");
 	const inserts: AnthropicControlInsert[] = [];
-	let declared = activeNames;
-	const deferred = new Set<string>();
+	let declared = context.tools.map(tool => tool.name);
+	const deferred = new Set(selfDeferred);
 	const latest = toolRecords.at(-1);
 	if (latest) {
 		// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. after a resume).
@@ -3512,7 +3733,7 @@ function planAnthropicToolControls(
 		for (const name of latest.value.deferred) {
 			if (declaredSet.has(name)) deferred.add(name);
 		}
-		for (const name of activeNames) {
+		for (const { name } of context.tools) {
 			if (declaredSet.has(name)) continue;
 			declared.push(name);
 			declaredSet.add(name);
@@ -3525,14 +3746,19 @@ function planAnthropicToolControls(
 		let previous = declared.filter(name => !deferred.has(name));
 		for (const record of toolRecords) {
 			if (!record.live) continue;
-			const toolChanges = diffAnthropicActiveTools(previous, record.value.active, declaredSet);
+			// Records written before self-deferred tools left the active set list them
+			// active; read every record by today's rule so no control ever adds them.
+			const active = record.value.active.filter(name => !selfDeferred.has(name));
+			const toolChanges = diffAnthropicActiveTools(previous, active, declaredSet);
 			if (toolChanges.length > 0) inserts.push({ index: record.index, spec: { toolChanges } });
-			previous = record.value.active;
+			previous = active;
 		}
 		const toolChanges = ownChange ? diffAnthropicActiveTools(previous, activeNames, declaredSet) : [];
 		if (toolChanges.length > 0) inserts.push({ index: context.messages.length, spec: { toolChanges } });
 	} else if (activeNames.length > 0) {
-		declared = [...activeNames];
+		// Before any record, inactive tools are declared deferred after the request's own:
+		// Anthropic re-writes the system and message caches when a request declares a tool
+		// its prefix did not, even a deferred one. The API rejects an all-deferred declaration.
 		for (const tool of context.inactiveTools ?? []) {
 			// Skips active names (their definition wins in `definitions`) and repeats.
 			if (deferred.has(tool.name) || definitions.get(tool.name) !== tool) continue;
@@ -3541,10 +3767,14 @@ function planAnthropicToolControls(
 		}
 	}
 
+	// The deferred set alone decides each declaration's `defer_loading`, so the
+	// declaration and the active chain above describe the same tools.
 	const tools: Tool[] = [];
 	for (const name of declared) {
 		const tool = definitions.get(name);
-		if (tool) tools.push(deferred.has(name) ? { ...tool, deferLoading: true } : tool);
+		if (!tool) continue;
+		const deferLoading = deferred.has(name);
+		tools.push(deferLoading === (tool.deferLoading === true) ? tool : { ...tool, deferLoading });
 	}
 	return {
 		tools,
@@ -3651,12 +3881,13 @@ function anthropicToolChangeBlocks(
 	changes: readonly AnthropicToolChange[],
 	isOAuthToken: boolean,
 	model: Model<"anthropic-messages">,
+	toolNames: HarnessToolNames | undefined,
 ): ContentBlockParam[] {
 	return changes.map((change): ContentBlockParam => ({
 		type: change.type,
 		tool: {
 			type: "tool_reference",
-			name: encodeAnthropicToolName(change.name, isOAuthToken, model.compat.escapeBuiltinToolNames),
+			name: encodeAnthropicToolName(change.name, isOAuthToken, model.compat.escapeBuiltinToolNames, toolNames),
 		},
 	}));
 }
@@ -3685,6 +3916,8 @@ type AnthropicParamBuildOptions = {
 	/** Keep every breakpoint but emit no `ttl`/`scope`: the endpoint refused an option, not the field. */
 	dropCacheControlOptions?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
+	harnessToolNames?: HarnessToolNames;
+	harnessProfile?: HarnessProfile | null;
 	/** Control records of `context.messages`, when the caller already collected them. */
 	controlRecords?: readonly AnthropicControlRecord[];
 	/** Sanitized server-side fallback entries. */
@@ -3826,30 +4059,42 @@ function buildParams(
 		dropCacheControl = false,
 		dropCacheControlOptions = false,
 		droppedThinkingBlocks,
+		harnessToolNames,
+		harnessProfile,
 		controlRecords,
 		fallbacks,
 		compactionSupported,
 		forceThinkingOff,
 		effectiveBaseUrl,
 	} = buildOptions;
-	// A session-learned unsigned-thinking demotion, without mutating the shared model.
+	// A session-learned unsigned-thinking demotion, without mutating the shared model. Unsigned
+	// blocks then demote to text — or, for Claude targets, are dropped (`dropsUnreplayableThinking`).
 	const effectiveModel =
 		forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking
 			? { ...model, compat: { ...model.compat, replayUnsignedThinking: false } }
 			: model;
 	const resolvedCacheControl = dropCacheControl
 		? undefined
-		: getCacheControl(model, options?.cacheRetention, isOAuthToken).cacheControl;
-	const cacheControl =
-		dropCacheControlOptions && resolvedCacheControl ? { type: resolvedCacheControl.type } : resolvedCacheControl;
+		: getCacheControl(model, options?.cacheRetention, isOAuthToken);
+	// A refused `ttl`/`scope` keeps the breakpoints but sends them bare.
+	const withoutOptions = (control: AnthropicCacheControl | undefined): AnthropicCacheControl | undefined =>
+		dropCacheControlOptions && control ? { type: control.type } : control;
+	const headCacheControl = withoutOptions(resolvedCacheControl?.headCacheControl);
+	const tailCacheControl = withoutOptions(resolvedCacheControl?.tailCacheControl);
+	// A null override forces the native profile (harness.mode native); only an
+	// absent one falls back to the model's catalog profile.
+	const harnessOverride = harnessProfile !== undefined ? harnessProfile : options?.harnessProfile;
+	const effectiveHarness =
+		harnessOverride === undefined ? resolveHarnessProfile(model) : (harnessOverride ?? undefined);
 
 	const shouldInjectClaudeCodeInstruction = isOAuthToken && model.compat.injectClaudeCodeInstruction !== false;
 	const systemBlocks = buildAnthropicSystemBlocks(context.systemPrompt, {
 		includeClaudeCodeInstruction: shouldInjectClaudeCodeInstruction,
 		firstUserMessageText: shouldInjectClaudeCodeInstruction
-			? extractClaudeCodeFirstWireUserMessageText(context.messages)
+			? extractClaudeCodeFirstWireUserMessageText(context.messages, effectiveHarness === "claude-code")
 			: "",
-		cacheControl,
+		servedClaudeCodeVersion: resolveServedClaudeCodeVersion(model, harnessOverride, options?.harnessClientVersion),
+		cacheControl: headCacheControl,
 		dropCacheControl,
 	});
 
@@ -3862,21 +4107,18 @@ function buildParams(
 		model.compat.supportsMidConversationToolChanges === true,
 		!compactionRequest,
 	);
+	const declaredToolName = (name: string): string =>
+		shouldUseUmansGatewayWebSearch(name, useUmansGatewayWebSearch)
+			? name
+			: encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames, harnessToolNames);
 	const tools = toolPlan.tools
-		? convertTools(
-				toolPlan.tools,
-				isOAuthToken,
-				disableStrictTools,
-				supportsEagerToolInputStreaming,
-				model.compat.escapeBuiltinToolNames,
-				useUmansGatewayWebSearch,
-			)
+		? convertTools(toolPlan.tools, declaredToolName, disableStrictTools, supportsEagerToolInputStreaming)
 		: isOAuthToken
 			? []
 			: undefined;
 
 	// On first-party OAuth the serving credential owns the device identity (rotation-safe).
-	const servingAccountId = model.provider === "anthropic" ? options?.oauthIdentity?.accountId : undefined;
+	const servingAccountId = model.provider === "anthropic" ? options?.credentialScope?.accountId : undefined;
 	const metadataUserId = resolveAnthropicMetadataUserId(
 		rebindAnthropicMetadataUserId(
 			readAnthropicMetadataString(options?.metadata, "user_id") ??
@@ -3965,6 +4207,12 @@ function buildParams(
 		droppedThinkingBlocks,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		credentialId: options?.credentialId,
+		harnessToolNames,
+		// Facade replay checks the declaration this request sends, which the
+		// tool plan may extend past the active set with withdrawn tools.
+		declaredNames: declaredToolNames(toolPlan.tools),
+		deferredToolNames: new Set(toolPlan.tools?.filter(tool => tool.deferLoading === true).map(tool => tool.name)),
+		...(harnessOverride !== undefined ? { harnessProfile: harnessOverride } : {}),
 		compactionRequest,
 	};
 	const { messages: wireMessages, demotedReasoningBlocks } = encodeAnthropicMessages(
@@ -3974,7 +4222,7 @@ function buildParams(
 		conversion,
 	);
 
-	applyHeadCaching(systemBlocks, tools, cacheControl);
+	applyHeadCaching(systemBlocks, tools, headCacheControl, effectiveHarness);
 	const requestControls: AnthropicRequestControls | undefined =
 		toolPlan.record || effortPlan.record
 			? {
@@ -4064,12 +4312,7 @@ function buildParams(
 		} else if (toolChoice.name) {
 			params.tool_choice = {
 				...toolChoice,
-				name: encodeAnthropicToolName(
-					toolChoice.name,
-					isOAuthToken,
-					model.compat.escapeBuiltinToolNames,
-					useUmansGatewayWebSearch,
-				),
+				name: declaredToolName(toolChoice.name),
 			};
 		}
 		// Models that reject forced tool use (Fable/Mythos 5), and compaction
@@ -4085,7 +4328,7 @@ function buildParams(
 
 	disableThinkingIfToolChoiceForced(params, model);
 	ensureMaxTokensForThinking(params, maxOutputTokens);
-	applyPromptCaching(params, cacheControl);
+	applyPromptCaching(params, tailCacheControl);
 
 	return {
 		params,
@@ -4140,14 +4383,22 @@ export function streamBedrockAnthropicCompaction(
 	});
 }
 
+/** A tool result's wire content: converted blocks, or a tool search's references. */
+type ToolResultContent = NonNullable<ToolResultBlockParam["content"]>;
+
 const EMPTY_ERROR_TOOL_RESULT_TEXT = "Tool failed with no output.";
 
 function buildToolResultBlock(
 	model: Model<"anthropic-messages">,
 	msg: ToolResultMessage,
 	hoistedImages: ContentBlockParam[],
+	trailingText: ContentBlockParam[],
+	toolName: (name: string) => string,
+	deferredToolNames: ReadonlySet<string>,
 ): ContentBlockParam {
-	let content = convertContentBlocks(msg.content, { supportsImages: model.input.includes("image") });
+	let content: ToolResultContent =
+		toolSearchResultContent(msg, trailingText, toolName, deferredToolNames) ??
+		convertContentBlocks(msg.content, { supportsImages: model.input.includes("image") });
 	// Anthropic rejects images inside error tool results: keep the text and hoist
 	// the images after the message's tool_result run.
 	if (msg.isError && typeof content !== "string" && content.some(block => block.type === "image")) {
@@ -4169,6 +4420,34 @@ function buildToolResultBlock(
 	// Z.AI workaround (issue #814): include `id` aliased to `tool_use_id`.
 	if (model.compat.requiresToolResultId) (block as unknown as Record<string, unknown>).id = msg.toolCallId;
 	return block;
+}
+
+/**
+ * A tool search's result as Claude Code sends it: references to the tools it
+ * loads, with its own text after the run. A reference resolves only against a
+ * tool this request declares deferred; a tool it no longer defers (another
+ * endpoint, a server that left) is named in text instead. Undefined for any
+ * other result, which converts as usual.
+ */
+function toolSearchResultContent(
+	msg: ToolResultMessage,
+	trailingText: ContentBlockParam[],
+	toolName: (name: string) => string,
+	deferredToolNames: ReadonlySet<string>,
+): ToolResultContent | undefined {
+	if (msg.providerMetadata?.type !== "toolSearch" || msg.isError) return undefined;
+	const loaded = msg.providerMetadata.toolNames;
+	if (loaded.length === 0) return undefined;
+	const named = loaded.filter(name => !deferredToolNames.has(name)).map(name => `Loaded ${toolName(name)}.`);
+	const references = loaded.filter(name => deferredToolNames.has(name));
+	if (references.length === 0) return named.map(text => ({ type: "text", text }));
+	for (const block of msg.content) {
+		if (block.type === "text" && block.text.trim().length > 0) trailingText.push({ type: "text", text: block.text });
+	}
+	return [
+		...references.map(name => ({ type: "tool_reference" as const, tool_name: toolName(name) })),
+		...named.map(text => ({ type: "text" as const, text })),
+	];
 }
 
 /** A single Anthropic conversation turn, including the mid-conversation `system` role. */
@@ -4235,6 +4514,11 @@ export type AnthropicConversionOptions = {
 	droppedThinkingBlocks?: ReadonlySet<string>;
 	omitDemotedReasoning?: boolean;
 	credentialId?: number;
+	harnessToolNames?: HarnessToolNames;
+	declaredNames?: ReadonlySet<string>;
+	/** Tools this request declares with `defer_loading`: the ones a tool search's reference can resolve to. */
+	deferredToolNames?: ReadonlySet<string>;
+	harnessProfile?: HarnessProfile | null;
 	/** On-demand compaction request: it ends inside the conversation, so it gets nothing live requests lack there. */
 	compactionRequest?: AnthropicCompactionRequest;
 };
@@ -4257,6 +4541,10 @@ function encodeAnthropicMessages(
 	opts?: AnthropicConversionOptions,
 ): { messages: AnthropicMessageParam[]; demotedReasoningBlocks: number } {
 	let demotedReasoningBlocks = 0;
+	const harnessToolNames = opts?.harnessToolNames;
+	const declaredNames = opts?.declaredNames;
+	const deferredToolNames = opts?.deferredToolNames ?? new Set<string>();
+	const harnessOverride = opts?.harnessProfile;
 	// Params emitted from agent-owned `developer` messages; those whose placement
 	// satisfies Anthropic's rules are upgraded to `system` after the main pass.
 	const developerParams: Array<{ index: number; payload?: AnthropicMessagePayload }> = [];
@@ -4326,7 +4614,7 @@ function encodeAnthropicMessages(
 		if (control) {
 			const controlParam: AnthropicMessageParam = {
 				role: "system",
-				content: anthropicToolChangeBlocks(control.toolChanges, isOAuthToken, model),
+				content: anthropicToolChangeBlocks(control.toolChanges, isOAuthToken, model, harnessToolNames),
 				...(control.effort ? { output_config: { effort: control.effort } } : {}),
 			};
 			controlParams.add(controlParam);
@@ -4382,7 +4670,7 @@ function encodeAnthropicMessages(
 			if (payload?.toolChanges && model.compat.supportsMidConversationToolChanges) {
 				content = [
 					...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
-					...anthropicToolChangeBlocks(payload.toolChanges, isOAuthToken, model),
+					...anthropicToolChangeBlocks(payload.toolChanges, isOAuthToken, model, harnessToolNames),
 				];
 			}
 			// User-attributed developer turns only borrow the slot: their content is the
@@ -4439,8 +4727,12 @@ function encodeAnthropicMessages(
 					if (!hasSignedThinking && model.compat.replayUnsignedThinking) {
 						blocks.push({ type: "thinking", thinking: block.thinking.toWellFormed(), signature: "" });
 					} else if (hasSignedThinking || !opts?.omitDemotedReasoning) {
-						if (!hasSignedThinking) demotedReasoningBlocks++;
-						blocks.push({ type: "text", text: renderDemotedThinking(model.id, block.thinking) });
+						// Claude targets drop it: `renderDemotedThinking` renders nothing for them.
+						const demoted = renderDemotedThinking(model.id, block.thinking);
+						if (demoted) {
+							if (!hasSignedThinking) demotedReasoningBlocks++;
+							blocks.push({ type: "text", text: demoted });
+						}
 					}
 				} else if (block.type === "redactedThinking") {
 					if (opts?.dropAllThinking || opts?.droppedThinkingBlocks?.has(`redacted:${block.data}`)) continue;
@@ -4451,13 +4743,21 @@ function encodeAnthropicMessages(
 				} else if (block.type === "fallback") {
 					blocks.push({ type: "fallback", from: block.from, to: block.to });
 				} else if (block.type === "toolCall") {
+					const replay = replayAnthropicToolCall(
+						block,
+						model,
+						isOAuthToken,
+						harnessToolNames,
+						declaredNames,
+						harnessOverride,
+					);
 					blocks.push({
 						type: "tool_use",
 						id: block.id,
-						name: encodeAnthropicToolName(block.name, isOAuthToken, model.compat.escapeBuiltinToolNames),
+						name: replay.name,
 						// The model can emit lone-surrogate escapes in arguments, rejected on
 						// replay; identity-preserving, so well-formed input stays byte-identical.
-						input: toWellFormedDeep(block.arguments ?? {}),
+						input: toWellFormedDeep(replay.input),
 					});
 				}
 			}
@@ -4491,13 +4791,27 @@ function encodeAnthropicMessages(
 			const toolResults: ContentBlockParam[] = [];
 			// Images stripped out of error tool results, re-attached after the run.
 			const hoistedImages: ContentBlockParam[] = [];
+			// Text of tool-search results, which carry references in the result itself.
+			const trailingText: ContentBlockParam[] = [];
 			const toolResultParam: AnthropicMessageParam = { role: "user", content: toolResults };
+			const referencedToolName = (name: string): string =>
+				encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames, harnessToolNames);
 			for (; i < transformedMessages.length && transformedMessages[i].role === "toolResult"; i++) {
 				const resultMsg = transformedMessages[i] as ToolResultMessage;
-				toolResults.push(buildToolResultBlock(model, resultMsg, hoistedImages));
+				toolResults.push(
+					buildToolResultBlock(
+						model,
+						resultMsg,
+						hoistedImages,
+						trailingText,
+						referencedToolName,
+						deferredToolNames,
+					),
+				);
 				copyPerCallContextMessage(toolResultParam, resultMsg);
 			}
 			i--;
+			toolResults.push(...trailingText);
 			if (hoistedImages.length > 0) {
 				toolResults.push(
 					{ type: "text", text: "Attached image(s) from the tool result(s) above:" },
@@ -4595,18 +4909,18 @@ function encodeAnthropicMessages(
 		i = previous + 1;
 	}
 	// A tool-change control must precede an `assistant` turn or end the request: move it to the next one.
-	for (let i = 0; i < params.length; i++) {
+	// Walking backwards relocates later controls first, so every control already
+	// waiting at a slot came from a later request and an earlier one goes before it.
+	for (let i = params.length - 1; i >= 0; i--) {
 		const control = params[i];
 		if (!controlParams.has(control) || control.content.length === 0) continue;
 		const next = skipControls(i, 1);
 		if (params[next]?.role !== "user") continue;
 		let slot = next;
 		while (slot < params.length && params[slot].role !== "assistant") slot++;
-		// Controls already waiting for that turn came from later requests.
 		while (controlParams.has(params[slot - 1])) slot--;
 		params.splice(slot, 0, control);
 		params.splice(i, 1);
-		i--;
 	}
 	if (opts?.compactionRequest) return { messages: params, demotedReasoningBlocks };
 	const last = skipControls(params.length, -1);
@@ -4989,11 +5303,9 @@ function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<o
 
 function convertTools(
 	tools: Tool[],
-	isOAuthToken: boolean,
+	declaredToolName: (name: string) => string,
 	disableStrictTools: boolean,
 	supportsEagerToolInputStreaming: boolean,
-	escapeBuiltinToolNames: boolean,
-	useUmansGatewayWebSearch: boolean,
 ): AnthropicWireTool[] {
 	const plans = tools.map(tool => {
 		const jsonSchema = toolWireSchema(tool);
@@ -5033,7 +5345,7 @@ function convertTools(
 		}
 	}
 	return tools.map((tool, index) => ({
-		name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
+		name: declaredToolName(tool.name),
 		description: tool.description || "",
 		input_schema: plans[index].inputSchema as AnthropicToolInputSchema,
 		...(supportsEagerToolInputStreaming

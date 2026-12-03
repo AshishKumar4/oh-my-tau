@@ -196,7 +196,7 @@ describe("streamDevin router assignment", () => {
 		expect(recorded.chat?.chatModelUid).toBe("claude-sonnet-4-5");
 		expect(recorded.chat?.modelAssignmentJwt).toBe("assign-jwt");
 		expect(recorded.chat?.cascadeId).toBe("cascade-42");
-		expect(recorded.chat?.metadata).toMatchObject({ ideType: "chisel", userJwt: "user-jwt" });
+		expect(recorded.chat?.metadata).toMatchObject({ ideName: "devin-cli", ideType: "chisel", userJwt: "" });
 		expect(result.upstreamModel).toBe("claude-sonnet-4-5");
 		expect(result.stopReason).toBe("stop");
 	});
@@ -335,11 +335,15 @@ describe("streamDevin router assignment", () => {
 	});
 
 	it("sends the native CLI's completion configuration by default", async () => {
-		const { recorded } = await run(codex);
+		const edge = fakeDevin({});
 
-		expect(recorded.chat?.configuration).toMatchObject({
+		await streamDevin(devinModel({}, "gpt-5-6-sol-medium"), context, { apiKey: "token", fetch: edge.fetch }).result();
+
+		// The CLI's captured configuration: the same 128K output cap for every model,
+		// not the model's own `maxTokens`.
+		expect(edge.recorded.chat?.configuration).toMatchObject({
 			numCompletions: 1n,
-			maxTokens: 64_000n,
+			maxTokens: 128_000n,
 			maxNewlines: 400n,
 			temperature: 1,
 			firstTemperature: 0,
@@ -348,8 +352,8 @@ describe("streamDevin router assignment", () => {
 			fimEotProbThreshold: 0,
 		});
 		// float32-widened, matching the native CLI's bytes rather than the double 0.95.
-		expect(recorded.chat?.configuration?.topP).toBe(Math.fround(0.95));
-		expect(recorded.chat?.configuration?.topP).not.toBe(0.95);
+		expect(edge.recorded.chat?.configuration?.topP).toBe(Math.fround(0.95));
+		expect(edge.recorded.chat?.configuration?.topP).not.toBe(0.95);
 	});
 
 	it("keeps explicit completion overrides without adding stop patterns", async () => {

@@ -52,6 +52,7 @@ import type { GoogleOptions } from "./providers/google";
 import { getVertexAccessToken } from "./providers/google-auth";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
+import { applyHarnessNameCodec } from "./providers/harness-name-codec";
 import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -781,6 +782,15 @@ function streamSimpleAttempt<TApi extends Api>(
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
+	const harness = applyHarnessNameCodec(model, context, options);
+	return harness.wrap(streamSimpleGlyphs(model, harness.context, harness.options));
+}
+
+function streamSimpleGlyphs<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options: SimpleStreamOptions,
+): AssistantMessageEventStream {
 	if (!model.requiresGlyphTokenization) {
 		return streamSimpleRequest(model, context, options);
 	}
@@ -860,7 +870,7 @@ function streamSimpleRequest<TApi extends Api>(
 					...requestOptions,
 					apiKey: resolvedApiKeyBearer(resolved),
 					credentialId,
-					oauthIdentity: credential?.oauthIdentity,
+					credentialScope: credential?.credentialScope,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
@@ -1407,7 +1417,7 @@ function mapOptionsForApi<TApi extends Api>(
 		maxHttpAttempts: options?.maxHttpAttempts,
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
-		oauthIdentity: options?.oauthIdentity,
+		credentialScope: options?.credentialScope,
 		cacheRetention: options?.cacheRetention,
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
@@ -1440,6 +1450,10 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicSlowMode: options?.anthropicSlowMode,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		// `null` forces the native surface and differs from absent (catalog
+		// profile), so only an absent field may stay unset.
+		...(options?.harnessProfile !== undefined ? { harnessProfile: options.harnessProfile } : {}),
+		harnessClientVersion: options?.harnessClientVersion,
 		...simpleProviderOptions,
 	};
 
@@ -1702,6 +1716,8 @@ function mapOptionsForApi<TApi extends Api>(
 				preferWebsockets: options?.preferWebsockets,
 				codexCompaction: options?.codexCompaction,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				codexFork: options?.codexFork,
+				onCodexRequestSnapshot: options?.onCodexRequestSnapshot,
 				reasoningSummary: options?.hideThinkingSummary ? null : undefined,
 				textVerbosity: options?.textVerbosity,
 				disableReasoning: options?.disableReasoning,
