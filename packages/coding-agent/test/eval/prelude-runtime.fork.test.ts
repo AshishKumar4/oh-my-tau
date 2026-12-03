@@ -1,0 +1,197 @@
+import { afterAll, describe, expect, it } from "bun:test";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { codexExecToolCatalog } from "@oh-my-pi/pi-coding-agent/harness/codex-nested";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { normalizeModelContextMessages } from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+
+const IMAGE_DATA = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
+
+function definition(
+	version: string,
+	calls: unknown[],
+	images: ImageContent[] = [{ type: "image", mimeType: "image/png", data: IMAGE_DATA }],
+): EvalPreludeDefinition {
+	return {
+		name: "fixture",
+		documentation: `fixture ${version}`,
+		javascript: `{
+			globalThis.fixture = {
+				version: ${JSON.stringify(version)},
+				invoke: parameters => __omp_prelude__("fixture", parameters),
+			};
+		}`,
+		python: `class _FixturePrelude:
+    version = ${JSON.stringify(version)}
+
+    async def invoke(self, **parameters):
+        return await _omp_prelude("fixture", parameters)
+
+fixture = _FixturePrelude()
+del _FixturePrelude`,
+		exports: ["fixture"],
+		codeModeDeclarations: `declare const fixture: { version: ${JSON.stringify(version)} };`,
+		async invoke(parameters, context) {
+			calls.push({
+				parameters,
+				session: context.session,
+				toolCallId: context.toolCallId,
+				cellTimeoutMs: context.cellTimeoutMs,
+			});
+			return {
+				content: [{ type: "text", text: `host-${version}` }, ...images],
+				details: { version },
+			};
+		},
+	};
+}
+
+function session(getPreludes: () => readonly EvalPreludeDefinition[]): ToolSession {
+	return {
+		cwd: process.cwd(),
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		settings: Settings.isolated(),
+		getEvalPreludes: getPreludes,
+	};
+}
+
+describe("eval prelude runtime", () => {
+	afterAll(async () => {
+		await Promise.all([disposeAllVmContexts(), disposeAllKernelSessions()]);
+	});
+
+	for (const language of ["js", "py"] satisfies ("js" | "py")[]) {
+		it(`preserves native frame pixels through ${language} bridge, print, Eval and provider normalization`, async () => {
+			const seed = Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+				"base64",
+			);
+			const pixels = await new Bun.Image(seed).resize(3840, 2160, { filter: "nearest" }).png().bytes();
+			const original: ImageContent = {
+				type: "image",
+				mimeType: "image/png",
+				data: Buffer.from(pixels).toBase64(),
+				detail: "original",
+				url: "https://images.example/frame.png",
+				providerFile: { provider: "google", uri: "gs://frames/native.png" },
+			};
+			const ordinary: ImageContent = { ...original, detail: "high" };
+			const calls: unknown[] = [];
+			const prelude = definition("frames", calls, [original, ordinary]);
+			const toolSession = session(() => [prelude]);
+			toolSession.getEvalSessionId = () => `frame-fidelity-${language}`;
+			const tool = new EvalTool(toolSession);
+			const printImages = [original, ordinary].map(image =>
+				language === "js"
+					? `print(${JSON.stringify(image)});`
+					: `print(json.loads(${JSON.stringify(JSON.stringify(image))}))`,
+			);
+			const code =
+				language === "js"
+					? `await fixture.invoke({});\n${printImages.join("\n")}`
+					: `import json\nawait fixture.invoke()\n${printImages.join("\n")}`;
+			const result = await tool.execute(`frame-fidelity-${language}`, { language, code, timeout: 45 });
+			expect(result.details?.cells?.[0]?.status).toBe("complete");
+			expect(calls).toHaveLength(1);
+			// The cell's timeout reaches the prelude, which sizes calls that set no timeout from it.
+			expect(calls[0]).toMatchObject({ cellTimeoutMs: 45_000 });
+			const model = getBundledModels("openai")[0];
+			if (!model) throw new Error("Missing bundled OpenAI model");
+			const messages: Message[] = [
+				{
+					role: "toolResult",
+					toolCallId: `frame-fidelity-${language}`,
+					toolName: "eval",
+					content: result.content,
+					isError: false,
+					timestamp: 1,
+				},
+			];
+			const normalized = await normalizeModelContextMessages(messages, model, true);
+			const message = normalized[0];
+			if (!message || message.role !== "toolResult") throw new Error("Missing provider-bound Eval result");
+			const images = message.content.filter((part): part is ImageContent => part.type === "image");
+			expect(images).toHaveLength(4);
+			for (const [index, image] of images.entries()) {
+				const metadata = await new Bun.Image(Buffer.from(image.data, "base64")).metadata();
+				if (index % 2 === 0) {
+					expect([metadata.width, metadata.height]).toEqual([3840, 2160]);
+					expect(image.detail).toBe("original");
+					expect(image.url).toBe(original.url);
+					expect(image.providerFile).toEqual(original.providerFile);
+					expect(Buffer.from(image.data, "base64")).toEqual(Buffer.from(pixels));
+				} else {
+					expect([metadata.width, metadata.height]).toEqual([1568, 882]);
+					expect(image.detail).toBe("high");
+					expect(image.data).not.toBe(original.data);
+					expect(image.url).toBeUndefined();
+					expect(image.providerFile).toBeUndefined();
+				}
+			}
+		}, 60_000);
+	}
+
+	it("installs the codex exec surface per run under the codex profile", async () => {
+		const codex = getBundledModel("openai-codex", "gpt-6-astra");
+		const enabled = new Set(["read", "bash", "edit", "write", "goal"]);
+		const fakeTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: name,
+			parameters: {},
+			execute: async () => ({ content: [{ type: "text", text: name }] }),
+		});
+		const toolSession: ToolSession = {
+			cwd: process.cwd(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			settings: Settings.isolated(),
+			getEvalPreludes: () => [],
+			getActiveModel: () => codex,
+			getEvalBridgeToolNames: () => [...enabled],
+			getToolForEvalBridge: (name: string) => (enabled.has(name) ? fakeTool(name) : undefined),
+			toolRegistry: new Map(),
+		};
+		expect(codexExecToolCatalog(toolSession).map(entry => entry.name)).toContain("exec_command");
+		const options = { sessionId: "codex-exec-runtime-js", session: toolSession, cwd: process.cwd() };
+
+		const first = await executeJs(
+			[
+				"text('alpha')",
+				"store('k', 41)",
+				"const keys = Object.keys(tools)",
+				"print(JSON.stringify({",
+				"  allTools: ALL_TOOLS.length,",
+				"  keys: keys.filter(k => ['exec_command', 'apply_patch'].includes(k)).sort(),",
+				"  str: String(tools),",
+				"}))",
+				"exit()",
+				"text('unreachable')",
+			].join("\n"),
+			options,
+		);
+		expect(first.exitCode).toBe(0);
+		expect(first.output).toContain("alpha");
+		expect(first.output).not.toContain("unreachable");
+		const [, printed] = first.output.trim().split("\n");
+		expect(JSON.parse(printed ?? "null")).toMatchObject({
+			allTools: codexExecToolCatalog(toolSession).length,
+			keys: ["apply_patch", "exec_command"],
+			str: "[object tools]",
+		});
+
+		// store/load survive across cells; codex globals vanish without the profile.
+		const second = await executeJs("load('k') + 1", options);
+		expect(second.output.trim()).toBe("42");
+	});
+});

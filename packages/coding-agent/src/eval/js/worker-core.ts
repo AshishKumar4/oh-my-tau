@@ -12,6 +12,7 @@ import {
 	type WorkerInbound,
 	type WorkerOutbound,
 } from "./worker-protocol";
+import { CODEX_EXEC_GLOBAL_KEYS, isCodexExecExit } from "./shared/types";
 
 interface PendingTool {
 	resolve(value: unknown): void;
@@ -70,6 +71,9 @@ export type WorkerCoreOptions =
 const RECENT_CELL_FILES_MAX = 256;
 /** Detailed late errors shown by the next cell before summarizing the remainder. */
 const LATE_REJECTION_NOTICES_MAX = 10;
+
+/** Runtimes whose realm currently carries the codex exec globals. */
+const codexSurfaceInstalled = new WeakSet<JsRuntime>();
 
 /**
  * Fold rejections floated by cell code into the run result: an otherwise
@@ -333,6 +337,7 @@ export class WorkerCore {
 			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
 			runtime.syncPreludes(snapshot.preludes ?? []);
+			this.#syncCodexSurface(runtime, snapshot);
 			const value = await runtime.run(code, filename, hooks, {
 				runId,
 				cwd: snapshot.cwd,
@@ -342,7 +347,10 @@ export class WorkerCore {
 			runtime.echo(value, hooks);
 			result = { type: "result", runId, ok: true };
 		} catch (error) {
-			result = { type: "result", runId, ok: false, error: evalErrorPayload(error) };
+			// `exit()` under the codex surface is a successful early end, not a failure.
+			result = isCodexExecExit(error)
+				? { type: "result", runId, ok: true }
+				: { type: "result", runId, ok: false, error: evalErrorPayload(error) };
 		}
 		try {
 			// One event-loop turn so rejections the cell already floated surface
@@ -355,6 +363,33 @@ export class WorkerCore {
 			this.#rememberCellFile(filename);
 			this.#transport.send(result);
 		}
+	}
+
+	/**
+	 * Apply the codex exec surface for this run: install the vendor globals
+	 * (`text`, `exit`, `ALL_TOOLS`, the enumerable `tools` proxy) when the
+	 * snapshot carries a codex catalog, uninstall them when it does not. Runs
+	 * per cell so a kernel reused across a mid-session profile switch follows
+	 * the session; the prelude no-ops both hooks on native profiles.
+	 */
+	#syncCodexSurface(runtime: JsRuntime, snapshot: SessionSnapshot): void {
+		// Nothing to uninstall: leave the realm's globals alone, so a run that cannot have
+		// them (another same-realm run is live) fails on the run itself.
+		if (!snapshot.codex && !codexSurfaceInstalled.has(runtime)) return;
+		const hook = snapshot.codex ? "__omp_install_codex_exec__" : "__omp_uninstall_codex_exec__";
+		const fn = runtime.getGlobal(hook);
+		if (typeof fn !== "function") return;
+		if (snapshot.codex) {
+			(fn as (catalog: unknown) => void)(snapshot.codex.tools);
+			codexSurfaceInstalled.add(runtime);
+		} else {
+			(fn as () => void)();
+			codexSurfaceInstalled.delete(runtime);
+		}
+		// The hooks write globalThis directly; record the values so this
+		// runtime's owner stack restores them (not pre-install snapshots) when
+		// another same-realm runtime yields control back.
+		runtime.recordGlobals(CODEX_EXEC_GLOBAL_KEYS);
 	}
 
 	async #invokeTool(msg: Extract<WorkerInbound, { type: "tool" }>): Promise<void> {

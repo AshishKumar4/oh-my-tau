@@ -41,7 +41,7 @@ export interface FileTouchingTool {
 	touchedFiles(args: unknown): readonly string[] | undefined;
 }
 
-function isFileTouching(tool: unknown): tool is FileTouchingTool {
+export function isFileTouching(tool: unknown): tool is FileTouchingTool {
 	return typeof (tool as Partial<FileTouchingTool> | undefined)?.touchedFiles === "function";
 }
 
@@ -101,7 +101,7 @@ export function fileWriteOrder(
 ): (call: EarlierToolCall) => boolean {
 	const order = fileOrder("write", files);
 	if (!getLspBatchRequest(toolCall)?.flush) return order;
-	return call => LSP_BATCH_TOOLS.has(call.name) || order(call);
+	return call => LSP_BATCH_TOOLS.has(call.tool?.persistAs ?? call.name) || order(call);
 }
 
 /**

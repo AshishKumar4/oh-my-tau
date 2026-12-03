@@ -27,7 +27,8 @@ import {
 	type ToolLoadMode,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
-import { toolWireSchema } from "@oh-my-pi/pi-ai";
+import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { isAgentClient } from "@oh-my-pi/pi-catalog/compat/harness";
 import { shellReservedCommandNames } from "@oh-my-pi/pi-natives";
 import { truncateHeadBytes } from "./streaming-output";
 import { ToolError } from "./tool-errors";
@@ -94,6 +95,21 @@ export function isMountableAsToolCommand(tool: { name: string; loadMode?: ToolLo
 	if (Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, tool.name) || Object.hasOwn(TOOL_COMMAND_KEEP_TOP_LEVEL, tool.name))
 		return false;
 	return tool.loadMode === "discoverable" && isToolCommandName(tool.name);
+}
+
+/**
+ * How deferred tools reach the model: tool commands run inside `bash`, the client's tool
+ * search, or presented directly when the model's client owns the system prompt (a tool
+ * command catalog is omp prompt text).
+ */
+export type DeferredToolPresentation = "commands" | "tool-search" | "direct";
+
+export function deferredToolPresentation(
+	model: Model | undefined,
+	toolSearchServed: boolean,
+): DeferredToolPresentation {
+	if (model !== undefined && isAgentClient(model)) return "direct";
+	return toolSearchServed ? "tool-search" : "commands";
 }
 
 /** One tool command invocation inside a bash run, in invocation order on BashToolDetails.toolCommands. */

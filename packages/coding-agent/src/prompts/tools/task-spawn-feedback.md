@@ -10,6 +10,6 @@ Spawned {{count}} background agent{{ "s" if not singular }} using {{agentLabel}}
 {% if showListing %}{% for started_agent in started %}- `{{ started_agent.agentId }}` (job `{{ started_agent.jobId }}`)
 {% endfor %}{% endif %}
 {% if lifecycle %}
-read proc:// lists jobs/services; read proc://<id> inspects status/output without consuming delivery; write proc://<id>/kill with empty `content` cancels/stops.
-Job IDs are process-local; delivered results expire shortly (~30s), unconsumed results within ~5min. Agent output/transcripts remain readable at agent://<id> / history://<id>.{% if ircEnabled %} write agent://<id> messages a live agent.{% endif %}
+{% if toolRefs.read %}{{ toolRefs.read }} proc:// lists jobs/services; {{ toolRefs.read }} proc://<id> inspects status/output without consuming delivery.{% endif %}{% if toolRefs.TaskStop %} `{{ toolRefs.TaskStop }}` (`task_id: "<id>"`) cancels/stops.{% else %}{% if toolRefs.deviceWrite %} write proc://<id>/kill with empty `content` cancels/stops.{% endif %}{% endif %}
+Job IDs are process-local; delivered results expire shortly (~30s), unconsumed results within ~5min. Agent output/transcripts remain readable at agent://<id> / history://<id>.{% if ircEnabled %}{% if toolRefs.SendMessage %} `{{ toolRefs.SendMessage }}` messages a live agent.{% else %}{% if toolRefs.deviceWrite %} write agent://<id> messages a live agent.{% endif %}{% endif %}{% endif %}
 {% endif %}

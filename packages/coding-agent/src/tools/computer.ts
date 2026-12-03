@@ -217,6 +217,7 @@ export function createComputerPrelude(
 		javascript: computerPreludeAssets.javascript,
 		python: computerPreludeAssets.python,
 		exports: ["computer"],
+		codeModeDeclarations: computerPreludeAssets.codeModeDeclarations,
 		get guidance() {
 			return renderComputerPrompt(
 				computerUsePrompt,

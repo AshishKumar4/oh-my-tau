@@ -1,6 +1,13 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
+import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
+import { codexExecNestedDeclarations } from "../harness/codex-nested";
+import { effectiveHarnessProfile, sessionToolRefs } from "../harness/effective-profile";
+import evalCodeModeDescription from "../prompts/tools/eval-code-mode.md" with { type: "text" };
+import { generateCodeModeDeclarations } from "./eval-format/code-mode-declarations";
+import { buildCodexExecDescription } from "./eval-format/codex-exec-description";
+import codexExecGrammar from "./eval-format/codex-exec.lark" with { type: "text" };
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
@@ -12,7 +19,12 @@ import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { IdleTimeout } from "../eval/idle-timeout";
-import { evalPreludeSummary, getEnabledEvalPreludes, noteEvalPreludesNamed } from "../eval/preludes";
+import {
+	type EvalPreludeDefinition,
+	evalPreludeSummary,
+	getEnabledEvalPreludes,
+	noteEvalPreludesNamed,
+} from "../eval/preludes";
 import { type PreparedEvalSource, prepareEvalSource } from "../eval/input";
 import type { BackendProbeOptions } from "../eval/probe";
 import { defaultEvalSessionId } from "../eval/session-id";
@@ -110,6 +122,22 @@ type EvalProxyExecutor = (
 	params: EvalToolParams,
 	signal?: AbortSignal,
 ) => Promise<AgentToolResult<EvalToolDetails | undefined>>;
+
+/** Codex Code Mode's freeform `exec` input: one JavaScript program, written against the Lark grammar. */
+export const codexExecSchema = type({ input: "string" });
+export type CodexExecParams = typeof codexExecSchema.infer;
+type EvalToolInput = typeof evalSchema | typeof codexExecSchema;
+
+const CODEX_EXEC_FORMAT = { syntax: "lark", definition: codexExecGrammar } as const;
+const NO_EXAMPLES: readonly ToolExample<EvalToolParams>[] = [];
+
+/** The eval cell a call carries: an `exec` program is a JavaScript cell. */
+function evalCellOf(params: EvalToolParams | CodexExecParams): EvalToolParams;
+function evalCellOf(params: Partial<EvalToolParams> | Partial<CodexExecParams>): Partial<EvalToolParams>;
+function evalCellOf(params: Partial<EvalToolParams> | Partial<CodexExecParams>): Partial<EvalToolParams> {
+	if ("input" in params) return { language: "js", code: params.input };
+	return params as Partial<EvalToolParams>;
+}
 
 /** Largest pretty view (by `JSON.stringify` length) kept in a cell's details; bigger ones show as text only. */
 const MAX_VIEW_JSON_CHARS = 32 * 1024;
@@ -213,7 +241,7 @@ function resolveStatusEvent(event: EvalStatusEvent): EvalStatusEvent {
 	};
 }
 
-export class EvalTool implements AgentTool<typeof evalSchema> {
+export class EvalTool implements AgentTool<EvalToolInput> {
 	readonly name = "eval";
 	readonly approval = "exec" as const;
 	readonly loadMode = "essential";
@@ -221,18 +249,24 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly strict = true;
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
-		const params = isRecord(args) ? args : {};
+		const params = evalCellOf(isRecord(args) ? (args as Partial<EvalToolParams> | Partial<CodexExecParams>) : {});
 		const language =
 			typeof params.language === "string" ? formatEvalInputLanguage(params.language) : "javascript (default)";
 		const code = typeof params.code === "string" ? params.code : "";
 		return [`Language: ${language}`, `Code:\n${truncateForPrompt(code)}`];
 	};
 
-	readonly intent = (args: Partial<typeof evalSchema.infer>): string | undefined => {
-		const title = typeof args.title === "string" ? args.title : undefined;
-		const language = typeof args.language === "string" ? formatEvalInputLanguage(args.language) : "javascript";
+	readonly intent = (args: Partial<EvalToolParams> | Partial<CodexExecParams>): string | undefined => {
+		const cell = evalCellOf(args);
+		const title = typeof cell.title === "string" ? cell.title : undefined;
+		const language = typeof cell.language === "string" ? formatEvalInputLanguage(cell.language) : "javascript";
 		return title || `running ${language}`;
 	};
+
+	/** Whether Code Mode can carry this session's tools: its bridge runs in the JavaScript kernel. */
+	supportsCodeModeTransport(): boolean {
+		return this.#enabledLanguages().includes("js");
+	}
 
 	/** One-line discovery summary listing the runtimes available this session. */
 	get summary(): string {
@@ -243,7 +277,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	}
 
 	get description(): string {
-		return getEvalToolDescription(this.#descriptionOptions());
+		const base = getEvalToolDescription(this.#descriptionOptions());
+		return this.#codeModeDescription(base) ?? base;
 	}
 
 	/** `help://eval/<topic>` docs follow the live prelude set, so a newly announced prelude is readable at once. */
@@ -259,6 +294,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const session = this.session;
 		if (!session) return {};
 		const backends = resolveAdvertisedEvalBackends(session);
+		const toolRefs = sessionToolRefs(session);
 		const depthAllowsSpawning = canSpawnAtDepth(
 			cfgTaskMaxRecursionDepth.get(session.settings),
 			session.taskDepth ?? 0,
@@ -276,8 +312,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			autoBackgroundEnabled: cfgEvalAutoBackgroundEnabled.get(session.settings),
 			evalTools: cfgEvalToolsEnabled.get(session.settings),
 			eagerDelegation: sessionDelegationBias(session) === "eager",
-			waitTool: hasWaitTool(session),
-			preludes: session.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []),
+			// Named as presented: TaskOutput stands in for `wait` where a Claude Code capture declares it.
+			waitTool: hasWaitTool(session) && toolRefs.wait !== undefined,
+			waitToolName: toolRefs.wait ?? null,
+			preludes: this.#advertisedPreludes(session),
 			inlineTopics: !docTopicsReadable(session),
 			firstCallGuides: session.noteEvalPreludeCall !== undefined,
 			autoProvision: cfgEvalAutoProvision.get(session.settings),
@@ -288,6 +326,53 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 	}
 
+	/** Frozen advertised snapshot; sessions without a snapshot owner advertise the live set. */
+	#advertisedPreludes(session: ToolSession): readonly EvalPreludeDefinition[] {
+		return session.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []);
+	}
+
+	/**
+	 * Codex Code Mode advertisement, pulled from the session's applied direct
+	 * partition on every read so the declarations can never advertise a tool the
+	 * model can already call directly (a plan-mode transport `write`), nor drift
+	 * from the active model or tool registry.
+	 */
+	#codeModeDescription(baseDescription: string): string | undefined {
+		const session = this.session;
+		const directToolNames = session?.getCodeModeDirectToolNames?.();
+		if (!session || !directToolNames) return undefined;
+		const direct = new Set(directToolNames);
+		const bridged = (session.getEvalBridgeToolNames?.() ?? [...(session.toolRegistry?.keys() ?? [])]).flatMap(
+			name => {
+				if (direct.has(name)) return [];
+				const tool = session.toolRegistry?.get(name);
+				if (!tool) return [];
+				const parameters: unknown = tool.parameters;
+				return [{ name, parameters }];
+			},
+		);
+		const preludeDeclarations = this.#advertisedPreludes(session)
+			.map(definition => definition.codeModeDeclarations?.trim())
+			.filter((declaration): declaration is string => Boolean(declaration))
+			.join("\n\n");
+		const profile = this.#harnessProfile();
+		if (profile === "codex") {
+			return buildCodexExecDescription({
+				tools: bridged.map(entry => {
+					const summary = session.toolRegistry?.get(entry.name)?.summary;
+					return typeof summary === "string" ? { ...entry, summary } : entry;
+				}),
+				preludeDeclarations,
+				nestedDeclarations: codexExecNestedDeclarations(this.session?.getActiveModel?.(), this.#harnessProfile()),
+			});
+		}
+		return prompt.render(evalCodeModeDescription, {
+			baseDescription,
+			declarations: generateCodeModeDeclarations(bridged),
+			preludeDeclarations,
+		});
+	}
+
 	/** Only syntax not obvious from the field schema; filtered by enabled language. */
 	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
 		{
@@ -295,13 +380,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			call: { language: "py", code: '%load "scripts/my setup.py"' },
 		},
 	];
-	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
+	get examples(): readonly ToolExample<EvalToolParams>[] {
+		if (this.#presentsCodexExec()) return NO_EXAMPLES;
 		const langs = new Set(this.#enabledLanguages());
 		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
 	}
 
+	/** Codex's freeform `exec` grammar while Code Mode is presented. */
+	get customFormat(): { syntax: "lark"; definition: string } | undefined {
+		return this.#presentsCodexExec() ? CODEX_EXEC_FORMAT : undefined;
+	}
+
 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
-	get parameters(): typeof evalSchema {
+	get parameters(): EvalToolInput {
+		if (this.#presentsCodexExec()) return codexExecSchema;
 		const langs = this.#enabledLanguages();
 		const maxTimeout = this.session ? cfgToolsMaxTimeout.get(this.session.settings) : undefined;
 		if (langs.length === EVAL_LANGUAGE_ORDER.length && !maxTimeout) return evalSchema;
@@ -333,6 +425,41 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		return EVAL_LANGUAGE_ORDER.filter(lang => (lang === "py" ? backends.python : backends.js));
 	}
 
+	#harnessProfile(): HarnessProfile | undefined {
+		const session = this.session;
+		const model = session?.getActiveModel?.();
+		if (session === null || model === undefined) return undefined;
+		return effectiveHarnessProfile(session.settings, model);
+	}
+
+	#presentsCodexExec(): boolean {
+		return this.#harnessProfile() === "codex" && this.supportsCodeModeTransport();
+	}
+
+	/**
+	 * The vendor's first-line `// @exec: {"yield_time_ms": N, ...}` pragma under
+	 * the codex profile: strip the line and apply `yield_time_ms` as the cell
+	 * timeout (seconds). `max_output_tokens` stays inert — omp's eval owns its
+	 * output budget. The lark grammar already guarantees the pragma shape.
+	 */
+	#stripCodexExecPragma(params: EvalToolParams): EvalToolParams {
+		const match = /^[ \t]*\/\/ @exec:([^\r\n]*)(\r?\n|$)/.exec(params.code);
+		if (!match) return params;
+		const code = params.code.slice(match[0].length);
+		let yieldMs: number | undefined;
+		try {
+			const pragma: unknown = JSON.parse(match[1].trim());
+			if (pragma !== null && typeof pragma === "object" && !Array.isArray(pragma)) {
+				const value = (pragma as Record<string, unknown>).yield_time_ms;
+				if (typeof value === "number" && Number.isFinite(value) && value > 0) yieldMs = value;
+			}
+		} catch {
+			// Malformed pragma JSON: strip the line and keep the caller's timeout.
+		}
+		const timeout = yieldMs === undefined ? params.timeout : Math.max(1, Math.ceil(yieldMs / 1000));
+		return { ...params, code, timeout };
+	}
+
 	constructor(
 		private readonly session: ToolSession | null,
 		options?: { proxyExecutor?: EvalProxyExecutor },
@@ -342,25 +469,30 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 	async execute(
 		toolCallId: string,
-		params: typeof evalSchema.infer,
+		params: EvalToolParams | CodexExecParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
 		// kernel runs one foreground cell at a time in the order the model wrote them.
-		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		const earlier = earlierCalls(
+			ctx,
+			signal,
+			call => (call.tool?.persistAs ?? call.name) === "eval" || OBSERVED_BY.exec(call),
+		);
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		if (!this.session) return result;
+		const { code } = evalCellOf(params);
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
 		return shapeToolResult(
 			this.session,
 			toolCallId,
 			{
 				tool: "eval",
-				command: params.code,
-				source: params.code,
+				command: code,
+				source: code,
 				exitCode: result.isError ? 1 : 0,
 				archive: readsArchive(result.details),
 			},
@@ -372,12 +504,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 	async #execute(
 		toolCallId: string,
-		input: typeof evalSchema.infer,
+		input: EvalToolParams | CodexExecParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
-		const params = evalSchema(input);
+		let cellInput = evalCellOf(input);
+		if (this.#presentsCodexExec()) cellInput = this.#stripCodexExecPragma(cellInput);
+		const params = evalSchema(cellInput);
 		if (params instanceof type.errors) {
 			throw new ToolError(`Validation failed for tool "eval": ${params.summary}`);
 		}
@@ -388,13 +522,19 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		noteEvalPreludesNamed(params.code, params.language, session);
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
+		const autoBgManager = session.asyncJobManager;
+		const autoBackgroundEligible =
+			cfgEvalAutoBackgroundEnabled.get(session.settings) && autoBgManager !== undefined && !autoBgManager.atCapacity;
+		// A cell that may background after starting gets no default deadline that would survive that
+		// promotion (0, as an explicit `timeout: 0`); a caller-supplied limit still applies.
+		const requestedTimeout = params.timeout ?? (autoBackgroundEligible ? 0 : undefined);
 		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
 		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164).
 		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
 		const timeoutSec =
-			params.timeout === 0 && !(maxTimeout > 0)
+			requestedTimeout === 0 && !(maxTimeout > 0)
 				? 0
-				: clampTimeout("eval", params.timeout === 0 ? maxTimeout : params.timeout, maxTimeout);
+				: clampTimeout("eval", requestedTimeout === 0 ? maxTimeout : requestedTimeout, maxTimeout);
 		const notice =
 			params.timeout !== undefined && params.timeout !== timeoutSec
 				? formatTimeoutClampNotice(params.timeout, timeoutSec)
@@ -434,9 +574,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
-		const autoBgManager = session.asyncJobManager;
 		// At the running-job cap, run in the foreground instead of failing until a slot frees up.
-		if (!cfgEvalAutoBackgroundEnabled.get(session.settings) || !autoBgManager || autoBgManager.atCapacity) {
+		if (!autoBackgroundEligible || !autoBgManager) {
 			return await run(signal, emitToolUpdate, () => true);
 		}
 
@@ -507,8 +646,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			},
 		);
 
+		const codexExec = this.#presentsCodexExec();
 		const backgroundStartResult = (reason?: string) =>
-			buildBackgroundStartResult(jobId, cell, latestText, latestDetails, deadlineSec, reason);
+			buildBackgroundStartResult(jobId, cell, latestText, latestDetails, deadlineSec, reason, codexExec);
 		if (startBackgrounded) return backgroundStartResult();
 		// Foreground-backed jobs stay hidden and undelivered until backgroundJob() promotes them.
 		const waitResult = await raceJobSettlement(
@@ -766,6 +906,7 @@ function buildBackgroundStartResult(
 	latestDetails: EvalToolDetails | undefined,
 	timeoutSec: number | undefined,
 	reason?: string,
+	codexExec = false,
 ): AgentToolResult<EvalToolDetails> {
 	// latestDetails is a per-update copy, so tagging the async marker cannot leak into later progress.
 	const { notice, backend } = cell;
@@ -783,7 +924,12 @@ function buildBackgroundStartResult(
 	const trimmedPreview = previewText.trimEnd();
 	if (notice && !trimmedPreview.startsWith(notice)) lines.push(notice, "");
 	if (trimmedPreview.length > 0) lines.push(trimmedPreview, "");
-	lines.push(formatBackgroundNotice(jobId, timeoutSec, reason));
+	// Codex Code Mode waits on a script by its cell id.
+	lines.push(
+		codexExec
+			? `Script running with cell ID ${jobId}; call wait with this cell_id for its result.`
+			: formatBackgroundNotice(jobId, timeoutSec, reason),
+	);
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
 

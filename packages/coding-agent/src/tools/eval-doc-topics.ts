@@ -21,6 +21,12 @@ export interface EvalToolDescriptionOptions {
 	eagerDelegation?: boolean;
 	/** Point blocked callers at the `wait` tool; false when the session lacks it (subagents). Default: true. */
 	waitTool?: boolean;
+	/**
+	 * Name the session presents omp's wait tool under (Claude Code's TaskOutput);
+	 * `null` when nothing on the wire waits (Claude Code without TaskOutput).
+	 * Default: `wait`.
+	 */
+	waitToolName?: string | null;
 	/** Enabled preludes; each becomes an `help://eval/<name>` doc topic, inlined when it asks to be. */
 	preludes?: readonly Pick<
 		EvalPreludeDefinition,
@@ -51,6 +57,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		evalTools: options.evalTools ?? true,
 		eagerDelegation: options.eagerDelegation ?? false,
 		waitTool: options.waitTool ?? true,
+		waitToolName: options.waitToolName === null ? undefined : (options.waitToolName ?? "wait"),
 		autoBackgroundEnabled: options.autoBackgroundEnabled ?? false,
 		spawns: spawnPolicy.enabled,
 		spawnDefaultAgent: spawnPolicy.defaultAgent,
