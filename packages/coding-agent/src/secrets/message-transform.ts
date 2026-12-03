@@ -511,6 +511,8 @@ function mapToolResultMetadata(
 	metadata: NonNullable<AgentToolResult["providerMetadata"]>,
 	transform: (text: string) => string,
 ): NonNullable<AgentToolResult["providerMetadata"]> {
+	// A tool search's metadata names tools by their omp names: nothing secret to map.
+	if (metadata.type !== "computer") return metadata;
 	const { screenshot, acknowledgedSafetyChecks } = metadata;
 	let mappedScreenshot = screenshot;
 	if (screenshot.file_id !== undefined) {
