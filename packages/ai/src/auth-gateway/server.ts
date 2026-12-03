@@ -22,6 +22,7 @@
  *   POST /v1/images[/generations|/edits]   → image generation, OpenAI/OpenRouter wire (routes/images)
  *   POST /v1/audio/speech                  → text-to-speech, raw audio out (routes/speech)
  *   POST /v1/audio/transcriptions          → speech-to-text, multipart or JSON base64 in (routes/transcriptions)
+ *   POST /v1beta/models/{m}:[stream]generateContent → Gemini API, only while recording a harness (routes/gemini-harness)
  *
  * Chat routes live in this file; every other modality is a `routes/*` module
  * built on the shared plumbing in `dispatch.ts`. {@link createAuthGatewayRouter}
@@ -72,6 +73,7 @@ import {
 	withCors,
 } from "./http";
 import { handleEmbeddings } from "./routes/embeddings";
+import { GEMINI_GENERATE_PATH, handleGeminiHarnessRecording } from "./routes/gemini-harness";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
 import { handleSpeech } from "./routes/speech";
@@ -81,6 +83,7 @@ import { handleTranscriptions } from "./routes/transcriptions";
 import { handleVideoContent, handleVideoPoll, handleVideoSubmit } from "./routes/video";
 import { type AuthGatewaySessionStateLease, AuthGatewaySessionStateStore } from "./session-state";
 import type {
+	AuthGatewayHarnessWireFormat,
 	AuthGatewayServerHandle,
 	AuthGatewayFormatModule as FormatModule,
 	AuthGatewayParsedRequest as ParsedFormatRequest,
@@ -96,12 +99,23 @@ interface FormatRoute {
 	module: FormatModule;
 	label: string;
 	api: Api;
+	harness?: AuthGatewayHarnessWireFormat;
 }
 
 const FORMAT_ROUTES: Record<string, FormatRoute> = {
 	"/v1/chat/completions": { module: openaiChat, label: "openai-chat", api: "openai-completions" },
-	"/v1/messages": { module: anthropicMessages, label: "anthropic-messages", api: "anthropic-messages" },
-	"/v1/responses": { module: openaiResponses, label: "openai-responses", api: "openai-responses" },
+	"/v1/messages": {
+		module: anthropicMessages,
+		label: "anthropic-messages",
+		api: "anthropic-messages",
+		harness: "anthropic-messages",
+	},
+	"/v1/responses": {
+		module: openaiResponses,
+		label: "openai-responses",
+		api: "openai-responses",
+		harness: "openai-responses",
+	},
 };
 
 // (passthrough fast-path removed — it bypassed pi-ai provider logic, in
@@ -495,6 +509,15 @@ async function handleFormatEndpoint(
 	const begun = await beginGatewayJsonRequest(req, route.module.formatError);
 	if (begun instanceof Response) return begun;
 	const { startedAt, requestId, controller, body } = begun;
+
+	if (route.harness !== undefined && bootOpts.harnessRecorder !== undefined) {
+		try {
+			await bootOpts.harnessRecorder({ format: route.harness, body, headers: req.headers });
+		} catch (error) {
+			logger.warn("auth-gateway harness recorder failed", { format: route.label, peer, error: String(error) });
+		}
+		if (controller.signal.aborted) return clientClosedResponse(route);
+	}
 
 	// All three supported wire formats put the model id on a top-level `model`
 	// field. Read it without running the full strict schema so the route can
@@ -958,6 +981,12 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			const formatRoute = FORMAT_ROUTES[pathname];
 			if (formatRoute && req.method === "POST") {
 				return await handleFormatEndpoint(formatRoute, opts, req, peer, sessionStates);
+			}
+
+			// Gemini's generate routes exist only to record a harness; nothing is forwarded.
+			const geminiGenerate = req.method === "POST" ? GEMINI_GENERATE_PATH.exec(pathname) : null;
+			if (geminiGenerate && opts.harnessRecorder) {
+				return await handleGeminiHarnessRecording(opts.harnessRecorder, req, peer, geminiGenerate[2]);
 			}
 
 			// Pi-native fast path. Same auth + provider plumbing as the

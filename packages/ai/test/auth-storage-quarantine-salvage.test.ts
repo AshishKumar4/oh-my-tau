@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { CREDENTIAL_HOLD_SCOPE } from "@oh-my-pi/pi-ai/auth/types";
 import { isSqliteCorruptionError, logger } from "@oh-my-pi/pi-utils";
 
 let dir: string;
@@ -100,6 +101,38 @@ describe("quarantine salvages stored credentials", () => {
 			expect(warn.mock.calls.some(call => String(call[0]).includes("Restored credentials"))).toBe(true);
 		} finally {
 			store.close();
+		}
+	});
+
+	test("keeps the hold attached only to the recovered OAuth login", async () => {
+		await seedStore();
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		const expires = Date.now() + 60_000;
+		const [held, free] = await store.replaceAuthCredentials("anthropic", [
+			{ type: "oauth", email: "held@example.com", access: "held-access", refresh: "held-refresh", expires },
+			{ type: "oauth", email: "free@example.com", access: "free-access", refresh: "free-refresh", expires },
+		]);
+		if (!held || !free) throw new Error("Expected two credential rows");
+		store.upsertCredentialBlock({
+			credentialId: held.id,
+			providerKey: "anthropic:oauth",
+			blockScope: CREDENTIAL_HOLD_SCOPE,
+			blockedUntilMs: expires,
+		});
+		store.close();
+		tearHeader(dbPath);
+		const restored = await SqliteAuthCredentialStore.open(dbPath);
+		try {
+			expect(restored.listAuthCredentials("anthropic").map(row => row.id)).toEqual([held.id, free.id]);
+			expect(restored.listCredentialBlocks([held.id, free.id])).toEqual([
+				expect.objectContaining({
+					credentialId: held.id,
+					blockScope: CREDENTIAL_HOLD_SCOPE,
+					blockedUntilMs: expires,
+				}),
+			]);
+		} finally {
+			restored.close();
 		}
 	});
 

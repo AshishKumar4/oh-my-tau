@@ -29,7 +29,7 @@ import {
 } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 import type { AuthGatewayClientScope } from "./clients";
-import type { AuthGatewayServerOptions } from "./types";
+import type { AuthGatewayHarnessRecorder, AuthGatewayServerOptions } from "./types";
 
 /** What a route knows about a request beyond the model id it names. */
 export interface ModelResolveOptions {
@@ -62,6 +62,8 @@ export interface AuthGatewayRouteOptions {
 	resolveModel: ModelResolver;
 	/** Optional supplier for the `/v1/models` and `/v1/pi/models` listings. Returns the full model array. */
 	listModels?: () => Iterable<Model<Api>>;
+	/** Capture each harness-shaped request so a profile's wire format can be replayed. */
+	harnessRecorder?: AuthGatewayHarnessRecorder;
 	/** Providers the host does not serve; `/v1/usage` and `/v1/credentials/check` leave their accounts out. */
 	excludeProviders?: ReadonlySet<string>;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
@@ -195,10 +197,12 @@ async function refreshGatewayApiKeyAfterAuthError(
 	peer: string,
 	serviceTier: ServiceTier | undefined,
 ): Promise<ResolvedApiKey | undefined> {
+	const keyOptions = modelKeyOptions(model, signal, serviceTier);
 	const rotation = await storage.limits.rotate(provider, sessionId, {
 		error,
 		modelId: model.id,
 		baseUrl: model.baseUrl,
+		accountIds: keyOptions.accountIds,
 		apiKey: oldKey,
 		signal,
 	});
@@ -211,9 +215,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 		afterSiblingWait: rotation.afterSiblingWait,
 		error: error instanceof Error ? error.message : String(error),
 	});
-	return resolveAfterRotation(rotation, error, () =>
-		storage.keys.getWithCredential(provider, sessionId, modelKeyOptions(model, signal, serviceTier)),
-	);
+	return resolveAfterRotation(rotation, error, () => storage.keys.getWithCredential(provider, sessionId, keyOptions));
 }
 
 /**

@@ -13,7 +13,7 @@ const BROKER_ENV_KEYS = [
 	"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
 	"OMP_AUTH_ENCRYPT",
 ];
-const EMPTY_POLICY_CONFIG = { accountPolicies: [], defaultReservePct: DEFAULT_USAGE_RESERVE_PCT };
+const EMPTY_POLICY_CONFIG = { accountPolicies: [], defaultReservePct: DEFAULT_USAGE_RESERVE_PCT, poolOrders: {} };
 
 /** YAML is a JSON superset, so policy fixtures are written as JSON. */
 const policiesYaml = (accountPolicies: unknown, extra: object = {}) =>
@@ -93,7 +93,11 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 			{ provider: "anthropic", account: { email: "policy@example.com" }, reservePct: 25, reclaimAbovePct: 60 },
 		] satisfies AuthAccountPolicies;
 		await writeConfig(policiesYaml(accountPolicies, { retry: { usageReservePct: 17 } }));
-		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual({ accountPolicies, defaultReservePct: 17 });
+		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual({
+			accountPolicies,
+			defaultReservePct: 17,
+			poolOrders: {},
+		});
 
 		await writeConfig("auth: {}\n");
 		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual(EMPTY_POLICY_CONFIG);

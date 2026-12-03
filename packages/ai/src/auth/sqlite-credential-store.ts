@@ -29,12 +29,14 @@ import {
 	storeCredentialMasterKey,
 } from "./credential-cipher";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
-import type {
-	AuthCredential,
-	DisabledCredentialSummary,
-	OAuthCredential,
-	StoredAuthCredential,
-	StoredCredentialBlock,
+import {
+	type AuthCredential,
+	CREDENTIAL_FAMILY_HOLD_PREFIX,
+	CREDENTIAL_HOLD_SCOPE,
+	type DisabledCredentialSummary,
+	type OAuthCredential,
+	type StoredAuthCredential,
+	type StoredCredentialBlock,
 } from "./types";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
@@ -51,6 +53,49 @@ import type {
 // each credential's last-known value sticks visible while peers retry. UI
 // data (5h / 7d / monthly limits) is fine being a few minutes stale.
 export const USAGE_REPORT_TTL_MS = 5 * 60_000;
+
+/** One manual hold row read from a quarantined store. */
+type SalvagedHold = {
+	provider_key: string;
+	block_scope: string;
+	blocked_until_ms: number;
+	updated_at: unknown;
+};
+
+/**
+ * Live manual holds (account and model-family) in a quarantined store, by
+ * credential id. A store without a readable blocks table has none.
+ */
+function readSalvageableHolds(db: Database): Map<number, SalvagedHold[]> {
+	const holds = new Map<number, SalvagedHold[]>();
+	if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_credential_blocks'").get()) {
+		return holds;
+	}
+	const now = Date.now();
+	const rows = readSalvageableRows<Record<string, unknown>>(
+		db,
+		"auth_credential_blocks",
+		"credential_id, provider_key, block_scope, blocked_until_ms, updated_at",
+	);
+	for (const row of rows) {
+		const { credential_id: id, provider_key: providerKey, block_scope: scope, blocked_until_ms: until } = row;
+		if (
+			typeof id !== "number" ||
+			!Number.isSafeInteger(id) ||
+			typeof providerKey !== "string" ||
+			typeof scope !== "string" ||
+			(scope !== CREDENTIAL_HOLD_SCOPE && !scope.startsWith(CREDENTIAL_FAMILY_HOLD_PREFIX)) ||
+			typeof until !== "number" ||
+			!Number.isSafeInteger(until) ||
+			until <= now
+		)
+			continue;
+		const list = holds.get(id) ?? [];
+		list.push({ provider_key: providerKey, block_scope: scope, blocked_until_ms: until, updated_at: row.updated_at });
+		holds.set(id, list);
+	}
+	return holds;
+}
 
 /**
  * Downsample usage history to at most one row per hour per account window: a
@@ -155,7 +200,11 @@ function normalizeStoredIdentityKey(identityKey: string | null | undefined): str
 
 export function serializeCredential(provider: string, credential: AuthCredential): SerializedCredentialRecord | null {
 	if (credential.type === "api_key") {
-		const data = credential.source === "login" ? { key: credential.key, source: "login" } : { key: credential.key };
+		const data = {
+			key: credential.key,
+			...(credential.source === "login" ? { source: "login" } : {}),
+			...(credential.workspaceId ? { workspaceId: credential.workspaceId } : {}),
+		};
 		return {
 			credentialType: "api_key",
 			data: JSON.stringify(data),
@@ -203,8 +252,12 @@ function deserializeCredential(row: AuthRow): AuthCredential | null {
 	if (row.credential_type === "api_key") {
 		const data = parsed as Record<string, unknown>;
 		if (typeof data.key === "string") {
-			const source = data.source === "login" ? "login" : undefined;
-			return source ? { type: "api_key", key: data.key, source } : { type: "api_key", key: data.key };
+			return {
+				type: "api_key",
+				key: data.key,
+				...(data.source === "login" ? { source: "login" } : {}),
+				...(typeof data.workspaceId === "string" && data.workspaceId ? { workspaceId: data.workspaceId } : {}),
+			};
 		}
 	}
 	if (row.credential_type === "oauth") {
@@ -600,7 +653,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				blocked_until_ms = MAX(blocked_until_ms, excluded.blocked_until_ms),
 				updated_at = excluded.updated_at`,
 			);
-			this.#deleteCredentialBlocksStmt = prepare("DELETE FROM auth_credential_blocks WHERE credential_id = ?");
+			this.#deleteCredentialBlocksStmt = prepare(
+				"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND block_scope <> ? AND block_scope NOT LIKE ?",
+			);
 			this.#deleteCredentialBlockStmt = prepare(
 				"DELETE FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ?",
 			);
@@ -947,6 +1002,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Every non-NULL cause disables a row at runtime; a damaged non-text cause must not revive it.
 			const disabledCause = (value: unknown): string | null =>
 				value === null || value === undefined ? null : typeof value === "string" ? value : "disabled";
+			const holds = readSalvageableHolds(source.db);
 			let restored = 0;
 			this.#db.transaction(() => {
 				using insert = this.#db.prepare(
@@ -970,6 +1026,23 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 						epoch(row.updated_at),
 					);
 					restored += result.changes;
+					// Manual holds come back with their credential, bound only to a row this
+					// salvage inserted (never to a reused destination id).
+					if (result.changes === 0) continue;
+					for (const hold of holds.get(row.id as number) ?? []) {
+						if (hold.provider_key !== `${row.provider}:${row.credential_type}`) continue;
+						this.#db.run(
+							`INSERT OR IGNORE INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at)
+							VALUES (?, ?, ?, ?, COALESCE(?, ${SQLITE_NOW_EPOCH}))`,
+							[
+								row.id as number,
+								hold.provider_key,
+								hold.block_scope,
+								hold.blocked_until_ms,
+								epoch(hold.updated_at),
+							],
+						);
+					}
 				}
 			})();
 			// Logins an auth broker does not serve stay local; without their markers the
@@ -1837,9 +1910,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				identityKey: resolveRowCredentialIdentityKey(providerName, row),
 			}));
 
+			// An OAuth login supersedes legacy and migrated static keys, which would
+			// otherwise shadow it. Pooled keys (`source: "login"`) are a deliberate
+			// second pool that serves alongside OAuth, so they survive.
 			if (item.type === "oauth") {
 				for (const row of existing) {
-					if (row.credential && row.credential.type === "api_key") {
+					if (row.credential?.type === "api_key" && row.credential.source !== "login") {
 						this.#deleteStmt.run("replaced by oauth login", row.id);
 					}
 				}
@@ -2160,7 +2236,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	deleteCredentialBlocks(credentialId: number): void {
-		this.#deleteCredentialBlocksStmt.run(credentialId);
+		// A manual hold is not a rate-limit block: lifting every backoff (e.g.
+		// after a saved reset) must leave the user's hold in place.
+		this.#deleteCredentialBlocksStmt.run(credentialId, CREDENTIAL_HOLD_SCOPE, CREDENTIAL_FAMILY_HOLD_PREFIX + "%");
 		for (const key of this.#credentialBlockReconcileAfter.keys()) {
 			if (key.startsWith(`${credentialId}\0`)) this.#credentialBlockReconcileAfter.delete(key);
 		}

@@ -26,6 +26,8 @@ import {
 	type AuthCredentialStore,
 	AuthStorage,
 	type AuthStorageOptions,
+	type CredentialPoolOrder,
+	type CredentialPoolOrders,
 	DEFAULT_USAGE_RESERVE_PCT,
 	SqliteAuthCredentialStore,
 } from "../auth-storage";
@@ -48,6 +50,7 @@ export interface PersistedAuthSettings {
 	token?: string;
 	accountPolicies?: unknown;
 	usageReservePct?: unknown;
+	poolOrder?: unknown;
 	encrypt?: boolean;
 }
 
@@ -67,7 +70,12 @@ export interface DiscoverAuthStorageOptions extends ResolveAuthBrokerConfigOptio
 	/** Programmatic pool for SDK hosts. Takes precedence over the environment file. */
 	accountPool?: AuthBrokerAccountPool;
 	accountPolicies?: AuthAccountPolicies;
-	authStorageOptions?: Omit<AuthStorageOptions, "accountPolicies" | "configValueResolver" | "sourceLabel">;
+	/** Per-provider credential pool order; overrides `auth.poolOrder` from config.yml when set. */
+	poolOrders?: CredentialPoolOrders;
+	authStorageOptions?: Omit<
+		AuthStorageOptions,
+		"accountPolicies" | "poolOrders" | "configValueResolver" | "sourceLabel"
+	>;
 	/**
 	 * Without a usable snapshot cache, retry a broker that is restarting or
 	 * briefly unreachable for up to 30 s (default `true`). A host with a user
@@ -156,6 +164,7 @@ export function readPersistedAuthSettings(record: Readonly<Record<string, unknow
 		token: readDottedString(record, "auth.broker.token"),
 		accountPolicies: readDottedValue(record, "auth.accountPolicies"),
 		usageReservePct: readDottedValue(record, "retry.usageReservePct"),
+		poolOrder: readDottedValue(record, "auth.poolOrder"),
 		encrypt: typeof encrypt === "boolean" ? encrypt : undefined,
 	};
 }
@@ -249,6 +258,39 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 	});
 }
 
+const CREDENTIAL_POOL_ORDERS: Record<CredentialPoolOrder, true> = {
+	"subscription-first": true,
+	"api-keys-first": true,
+};
+
+function isCredentialPoolOrder(value: unknown): value is CredentialPoolOrder {
+	return typeof value === "string" && Object.hasOwn(CREDENTIAL_POOL_ORDERS, value);
+}
+
+/**
+ * Parse `auth.poolOrder` (provider id → pool order). Strict: an unknown order or a
+ * malformed provider id is a configuration error, never a silent default.
+ */
+export function parseCredentialPoolOrders(value: unknown): CredentialPoolOrders {
+	if (value === undefined || value === null) return {};
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new AIError.ConfigurationError("auth.poolOrder must be a map of provider id to pool order");
+	}
+	const orders: Record<string, CredentialPoolOrder> = {};
+	for (const [provider, order] of Object.entries(value)) {
+		if (provider.length === 0 || provider.trim() !== provider) {
+			throw new AIError.ConfigurationError(`auth.poolOrder has an invalid provider id: ${JSON.stringify(provider)}`);
+		}
+		if (!isCredentialPoolOrder(order)) {
+			throw new AIError.ConfigurationError(
+				`auth.poolOrder.${provider} must be one of ${Object.keys(CREDENTIAL_POOL_ORDERS).join(", ")}`,
+			);
+		}
+		orders[provider] = order;
+	}
+	return orders;
+}
+
 function parseUsageReservePct(value: unknown): number {
 	const reservePct = value === undefined ? DEFAULT_USAGE_RESERVE_PCT : value;
 	if (typeof reservePct !== "number" || !Number.isFinite(reservePct)) {
@@ -287,26 +329,37 @@ async function readConfigYaml(agentDir: string): Promise<PersistedAuthSettings> 
 export interface AuthAccountPolicyConfig {
 	accountPolicies: AuthAccountPolicies;
 	defaultReservePct: number;
+	poolOrders: CredentialPoolOrders;
 }
 
 export interface LoadAuthAccountPolicyConfigOptions extends AuthSettingsSource {
 	accountPolicies?: unknown;
 	usageReservePct?: unknown;
+	poolOrder?: unknown;
 }
 
 /** Load and strictly validate account-selection policy configuration, with main-config fallback. */
 export function loadAuthAccountPolicyConfig(
 	options: LoadAuthAccountPolicyConfigOptions = {},
 ): Promise<AuthAccountPolicyConfig> {
-	return resolveAccountPolicies(authSettingsReader(options), options.accountPolicies, options.usageReservePct);
+	return resolveAccountPolicies(
+		authSettingsReader(options),
+		options.accountPolicies,
+		options.usageReservePct,
+		options.poolOrder,
+	);
 }
 
 async function resolveAccountPolicies(
 	readConfig: ReadAuthSettings,
 	accountPolicies: unknown,
 	usageReservePct: unknown,
+	poolOrder: unknown,
 ): Promise<AuthAccountPolicyConfig> {
-	const snapshot = accountPolicies === undefined || usageReservePct === undefined ? await readConfig() : undefined;
+	const snapshot =
+		accountPolicies === undefined || usageReservePct === undefined || poolOrder === undefined
+			? await readConfig()
+			: undefined;
 	return {
 		accountPolicies: parseAuthAccountPolicies(
 			accountPolicies === undefined ? snapshot?.accountPolicies : accountPolicies,
@@ -314,6 +367,7 @@ async function resolveAccountPolicies(
 		defaultReservePct: parseUsageReservePct(
 			usageReservePct === undefined ? snapshot?.usageReservePct : usageReservePct,
 		),
+		poolOrders: parseCredentialPoolOrders(poolOrder === undefined ? snapshot?.poolOrder : poolOrder),
 	};
 }
 
@@ -687,10 +741,11 @@ export async function discoverAuthStorageWithConfig(
 	const agentDir = options.agentDir ?? getAgentDir();
 	const readConfig = authSettingsReader({ agentDir, persistedSettings: options.persistedSettings });
 	const brokerConfig = await resolveBrokerConfig(readConfig, options.configValueResolver);
-	const { accountPolicies, defaultReservePct } = await resolveAccountPolicies(
+	const { accountPolicies, defaultReservePct, poolOrders } = await resolveAccountPolicies(
 		readConfig,
 		options.accountPolicies,
 		options.authStorageOptions?.defaultReservePct,
+		options.poolOrders,
 	);
 	const { store, sourceLabel } = await openCredentialStore(
 		{ ...options, brokerConfig, retryUnreachableBroker: options.retryUnreachableBroker ?? true },
@@ -703,6 +758,7 @@ export async function discoverAuthStorageWithConfig(
 		sourceLabel,
 		accountPolicies,
 		defaultReservePct,
+		poolOrders,
 	});
 	await storage.credentials.reload();
 	return { storage, brokerConfig };
