@@ -155,7 +155,7 @@ The CLI broker refresh hook also handles managed `mcp_oauth:*` credentials using
 ### CLI
 
 ```
-omp auth-gateway serve   [--bind=host:port] [--no-auth] [--trust-proxy-headers] [--clients=<file>]
+omp auth-gateway serve   [--bind=host:port] [--no-auth] [--record-harness] [--trust-proxy-headers] [--clients=<file>]
 omp auth-gateway stdio
 omp auth-gateway token   [--regenerate] [--json]
 omp auth-gateway status  [--json]
@@ -167,6 +167,39 @@ omp auth-gateway check   [--strict] [--json]
 - `token` manages the token file; `--regenerate` requires a running gateway to restart before accepting the replacement. `status` checks the local token file and an authenticated broker snapshot; it does not probe the gateway listener.
 - `check` constructs its own broker-backed store and probes the credentials the gateway would use, without calling a running gateway. Without `--strict` it uses provider usage probes. `--strict` additionally tries suitable bundled chat models and can consume quota; providers with no suitable candidate (including pi-native forwarding, Bedrock, Vertex, and Cursor transports) cannot be completion-probed.
 
+- `serve --record-harness` turns on harness record mode (off by default; see below).
+
+### Harness record mode
+
+A profiled model can be served the vendor harness prompt its lineage was post-trained against instead of omp's own template, but that text is never vendored into this repo — it is read from a recording of the user's own client install, cached under `~/.omp/cache/harness/<profile>/<clientVersion>-<entrypoint>.json` (`OMP_HARNESS_CACHE_DIR` relocates the root). `serve --record-harness` is how that recording is produced: point the vendor client at the gateway and take one turn.
+
+```
+omp auth-gateway serve --no-auth --record-harness
+
+# Claude Code, in the repo you want recorded
+ANTHROPIC_BASE_URL=http://127.0.0.1:4000 ANTHROPIC_AUTH_TOKEN=recording claude
+
+# Codex
+codex -c model_provider=omp \
+      -c 'model_providers.omp.name="omp"' \
+      -c 'model_providers.omp.base_url="http://127.0.0.1:4000/v1"' \
+      -c 'model_providers.omp.wire_api="responses"' \
+      -c 'model_providers.omp.requires_openai_auth=false'
+
+# Gemini CLI, API-key mode only, from a private HOME (see below)
+CLI_VERSION="$(gemini --version)" GEMINI_API_KEY=recording \
+  GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4000 gemini --yolo --prompt hi
+```
+
+Gemini CLI is recorded through the public Gemini API shape: `POST /v1beta/models/{model}:streamGenerateContent` and `:generateContent`. These routes exist only under `--record-harness`. The gateway records the request and answers it itself with one short model turn; it resolves no model and forwards nothing, so a Gemini recording never reaches Google. Record with a placeholder `GEMINI_API_KEY` and no OAuth login, so no Code Assist path runs. `scripts/install-harness.sh` also gives the client a private `HOME` with usage statistics and update checks off, so the owner's `GEMINI.md` memory stays out of the capture. Gemini CLI puts `CLI_VERSION` in its User-Agent and falls back to Node's version; the recorder refuses a request whose User-Agent version equals the `gl-node` version in `x-goog-api-client`.
+
+The token is never checked upstream, so a dummy value is enough and the capture costs no quota: recording happens before the gateway resolves a model, so the client's own model id does not have to be routable. `--no-auth` is what lets a client that sends no bearer through.
+
+Because a capture becomes the system prompt of every later session on a profiled model, `--record-harness` combined with `--no-auth` refuses to start unless the bind host is loopback — on a routable bind, any host that could reach the gateway would author those instructions. Keep the bearer check on if the gateway must be reachable. Captures are written `0600`, and a session that serves one names the file in `/model` and in the session-status overlay instead of only in the debug log.
+
+Every field of the capture comes out of the request: the profile from the route plus the client's identity block, `clientVersion`/`entrypoint` from that block (Claude Code states both in its `x-anthropic-billing-header:` system block; Codex states the entrypoint in `originator` and the version in its User-Agent; Gemini CLI states both as `GeminiCLI/<version>` in its User-Agent), the prompt blocks and the declared tool inventory, and — under `ambient` — only the trimmed `CLAUDE.md`/`AGENTS.md` needles a recorded prompt block equals or contains, so the reader can strip them. Nothing else you typed during the run is persisted. For Codex only the first developer message is recorded: its later developer blocks state the recording machine's own memory folder, installed skills and sandbox/approval policy, which would be a false environment for any other session. The first capture a `<clientVersion>-<entrypoint>` identity produces is the one kept: a second turn, or a side-call the client makes under the same identity with its own prompt, is logged and dropped rather than overwriting it. Delete the file to re-record.
+
+A capture is only written if the coding agent's own capture reader accepts it — the recorder validates with that reader's projector rather than a second copy of its rules. Refusals are logged with a reason and write nothing: a client surface other than the profile's target (Claude Code's `sdk-cli` entrypoint, say), an empty prompt or tool surface (a title/summary side-call), or a degraded client path such as Codex's fallback-metadata requests. Only `POST /v1/messages`, `POST /v1/responses` and the Gemini generate routes are recorded. Gemini CLI's side requests that declare no functions (model routing, next-speaker checks) are answered but not recorded. No other route or response is affected, and with the flag absent the gateway behaves exactly as before.
 ### Client tokens
 
 `serve --clients=<file>` admits bearers besides the gateway token, each limited by the gateway itself. The file maps each client name to its token digest and limits:

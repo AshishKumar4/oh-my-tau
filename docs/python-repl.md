@@ -30,7 +30,7 @@ Current tool input:
   language: "py";
   code: string;    // inline source or a standalone %load / %pip install
   title?: string;
-  timeout?: number; // seconds; default 30, 0 disables, otherwise clamped to 1..3600
+  timeout?: number; // seconds; foreground-only default 30; background default unlimited; 0 disables
   reset?: boolean;  // wipe the Python kernel before this call
 }
 ```
