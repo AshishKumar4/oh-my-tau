@@ -12,6 +12,7 @@
 import * as os from "node:os";
 import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { HOST_STDIN_LISTENER } from "../../host-stdin";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
@@ -384,6 +385,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#started) return;
 		this.#started = true;
 		this.#enterRawMode();
+		// Host-owned for the extension host guard, which otherwise restores the pre-load
+		// listener set and would drop a reader attached inside its window.
+		Reflect.set(this.#onData, HOST_STDIN_LISTENER, true);
 		this.#stdin.on("data", this.#onData);
 		this.#stdin.on("end", this.#onEnd);
 		this.#stdin.on("close", this.#onClose);

@@ -29,6 +29,7 @@ import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
+import { promptCacheHealthTextOfMessages } from "../../session/context-usage";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
@@ -631,6 +632,10 @@ export class SessionStatusLine implements StatusLineModel {
 		const stats = session.sessionManager.getUsageStatistics();
 		const collab = this.#collab();
 		const autoCompact = this.#autoCompact();
+		const cacheHealth = promptCacheHealthTextOfMessages(session.messages);
+		// The lead's pair: `provider/id:level` shows as its bare id.
+		const sidekickSelector = statusLineHost.fusionSidekick?.(session);
+		const fusionSidekick = sidekickSelector?.split("/").pop()?.split(":")[0];
 
 		const advisorOverview = session.getAdvisorStatusOverview?.();
 		const advisorStatuses = advisorOverview?.configured ? advisorOverview.advisors.map(a => a.status) : [];
@@ -664,6 +669,7 @@ export class SessionStatusLine implements StatusLineModel {
 				? { autoResolvedLevel: session.autoResolvedThinkingLevel() }
 				: {}),
 			...(fastTier ? { fastTier } : {}),
+			...(fusionSidekick ? { fusionSidekick } : {}),
 			...(advisorStatuses.length > 0
 				? {
 						advisor: {
@@ -704,6 +710,7 @@ export class SessionStatusLine implements StatusLineModel {
 				? { advisorCost: { cost: advisorCost, usingSubscription: session.isAdvisorUsingSubscription() } }
 				: {}),
 			...(model?.cost ? { pricingPeriod: getTimeBasedPricingPeriod(model.cost, now) } : {}),
+			...(cacheHealth ? { cacheHealth } : {}),
 			autoCompact,
 			cwd: getProjectDir(),
 			home: os.homedir(),
