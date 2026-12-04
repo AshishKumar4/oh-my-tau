@@ -202,12 +202,17 @@ function normalizeStoredIdentityKey(identityKey: string | null | undefined): str
 /** agy's marker is all an `antigravity-cli` row may hold: whatever a write brings, no token is stored. */
 const AGY_MARKER_CREDENTIAL: AuthCredential = { type: "api_key", key: AGY_PROVIDER_MARKER, source: "login" };
 
-function storedCredential(provider: string, credential: AuthCredential): AuthCredential {
-	return provider === AGY_PROVIDER ? AGY_MARKER_CREDENTIAL : credential;
+/**
+ * Credentials as they will be stored, before any identity matching or return: every write
+ * matches, persists and reports these alone. agy collapses to its single marker.
+ */
+function canonicalCredentials(provider: string, credentials: readonly AuthCredential[]): AuthCredential[] {
+	if (provider === AGY_PROVIDER) return credentials.length > 0 ? [AGY_MARKER_CREDENTIAL] : [];
+	return [...credentials];
 }
 
 export function serializeCredential(provider: string, incoming: AuthCredential): SerializedCredentialRecord | null {
-	const credential = storedCredential(provider, incoming);
+	const [credential = incoming] = canonicalCredentials(provider, [incoming]);
 	if (credential.type === "api_key") {
 		const data = {
 			key: credential.key,
@@ -1931,7 +1936,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			return result;
 		});
 
-		const result = replace(provider, credentials);
+		const result = replace(provider, canonicalCredentials(provider, credentials));
 		this.#purgeSupersededDisabledRows(provider, result);
 		this.#purgeAnonymousOAuthTombstones(provider, result);
 		return result;
@@ -1939,7 +1944,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	async upsertAuthCredential(provider: string, incoming: AuthCredential): Promise<StoredAuthCredential[]> {
 		// Matched as it will be stored, so a write for agy reuses its marker row.
-		const credential = storedCredential(provider, incoming);
+		const [credential = incoming] = canonicalCredentials(provider, [incoming]);
 		const upsert = this.#db.transaction((providerName: string, item: AuthCredential) => {
 			const serialized = serializeCredential(providerName, item);
 			if (!serialized) return this.listAuthCredentials(providerName);
