@@ -363,16 +363,25 @@ export class CredentialBlocks implements BlocksApi {
 			: blockedUntil;
 	}
 
-	/** A manual hold's deadline on an OAuth row; `persistedScopes` is a bulk read for `providerKey`. */
+	/** A manual hold's deadline on a row; `persistedScopes` is a bulk read for `providerKey`. */
 	#heldUntil(
 		provider: string,
 		providerKey: string,
 		credentialId: number,
 		persistedScopes: PersistedBlockScopes,
 	): number | undefined {
-		return providerKey === providerTypeKey(provider, "oauth")
+		return providerKey === this.#holdKey(provider, credentialId)
 			? this.#readPersistedCredentialBlock(credentialId, providerKey, CREDENTIAL_HOLD_SCOPE, persistedScopes)
 			: undefined;
+	}
+
+	/**
+	 * The block namespace a row's hold lives in: its own `provider:type`, read from the stored row,
+	 * so an OAuth row that became an API key (agy's marker) is held, released and held again alike.
+	 */
+	#holdKey(provider: string, credentialId: number): string {
+		const entry = this.#deps.pool.entries(provider).find(candidate => candidate.id === credentialId);
+		return providerTypeKey(provider, entry?.credential.type ?? "oauth");
 	}
 
 	/** Backoff expiry for a credential (unscoped, requested and protected scopes, in memory and persisted), ignoring any hold. */
@@ -436,8 +445,11 @@ export class CredentialBlocks implements BlocksApi {
 		const entry = this.#deps.pool.entries(provider)[credentialIndex];
 		if (!entry) return false;
 		const providerKey = providerTypeKey(provider, entry.credential.type);
-		// A hold follows its row: one an OAuth row carried when it became an API key still holds it.
-		if (this.#readPersistedCredentialBlock(entry.id, providerKey, CREDENTIAL_HOLD_SCOPE) !== undefined) return true;
+		if (
+			this.#readPersistedCredentialBlock(entry.id, this.#holdKey(provider, entry.id), CREDENTIAL_HOLD_SCOPE) !==
+			undefined
+		)
+			return true;
 		const family = modelId ? classifyModel(provider, modelId, { lenient: true }).family : undefined;
 		return (
 			family !== undefined &&
@@ -446,7 +458,7 @@ export class CredentialBlocks implements BlocksApi {
 	}
 
 	/**
-	 * Set a stored OAuth account aside: it stays saved and logged in, but no
+	 * Set a stored account aside: it stays saved and logged in, but no
 	 * session selects it, pins it, or reports it as active until
 	 * {@link CredentialBlocks.release}. Persisted as a
 	 * {@link CREDENTIAL_HOLD_SCOPE} block row, so every process sharing the store
@@ -455,17 +467,15 @@ export class CredentialBlocks implements BlocksApi {
 	hold(provider: string, credentialId: number): void {
 		this.upsert({
 			credentialId,
-			providerKey: providerTypeKey(provider, "oauth"),
+			providerKey: this.#holdKey(provider, credentialId),
 			blockScope: CREDENTIAL_HOLD_SCOPE,
 			blockedUntilMs: CREDENTIAL_HOLD_UNTIL_MS,
 		});
 	}
 
-	/** Lift a hold placed by {@link CredentialBlocks.hold}, or carried to a row that became an API key. */
+	/** Lift a hold placed by {@link CredentialBlocks.hold}. */
 	release(provider: string, credentialId: number): void {
-		for (const type of ["oauth", "api_key"] as const) {
-			this.delete(credentialId, providerTypeKey(provider, type), CREDENTIAL_HOLD_SCOPE);
-		}
+		this.delete(credentialId, this.#holdKey(provider, credentialId), CREDENTIAL_HOLD_SCOPE);
 	}
 
 	/** Checks if a credential is temporarily blocked due to usage limits. */
