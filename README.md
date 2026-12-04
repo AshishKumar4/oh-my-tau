@@ -137,7 +137,7 @@ You can also use `model: "@review"` in an agent file or select it in `/agents`. 
 
 An Anthropic org-wide OAuth denial blocks that credential for 6 hours. Fresh usage reports, including valid cache hits, can clear recovered quota blocks. Stale reports do not extend quota blocks. Usage reports do not clear auth or policy blocks.
 
-`/login antigravity-cli` and `omp login antigravity-cli` run agy's own sign-in. Each account is an agy home where agy keeps and renews its token; OMP stores only the home's id and never reads, refreshes or sends the token. Accounts saved by earlier builds held the token in OMP's store and must sign in again. OMP starts agy with `AGY_CLI_AUTO_COMPACT_OVERRIDE=90%` unless you set that variable yourself.
+Antigravity CLI runs your own agy in its normal home (`~/.gemini/antigravity-cli`) on the sign-in you make by running `agy` yourself. OMP prefers the `agy` on your `PATH` and falls back to its managed install. `/login antigravity-cli` and `omp login antigravity-cli` only enable the provider: OMP stores a marker row, never a credential, and a hold on that row keeps OMP from starting agy. A row an earlier build stored acts as that marker; its token is never read. OMP's agy sessions share the home with your own: OMP adds its `omp-bridge` agent definition, deletes only the conversations it created, and changes no agy settings. OMP starts agy with `AGY_CLI_AUTO_COMPACT_OVERRIDE=90%` unless you set that variable yourself.
 
 Programmatic OAuth credential holds exclude an account from selection and pinning until you release it. Holds survive resets and usage-block healing. There is no slash-command or CLI hold toggle.
 

@@ -1,7 +1,7 @@
-// Sign-in runs `agy acp --login` in a private --gemini-dir with file-backed auth, which
-// becomes the account's agy home. agy keeps and renews its own token there; omp stores
-// only the home's id, never the token, and never calls a Google endpoint with it
-// (Antigravity terms §6(a)). It never swaps the user's global agy/keychain account.
+// agy keeps its own sign-in in its normal home (~/.gemini/antigravity-cli), made by running
+// `agy` itself. omp stores no Antigravity credential: login stores a marker row that enables
+// the provider, and a hold on that row keeps omp from starting agy. omp never reads a token
+// or calls a Google endpoint with one (Antigravity terms §6(a)).
 auth "antigravity-cli" {
 	name "Antigravity CLI (Gemini, Claude, GPT-OSS)"
 	logo "google-antigravity"

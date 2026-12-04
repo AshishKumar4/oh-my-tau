@@ -1,7 +1,8 @@
 /** Managed agy releases, installed from Google's manifest without running its shell-profile installer. */
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { $env, formatBytes, getAntigravityCliDir, isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
+import { $env, $which, formatBytes, getAntigravityCliDir, isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import type { FetchImpl } from "../../types";
 
 const MANIFEST_BASE_URL = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
@@ -22,8 +23,12 @@ interface InstallRecord {
 }
 
 /** agy's isolated configuration/conversation root; account subdirectories are selected by the transport. */
+/**
+ * agy's normal home, its `--gemini-dir` default (`.gemini` under the user's home). OMP shares it
+ * with the user's own agy: the sign-in agy keeps there is the one OMP runs on.
+ */
 export function agyGeminiDir(): string {
-	return path.join(getAntigravityCliDir(), "gemini");
+	return path.join(os.homedir(), ".gemini");
 }
 
 /** agy's default auto-compaction threshold under OMP: a share of the model's window. */
@@ -31,16 +36,12 @@ export const AGY_AUTO_COMPACT_DEFAULT = "90%";
 
 /**
  * The environment every agy process OMP starts runs with: OMP's own, plus settings agy reads.
- * - `SSH_TTY`: agy has no storage flag; its SSH detection (it checks for a nonempty value, never
- *   opens it) selects file storage, so agy keeps its own login inside the account's --gemini-dir
- *   instead of the user's global keychain.
- * - `AGY_CLI_DISABLE_AUTO_UPDATE`: OMP installs Google's stock releases itself.
+ * - `AGY_CLI_DISABLE_AUTO_UPDATE`: the user's agy, or OMP's managed install, updates on its own.
  * - `AGY_CLI_AUTO_COMPACT_OVERRIDE`: agy's own compaction threshold, `90%` unless the user set it.
  */
 export function agyLaunchEnv(base: Record<string, string | undefined> = Bun.env): Record<string, string | undefined> {
 	return {
 		...base,
-		SSH_TTY: "omp-agy-file-auth",
 		AGY_CLI_DISABLE_AUTO_UPDATE: "1",
 		AGY_CLI_AUTO_COMPACT_OVERRIDE: base.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? AGY_AUTO_COMPACT_DEFAULT,
 	};
@@ -50,6 +51,9 @@ export function agyLaunchEnv(base: Record<string, string | undefined> = Bun.env)
 export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<string> {
 	const override = $env.PI_AGY_PATH;
 	if (override) return override;
+	// The user's own agy owns the shared home; an older managed release must not write into it.
+	const own = $which("agy");
+	if (own) return own;
 	return ensureAgyInstalled(path.join(getAntigravityCliDir(), "bin"), fetchImpl);
 }
 

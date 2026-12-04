@@ -37,7 +37,8 @@ import {
 import type { StepWriter } from "./step-writer";
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
-const AGENT_NAME = "bridge";
+// OMP's agent definition in agy's shared config: a name agy users are unlikely to hold already.
+const AGENT_NAME = "omp-bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -207,7 +208,7 @@ export class AgyHost implements ProviderSessionState {
 	#announced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
-	/** geminiDir is the account-scoped agy configuration and conversation directory. */
+	/** geminiDir is agy's configuration and conversation directory: its normal home, shared with the user's agy. */
 	constructor(geminiDir: string, options: AgyHostOptions = {}) {
 		this.#geminiDir = geminiDir;
 		this.#options = {
@@ -1010,9 +1011,19 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	}
 }
 
-async function writeAgentDefinition(geminiDir: string): Promise<void> {
+/**
+ * Writes OMP's agent definition into agy's config, the user's own in a shared home: a file of that
+ * name OMP did not write is the user's, and is never replaced.
+ */
+export async function writeAgentDefinition(geminiDir: string): Promise<void> {
 	const file = Bun.file(path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`));
-	if ((await file.exists()) && (await file.text()) === agentDefinition) return;
+	if (await file.exists()) {
+		const existing = await file.text();
+		if (existing === agentDefinition) return;
+		if (!existing.startsWith(`---\nname: ${AGENT_NAME}\n`)) {
+			throw new Error(`Antigravity CLI agent ${file.name} belongs to you, not OMP; rename it to let OMP run agy`);
+		}
+	}
 	await Bun.write(file, agentDefinition);
 }
 
@@ -1169,7 +1180,7 @@ export function describeToolArguments(
 
 function mapAgyError(error: unknown): Error {
 	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new Error("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.");
+		return new Error("Antigravity CLI is not signed in. Run `agy` in a terminal and sign in with Google.");
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }

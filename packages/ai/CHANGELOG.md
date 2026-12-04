@@ -45,7 +45,7 @@
 - The Anthropic connection warm-up now probes `/api/hello` like Claude Code instead of the API root, so warm-ups no longer log a `cowork transport rejected` 404.
 ### Breaking Changes
 
-- Antigravity CLI accounts are agy homes where agy keeps and renews its own sign-in. OMP no longer exports, refreshes or stages the token, and no longer calls Google with it; accounts saved by earlier builds must sign in again with `/login antigravity-cli`
+- Antigravity CLI runs agy in its normal home (`~/.gemini`) on agy's own sign-in, preferring the `agy` on `PATH`. OMP no longer exports, refreshes, stages or reads the token, no longer calls Google with it, and no longer keeps per-account agy homes; `/login antigravity-cli` stores only a marker row (a hold on it still disables agy), and account rotation for this provider is gone
 - Antigravity CLI no longer copies or edits agy's conversation store to roll back a conversation; a transcript agy's live conversation does not hold is replayed into a new conversation
 
 ### Added
