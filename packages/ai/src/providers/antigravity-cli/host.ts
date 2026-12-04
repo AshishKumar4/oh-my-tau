@@ -4,8 +4,9 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { $which, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { $which, isEexist, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	ClientSideConnection,
@@ -1005,19 +1006,21 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 }
 
 /**
- * Writes OMP's agent definition into agy's config, the user's own in a shared home: a file of that
- * name OMP did not write is the user's, and is never replaced.
+ * OMP's agent definition in agy's config, the user's own in a shared home. Created exclusively;
+ * an existing file is used only when it is exactly OMP's, and is otherwise left untouched.
  */
 export async function writeAgentDefinition(geminiDir: string): Promise<void> {
-	const file = Bun.file(path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`));
-	if (await file.exists()) {
-		const existing = await file.text();
-		if (existing === agentDefinition) return;
-		if (!existing.startsWith(`---\nname: ${AGENT_NAME}\n`)) {
-			throw new Error(`Antigravity CLI agent ${file.name} belongs to you, not OMP; rename it to let OMP run agy`);
-		}
+	const file = path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`);
+	await fs.mkdir(path.dirname(file), { recursive: true });
+	try {
+		await fs.writeFile(file, agentDefinition, { flag: "wx" });
+		return;
+	} catch (error) {
+		if (!isEexist(error)) throw error;
 	}
-	await Bun.write(file, agentDefinition);
+	if ((await Bun.file(file).text()) !== agentDefinition) {
+		throw new Error(`Antigravity CLI agent ${file} is not OMP's; move it aside to let OMP run agy`);
+	}
 }
 
 // agy emits its own lifecycle notices when a saved conversation loads in a new process.
