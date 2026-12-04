@@ -91,12 +91,14 @@ const { streamAntigravityCli } = await import(${src("providers/antigravity-cli.t
 const { getBundledModel } = await import(${JSON.stringify(Bun.resolveSync("@oh-my-pi/pi-catalog/models", import.meta.dir))});
 const credentials = await loginAntigravityCli({ onPrompt: async () => "" });
 const dbPath = ${JSON.stringify(path.join(root, "agent.db"))};
-// A token an earlier OMP stored, held as row 81 was; opening the store again scrubs it to the marker.
-const before = await SqliteAuthCredentialStore.open(dbPath);
-await new AuthStorage(before).credentials.set("antigravity-cli", [{ type: "oauth", ...LEGACY }]);
-const [legacyRow] = before.listAuthCredentials("antigravity-cli");
-before.upsertCredentialBlock({ credentialId: legacyRow.id, providerKey: "antigravity-cli:oauth", blockScope: "hold", blockedUntilMs: 7258118400000 });
-before.close();
+// A token an earlier OMP stored, held as row 81 was (written raw, as no current write path stores
+// one); opening the store again scrubs it to the marker.
+(await SqliteAuthCredentialStore.open(dbPath)).close();
+const { Database } = await import("bun:sqlite");
+const raw = new Database(dbPath);
+const legacyRow = raw.query("INSERT INTO auth_credentials (provider, credential_type, data, identity_key, created_at, updated_at) VALUES ('antigravity-cli', 'oauth', ?, 'account:1169', 0, 0) RETURNING id").get(JSON.stringify(LEGACY));
+raw.run("INSERT INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at) VALUES (?, 'antigravity-cli:oauth', 'hold', 7258118400000, 0)", [legacyRow.id]);
+raw.close();
 const store = await SqliteAuthCredentialStore.open(dbPath);
 const storage = new AuthStorage(store);
 await storage.reload();
@@ -108,7 +110,7 @@ const turn = async apiKey => {
 	return { text: reply.content.flatMap(block => block.type === "text" ? [block.text] : []).join(""), stopReason: reply.stopReason };
 };
 // Released, the migrated row resolves the marker; so does the row login stores.
-storage.blocks.release("antigravity-cli", legacyRow.id);
+storage.releaseCredential("antigravity-cli", legacyRow.id);
 const legacyKey = await storage.keys.get("antigravity-cli", "session-1", { modelId: model.id });
 const legacyReply = await turn(legacyKey);
 await storage.credentials.set("antigravity-cli", [{ type: "api_key", key: credentials, source: "login" }]);

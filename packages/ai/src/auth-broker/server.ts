@@ -10,6 +10,7 @@
  * the server only checks a bearer token against an allow-list per request.
  */
 
+import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
@@ -1107,6 +1108,11 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
+					if (providerDeviceBound(provider)) {
+						return json(400, {
+							error: `${provider} logins are bound to their machine and never reach the broker`,
+						});
+					}
 					try {
 						const entries = await opts.storage.credentials.upsert(provider, credential);
 						const identity =

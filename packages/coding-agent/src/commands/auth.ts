@@ -110,6 +110,9 @@ export function parseAuthExport(text: string, source = "credential file"): AuthE
 		if (!isRecord(entry) || typeof entry.provider !== "string" || entry.provider.length === 0) {
 			throw new AuthTransferError(`${where} has no provider.`);
 		}
+		if (providerDeviceBound(entry.provider)) {
+			throw new AuthTransferError(`${where} is a ${entry.provider} login, which is bound to its machine.`);
+		}
 		return {
 			provider: entry.provider,
 			credential: parseCredential(entry.credential, `${where} (${entry.provider})`),

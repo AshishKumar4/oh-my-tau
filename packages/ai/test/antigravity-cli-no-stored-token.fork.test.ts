@@ -1,0 +1,94 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { type AuthCredential, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { BROKER_TOKEN, startBrokerFixture } from "./helpers/tai9";
+
+const directories: string[] = [];
+afterEach(async () => {
+	for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
+});
+
+const LEGACY: OAuthCredential = {
+	type: "oauth",
+	access: "ya29.legacy-access-secret",
+	refresh: "1//legacy-refresh-secret",
+	expires: Date.now() + 3_600_000,
+	accountId: "116995161130188458418",
+};
+const MARKER: AuthCredential = { type: "api_key", key: "agy", source: "login" };
+
+async function scratch(): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-no-token-"));
+	directories.push(dir);
+	return dir;
+}
+
+function rawRows(dbPath: string): unknown[] {
+	const db = new Database(dbPath, { readonly: true });
+	try {
+		return db.query("SELECT provider, credential_type, data FROM auth_credentials").all();
+	} finally {
+		db.close();
+	}
+}
+
+// Contract: no `antigravity-cli` row holds a token after any write or recovery, and the broker
+// neither accepts nor echoes one.
+describe("no stored Antigravity token", () => {
+	it("stores any write for agy as its one marker row", async () => {
+		const dbPath = path.join(await scratch(), "agent.db");
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		try {
+			await store.upsertAuthCredential("antigravity-cli", LEGACY);
+			await store.upsertAuthCredential("antigravity-cli", { ...LEGACY, accountId: "another" });
+			await store.replaceAuthCredentials("antigravity-cli", [LEGACY]);
+			expect(store.listAuthCredentials("antigravity-cli").map(row => row.credential)).toEqual([MARKER]);
+		} finally {
+			store.close();
+		}
+		expect(JSON.stringify(rawRows(dbPath))).not.toContain("legacy-");
+	});
+
+	it("scrubs agy rows a quarantined-database recovery restores", async () => {
+		const dir = await scratch();
+		// The quarantined store an older build wrote, its agy row still carrying tokens.
+		const quarantined = path.join(dir, "agent.db.corrupt");
+		const old = await SqliteAuthCredentialStore.open(quarantined);
+		old.close();
+		const raw = new Database(quarantined);
+		const { type: _type, ...data } = LEGACY;
+		raw.run(
+			"INSERT INTO auth_credentials (provider, credential_type, data, identity_key, created_at, updated_at) VALUES ('antigravity-cli', 'oauth', ?, 'account:1169', 0, 0)",
+			[JSON.stringify(data)],
+		);
+		raw.close();
+		const dbPath = path.join(dir, "agent.db");
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		try {
+			expect(store.salvageQuarantinedCredentials(quarantined)).toBe(1);
+			expect(store.listAuthCredentials("antigravity-cli").map(row => row.credential)).toEqual([MARKER]);
+		} finally {
+			store.close();
+		}
+		expect(JSON.stringify(rawRows(dbPath))).not.toContain("legacy-");
+	});
+
+	it("refuses an agy upload to the broker and stores nothing", async () => {
+		const broker = await startBrokerFixture();
+		try {
+			const response = await fetch(`${broker.handle.url}/v1/credential`, {
+				method: "POST",
+				headers: { Authorization: `Bearer ${BROKER_TOKEN}`, "content-type": "application/json" },
+				body: JSON.stringify({ provider: "antigravity-cli", credential: LEGACY }),
+			});
+			expect(response.status).toBe(400);
+			expect(await response.text()).not.toContain("legacy-");
+			expect(broker.store.listAuthCredentials("antigravity-cli")).toEqual([]);
+		} finally {
+			await broker.close();
+		}
+	});
+});
