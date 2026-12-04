@@ -38,6 +38,7 @@ import {
 	type StoredAuthCredential,
 	type StoredCredentialBlock,
 } from "./types";
+import { AGY_PROVIDER, AGY_PROVIDER_MARKER } from "../providers/antigravity-cli/credentials";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type {
@@ -708,6 +709,34 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			for (const stmt of this.#statements) stmt.finalize();
 			throw error;
 		}
+		this.#scrubAntigravityCliRows();
+	}
+
+	/**
+	 * agy keeps its own sign-in: an `antigravity-cli` row is only a local, non-secret marker. Rows
+	 * older builds stored with agy's OAuth tokens (active or removed) become that marker in place on
+	 * open, keeping their id, so their blocks and holds survive under the marker's provider key.
+	 */
+	#scrubAntigravityCliRows(): void {
+		const legacy = this.#db
+			.query<{ id: number }, [string]>(
+				"SELECT id FROM auth_credentials WHERE provider = ? AND credential_type <> 'api_key'",
+			)
+			.all(AGY_PROVIDER);
+		if (legacy.length === 0) return;
+		const marker = serializeCredential(AGY_PROVIDER, { type: "api_key", key: AGY_PROVIDER_MARKER, source: "login" });
+		if (!marker) return;
+		const from = `${AGY_PROVIDER}:oauth`;
+		const to = `${AGY_PROVIDER}:api_key`;
+		this.#db.transaction(() => {
+			for (const { id } of legacy) {
+				this.#updateRow(id, marker);
+				this.#db.run(
+					"UPDATE OR REPLACE auth_credential_blocks SET provider_key = ? WHERE credential_id = ? AND provider_key = ?",
+					[to, id, from],
+				);
+			}
+		})();
 	}
 
 	/**

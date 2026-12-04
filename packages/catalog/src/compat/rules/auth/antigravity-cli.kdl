@@ -1,13 +1,12 @@
 // agy keeps its own sign-in in its normal home (~/.gemini/antigravity-cli), made by running
-// `agy` itself. omp stores no Antigravity credential: login stores a marker row that enables
-// the provider, and a hold on that row keeps omp from starting agy. omp never reads a token
-// or calls a Google endpoint with one (Antigravity terms §6(a)).
+// `agy` itself. omp stores no Antigravity credential: login stores a local, non-secret marker
+// key that enables the provider, kept off the auth broker and out of exports. omp never reads
+// a token or calls a Google endpoint with one (Antigravity terms §6(a)).
 auth "antigravity-cli" {
 	name "Antigravity CLI (Gemini, Claude, GPT-OSS)"
 	logo "google-antigravity"
 	login-warning "Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login."
-	expiry "jwt-or-never"
+	device-bound #true
 	login "custom" hook="antigravity-cli"
 	refresh "none"
-	api-key-format "structured"
 }

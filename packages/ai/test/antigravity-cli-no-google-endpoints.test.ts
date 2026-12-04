@@ -90,29 +90,40 @@ const { AuthStorage, SqliteAuthCredentialStore } = await import(${src("auth-stor
 const { streamAntigravityCli } = await import(${src("providers/antigravity-cli.ts")});
 const { getBundledModel } = await import(${JSON.stringify(Bun.resolveSync("@oh-my-pi/pi-catalog/models", import.meta.dir))});
 const credentials = await loginAntigravityCli({ onPrompt: async () => "" });
-const store = await SqliteAuthCredentialStore.open(${JSON.stringify(path.join(root, "agent.db"))});
+const dbPath = ${JSON.stringify(path.join(root, "agent.db"))};
+// A token an earlier OMP stored, held as row 81 was; opening the store again scrubs it to the marker.
+const before = await SqliteAuthCredentialStore.open(dbPath);
+await new AuthStorage(before).credentials.set("antigravity-cli", [{ type: "oauth", ...LEGACY }]);
+const [legacyRow] = before.listAuthCredentials("antigravity-cli");
+before.upsertCredentialBlock({ credentialId: legacyRow.id, providerKey: "antigravity-cli:oauth", blockScope: "hold", blockedUntilMs: 7258118400000 });
+before.close();
+const store = await SqliteAuthCredentialStore.open(dbPath);
 const storage = new AuthStorage(store);
+await storage.reload();
 const model = getBundledModel("antigravity-cli", "gemini-4-carbon");
+const migrated = store.listAuthCredentials("antigravity-cli");
+const heldKey = await storage.keys.get("antigravity-cli", "session-0", { modelId: model.id });
 const turn = async apiKey => {
 	const reply = await streamAntigravityCli(model, { messages: [{ role: "user", content: "Say hello.", timestamp: Date.now() }] }, { apiKey, cwd: ${JSON.stringify(root)} }).result();
 	return { text: reply.content.flatMap(block => block.type === "text" ? [block.text] : []).join(""), stopReason: reply.stopReason };
 };
-// A token an earlier OMP stored: now only a marker, never read or sent.
-await storage.credentials.set("antigravity-cli", [{ type: "oauth", ...LEGACY }]);
+// Released, the migrated row resolves the marker; so does the row login stores.
+storage.blocks.release("antigravity-cli", legacyRow.id);
 const legacyKey = await storage.keys.get("antigravity-cli", "session-1", { modelId: model.id });
 const legacyReply = await turn(legacyKey);
-await storage.credentials.set("antigravity-cli", [{ type: "oauth", ...credentials }]);
+await storage.credentials.set("antigravity-cli", [{ type: "api_key", key: credentials, source: "login" }]);
 const apiKey = await storage.keys.get("antigravity-cli", "session-2", { modelId: model.id });
 const usage = await storage.usage.reports({ provider: "antigravity-cli" });
 const health = await storage.health.model("antigravity-cli", { modelId: model.id, reserveFraction: 0.1 });
 const reply = await turn(apiKey);
-// A hold on the only row keeps OMP from resolving a key, so agy never starts.
-const [row] = store.listAuthCredentials("antigravity-cli");
-storage.blocks.upsert({ credentialId: row.id, providerKey: "antigravity-cli:oauth", blockScope: "hold", blockedUntilMs: 7258118400000 });
-const heldKey = await storage.keys.get("antigravity-cli", "session-3", { modelId: model.id });
 storage.close();
 console.log(JSON.stringify({
 	credentials,
+	migrated: migrated.map(row => ({ id: row.id, credential: row.credential })),
+	legacyRowId: legacyRow.id,
+	legacyKey,
+	apiKey,
+	raw: new (await import("bun:sqlite")).Database(dbPath, { readonly: true }).query("SELECT credential_type, data FROM auth_credentials").all(),
 	legacyReply,
 	usage: usage === null ? null : usage.length,
 	health: health.state,
@@ -142,12 +153,19 @@ process.exit(0);
 
 			// The whole flow made no network request at all, so none to Google and none with a token.
 			expect(result.fetched).toEqual([]);
-			expect(result.credentials).toEqual({ access: "agy", refresh: "agy", expires: 8.64e15, accountId: "agy" });
+			expect(result.credentials).toBe("agy");
+			// The legacy row is the non-secret marker now, same id, its hold kept under the marker's key.
+			expect(result.migrated).toEqual([
+				{ id: result.legacyRowId, credential: { type: "api_key", key: "agy", source: "login" } },
+			]);
+			expect(result.heldKey).toBeNull();
+			expect(result.legacyKey).toBe("agy");
+			expect(result.apiKey).toBe("agy");
+			expect(JSON.stringify(result.raw)).not.toContain("legacy-");
 			expect(result.legacyReply).toEqual({ text: "Hello from agy.", stopReason: "stop" });
 			expect(result.reply).toEqual({ text: "Hello from agy.", stopReason: "stop" });
 			expect(result.usage === null || result.usage === 0).toBe(true);
 			expect(result.health).toBe("unknown");
-			expect(result.heldKey).toBeNull();
 			const acp = (await Bun.file(log).text())
 				.trim()
 				.split("\n")

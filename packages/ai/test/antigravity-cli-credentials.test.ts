@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { agyProviderMarker } from "../src/providers/antigravity-cli/credentials";
-import { getOAuthApiKey } from "../src/registry/oauth";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { AuthStorage, SqliteAuthCredentialStore } from "../src/auth-storage";
+import { AGY_PROVIDER_MARKER } from "../src/providers/antigravity-cli/credentials";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -11,13 +12,30 @@ afterEach(async () => {
 });
 
 // Contract: agy keeps its own sign-in in its normal home. OMP stores no Antigravity credential:
-// `/login antigravity-cli` stores one fixed marker row and runs nothing to sign in.
+// `/login antigravity-cli` returns a local marker key and runs nothing to sign in, and the marker
+// never reaches the broker or an export.
 describe("Antigravity CLI provider marker", () => {
-	it("is a fixed, secret-free row that resolves to a request key", async () => {
-		const marker = agyProviderMarker();
-		expect(marker).toEqual({ access: "agy", refresh: "agy", expires: 8.64e15, accountId: "agy" });
-		const resolved = await getOAuthApiKey("antigravity-cli", { "antigravity-cli": marker });
-		expect(resolved?.apiKey).toBeString();
+	it("is a device-bound, non-refreshing local key", () => {
+		expect(AGY_PROVIDER_MARKER).toBe("agy");
+		const policy = authPolicyFor("antigravity-cli");
+		expect(policy?.deviceBound).toBe(true);
+		expect(policy?.apiKeyFormat).toBe("bearer");
+	});
+
+	it("never reaches the auth broker's snapshot", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-marker-"));
+		directories.push(dir);
+		const store = await SqliteAuthCredentialStore.open(path.join(dir, "agent.db"));
+		const storage = new AuthStorage(store);
+		try {
+			await storage.credentials.set("antigravity-cli", [
+				{ type: "api_key", key: AGY_PROVIDER_MARKER, source: "login" },
+			]);
+			await storage.credentials.set("anthropic", [{ type: "api_key", key: "sk-ant-other" }]);
+			expect(storage.credentials.snapshot().credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+		} finally {
+			storage.close();
+		}
 	});
 
 	it.skipIf(process.platform === "win32")(
@@ -51,7 +69,7 @@ console.log(JSON.stringify({ credentials, prompts }));
 			const text = await new Response(child.stdout).text();
 			expect(await child.exited).toBe(0);
 			const result = JSON.parse(text);
-			expect(result.credentials).toEqual(agyProviderMarker());
+			expect(result.credentials).toBe(AGY_PROVIDER_MARKER);
 			expect(result.prompts).toHaveLength(1);
 			expect(result.prompts[0].message).toContain(`run \`${executable}\` in a terminal`);
 			expect(result.prompts[0].allowEmpty).toBe(true);
