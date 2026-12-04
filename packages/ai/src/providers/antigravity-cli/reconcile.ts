@@ -2,15 +2,7 @@
 import { createHash } from "node:crypto";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
-import type {
-	AntigravityCliCheckpoint,
-	DeveloperMessage,
-	ImageContent,
-	Message,
-	TextContent,
-	ToolResultMessage,
-	UserMessage,
-} from "../../types";
+import type { DeveloperMessage, ImageContent, Message, TextContent, ToolResultMessage, UserMessage } from "../../types";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
@@ -33,16 +25,9 @@ export type InputMessage = UserMessage | DeveloperMessage;
 
 export type TurnPlan =
 	| { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
-	| {
-			kind: "restore";
-			conversationId: string;
-			digest: string;
-			checkpoint: AntigravityCliCheckpoint;
-			replay: Message[];
-	  }
 	| { kind: "fresh"; replay: Message[] };
 
-/** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
+/** Reuse only a visible prefix the live conversation holds; otherwise reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	if (
 		ledger &&
@@ -62,20 +47,6 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
 			return { kind: "resume", toolResult, input };
 		}
-	}
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		if (message?.role !== "assistant") continue;
-		const payload = message.providerPayload;
-		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
-		return {
-			kind: "restore",
-			conversationId: payload.conversationId,
-			digest: payload.digest,
-			checkpoint: payload.checkpoint,
-			replay: messages.slice(index + 1),
-		};
 	}
 	return { kind: "fresh", replay: [...messages] };
 }
@@ -162,9 +133,8 @@ export function replayPrompt(replay: readonly Message[]): {
 }
 
 /**
- * Whether agy, with no live conversation to resume, would receive all of `messages`: the turn
- * is planned as {@link planTurn} plans it without a ledger, restoring a recorded checkpoint or
- * starting fresh, and its replay must keep every message whole. A replay over
+ * Whether agy, with no live conversation to resume, would receive all of `messages`: without a
+ * ledger {@link planTurn} starts fresh, and its replay must keep every message whole. A replay over
  * {@link REPLAY_BUDGET_BYTES} leaves the oldest history out, a message over
  * {@link REPLAYED_MESSAGE_BYTES} is cut, and input over the budget alone is refused.
  */

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { appendFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -683,6 +683,53 @@ describe("AgyHost stateful steps", () => {
 		expect(state.fake.created).toHaveLength(1);
 	});
 
+	// Antigravity terms §6(b): OMP never edits agy's conversation store. A rollback reseeds a new
+	// conversation through ACP instead of copying and truncating agy's database.
+	it("reseeds a rolled-back transcript through ACP and leaves agy's conversation store untouched", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("remember 41")]);
+		const fake = await state.started.next();
+		const firstPrompt = await fake.prompts.next();
+		const sourceId = fake.currentId;
+		const store = conversationStorePath(state.dir, sourceId);
+		await mkdir(path.dirname(store), { recursive: true });
+		const db = new Database(store);
+		cleanup.push(async () => {
+			db.close();
+		});
+		for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"]) {
+			db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, body TEXT)`);
+			db.run(`INSERT INTO ${table} VALUES (0, '41')`);
+		}
+		db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+		db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [sourceId, crypto.randomUUID()]);
+		const storeFiles = async () => (await readdir(path.dirname(store))).sort();
+		const before = await storeFiles();
+		fake.text("Remembered 41.");
+		firstPrompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const payload = first.writer.output.providerPayload;
+		expect(payload?.type === "antigravityCli" ? payload.checkpoint : "wrong payload").toBeUndefined();
+		const second = step(state.host, [user("remember 41"), first.writer.output, user("overwrite 77")]);
+		const secondPrompt = await fake.prompts.next();
+		fake.text("Remembered 77.");
+		secondPrompt.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+
+		const branch = step(state.host, [user("remember 41"), first.writer.output, user("what was the first number?")]);
+		const branchPrompt = await fake.prompts.next();
+		expect(fake.loads).toEqual([]);
+		expect(fake.created).toHaveLength(2);
+		expect(textOf(branchPrompt.request.prompt)).toContain("Remembered 41.");
+		expect(textOf(branchPrompt.request.prompt)).toContain("what was the first number?");
+		// No sidecar, no forked database: the store directory holds what agy wrote.
+		expect(await storeFiles()).toEqual(before);
+		expect(db.query("SELECT body FROM steps ORDER BY idx").all()).toEqual([{ body: "41" }]);
+		fake.text("41");
+		branchPrompt.response.resolve({ stopReason: "end_turn" });
+		await branch.done;
+	});
+
 	it("kills a turn when cancellation is not acknowledged, then reseeds instead of resuming it", async () => {
 		const state = await parked({ holdLimitMs: 10, cancelTimeoutMs: 15 });
 		state.fake.cancelMode = "hold";
@@ -805,55 +852,6 @@ describe("AgyHost stateful steps", () => {
 		reseeded.text("Continued from replay.");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await second.done;
-	});
-
-	it("forks a matching completed checkpoint on rollback and leaves its source history intact", async () => {
-		const state = await fixture();
-		const first = step(state.host, [user("remember 41")]);
-		const fake = await state.started.next();
-		const firstPrompt = await fake.prompts.next();
-		const sourceId = fake.currentId;
-		const store = conversationStorePath(state.dir, sourceId);
-		await mkdir(path.dirname(store), { recursive: true });
-		const db = new Database(store);
-		cleanup.push(async () => {
-			db.close();
-		});
-		db.run("PRAGMA journal_mode = WAL");
-		for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"]) {
-			db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, body TEXT)`);
-			db.run(`INSERT INTO ${table} VALUES (0, '41')`);
-		}
-		db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
-		db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [sourceId, crypto.randomUUID()]);
-		fake.text("Remembered 41.");
-		firstPrompt.response.resolve({ stopReason: "end_turn" });
-		await first.done;
-		expect(first.writer.output.providerPayload?.type).toBe("antigravityCli");
-		const second = step(state.host, [user("remember 41"), first.writer.output, user("overwrite 77")]);
-		const secondPrompt = await fake.prompts.next();
-		for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"])
-			db.run(`INSERT INTO ${table} VALUES (1, '77')`);
-		fake.text("Remembered 77.");
-		secondPrompt.response.resolve({ stopReason: "end_turn" });
-		await second.done;
-		const branch = step(state.host, [user("remember 41"), first.writer.output, user("what was the first number?")]);
-		const branchPrompt = await fake.prompts.next();
-		const forkId = state.host.conversationId!;
-		expect(forkId).not.toBe(sourceId);
-		expect(fake.loads).toEqual([forkId]);
-		expect(branch.writer.output.content).toEqual([]);
-		expect(branchPrompt.request.prompt).toEqual([{ type: "text", text: "what was the first number?" }]);
-		const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
-		try {
-			expect(fork.query("SELECT body FROM steps ORDER BY idx").all()).toEqual([{ body: "41" }]);
-			expect(db.query("SELECT body FROM steps ORDER BY idx").all()).toEqual([{ body: "41" }, { body: "77" }]);
-		} finally {
-			fork.close();
-		}
-		fake.text("41");
-		branchPrompt.response.resolve({ stopReason: "end_turn" });
-		await branch.done;
 	});
 
 	it("stops and settles pending tools when a steering prompt rejects", async () => {

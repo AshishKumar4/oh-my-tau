@@ -16,26 +16,13 @@ import {
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
-import type {
-	AntigravityCliCheckpoint,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
-	Tool,
-	ToolResultMessage,
-} from "../../types";
+import type { Context, Message, Model, ProviderSessionState, Tool, ToolResultMessage } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import agentDefinition from "./agent.md" with { type: "text" };
 import { agyLaunchEnv, resolveAgyBinary } from "./binary";
 import { CallUsageLog } from "./call-usage";
-import {
-	conversationStorePath,
-	deleteConversation,
-	forkConversation,
-	readConversationCheckpoint,
-} from "./conversation-store";
+import { conversationStorePath, deleteConversation } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
@@ -304,17 +291,6 @@ export class AgyHost implements ProviderSessionState {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
-			} else if (plan.kind === "restore") {
-				let forkId: string | undefined;
-				try {
-					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
-				}
-				if (forkId) {
-					this.#ownedConversations.add(forkId);
-					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
 			}
 			if (loadId) {
 				try {
@@ -405,7 +381,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#callUsage = undefined;
 	}
 
-	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
+	/** Stop first, await process exit, then remove only conversations this host created. */
 	async dispose(): Promise<void> {
 		this.close();
 		await withTimeout(
@@ -434,12 +410,7 @@ export class AgyHost implements ProviderSessionState {
 		return this.#process;
 	}
 
-	async #startProcess(
-		tools: McpToolDefinition[],
-		toolsKey: string,
-		cwd: string,
-		step: ActiveStep,
-	): Promise<void> {
+	async #startProcess(tools: McpToolDefinition[], toolsKey: string, cwd: string, step: ActiveStep): Promise<void> {
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
 		const previous = this.#process;
@@ -951,21 +922,11 @@ export class AgyHost implements ProviderSessionState {
 		}
 		writer.usage(this.#contextTokens, this.#callUsage?.take() ?? response.usage);
 		const transcript = [...step.messages, writer.output];
-		const digest = transcriptDigest(transcript);
 		const entries = ledgerEntries(transcript);
-		let checkpoint: AntigravityCliCheckpoint | undefined;
-		if (response.stopReason === "end_turn") {
-			try {
-				checkpoint = readConversationCheckpoint(this.#geminiDir, turn.conversationId, digest);
-			} catch {
-				logger.debug("Antigravity CLI has no durable turn checkpoint; live continuation remains available");
-			}
-		}
 		writer.finish(response.stopReason === "max_tokens" ? "length" : "stop", {
 			type: "antigravityCli",
 			conversationId: turn.conversationId,
-			digest,
-			checkpoint,
+			digest: transcriptDigest(transcript),
 		});
 		this.#ledger = { entries };
 		step.done.resolve();
