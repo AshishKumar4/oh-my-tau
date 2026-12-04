@@ -926,6 +926,33 @@ export interface AuthGatewayRouter {
 	close(): void;
 }
 
+/**
+ * APIs whose models run a local agent runtime on the gateway host's own sign-in, never a raw
+ * model API to serve: Antigravity's terms (§6(b)) forbid proxying agy as one.
+ */
+const NEVER_SERVED_APIS: ReadonlySet<Api> = new Set<Api>(["antigravity-acp"]);
+
+function servable(model: Model<Api>): boolean {
+	return !NEVER_SERVED_APIS.has(model.api);
+}
+
+/**
+ * The host's route options without the never-served APIs, whatever its resolver returns: every
+ * route, `/v1/models` and each client scope start from these.
+ */
+function withoutLocalRuntimes(opts: AuthGatewayRouteOptions): AuthGatewayRouteOptions {
+	const { resolveModel, listModels } = opts;
+	return {
+		...opts,
+		resolveModel: (id, options) => {
+			const accepts = (model: Model<Api>): boolean => servable(model) && (options?.accepts?.(model) ?? true);
+			const model = resolveModel(id, { ...options, accepts });
+			return model && accepts(model) ? model : undefined;
+		},
+		listModels: listModels && (() => [...listModels()].filter(servable)),
+	};
+}
+
 /** Why a scoped client cannot read `/v1/usage` or `/v1/credentials/check`: both cover every account the gateway holds. */
 const GATEWAY_WIDE_ROUTE = "client tokens cannot read gateway-wide usage or credential health";
 
@@ -955,7 +982,8 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  * The gateway's routes over `hostOpts`, owning their per-session provider state:
  * two routers in one process never share (or tear down) each other's.
  */
-export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
+export function createAuthGatewayRouter(options: AuthGatewayRouteOptions): AuthGatewayRouter {
+	const hostOpts = withoutLocalRuntimes(options);
 	const sessionStates = new AuthGatewaySessionStateStore();
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
