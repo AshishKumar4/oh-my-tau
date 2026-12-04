@@ -666,6 +666,61 @@ describe("AgyHost stateful steps", () => {
 		}
 	});
 
+	// Contract: a pause that lands while the host awaits agy wins: the host stops, and no prompt,
+	// tool result or new agy process follows it.
+	describe("a pause landing mid-step", () => {
+		afterEach(() => setDisabledProviders([]));
+
+		it("before the first prompt, while agy applies the model settings", async () => {
+			const gate = Promise.withResolvers<void>();
+			const instances: FakeAgy[] = [];
+			const state = await fixture({
+				startTransport: async input => {
+					const fake = new FakeAgy(input);
+					fake.configureGate = gate.promise;
+					instances.push(fake);
+					return fake;
+				},
+			});
+			const run = step(state.host, [user("hello")]);
+			while (instances.length === 0) await Bun.sleep(0);
+			setDisabledProviders(["antigravity-cli"]);
+			gate.resolve();
+			await expect(run.done).rejects.toThrow("listed in disabledProviders");
+			expect(instances[0]?.promptHistory).toHaveLength(0);
+			expect(instances[0]?.closed).toBe(true);
+		});
+
+		it("while a tool call is parked, before its result reaches agy", async () => {
+			const state = await parked();
+			setDisabledProviders(["antigravity-cli"]);
+			expect(state.fake.closed).toBe(true);
+			const next = step(state.host, [...state.messages, result(state.first.writer.output, "secret body")]);
+			await expect(next.done).rejects.toThrow("listed in disabledProviders");
+			expect(JSON.stringify(await state.output)).not.toContain("secret body");
+			expect(state.fake.promptHistory).toHaveLength(1);
+		});
+
+		it("while the previous agy exits, before a new one starts", async () => {
+			const state = await fixture();
+			const first = step(state.host, [user("hello")]);
+			const fake = await state.started.next();
+			const prompt = await fake.prompts.next();
+			fake.text("Hi.");
+			prompt.response.resolve({ stopReason: "end_turn" });
+			await first.done;
+			const close = fake.close.bind(fake);
+			fake.close = () => {
+				setDisabledProviders(["antigravity-cli"]);
+				close();
+			};
+			// Another tool roster moves agy to a new process.
+			const moved = step(state.host, [user("hello"), first.writer.output, user("again")], { tools: [] });
+			await expect(moved.done).rejects.toThrow("listed in disabledProviders");
+			expect(state.instances).toHaveLength(1);
+		});
+	});
+
 	it("cancels an in-flight check-in as soon as the late result arrives", async () => {
 		const state = await parked({ holdLimitMs: 10, checkInIntervalMs: 50 });
 		state.clock.fire(10);

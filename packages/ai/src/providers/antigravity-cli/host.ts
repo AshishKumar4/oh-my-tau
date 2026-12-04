@@ -18,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { ProviderDisabledError } from "../../error/auth";
 import { ProviderHttpError } from "../../error/classes";
-import { isProviderDisabled } from "../../registry/oauth";
+import { isProviderDisabled, onDisabledProvidersChange } from "../../registry/oauth";
 import type { Context, Message, Model, ProviderSessionState, Tool, ToolResultMessage } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
@@ -354,6 +354,7 @@ export class AgyHost implements ProviderSessionState {
 					if (plan.toolResult) {
 						if (this.#pending !== pending || !pending || pending.state !== "parked")
 							throw new Error("Antigravity CLI tool continuation was interrupted");
+						assertAdmitted();
 						this.#releasePending()?.settle(toMcpOutput(plan.toolResult));
 					}
 				}
@@ -376,8 +377,9 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
-	close(): void {
-		this.#fail(new Error("Antigravity CLI session closed"));
+	close(reason: Error = new Error("Antigravity CLI session closed")): void {
+		liveHosts.delete(this);
+		this.#fail(reason);
 		this.#conversation = undefined;
 		this.#callUsage = undefined;
 	}
@@ -410,7 +412,6 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	async #startProcess(tools: McpToolDefinition[], toolsKey: string, cwd: string, step: ActiveStep): Promise<void> {
-		assertAdmitted();
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
 		const previous = this.#process;
@@ -420,6 +421,8 @@ export class AgyHost implements ProviderSessionState {
 			this.#ledger = ledger;
 		}
 		if (previous) await this.#setup(previous.exited);
+		assertAdmitted();
+		liveHosts.add(this);
 		const token = {};
 		const starting = this.#options.startTransport({
 			geminiDir: this.#geminiDir,
@@ -576,6 +579,7 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	#prompt(blocks: ContentBlock[], checkIn = false): void {
+		assertAdmitted();
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const turn: Turn = {
@@ -947,10 +951,21 @@ export class AgyHost implements ProviderSessionState {
 
 const PROVIDER = "antigravity-cli";
 
-/** The operator's pause (`disabledProviders`) admits no agy turn and no agy process. */
-function assertAdmitted(): void {
-	if (isProviderDisabled(PROVIDER)) throw new ProviderDisabledError(PROVIDER, "it is listed in disabledProviders");
+function pauseError(): ProviderDisabledError {
+	return new ProviderDisabledError(PROVIDER, "it is listed in disabledProviders");
 }
+
+/** The operator's pause (`disabledProviders`) admits no agy turn, prompt, tool result or process. */
+function assertAdmitted(): void {
+	if (isProviderDisabled(PROVIDER)) throw pauseError();
+}
+
+/** Hosts that have started agy; a pause stops every one of them at once. */
+const liveHosts = new Set<AgyHost>();
+onDisabledProvidersChange(() => {
+	if (!isProviderDisabled(PROVIDER)) return;
+	for (const host of liveHosts) host.close(pauseError());
+});
 
 /** Production ACP subprocess. Every resource is closed if spawning or setup throws. */
 async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
@@ -959,6 +974,8 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
 	await writeAgentDefinition(options.geminiDir);
 	options.signal.throwIfAborted();
+	// The pause can land during either await above; this is the last check before agy starts.
+	assertAdmitted();
 	let closeProcess: (() => void) | undefined;
 	const bridge = new McpBridge(options.tools, options.onCall, () => closeProcess?.());
 	try {
