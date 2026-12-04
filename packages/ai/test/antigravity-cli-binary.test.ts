@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import { chmod } from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { ensureAgyInstalled, updateAgyBinary } from "../src/providers/antigravity-cli/binary";
+import { ensureAgyInstalled, resolveAgyBinary, updateAgyBinary } from "../src/providers/antigravity-cli/binary";
 import type { FetchImpl } from "../src/types";
 
 /** Serves a release manifest and archive in memory without running an installer or contacting Google. */
@@ -121,4 +122,49 @@ it("a download that stops sending fails as a stalled download and installs nothi
 	vi.advanceTimersByTime(60_000);
 	await expect(install).rejects.toThrow(/Antigravity CLI download stalled: no data for 60s after .+ of /);
 	expect(await Bun.file(path.join(directory, "install.json")).exists()).toBe(false);
+});
+
+const sha256 = (bytes: string): string => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+
+// Contract: OMP never starts a known patched agy build, whichever path selects it, and reuses a
+// managed install only when it is the very executable unpacked from the manifest-verified payload.
+it("refuses a patched build from PI_AGY_PATH or PATH, and passes a stock one", async () => {
+	using temp = TempDir.createSync("@omp-agy-patched-");
+	const binary = temp.join("agy");
+	await Bun.write(binary, "patched agy bytes");
+	await chmod(binary, 0o755);
+	const patched = new Set([sha256("patched agy bytes")]);
+	const saved = { override: process.env.PI_AGY_PATH, path: process.env.PATH };
+	try {
+		process.env.PI_AGY_PATH = binary;
+		await expect(resolveAgyBinary(fetch, patched)).rejects.toThrow("patched build");
+		delete process.env.PI_AGY_PATH;
+		process.env.PATH = temp.path();
+		await expect(resolveAgyBinary(fetch, patched)).rejects.toThrow("patched build");
+		await Bun.write(binary, "stock agy bytes");
+		expect(await resolveAgyBinary(fetch, patched)).toBe(binary);
+	} finally {
+		if (saved.override === undefined) delete process.env.PI_AGY_PATH;
+		else process.env.PI_AGY_PATH = saved.override;
+		process.env.PATH = saved.path;
+	}
+});
+
+it("reinstalls a managed release whose executable changed after install, and never installs a patched one", async () => {
+	using temp = TempDir.createSync("@omp-agy-reverify-");
+	const directory = temp.join("bin");
+	const remote = await release("1.5.9", "stock executable");
+	const installed = await ensureAgyInstalled(directory, remote.fetch);
+	// The executable is edited in place, its record still fresh.
+	await Bun.write(installed, "edited executable");
+	expect(await ensureAgyInstalled(directory, remote.fetch)).toBe(installed);
+	expect(await Bun.file(installed).text()).toBe("stock executable");
+	expect(remote.requests.filter(url => url.endsWith(".tar.gz"))).toHaveLength(2);
+
+	const fresh = temp.join("fresh");
+	const bad = await release("1.5.9", "patched executable");
+	await expect(ensureAgyInstalled(fresh, bad.fetch, new Set([sha256("patched executable")]))).rejects.toThrow(
+		"patched build",
+	);
+	expect(await Bun.file(path.join(fresh, "1.5.9", "agy")).exists()).toBe(false);
 });
