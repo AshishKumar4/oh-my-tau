@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { setDisabledProviders } from "@oh-my-pi/pi-ai/oauth";
 import { conversationCallLogPath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/call-usage";
 import {
 	AgyHost,
@@ -639,6 +640,30 @@ describe("AgyHost stateful steps", () => {
 		await late.done;
 		expect(state.fake.created).toHaveLength(1);
 		expect(late.writer.output.content).toEqual([{ type: "text", text: "Late result received." }]);
+	});
+
+	// Contract: the operator's pause (`disabledProviders`) admits no agy process and no agy turn,
+	// whatever key reached the host, and stops a live host's scheduled check-ins.
+	it("refuses turns and spawns and skips check-ins while disabledProviders lists agy", async () => {
+		const state = await parked({ holdLimitMs: 10, checkInIntervalMs: 50 });
+		try {
+			state.clock.fire(10);
+			await state.fake.cancellations.next();
+			await state.output;
+			setDisabledProviders(["antigravity-cli"]);
+			const prompts = state.fake.promptHistory.length;
+			state.clock.fire(0);
+			await Bun.sleep(0);
+			expect(state.fake.promptHistory).toHaveLength(prompts);
+			await expect(
+				step(state.host, [...state.messages, result(state.first.writer.output, "late body")]).done,
+			).rejects.toThrow("listed in disabledProviders");
+			const fresh = await fixture();
+			await expect(step(fresh.host, [user("hello")]).done).rejects.toThrow("listed in disabledProviders");
+			expect(fresh.instances).toHaveLength(0);
+		} finally {
+			setDisabledProviders([]);
+		}
 	});
 
 	it("cancels an in-flight check-in as soon as the late result arrives", async () => {

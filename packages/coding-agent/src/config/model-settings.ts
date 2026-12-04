@@ -10,7 +10,7 @@ import {
 	type CredentialPoolOrders,
 	DEFAULT_CREDENTIAL_POOL_ORDER,
 } from "@oh-my-pi/pi-ai/auth-storage";
-import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
+import { setDisabledProviders, setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { cfgDefaultThinkingLevel } from "../session/settings";
 
@@ -164,6 +164,8 @@ export const cfgDisabledProviders = register({
 	default: EMPTY_STRING_ARRAY,
 	pathScoped: { valuesKey: "providers" },
 });
+// The process-wide pause a local runtime (agy) checks before it starts or prompts.
+effect(cfgDisabledProviders, setDisabledProviders);
 
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",

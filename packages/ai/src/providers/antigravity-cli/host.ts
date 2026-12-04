@@ -16,7 +16,9 @@ import {
 	type SessionConfigOption,
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
+import { ProviderDisabledError } from "../../error/auth";
 import { ProviderHttpError } from "../../error/classes";
+import { isProviderDisabled } from "../../registry/oauth";
 import type { Context, Message, Model, ProviderSessionState, Tool, ToolResultMessage } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
@@ -243,6 +245,7 @@ export class AgyHost implements ProviderSessionState {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
 		// A request aborted before it starts changes nothing.
 		if (options.signal?.aborted) throw new Error("Request was aborted");
+		assertAdmitted();
 		const step: ActiveStep = {
 			writer,
 			messages: context.messages,
@@ -407,6 +410,7 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	async #startProcess(tools: McpToolDefinition[], toolsKey: string, cwd: string, step: ActiveStep): Promise<void> {
+		assertAdmitted();
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
 		const previous = this.#process;
@@ -653,6 +657,8 @@ export class AgyHost implements ProviderSessionState {
 		if (pending.checkIns >= MAX_CHECK_INS) return;
 		pending.checkIn = this.#options.schedule(delayMs, () => {
 			pending.checkIn = undefined;
+			// A pause stops a live host's own turns too.
+			if (isProviderDisabled(PROVIDER)) return;
 			// Real work in flight already refreshes the cache.
 			const idle = !this.#turn && !this.#step && !this.#loading && !this.#cancelling;
 			if (this.#pending !== pending || pending.state !== "detached" || !idle) return;
@@ -937,6 +943,13 @@ export class AgyHost implements ProviderSessionState {
 		}
 		this.#stopProcess();
 	}
+}
+
+const PROVIDER = "antigravity-cli";
+
+/** The operator's pause (`disabledProviders`) admits no agy turn and no agy process. */
+function assertAdmitted(): void {
+	if (isProviderDisabled(PROVIDER)) throw new ProviderDisabledError(PROVIDER, "it is listed in disabledProviders");
 }
 
 /** Production ACP subprocess. Every resource is closed if spawning or setup throws. */
