@@ -71,13 +71,23 @@ export function setUnpausedProviders(providers: Iterable<string>): void {
 }
 
 let disabledProviders: ReadonlySet<string> = new Set();
+const disabledProvidersListeners = new Set<() => void>();
 
 /**
  * The operator's `disabledProviders`, applied process-wide. OMP never starts a local runtime (agy)
  * for a provider listed here: no stored row, key or bearer admits it.
  */
 export function setDisabledProviders(providers: Iterable<string>): void {
-	disabledProviders = new Set(providers);
+	const next = new Set(providers);
+	if (next.size === disabledProviders.size && [...next].every(provider => disabledProviders.has(provider))) return;
+	disabledProviders = next;
+	for (const listener of disabledProvidersListeners) listener();
+}
+
+/** Calls `listener` after every change to {@link setDisabledProviders}' list; returns the unsubscribe. */
+export function onDisabledProvidersChange(listener: () => void): () => void {
+	disabledProvidersListeners.add(listener);
+	return () => disabledProvidersListeners.delete(listener);
 }
 
 /** Whether `disabledProviders` lists `provider`; see {@link setDisabledProviders}. */
