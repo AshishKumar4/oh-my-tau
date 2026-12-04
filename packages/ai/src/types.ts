@@ -1413,10 +1413,9 @@ export interface AntigravityCliCheckpoint {
 }
 
 /**
- * Where an Antigravity CLI (`agy`) step ran. Written and read by the
- * `antigravity-acp` transport: when the transcript diverges from agy's own
- * history, it rewinds agy's conversation to the newest turn end whose digest
- * still matches instead of replaying the whole transcript as text.
+ * Where an Antigravity CLI (`agy`) step ran. Written by the `antigravity-acp`
+ * transport. When the transcript diverges from agy's own history, the transcript
+ * is replayed to a new conversation: OMP never edits agy's conversation store.
  */
 export interface AntigravityCliPayload {
 	type: "antigravityCli";
@@ -1424,7 +1423,7 @@ export interface AntigravityCliPayload {
 	conversationId: string;
 	/** Structural digest of the transcript through this message. */
 	digest: string;
-	/** Present on the step that ended agy's turn. */
+	/** Written by OMP builds that rewound agy's conversation store; read by none. */
 	checkpoint?: AntigravityCliCheckpoint;
 }
 
