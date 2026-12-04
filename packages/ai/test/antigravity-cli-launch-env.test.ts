@@ -24,24 +24,24 @@ describe("agy launch environment", () => {
 	});
 });
 
-// Contract: agy's home is the user's own, so OMP writes its agent definition under OMP's name and
-// never replaces a file of that name it did not write.
+// Contract: agy's home is the user's own. OMP creates its agent definition exclusively, uses an
+// existing file only when it is exactly OMP's, and never modifies a file it did not write.
 describe("OMP's agent definition in agy's shared config", () => {
-	it("writes once, updates its own file, and refuses to replace the user's", async () => {
+	it("creates it once and declines any other file of that name, OMP-shaped or not", async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-agent-def-"));
 		try {
 			const file = path.join(home, "config", "agents", "omp-bridge.md");
 			await writeAgentDefinition(home);
 			const written = await Bun.file(file).text();
 			expect(written).toStartWith("---\nname: omp-bridge\n");
-			// An older OMP definition is OMP's own, so it is updated.
-			await Bun.write(file, "---\nname: omp-bridge\ndescription: older\n---\n");
 			await writeAgentDefinition(home);
 			expect(await Bun.file(file).text()).toBe(written);
-			// A file of that name the user wrote stays as it was.
-			await Bun.write(file, "---\nname: something-else\n---\nmine\n");
-			await expect(writeAgentDefinition(home)).rejects.toThrow("belongs to you");
-			expect(await Bun.file(file).text()).toBe("---\nname: something-else\n---\nmine\n");
+			// The user's own agent of that name, with the same header, stays as it was.
+			for (const mine of ["---\nname: omp-bridge\ndescription: mine\n---\nmine\n", "---\nname: other\n---\n"]) {
+				await Bun.write(file, mine);
+				await expect(writeAgentDefinition(home)).rejects.toThrow("not OMP's");
+				expect(await Bun.file(file).text()).toBe(mine);
+			}
 		} finally {
 			await fs.rm(home, { recursive: true, force: true });
 		}
