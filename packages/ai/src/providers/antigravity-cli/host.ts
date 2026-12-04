@@ -28,7 +28,7 @@ import type {
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import agentDefinition from "./agent.md" with { type: "text" };
-import { resolveAgyBinary } from "./binary";
+import { agyLaunchEnv, resolveAgyBinary } from "./binary";
 import { CallUsageLog } from "./call-usage";
 import {
 	conversationStorePath,
@@ -36,7 +36,6 @@ import {
 	forkConversation,
 	readConversationCheckpoint,
 } from "./conversation-store";
-import { agyCredentialEnv } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
@@ -1033,7 +1032,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				env: agyLaunchEnv(),
 			},
 		);
 		let closed = false;

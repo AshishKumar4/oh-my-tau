@@ -146,17 +146,6 @@ export function agyCredentialRevision(apiKey: string): { credentialVersion: stri
 }
 
 /**
- * Apply ONLY to agy's subprocess, never omp or host-executed tools.
- * agy has no file-storage flag. Its native sshDetector checks SSH_TTY for a
- * nonempty value (it does not open the path), selecting file-only storage for
- * the process lifetime. This explicit headless marker prevents both reads and
- * writes of the user's global keychain, including during login and refresh.
- */
-export function agyCredentialEnv(): Record<string, string> {
-	return { SSH_TTY: "omp-agy-file-auth" };
-}
-
-/**
  * Atomically import a resolved grant into the account's private --gemini-dir.
  * Replacement and readback hold one lock for that directory, so a concurrent
  * stage cannot swap the shared token file between the rename and the check.

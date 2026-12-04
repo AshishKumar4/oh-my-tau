@@ -3,10 +3,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Subprocess } from "bun";
 import * as AIError from "../../error";
-import { agyGeminiDir, resolveAgyBinary } from "../../providers/antigravity-cli/binary";
+import { agyGeminiDir, agyLaunchEnv, resolveAgyBinary } from "../../providers/antigravity-cli/binary";
 import {
 	AGY_OAUTH_CLIENT_ID,
-	agyCredentialEnv,
 	exportAgyCredentials,
 	refreshAgyCredentials,
 } from "../../providers/antigravity-cli/credentials";
@@ -182,7 +181,7 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				env: agyLaunchEnv(),
 			},
 		);
 		child = process;
