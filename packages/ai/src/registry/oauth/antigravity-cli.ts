@@ -1,14 +1,14 @@
 /**
  * `/login antigravity-cli` enables agy as a provider. agy keeps its own sign-in in its normal home,
  * made by running `agy` itself; OMP runs nothing to sign in, reads no credential, and stores only a
- * marker row (a hold on it keeps OMP from starting agy).
+ * local marker key.
  */
 import * as AIError from "../../error";
 import { resolveAgyBinary } from "../../providers/antigravity-cli/binary";
-import { agyProviderMarker } from "../../providers/antigravity-cli/credentials";
-import type { OAuthController, OAuthCredentials } from "./types";
+import { AGY_PROVIDER_MARKER } from "../../providers/antigravity-cli/credentials";
+import type { OAuthController } from "./types";
 
-export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthCredentials> {
+export async function loginAntigravityCli(ctrl: OAuthController): Promise<string> {
 	if (!ctrl.onPrompt) {
 		throw new AIError.OAuthError("Antigravity CLI sign-in requires an interactive prompt", {
 			kind: "validation",
@@ -22,5 +22,5 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 		allowEmpty: true,
 	});
 	ctrl.signal?.throwIfAborted();
-	return agyProviderMarker();
+	return AGY_PROVIDER_MARKER;
 }

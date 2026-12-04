@@ -58,3 +58,16 @@ it("rejects a credential with a broker-owned refresh token", () => {
 	expect(() => parseAuthExport(doc)).toThrow(AuthTransferError);
 	expect(() => parseAuthExport(doc)).toThrow(/credentials\[0\] \(anthropic\).*refresh token/);
 });
+
+// A device-bound login (Antigravity CLI's local marker) never leaves this machine.
+it("leaves device-bound logins out of an export", async () => {
+	using dir = TempDir.createSync("@omp-auth-transfer-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("laptop.db"));
+	try {
+		await store.upsertAuthCredential("openai", apiKey);
+		await store.upsertAuthCredential("antigravity-cli", { type: "api_key", key: "agy", source: "login" });
+		expect(exportAuthCredentials(store).credentials.map(entry => entry.provider)).toEqual(["openai"]);
+	} finally {
+		store.close();
+	}
+});

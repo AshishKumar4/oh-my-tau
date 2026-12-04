@@ -1,4 +1,4 @@
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
@@ -809,6 +809,8 @@ export class CredentialPool implements CredentialsApi {
 		this.#syncPause();
 		const entries: AuthCredentialSnapshotEntry[] = [];
 		for (const [provider, stored] of this.#data) {
+			// A device-bound login never leaves this machine, not even redacted.
+			if (providerDeviceBound(provider)) continue;
 			for (const entry of stored) {
 				const credential = entry.credential;
 				const redacted = redactCredentialForWire(credential);

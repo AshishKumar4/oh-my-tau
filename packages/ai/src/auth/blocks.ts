@@ -436,11 +436,8 @@ export class CredentialBlocks implements BlocksApi {
 		const entry = this.#deps.pool.entries(provider)[credentialIndex];
 		if (!entry) return false;
 		const providerKey = providerTypeKey(provider, entry.credential.type);
-		if (
-			entry.credential.type === "oauth" &&
-			this.#readPersistedCredentialBlock(entry.id, providerKey, CREDENTIAL_HOLD_SCOPE) !== undefined
-		)
-			return true;
+		// A hold follows its row: one an OAuth row carried when it became an API key still holds it.
+		if (this.#readPersistedCredentialBlock(entry.id, providerKey, CREDENTIAL_HOLD_SCOPE) !== undefined) return true;
 		const family = modelId ? classifyModel(provider, modelId, { lenient: true }).family : undefined;
 		return (
 			family !== undefined &&
@@ -464,9 +461,11 @@ export class CredentialBlocks implements BlocksApi {
 		});
 	}
 
-	/** Lift a hold placed by {@link CredentialBlocks.hold}. */
+	/** Lift a hold placed by {@link CredentialBlocks.hold}, or carried to a row that became an API key. */
 	release(provider: string, credentialId: number): void {
-		this.delete(credentialId, providerTypeKey(provider, "oauth"), CREDENTIAL_HOLD_SCOPE);
+		for (const type of ["oauth", "api_key"] as const) {
+			this.delete(credentialId, providerTypeKey(provider, type), CREDENTIAL_HOLD_SCOPE);
+		}
 	}
 
 	/** Checks if a credential is temporarily blocked due to usage limits. */

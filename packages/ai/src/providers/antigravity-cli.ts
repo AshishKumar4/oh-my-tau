@@ -54,7 +54,7 @@ async function runStep(
 	writer: StepWriter,
 ): Promise<void> {
 	options.signal?.throwIfAborted();
-	// The key only proves an unheld `antigravity-cli` row enabled agy; what it carries is never read.
+	// The key is the local marker an `antigravity-cli` row holds; it is never read or sent.
 	if (!options.apiKey) throw new Error("Antigravity CLI is not enabled. Run /login antigravity-cli.");
 	// One account: agy's own sign-in, in its normal home. OMP passes agy no credential.
 	const directory = agyGeminiDir();

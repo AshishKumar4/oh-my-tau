@@ -24,6 +24,7 @@ import {
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { writableAuthCredentialSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { APP_NAME, getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
@@ -64,11 +65,14 @@ export class AuthTransferError extends Error {
 	}
 }
 
-/** Every active credential in `store`, in storage order. */
+/** Every active credential in `store`, in storage order, except device-bound logins, which never leave this machine. */
 export function exportAuthCredentials(store: Pick<AuthCredentialStore, "listAuthCredentials">): AuthExport {
 	return {
 		version: AUTH_EXPORT_VERSION,
-		credentials: store.listAuthCredentials().map(row => ({ provider: row.provider, credential: row.credential })),
+		credentials: store
+			.listAuthCredentials()
+			.filter(row => !providerDeviceBound(row.provider))
+			.map(row => ({ provider: row.provider, credential: row.credential })),
 	};
 }
 
