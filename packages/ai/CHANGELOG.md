@@ -13,7 +13,6 @@
 - OpenAI Responses turns retry once without earlier encrypted reasoning when a gateway in front of Bedrock refuses it as created for a different account or provider
 - Anthropic sessions no longer rewrite their whole prompt cache when a turn of many tool calls follows a pause longer than the message-thread window (~4.5 min); agent-end advisors hit this on nearly every long turn
 - Manual model-family holds keep subscriptions and API keys out of that family's routing, even during fallback or after a quota reset.
-- Managed Antigravity CLI can retain a verified pinned release instead of replacing it with stock agy.
 - Antigravity CLI reports quota exhaustion as a rate limit and carries images from tool results into the next request.
 - Antigravity CLI stops silent agy quota retries and switches accounts on quota warnings, including agy 1.5.20 warnings without an error code.
 - Antigravity CLI tells the model that native restart notices do not report the state of OMP jobs or remote services.

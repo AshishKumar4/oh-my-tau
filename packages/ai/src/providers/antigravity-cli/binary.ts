@@ -35,8 +35,6 @@ export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<st
 
 /** Installs a verified release into `directory`; versioned paths keep running processes valid during updates. */
 export async function ensureAgyInstalled(directory: string, fetchImpl: FetchImpl = fetch): Promise<string> {
-	const pinned = await pinnedAgyBinary(directory);
-	if (pinned) return pinned;
 	const record = await readRecord(directory);
 	const installed = record ? releasePath(directory, record.version) : undefined;
 	if (installed && (await Bun.file(installed).exists())) {
@@ -77,26 +75,6 @@ function releasePath(directory: string, version: string): string {
 	return path.join(directory, version, process.platform === "win32" ? "agy.exe" : "agy");
 }
 
-// The pin is independent of install.json so an older OMP updater cannot overwrite it.
-async function pinnedAgyBinary(directory: string): Promise<string | undefined> {
-	const pin = path.join(directory, "pinned-version");
-	let version: string;
-	try {
-		version = (await fs.readFile(pin, "utf8")).trim();
-	} catch (error) {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	}
-	if (!isReleaseVersion(version)) throw new Error(`Invalid Antigravity CLI version in ${pin}`);
-	const binary = releasePath(directory, version);
-	if (!(await Bun.file(binary).exists())) {
-		throw new Error(
-			`Pinned Antigravity CLI ${version} is missing. Restore ${binary} or remove ${pin} to use managed updates.`,
-		);
-	}
-	return binary;
-}
-
 function isReleaseVersion(value: unknown): value is string {
 	return typeof value === "string" && /^[0-9][a-zA-Z0-9._-]*$/.test(value);
 }
@@ -115,8 +93,6 @@ async function install(directory: string, fetchImpl: FetchImpl): Promise<string>
 	return withFileLock(
 		path.join(directory, "install"),
 		async () => {
-			const pinned = await pinnedAgyBinary(directory);
-			if (pinned) return pinned;
 			const previous = await readRecord(directory);
 			if (previous && Date.now() - previous.checkedAt < UPDATE_INTERVAL_MS) {
 				const binary = releasePath(directory, previous.version);
