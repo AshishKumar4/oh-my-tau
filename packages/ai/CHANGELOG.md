@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Antigravity CLI accounts are agy homes where agy keeps and renews its own sign-in. OMP no longer exports, refreshes or stages the token, and no longer calls Google with it; accounts saved by earlier builds must sign in again with `/login antigravity-cli`
+- Antigravity CLI no longer copies or edits agy's conversation store to roll back a conversation; a transcript agy's live conversation does not hold is replayed into a new conversation
+
 ### Added
+
+- OMP starts agy with `AGY_CLI_AUTO_COMPACT_OVERRIDE=90%` unless the variable is already set, which passes through unchanged
 
 - `antigravityCliReplayKeepsHistory` reports whether agy, with no live conversation to resume, would receive a whole transcript within its replay budget
 
