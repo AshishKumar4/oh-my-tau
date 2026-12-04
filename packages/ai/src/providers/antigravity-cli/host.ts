@@ -22,7 +22,6 @@ import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../
 import agentDefinition from "./agent.md" with { type: "text" };
 import { agyLaunchEnv, resolveAgyBinary } from "./binary";
 import { CallUsageLog } from "./call-usage";
-import { conversationStorePath, deleteConversation } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
@@ -188,7 +187,6 @@ interface Turn {
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
 	readonly #options: Required<AgyHostOptions>;
-	readonly #ownedConversations = new Set<string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
@@ -309,8 +307,6 @@ export class AgyHost implements ProviderSessionState {
 				const created = await this.#setup(
 					this.#requireProcess().connection.newSession({ cwd, mcpServers: [], _meta: systemMeta(system) }),
 				);
-				conversationStorePath(this.#geminiDir, created.sessionId);
-				this.#ownedConversations.add(created.sessionId);
 				this.#conversation = {
 					id: created.sessionId,
 					systemKey,
@@ -382,7 +378,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#callUsage = undefined;
 	}
 
-	/** Stop first, await process exit, then remove only conversations this host created. */
+	/** Stop and await process exit. agy's conversation store is agy's: its retention is agy's own. */
 	async dispose(): Promise<void> {
 		this.close();
 		await withTimeout(
@@ -391,8 +387,6 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI did not exit",
 			this.#options.schedule,
 		);
-		await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
-		this.#ownedConversations.clear();
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
@@ -516,7 +510,6 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	async #loadConversation(id: string, system: string, systemKey: string, cwd: string): Promise<void> {
-		conversationStorePath(this.#geminiDir, id);
 		const agy = this.#requireProcess();
 		await this.#unloadConversation();
 		const loading = {};

@@ -1,7 +1,15 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
-import { conversationCallLogPath } from "./conversation-store";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Path of agy's per-call log for a validated conversation UUID: one JSON record per line. Only read. */
+export function conversationCallLogPath(geminiDir: string, id: string): string {
+	if (!UUID.test(id)) throw new Error("Invalid Antigravity CLI conversation id");
+	return path.join(geminiDir, "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
+}
 
 type TurnUsage = NonNullable<PromptResponse["usage"]>;
 const LOG_WATCH_INTERVAL_MS = 250;

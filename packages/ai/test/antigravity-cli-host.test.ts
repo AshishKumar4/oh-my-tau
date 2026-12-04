@@ -5,10 +5,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import {
-	conversationCallLogPath,
-	conversationStorePath,
-} from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
+import { conversationCallLogPath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/call-usage";
 import {
 	AgyHost,
 	describeToolArguments,
@@ -683,6 +680,32 @@ describe("AgyHost stateful steps", () => {
 		expect(state.fake.created).toHaveLength(1);
 	});
 
+	// Antigravity terms §6(b): the store is agy's, shared with the user's own agy. Disposing a host
+	// leaves every file of the conversations it created where agy wrote them.
+	it("leaves the conversations it created in agy's store when disposed", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const id = fake.currentId;
+		const appDir = path.join(state.dir, "antigravity-cli");
+		const files = [
+			path.join(appDir, "conversations", `${id}.db`),
+			path.join(appDir, "conversations", `${id}.db-wal`),
+			path.join(appDir, "annotations", `${id}.pbtxt`),
+			path.join(appDir, "brain", id, "notes.md"),
+		];
+		for (const file of files) {
+			await mkdir(path.dirname(file), { recursive: true });
+			await Bun.write(file, "agy's");
+		}
+		fake.text("Hi.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		await state.host.dispose();
+		for (const file of files) expect(await Bun.file(file).text()).toBe("agy's");
+	});
+
 	// Antigravity terms §6(b): OMP never edits agy's conversation store. A rollback reseeds a new
 	// conversation through ACP instead of copying and truncating agy's database.
 	it("reseeds a rolled-back transcript through ACP and leaves agy's conversation store untouched", async () => {
@@ -691,7 +714,7 @@ describe("AgyHost stateful steps", () => {
 		const fake = await state.started.next();
 		const firstPrompt = await fake.prompts.next();
 		const sourceId = fake.currentId;
-		const store = conversationStorePath(state.dir, sourceId);
+		const store = path.join(state.dir, "antigravity-cli", "conversations", `${sourceId}.db`);
 		await mkdir(path.dirname(store), { recursive: true });
 		const db = new Database(store);
 		cleanup.push(async () => {
