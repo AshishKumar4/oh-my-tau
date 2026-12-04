@@ -1,14 +1,14 @@
 /**
  * Antigravity CLI provider: one stateful ACP conversation spans multiple omp
  * stream calls. An MCP request parks at each tool boundary until the next
- * stream call supplies its result. Each account is an agy home where agy holds
- * its own sign-in; inference always runs through the official CLI.
+ * stream call supplies its result. agy runs in its normal home on its own
+ * sign-in; inference always runs through the official CLI.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
 import type { Context, Model, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { agyHomeDirectory, agyHomeOf } from "./antigravity-cli/credentials";
+import { agyGeminiDir } from "./antigravity-cli/binary";
 import { AgyHost } from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
@@ -20,7 +20,6 @@ export interface AntigravityCliOptions extends StreamOptions {
 
 interface RetainedHost {
 	host: AgyHost;
-	account: string;
 	idle?: NodeJS.Timeout;
 }
 
@@ -55,17 +54,17 @@ async function runStep(
 	writer: StepWriter,
 ): Promise<void> {
 	options.signal?.throwIfAborted();
-	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
-	// agy signs in and renews its token in this home; OMP passes no credential to it.
-	const account = agyHomeOf(options.apiKey);
-	const directory = agyHomeDirectory(account);
+	// The key only proves an unheld `antigravity-cli` row enabled agy; what it carries is never read.
+	if (!options.apiKey) throw new Error("Antigravity CLI is not enabled. Run /login antigravity-cli.");
+	// One account: agy's own sign-in, in its normal home. OMP passes agy no credential.
+	const directory = agyGeminiDir();
 	const stepOptions = {
 		cwd: options.cwd,
 		reasoning: options.reasoning,
 		signal: options.signal,
 	};
 	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;
+	const key = `antigravity-acp:${options.sessionId ?? "default"}`;
 	if (sessions) {
 		const existing = sessions.get(key);
 		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
@@ -82,17 +81,17 @@ async function runStep(
 	let implicitKey = options.sessionId ? key : undefined;
 	if (!implicitKey && payload?.type === "antigravityCli") {
 		for (const [candidate, entry] of implicitSessions) {
-			if (entry.account === account && entry.host.conversationId === payload.conversationId) {
+			if (entry.host.conversationId === payload.conversationId) {
 				implicitKey = candidate;
 				break;
 			}
 		}
 	}
-	implicitKey ??= `${account}:request:${crypto.randomUUID()}`;
+	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
 	clearTimeout(retained?.idle);
 	const host = retained?.host ?? new AgyHost(directory);
-	const entry = retained ?? { host, account };
+	const entry = retained ?? { host };
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);

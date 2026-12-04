@@ -2,17 +2,22 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AGY_OAUTH_CLIENT_ID } from "../src/providers/antigravity-cli/credentials";
 
 const directories: string[] = [];
+const LEGACY = {
+	access: "ya29.legacy-access-secret",
+	refresh: "1//legacy-refresh-secret",
+	expires: Date.now() - 60_000,
+	accountId: "116995161130188458418",
+	email: "account@example.test",
+};
 afterEach(async () => {
 	for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 });
 
 /**
- * A stand-in for agy: `acp --login` prints agy's sign-in URL and writes its token into its own
- * app-data directory; plain `acp` answers ACP over stdio, recording each request so the test can
- * check that OMP sent agy no credential.
+ * A stand-in for agy: `acp` answers ACP over stdio, recording each request with agy's arguments
+ * and environment so the test can check where OMP ran it and that OMP sent it no credential.
  */
 function fixtureAgy(log: string): string {
 	return `#!${process.execPath}
@@ -20,16 +25,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 const args = process.argv.slice(2);
 const record = line => fs.appendFile(${JSON.stringify(log)}, JSON.stringify(line) + "\\n");
-if (args.includes("--login")) {
-	const appData = args[args.indexOf("--app-data-dir") + 1];
-	process.stdout.write("https://accounts.google.com/o/oauth2/v2/auth?client_id=${AGY_OAUTH_CLIENT_ID}&state=fixture\\n");
-	if ((await Bun.stdin.text()).trim() !== "fixture-code") process.exit(8);
-	await fs.mkdir(appData, { recursive: true, mode: 0o700 });
-	await fs.writeFile(path.join(appData, "antigravity-oauth-token"), JSON.stringify({
-		token: { access_token: "ya29.agy-owned-access", refresh_token: "1//agy-owned-refresh" }, auth_method: "consumer",
-	}), { mode: 0o600 });
-	process.exit(0);
-}
 const options = [
 	{ id: "model", name: "Model", type: "select", currentValue: "gemini-4-carbon", options: [{ value: "gemini-4-carbon", name: "Carbon" }] },
 	{ id: "thought_level", name: "Reasoning", type: "select", currentValue: "medium", options: [{ value: "medium", name: "Medium" }] },
@@ -44,7 +39,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		buffer = buffer.slice(newline + 1);
 		if (!line.trim()) continue;
 		const message = JSON.parse(line);
-		await record({ method: message.method, params: message.params, env: { override: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE } });
+		await record({ method: message.method, params: message.params, args, env: { override: process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? null, sshTty: process.env.SSH_TTY ?? null } });
 		if (message.id === undefined) continue;
 		switch (message.method) {
 			case "initialize":
@@ -69,11 +64,12 @@ for await (const chunk of Bun.stdin.stream()) {
 }
 
 // Contract (Antigravity terms §6(a)): OMP never calls a Google or Antigravity endpoint with an
-// Antigravity credential. agy signs in and keeps its token; OMP's sign-in, key resolution, usage
-// and health, and a whole turn make no network request, and agy receives no credential from OMP.
+// Antigravity credential. agy runs in its normal home on its own sign-in; OMP's login, key
+// resolution, usage and health, and whole turns make no network request, agy receives no
+// credential from OMP (a legacy stored token included), and a hold on the row stops OMP.
 describe("Antigravity CLI without Google endpoints", () => {
 	it.skipIf(process.platform === "win32")(
-		"signs in, resolves the account, reports usage and runs a turn with fetch stubbed and no credential sent",
+		"enables agy, runs turns in its normal home without a credential, and stops at a hold",
 		async () => {
 			const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-no-google-"));
 			directories.push(root);
@@ -87,29 +83,41 @@ globalThis.fetch = Object.assign(async (input, init) => {
 	fetched.push({ url: input instanceof Request ? input.url : String(input), body: init?.body === undefined ? undefined : String(init.body) });
 	throw new Error("network blocked");
 }, { preconnect: () => {} });
+const LEGACY = ${JSON.stringify(LEGACY)};
 // Imported only after the stub, so no module captures the real fetch.
 const { loginAntigravityCli } = await import(${src("registry/oauth/antigravity-cli.ts")});
 const { AuthStorage, SqliteAuthCredentialStore } = await import(${src("auth-storage.ts")});
 const { streamAntigravityCli } = await import(${src("providers/antigravity-cli.ts")});
 const { getBundledModel } = await import(${JSON.stringify(Bun.resolveSync("@oh-my-pi/pi-catalog/models", import.meta.dir))});
-const credentials = await loginAntigravityCli({ onPrompt: async () => "fixture-code" });
+const credentials = await loginAntigravityCli({ onPrompt: async () => "" });
 const store = await SqliteAuthCredentialStore.open(${JSON.stringify(path.join(root, "agent.db"))});
 const storage = new AuthStorage(store);
-await storage.credentials.set("antigravity-cli", [{ type: "oauth", ...credentials }]);
 const model = getBundledModel("antigravity-cli", "gemini-4-carbon");
-const apiKey = await storage.keys.get("antigravity-cli", "session-1", { modelId: model.id });
+const turn = async apiKey => {
+	const reply = await streamAntigravityCli(model, { messages: [{ role: "user", content: "Say hello.", timestamp: Date.now() }] }, { apiKey, cwd: ${JSON.stringify(root)} }).result();
+	return { text: reply.content.flatMap(block => block.type === "text" ? [block.text] : []).join(""), stopReason: reply.stopReason };
+};
+// A token an earlier OMP stored: now only a marker, never read or sent.
+await storage.credentials.set("antigravity-cli", [{ type: "oauth", ...LEGACY }]);
+const legacyKey = await storage.keys.get("antigravity-cli", "session-1", { modelId: model.id });
+const legacyReply = await turn(legacyKey);
+await storage.credentials.set("antigravity-cli", [{ type: "oauth", ...credentials }]);
+const apiKey = await storage.keys.get("antigravity-cli", "session-2", { modelId: model.id });
 const usage = await storage.usage.reports({ provider: "antigravity-cli" });
 const health = await storage.health.model("antigravity-cli", { modelId: model.id, reserveFraction: 0.1 });
-const stream = streamAntigravityCli(model, { messages: [{ role: "user", content: "Say hello.", timestamp: Date.now() }] }, { apiKey, cwd: ${JSON.stringify(root)} });
-const reply = await stream.result();
+const reply = await turn(apiKey);
+// A hold on the only row keeps OMP from resolving a key, so agy never starts.
+const [row] = store.listAuthCredentials("antigravity-cli");
+storage.blocks.upsert({ credentialId: row.id, providerKey: "antigravity-cli:oauth", blockScope: "hold", blockedUntilMs: 7258118400000 });
+const heldKey = await storage.keys.get("antigravity-cli", "session-3", { modelId: model.id });
 storage.close();
 console.log(JSON.stringify({
 	credentials,
-	apiKey,
+	legacyReply,
 	usage: usage === null ? null : usage.length,
 	health: health.state,
-	reply: reply.content.flatMap(block => block.type === "text" ? [block.text] : []).join(""),
-	stopReason: reply.stopReason,
+	reply,
+	heldKey: heldKey ?? null,
 	fetched,
 }));
 process.exit(0);
@@ -134,23 +142,25 @@ process.exit(0);
 
 			// The whole flow made no network request at all, so none to Google and none with a token.
 			expect(result.fetched).toEqual([]);
-			expect(result.reply).toBe("Hello from agy.");
-			expect(result.stopReason).toBe("stop");
+			expect(result.credentials).toEqual({ access: "agy", refresh: "agy", expires: 8.64e15, accountId: "agy" });
+			expect(result.legacyReply).toEqual({ text: "Hello from agy.", stopReason: "stop" });
+			expect(result.reply).toEqual({ text: "Hello from agy.", stopReason: "stop" });
 			expect(result.usage === null || result.usage === 0).toBe(true);
 			expect(result.health).toBe("unknown");
-			// OMP holds a handle, never agy's token.
-			const everything = JSON.stringify(result);
-			expect(everything).not.toContain("agy-owned-access");
-			expect(everything).not.toContain("agy-owned-refresh");
-			// agy received no credential from OMP, and ran with its own auto-compaction threshold.
+			expect(result.heldKey).toBeNull();
 			const acp = (await Bun.file(log).text())
 				.trim()
 				.split("\n")
 				.map(line => JSON.parse(line));
-			expect(acp.map(line => line.method)).toContain("session/prompt");
-			expect(JSON.stringify(acp)).not.toContain("agy-owned");
-			expect(JSON.stringify(acp)).not.toContain(result.credentials.access);
-			expect(acp.every(line => line.env.override === "90%")).toBe(true);
+			expect(acp.filter(line => line.method === "session/prompt")).toHaveLength(2);
+			// agy ran in its normal home, on its normal login, with no credential from OMP.
+			const homeArg = acp[0].args[acp[0].args.indexOf("--gemini-dir") + 1];
+			expect(homeArg).toBe(path.join(root, ".gemini"));
+			expect(acp.every(line => line.env.sshTty === null && line.env.override === "90%")).toBe(true);
+			expect(JSON.stringify(acp)).not.toContain("legacy-access-secret");
+			expect(JSON.stringify(acp)).not.toContain("legacy-refresh-secret");
+			// OMP's agent definition sits in agy's config under OMP's own name.
+			expect(await Bun.file(path.join(root, ".gemini", "config", "agents", "omp-bridge.md")).exists()).toBe(true);
 		},
 		30_000,
 	);
