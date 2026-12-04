@@ -1,16 +1,14 @@
 /**
  * Antigravity CLI provider: one stateful ACP conversation spans multiple omp
  * stream calls. An MCP request parks at each tool boundary until the next
- * stream call supplies its result. Authentication is staged into an isolated
- * agy credential directory; inference always runs through the official CLI.
+ * stream call supplies its result. Each account is an agy home where agy holds
+ * its own sign-in; inference always runs through the official CLI.
  */
-import * as path from "node:path";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
 import type { Context, Model, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { agyGeminiDir } from "./antigravity-cli/binary";
-import { agyCredentialKey, agyCredentialRevision, stageAgyCredentials } from "./antigravity-cli/credentials";
+import { agyHomeDirectory, agyHomeOf } from "./antigravity-cli/credentials";
 import { AgyHost } from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
@@ -58,14 +56,13 @@ async function runStep(
 ): Promise<void> {
 	options.signal?.throwIfAborted();
 	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
-	const account = agyCredentialKey(options.apiKey);
-	const directory = path.join(agyGeminiDir(), account);
-	await stageAgyCredentials(options.apiKey, directory);
+	// agy signs in and renews its token in this home; OMP passes no credential to it.
+	const account = agyHomeOf(options.apiKey);
+	const directory = agyHomeDirectory(account);
 	const stepOptions = {
 		cwd: options.cwd,
 		reasoning: options.reasoning,
 		signal: options.signal,
-		...agyCredentialRevision(options.apiKey),
 	};
 	const sessions = options.providerSessionState;
 	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;

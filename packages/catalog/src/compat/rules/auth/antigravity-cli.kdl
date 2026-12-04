@@ -1,12 +1,13 @@
-// Sign-in runs `agy acp --login` with private file-backed auth, exports the real
-// consumer OAuth grant to omp's encrypted credential store, and removes the
-// temporary CLI login directory. Inference imports the resolved account into a
-// separate --gemini-dir; it never swaps the user's global agy/keychain account.
+// Sign-in runs `agy acp --login` in a private --gemini-dir with file-backed auth, which
+// becomes the account's agy home. agy keeps and renews its own token there; omp stores
+// only the home's id, never the token, and never calls a Google endpoint with it
+// (Antigravity terms §6(a)). It never swaps the user's global agy/keychain account.
 auth "antigravity-cli" {
 	name "Antigravity CLI (Gemini, Claude, GPT-OSS)"
 	logo "google-antigravity"
 	login-warning "Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login."
+	expiry "jwt-or-never"
 	login "custom" hook="antigravity-cli"
-	refresh hook="antigravity-cli"
+	refresh "none"
 	api-key-format "structured"
 }

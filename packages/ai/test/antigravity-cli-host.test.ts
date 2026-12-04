@@ -5,12 +5,10 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth/types";
 import {
 	conversationCallLogPath,
 	conversationStorePath,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
-import { agyCredentialRevision } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import {
 	AgyHost,
 	describeToolArguments,
@@ -807,94 +805,6 @@ describe("AgyHost stateful steps", () => {
 		reseeded.text("Continued from replay.");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await second.done;
-	});
-
-	it("keeps a parked turn and the next prompt on one agy process after native access-token renewal", async () => {
-		const grant = {
-			token: "initial-test-access",
-			refreshToken: "shared-test-grant",
-			expiresAt: 1,
-			email: "test@example.test",
-		};
-		const old = agyCredentialRevision(JSON.stringify(grant));
-		const renewed = agyCredentialRevision(
-			JSON.stringify({ ...grant, token: "renewed-test-access", expiresAt: Date.now() + 60_000 }),
-		);
-		const state = await parked({}, old);
-		const actual = result(state.first.writer.output);
-		const completed = step(state.host, [...state.messages, actual], {}, undefined, renewed);
-		const failOnRestart = state.started.next().then(() => {
-			throw new Error("Native renewal restarted agy");
-		});
-		expect(await Promise.race([state.output, failOnRestart])).toMatchObject({
-			content: [{ type: "text", text: "actual file body" }],
-		});
-		state.fake.text("Read complete.");
-		state.prompt.response.resolve({ stopReason: "end_turn" });
-		await completed.done;
-
-		const next = step(
-			state.host,
-			[...state.messages, actual, completed.writer.output, user("Continue")],
-			{},
-			undefined,
-			renewed,
-		);
-		const prompt = await Promise.race([state.fake.prompts.next(), failOnRestart]);
-		expect(prompt.request.sessionId).toBe(state.fake.currentId);
-		expect(prompt.request.prompt).toEqual([{ type: "text", text: "Continue" }]);
-		state.fake.text("Continued.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
-
-	it("settles a parked tool on the old grant and loads the same conversation after refresh", async () => {
-		const state = await parked();
-		const id = state.fake.currentId;
-		const actual = result(state.first.writer.output);
-		const completed = step(state.host, [...state.messages, actual], {}, undefined, {
-			credentialVersion: "new-version",
-		});
-		expect(await state.output).toMatchObject({ content: [{ type: "text", text: "actual file body" }] });
-		state.fake.text("Done with the tool.");
-		state.prompt.response.resolve({ stopReason: "end_turn" });
-		await completed.done;
-
-		const next = step(
-			state.host,
-			[...state.messages, actual, completed.writer.output, user("Continue")],
-			{},
-			undefined,
-			{
-				credentialVersion: "new-version",
-			},
-		);
-		const restarted = await state.started.next();
-		const prompt = await restarted.prompts.next();
-		expect(restarted.loads).toEqual([id]);
-		expect(prompt.request.prompt).toEqual([{ type: "text", text: "Continue" }]);
-		restarted.text("Continued the same conversation.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
-	});
-
-	it("reloads an expired broker grant and delivers the result to the same conversation", async () => {
-		const grant = { token: "old-test-access", refreshToken: REMOTE_REFRESH_SENTINEL, expiresAt: 1 };
-		const old = agyCredentialRevision(JSON.stringify(grant));
-		const renewed = agyCredentialRevision(
-			JSON.stringify({ ...grant, token: "new-test-access", expiresAt: Date.now() + 60_000 }),
-		);
-		const state = await parked({}, old);
-		const next = step(state.host, [...state.messages, result(state.first.writer.output)], {}, undefined, renewed);
-		await state.fake.cancellations.next();
-		const restarted = await state.started.next();
-		const prompt = await restarted.prompts.next();
-		expect(restarted.loads).toEqual([state.fake.currentId]);
-		expect(textOf(prompt.request.prompt)).toContain("actual file body");
-		expect(textOf(prompt.request.prompt)).not.toContain("read a.txt");
-		restarted.text("Result received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await next.done;
 	});
 
 	it("forks a matching completed checkpoint on rollback and leaves its source history intact", async () => {

@@ -1,4 +1,7 @@
-/** `/login` runs agy's own sign-in, then exports its isolated consumer grant. */
+/**
+ * `/login` runs agy's own sign-in in a private directory, which becomes the account's agy home.
+ * agy keeps and renews its token there; OMP never reads it.
+ */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Subprocess } from "bun";
@@ -6,8 +9,9 @@ import * as AIError from "../../error";
 import { agyGeminiDir, agyLaunchEnv, resolveAgyBinary } from "../../providers/antigravity-cli/binary";
 import {
 	AGY_OAUTH_CLIENT_ID,
-	exportAgyCredentials,
-	refreshAgyCredentials,
+	agyHasSignedIn,
+	agyHomeCredentials,
+	agyHomeDirectory,
 } from "../../providers/antigravity-cli/credentials";
 import type { OAuthController, OAuthCredentials } from "./types";
 
@@ -105,7 +109,7 @@ export interface CleanupLoginOptions {
 
 /**
  * Remove abandoned login directories that never produced a credential.
- * A directory with a credential is retained for the export-failure recovery path.
+ * A directory where agy completed a sign-in OMP did not adopt is left for the user.
  * Eligible directories are renamed before the check so a concurrent credential write
  * either lands in the claimed directory and is restored, or cannot be reached by path.
  */
@@ -163,8 +167,7 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 	await cleanupAbandonedLoginDirectories(root);
 	const directory = await fs.mkdtemp(path.join(root, "login-"));
 	let child: Subprocess<"pipe", "pipe", "pipe"> | undefined;
-	let signedIn = false;
-	let exported = false;
+	let adopted = false;
 	try {
 		if (signal.aborted) throw new AIError.LoginCancelledError("Antigravity CLI sign-in cancelled");
 		const process = Bun.spawn(
@@ -238,19 +241,17 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 					provider: PROVIDER,
 				});
 			}
-			signedIn = true;
-			const credentials = await exportAgyCredentials(directory);
-			if (!credentials.accountId && !credentials.email) {
-				throw new AIError.OAuthError(
-					"Antigravity CLI did not export account identity; private login state retained",
-					{
-						kind: "validation",
-						provider: PROVIDER,
-					},
-				);
+			if (!(await agyHasSignedIn(directory))) {
+				throw new AIError.OAuthError("Antigravity CLI did not complete its sign-in; try signing in again", {
+					kind: "validation",
+					provider: PROVIDER,
+				});
 			}
-			exported = true;
-			return credentials;
+			// The login directory becomes the account's agy home, as agy left it.
+			const home = crypto.randomUUID();
+			await fs.rename(directory, agyHomeDirectory(home));
+			adopted = true;
+			return agyHomeCredentials(home);
 		} finally {
 			signal.removeEventListener("abort", onAbort);
 		}
@@ -268,10 +269,6 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 	} finally {
 		child?.kill("SIGKILL");
 		if (child) await Promise.race([child.exited.catch(() => {}), Bun.sleep(1000)]);
-		// Do not destroy a completed grant if a future agy format change makes
-		// export fail. It remains private and recoverable without another login.
-		if (!signedIn || exported) await fs.rm(directory, { recursive: true, force: true });
+		if (!adopted) await fs.rm(directory, { recursive: true, force: true });
 	}
 }
-
-export const refreshAntigravityCli = refreshAgyCredentials;

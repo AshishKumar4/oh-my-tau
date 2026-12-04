@@ -88,9 +88,6 @@ export interface AgyStepOptions {
 	cwd?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
-	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
-	credentialVersion?: string;
-	credentialExpiresAt?: number;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -146,8 +143,6 @@ export interface AgyHostOptions {
 interface AgyProcess extends AgyTransport {
 	token: object;
 	toolsKey: string;
-	credentialVersion?: string;
-	credentialExpiresAt?: number;
 	tools: ReadonlyMap<string, McpToolDefinition>;
 	cwd: string;
 	onClosed(): void;
@@ -289,7 +284,6 @@ export class AgyHost implements ProviderSessionState {
 			const systemKey = system;
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
-			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			let plan = planTurn(context.messages, this.#ledger);
 			const pendingBeforeSetup = this.#pending;
 			const parked = pendingBeforeSetup !== undefined && pendingBeforeSetup.state !== "detached";
@@ -301,22 +295,9 @@ export class AgyHost implements ProviderSessionState {
 				plan = planTurn(context.messages, undefined);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
-			const expiresAt = this.#process?.credentialExpiresAt;
-			if (
-				plan.kind === "resume" &&
-				parked &&
-				credentialChanged &&
-				expiresAt !== undefined &&
-				expiresAt <= Date.now()
-			) {
-				// An expired token cannot finish the live turn. Detach without reseeding history.
-				this.#detach(pendingBeforeSetup);
-				if (pendingBeforeSetup.drain) await this.#setup(pendingBeforeSetup.drain);
-			}
-			// A credential-only restart waits for the live turn, then loads the same native conversation.
-			if (processMoves || (!this.#turn && credentialChanged)) {
+			if (processMoves) {
 				if (plan.kind === "resume") await this.#setup(this.#unloadConversation());
-				await this.#startProcess(tools, toolsKey, cwd, step, options);
+				await this.#startProcess(tools, toolsKey, cwd, step);
 			}
 			let loadId: string | undefined;
 			if (plan.kind === "resume") {
@@ -342,7 +323,7 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(tools, toolsKey, cwd, step, options);
+					await this.#startProcess(tools, toolsKey, cwd, step);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
@@ -458,7 +439,6 @@ export class AgyHost implements ProviderSessionState {
 		toolsKey: string,
 		cwd: string,
 		step: ActiveStep,
-		grant: Pick<AgyStepOptions, "credentialVersion" | "credentialExpiresAt">,
 	): Promise<void> {
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
@@ -505,8 +485,6 @@ export class AgyHost implements ProviderSessionState {
 			close: () => transport.close(),
 			token,
 			toolsKey,
-			credentialVersion: grant.credentialVersion,
-			credentialExpiresAt: grant.credentialExpiresAt,
 			tools: new Map(tools.map(tool => [tool.name, tool])),
 			cwd,
 			onClosed: () => {
