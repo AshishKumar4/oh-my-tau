@@ -913,6 +913,8 @@ export class CredentialPool implements CredentialsApi {
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
 		);
 		this.reset(provider);
+		// A device-bound login never leaves this machine, so it is never echoed either.
+		if (providerDeviceBound(provider)) return [];
 		return stored.map(entry => {
 			const persisted = entry.credential;
 			const redacted = redactCredentialForWire(persisted);

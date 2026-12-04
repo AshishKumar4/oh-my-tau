@@ -71,3 +71,12 @@ it("leaves device-bound logins out of an export", async () => {
 		store.close();
 	}
 });
+
+it("refuses to import a device-bound login", () => {
+	const document = JSON.stringify({
+		version: 1,
+		credentials: [{ provider: "antigravity-cli", credential: { ...login, access: "ya29.legacy" } }],
+	});
+	expect(() => parseAuthExport(document)).toThrow(AuthTransferError);
+	expect(() => parseAuthExport(document)).toThrow("bound to its machine");
+});

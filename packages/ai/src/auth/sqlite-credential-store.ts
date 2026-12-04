@@ -199,7 +199,15 @@ function normalizeStoredIdentityKey(identityKey: string | null | undefined): str
 	return normalized && normalized.length > 0 ? normalized : null;
 }
 
-export function serializeCredential(provider: string, credential: AuthCredential): SerializedCredentialRecord | null {
+/** agy's marker is all an `antigravity-cli` row may hold: whatever a write brings, no token is stored. */
+const AGY_MARKER_CREDENTIAL: AuthCredential = { type: "api_key", key: AGY_PROVIDER_MARKER, source: "login" };
+
+function storedCredential(provider: string, credential: AuthCredential): AuthCredential {
+	return provider === AGY_PROVIDER ? AGY_MARKER_CREDENTIAL : credential;
+}
+
+export function serializeCredential(provider: string, incoming: AuthCredential): SerializedCredentialRecord | null {
+	const credential = storedCredential(provider, incoming);
 	if (credential.type === "api_key") {
 		const data = {
 			key: credential.key,
@@ -724,7 +732,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			)
 			.all(AGY_PROVIDER);
 		if (legacy.length === 0) return;
-		const marker = serializeCredential(AGY_PROVIDER, { type: "api_key", key: AGY_PROVIDER_MARKER, source: "login" });
+		const marker = serializeCredential(AGY_PROVIDER, AGY_MARKER_CREDENTIAL);
 		if (!marker) return;
 		const from = `${AGY_PROVIDER}:oauth`;
 		const to = `${AGY_PROVIDER}:api_key`;
@@ -1097,6 +1105,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// The replacement is already at the current schema, so rows from an older
 			// store never pass through the migration that renamed their provider.
 			if (rows.some(row => row.provider === "singularityapi")) this.#migrateAuthSchemaV7ToV8();
+			// Rows restored verbatim pass the write path's scrub here.
+			this.#scrubAntigravityCliRows();
 			const log = restored > 0 ? logger.warn : logger.error;
 			log("Restored credentials from the quarantined auth database", {
 				quarantinedPath: backupPath,
@@ -1927,7 +1937,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return result;
 	}
 
-	async upsertAuthCredential(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
+	async upsertAuthCredential(provider: string, incoming: AuthCredential): Promise<StoredAuthCredential[]> {
+		// Matched as it will be stored, so a write for agy reuses its marker row.
+		const credential = storedCredential(provider, incoming);
 		const upsert = this.#db.transaction((providerName: string, item: AuthCredential) => {
 			const serialized = serializeCredential(providerName, item);
 			if (!serialized) return this.listAuthCredentials(providerName);
