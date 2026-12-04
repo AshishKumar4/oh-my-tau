@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AuthCredential, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { type AuthCredential, AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { BROKER_TOKEN, startBrokerFixture } from "./helpers/tai9";
 
 const directories: string[] = [];
@@ -50,6 +50,57 @@ describe("no stored Antigravity token", () => {
 			store.close();
 		}
 		expect(JSON.stringify(rawRows(dbPath))).not.toContain("legacy-");
+	});
+
+	it("keeps a held marker row when a legacy login is set over it, with no token anywhere", async () => {
+		const dbPath = path.join(await scratch(), "agent.db");
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		const storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		try {
+			await storage.credentials.set("antigravity-cli", [MARKER]);
+			const [held] = store.listAuthCredentials("antigravity-cli");
+			if (!held) throw new Error("Expected the marker row");
+			storage.holdCredential("antigravity-cli", held.id);
+
+			await storage.credentials.set("antigravity-cli", [LEGACY]);
+
+			const rows = storage.credentials.list("antigravity-cli");
+			expect(rows.map(row => ({ id: row.id, credential: row.credential }))).toEqual([
+				{ id: held.id, credential: MARKER },
+			]);
+			expect(storage.credentials.all()["antigravity-cli"]).toEqual(MARKER);
+			expect(await storage.keys.get("antigravity-cli", "session")).toBeUndefined();
+			const seen = JSON.stringify([rows, storage.credentials.all(), rawRows(dbPath)]);
+			expect(seen).not.toContain("legacy-");
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("refuses to hold or release a row that is not stored, writing no block", async () => {
+		const dbPath = path.join(await scratch(), "agent.db");
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		const storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		try {
+			// A row written by another process is durable before this pool loads it.
+			const [row] = await store.upsertAuthCredential("antigravity-cli", MARKER);
+			if (!row) throw new Error("Expected the marker row");
+			storage.holdCredential("antigravity-cli", row.id);
+			expect(store.listCredentialBlocks([row.id]).map(block => block.providerKey)).toEqual([
+				"antigravity-cli:api_key",
+			]);
+			storage.releaseCredential("antigravity-cli", row.id);
+			expect(store.listCredentialBlocks([row.id])).toEqual([]);
+			expect(() => storage.holdCredential("antigravity-cli", 999)).toThrow(
+				"No stored antigravity-cli credential 999",
+			);
+			expect(() => storage.releaseCredential("antigravity-cli", 999)).toThrow(
+				"No stored antigravity-cli credential 999",
+			);
+			expect(store.listCredentialBlocks([999])).toEqual([]);
+		} finally {
+			storage.close();
+		}
 	});
 
 	it("scrubs agy rows a quarantined-database recovery restores", async () => {

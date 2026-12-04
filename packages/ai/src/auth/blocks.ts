@@ -370,18 +370,19 @@ export class CredentialBlocks implements BlocksApi {
 		credentialId: number,
 		persistedScopes: PersistedBlockScopes,
 	): number | undefined {
-		return providerKey === this.#holdKey(provider, credentialId)
-			? this.#readPersistedCredentialBlock(credentialId, providerKey, CREDENTIAL_HOLD_SCOPE, persistedScopes)
-			: undefined;
+		// `providerKey` is the evaluated row's own `provider:type`, where its hold lives.
+		return this.#readPersistedCredentialBlock(credentialId, providerKey, CREDENTIAL_HOLD_SCOPE, persistedScopes);
 	}
 
 	/**
-	 * The block namespace a row's hold lives in: its own `provider:type`, read from the stored row,
-	 * so an OAuth row that became an API key (agy's marker) is held, released and held again alike.
+	 * The block namespace a stored row's hold lives in: its own `provider:type`, read from durable
+	 * storage, so an OAuth row that became an API key (agy's marker) is held, released and held
+	 * again alike. A row that is not stored has no hold to write or lift.
 	 */
 	#holdKey(provider: string, credentialId: number): string {
-		const entry = this.#deps.pool.entries(provider).find(candidate => candidate.id === credentialId);
-		return providerTypeKey(provider, entry?.credential.type ?? "oauth");
+		const row = this.#deps.store.listAuthCredentials(provider).find(candidate => candidate.id === credentialId);
+		if (!row) throw new Error(`No stored ${provider} credential ${credentialId} to hold or release`);
+		return providerTypeKey(provider, row.credential.type);
 	}
 
 	/** Backoff expiry for a credential (unscoped, requested and protected scopes, in memory and persisted), ignoring any hold. */
@@ -445,11 +446,8 @@ export class CredentialBlocks implements BlocksApi {
 		const entry = this.#deps.pool.entries(provider)[credentialIndex];
 		if (!entry) return false;
 		const providerKey = providerTypeKey(provider, entry.credential.type);
-		if (
-			this.#readPersistedCredentialBlock(entry.id, this.#holdKey(provider, entry.id), CREDENTIAL_HOLD_SCOPE) !==
-			undefined
-		)
-			return true;
+		// The entry is the row: its own namespace is where its hold lives.
+		if (this.#readPersistedCredentialBlock(entry.id, providerKey, CREDENTIAL_HOLD_SCOPE) !== undefined) return true;
 		const family = modelId ? classifyModel(provider, modelId, { lenient: true }).family : undefined;
 		return (
 			family !== undefined &&
