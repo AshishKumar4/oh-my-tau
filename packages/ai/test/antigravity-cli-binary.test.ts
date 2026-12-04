@@ -168,3 +168,24 @@ it("reinstalls a managed release whose executable changed after install, and nev
 	);
 	expect(await Bun.file(path.join(fresh, "1.5.9", "agy")).exists()).toBe(false);
 });
+
+// Contract: a relative `PI_AGY_PATH` is resolved once against OMP's cwd; the absolute path that was
+// verified is the one returned for spawning from any session cwd.
+it("resolves a relative PI_AGY_PATH to the absolute path it verified", async () => {
+	using temp = TempDir.createSync("@omp-agy-relative-");
+	const binary = temp.join("agy");
+	await Bun.write(binary, "stock agy bytes");
+	await chmod(binary, 0o755);
+	const saved = { override: process.env.PI_AGY_PATH, cwd: process.cwd() };
+	try {
+		process.chdir(temp.path());
+		process.env.PI_AGY_PATH = "./agy";
+		const resolved = await resolveAgyBinary(fetch, new Set());
+		expect(resolved).toBe(path.resolve(temp.path(), "agy"));
+		expect(path.isAbsolute(resolved)).toBe(true);
+	} finally {
+		process.chdir(saved.cwd);
+		if (saved.override === undefined) delete process.env.PI_AGY_PATH;
+		else process.env.PI_AGY_PATH = saved.override;
+	}
+});

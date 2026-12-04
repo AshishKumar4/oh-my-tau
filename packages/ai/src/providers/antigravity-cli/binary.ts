@@ -99,8 +99,11 @@ export async function resolveAgyBinary(
 	// The user's own agy owns the shared home; an older managed release must not write into it.
 	const chosen = $env.PI_AGY_PATH || $which("agy");
 	if (chosen) {
-		await assertStockAgy(chosen, patched);
-		return chosen;
+		// One absolute path, resolved against OMP's cwd: the bytes verified are the bytes spawned,
+		// whatever cwd the session spawns agy from.
+		const binary = path.resolve(chosen);
+		await assertStockAgy(binary, patched);
+		return binary;
 	}
 	return ensureAgyInstalled(path.join(getAntigravityCliDir(), "bin"), fetchImpl, patched);
 }
