@@ -4,9 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isFileLockHeld } from "@oh-my-pi/pi-utils";
 import { isDefinitiveOAuthFailure } from "../src/error";
+import { agyLaunchEnv } from "../src/providers/antigravity-cli/binary";
 import {
 	AGY_OAUTH_CLIENT_ID,
-	agyCredentialEnv,
 	agyCredentialKey,
 	agyCredentialRevision,
 	exportAgyCredentials,
@@ -208,7 +208,7 @@ describe("Antigravity CLI credential ownership", () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "agy-broker-"));
 		directories.push(directory);
 		const before = process.env.SSH_TTY;
-		expect(agyCredentialEnv()).toEqual({ SSH_TTY: "omp-agy-file-auth" });
+		expect(agyLaunchEnv().SSH_TTY).toBe("omp-agy-file-auth");
 		expect(process.env.SSH_TTY).toBe(before);
 		await stageAgyCredentials(JSON.stringify({ ...JSON.parse(apiKey), refreshToken: "__remote__" }), directory);
 		const contents = await fs.readFile(path.join(directory, "antigravity-cli", "antigravity-oauth-token"), "utf8");

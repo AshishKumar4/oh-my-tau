@@ -26,6 +26,26 @@ export function agyGeminiDir(): string {
 	return path.join(getAntigravityCliDir(), "gemini");
 }
 
+/** agy's default auto-compaction threshold under OMP: a share of the model's window. */
+export const AGY_AUTO_COMPACT_DEFAULT = "90%";
+
+/**
+ * The environment every agy process OMP starts runs with: OMP's own, plus settings agy reads.
+ * - `SSH_TTY`: agy has no storage flag; its SSH detection (it checks for a nonempty value, never
+ *   opens it) selects file storage, so agy keeps its own login inside the account's --gemini-dir
+ *   instead of the user's global keychain.
+ * - `AGY_CLI_DISABLE_AUTO_UPDATE`: OMP installs Google's stock releases itself.
+ * - `AGY_CLI_AUTO_COMPACT_OVERRIDE`: agy's own compaction threshold, `90%` unless the user set it.
+ */
+export function agyLaunchEnv(base: Record<string, string | undefined> = Bun.env): Record<string, string | undefined> {
+	return {
+		...base,
+		SSH_TTY: "omp-agy-file-auth",
+		AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+		AGY_CLI_AUTO_COMPACT_OVERRIDE: base.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? AGY_AUTO_COMPACT_DEFAULT,
+	};
+}
+
 /** Resolves an existing override or installs agy; subsequent calls check for updates at most daily. */
 export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<string> {
 	const override = $env.PI_AGY_PATH;
