@@ -662,11 +662,13 @@ export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promis
  * - `google-vertex` uses Application Default Credentials; the broker bearer is not the right key.
  * - `cursor-agent` and `pi-native` (gateway forwarding) have transport quirks
  *   that make a bearer-only "ping" a poor signal.
+ * - `antigravity-acp` runs the host's local agy; a probe must never launch it.
  */
 const STRICT_PROBE_SKIPPED_APIS: ReadonlySet<Api> = new Set<Api>([
 	"bedrock-converse-stream",
 	"google-vertex",
 	"cursor-agent",
+	"antigravity-acp",
 ]);
 
 /** Max chat models to try per credential before reporting failure. */

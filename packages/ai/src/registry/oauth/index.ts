@@ -72,6 +72,21 @@ export function setUnpausedProviders(providers: Iterable<string>): void {
 	pauseRevision++;
 }
 
+let disabledProviders: ReadonlySet<string> = new Set();
+
+/**
+ * The operator's `disabledProviders`, applied process-wide. OMP never starts a local runtime (agy)
+ * for a provider listed here: no stored row, key or bearer admits it.
+ */
+export function setDisabledProviders(providers: Iterable<string>): void {
+	disabledProviders = new Set(providers);
+}
+
+/** Whether `disabledProviders` lists `provider`; see {@link setDisabledProviders}. */
+export function isProviderDisabled(provider: string): boolean {
+	return disabledProviders.has(provider);
+}
+
 /**
  * Register a custom OAuth provider.
  */
