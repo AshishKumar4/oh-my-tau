@@ -20,9 +20,50 @@ interface ReleaseManifest {
 interface InstallRecord {
 	version: string;
 	checkedAt: number;
+	/** SHA-512 of the executable unpacked from the manifest-verified payload; reuse requires a match. */
+	sha512?: string;
 }
 
-/** agy's isolated configuration/conversation root; account subdirectories are selected by the transport. */
+/** SHA-256 of the agy builds the removed Neon checkpoint patch produced (1.5.13, 1.5.14, 1.5.17). */
+const PATCHED_AGY_SHA256: ReadonlySet<string> = new Set([
+	"e9ab68274ace79139db583a8cf65e0524ccccfa55ffdfab6f15d9e2f351c8972",
+	"79699fa87fb5fda35ee8137d35732a490c91e4c9c1e779c48271b28d47401ebd",
+	"f1bd1224c272d5d853d5e4707ea457590fe816e3eda001aa2cd09e4780374bd7",
+]);
+
+interface Digests {
+	sha256: string;
+	sha512: string;
+}
+
+/** Digests by file, valid while the file's identity, size and modification time hold. */
+const digestCache = new Map<string, { stamp: string; digests: Digests }>();
+
+async function digestsOf(file: string): Promise<Digests> {
+	const stat = await fs.stat(file);
+	const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+	const cached = digestCache.get(file);
+	if (cached?.stamp === stamp) return cached.digests;
+	const sha256 = new Bun.CryptoHasher("sha256");
+	const sha512 = new Bun.CryptoHasher("sha512");
+	for await (const chunk of Bun.file(file).stream()) {
+		sha256.update(chunk);
+		sha512.update(chunk);
+	}
+	const digests = { sha256: sha256.digest("hex"), sha512: sha512.digest("hex") };
+	digestCache.set(file, { stamp, digests });
+	return digests;
+}
+
+/** Refuses a known patched agy build at `file`; every executable OMP starts passes through here. */
+async function assertStockAgy(file: string, patched: ReadonlySet<string>): Promise<Digests> {
+	const digests = await digestsOf(file);
+	if (patched.has(digests.sha256)) {
+		throw new Error(`Antigravity CLI at ${file} is a patched build; reinstall Google's stock agy`);
+	}
+	return digests;
+}
+
 /**
  * agy's normal home, its `--gemini-dir` default (`.gemini` under the user's home). OMP shares it
  * with the user's own agy: the sign-in agy keeps there is the one OMP runs on.
@@ -47,29 +88,50 @@ export function agyLaunchEnv(base: Record<string, string | undefined> = Bun.env)
 	};
 }
 
-/** Resolves an existing override or installs agy; subsequent calls check for updates at most daily. */
-export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<string> {
-	const override = $env.PI_AGY_PATH;
-	if (override) return override;
+/**
+ * Resolves `PI_AGY_PATH`, the user's `agy` on PATH, or a managed install, refusing a known patched
+ * build on every path; managed installs check for updates at most daily.
+ */
+export async function resolveAgyBinary(
+	fetchImpl: FetchImpl = fetch,
+	patched: ReadonlySet<string> = PATCHED_AGY_SHA256,
+): Promise<string> {
 	// The user's own agy owns the shared home; an older managed release must not write into it.
-	const own = $which("agy");
-	if (own) return own;
-	return ensureAgyInstalled(path.join(getAntigravityCliDir(), "bin"), fetchImpl);
+	const chosen = $env.PI_AGY_PATH || $which("agy");
+	if (chosen) {
+		await assertStockAgy(chosen, patched);
+		return chosen;
+	}
+	return ensureAgyInstalled(path.join(getAntigravityCliDir(), "bin"), fetchImpl, patched);
+}
+
+/** Whether `binary` is the executable `record` installed: unpatched, with the digest recorded at install. */
+async function isVerifiedRelease(
+	binary: string,
+	record: InstallRecord,
+	patched: ReadonlySet<string>,
+): Promise<boolean> {
+	if (!record.sha512 || !(await Bun.file(binary).exists())) return false;
+	return (await assertStockAgy(binary, patched)).sha512 === record.sha512;
 }
 
 /** Installs a verified release into `directory`; versioned paths keep running processes valid during updates. */
-export async function ensureAgyInstalled(directory: string, fetchImpl: FetchImpl = fetch): Promise<string> {
+export async function ensureAgyInstalled(
+	directory: string,
+	fetchImpl: FetchImpl = fetch,
+	patched: ReadonlySet<string> = PATCHED_AGY_SHA256,
+): Promise<string> {
 	const record = await readRecord(directory);
 	const installed = record ? releasePath(directory, record.version) : undefined;
-	if (installed && (await Bun.file(installed).exists())) {
-		if (Date.now() - record!.checkedAt >= UPDATE_INTERVAL_MS && !operations.has(directory)) {
-			void updateAgyBinary(directory, fetchImpl).catch(error => {
+	if (record && installed && (await isVerifiedRelease(installed, record, patched))) {
+		if (Date.now() - record.checkedAt >= UPDATE_INTERVAL_MS && !operations.has(directory)) {
+			void updateAgyBinary(directory, fetchImpl, patched).catch(error => {
 				logger.warn("Antigravity CLI update failed; retaining installed version", { error: String(error) });
 			});
 		}
 		return installed;
 	}
-	return updateAgyBinary(directory, fetchImpl);
+	return updateAgyBinary(directory, fetchImpl, patched);
 }
 
 /** Google's manifest platform key, including Alpine's musl userland. */
@@ -104,15 +166,19 @@ function isReleaseVersion(value: unknown): value is string {
 }
 
 /** Refreshes an expired installation check, coalescing callers and retaining old releases on failure. */
-export function updateAgyBinary(directory: string, fetchImpl: FetchImpl = fetch): Promise<string> {
+export function updateAgyBinary(
+	directory: string,
+	fetchImpl: FetchImpl = fetch,
+	patched: ReadonlySet<string> = PATCHED_AGY_SHA256,
+): Promise<string> {
 	const running = operations.get(directory);
 	if (running) return running;
-	const operation = install(directory, fetchImpl).finally(() => operations.delete(directory));
+	const operation = install(directory, fetchImpl, patched).finally(() => operations.delete(directory));
 	operations.set(directory, operation);
 	return operation;
 }
 
-async function install(directory: string, fetchImpl: FetchImpl): Promise<string> {
+async function install(directory: string, fetchImpl: FetchImpl, patched: ReadonlySet<string>): Promise<string> {
 	await fs.mkdir(directory, { recursive: true });
 	return withFileLock(
 		path.join(directory, "install"),
@@ -120,7 +186,7 @@ async function install(directory: string, fetchImpl: FetchImpl): Promise<string>
 			const previous = await readRecord(directory);
 			if (previous && Date.now() - previous.checkedAt < UPDATE_INTERVAL_MS) {
 				const binary = releasePath(directory, previous.version);
-				if (await Bun.file(binary).exists()) return binary;
+				if (await isVerifiedRelease(binary, previous, patched)) return binary;
 			}
 			const platform = await agyPlatformKey();
 			const response = await fetchImpl(`${MANIFEST_BASE_URL}/${platform}.json`, {
@@ -134,7 +200,10 @@ async function install(directory: string, fetchImpl: FetchImpl): Promise<string>
 				throw new Error("Antigravity CLI manifest did not reference Google's HTTPS release storage");
 			}
 			const binary = releasePath(directory, value.version);
-			if (!(await Bun.file(binary).exists())) {
+			// A release on disk is reused only when it is the very executable this record installed.
+			const current = previous?.version === value.version && (await isVerifiedRelease(binary, previous, patched));
+			let sha512 = previous?.sha512;
+			if (!current) {
 				const payload = await download(url, value.sha512, fetchImpl);
 				const staging = `${binary}.${crypto.randomUUID()}.tmp`;
 				try {
@@ -147,12 +216,13 @@ async function install(directory: string, fetchImpl: FetchImpl): Promise<string>
 						await Bun.write(staging, payload);
 					}
 					await fs.chmod(staging, 0o755);
+					sha512 = (await assertStockAgy(staging, patched)).sha512;
 					await fs.rename(staging, binary);
 				} finally {
 					await fs.rm(staging, { force: true });
 				}
 			}
-			const record: InstallRecord = { version: value.version, checkedAt: Date.now() };
+			const record: InstallRecord = { version: value.version, checkedAt: Date.now(), ...(sha512 && { sha512 }) };
 			const stagedRecord = path.join(directory, `install.${crypto.randomUUID()}.json`);
 			try {
 				await Bun.write(stagedRecord, JSON.stringify(record));
@@ -208,7 +278,8 @@ async function readRecord(directory: string): Promise<InstallRecord | undefined>
 			"checkedAt" in value &&
 			typeof value.checkedAt === "number"
 		) {
-			return { version: value.version, checkedAt: value.checkedAt };
+			const sha512 = "sha512" in value && typeof value.sha512 === "string" ? value.sha512 : undefined;
+			return { version: value.version, checkedAt: value.checkedAt, ...(sha512 && { sha512 }) };
 		}
 		return undefined;
 	} catch (error) {
