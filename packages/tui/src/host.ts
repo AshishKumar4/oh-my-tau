@@ -47,6 +47,7 @@ export interface HostOptions extends Pick<
 	TermBackendOptions,
 	| "screen"
 	| "isPrompt"
+	| "onNearTranscriptTop"
 	| "copySelection"
 	| "copyOnSelect"
 	| "wheelLines"
@@ -458,6 +459,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),
 			...(options.screen ? { screen: options.screen } : {}),
 			...(options.isPrompt ? { isPrompt: options.isPrompt } : {}),
+			...(options.onNearTranscriptTop ? { onNearTranscriptTop: options.onNearTranscriptTop } : {}),
 			...(options.copySelection ? { copySelection: options.copySelection } : {}),
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),

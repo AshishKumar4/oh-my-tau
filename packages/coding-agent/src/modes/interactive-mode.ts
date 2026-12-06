@@ -2051,6 +2051,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
+		this.shell.transcript.onNearTop = () => this.#uiHelpers.loadEarlierHistory();
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
 			if (act.startsWith(SUBAGENT_FOCUS_ACT)) void this.focusAgentSession(act.slice(SUBAGENT_FOCUS_ACT.length));

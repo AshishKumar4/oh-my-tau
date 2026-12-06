@@ -130,8 +130,8 @@ function parseUi(
 			autocompleteMaxVisible,
 			vim,
 			imeSafeCursor: imeSafeCursor === true,
-			// Caches written before the setting existed start inline.
-			screen: (typeof screen === "string" ? SCREEN_MODES[screen] : undefined) ?? "inline",
+			// Caches written before the setting existed start in its default (`tui.screen`, kept light here).
+			screen: (typeof screen === "string" ? SCREEN_MODES[screen] : undefined) ?? "fullscreen",
 		},
 		theme: { symbolPreset, colorBlindMode, darkTheme, lightTheme } as ComposerThemePreferences,
 	};

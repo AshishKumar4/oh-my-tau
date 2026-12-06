@@ -17,6 +17,7 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext, StrippedToolCallsMarker } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { normalizeCustomMessagePayload } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
@@ -146,6 +147,34 @@ describe("UiHelpers.renderInitialMessages", () => {
 		// The bounded replay reports how many earlier messages it left out; none here.
 		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true, earlierMessages: 0 });
 		expect(harness.commits()).toEqual([false]);
+	});
+
+	it("draws the history a long replay left out a page at a time above it, newest first", async () => {
+		const messages = users("m", 850);
+		const harness = await rendered(messages);
+		const transcript = harness.ctx.shell.transcript;
+		const order = (index: number) => transcript.blocks().indexOf(harness.ctx.transcriptBlocks.get(messages[index]!)!);
+		const head = () =>
+			createTestTerminal(() => ({ main: () => transcript.nodes().slice(0, 2) }), { columns: 120, rows: 6 })
+				.screen()
+				.join("\n");
+		expect(order(249)).toBe(-1);
+		expect(order(250)).toBeGreaterThan(-1);
+		expect(head()).toContain("250 earlier messages not shown · scroll up to load them");
+
+		harness.helpers.loadEarlierHistory();
+		expect(order(49)).toBe(-1);
+		expect(order(50)).toBeGreaterThan(-1);
+		expect(head()).toContain("50 earlier messages not shown");
+
+		harness.helpers.loadEarlierHistory();
+		expect(head()).not.toContain("earlier messages");
+		const positions = messages.map((_, index) => order(index));
+		expect(positions.every(position => position >= 0)).toBe(true);
+		expect(positions).toEqual(positions.toSorted((a, b) => a - b));
+		const blocks = transcript.blocks().length;
+		harness.helpers.loadEarlierHistory();
+		expect(transcript.blocks().length).toBe(blocks);
 	});
 
 	it("shows only the brief intent on a settled shell card restored from raw arguments", async () => {

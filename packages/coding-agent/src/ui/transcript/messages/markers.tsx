@@ -117,12 +117,15 @@ export function ServedModelMarker(props: { info: ServedModelMismatch }): JSXNode
 	);
 }
 
-/** The row above a live transcript tail that stands for the `count` messages left out of it. */
-export function EarlierHistoryMarker(props: { count: number }): JSXNode {
+/**
+ * The row above a live transcript tail that stands for the `count` messages left out of it.
+ * `scrollable`: scrolling up to it draws them (fullscreen); otherwise `/branch` browses them.
+ */
+export function EarlierHistoryMarker(props: { count: number; scrollable: boolean }): JSXNode {
 	const label = `${formatNumber(props.count)} earlier ${props.count === 1 ? "message" : "messages"} not shown`;
 	return (
 		<MessageDivider
-			label={`${label} · /branch to browse them`}
+			label={`${label} · ${props.scrollable ? "scroll up to load them" : "/branch to browse them"}`}
 			labelColor="muted"
 			ruleColor="dim"
 			ruleWidth={10}

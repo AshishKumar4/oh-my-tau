@@ -159,6 +159,8 @@ export class Transcript {
 	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
 	 */
 	onAction: ((act: string, value: string | undefined) => void) | undefined;
+	/** The fullscreen window neared the first block: history above it may be drawn now. */
+	onNearTop: (() => void) | undefined;
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();

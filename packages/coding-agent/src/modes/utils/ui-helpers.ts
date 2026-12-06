@@ -61,6 +61,7 @@ import {
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
 	cfgTerminalShowImages,
+	cfgTuiScreen,
 } from "../settings";
 import { buildSkillCommandPrompt, invokeSkillCommandFromText, isKnownSkillCommand } from "../skill-command";
 import type {
@@ -131,15 +132,17 @@ const TRANSCRIPT_RENDER_CHUNK_MS = 8;
  */
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 
+/** How many messages one fullscreen scroll to the top draws above the shown history. */
+const EARLIER_HISTORY_PAGE = 200;
+
 /**
- * Where the recent tail of `messages` starts: at most {@link RECENT_TRANSCRIPT_LIMIT}
- * messages, from its earliest user request or, when the latest turn alone is longer,
- * its earliest assistant message, so every tool result renders with its call. A
- * window holding only results (one parallel batch longer than the limit) starts at
- * the call that issued them.
+ * Where the recent tail of `messages` starts: at most `limit` messages, from its earliest
+ * user request or, when the latest turn alone is longer, its earliest assistant message,
+ * so every tool result renders with its call. A window holding only results (one parallel
+ * batch longer than the limit) starts at the call that issued them.
  */
-function recentTailStart(messages: readonly AgentMessage[]): number {
-	const floor = messages.length - RECENT_TRANSCRIPT_LIMIT;
+function recentTailStart(messages: readonly AgentMessage[], limit = RECENT_TRANSCRIPT_LIMIT): number {
+	const floor = messages.length - limit;
 	if (floor <= 0) return 0;
 	for (let index = floor; index < messages.length; index++) {
 		if (isUserRequestMessage(messages[index]!)) return index;
@@ -264,6 +267,13 @@ export class UiHelpers {
 	#replayGeneration = 0;
 	/** Requested replays that have not settled yet. */
 	#replaysInFlight = 0;
+	/**
+	 * History the last replay left above its tail, and the marker standing for it: fullscreen draws it a
+	 * page at a time as the window nears the top ({@link loadEarlierHistory}).
+	 */
+	#earlier: { messages: readonly AgentMessage[]; marker: TranscriptBlock } | undefined;
+	/** The marker the replay being built drew; it becomes {@link #earlier}'s when the replay commits. */
+	#replayedMarker: TranscriptBlock | undefined;
 	/** Set while {@link flushCompactionQueue} drains; a nested flush only asks it to drain again. */
 	#drainingCompactionQueue = false;
 	/** A flush requested during the drain, with its options. */
@@ -481,7 +491,7 @@ export class UiHelpers {
 			ctx.updateEditorBorderColor();
 		}
 		if (options.earlierMessages)
-			transcript.append(() => jsx(EarlierHistoryMarker, { count: options.earlierMessages ?? 0 }));
+			this.#replayedMarker = transcript.append(() => this.#earlierMarker(options.earlierMessages ?? 0));
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
@@ -1148,6 +1158,8 @@ export class UiHelpers {
 			});
 			this.#lastStatus = undefined;
 			committed = true;
+			const marker = this.#replayedMarker;
+			this.#earlier = omitted.length > 0 && marker ? { messages: omitted, marker } : undefined;
 			options.onCommit?.(context);
 		} finally {
 			if (!committed) {
@@ -1161,6 +1173,68 @@ export class UiHelpers {
 			if (committed) this.#chatRenderedBeforeReplay = true;
 			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
 		}
+	}
+
+	#earlierMarker(count: number): ReturnType<typeof jsx> {
+		return jsx(EarlierHistoryMarker, { count, scrollable: cfgTuiScreen.get(this.ctx.settings) === "fullscreen" });
+	}
+
+	/**
+	 * The fullscreen window neared the top: draw the newest page of the history the last replay left out
+	 * above the shown messages. Synchronous, so no live block lands among the page's.
+	 */
+	loadEarlierHistory(): void {
+		const earlier = this.#earlier;
+		const ctx = this.ctx;
+		const transcript = ctx.shell.transcript;
+		if (!earlier || transcript.staged) return;
+		const blocks = transcript.blocks();
+		// The page draws right below the marker; without it there is no place that keeps the order.
+		const markerAt = blocks.indexOf(earlier.marker);
+		if (markerAt === -1) return;
+		const start = recentTailStart(earlier.messages, EARLIER_HISTORY_PAGE);
+		const page = earlier.messages.slice(start);
+		// A page draws with replay state of its own: the live turn's pending calls and usage stay as they are.
+		const target: ReplayTarget = {
+			shell: ctx.shell,
+			pendingTools: new Map(),
+			get viewSession() {
+				return ctx.viewSession;
+			},
+			lastAssistantUsage: undefined,
+			servedModelTracker: new ServedModelTracker(),
+			statusLine: ctx.statusLine,
+			updateEditorBorderColor: () => ctx.updateEditorBorderColor(),
+			settings: ctx.settings,
+			get toolActivity() {
+				return ctx.toolActivity;
+			},
+			transcriptBlocks: ctx.transcriptBlocks,
+			present: (factory, options) => ctx.present(factory, options),
+			presentAssistant: (message, options) => ctx.presentAssistant(message, options),
+			presentMessage: (message, options) => ctx.presentMessage(message, options),
+			presentToolCall: (spec, options) => ctx.presentToolCall(spec, options),
+			presentFileChanges: (toolCallId, toolName, details, at) =>
+				ctx.presentFileChanges(toolCallId, toolName, details, at),
+			presentReadGroup: options => ctx.presentReadGroup(options),
+			presentExecRun: (run, options) => ctx.presentExecRun(run, options),
+		};
+		transcript.setInsertionPoint(blocks[markerAt + 1]);
+		try {
+			for (const _ of this.#renderSessionContextSteps({ messages: page, clipped: start > 0 }, {}, target, true));
+		} finally {
+			transcript.setInsertionPoint(undefined);
+		}
+		const remaining = earlier.messages.slice(0, start);
+		const pageStart = transcript.blocks()[markerAt + 1];
+		transcript.remove(earlier.marker);
+		this.#earlier =
+			remaining.length > 0 && pageStart
+				? {
+						messages: remaining,
+						marker: transcript.insertBefore(pageStart, () => this.#earlierMarker(remaining.length)),
+					}
+				: undefined;
 	}
 
 	clearEditor(): void {

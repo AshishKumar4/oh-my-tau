@@ -181,6 +181,12 @@ export interface TermBackendOptions {
 	readonly exitTranscript?: Accessor<boolean>;
 	/** Whether a transcript node starts a semantic prompt. */
 	readonly isPrompt?: (node: UiNode) => boolean;
+	/**
+	 * The fullscreen window is within two screens of the transcript's first row: the app may add
+	 * history above it. Runs after the frame, once per transcript layout. Added rows land above the
+	 * block the window shows, so a page drawn while scrolling up does not move the view.
+	 */
+	readonly onNearTranscriptTop?: () => void;
 }
 
 /** A history batch offered to the driver until it acknowledges the id. */
@@ -528,6 +534,8 @@ export class TermBackend {
 	#replay = false;
 	/** Fullscreen transcript window top; undefined while it follows the tail. */
 	#anchor: ScrollAnchor | undefined;
+	/** The transcript height {@link TermBackendOptions.onNearTranscriptTop} was last reported at. */
+	#reportedRows: number | undefined;
 	#search: TranscriptSearch | undefined;
 	/** The fullscreen transcript window the last frame drew; undefined when none is on screen. */
 	#window: SessionWindow | undefined;
@@ -1609,6 +1617,11 @@ export class TermBackend {
 			room && anchored && placed ? Math.min(maxTop, anchored.top + Math.min(placed.row, anchored.size - 1)) : maxTop;
 		const first = doc.at(offset);
 		const index = first?.index ?? main.length;
+		if (room > 0 && offset < room * 2 && doc.rows !== this.#reportedRows) {
+			this.#reportedRows = doc.rows;
+			const near = this.#options.onNearTranscriptTop;
+			if (near) queueMicrotask(near);
+		}
 		const skip = first ? offset - first.top : 0;
 		const below = offset < maxTop ? maxTop - offset + 1 : 0; // The indicator replaces the last content row.
 		this.#anchor =

@@ -43,6 +43,41 @@ describe("fullscreen screen mode", () => {
 		expect(term.screen().some(row => row.includes("lines below"))).toBe(false);
 	});
 
+	it("asks for history once the window nears the top, and keeps the view there as history lands", async () => {
+		const transcript = term.frame.shell.transcript;
+		let asked = 0;
+		transcript.onNearTop = () => {
+			asked++;
+			if (asked > 1) return;
+			transcript.setInsertionPoint(transcript.blocks()[0]);
+			for (let i = 0; i < 30; i++) transcript.append(() => <rows lines={[`early ${i}`]} />);
+			transcript.setInsertionPoint(undefined);
+		};
+		await term.settle();
+		expect(asked).toBe(0);
+		term.press("ctrl+home");
+		await term.waitFor(rows => rows.some(row => row.includes("line 0")));
+		await term.settle();
+		expect(asked).toBe(1);
+		// The history drawn above waits for a scroll up; the view stays on the block it showed.
+		expect(term.screen().some(row => row.includes("line 0"))).toBe(true);
+		expect(term.screen().some(row => row.includes("early 29"))).toBe(false);
+		term.press("pageup");
+		await term.waitFor(rows => rows.some(row => row.includes("early 29")));
+		term.press("ctrl+home");
+		await term.waitFor(rows => rows.some(row => row.includes("early 0")));
+		await term.settle();
+		// Near the top of the grown transcript, it asked for the next page once.
+		expect(asked).toBe(2);
+		term.press("ctrl+end");
+		await term.waitFor(rows => rows.some(row => row.includes("line 39")));
+		term.press("ctrl+home");
+		await term.waitFor(rows => rows.some(row => row.includes("early 0")));
+		await term.settle();
+		// Nothing was added since, so it does not ask again.
+		expect(asked).toBe(2);
+	});
+
 	it("finds older transcript text without editing or submitting the draft", async () => {
 		term.type("unsent");
 		term.feed("\x1b/");
