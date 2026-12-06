@@ -208,8 +208,12 @@ export function createSettingsAwareStreamFn(
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
 			anthropicCacheKeepalive:
 				streamOptions?.anthropicCacheKeepalive ?? cfgProvidersAnthropicCacheKeepalive.get(settings),
-			// An off switch, not a default: the agent loop always offers its queue.
-			liveSteering: cfgProvidersOpenaiLiveSteering.get(settings) ? streamOptions?.liveSteering : undefined,
+			// The agent loop always offers its queue. The setting opts in the Codex WebSocket's `response.steer`;
+			// an agent client (agy) takes it as a plain prompt, its only way into a running turn.
+			liveSteering:
+				model.api !== "openai-codex-responses" || cfgProvidersOpenaiLiveSteering.get(settings)
+					? streamOptions?.liveSteering
+					: undefined,
 			...(fallbacks !== undefined ? { fallbacks } : {}),
 			...(storeResponses !== undefined ? { storeResponses } : {}),
 			// A per-call worker never switches models: no fallback chain, including a
