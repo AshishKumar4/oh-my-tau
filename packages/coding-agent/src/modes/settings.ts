@@ -430,7 +430,7 @@ export const cfgTuiScreen = register({
 	prepaint: true,
 	type: "enum",
 	values: ["inline", "fullscreen"] as const,
-	default: "fullscreen",
+	default: "inline",
 	ui: {
 		tab: "appearance",
 		group: "Display",

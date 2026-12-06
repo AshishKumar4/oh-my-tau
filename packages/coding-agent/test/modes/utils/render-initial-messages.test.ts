@@ -160,7 +160,7 @@ describe("UiHelpers.renderInitialMessages", () => {
 				.join("\n");
 		expect(order(249)).toBe(-1);
 		expect(order(250)).toBeGreaterThan(-1);
-		expect(head()).toContain("250 earlier messages not shown · scroll up to load them");
+		expect(head()).toContain("250 earlier messages not shown");
 
 		harness.helpers.loadEarlierHistory();
 		expect(order(49)).toBe(-1);
