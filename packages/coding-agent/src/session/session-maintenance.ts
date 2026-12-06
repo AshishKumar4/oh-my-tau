@@ -5369,12 +5369,19 @@ export class SessionMaintenance {
 	 * context overflows the window, so a failed pass keeps the current model. `"preferred"`: it
 	 * only crosses the trigger, or overflows through history behind a native compaction
 	 * `candidate` cannot replay; a failed pass still switches and the target compacts it itself.
-	 * Antigravity CLI briefed by a handoff that would leave history out also needs the pass
-	 * ({@link #handoffKeepsHistory}): the summary then carries what the brief cannot.
+	 * Antigravity CLI briefed by a handoff that would leave messages out prefers the pass
+	 * ({@link #handoffKeepsHistory}), so a summary carries what the brief cannot. The brief is
+	 * lossy by design and agy reads the rest from `history://`, so a pass that cannot run (nothing
+	 * new since the last compaction) still switches.
 	 */
 	switchCompaction(candidate: Model): SwitchCompaction | undefined {
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
-		if (!this.#handoffKeepsHistory(model)) return "required";
+		const byWindow = this.#switchCompactionByWindow(model);
+		if (byWindow === undefined && !this.#handoffKeepsHistory(model)) return "preferred";
+		return byWindow;
+	}
+
+	#switchCompactionByWindow(model: Model): SwitchCompaction | undefined {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 		const settings = resolveModelCompactionSettings(this.#host.settings, model);

@@ -96,8 +96,11 @@ export const PROMPT_BUDGET_BYTES = 180_000;
  * first: switching onto agy compacts when {@link antigravityCliHandoffKeepsHistory} is false.
  */
 export const HANDOFF_BUDGET_BYTES = 48_000;
-/** One handed-off message may use at most this much text, so one long reply cannot crowd out the rest. */
-const HANDOFF_MESSAGE_BYTES = 8_000;
+/**
+ * One handed-off message may use at most this much text, so one long reply cannot crowd out the rest. A typical
+ * compaction summary fits whole.
+ */
+const HANDOFF_MESSAGE_BYTES = 16_000;
 
 /**
  * Brief a fresh agy conversation on the earlier one, then send the new input. The brief holds the earlier
@@ -198,15 +201,15 @@ function inProgressBytes(message: Message): number {
 }
 
 /**
- * Whether a fresh agy conversation would be briefed on all of `messages`: whole, with nothing left out or cut.
- * A live conversation to resume needs no brief.
+ * Whether a fresh agy conversation would be briefed on every message of `messages`, none left out. A message the
+ * brief cuts to {@link HANDOFF_MESSAGE_BYTES} still counts as kept: compacting cannot shorten it. A live
+ * conversation to resume needs no brief.
  */
 export function antigravityCliHandoffKeepsHistory(messages: readonly Message[]): boolean {
 	const plan = planTurn(messages, undefined);
 	if (plan.kind === "resume") return true;
 	try {
-		const { omitted, truncated } = handoffPrompt(plan.replay);
-		return omitted === 0 && truncated === 0;
+		return handoffPrompt(plan.replay).omitted === 0;
 	} catch {
 		return false;
 	}

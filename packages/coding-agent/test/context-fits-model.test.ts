@@ -392,9 +392,11 @@ describe("SessionMaintenance.switchCompaction", () => {
 		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("preferred");
 	});
 	// Contract: agy with no live conversation is briefed by a handoff of the context it reads. A
-	// handoff over its byte budget drops the oldest history and a message over its per-message cap is
-	// cut; either way the current model compacts first, so the summary carries what the brief cannot.
-	// A report of agy's own does not prove that conversation is still live.
+	// handoff over its byte budget drops the oldest messages, so the current model prefers to compact
+	// first and a summary carries what the brief cannot; a pass that cannot run still switches, since
+	// agy reads the rest from history://. A message over the per-message cap is cut, which compacting
+	// cannot shorten, so it asks for no pass. A report of agy's own does not prove that conversation
+	// is still live.
 	describe("a switch onto agy", () => {
 		const agy = getBundledModel("antigravity-cli", "gemini-4-neon");
 		if (!agy) throw new Error("Expected bundled antigravity-cli/gemini-4-neon");
@@ -410,20 +412,20 @@ describe("SessionMaintenance.switchCompaction", () => {
 		}
 		const live = (sessionManager: SessionManager) => sessionManager.buildSessionContext({ model: active }).messages;
 
-		it("compacts first when the handoff would leave history out, a report of its own or not", () => {
+		it("prefers to compact first when the handoff would leave messages out, a report of its own or not", () => {
 			const over = stored(40, 6_000);
-			expect(maintenance(live(over), { sessionManager: over }).switchCompaction(agy)).toBe("required");
+			expect(maintenance(live(over), { sessionManager: over }).switchCompaction(agy)).toBe("preferred");
 			expect(
 				maintenance(live(over), { sessionManager: over, readerReportTokens: 60_000 }).switchCompaction(agy),
-			).toBe("required");
+			).toBe("preferred");
 			// Control: a conversation the handoff holds whole needs no pass.
 			const fits = stored(6, 6_000);
 			expect(maintenance(live(fits), { sessionManager: fits }).switchCompaction(agy)).toBeUndefined();
 		});
 
-		it("compacts first when the handoff would cut one message, though the whole fits the budget", () => {
+		it("asks for no pass when the handoff only cuts one long message, which compacting cannot shorten", () => {
 			const cut = stored(1, 30_000);
-			expect(maintenance(live(cut), { sessionManager: cut }).switchCompaction(agy)).toBe("required");
+			expect(maintenance(live(cut), { sessionManager: cut }).switchCompaction(agy)).toBeUndefined();
 		});
 
 		it("judges the history behind another model's native compaction, which agy reads", () => {
@@ -439,8 +441,8 @@ describe("SessionMaintenance.switchCompaction", () => {
 					},
 				},
 			});
-			// GPT reads only the compaction; agy reads the 240 KB behind it.
-			expect(maintenance(live(sessionManager), { sessionManager }).switchCompaction(agy)).toBe("required");
+			// GPT reads only the compaction; agy reads the 240 KB behind it, which a pass may summarize.
+			expect(maintenance(live(sessionManager), { sessionManager }).switchCompaction(agy)).toBe("preferred");
 		});
 	});
 
