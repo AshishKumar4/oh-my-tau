@@ -16,20 +16,12 @@ import type { ToolCall, ToolResultMessage } from "../../types";
 import { type CursorExecResolvedCarrier, kCursorExecResolved } from "../../utils/block-symbols";
 
 /**
- * OMP tools agy covers with its own; agy gets these only as its native tools, never over MCP. OMP's `read`
- * stays on MCP: besides files it opens OMP's internal links (`history://`, `agent://`, `local://`, `skill://`),
- * which agy's file viewer cannot.
+ * OMP tools agy covers with its own; agy gets these only as its native tools, never over MCP. OMP's `read`, `write`
+ * and `grep` stay on MCP: they also open, message and search OMP's own links (`history://`, `agent://`,
+ * `local://`, `skill://`), which agy's file tools cannot, and OMP's prompts name them for that (a lane's message
+ * asks for its reply through `write agent://<name>`).
  */
-export const NATIVE_EQUIVALENTS: ReadonlySet<string> = new Set([
-	"write",
-	"edit",
-	"bash",
-	"grep",
-	"glob",
-	"find",
-	"fetch",
-	"web_search",
-]);
+export const NATIVE_EQUIVALENTS: ReadonlySet<string> = new Set(["edit", "bash", "glob", "find", "fetch", "web_search"]);
 
 /**
  * The OMP tools that admit each kind of native action. An action runs only when the session offers one of them,

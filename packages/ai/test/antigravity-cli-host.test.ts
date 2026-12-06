@@ -1400,6 +1400,8 @@ describe("agy as its own agent", () => {
 			...tools,
 			{ name: "bash", description: "Run", parameters: type({ command: "string" }) },
 			{ name: "read", description: "Read a file or an OMP link", parameters: type({ path: "string" }) },
+			{ name: "write", description: "Write a file or message an agent", parameters: type({ path: "string" }) },
+			{ name: "edit", description: "Edit a file", parameters: type({ path: "string" }) },
 		];
 		const run = step(state.host, [user("run the tests")], { tools: offered }, undefined, {
 			onToolResult: message => {
@@ -1407,8 +1409,9 @@ describe("agy as its own agent", () => {
 			},
 		});
 		const fake = await state.started.next();
-		// OMP's shell is agy's own run_command: it is not offered over MCP. OMP's read stays, for OMP's own links.
-		expect(fake.options.tools.map(tool => tool.name)).toEqual(["lsp", "read"]);
+		// OMP's shell and edit are agy's own tools: they are not offered over MCP. OMP's read and write stay, for
+		// OMP's own links and for messaging agents.
+		expect(fake.options.tools.map(tool => tool.name)).toEqual(["lsp", "read", "write"]);
 		const prompt = await fake.prompts.next();
 		fake.text("Running them.");
 		fake.native({
