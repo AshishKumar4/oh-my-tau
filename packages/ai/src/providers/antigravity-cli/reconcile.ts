@@ -309,6 +309,25 @@ export function inputBlocks(message: InputMessage): ContentBlock[] {
 	return contentBlocks(message.content);
 }
 
+/**
+ * How many of `input` agy already received, given the prompts it replayed past the recorded ones (`turns`, each
+ * the text of one prompt): a step an OMP exit cut short sent them. Undefined when the turns are not that input.
+ */
+export function receivedInput(input: readonly InputMessage[], turns: readonly string[]): number | undefined {
+	let taken = 0;
+	for (const turn of turns) {
+		let text = "";
+		while (text.length < turn.length) {
+			const message = input[taken];
+			if (!message) return undefined;
+			taken++;
+			for (const block of inputBlocks(message)) if (block.type === "text") text += block.text;
+		}
+		if (text !== turn) return undefined;
+	}
+	return taken;
+}
+
 /** Whether a transcript message can be sent directly as ACP user input. */
 export function isInputMessage(message: Message): message is InputMessage {
 	return message.role === "user" || message.role === "developer";

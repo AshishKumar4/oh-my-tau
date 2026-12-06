@@ -119,8 +119,8 @@ class FakeAgy implements AgyTransport {
 	cancelMode: "ack" | "hold" | "reject" = "ack";
 	autoSteer = true;
 	failLoad = false;
-	/** User turns a load replays from the saved conversation. */
-	replayedUserTurns = 0;
+	/** The prompts a load replays from the saved conversation, each split into two chunks as agy streams them. */
+	replayedPrompts: string[] = [];
 	configureGate: Promise<void> | undefined;
 	currentId = "";
 	#pending = new Set<FakePrompt>();
@@ -168,8 +168,9 @@ class FakeAgy implements AgyTransport {
 				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
-				for (let turn = 0; turn < this.replayedUserTurns; turn++) {
-					for (const text of ["replayed", " question"]) {
+				for (const prompt of this.replayedPrompts) {
+					const half = Math.ceil(prompt.length / 2);
+					for (const text of [prompt.slice(0, half), prompt.slice(half)]) {
 						this.options.onUpdate({
 							sessionId: this.currentId,
 							update: { sessionUpdate: "user_message_chunk", content: { type: "text", text } },
@@ -1536,7 +1537,7 @@ describe("agy as its own agent", () => {
 		const restarted = await fixture({
 			startTransport: async input => {
 				const agy = new FakeAgy(input);
-				agy.replayedUserTurns = 1;
+				agy.replayedPrompts = ["remember zebra"];
 				restarted.instances.push(agy);
 				restarted.started.push(agy);
 				return agy;
@@ -1560,7 +1561,7 @@ describe("agy as its own agent", () => {
 		const diverged = await fixture({
 			startTransport: async input => {
 				const other = new FakeAgy(input);
-				other.replayedUserTurns = 3;
+				other.replayedPrompts = ["remember zebra", "a turn this transcript never sent", "another"];
 				diverged.instances.push(other);
 				diverged.started.push(other);
 				return other;
@@ -1577,6 +1578,68 @@ describe("agy as its own agent", () => {
 		other.text("Zebra.");
 		handoff.response.resolve({ stopReason: "end_turn" });
 		await fresh.done;
+	});
+
+	it("resumes agy's saved conversation after an OMP exit cut a step short, sending only what agy lacks", async () => {
+		const first = await fixture();
+		const run = step(first.host, [user("remember zebra")]);
+		const fake = await first.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Noted.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const reply = run.writer.output;
+		const restartWith = async (replayed: string[]) => {
+			const state = await fixture({
+				startTransport: async input => {
+					const agy = new FakeAgy(input);
+					agy.replayedPrompts = replayed;
+					state.instances.push(agy);
+					state.started.push(agy);
+					return agy;
+				},
+			});
+			return state;
+		};
+
+		// The exit came after agy got "and its colour?" but before its reply reached the transcript.
+		const cut = await restartWith(["remember zebra", "and its colour?"]);
+		const resumed = step(cut.host, [user("remember zebra"), reply, user("and its colour?"), user("what was it?")]);
+		const agy = await cut.started.next();
+		const next = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(next.request.prompt).toEqual([{ type: "text", text: "what was it?" }]);
+		agy.text("Zebra, striped.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 3 });
+
+		// A step parked on an OMP tool: its result reaches agy as a late result in the resumed conversation.
+		const parkedRun = step(first.host, [user("remember zebra"), reply, user("read a.txt")]);
+		const parkedPrompt = await fake.prompts.next();
+		void fake.call("lsp", { path: "a.txt" });
+		await parkedRun.done;
+		const parked = parkedRun.writer.output;
+		expect(parked.stopReason).toBe("toolUse");
+		parkedPrompt.response.resolve({ stopReason: "end_turn" });
+		const late = await restartWith(["remember zebra", "read a.txt"]);
+		const lateRun = step(late.host, [
+			user("remember zebra"),
+			reply,
+			user("read a.txt"),
+			parked,
+			result(parked),
+			user("thanks"),
+		]);
+		const lateAgy = await late.started.next();
+		const latePrompt = await lateAgy.prompts.next();
+		expect(lateAgy.created).toEqual([]);
+		expect(textOf(latePrompt.request.prompt)).toContain("actual file body");
+		expect(latePrompt.request.prompt.at(-1)).toEqual({ type: "text", text: "thanks" });
+		lateAgy.text("Done.");
+		latePrompt.response.resolve({ stopReason: "end_turn" });
+		await lateRun.done;
 	});
 
 	it("resumes agy's saved conversation after a restart when the last answer was aborted in place", async () => {
@@ -1602,7 +1665,7 @@ describe("agy as its own agent", () => {
 		const restarted = await fixture({
 			startTransport: async input => {
 				const agy = new FakeAgy(input);
-				agy.replayedUserTurns = 1;
+				agy.replayedPrompts = ["watch the runs"];
 				restarted.instances.push(agy);
 				restarted.started.push(agy);
 				return agy;

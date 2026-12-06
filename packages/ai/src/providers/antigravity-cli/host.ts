@@ -38,6 +38,7 @@ import {
 import {
 	inputBlocks,
 	type Ledger,
+	receivedInput,
 	lateToolResultPrompt,
 	ledgerEntries,
 	planTurn,
@@ -239,7 +240,7 @@ export class AgyHost implements ProviderSessionState {
 	#replyOpen = false;
 	readonly #replyClosed = new Set<() => void>();
 	/** A load in progress, counting the user turns agy replays from the saved conversation. */
-	#loading: { replayedTurns: number; inUserTurn: boolean } | undefined;
+	#loading: { turns: string[]; inUserTurn: boolean } | undefined;
 	/** An in-place cancellation still settling; the next step waits for it. Never rejects. */
 	#cancelling: Promise<void> | undefined;
 	#contextTokens = 0;
@@ -378,7 +379,8 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
-				if (plan.toolResult && pending?.state === "detached") {
+				// A detached call, or one a previous OMP process left parked, gets its result as a late result.
+				if (plan.toolResult && (pending === undefined || pending.state === "detached")) {
 					this.#releasePending();
 					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
@@ -662,14 +664,14 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * Load a saved conversation and return how many user turns agy replayed from it. A reload of the attached
+	 * Load a saved conversation and return the prompts agy replayed from it, as text. A reload of the attached
 	 * conversation keeps its prompt count.
 	 */
-	async #loadConversation(id: string, cwd: string): Promise<number> {
+	async #loadConversation(id: string, cwd: string): Promise<string[]> {
 		const agy = this.#requireProcess();
 		const prompts = this.#conversation?.id === id ? this.#conversation.prompts : 0;
 		await this.#unloadConversation();
-		const loading = { replayedTurns: 0, inUserTurn: false };
+		const loading: { turns: string[]; inUserTurn: boolean } = { turns: [], inUserTurn: false };
 		this.#loading = loading;
 		try {
 			const step = this.#step;
@@ -690,47 +692,55 @@ export class AgyHost implements ProviderSessionState {
 			};
 			this.#callUsage = new CallUsageLog(this.#geminiDir, id);
 			this.#contextTokens = 0;
-			return loading.replayedTurns;
+			return loading.turns;
 		} finally {
 			if (this.#loading === loading) this.#loading = undefined;
 		}
 	}
 
 	/**
-	 * Resume the agy conversation that ran the transcript's last reply, when agy's saved copy holds exactly the
-	 * prompts that reply recorded and the transcript only adds new input after it. The reply must have ended its
-	 * turn: a call parked in the old process is gone. Anything else starts over with a handoff.
+	 * Resume the agy conversation that ran the transcript's last reply, in a new OMP process. agy's saved copy must
+	 * hold the prompts that reply recorded; prompts past them must be input the transcript added after it, which a
+	 * step cut short by the exit had sent, and only the rest goes to agy. A call the reply left parked gets its
+	 * result as a late result: the old process that held it is gone. Anything else starts over with a handoff.
 	 */
 	async #restore(messages: readonly Message[], cwd: string): Promise<TurnPlan | undefined> {
 		const index = messages.findLastIndex(message => message.role === "assistant");
 		const reply = messages[index];
-		if (reply?.role !== "assistant" || reply.stopReason === "toolUse") return undefined;
+		if (reply?.role !== "assistant") return undefined;
 		const payload = reply.providerPayload;
 		if (payload?.type !== "antigravityCli" || payload.prompts === undefined) return undefined;
-		const nativeToolCallIds = reply.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
+		const calls = reply.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
+		// A step that parked on an OMP tool ends with that call; every other call in a reply is agy's own.
+		const pendingToolCallId = reply.stopReason === "toolUse" ? calls.at(-1) : undefined;
 		const ledger: Ledger = {
 			entries: ledgerEntries(messages.slice(0, index + 1)),
-			nativeToolCallIds,
+			pendingToolCallId,
+			nativeToolCallIds: pendingToolCallId === undefined ? calls : calls.slice(0, -1),
 			steered: payload.steered,
 		};
 		const plan = planTurn(messages, ledger);
 		if (plan.kind !== "resume") return undefined;
-		let replayedTurns: number;
+		let turns: string[];
 		try {
-			replayedTurns = await this.#loadConversation(payload.conversationId, cwd);
+			turns = await this.#loadConversation(payload.conversationId, cwd);
 		} catch (error) {
 			logger.debug("Antigravity CLI could not resume its saved conversation", { error: String(error) });
 			return undefined;
 		}
 		const conversation = this.#conversation;
-		if (replayedTurns !== payload.prompts || conversation?.id !== payload.conversationId) {
+		const received =
+			conversation?.id === payload.conversationId && turns.length >= payload.prompts
+				? receivedInput(plan.input, turns.slice(payload.prompts))
+				: undefined;
+		if (!conversation || received === undefined) {
 			await this.#unloadConversation();
 			this.#conversation = undefined;
 			return undefined;
 		}
-		conversation.prompts = replayedTurns;
+		conversation.prompts = turns.length;
 		this.#ledger = ledger;
-		return plan;
+		return { ...plan, input: plan.input.slice(received) };
 	}
 
 	async #configure(model: Model, effort: string | undefined): Promise<void> {
@@ -990,8 +1000,13 @@ export class AgyHost implements ProviderSessionState {
 		const loading = this.#loading;
 		if (loading) {
 			// A load replays the saved conversation; each run of user chunks is one prompt it received.
-			const user = notification.update.sessionUpdate === "user_message_chunk";
-			if (user && !loading.inUserTurn) loading.replayedTurns++;
+			const update = notification.update;
+			const user = update.sessionUpdate === "user_message_chunk";
+			if (user && !loading.inUserTurn) loading.turns.push("");
+			if (user && update.content.type === "text") {
+				const last = loading.turns.length - 1;
+				loading.turns[last] = (loading.turns[last] ?? "") + update.content.text;
+			}
 			loading.inUserTurn = user;
 			return;
 		}
