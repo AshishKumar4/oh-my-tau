@@ -8,16 +8,7 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
-import {
-	APP_NAME,
-	getLogPath,
-	getLogsDir,
-	getReportsDir,
-	isEnoent,
-	localDay,
-	logger,
-	spillIdOfFileName,
-} from "@oh-my-pi/pi-utils";
+import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
@@ -445,19 +436,17 @@ interface SessionWalk {
  * discovery reads (`isSubSessionTranscriptName` with the default scope): an advisor transcript or a transcript
  * whose name holds `.bak` makes no spill root.
  * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
- * Compare names exactly: only a child named exactly `LOCAL_ROOT_DIR` (`local`) has the local role. No child
- * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive
- * volume, can share the folder with the session's `local://` root.
- * Only roots look for transcripts and descend into children.
- * Select regular legacy spills at roots and regular `<N>.log` spills in local directories,
- * including write leftovers for both. Never follow symlinked spill directories.
+ * No child named `LOCAL_ROOT_DIR` (`local`), in any case, is walked: the agent writes its own files into the
+ * `local://` root as well, so nothing proves a `<N>.log` there is a spill, and a session move can leave a spill
+ * behind while another file takes its name. A clone with that id, or a clone folder on a case-insensitive
+ * volume, shares the folder with the session's `local://` root.
+ * Select regular legacy spills (`<id>.<tool>.log`) at roots, including write leftovers. Never follow
+ * symlinked spill directories.
  */
 async function* sessionSpillDirs(
 	directory: string,
 	pruneBoundary: string,
 	walk: SessionWalk,
-	isSpillRoot: boolean,
-	isSpillLocal = false,
 ): AsyncGenerator<SpillDir> {
 	let entries: Dirent[];
 	try {
@@ -468,31 +457,24 @@ async function* sessionSpillDirs(
 	}
 
 	let transcriptStems: Set<string> | undefined;
-	if (isSpillRoot) {
-		for (const entry of entries) {
-			if (!entry.isFile() || !entry.name.endsWith(JSONL_SUFFIX)) continue;
-			if (isSubSessionTranscriptName(entry.name)) {
-				(transcriptStems ??= new Set()).add(entry.name.slice(0, -JSONL_SUFFIX.length));
-			}
-			const mtime = (await fs.stat(path.join(directory, entry.name)).catch(() => undefined))?.mtime;
-			if (mtime && mtime > walk.lastUsed) walk.lastUsed = mtime;
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.endsWith(JSONL_SUFFIX)) continue;
+		if (isSubSessionTranscriptName(entry.name)) {
+			(transcriptStems ??= new Set()).add(entry.name.slice(0, -JSONL_SUFFIX.length));
 		}
+		const mtime = (await fs.stat(path.join(directory, entry.name)).catch(() => undefined))?.mtime;
+		if (mtime && mtime > walk.lastUsed) walk.lastUsed = mtime;
 	}
 
 	let spills: string[] | undefined;
 	for (const entry of entries) {
-		if (isSpillRoot && entry.isDirectory()) {
+		if (entry.isDirectory()) {
 			const name = entry.name;
-			const isLocal = name === LOCAL_ROOT_DIR;
-			const isRoot = name.toLowerCase() !== LOCAL_ROOT_DIR && (transcriptStems?.has(name) ?? false);
-			if (isLocal || isRoot) {
-				yield* sessionSpillDirs(path.join(directory, name), pruneBoundary, walk, isRoot, isLocal);
+			if (name.toLowerCase() !== LOCAL_ROOT_DIR && transcriptStems?.has(name)) {
+				yield* sessionSpillDirs(path.join(directory, name), pruneBoundary, walk);
 			}
-		} else if (entry.isFile()) {
-			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
-			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
-				(spills ??= []).push(path.join(directory, entry.name));
-			}
+		} else if (entry.isFile() && LEGACY_SPILL_NAME.test(entry.name.replace(SPILL_LEFTOVER_SUFFIX, ""))) {
+			(spills ??= []).push(path.join(directory, entry.name));
 		}
 	}
 	if (spills) yield { directory, spills, pruneBoundary };
@@ -507,7 +489,7 @@ interface SpillGroup {
 /** Walk one session's folder whole: its spill directories, and its last use with every transcript in its spill roots. */
 async function walkSession(dir: ArtifactDir): Promise<SpillGroup> {
 	const walk: SessionWalk = { lastUsed: dir.lastUsed };
-	const spillDirs = await Array.fromAsync(sessionSpillDirs(dir.path, dir.path, walk, true));
+	const spillDirs = await Array.fromAsync(sessionSpillDirs(dir.path, dir.path, walk));
 	return { spillDirs, lastUsed: walk.lastUsed };
 }
 

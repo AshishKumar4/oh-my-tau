@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { clearArtifactCache } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
 import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -475,6 +476,15 @@ describe("SessionManager.moveTo", () => {
 		expect((await fsp.readdir(away)).sort()).toEqual(["Sub", "local"]);
 		expect(await fsp.readFile(spillPath(away, id), "utf8")).toBe("written while away");
 		expect(await fsp.readdir(path.join(away, "Sub"))).toEqual(["same.md"]);
+
+		// Once the session has gone stale, clearing the artifact cache leaves the home file that
+		// holds the spill's name: nothing proves it is a spill.
+		const stale = new Date(Date.now() - 60 * 86_400_000);
+		const transcript = session.getSessionFile();
+		if (!transcript) throw new Error("Expected a persisted session");
+		for (const target of [transcript, home]) await fsp.utimes(target, stale, stale);
+		await clearArtifactCache(path.dirname(path.dirname(home)), 30);
+		expect(await fsp.readFile(spillPath(home, id), "utf8")).toBe("written by a stale writer");
 	});
 
 	it("finishes the merge and keeps the session at the destination when one entry cannot move", async () => {

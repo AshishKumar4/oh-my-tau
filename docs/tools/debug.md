@@ -158,7 +158,7 @@ Side-channel artifacts outside the model tool result:
 - `protocols`: fires a test desktop notification (unless suppressed), then mounts `ProtocolProbeComponent` with a sample image
 - `open-artifacts`: open the current session artifact directory if it exists
 - `transcript`: delegates to `ctx.handleDebugTranscriptCommand()`
-- `clear-cache`: The confirmation shows the count and size of the saved tool outputs in the folders of sessions in the sessions folder, and the oldest last use among those sessions. If confirmed, `clearArtifactCache()` removes only saved tool outputs from sessions unused for 30 days and keeps transcripts and other session files. Neither reads `%TEMP%/omp-local`, so on Windows the saved tool outputs that a session with a long path keeps there stay.
+- `clear-cache`: The confirmation shows the count and size of the saved tool outputs in the folders of sessions in the sessions folder, and the oldest last use among those sessions. If confirmed, `clearArtifactCache()` removes only legacy saved tool outputs (`<id>.<tool>.log`) from sessions unused for 30 days and keeps transcripts, other session files and everything in a session's `local://` root, where the agent writes its own files too. Neither reads `%TEMP%/omp-local`, so on Windows the saved tool outputs that a session with a long path keeps there stay.
 
 ## Modes / Variants
 
@@ -274,7 +274,7 @@ GDB example for an OpenOCD remote target:
    - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
    - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
    - Log source reads daily log files from the logs dir.
-   - Artifact-cache cleanup removes saved tool outputs (and their staging files and replacement backups) from sessions unused for 30 days. It then removes only the folders it leaves empty. Transcripts and other session files stay.
+   - Artifact-cache cleanup removes legacy saved tool outputs (`<id>.<tool>.log`, with their staging files and replacement backups) from sessions unused for 30 days. It then removes only the folders it leaves empty. Transcripts, other session files and the `local://` root stay.
    - `resolveRawSseDebugBuffer()` reuses an explicit `rawSseDebugBuffer` property on the owner when present, otherwise caches a buffer under a private `Symbol("debug.rawSseBuffer")` key (silently skipped when the owner is non-extensible).
 - Network
    - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.

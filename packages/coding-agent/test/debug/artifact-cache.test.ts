@@ -13,15 +13,13 @@ async function age(target: string, days: number): Promise<void> {
 	await fs.utimes(target, when, when);
 }
 
-/** `<root>/<project>/<session>.jsonl` plus one 5-byte spill in `local/`, all backdated by `days`. */
+/** `<root>/<project>/<session>.jsonl` plus one 5-byte legacy spill (`0.bash.log`), all backdated by `days`. */
 async function session(root: string, project: string, name: string, days: number): Promise<string> {
 	const artifacts = path.join(root, project, name);
-	const local = path.join(artifacts, "local");
-	const spill = path.join(local, "1.log");
+	const spill = path.join(artifacts, "0.bash.log");
 	await Bun.write(`${artifacts}.jsonl`, "{}\n");
 	await Bun.write(spill, "hello");
 	await age(spill, days);
-	await age(local, days);
 	await age(`${artifacts}.jsonl`, days);
 	await age(artifacts, days);
 	return artifacts;
@@ -53,7 +51,7 @@ describe("artifact cache", () => {
 		await age(`${resumed}.jsonl`, 0);
 
 		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
-		expect(await exists(path.join(resumed, "local", "1.log"))).toBe(true);
+		expect(await exists(path.join(resumed, "0.bash.log"))).toBe(true);
 	});
 
 	it("reports spills, not transcripts, in the stats", async () => {
@@ -69,11 +67,12 @@ describe("artifact cache", () => {
 	});
 
 	/**
-	 * Clearing a stale session removes current and legacy tool-output spills, a staging file,
-	 * and a clone's spill. It prunes the emptied clone directories and keeps transcripts,
-	 * non-spill files, spill names outside spill roots, and symlinks.
+	 * Clearing a stale session removes legacy tool-output spills, a staging file, and a clone's
+	 * spill. It prunes the emptied clone directory and keeps transcripts, non-spill files, spill
+	 * names outside spill roots, symlinks, and everything in a `local://` root: the agent writes
+	 * its own files there too, so a `<N>.log` there may be one of them.
 	 */
-	it("removes only current and legacy tool-output spills from a stale session", async () => {
+	it("removes only legacy tool-output spills from a stale session, nothing at a local:// root", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const project = path.join(root, "-project");
 		const stale = path.join(project, "stale");
@@ -85,12 +84,14 @@ describe("artifact cache", () => {
 		const cloneLocal = path.join(clone, "local");
 		const symlink = path.join(local, "4.log");
 		const spills = Object.entries({
-			"local/1.log": "Current tool output",
 			"2.bash.log": "Legacy tool output",
-			"local/1.log.tmp-0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c": "Staged tool output",
-			"Clone/local/3.log": "Cloned session tool output",
+			"5.read.log.tmp-0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c": "Staged tool output",
+			"Clone/3.bash.log": "Cloned session tool output",
 		});
 		const keptFiles = Object.entries({
+			"local/1.log": "Current tool output or an agent file",
+			"local/1.log.tmp-0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c": "Staged local write",
+			"Clone/local/3.log": "Cloned session local file",
 			"Explore.jsonl": '{"id":"Explore"}\n',
 			"Explore/Explore.Helper.jsonl": '{"id":"Explore.Helper"}\n',
 			"Explore/Explore.Helper.md": "Nested subagent output\n",
@@ -138,11 +139,10 @@ describe("artifact cache", () => {
 		for (const [name] of spills) {
 			expect(await exists(path.join(stale, name)), name).toBe(false);
 		}
-		expect(await exists(cloneLocal)).toBe(false);
-		expect(await exists(clone)).toBe(false);
+		expect(await exists(cloneLocal)).toBe(true);
 		expect(await exists(local)).toBe(true);
 		expect(await exists(stale)).toBe(true);
-		expect(result).toEqual({ removed: 4 });
+		expect(result).toEqual({ removed: 3 });
 	});
 
 	it("counts only spills and agrees with the clear", async () => {
@@ -150,13 +150,14 @@ describe("artifact cache", () => {
 		const project = path.join(root, "-project");
 		const now = Math.floor(Date.now() / 1000) * 1000;
 		const fixtures: { name: string; days: number; spills: Record<string, string> }[] = [
-			{ name: "stale", days: 60, spills: { "local/1.log": "a", "local/2.log": "bb", "3.bash.log": "ccc" } },
-			{ name: "fresh", days: 1, spills: { "local/1.log": "dddd" } },
+			{ name: "stale", days: 60, spills: { "1.read.log": "a", "2.bash.log": "bb", "3.bash.log": "ccc" } },
+			{ name: "fresh", days: 1, spills: { "1.bash.log": "dddd" } },
 			{ name: "older", days: 90, spills: {} },
 		];
 		const keptFiles = {
 			"draft.txt": "Unsent prompt",
 			"local/notes.log": "Session notes\n",
+			"local/4.log": "Agent-written file\n",
 		};
 		for (const { name, days, spills } of fixtures) {
 			const dir = path.join(project, name);
@@ -195,13 +196,11 @@ describe("artifact cache", () => {
 		const project = path.join(root, "-project");
 		const stale = path.join(project, "stale");
 		const transcript = `${stale}.jsonl`;
-		const local = path.join(stale, "local");
-		const backup = path.join(local, "1.log.4242.0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c.bak");
+		const backup = path.join(stale, "1.bash.log.4242.0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c.bak");
 		const draft = path.join(stale, "draft.txt");
 		const linked = path.join(stale, "Linked");
 		const linkedTranscript = `${linked}.jsonl`;
-		const outsideLocal = path.join(outside, "local");
-		const outsideSpill = path.join(outsideLocal, "5.log");
+		const outsideSpill = path.join(outside, "5.bash.log");
 		const outsideContent = "Tool output outside the sessions root";
 
 		await Bun.write(transcript, '{"id":"stale"}\n');
@@ -211,10 +210,10 @@ describe("artifact cache", () => {
 		await Bun.write(outsideSpill, outsideContent);
 		await fs.symlink(outside, linked, "dir");
 
-		for (const target of [backup, draft, linkedTranscript, local, transcript, stale, project, root]) {
+		for (const target of [backup, draft, linkedTranscript, transcript, stale, project, root]) {
 			await age(target, 60);
 		}
-		for (const target of [outsideSpill, outsideLocal, outside]) {
+		for (const target of [outsideSpill, outside]) {
 			await age(target, 60);
 		}
 
@@ -233,7 +232,7 @@ describe("artifact cache", () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const stale = path.join(root, "-project", "stale");
 		const transcript = `${stale}.jsonl`;
-		const spill = path.join(stale, "local", "1.log");
+		const spill = path.join(stale, "1.bash.log");
 
 		await Bun.write(transcript, "{}\n");
 		await Bun.write(spill, "hello");
