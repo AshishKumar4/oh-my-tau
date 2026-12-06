@@ -306,10 +306,16 @@ export const streamDevin = createLazyProviderStream(
 	mod => mod.streamDevin,
 );
 
-/** Stream the Antigravity CLI (`agy acp`) through the shared watchdog. */
+/**
+ * Stream the Antigravity CLI (`agy acp`). One request is a whole agy turn: agy runs its own tools, moves long
+ * commands to background tasks and sets `schedule` timers, and stays silent while it waits on them, for as long
+ * as they run. The shared watchdog would end such a turn as stalled and kill agy's tasks with it; the host owns
+ * the turn's lifetime instead (a dead agy process ends it, and the user's abort cancels it).
+ */
 export const streamAntigravityCli = createLazyProviderStream(
 	() => import("./antigravity-cli"),
 	mod => mod.streamAntigravityCli,
+	PROVIDER_HANDLED_STREAM_TIMEOUTS,
 );
 
 /** Stream Apple's on-device Foundation Model through the shared watchdog. */

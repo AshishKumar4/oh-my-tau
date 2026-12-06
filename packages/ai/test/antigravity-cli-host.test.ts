@@ -19,7 +19,16 @@ import {
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
-import type { AssistantMessage, Context, Message, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	Context,
+	LiveSteerClaim,
+	LiveSteering,
+	Message,
+	Tool,
+	ToolResultMessage,
+	UserMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -200,6 +209,13 @@ class FakeAgy implements AgyTransport {
 		this.options.onUpdate({
 			sessionId: this.currentId,
 			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+		});
+	}
+	/** agy ends one model reply. */
+	usage(used = 1_000): void {
+		this.options.onUpdate({
+			sessionId: this.currentId,
+			update: { sessionUpdate: "usage_update", used, size: 1_000_000 },
 		});
 	}
 	thought(text: string): void {
@@ -1541,5 +1557,86 @@ describe("agy as its own agent", () => {
 		other.text("Zebra.");
 		handoff.response.resolve({ stopReason: "end_turn" });
 		await fresh.done;
+	});
+});
+
+// Contract: agy (1.5.0 on) reads a prompt sent during its turn as a steer and settles the prompt it replaces. A
+// turn can last hours while agy waits on its own background tasks and timers, so the user's queued input goes to
+// agy between two model replies instead of waiting for the turn to end.
+describe("steering a running agy turn", () => {
+	class Steering implements LiveSteering {
+		readonly #queued: UserMessage[] = [];
+		readonly #wakers = new Set<() => void>();
+		readonly settled: string[] = [];
+		queue(text: string): void {
+			this.#queued.push({ role: "user", content: text, timestamp: 0 });
+			for (const wake of this.#wakers) wake();
+		}
+		wait(signal: AbortSignal): Promise<void> {
+			if (this.#queued.length > 0 || signal.aborted) return Promise.resolve();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			const wake = () => {
+				this.#wakers.delete(wake);
+				resolve();
+			};
+			this.#wakers.add(wake);
+			signal.addEventListener("abort", wake, { once: true });
+			return promise;
+		}
+		async claim(): Promise<LiveSteerClaim | undefined> {
+			if (this.#queued.length === 0) return undefined;
+			const messages = this.#queued.splice(0);
+			return {
+				messages,
+				accept: () => this.settled.push("accepted"),
+				reject: () => this.settled.push("rejected"),
+			};
+		}
+	}
+
+	it("sends queued input once the reply in flight ends, and the turn continues to its end", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		const run = step(state.host, [user("watch the runs")], {}, undefined, { liveSteering: steering });
+		const fake = await state.started.next();
+		const first = await fake.prompts.next();
+		fake.text("Checking the runs. ");
+		steering.queue("stop and tell me the status");
+		await Bun.sleep(5);
+		// The reply is still streaming: the steer waits for it to end.
+		expect(fake.promptHistory).toHaveLength(1);
+		fake.usage();
+		const steer = await fake.prompts.next();
+		expect(steer.request.prompt).toEqual([{ type: "text", text: "stop and tell me the status" }]);
+		expect(steering.settled).toEqual(["accepted"]);
+		// agy settles the prompt the steer replaced; the turn goes on under the steer.
+		first.response.resolve({ stopReason: "end_turn" });
+		await Bun.sleep(5);
+		expect(run.writer.done).toBe(false);
+		fake.text("Status: both runs are healthy.");
+		fake.usage();
+		steer.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(run.writer.output.content).toEqual([
+			{ type: "text", text: "Checking the runs. Status: both runs are healthy." },
+		]);
+		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
+		expect(fake.created).toHaveLength(1);
+	});
+
+	it("leaves input for the next request when the step ends before agy can take it", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		const run = step(state.host, [user("hello")], {}, undefined, { liveSteering: steering });
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Hi.");
+		steering.queue("one more thing");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		await Bun.sleep(5);
+		expect(fake.promptHistory).toHaveLength(1);
+		// Never claimed (still queued for the agent loop) or explicitly refused: never lost.
+		expect(steering.settled).not.toContain("accepted");
 	});
 });

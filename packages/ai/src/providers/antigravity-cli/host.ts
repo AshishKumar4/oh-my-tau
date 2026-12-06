@@ -19,7 +19,7 @@ import {
 import { ProviderDisabledError } from "../../error/auth";
 import { ProviderHttpError } from "../../error/classes";
 import { isProviderDisabled, onDisabledProvidersChange } from "../../registry/oauth";
-import type { Context, Message, Model, ProviderSessionState, Tool, ToolResultMessage } from "../../types";
+import type { Context, LiveSteering, Message, Model, ProviderSessionState, Tool, ToolResultMessage } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import { agyLaunchEnv, resolveAgyBinary } from "./binary";
@@ -81,6 +81,11 @@ export interface AgyStepOptions {
 	 * agent places the results after that message. Without it the native calls stay unpaired.
 	 */
 	onToolResult?: (result: ToolResultMessage) => unknown;
+	/**
+	 * The user's input queued while this step runs. agy (1.5.0 on) reads a prompt sent during its turn as a
+	 * steer, so it reaches agy between two model replies instead of waiting for a turn that may last hours.
+	 */
+	liveSteering?: LiveSteering;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -203,6 +208,12 @@ export class AgyHost implements ProviderSessionState {
 	#step: ActiveStep | undefined;
 	#turn: Turn | undefined;
 	readonly #turns = new Set<Turn>();
+	/**
+	 * Between a prompt and the `usage_update` that ends each of agy's model replies. A steer waits for the reply
+	 * to close, so agy reads it at its next model call rather than in the middle of one.
+	 */
+	#replyOpen = false;
+	readonly #replyClosed = new Set<() => void>();
 	/** A load in progress, counting the user turns agy replays from the saved conversation. */
 	#loading: { replayedTurns: number; inUserTurn: boolean } | undefined;
 	/** An in-place cancellation still settling; the next step waits for it. Never rejects. */
@@ -264,6 +275,7 @@ export class AgyHost implements ProviderSessionState {
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
 		this.#step = step;
+		const stopSteering = new AbortController();
 		const onAbort = () => {
 			step.aborted = true;
 			this.#interrupt(step);
@@ -373,14 +385,75 @@ export class AgyHost implements ProviderSessionState {
 				}
 				this.#prompt(blocks);
 			}
+			if (options.liveSteering) void this.#steer(step, options.liveSteering, stopSteering.signal);
 			await step.done.promise;
 		} catch (error) {
 			if (!step.cancelledInPlace) this.#fail(error);
 			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
+			stopSteering.abort();
 			options.signal?.removeEventListener("abort", onAbort);
 			if (this.#step === step) this.#step = undefined;
 		}
+	}
+
+	/**
+	 * Deliver the user's queued input into agy's running turn: wait for the reply in flight to close, then send
+	 * the input as a new prompt, which agy reads as a steer and answers by settling the prompt it replaces. The
+	 * input is accepted once sent: agy holds it from then on. A step parked on an OMP tool call, or one that is
+	 * ending, refuses it, and the agent loop sends it with the next request.
+	 */
+	async #steer(step: ActiveStep, source: LiveSteering, signal: AbortSignal): Promise<void> {
+		try {
+			while (!signal.aborted) {
+				await source.wait(signal);
+				while (this.#replyOpen && !signal.aborted) await this.#nextReplyClose(signal);
+				if (signal.aborted) return;
+				const claim = await source.claim(signal);
+				if (!claim) {
+					await Bun.sleep(STEER_CLAIM_BACKOFF_MS);
+					continue;
+				}
+				const turn = this.#turn;
+				const blocks = claim.messages.flatMap(inputBlocks);
+				const deliverable =
+					!signal.aborted &&
+					blocks.length > 0 &&
+					this.#step === step &&
+					!step.aborted &&
+					!step.writer.done &&
+					turn !== undefined &&
+					!turn.cancelling &&
+					this.#pending === undefined;
+				if (!deliverable) {
+					claim.reject();
+					return;
+				}
+				this.#releaseHeld(step.writer);
+				this.#prompt(blocks);
+				claim.accept();
+				logger.debug("Antigravity CLI steered its running turn", { messages: claim.messages.length });
+			}
+		} catch (error) {
+			if (!signal.aborted) logger.warn("Antigravity CLI steering stopped", { error: String(error) });
+		}
+	}
+
+	#nextReplyClose(signal: AbortSignal): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const done = () => {
+			this.#replyClosed.delete(done);
+			signal.removeEventListener("abort", done);
+			resolve();
+		};
+		this.#replyClosed.add(done);
+		signal.addEventListener("abort", done, { once: true });
+		return promise;
+	}
+
+	#closeReply(): void {
+		this.#replyOpen = false;
+		for (const done of this.#replyClosed) done();
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
@@ -641,6 +714,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#held = undefined;
 		this.#turn?.stopWatching?.();
 		this.#turn = turn;
+		this.#replyOpen = true;
 		this.#turns.add(turn);
 		turn.stopWatching = this.#callUsage?.watchErrors(message => {
 			if (this.#turn !== turn || turn.cancelling) return;
@@ -855,6 +929,9 @@ export class AgyHost implements ProviderSessionState {
 		if (!this.#turn || notification.sessionId !== this.#conversation?.id || this.#turn.cancelling) return;
 		const update = notification.update;
 		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
+		if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
+			this.#replyOpen = true;
+		}
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 			case "agent_thought_chunk": {
@@ -868,6 +945,7 @@ export class AgyHost implements ProviderSessionState {
 			}
 			case "usage_update":
 				this.#contextTokens = update.used;
+				this.#closeReply();
 				return;
 			case "tool_call": {
 				const name = MCP_TOOL_TITLE.exec(update.title)?.[1];
@@ -965,6 +1043,7 @@ export class AgyHost implements ProviderSessionState {
 	#turnEnded(turn: Turn, response: PromptResponse): void {
 		if (this.#turn !== turn || turn.cancelling) return;
 		this.#turn = undefined;
+		this.#closeReply();
 		const step = this.#step;
 		if (!step || step.writer.done || this.#pending) {
 			this.#fail(new Error("Antigravity CLI ended a turn while its tool was still parked"));
@@ -1005,6 +1084,7 @@ export class AgyHost implements ProviderSessionState {
 
 	#fail(error: unknown): void {
 		this.#ledger = undefined;
+		this.#closeReply();
 		const step = this.#step;
 		if (step) {
 			this.#settleNative(step);
@@ -1017,6 +1097,8 @@ export class AgyHost implements ProviderSessionState {
 }
 
 const PROVIDER = "antigravity-cli";
+/** Back-off when the steering source woke but had nothing deliverable yet (input still being prepared). */
+const STEER_CLAIM_BACKOFF_MS = 25;
 
 function nativeIds(step: ActiveStep): string[] {
 	return [...step.native.values()].map(native => native.call.id);
