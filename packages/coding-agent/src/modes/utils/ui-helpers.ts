@@ -485,7 +485,15 @@ export class UiHelpers {
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const toolStarts = toolExecutionStartTimes(ctx.viewSession.sessionManager.getEntries());
+		// A compaction summary leads the messages it kept, so the earliest shown message is found by time, not place.
+		let firstShown = Number.POSITIVE_INFINITY;
+		for (const message of sessionContext.messages) {
+			if (typeof message.timestamp === "number") firstShown = Math.min(firstShown, message.timestamp);
+		}
+		const toolStarts = toolExecutionStartTimes(
+			ctx.viewSession.sessionManager.getEntries(),
+			Number.isFinite(firstShown) ? firstShown : undefined,
+		);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();

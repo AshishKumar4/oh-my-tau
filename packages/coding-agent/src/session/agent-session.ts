@@ -429,6 +429,7 @@ import {
 	isSuccessfulCheckpointEntry,
 	semanticToolResult,
 } from "./checkpoint-entries";
+import { isColdEntry } from "./cold-history";
 import type { ClientBridge } from "./client-bridge";
 import {
 	type ClaudeResetAction,
@@ -9557,6 +9558,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let messageCount = 0;
 		for (const entry of this.sessionManager.getBranch()) {
 			if (entry.type === "message") messageCount++;
+			// Cold history holds no checkpoint state (see holdsCheckpointState); reading it would only warm it.
+			if (isColdEntry(entry)) continue;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
 				pending = {

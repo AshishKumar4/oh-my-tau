@@ -531,12 +531,16 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
 /**
  * When each tool call among `entries` began running (wall-clock ms), by call id, from its
  * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
+ * Markers recorded before `since` (ms) are not read: a rebuild shows no call that ran before its
+ * first message, and the history before it may be long.
  */
-export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
+export function toolExecutionStartTimes(entries: readonly SessionEntry[], since?: number): Map<string, number> {
 	const starts = new Map<string, number>();
-	for (const entry of entries) {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (since !== undefined && Date.parse(entry.timestamp) < since) break;
 		const start = readToolExecutionStart(entry);
-		if (!start) continue;
+		if (!start || starts.has(start.toolCallId)) continue;
 		const at = Date.parse(start.startedAt);
 		if (Number.isFinite(at)) starts.set(start.toolCallId, at);
 	}
@@ -619,7 +623,10 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 /** Finds tool calls left pending at the end of a session branch. */
 export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
 	const pending = new Map<string, PendingToolCallRecord>();
-	for (const entry of entries) {
+	// Each assistant message replaces the pending set, so the branch's last one and what follows decide it;
+	// starting there leaves the rest of the history unread.
+	const lastAssistant = entries.findLastIndex(entry => entry.type === "message" && entry.message.role === "assistant");
+	for (const entry of entries.slice(Math.max(lastAssistant, 0))) {
 		if (entry.type === "message") {
 			applyMessageEntry(pending, entry.message);
 			continue;

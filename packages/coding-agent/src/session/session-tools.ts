@@ -422,6 +422,34 @@ function replyHasProviderOutput(message: AgentMessage): boolean {
 	return message.role === "assistant" && message.content.some(block => block.type !== "text" || block.text.length > 0);
 }
 
+interface DigestScan {
+	branch: readonly SessionEntry[];
+	scanned: number;
+	latest: string | undefined;
+	replied: string | undefined;
+}
+
+/**
+ * The digest scan of a whole branch, read from its end: the latest digest record, and the one in force at the
+ * newest reply with provider output. Reading forward would open every reply of a long history.
+ */
+function seedDigestScan(branch: readonly SessionEntry[]): DigestScan {
+	const digestBefore = (end: number): string | undefined => {
+		for (let index = end - 1; index >= 0; index--) {
+			const digest = promptDigestOfEntry(branch[index]!);
+			if (digest !== null) return digest;
+		}
+		return undefined;
+	};
+	const reply = branch.findLastIndex(entry => entry.type === "message" && replyHasProviderOutput(entry.message));
+	return {
+		branch,
+		scanned: branch.length,
+		latest: digestBefore(branch.length),
+		replied: reply === -1 ? undefined : digestBefore(reply),
+	};
+}
+
 /** Tool names added/removed by one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message. */
 interface ToolRosterNoticeDetails {
 	added: string[];
@@ -577,9 +605,7 @@ export class SessionTools {
 	 * follows. The digest and its reply are separate appends, so a crash can
 	 * leave only a trailing digest durable.
 	 */
-	#digestScan:
-		| { branch: readonly SessionEntry[]; scanned: number; latest: string | undefined; replied: string | undefined }
-		| undefined;
+	#digestScan: DigestScan | undefined;
 	/** {@link currentPromptDigest} for the base prompt array it hashed. */
 	#currentPromptDigest: { base: readonly string[]; digest: string } | undefined;
 	/**
@@ -2356,7 +2382,7 @@ export class SessionTools {
 		const branch = this.#host.sessionManager.getBranchView();
 		let scan = this.#digestScan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, latest: undefined, replied: undefined };
+			scan = seedDigestScan(branch);
 			this.#digestScan = scan;
 		}
 		for (let index = scan.scanned; index < branch.length; index++) {

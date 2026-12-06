@@ -79,6 +79,14 @@ export function isSuccessfulCheckpointEntry(
 	return semanticToolResult(entry.message.toolName, entry.message)?.toolName === "checkpoint";
 }
 
+/**
+ * Whether `entry` carries checkpoint or rewind state. Session history never leaves such an entry cold, so a scan
+ * for that state passes over cold history without reading it back.
+ */
+export function holdsCheckpointState(entry: SessionEntry): boolean {
+	return isSuccessfulCheckpointEntry(entry) || completedRewindFromEntry(entry) !== undefined;
+}
+
 /** Returns the checkpoint start timestamp represented by an entry. */
 export function checkpointStartedAtFromEntry(entry: SessionEntry): string | undefined {
 	if (!isSuccessfulCheckpointEntry(entry)) return undefined;

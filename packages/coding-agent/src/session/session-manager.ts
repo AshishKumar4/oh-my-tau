@@ -39,6 +39,8 @@ import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundle
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import { holdsCheckpointState } from "./checkpoint-entries";
+import { ColdHistory, materializeEntry } from "./cold-history";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
@@ -1262,7 +1264,15 @@ export class SessionManager {
 	 * it held, and the last of them. A title change whose append waited behind
 	 * that rewrite skips the append when the body already holds its entry.
 	 */
-	#landedRewrite: { sessionFile: string; entryCount: number; lastEntry: SessionEntry | undefined } | undefined;
+	#landedRewrite:
+		| { sessionFile: string; entryCount: number; lastEntry: SessionEntry | undefined; revision: number }
+		| undefined;
+	/**
+	 * Reads the payloads of history the model no longer sees back from the session file. Set only while a file
+	 * this manager published or loaded holds exactly its entries as of {@link #coldRevision}.
+	 */
+	#cold: ColdHistory | undefined;
+	#coldRevision = 0;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
@@ -1829,8 +1839,45 @@ export class SessionManager {
 	}
 
 	#lineFor(entry: FileEntry): string {
-		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
+		// A full rewrite reads cold payloads into a copy, so serializing history never warms it.
+		const persisted = entry.type === "session" ? entry : materializeEntry(entry);
+		return `${stringifyJson(prepareEntryForPersistence(persisted, this.#blobs)) ?? "null"}\n`;
 	}
+
+	/**
+	 * `sessionFile` now holds exactly the entries as of `revision`: read cold history from it from here on. Only a
+	 * file-backed store publishes a file whose bytes stay put behind an open descriptor.
+	 */
+	#adoptPublishedFile(sessionFile: string, revision: number): void {
+		if (!(this.#storage instanceof FileSessionStorage) || this.#released) return;
+		if (this.#cold) this.#cold.reattach(sessionFile);
+		else this.#cold = new ColdHistory(sessionFile, this.#blobs);
+		this.#coldRevision = revision;
+		this.#coolHistory();
+	}
+
+	/**
+	 * Leave the payloads of history the model no longer reads on disk: everything before the active branch's
+	 * latest compaction (from its first kept entry on, the branch stays in memory) and every other branch.
+	 * Checkpoint and rewind entries stay warm: session setup scans the whole branch for them. Skipped while memory
+	 * may hold edits the file lacks.
+	 */
+	#coolHistory(): void {
+		const cold = this.#cold;
+		if (!cold || this.#released || this.#rewriteRequired || this.#coldRevision !== this.#bodyRevision) return;
+		const branch = this.#index.branchView();
+		let start = 0;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type !== "compaction") continue;
+			const kept = branch.findLastIndex((candidate, at) => at < index && candidate.id === entry.firstKeptEntryId);
+			start = kept === -1 ? index : kept;
+			break;
+		}
+		const hot = new Set(branch.slice(start));
+		cold.cool(this.#entries, entry => hot.has(entry) || holdsCheckpointState(entry));
+	}
+
 	#recordDurableAppend(line: string): void {
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
 	}
@@ -2021,6 +2068,7 @@ export class SessionManager {
 				this.#materializeBreadcrumb();
 				this.#rewriteRequired = false;
 				this.#hasTitleSlot = true;
+				this.#adoptPublishedFile(targetPath, body.stamp.revision);
 			} else {
 				// Destination body is current on disk; in-memory still needs a
 				// header-cwd rewrite after repoint, but entries are durable.
@@ -2055,6 +2103,10 @@ export class SessionManager {
 					this.#materializeBreadcrumb();
 					this.#rewriteRequired = false;
 					this.#hasTitleSlot = true;
+					const landed = this.#landedRewrite;
+					if (landed && landed.sessionFile === this.#sessionFile) {
+						this.#adoptPublishedFile(landed.sessionFile, landed.revision);
+					}
 				}
 			},
 			{ epoch: startEpoch },
@@ -2127,7 +2179,12 @@ export class SessionManager {
 					return false;
 				}
 				this.#recordFullRewrite(body.bytes);
-				this.#landedRewrite = { sessionFile, entryCount: body.stamp.entryCount, lastEntry: body.stamp.lastEntry };
+				this.#landedRewrite = {
+					sessionFile,
+					entryCount: body.stamp.entryCount,
+					lastEntry: body.stamp.lastEntry,
+					revision: body.stamp.revision,
+				};
 				if (this.#unsavedWaitingEntry === waitingInBody) this.#unsavedWaitingEntry = undefined;
 				if (this.#atomicRewriteDirty && this.#appendEntriesRecordedSince(sessionFile, body.stamp)) {
 					this.#atomicRewriteDirty = false;
@@ -2419,6 +2476,7 @@ export class SessionManager {
 		forcedSessionFile?: string,
 		origin?: SessionBranchOrigin,
 	): string | undefined {
+		this.#cold = undefined;
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -2782,6 +2840,7 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
+		this.#cold = undefined;
 		// A switch gives up the previous file. Opening claims nothing: the first
 		// write does, so inspecting a session never counts as owning it.
 		this.#sessionClaim?.release?.();
@@ -2862,6 +2921,8 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+		// A load that changed what it read leaves cold history for the rewrite that saves the change.
+		if (!this.#rewriteRequired) this.#adoptPublishedFile(resolvedSessionFile, this.#bodyRevision);
 	}
 
 	/**
@@ -3262,7 +3323,8 @@ export class SessionManager {
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
-		manager.#entries = structuredClone(this.#entries);
+		// Copies read cold history from disk; cloning the live entries would warm all of it.
+		manager.#entries = structuredClone(this.#entries.map(materializeEntry));
 		manager.#index.rebuild(manager.#entries);
 		manager.#forceFileCreation = true;
 		await manager.#rewriteAtomically();
@@ -3549,6 +3611,7 @@ export class SessionManager {
 		this.#index.clear();
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
+		this.#cold = undefined;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 	}
@@ -4277,6 +4340,7 @@ export class SessionManager {
 			preserveData: options.preserveData,
 		};
 		this.#recordEntry(entry);
+		this.#coolHistory();
 		return entry.id;
 	}
 
@@ -4620,12 +4684,14 @@ export class SessionManager {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
+		this.#coolHistory();
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(null);
+		this.#coolHistory();
 	}
 
 	/**

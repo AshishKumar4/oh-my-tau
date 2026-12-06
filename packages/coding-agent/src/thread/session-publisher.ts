@@ -57,6 +57,7 @@ import type { Skill } from "../extensibility/skills";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema } from "../session/agent-session-handle";
+import { materializeEntry } from "../session/cold-history";
 import {
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
@@ -449,10 +450,11 @@ export class SessionPublisher {
 		if (extends_) {
 			const added = current.slice(published.length);
 			for (const entry of added) published.push(entry);
-			return { kind: "append", entries: toWireData(added) };
+			return { kind: "append", entries: toWireData(added.map(materializeEntry)) };
 		}
 		this.#entries = [...current];
-		return { kind: "replace", entries: toWireData(this.#entries) };
+		// Copies read cold history from disk: mirroring a lane must not warm the history it left there.
+		return { kind: "replace", entries: toWireData(this.#entries.map(materializeEntry)) };
 	}
 
 	#publishView(): void {

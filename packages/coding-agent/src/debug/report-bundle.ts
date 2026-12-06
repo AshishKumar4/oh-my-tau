@@ -18,6 +18,10 @@ import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
 
 /** Maximum number of log lines to load into memory at once. */
+/** Bounds on what a report carries from the session folder; see {@link addArtifactsToArchive}. */
+const SESSION_TAIL_BYTES = 64 * 1024 * 1024;
+const ARTIFACTS_BUDGET_BYTES = 128 * 1024 * 1024;
+const ARTIFACT_FILE_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_LOG_LINES = 5000;
 
 /** Maximum bytes to read from the tail of a log file (2 MB). */
@@ -74,9 +78,10 @@ export interface DebugLogSource {
  * Create a debug report bundle.
  *
  * Bundle contents:
- * - session.jsonl: Current session transcript
- * - artifacts/: Current session's artifacts subtree (recursive), including any
- *   subagent session transcripts nested under it
+ * - session.jsonl: Current session transcript (its tail past {@link SESSION_TAIL_BYTES})
+ * - artifacts/: The most recent files of the current session's artifacts subtree
+ *   (recursive), including nested subagent transcripts, up to {@link ARTIFACTS_BUDGET_BYTES}
+ * - omitted.txt: What the size bounds left out (only when they did)
  * - logs.txt: Recent log entries
  * - session-logs.txt: Today's log records of this session and its subagents
  * - system.json: OS, arch, CPU, memory, versions
@@ -122,11 +127,14 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	}
 
 	// Session file
+	const omitted: string[] = [];
 	if (options.sessionFile) {
 		try {
-			const sessionContent = await Bun.file(options.sessionFile).text();
-			data["session.jsonl"] = sessionContent;
+			const tail = await readTail(options.sessionFile, SESSION_TAIL_BYTES);
+			data["session.jsonl"] = tail.bytes;
 			files.push("session.jsonl");
+			if (tail.bytes.length < tail.size)
+				omitted.push(`session.jsonl: kept the last ${tail.bytes.length} of ${tail.size} bytes`);
 		} catch {
 			// Session file might not exist yet
 		}
@@ -136,7 +144,11 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		// staying inside this session's own directory — unrelated co-located
 		// sessions in the sessions root are never touched (#8648).
 		const artifactsDir = options.sessionFile.slice(0, -6);
-		await addDirectoryToArchive(data, files, artifactsDir, "artifacts");
+		await addArtifactsToArchive(data, files, omitted, artifactsDir);
+	}
+	if (omitted.length > 0) {
+		data["omitted.txt"] = `${omitted.join("\n")}\n`;
+		files.push("omitted.txt");
 	}
 
 	// Recent logs (last 1000 lines) across every same-day process. PID-qualified
@@ -186,13 +198,23 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	return { path: outputPath, files };
 }
 
-/** Recursively add every file under a directory to the archive. */
-async function addDirectoryToArchive(
-	data: Record<string, string | Uint8Array>,
-	files: string[],
-	dirPath: string,
-	archivePrefix: string,
-): Promise<void> {
+interface ArtifactFile {
+	path: string;
+	archivePath: string;
+	size: number;
+	mtimeMs: number;
+}
+
+/** `file`'s bytes, or for a larger file its last `maxBytes` starting at a line. */
+async function readTail(filePath: string, maxBytes: number): Promise<{ bytes: Uint8Array; size: number }> {
+	const file = Bun.file(filePath);
+	const size = (await fs.stat(filePath)).size;
+	if (size <= maxBytes) return { bytes: new Uint8Array(await file.arrayBuffer()), size };
+	const tail = new Uint8Array(await file.slice(size - maxBytes).arrayBuffer());
+	return { bytes: tail.subarray(tail.indexOf(0x0a) + 1), size };
+}
+
+async function listArtifactFiles(dirPath: string, archivePrefix: string, out: ArtifactFile[]): Promise<void> {
 	let entries: Dirent[];
 	try {
 		entries = await fs.readdir(dirPath, { withFileTypes: true });
@@ -204,17 +226,57 @@ async function addDirectoryToArchive(
 		const entryPath = path.join(dirPath, entry.name);
 		const archivePath = `${archivePrefix}/${entry.name}`;
 		if (entry.isDirectory()) {
-			await addDirectoryToArchive(data, files, entryPath, archivePath);
+			await listArtifactFiles(entryPath, archivePath, out);
 			continue;
 		}
 		if (!entry.isFile()) continue;
 		try {
-			data[archivePath] = await Bun.file(entryPath).text();
-			files.push(archivePath);
+			const stat = await fs.stat(entryPath);
+			out.push({ path: entryPath, archivePath, size: stat.size, mtimeMs: stat.mtimeMs });
+		} catch {
+			// Removed while listing
+		}
+	}
+}
+
+/**
+ * Add the session's artifacts, most recent first, within {@link ARTIFACTS_BUDGET_BYTES}: a long-running
+ * session's folder reaches tens of gigabytes, and a report must never take down the process it describes.
+ * A transcript over {@link ARTIFACT_FILE_MAX_BYTES} contributes its tail; any other file that large is left out.
+ */
+async function addArtifactsToArchive(
+	data: Record<string, string | Uint8Array>,
+	files: string[],
+	omitted: string[],
+	dirPath: string,
+): Promise<void> {
+	const artifacts: ArtifactFile[] = [];
+	await listArtifactFiles(dirPath, "artifacts", artifacts);
+	artifacts.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	let budget = ARTIFACTS_BUDGET_BYTES;
+	let left = 0;
+	let leftBytes = 0;
+	for (const artifact of artifacts) {
+		const isTranscript = artifact.path.endsWith(".jsonl");
+		const cost = Math.min(artifact.size, ARTIFACT_FILE_MAX_BYTES);
+		if (cost > budget || (artifact.size > ARTIFACT_FILE_MAX_BYTES && !isTranscript)) {
+			left++;
+			leftBytes += artifact.size;
+			continue;
+		}
+		try {
+			const tail = await readTail(artifact.path, ARTIFACT_FILE_MAX_BYTES);
+			data[artifact.archivePath] = tail.bytes;
+			files.push(artifact.archivePath);
+			budget -= tail.bytes.length;
+			if (tail.bytes.length < tail.size) {
+				omitted.push(`${artifact.archivePath}: kept the last ${tail.bytes.length} of ${tail.size} bytes`);
+			}
 		} catch {
 			// Skip files we can't read
 		}
 	}
+	if (left > 0) omitted.push(`artifacts: left out ${left} older or larger files (${leftBytes} bytes)`);
 }
 
 /**

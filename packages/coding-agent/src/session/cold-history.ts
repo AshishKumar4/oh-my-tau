@@ -1,0 +1,276 @@
+/**
+ * Cold session history: the heavy payloads of entries a session no longer sends stay in its session file and
+ * are read back on first touch.
+ *
+ * A cold entry keeps every small field (ids, links, roles, usage, timestamps) and swaps each heavy field for an
+ * accessor. The first read of any of them parses the entry's line from the file and turns the entry back into an
+ * ordinary object, so callers that read or mutate history see exactly what a full load would have given them.
+ *
+ * Lines are read through a descriptor opened when the in-memory entries matched the file. Full rewrites publish a
+ * new file by rename and title updates rewrite a fixed-width slot, so bytes behind that descriptor never move; a
+ * rewrite re-points cold entries to the new file and the old descriptor closes once nothing reads it.
+ */
+import * as fs from "node:fs";
+import type { BlobStore } from "./blob-store";
+import type { SessionEntry } from "./session-entries";
+import { resolveBlobRefsInEntriesSync } from "./session-loader";
+
+/** The object holding an entry's heavy fields, and the fields that may go cold. */
+interface ColdFields {
+	holder: object;
+	keys: readonly string[];
+}
+
+/** Message roles whose payload can go cold; user turns are small and scanned by turn and title logic. */
+const COLD_MESSAGE_ROLES: Record<string, true> = { assistant: true, toolResult: true };
+const MESSAGE_FIELDS = ["content", "details", "providerPayload"];
+/** Subagent results carry their usage in `details`, which every index rebuild reads. */
+const TASK_RESULT_FIELDS = ["content", "providerPayload"];
+const CUSTOM_MESSAGE_FIELDS = ["content", "details"];
+const CUSTOM_FIELDS = ["data"];
+
+const READ_CHUNK_BYTES = 16 * 1024 * 1024;
+/** How many entries a scan looks past an unmatched one before treating a line as foreign. */
+const PAIRING_LOOKAHEAD = 8;
+
+/** Never reads a field: on a cold holder that would warm it. */
+function coldFieldsOf(entry: SessionEntry): ColdFields | undefined {
+	switch (entry.type) {
+		case "message": {
+			const message = entry.message;
+			if (!COLD_MESSAGE_ROLES[message.role]) return undefined;
+			const keys =
+				message.role === "toolResult" && message.toolName === "task" ? TASK_RESULT_FIELDS : MESSAGE_FIELDS;
+			return { holder: message, keys };
+		}
+		case "custom_message":
+			return { holder: entry, keys: CUSTOM_MESSAGE_FIELDS };
+		case "custom":
+			return { holder: entry, keys: CUSTOM_FIELDS };
+		default:
+			return undefined;
+	}
+}
+
+const closeOnCollect = new FinalizationRegistry<number>(fd => {
+	try {
+		fs.closeSync(fd);
+	} catch {
+		// Already closed with the process.
+	}
+});
+
+/** One published version of a session file, readable for as long as an entry still points into it. */
+class SourceFile {
+	readonly fd: number;
+
+	constructor(readonly path: string) {
+		this.fd = fs.openSync(path, "r");
+		closeOnCollect.register(this, this.fd);
+	}
+
+	size(): number {
+		return fs.fstatSync(this.fd).size;
+	}
+
+	read(offset: number, length: number): Buffer {
+		const bytes = Buffer.allocUnsafe(length);
+		let done = 0;
+		while (done < length) {
+			const read = fs.readSync(this.fd, bytes, done, length - done, offset + done);
+			if (read === 0) throw new Error(`Session file ${this.path} ended before a cold entry's line`);
+			done += read;
+		}
+		return bytes;
+	}
+}
+
+/** Where one entry's line sits in a source file. */
+interface LineRef {
+	file: SourceFile;
+	offset: number;
+	length: number;
+}
+
+interface ColdRef extends LineRef {
+	id: string;
+	keys: readonly string[];
+	blobs: BlobStore;
+}
+
+const coldRefs = new WeakMap<object, ColdRef>();
+
+/** The entry as its line holds it, with blob refs resolved the way a load resolves them. */
+function readEntry(ref: ColdRef): SessionEntry {
+	const parsed: SessionEntry = JSON.parse(ref.file.read(ref.offset, ref.length).toString("utf8"));
+	if (parsed?.id !== ref.id) {
+		throw new Error(`Session file ${ref.file.path} no longer holds entry ${ref.id} where it was recorded`);
+	}
+	resolveBlobRefsInEntriesSync([parsed], ref.blobs);
+	return parsed;
+}
+
+/** Turn a cold holder back into a plain object holding its own fields. */
+function hydrate(holder: object): void {
+	const ref = coldRefs.get(holder);
+	if (!ref) return;
+	const parsed = readEntry(ref);
+	const source = parsed.type === "message" ? parsed.message : parsed;
+	coldRefs.delete(holder);
+	for (const key of ref.keys) {
+		const value = Reflect.get(source, key);
+		Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true });
+	}
+}
+
+const accessors = new Map<string, PropertyDescriptor>();
+
+function accessorFor(key: string): PropertyDescriptor {
+	let descriptor = accessors.get(key);
+	if (!descriptor) {
+		descriptor = {
+			get(this: object) {
+				hydrate(this);
+				return Reflect.get(this, key);
+			},
+			set(this: object, value: unknown) {
+				hydrate(this);
+				Reflect.set(this, key, value);
+			},
+			enumerable: true,
+			configurable: true,
+		};
+		accessors.set(key, descriptor);
+	}
+	return descriptor;
+}
+
+/** Whether `entry` currently leaves its payload on disk. */
+export function isColdEntry(entry: SessionEntry): boolean {
+	const fields = coldFieldsOf(entry);
+	return fields !== undefined && coldRefs.has(fields.holder);
+}
+
+/** Copy `from`'s warm fields onto `to`, the parsed form of the same object, leaving its cold keys as read. */
+function overlayWarmFields(to: object, from: object, cold: readonly string[]): void {
+	for (const key of Object.keys(to)) {
+		if (!cold.includes(key) && !Object.hasOwn(from, key)) Reflect.deleteProperty(to, key);
+	}
+	for (const key of Object.keys(from)) {
+		if (!cold.includes(key)) Reflect.set(to, key, Reflect.get(from, key));
+	}
+}
+
+/**
+ * A detached copy of `entry` with its cold payload read from disk; `entry` itself stays cold. Entries that are not
+ * cold come back as they are. For whole-history readers (serialization, mirroring) that must not warm everything.
+ */
+export function materializeEntry(entry: SessionEntry): SessionEntry {
+	const fields = coldFieldsOf(entry);
+	const ref = fields && coldRefs.get(fields.holder);
+	if (!ref) return entry;
+	const parsed = readEntry(ref);
+	if (entry.type === "message" && parsed.type === "message") {
+		overlayWarmFields(parsed, entry, ["message"]);
+		overlayWarmFields(parsed.message, entry.message, ref.keys);
+	} else {
+		overlayWarmFields(parsed, entry, ref.keys);
+	}
+	return parsed;
+}
+
+/** Pairs a source file's lines with the entries they were written from, in file order. */
+class LinePairing {
+	#bytes = 0;
+	#next = 0;
+	#carry = Buffer.alloc(0);
+	readonly #positions = new WeakMap<SessionEntry, LineRef>();
+
+	constructor(readonly file: SourceFile) {}
+
+	position(entry: SessionEntry): LineRef | undefined {
+		return this.#positions.get(entry);
+	}
+
+	forget(entry: SessionEntry): void {
+		this.#positions.delete(entry);
+	}
+
+	/** Read the file from where the last scan stopped and pair each complete line with the next entries. */
+	advance(entries: readonly SessionEntry[]): void {
+		const end = this.file.size();
+		while (this.#bytes < end) {
+			const length = Math.min(READ_CHUNK_BYTES, end - this.#bytes);
+			const chunk = this.file.read(this.#bytes, length);
+			const base = this.#bytes - this.#carry.length;
+			const bytes = this.#carry.length > 0 ? Buffer.concat([this.#carry, chunk]) : chunk;
+			this.#bytes += length;
+			let lineStart = 0;
+			for (let newline = bytes.indexOf(0x0a); newline !== -1; newline = bytes.indexOf(0x0a, lineStart)) {
+				this.#pair(entries, bytes.subarray(lineStart, newline), base + lineStart);
+				lineStart = newline + 1;
+			}
+			this.#carry = Buffer.from(bytes.subarray(lineStart));
+		}
+	}
+
+	#pair(entries: readonly SessionEntry[], line: Buffer, offset: number): void {
+		const limit = Math.min(entries.length, this.#next + PAIRING_LOOKAHEAD);
+		for (let index = this.#next; index < limit; index++) {
+			const entry = entries[index]!;
+			if (line.indexOf(`"id":"${entry.id}"`) === -1) continue;
+			this.#positions.set(entry, { file: this.file, offset, length: line.length });
+			this.#next = index + 1;
+			return;
+		}
+		// Title slot, header, blank or foreign lines pair with nothing.
+	}
+}
+
+/**
+ * The cold side of one session manager: which file it reads, and which entries it has left there. Only a
+ * file-backed session whose in-memory entries match its file may attach.
+ */
+export class ColdHistory {
+	#pairing: LinePairing;
+	readonly #blobs: BlobStore;
+
+	/** Start reading `path`, whose lines after the title slot and header are the manager's entries in order. */
+	constructor(path: string, blobs: BlobStore) {
+		this.#pairing = new LinePairing(new SourceFile(path));
+		this.#blobs = blobs;
+	}
+
+	/** Re-point at a newly published file holding the same entries, e.g. after a full rewrite. */
+	reattach(path: string): void {
+		this.#pairing = new LinePairing(new SourceFile(path));
+	}
+
+	/**
+	 * Leave the payload of every warm entry `isHot` rejects on disk, and re-point cold entries still reading a
+	 * previous file. Entries a read warmed go cold again. Entries without a complete line in the file (still
+	 * buffered, or never written) stay warm. `isHot` only ever sees warm entries, so it may read any field.
+	 */
+	cool(entries: readonly SessionEntry[], isHot: (entry: SessionEntry) => boolean): void {
+		this.#pairing.advance(entries);
+		for (const entry of entries) {
+			const fields = coldFieldsOf(entry);
+			if (!fields) continue;
+			const { holder } = fields;
+			const current = coldRefs.get(holder);
+			if (!current && isHot(entry)) continue;
+			const position = this.#pairing.position(entry);
+			if (!position) continue;
+			this.#pairing.forget(entry);
+			if (current) {
+				Object.assign(current, position);
+				continue;
+			}
+			const keys = fields.keys.filter(key => Object.hasOwn(holder, key) && Reflect.get(holder, key) !== undefined);
+			if (keys.length === 0) continue;
+			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs });
+			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
+			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
+		}
+	}
+}
