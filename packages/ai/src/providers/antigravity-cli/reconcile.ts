@@ -44,7 +44,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		const steered = new Map<string, number>();
 		for (const digest of ledger.steered ?? []) steered.set(digest, (steered.get(digest) ?? 0) + 1);
 		const tail = messages.slice(ledger.entries.length).filter(message => {
-			if (isCancelledReply(message) || (message.role === "toolResult" && native.has(message.toolCallId)))
+			if (isCancelledReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
 				return false;
 			if (message.role !== "user" || steered.size === 0) return true;
 			const digest = transcriptDigest([message]);
@@ -236,11 +236,12 @@ function handoffText(message: Message): string {
 }
 
 /** A reply that ended in an abort without calling a tool; agy holds its own record of it. */
-function isCancelledReply(message: Message): boolean {
+/** A reply aborted in place; the only calls it may carry are agy's own, which agy ran and keeps. */
+function isCancelledReply(message: Message, native: ReadonlySet<string>): boolean {
 	return (
 		message.role === "assistant" &&
 		message.stopReason === "aborted" &&
-		!message.content.some(block => block.type === "toolCall")
+		message.content.every(block => block.type !== "toolCall" || native.has(block.id))
 	);
 }
 

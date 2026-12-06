@@ -459,17 +459,26 @@ describe("AgyHost stateful steps", () => {
 		const state = await fixture();
 		const controller = new AbortController();
 		const messages = [user("first question")];
-		const first = step(state.host, messages, {}, controller.signal);
+		const results: ToolResultMessage[] = [];
+		const first = step(state.host, messages, {}, controller.signal, {
+			onToolResult: message => {
+				results.push(message);
+			},
+		});
 		const fake = await state.started.next();
 		await fake.prompts.next();
 		fake.text("A partial answer");
+		// agy's own tool calls in the aborted answer stay agy's: one finished, one cut off by the abort.
+		fake.native({ toolCallId: "n1", title: "run_command", kind: "execute", status: "completed" });
+		fake.native({ toolCallId: "n2", title: "run_command", kind: "execute", status: "in_progress" });
 		controller.abort();
 		await expect(first.done).rejects.toThrow("Request was aborted");
 		await fake.cancellations.next();
 		expect(fake.closed).toBe(false);
 
 		const aborted: AssistantMessage = { ...first.writer.output, stopReason: "aborted" };
-		const second = step(state.host, [...messages, aborted, user("second question")]);
+		expect(aborted.content.filter(block => block.type === "toolCall")).toHaveLength(2);
+		const second = step(state.host, [...messages, aborted, ...results, user("second question")]);
 		const prompt = await fake.prompts.next();
 		// Only the new message is sent: no replay, no new or reloaded conversation, no restart.
 		expect(textOf(prompt.request.prompt)).toBe("second question");
@@ -1569,6 +1578,46 @@ describe("agy as its own agent", () => {
 		handoff.response.resolve({ stopReason: "end_turn" });
 		await fresh.done;
 	});
+
+	it("resumes agy's saved conversation after a restart when the last answer was aborted in place", async () => {
+		const first = await fixture();
+		const controller = new AbortController();
+		const results: ToolResultMessage[] = [];
+		const run = step(first.host, [user("watch the runs")], {}, controller.signal, {
+			onToolResult: message => {
+				results.push(message);
+			},
+		});
+		const fake = await first.started.next();
+		await fake.prompts.next();
+		fake.text("Checking. ");
+		fake.native({ toolCallId: "n1", title: "run_command", kind: "execute", status: "completed" });
+		// Quitting OMP aborts the step: agy cancels the turn in place and keeps the conversation.
+		controller.abort();
+		await expect(run.done).rejects.toThrow("Request was aborted");
+		await fake.cancellations.next();
+		const aborted: AssistantMessage = { ...run.writer.output, stopReason: "aborted" };
+		expect(aborted.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 1 });
+
+		const restarted = await fixture({
+			startTransport: async input => {
+				const agy = new FakeAgy(input);
+				agy.replayedUserTurns = 1;
+				restarted.instances.push(agy);
+				restarted.started.push(agy);
+				return agy;
+			},
+		});
+		const resumed = step(restarted.host, [user("watch the runs"), aborted, ...results, user("status?")]);
+		const agy = await restarted.started.next();
+		const next = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(next.request.prompt).toEqual([{ type: "text", text: "status?" }]);
+		agy.text("Both runs are healthy.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+	});
 });
 
 // Contract: agy (1.5.0 on) reads a prompt sent during its turn as a steer and settles the prompt it replaces. A
@@ -1605,48 +1654,96 @@ describe("steering a running agy turn", () => {
 		}
 	}
 
-	it("sends queued input once the reply in flight ends, the turn continues to its end, and the next request skips it", async () => {
+	it("steers the turn between two replies, ends the step where agy takes it up, and continues the turn in the next request", async () => {
 		const state = await fixture();
 		const steering = new Steering();
 		const run = step(state.host, [user("watch the runs")], {}, undefined, { liveSteering: steering });
 		const fake = await state.started.next();
+		// agy settles the prompt a steer replaces when it takes the steer up, not when the steer arrives.
+		fake.autoSteer = false;
 		const first = await fake.prompts.next();
 		fake.text("Checking the runs. ");
 		steering.queue("stop and tell me the status");
+		steering.queue("and the GPU use");
 		await Bun.sleep(5);
 		// The reply is still streaming: the steer waits for it to end.
 		expect(fake.promptHistory).toHaveLength(1);
 		fake.usage();
 		const steer = await fake.prompts.next();
-		expect(steer.request.prompt).toEqual([{ type: "text", text: "stop and tell me the status" }]);
+		expect(steer.request.prompt).toEqual([
+			{ type: "text", text: "stop and tell me the status" },
+			{ type: "text", text: "and the GPU use" },
+		]);
 		expect(steering.settled).toEqual(["accepted"]);
-		// agy settles the prompt the steer replaced; the turn goes on under the steer.
-		first.response.resolve({ stopReason: "end_turn" });
 		await Bun.sleep(5);
 		expect(run.writer.done).toBe(false);
-		fake.text("Status: both runs are healthy.");
-		fake.usage();
-		steer.response.resolve({ stopReason: "end_turn" });
+		// agy takes the steer up and settles the prompt it replaced: the step ends there.
+		first.response.resolve({ stopReason: "end_turn" });
 		await run.done;
-		expect(run.writer.output.content).toEqual([
-			{ type: "text", text: "Checking the runs. Status: both runs are healthy." },
-		]);
+		expect(run.writer.output.content).toEqual([{ type: "text", text: "Checking the runs. " }]);
+		expect(run.writer.output.stopReason).toBe("stop");
 		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
-		expect(fake.created).toHaveLength(1);
-		// The agent loop records the steer after the reply that answered it; agy already holds it.
+		// agy answers before the next request arrives; its answer waits for that request.
+		fake.text("Status: both runs are healthy. ");
+		// The agent loop records the steer after the step and asks again: the request continues the running turn.
 		const next = step(state.host, [
 			user("watch the runs"),
 			run.writer.output,
 			user("stop and tell me the status"),
-			user("thanks, carry on"),
+			user("and the GPU use"),
 		]);
-		const followUp = await fake.prompts.next();
-		expect(followUp.request.prompt).toEqual([{ type: "text", text: "thanks, carry on" }]);
-		fake.text("Carrying on.");
-		followUp.response.resolve({ stopReason: "end_turn" });
+		await Bun.sleep(5);
+		fake.text("GPUs are idle.");
+		fake.usage();
+		steer.response.resolve({ stopReason: "end_turn" });
 		await next.done;
+		expect(next.writer.output.content).toEqual([
+			{ type: "text", text: "Status: both runs are healthy. GPUs are idle." },
+		]);
+		expect(fake.promptHistory).toHaveLength(2);
 		expect(fake.created).toHaveLength(1);
-		expect(fake.promptHistory).toHaveLength(3);
+	});
+
+	it("lets agy act on the steer before the next request takes its turn over", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		const offered: Tool[] = [...tools, { name: "bash", description: "Run", parameters: type({ command: "string" }) }];
+		const run = step(state.host, [user("watch the runs")], { tools: offered }, undefined, {
+			liveSteering: steering,
+		});
+		const fake = await state.started.next();
+		fake.autoSteer = false;
+		const first = await fake.prompts.next();
+		fake.text("Checking. ");
+		steering.queue("check the log");
+		fake.usage();
+		const steer = await fake.prompts.next();
+		first.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		// Between the two requests agy asks to run a command, then calls an OMP tool.
+		expect(fake.permission({ toolCallId: "p1", kind: "execute", title: "run_command" })).toMatchObject({
+			outcome: { outcome: "selected", optionId: "yes" },
+		});
+		const call = fake.call("lsp", { path: "train.log" });
+		let settled = false;
+		void call.then(() => {
+			settled = true;
+		});
+		await Bun.sleep(5);
+		expect(settled).toBe(false);
+		const next = step(state.host, [user("watch the runs"), run.writer.output, user("check the log")], {
+			tools: offered,
+		});
+		await next.done;
+		// The call waited for the request and parks in its step.
+		expect(next.writer.output.stopReason).toBe("toolUse");
+		const parked = next.writer.output.content.find(block => block.type === "toolCall");
+		expect(parked).toMatchObject({ name: "lsp", arguments: { path: "train.log" } });
+		expect(fake.promptHistory).toHaveLength(2);
+		expect(settled).toBe(false);
+		steer.response.resolve({ stopReason: "end_turn" });
+		state.host.close();
+		expect((await call).isError).toBe(true);
 	});
 
 	it("leaves input for the next request when the step ends before agy can take it", async () => {

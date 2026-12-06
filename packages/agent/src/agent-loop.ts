@@ -1367,31 +1367,20 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
-	// Asides an agent client's live steering took; no queue takes them back.
+	// Asides an agent client's live steering took (see `openLiveSteering`).
 	const liveAsides = new WeakSet<AgentMessage>();
 	/**
-	 * An agent client answers live input inside the turn it is running, so that input belongs to this
-	 * turn, not the next request. An abort hands steering back to the agent's queue, but asides have no
-	 * other owner, so a turn that ends here keeps them whether or not they were delivered. Deferred input
-	 * of a turn that continues still goes with the next request.
+	 * A turn that ends without its live input: the agent takes its steering back, but no queue takes back
+	 * the asides, so the turn keeps them, delivered or not.
 	 */
-	const recordAgentClientLiveInput = (ending: boolean): void => {
-		const dropping = ending || signal?.aborted === true;
-		const delivered = liveAccepted.filter(message => liveAsides.has(message) || !signal?.aborted);
-		for (const message of delivered) {
-			if (message.role === "user") message.liveSteered = true;
-		}
-		const recorded = dropping
-			? [...delivered, ...liveDeferred.filter(message => liveAsides.has(message))]
-			: delivered;
-		for (const message of recorded) {
+	const keepLiveAsides = (): void => {
+		const asides = [...liveAccepted, ...liveDeferred].filter(message => liveAsides.has(message));
+		for (const message of asides) {
 			currentContext.messages.push(message);
 			newMessages.push(message);
 			(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 		}
-		emitInputMessages(stream, recorded);
-		liveAccepted = [];
-		if (dropping) liveDeferred = [];
+		emitInputMessages(stream, asides);
 	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
@@ -1795,7 +1784,7 @@ async function runLoopBody(
 							status: message.stopReason === "aborted" ? "aborted" : "error",
 						});
 					}
-					if (preparedProviderCall.agentClient) recordAgentClientLiveInput(true);
+					keepLiveAsides();
 					await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, { willContinue: false });
 					turnOpen = false;
 
@@ -1904,8 +1893,7 @@ async function runLoopBody(
 						config,
 						telemetry,
 						invokeAgentSpan,
-						// An agent client chose these calls after answering its live input.
-						preparedProviderCall.agentClient ? liveDeferred : [...liveAccepted, ...liveDeferred],
+						[...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
@@ -1997,7 +1985,7 @@ async function runLoopBody(
 					hasMoreToolCalls = true;
 				}
 
-				if (preparedProviderCall.agentClient) recordAgentClientLiveInput(false);
+				if (signal?.aborted) keepLiveAsides();
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),

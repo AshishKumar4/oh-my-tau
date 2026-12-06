@@ -23,8 +23,8 @@ const textOf = (message: Message): string =>
 		: message.content.map(block => (block.type === "text" ? block.text : "")).join("");
 
 // An agent client (agy) runs its whole turn inside one response, for as long as its own background work runs.
-// Input typed meanwhile must reach that turn under default settings, and its answer must not be asked for twice.
-it("delivers input typed during an agent client's turn into that turn and asks it for no second answer", async () => {
+// Input typed meanwhile must reach that turn under default settings; the client's answer follows the input.
+it("delivers input typed during an agent client's turn into that turn, and shows its answer after the input", async () => {
 	using tempDir = TempDir.createSync("@pi-agent-client-live-input-");
 	const api = "test-agent-client-live-input";
 	const contexts: string[][] = [];
@@ -36,14 +36,16 @@ it("delivers input typed during an agent client's turn into that turn and asks i
 		void (async () => {
 			const live = options?.liveSteering;
 			const signal = options?.signal ?? new AbortController().signal;
-			turnRunning.resolve();
-			if (live) {
+			// The client takes the input up and ends this response there; the next request continues its turn.
+			if (contexts.length === 1 && live) {
+				turnRunning.resolve();
 				await live.wait(signal);
 				const claim = await live.claim(signal);
 				delivered = claim?.messages.map(textOf);
 				claim?.accept();
-			}
-			stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Formatted, with tabs.") });
+			} else turnRunning.resolve();
+			const text = contexts.length === 1 ? "Formatting the file." : "Switched to tabs.";
+			stream.push({ type: "done", reason: "stop", message: createAssistantMessage(text) });
 		})();
 		return stream;
 	});
@@ -87,14 +89,15 @@ it("delivers input typed during an agent client's turn into that turn and asks i
 		await running;
 
 		expect(delivered?.join("")).toContain("use tabs");
-		expect(contexts).toHaveLength(1);
+		expect(contexts).toHaveLength(2);
 		const transcript = session.messages.flatMap(message =>
 			message.role === "user" || message.role === "assistant" ? [[message.role, textOf(message)]] : [],
 		);
 		expect(transcript).toEqual([
 			["user", "format the file"],
-			["assistant", "Formatted, with tabs."],
+			["assistant", "Formatting the file."],
 			["user", "use tabs"],
+			["assistant", "Switched to tabs."],
 		]);
 	} finally {
 		authStorage.close();

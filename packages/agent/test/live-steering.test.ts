@@ -264,7 +264,7 @@ describe("agent loop live steering", () => {
 			return { contexts, transcript: await run.result() };
 		}
 
-		it("takes peer messages live with the user's steering and records both in the turn that answered them", async () => {
+		it("takes peer messages live with the user's steering, and the next response continues from them", async () => {
 			let claimedView: string[] | undefined;
 			const { contexts, transcript } = await runAgentClient(async (live, queue, asides) => {
 				const signal = new AbortController().signal;
@@ -277,51 +277,34 @@ describe("agent loop live steering", () => {
 			});
 
 			expect(claimedView).toEqual(["<user>use tabs</user>", "<aside>lane-a: done</aside>"]);
-			// The client answered both inside its turn, so nothing calls it again.
-			expect(contexts).toHaveLength(1);
-			expect(convertWithAsides(transcript).map(textOf)).toEqual([
+			// The client ends its response where it took the input up; its answer is the next response.
+			expect(contexts[1]).toEqual([
 				"<user>start</user>",
 				"first",
 				"<user>use tabs</user>",
 				"<aside>lane-a: done</aside>",
 			]);
+			expect(contexts).toHaveLength(2);
 			expect(liveSteeredTexts(transcript)).toEqual(["use tabs"]);
 		});
 
-		it("runs the tool it chose after the steer without interrupting it, and sends only the result next", async () => {
-			const schema = type({});
-			let softInterrupted: boolean | undefined;
-			let steeringSignal: AbortSignal | undefined;
-			const wait: AgentTool<typeof schema, Record<string, never>> = {
-				name: "wait",
-				label: "Wait",
-				description: "Waits for background work",
-				parameters: schema,
-				async execute() {
-					softInterrupted = steeringSignal?.aborted === true;
-					return { content: [{ type: "text", text: "job finished" }], details: {} };
-				},
-			};
+		it("keeps the peer messages a failed turn took, and hands its steering back", async () => {
 			const { contexts, transcript } = await runAgentClient(
-				async (live, queue) => {
-					queue.push(createUserMessage("check the job"));
+				async (live, queue, asides) => {
+					asides.push(peerMessage("lane-a: done"));
+					queue.push(createUserMessage("use tabs"));
 					(await live.claim(new AbortController().signal))?.accept();
 				},
-				{
-					first: { content: [{ type: "toolCall", id: "call-1", name: "wait", arguments: {} }] },
-					tools: [wait],
-					getToolContext: toolCall => {
-						steeringSignal = toolCall?.steeringSignal;
-						return { toolCall } as AgentToolContext;
-					},
-				},
+				{ first: { stopReason: "error", errorMessage: "agy exited" } },
 			);
 
-			expect(softInterrupted).toBe(false);
-			// The steer follows the tool result it cannot split from its call.
-			expect(contexts[1]).toEqual(["<user>start</user>", "", "", "<user>check the job</user>"]);
-			expect(contexts).toHaveLength(2);
-			expect(liveSteeredTexts(transcript)).toEqual(["check the job"]);
+			expect(contexts).toHaveLength(1);
+			expect(convertWithAsides(transcript).map(textOf)).toEqual([
+				"<user>start</user>",
+				"",
+				"<aside>lane-a: done</aside>",
+			]);
+			expect(liveSteeredTexts(transcript)).toEqual([]);
 		});
 	});
 
