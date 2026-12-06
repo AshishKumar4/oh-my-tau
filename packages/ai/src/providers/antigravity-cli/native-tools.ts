@@ -15,9 +15,12 @@ import type {
 import type { ToolCall, ToolResultMessage } from "../../types";
 import { type CursorExecResolvedCarrier, kCursorExecResolved } from "../../utils/block-symbols";
 
-/** OMP tools agy covers with its own; agy gets these only as its native tools, never over MCP. */
+/**
+ * OMP tools agy covers with its own; agy gets these only as its native tools, never over MCP. OMP's `read`
+ * stays on MCP: besides files it opens OMP's internal links (`history://`, `agent://`, `local://`, `skill://`),
+ * which agy's file viewer cannot.
+ */
 export const NATIVE_EQUIVALENTS: ReadonlySet<string> = new Set([
-	"read",
 	"write",
 	"edit",
 	"bash",
