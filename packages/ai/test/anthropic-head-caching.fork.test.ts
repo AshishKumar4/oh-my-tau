@@ -16,7 +16,10 @@ import { describe, expect, it } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { claudeBillingHeaderPrefix, claudeCodeSystemInstruction } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
+import {
+	claudeBillingHeaderPrefix,
+	claudeCodeSystemInstruction,
+} from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
