@@ -47,8 +47,11 @@ import {
 	transcriptDigest,
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
+import systemPromptAppendTemplate from "./system-prompt-append.md" with { type: "text" };
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
+/** Added to agy's own system prompt: agy waits for its work's events, since each check costs a model call. */
+const systemPromptAppend = prompt.render(systemPromptAppendTemplate, {});
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -143,6 +146,8 @@ interface AgyProcess extends AgyTransport {
 	tools: ReadonlyMap<string, McpToolDefinition>;
 	cwd: string;
 	onClosed(): void;
+	/** Session `_meta` carrying OMP's system-prompt addition, when this agy accepts one. */
+	sessionMeta?: Record<string, unknown>;
 }
 
 interface Conversation {
@@ -332,7 +337,10 @@ export class AgyHost implements ProviderSessionState {
 			}
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
-				const created = await this.#setup(this.#requireProcess().connection.newSession({ cwd, mcpServers: [] }));
+				const agy = this.#requireProcess();
+				const created = await this.#setup(
+					agy.connection.newSession({ cwd, mcpServers: [], _meta: agy.sessionMeta }),
+				);
 				this.#conversation = {
 					id: created.sessionId,
 					loaded: true,
@@ -566,13 +574,20 @@ export class AgyHost implements ProviderSessionState {
 		);
 		agy.connection.signal.addEventListener("abort", agy.onClosed, { once: true });
 		if (agy.connection.signal.aborted) agy.onClosed();
-		await this.#setup(
+		const initialized = await this.#setup(
 			agy.connection.initialize({
 				protocolVersion: 1,
 				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 				clientInfo: { name: "oh-my-pi", title: "oh-my-pi", version: VERSION },
 			}),
 		);
+		// agy advertises the addition it accepts on top of its own system prompt (t3code uses the same extension).
+		const meta = initialized.agentCapabilities?._meta;
+		const extension = isRecord(meta) ? meta.antigravity : undefined;
+		const systemPrompt = isRecord(extension) ? extension.systemPrompt : undefined;
+		if (isRecord(systemPrompt) && systemPrompt.append === true) {
+			agy.sessionMeta = { antigravity: { systemPrompt: { append: systemPromptAppend } } };
+		}
 	}
 
 	#stopProcess(): void {
@@ -621,6 +636,7 @@ export class AgyHost implements ProviderSessionState {
 				sessionId: id,
 				cwd,
 				mcpServers: [],
+				_meta: agy.sessionMeta,
 			});
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");

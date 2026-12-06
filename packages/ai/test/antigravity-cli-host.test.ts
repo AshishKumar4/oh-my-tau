@@ -109,6 +109,8 @@ class FakeAgy implements AgyTransport {
 	readonly loads: string[] = [];
 	readonly created: string[] = [];
 	readonly configurations: string[] = [];
+	/** `_meta` of each session/new and session/load, in order. */
+	readonly sessionMeta: unknown[] = [];
 	readonly abort = new AbortController();
 	readonly exit = Promise.withResolvers<number>();
 	readonly exited = this.exit.promise;
@@ -150,13 +152,19 @@ class FakeAgy implements AgyTransport {
 			: [];
 		this.connection = {
 			signal: this.abort.signal,
-			initialize: async () => ({ protocolVersion: 1 }),
-			newSession: async () => {
+			// agy 1.5.25 advertises the system-prompt addition it accepts.
+			initialize: async () => ({
+				protocolVersion: 1,
+				agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+			}),
+			newSession: async params => {
+				this.sessionMeta.push(params._meta);
 				this.currentId = crypto.randomUUID();
 				this.created.push(this.currentId);
 				return { sessionId: this.currentId, configOptions: [...models, ...configOptions] };
 			},
 			loadSession: async params => {
+				this.sessionMeta.push(params._meta);
 				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
@@ -1531,6 +1539,9 @@ describe("agy as its own agent", () => {
 		expect(agy.loads).toEqual([fake.currentId]);
 		expect(agy.created).toEqual([]);
 		expect(next.request.prompt).toEqual([{ type: "text", text: "what was it?" }]);
+		// The addition agy advertises rides on every session OMP opens or loads.
+		expect(fake.sessionMeta).toEqual([{ antigravity: { systemPrompt: { append: expect.any(String) } } }]);
+		expect(agy.sessionMeta).toEqual(fake.sessionMeta);
 		agy.text("Zebra.");
 		next.response.resolve({ stopReason: "end_turn" });
 		await resumed.done;

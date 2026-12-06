@@ -180,7 +180,8 @@ process.exit(0);
 			expect(JSON.stringify(acp)).not.toContain("legacy-access-secret");
 			expect(JSON.stringify(acp)).not.toContain("legacy-refresh-secret");
 			// agy runs as its own agent (terms §6): OMP writes no agent of its own into agy's config,
-			// lifts none of agy's permission checks, names itself, and sends no prompt of its own.
+			// lifts none of agy's permission checks, names itself, and adds to agy's prompt only through
+			// the extension agy advertises (this agy advertises none).
 			expect(await Bun.file(path.join(root, ".gemini", "config", "agents", "omp-bridge.md")).exists()).toBe(false);
 			expect(acp[0].args).not.toContain("--agent");
 			expect(acp[0].args).not.toContain("--dangerously-skip-permissions");
