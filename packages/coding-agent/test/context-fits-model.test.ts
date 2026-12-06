@@ -371,10 +371,10 @@ describe("SessionMaintenance.switchCompaction", () => {
 		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("required");
 	});
 
-	it("does not compact first for an agent client whose replay keeps the history", () => {
+	it("does not compact first for an agent client whose handoff keeps the history", () => {
 		const sessionManager = SessionManager.inMemory();
-		// ~4,000 tokens behind a remote compaction agy cannot replay.
-		sessionManager.appendMessage({ role: "user", content: "x".repeat(16_000), timestamp: 0 });
+		// ~2,000 tokens behind a remote compaction agy cannot read: one message its handoff carries whole.
+		sessionManager.appendMessage({ role: "user", content: "x".repeat(7_500), timestamp: 0 });
 		const keptId = sessionManager.appendMessage(codexTurn("Compacted answer.", 1));
 		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
 		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
@@ -391,9 +391,9 @@ describe("SessionMaintenance.switchCompaction", () => {
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 		expect(maintenance(live, { sessionManager }).switchCompaction(claude)).toBe("preferred");
 	});
-	// Contract: agy with no live conversation is seeded from a replay of the context it reads. A
-	// replay over its byte budget drops the oldest history and a message over its per-message cap is
-	// cut; either way agy cannot compact what it never received, so the current model compacts first.
+	// Contract: agy with no live conversation is briefed by a handoff of the context it reads. A
+	// handoff over its byte budget drops the oldest history and a message over its per-message cap is
+	// cut; either way the current model compacts first, so the summary carries what the brief cannot.
 	// A report of agy's own does not prove that conversation is still live.
 	describe("a switch onto agy", () => {
 		const agy = getBundledModel("antigravity-cli", "gemini-4-neon");
@@ -410,18 +410,18 @@ describe("SessionMaintenance.switchCompaction", () => {
 		}
 		const live = (sessionManager: SessionManager) => sessionManager.buildSessionContext({ model: active }).messages;
 
-		it("compacts first when the replay would leave history out, a report of its own or not", () => {
+		it("compacts first when the handoff would leave history out, a report of its own or not", () => {
 			const over = stored(40, 6_000);
 			expect(maintenance(live(over), { sessionManager: over }).switchCompaction(agy)).toBe("required");
 			expect(
 				maintenance(live(over), { sessionManager: over, readerReportTokens: 60_000 }).switchCompaction(agy),
 			).toBe("required");
-			// Control: a conversation the replay holds whole needs no pass.
-			const fits = stored(10, 6_000);
+			// Control: a conversation the handoff holds whole needs no pass.
+			const fits = stored(6, 6_000);
 			expect(maintenance(live(fits), { sessionManager: fits }).switchCompaction(agy)).toBeUndefined();
 		});
 
-		it("compacts first when the replay would cut one message, though the whole fits the budget", () => {
+		it("compacts first when the handoff would cut one message, though the whole fits the budget", () => {
 			const cut = stored(1, 30_000);
 			expect(maintenance(live(cut), { sessionManager: cut }).switchCompaction(agy)).toBe("required");
 		});

@@ -71,7 +71,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { antigravityCliReplayKeepsHistory } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { antigravityCliHandoffKeepsHistory } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -5369,12 +5369,12 @@ export class SessionMaintenance {
 	 * context overflows the window, so a failed pass keeps the current model. `"preferred"`: it
 	 * only crosses the trigger, or overflows through history behind a native compaction
 	 * `candidate` cannot replay; a failed pass still switches and the target compacts it itself.
-	 * Antigravity CLI seeded from a replay that would leave history out also needs the pass
-	 * ({@link #replayKeepsHistory}): it cannot compact history it never received.
+	 * Antigravity CLI briefed by a handoff that would leave history out also needs the pass
+	 * ({@link #handoffKeepsHistory}): the summary then carries what the brief cannot.
 	 */
 	switchCompaction(candidate: Model): SwitchCompaction | undefined {
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
-		if (!this.#replayKeepsHistory(model)) return "required";
+		if (!this.#handoffKeepsHistory(model)) return "required";
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 		const settings = resolveModelCompactionSettings(this.#host.settings, model);
@@ -5484,18 +5484,18 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether Antigravity CLI would receive all of this session's history when it has no live
-	 * conversation to resume: agy is seeded from a replay of the context it reads (its own view:
-	 * after another model's native compaction it reads the history behind it), a replay over its
-	 * byte budget leaves the oldest history out, and a long message is cut
-	 * (`antigravityCliReplayKeepsHistory`). A report of agy's own does not prove the conversation
-	 * is still live, so the replay is always judged. True for any other model.
+	 * Whether Antigravity CLI would be briefed on all of this session's history when it has no live
+	 * conversation to resume: a fresh agy conversation gets a short handoff of the context it reads
+	 * (its own view: after another model's native compaction it reads the history behind it), and a
+	 * handoff over its budget leaves the oldest messages out or cuts a long one
+	 * (`antigravityCliHandoffKeepsHistory`). A report of agy's own does not prove the conversation
+	 * is still live, so the handoff is always judged. True for any other model.
 	 */
-	#replayKeepsHistory(model: Model): boolean {
+	#handoffKeepsHistory(model: Model): boolean {
 		if (model.api !== "antigravity-acp") return true;
 		const view = this.#host.buildDisplaySessionContext(model).messages;
 		const messages = this.#messagesAsRead(view, this.#host.sessionManager.getBranchView(), model);
-		return antigravityCliReplayKeepsHistory(this.#host.convertToLlmForSideRequest(messages, model));
+		return antigravityCliHandoffKeepsHistory(this.#host.convertToLlmForSideRequest(messages, model));
 	}
 
 	/**

@@ -1966,7 +1966,13 @@ function mapOptionsForApi<TApi extends Api>(
 				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff && agyModel.reasoning
 					? requireSupportedEffort(agyModel, options.reasoning)
 					: undefined;
-			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning });
+			return castApi<"antigravity-acp">({
+				...base,
+				cwd: options?.cwd,
+				reasoning,
+				// agy runs some tools itself; the agent places their results like Cursor's exec results.
+				onToolResult: options?.cursorOnToolResult,
+			});
 		}
 		default:
 			throw new AIError.ConfigurationError(`Unhandled API in mapOptionsForApi: ${model.api}`);

@@ -23,7 +23,17 @@ import type { AssistantMessage, Context, Message, Tool, ToolResultMessage } from
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { ContentBlock, PromptRequest, PromptResponse, SessionConfigOption } from "@oh-my-pi/pi-utils/acp";
+import type {
+	ContentBlock,
+	PromptRequest,
+	PromptResponse,
+	RequestPermissionRequest,
+	RequestPermissionResponse,
+	SessionConfigOption,
+	SessionNotification,
+	ToolCallUpdate,
+} from "@oh-my-pi/pi-utils/acp";
+import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 
 const model = buildModel({
 	api: "antigravity-acp",
@@ -37,7 +47,7 @@ const model = buildModel({
 	contextWindow: 200_000,
 	reasoning: true,
 });
-const tools: Tool[] = [{ name: "read", description: "Read a file", parameters: type({ path: "string" }) }];
+const tools: Tool[] = [{ name: "lsp", description: "Read a file", parameters: type({ path: "string" }) }];
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
 
 class Queue<T> {
@@ -98,6 +108,8 @@ class FakeAgy implements AgyTransport {
 	cancelMode: "ack" | "hold" | "reject" = "ack";
 	autoSteer = true;
 	failLoad = false;
+	/** User turns a load replays from the saved conversation. */
+	replayedUserTurns = 0;
 	configureGate: Promise<void> | undefined;
 	currentId = "";
 	#pending = new Set<FakePrompt>();
@@ -139,6 +151,15 @@ class FakeAgy implements AgyTransport {
 				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
+				for (let turn = 0; turn < this.replayedUserTurns; turn++) {
+					for (const text of ["replayed", " question"]) {
+						this.options.onUpdate({
+							sessionId: this.currentId,
+							update: { sessionUpdate: "user_message_chunk", content: { type: "text", text } },
+						});
+					}
+					this.text("replayed text must not leak");
+				}
 				this.text("replayed text must not leak");
 				return { configOptions: [...models, ...configOptions] };
 			},
@@ -187,7 +208,7 @@ class FakeAgy implements AgyTransport {
 			update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } },
 		});
 	}
-	call(name = "read", args: Record<string, unknown> = { path: "a.txt" }, id = this.currentId): Promise<McpToolOutput> {
+	call(name = "lsp", args: Record<string, unknown> = { path: "a.txt" }, id = this.currentId): Promise<McpToolOutput> {
 		this.options.onUpdate({
 			sessionId: id,
 			update: {
@@ -198,6 +219,23 @@ class FakeAgy implements AgyTransport {
 			},
 		});
 		return this.options.onCall(name, args, id);
+	}
+	/** agy announces or updates one of its own tool calls. */
+	native(update: Omit<ToolCallUpdate, "sessionUpdate"> & { sessionUpdate?: "tool_call" | "tool_call_update" }): void {
+		this.options.onUpdate({
+			sessionId: this.currentId,
+			update: { sessionUpdate: "tool_call", title: "", ...update } as SessionNotification["update"],
+		});
+	}
+	permission(toolCall: RequestPermissionRequest["toolCall"]): RequestPermissionResponse {
+		return this.options.onPermission({
+			sessionId: this.currentId,
+			toolCall,
+			options: [
+				{ optionId: "yes", name: "Allow", kind: "allow_once" },
+				{ optionId: "no", name: "Reject", kind: "reject_once" },
+			],
+		});
 	}
 	close(): void {
 		if (this.closed) return;
@@ -373,7 +411,7 @@ describe("AgyHost stateful steps", () => {
 		const second = step(state.host, [...state.messages, result(state.first.writer.output)]);
 		expect(await state.output).toEqual({ content: [{ type: "text", text: "actual file body" }], isError: false });
 		state.fake.text("Next file.");
-		const nextOutput = state.fake.call("read", { path: "b.txt" });
+		const nextOutput = state.fake.call("lsp", { path: "b.txt" });
 		await second.done;
 		const third = step(state.host, [
 			...state.messages,
@@ -536,7 +574,7 @@ describe("AgyHost stateful steps", () => {
 		const imageSteer = await state.fake.prompts.next();
 		expect(released).toBe(false);
 		expect(imageSteer.request.prompt).toEqual([
-			{ type: "text", text: `<tool_result id=${JSON.stringify(firstCall.id)} name="read">` },
+			{ type: "text", text: `<tool_result id=${JSON.stringify(firstCall.id)} name="lsp">` },
 			firstImage,
 			{ type: "text", text: "</tool_result>" },
 		]);
@@ -546,13 +584,13 @@ describe("AgyHost stateful steps", () => {
 				{ type: "text", text: "Read image file [image/jpeg]" },
 				{
 					type: "text",
-					text: expect.stringContaining(`<tool_result id=${JSON.stringify(firstCall.id)} name="read">`),
+					text: expect.stringContaining(`<tool_result id=${JSON.stringify(firstCall.id)} name="lsp">`),
 				},
 			],
 			isError: false,
 		});
 		state.fake.text("Checking second image.");
-		const secondOutput = state.fake.call("read", { path: "b.png" });
+		const secondOutput = state.fake.call("lsp", { path: "b.png" });
 		await second.done;
 
 		const secondImage = { type: "image" as const, data: "c2Vjb25k", mimeType: "image/png" };
@@ -575,13 +613,13 @@ describe("AgyHost stateful steps", () => {
 			content: [
 				{
 					type: "text",
-					text: expect.stringContaining(`<tool_result id=${JSON.stringify(secondCall.id)} name="read">`),
+					text: expect.stringContaining(`<tool_result id=${JSON.stringify(secondCall.id)} name="lsp">`),
 				},
 			],
 			isError: false,
 		});
 		expect(combinedSteer.request.prompt).toEqual([
-			{ type: "text", text: `<tool_result id=${JSON.stringify(secondCall.id)} name="read">` },
+			{ type: "text", text: `<tool_result id=${JSON.stringify(secondCall.id)} name="lsp">` },
 			secondImage,
 			{ type: "text", text: "</tool_result>" },
 			{ type: "text", text: "compare both" },
@@ -614,23 +652,13 @@ describe("AgyHost stateful steps", () => {
 		await next.done;
 	});
 
-	it("keeps a detached tool's conversation warm with at most two check-ins, then sends the late result to it", async () => {
-		const state = await parked({ holdLimitMs: 10, checkInIntervalMs: 50 });
+	it("sends agy nothing of its own while a detached tool runs, then the late result to the same conversation", async () => {
+		const state = await parked({ holdLimitMs: 10 });
 		state.clock.fire(10);
 		await state.fake.cancellations.next();
 		expect((await state.output).isError).toBe(true);
-		for (const delay of [0, 50]) {
-			state.clock.fire(delay);
-			const checkIn = await state.fake.prompts.next();
-			expect(textOf(checkIn.request.prompt)).toContain("Reply with only the word: waiting");
-			// A tool call during a check-in is refused and leaves the conversation live.
-			expect((await state.fake.call()).isError).toBe(true);
-			state.fake.text("waiting");
-			checkIn.response.resolve({ stopReason: "end_turn" });
-			await Bun.sleep(0);
-		}
-		// Past two check-ins a longer wait costs more to keep warm than one cold reload.
-		expect([...state.clock.timers.values()].some(timer => timer.ms === 50)).toBe(false);
+		expect(state.clock.timers.size).toBe(0);
+		expect(state.fake.promptHistory).toHaveLength(1);
 
 		const late = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
 		const prompt = await state.fake.prompts.next();
@@ -643,21 +671,19 @@ describe("AgyHost stateful steps", () => {
 	});
 
 	// Contract: the operator's pause (`disabledProviders`) admits no agy process and no agy turn,
-	// whatever key reached the host, and stops a live host's scheduled check-ins.
-	it("refuses turns and spawns and skips check-ins while disabledProviders lists agy", async () => {
-		const state = await parked({ holdLimitMs: 10, checkInIntervalMs: 50 });
+	// whatever key reached the host.
+	it("refuses turns and spawns while disabledProviders lists agy", async () => {
+		const state = await parked({ holdLimitMs: 10 });
 		try {
 			state.clock.fire(10);
 			await state.fake.cancellations.next();
 			await state.output;
 			setDisabledProviders(["antigravity-cli"]);
 			const prompts = state.fake.promptHistory.length;
-			state.clock.fire(0);
-			await Bun.sleep(0);
-			expect(state.fake.promptHistory).toHaveLength(prompts);
 			await expect(
 				step(state.host, [...state.messages, result(state.first.writer.output, "late body")]).done,
 			).rejects.toThrow("listed in disabledProviders");
+			expect(state.fake.promptHistory).toHaveLength(prompts);
 			const fresh = await fixture();
 			await expect(step(fresh.host, [user("hello")]).done).rejects.toThrow("listed in disabledProviders");
 			expect(fresh.instances).toHaveLength(0);
@@ -719,45 +745,6 @@ describe("AgyHost stateful steps", () => {
 			await expect(moved.done).rejects.toThrow("listed in disabledProviders");
 			expect(state.instances).toHaveLength(1);
 		});
-	});
-
-	it("cancels an in-flight check-in as soon as the late result arrives", async () => {
-		const state = await parked({ holdLimitMs: 10, checkInIntervalMs: 50 });
-		state.clock.fire(10);
-		await state.fake.cancellations.next();
-		await state.output;
-		state.clock.fire(0);
-		const checkIn = await state.fake.prompts.next();
-		const late = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
-		await state.fake.cancellations.next();
-		expect(await checkIn.response.promise).toEqual({ stopReason: "cancelled" });
-		const prompt = await state.fake.prompts.next();
-		expect(textOf(prompt.request.prompt)).toContain("late actual body");
-		state.fake.text("Late result received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await late.done;
-		expect(state.fake.created).toHaveLength(1);
-		expect(state.clock.timers.size).toBe(0);
-	});
-
-	it("keeps the conversation when a check-in fails, and stops checking in", async () => {
-		const state = await parked({ holdLimitMs: 10, checkInIntervalMs: 50 });
-		state.clock.fire(10);
-		await state.fake.cancellations.next();
-		await state.output;
-		state.clock.fire(0);
-		const checkIn = await state.fake.prompts.next();
-		checkIn.response.reject(new Error("429 RESOURCE_EXHAUSTED"));
-		await Bun.sleep(0);
-		expect(state.clock.timers.size).toBe(0);
-
-		const late = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
-		const prompt = await state.fake.prompts.next();
-		expect(textOf(prompt.request.prompt)).toContain("late actual body");
-		state.fake.text("Late result received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await late.done;
-		expect(state.fake.created).toHaveLength(1);
 	});
 
 	// Antigravity terms §6(b): the store is agy's, shared with the user's own agy. Disposing a host
@@ -887,7 +874,7 @@ describe("AgyHost stateful steps", () => {
 		const toolResult = result(state.first.writer.output);
 		toolResult.content.push(image);
 		const next = step(state.host, [...state.messages, toolResult], {
-			tools: [...tools, { name: "write", description: "Write", parameters: type({ text: "string" }) }],
+			tools: [...tools, { name: "task", description: "Start a task", parameters: type({ text: "string" }) }],
 		});
 		const restarted = await state.started.next();
 		const prompt = await restarted.prompts.next();
@@ -1011,14 +998,14 @@ describe("AgyHost stateful steps", () => {
 	it("never emits unknown, foreign or unannounced tool calls", async () => {
 		for (const kind of ["unknown", "foreign", "unannounced"] as const) {
 			const state = await fixture();
-			const run = step(state.host, [user("read")]);
+			const run = step(state.host, [user("lsp")]);
 			const fake = await state.started.next();
 			await fake.prompts.next();
 			const call =
 				kind === "unannounced"
-					? fake.options.onCall("read", { path: "a" }, fake.currentId)
+					? fake.options.onCall("lsp", { path: "a" }, fake.currentId)
 					: fake.call(
-							kind === "unknown" ? "missing" : "read",
+							kind === "unknown" ? "missing" : "lsp",
 							{ path: "a" },
 							kind === "foreign" ? crypto.randomUUID() : fake.currentId,
 						);
@@ -1035,17 +1022,17 @@ describe("AgyHost stateful steps", () => {
 		const run = step(state.host, [user("read a.txt")]);
 		const fake = await state.started.next();
 		await fake.prompts.next();
-		const output = await fake.call("read", { path: 2 }, fake.currentId);
+		const output = await fake.call("lsp", { path: 2 }, fake.currentId);
 		const text = output.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 		const [diagnostic, schema] = text.split("Expected schema: ");
-		const advertised = fake.options.tools.find(tool => tool.name === "read")?.inputSchema;
+		const advertised = fake.options.tools.find(tool => tool.name === "lsp")?.inputSchema;
 		if (!advertised) throw new Error("Missing read tool schema");
 		expect(output.isError).toBe(true);
-		expect(diagnostic).toContain("read");
+		expect(diagnostic).toContain("lsp");
 		expect(diagnostic).toContain("path: expected string, received integer");
 		expect(schema).toBe(JSON.stringify(advertised));
 		expect(state.host.hasPendingTurn).toBe(true);
-		const corrected = fake.call("read", { path: "a" });
+		const corrected = fake.call("lsp", { path: "a" });
 		let released = false;
 		void corrected.then(() => {
 			released = true;
@@ -1059,7 +1046,7 @@ describe("AgyHost stateful steps", () => {
 
 	it("returns the expected schema when a required argument is missing", async () => {
 		const fileTool: Tool = {
-			name: "read",
+			name: "lsp",
 			description: "Read a file",
 			parameters: type({ file_path: "string" }),
 		};
@@ -1067,9 +1054,9 @@ describe("AgyHost stateful steps", () => {
 		const run = step(state.host, [user("read a.txt")], { tools: [fileTool] });
 		const fake = await state.started.next();
 		await fake.prompts.next();
-		const output = await fake.call("read", { path: 2 }, fake.currentId);
+		const output = await fake.call("lsp", { path: 2 }, fake.currentId);
 		const text = textOf(output.content);
-		const advertised = fake.options.tools.find(tool => tool.name === "read")?.inputSchema;
+		const advertised = fake.options.tools.find(tool => tool.name === "lsp")?.inputSchema;
 		if (!advertised) throw new Error("Missing read tool schema");
 		expect(output.isError).toBe(true);
 		expect(text).toContain("file_path: is required");
@@ -1104,7 +1091,7 @@ describe("AgyHost stateful steps", () => {
 	it("bounds long diagnostic paths without dropping the expected schema", () => {
 		const message = describeToolArguments(
 			{
-				name: "read",
+				name: "lsp",
 				description: "Read",
 				inputSchema: {
 					type: "object",
@@ -1399,5 +1386,153 @@ describe("AgyHost quota retry notices", () => {
 		await run.done;
 		expect(run.writer.output.content).toEqual([{ type: "text", text: prose.join("") }]);
 		expect(fake.closed).toBe(false);
+	});
+});
+
+// Contract (Antigravity terms §6): agy is the agent. It runs its own file, shell, search and web tools, which
+// OMP records as already executed and pairs with the results agy reports; OMP offers only its other tools over
+// MCP, and OMP's tool set decides which of agy's actions may run.
+describe("agy as its own agent", () => {
+	it("records agy's own tool calls as executed and pairs each with its result before the step ends", async () => {
+		const state = await fixture();
+		const results: ToolResultMessage[] = [];
+		const offered = [...tools, { name: "bash", description: "Run", parameters: type({ command: "string" }) }];
+		const run = step(state.host, [user("run the tests")], { tools: offered }, undefined, {
+			onToolResult: message => {
+				results.push(message);
+			},
+		});
+		const fake = await state.started.next();
+		// OMP's shell is agy's own run_command: it is not offered over MCP.
+		expect(fake.options.tools.map(tool => tool.name)).toEqual(["lsp"]);
+		const prompt = await fake.prompts.next();
+		fake.text("Running them.");
+		fake.native({
+			toolCallId: "n1",
+			title: "run_command",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "bun test" },
+		});
+		fake.native({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "n1",
+			status: "completed",
+			content: [{ type: "content", content: { type: "text", text: "3 pass" } }],
+		});
+		fake.native({ toolCallId: "n2", title: "view_file", kind: "read", status: "in_progress" });
+		fake.text("All pass.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+
+		const calls = run.writer.output.content.filter(block => block.type === "toolCall");
+		expect(calls.map(call => [call.name, call.arguments])).toEqual([
+			["run_command", { CommandLine: "bun test" }],
+			["view_file", { title: "view_file" }],
+		]);
+		expect(calls.every(call => isCursorExecResolved(call))).toBe(true);
+		expect(run.writer.output.stopReason).toBe("stop");
+		// The finished call carries agy's output; the one agy never finished reads as interrupted.
+		expect(results.map(message => [message.toolCallId, message.isError, message.content])).toEqual([
+			[calls[0]!.id, false, [{ type: "text", text: "3 pass" }]],
+			[calls[1]!.id, true, [{ type: "text", text: "(interrupted before it finished)" }]],
+		]);
+
+		// The next request resumes past those results: agy already has them.
+		const next = step(state.host, [user("run the tests"), run.writer.output, ...results, user("commit")], {
+			tools: offered,
+		});
+		const followUp = await fake.prompts.next();
+		expect(followUp.request.prompt).toEqual([{ type: "text", text: "commit" }]);
+		fake.text("Committed.");
+		followUp.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+		expect(fake.created).toHaveLength(1);
+	});
+
+	it("lets agy act only as far as the session's own tools allow", async () => {
+		const state = await fixture();
+		const readOnly = step(state.host, [user("look around")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const decide = (kind: ToolCallUpdate["kind"], title = "x") =>
+			fake.permission({ toolCallId: crypto.randomUUID(), kind, title });
+		// This session offers no file-writing or shell tool, so agy may not write or run commands either.
+		expect(decide("edit")).toEqual({ outcome: { outcome: "selected", optionId: "no" } });
+		expect(decide("execute")).toEqual({ outcome: { outcome: "selected", optionId: "no" } });
+		expect(decide("think")).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+		// OMP's own tools over MCP pass; OMP's loop applies its own policy when it runs them.
+		expect(decide("other", "mcp_ide-tools_lsp")).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+		fake.text("Done.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await readOnly.done;
+		// Outside a request nothing may run.
+		expect(decide("think")).toEqual({ outcome: { outcome: "selected", optionId: "no" } });
+
+		const writes = step(state.host, [user("look around"), readOnly.writer.output, user("fix it")], {
+			tools: [...tools, { name: "edit", description: "Edit", parameters: type({ path: "string" }) }],
+		});
+		const second = await fake.prompts.next();
+		expect(decide("edit")).toEqual({ outcome: { outcome: "selected", optionId: "yes" } });
+		expect(decide("execute")).toEqual({ outcome: { outcome: "selected", optionId: "no" } });
+		fake.text("Fixed.");
+		second.response.resolve({ stopReason: "end_turn" });
+		await writes.done;
+	});
+
+	it("resumes agy's saved conversation after a restart only when it holds exactly the recorded prompts", async () => {
+		const first = await fixture();
+		const run = step(first.host, [user("remember zebra")]);
+		const fake = await first.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Noted.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const reply = run.writer.output;
+		expect(reply.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 1 });
+		const history = [user("remember zebra"), reply, user("what was it?")];
+
+		// A new process whose saved copy matches continues the conversation with only the new input.
+		const restarted = await fixture({
+			startTransport: async input => {
+				const agy = new FakeAgy(input);
+				agy.replayedUserTurns = 1;
+				restarted.instances.push(agy);
+				restarted.started.push(agy);
+				return agy;
+			},
+		});
+		const resumed = step(restarted.host, history);
+		const agy = await restarted.started.next();
+		const next = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(next.request.prompt).toEqual([{ type: "text", text: "what was it?" }]);
+		agy.text("Zebra.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
+
+		// A saved copy that does not match is not resumed: a new conversation starts with a handoff.
+		const diverged = await fixture({
+			startTransport: async input => {
+				const other = new FakeAgy(input);
+				other.replayedUserTurns = 3;
+				diverged.instances.push(other);
+				diverged.started.push(other);
+				return other;
+			},
+		});
+		const fresh = step(diverged.host, history);
+		const other = await diverged.started.next();
+		const handoff = await other.prompts.next();
+		expect(other.loads).toEqual([fake.currentId]);
+		expect(other.created).toHaveLength(1);
+		expect(textOf(handoff.request.prompt)).toContain("<handoff>");
+		expect(textOf(handoff.request.prompt)).toContain("remember zebra");
+		expect(handoff.request.prompt.at(-1)).toEqual({ type: "text", text: "what was it?" });
+		other.text("Zebra.");
+		handoff.response.resolve({ stopReason: "end_turn" });
+		await fresh.done;
 	});
 });

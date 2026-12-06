@@ -1,7 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import {
-	REPLAY_BUDGET_BYTES,
-	replayPrompt,
+	HANDOFF_BUDGET_BYTES,
+	handoffPrompt,
+	ledgerEntries,
+	PROMPT_BUDGET_BYTES,
+	planTurn,
 	toolResultImagesPrompt,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type {
@@ -51,7 +54,7 @@ function toolResult(toolCallId: string, text: string): ToolResultMessage {
 	};
 }
 
-describe("replayPrompt", () => {
+describe("agy prompts", () => {
 	it("extracts only image blocks with a tool_result envelope for live MCP continuations", () => {
 		expect(toolResultImagesPrompt(toolResult("call-1", "plain text"))).toEqual([]);
 		const first = { type: "image" as const, data: "Zmlyc3Q=", mimeType: "image/jpeg" };
@@ -81,29 +84,46 @@ describe("replayPrompt", () => {
 			text: `<tool_result id=${JSON.stringify(quoted.toolCallId)} name=${JSON.stringify(quoted.toolName)}>`,
 		});
 	});
-	it("fits a long history under agy's prompt limit, keeping the newest messages and the whole new input", () => {
+	it("briefs a fresh conversation on the earlier text only, newest first within its budget, then the whole input", () => {
 		const history: Message[] = [];
-		for (let index = 0; index < 120; index++) {
-			history.push(user(`question ${index} ${"q".repeat(1500)}`), assistant(`answer ${index} ${"a".repeat(1500)}`));
+		for (let index = 0; index < 60; index++) {
+			history.push(
+				user(`question ${index} ${"q".repeat(1500)}`),
+				assistant(`answer ${index} ${"a".repeat(1500)}`, [`call-${index}`]),
+				toolResult(`call-${index}`, `TOOL-OUTPUT-${index}`),
+			);
 		}
-		history.push(toolResult("call-big", `HUGE-${"t".repeat(100_000)}-END`));
-		const { blocks, omitted } = replayPrompt([...history, user("NEW: the code word is zebra.")]);
+		history.push(assistant(`LONG-${"r".repeat(20_000)}-TAIL`));
+		const { blocks, omitted, truncated } = handoffPrompt([...history, user("NEW: the code word is zebra.")]);
 
 		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
-		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(REPLAY_BUDGET_BYTES);
+		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(HANDOFF_BUDGET_BYTES + 2_000);
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "NEW: the code word is zebra." });
-		// The earliest turns go first; the model is told how many.
-		expect(omitted).toBeGreaterThan(0);
+		// Text only: no tool calls, no tool results.
+		expect(text).not.toContain("TOOL-OUTPUT-");
+		expect(text).not.toContain("call-59");
+		// The newest messages stay, the earliest go first, and the model is told how many.
+		expect(text).toContain("answer 59 ");
 		expect(text).not.toContain("question 0 ");
-		expect(text).toContain("answer 119 ");
-		expect(text).toContain(`The ${omitted} earliest messages are not shown`);
-		// One oversized result is trimmed with a visible marker instead of crowding out the rest.
-		expect(text).toContain("HUGE-");
-		expect(text).not.toContain("-END");
-		expect(text).toMatch(/\[… \d+ bytes of this message omitted …\]/);
+		expect(omitted).toBeGreaterThan(0);
+		expect(text).toContain(`The ${omitted} earliest messages are not included`);
+		// One long reply is cut with a visible marker instead of crowding out the rest.
+		expect(truncated).toBe(1);
+		expect(text).toContain("LONG-");
+		expect(text).not.toContain("-TAIL");
 	});
 
 	it("refuses new input larger than agy's prompt limit instead of losing its end", () => {
-		expect(() => replayPrompt([user("x".repeat(REPLAY_BUDGET_BYTES + 1))])).toThrow(/accepts at most/);
+		expect(() => handoffPrompt([user("x".repeat(PROMPT_BUDGET_BYTES + 1))])).toThrow(/accepts at most/);
+	});
+
+	it("resumes past the results of tools agy ran itself, which agy already holds", () => {
+		const reply = assistant("Ran it.", ["agy_native-1"]);
+		const history: Message[] = [user("run the tests"), { ...reply, stopReason: "stop" }];
+		const ledger = { entries: ledgerEntries(history), nativeToolCallIds: ["agy_native-1"] };
+		const next = [...history, toolResult("agy_native-1", "3 passed"), user("now commit")];
+		expect(planTurn(next, ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [user("now commit")] });
+		// Any other tool result after the reply is not agy's to skip.
+		expect(planTurn([...history, toolResult("other", "x"), user("now commit")], ledger).kind).toBe("fresh");
 	});
 });

@@ -179,8 +179,15 @@ process.exit(0);
 			expect(acp.every(line => line.env.sshTty === null && line.env.override === "90%")).toBe(true);
 			expect(JSON.stringify(acp)).not.toContain("legacy-access-secret");
 			expect(JSON.stringify(acp)).not.toContain("legacy-refresh-secret");
-			// OMP's agent definition sits in agy's config under OMP's own name.
-			expect(await Bun.file(path.join(root, ".gemini", "config", "agents", "omp-bridge.md")).exists()).toBe(true);
+			// agy runs as its own agent (terms §6): OMP writes no agent of its own into agy's config,
+			// lifts none of agy's permission checks, names itself, and sends no prompt of its own.
+			expect(await Bun.file(path.join(root, ".gemini", "config", "agents", "omp-bridge.md")).exists()).toBe(false);
+			expect(acp[0].args).not.toContain("--agent");
+			expect(acp[0].args).not.toContain("--dangerously-skip-permissions");
+			expect(acp.find(line => line.method === "initialize")?.params.clientInfo).toMatchObject({ name: "oh-my-pi" });
+			const created = acp.filter(line => line.method === "session/new");
+			expect(created.length).toBeGreaterThan(0);
+			for (const line of created) expect(line.params._meta).toBeUndefined();
 		},
 		30_000,
 	);

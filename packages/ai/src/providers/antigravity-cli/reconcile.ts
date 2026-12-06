@@ -5,7 +5,7 @@ import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import type { DeveloperMessage, ImageContent, Message, TextContent, ToolResultMessage, UserMessage } from "../../types";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
-import transcriptTemplate from "./transcript.md" with { type: "text" };
+import handoffTemplate from "./handoff.md" with { type: "text" };
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
@@ -18,6 +18,8 @@ export interface LedgerEntry {
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
+	/** Calls agy ran itself in the last step; their results follow it in omp's transcript, and agy has them. */
+	nativeToolCallIds?: readonly string[];
 }
 
 /** New user-side input for agy. */
@@ -34,8 +36,13 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		messages.length > ledger.entries.length &&
 		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
 	) {
-		// agy keeps its own record of a turn that was cancelled in place.
-		const tail = messages.slice(ledger.entries.length).filter(message => !isCancelledReply(message));
+		// agy keeps its own record of a turn that was cancelled in place, and of the tools it ran itself.
+		const native = new Set(ledger.nativeToolCallIds);
+		const tail = messages
+			.slice(ledger.entries.length)
+			.filter(
+				message => !isCancelledReply(message) && !(message.role === "toolResult" && native.has(message.toolCallId)),
+			);
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&
@@ -81,72 +88,137 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 
 /**
  * agy keeps the first ~192,000 bytes of a prompt's text and silently drops the rest
- * (measured on 1.5.12). A replay stays under this budget, leaving room for agy's own wrapper.
+ * (measured on 1.5.12). New input alone must stay under this budget.
  */
-export const REPLAY_BUDGET_BYTES = 180_000;
-/** One replayed message may use at most this much text, so a huge tool result cannot crowd out the rest. */
-const REPLAYED_MESSAGE_BYTES = 24_000;
+export const PROMPT_BUDGET_BYTES = 180_000;
+/**
+ * A handoff carries the earlier conversation's text within this budget. A longer history is summarized
+ * first: switching onto agy compacts when {@link antigravityCliHandoffKeepsHistory} is false.
+ */
+export const HANDOFF_BUDGET_BYTES = 48_000;
+/** One handed-off message may use at most this much text, so one long reply cannot crowd out the rest. */
+const HANDOFF_MESSAGE_BYTES = 8_000;
 
 /**
- * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
- * The newest history that fits the budget is kept; `omitted` counts the earliest messages left out,
- * and `truncated` the kept ones cut to {@link REPLAYED_MESSAGE_BYTES}.
- * Trailing input is never cut: input over the budget alone is an error, not a silent truncation.
+ * Brief a fresh agy conversation on the earlier one, then send the new input. The brief holds the earlier
+ * user and assistant text, newest kept first within {@link HANDOFF_BUDGET_BYTES}, without tool calls, tool
+ * results or thinking; agy reads the workspace for the current state. The work in progress is kept whole: the
+ * last reply with its tool calls, and the results that followed it, so a conversation that lost its process
+ * mid-tool continues where it stopped. `omitted` counts the earliest messages left out, and `truncated` the
+ * kept ones cut to {@link HANDOFF_MESSAGE_BYTES}. New input is never cut: input over
+ * {@link PROMPT_BUDGET_BYTES} alone is an error, not a silent truncation.
  */
-export function replayPrompt(replay: readonly Message[]): {
+export function handoffPrompt(messages: readonly Message[]): {
 	blocks: ContentBlock[];
 	omitted: number;
 	truncated: number;
 } {
-	let split = replay.length;
-	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
+	let split = messages.length;
+	while (split > 0 && isInputMessage(messages[split - 1]!)) split--;
+	const input = messages.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
 	const inputBytes = textBytes(input);
-	if (inputBytes > REPLAY_BUDGET_BYTES) {
+	if (inputBytes > PROMPT_BUDGET_BYTES) {
 		throw new Error(
-			`This message has ${Math.ceil(inputBytes / 1000)} KB of text; Antigravity CLI accepts at most ${REPLAY_BUDGET_BYTES / 1000} KB in one prompt.`,
+			`This message has ${Math.ceil(inputBytes / 1000)} KB of text; Antigravity CLI accepts at most ${PROMPT_BUDGET_BYTES / 1000} KB in one prompt.`,
 		);
 	}
-	if (split === 0) return { blocks: input, omitted: 0, truncated: 0 };
-	const history = replay.slice(0, split);
-	const header = (omitted: number): ContentBlock => ({
-		type: "text",
-		text: `${prompt.render(transcriptTemplate, { omitted }).trimEnd()}\n`,
+	const earlier = messages.slice(0, split);
+	// The last reply that called a tool, and the results after it, are the work in progress.
+	const last = earlier.findLastIndex(message => message.role === "assistant");
+	const inProgress =
+		last >= 0 && earlier.slice(last + 1).some(message => message.role === "toolResult") ? earlier.slice(last) : [];
+	const history = earlier.slice(0, earlier.length - inProgress.length).flatMap(message => {
+		const text = handoffText(message);
+		return text ? [{ role: message.role, text }] : [];
 	});
-	const kept: ContentBlock[][] = [];
-	let truncated = 0;
-	let used = inputBytes + textBytes([header(history.length)]) + 64;
+	if (history.length === 0 && inProgress.length === 0) return { blocks: input, omitted: 0, truncated: 0 };
+	const current = inProgress.flatMap(message => inProgressBlocks(message));
+	let truncated = inProgress.filter(message => inProgressBytes(message) > HANDOFF_MESSAGE_BYTES).length;
+	const kept: string[] = [];
+	let used = textBytes(current);
 	for (let index = history.length - 1; index >= 0; index--) {
-		const replayed = historyBlocks(history[index]!);
-		const size = textBytes(replayed.blocks);
-		if (used + size > REPLAY_BUDGET_BYTES) break;
-		kept.unshift(replayed.blocks);
-		if (replayed.truncated) truncated++;
+		const { role, text } = history[index]!;
+		const capped = capText([{ type: "text", text }], HANDOFF_MESSAGE_BYTES)[0];
+		const body = capped?.type === "text" ? capped.text : text;
+		const entry = `<${role}>\n${body}\n</${role}>`;
+		const size = Buffer.byteLength(entry);
+		if (used + size > HANDOFF_BUDGET_BYTES) break;
+		kept.unshift(entry);
+		if (Buffer.byteLength(text) > HANDOFF_MESSAGE_BYTES) truncated++;
 		used += size;
 	}
 	const omitted = history.length - kept.length;
-	return {
-		blocks: [header(omitted), ...kept.flat(), { type: "text", text: "</conversation-checkpoint>" }, ...input],
-		omitted,
-		truncated,
-	};
+	const brief = prompt.render(handoffTemplate, { omitted, messages: kept.join("\n") }).trimEnd();
+	const blocks: ContentBlock[] = [{ type: "text", text: `${brief}\n` }];
+	if (current.length > 0) {
+		blocks.push(
+			{ type: "text", text: "<in_progress>\nThe last reply and the tool results that followed it:\n" },
+			...current,
+			{ type: "text", text: "</in_progress>\n" },
+		);
+	}
+	return { blocks: [...blocks, ...input], omitted, truncated };
+}
+
+/** A message of the work in progress, whole but for text over {@link HANDOFF_MESSAGE_BYTES}. */
+function inProgressBlocks(message: Message): ContentBlock[] {
+	const body: ContentBlock[] = [];
+	if (message.role === "toolResult") {
+		const attrs = ` name=${JSON.stringify(message.toolName)}${message.isError ? " error=true" : ""}`;
+		return [
+			{ type: "text", text: `<tool_result${attrs}>` },
+			...capText(contentBlocks(message.content), HANDOFF_MESSAGE_BYTES),
+			{ type: "text", text: "</tool_result>" },
+		];
+	}
+	if (typeof message.content === "string") body.push({ type: "text", text: message.content });
+	else
+		for (const part of message.content) {
+			if (part.type === "text") body.push({ type: "text", text: part.text });
+			else if (part.type === "image") body.push({ type: "image", data: part.data, mimeType: part.mimeType });
+			else if (part.type === "toolCall") {
+				body.push({
+					type: "text",
+					text: `<tool_call name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+				});
+			}
+		}
+	return [
+		{ type: "text", text: `<${message.role}>` },
+		...capText(body, HANDOFF_MESSAGE_BYTES),
+		{ type: "text", text: `</${message.role}>` },
+	];
+}
+
+function inProgressBytes(message: Message): number {
+	if (typeof message.content === "string") return Buffer.byteLength(message.content);
+	let total = 0;
+	for (const part of message.content) if (part.type === "text") total += Buffer.byteLength(part.text);
+	return total;
 }
 
 /**
- * Whether agy, with no live conversation to resume, would receive all of `messages`: without a
- * ledger {@link planTurn} starts fresh, and its replay must keep every message whole. A replay over
- * {@link REPLAY_BUDGET_BYTES} leaves the oldest history out, a message over
- * {@link REPLAYED_MESSAGE_BYTES} is cut, and input over the budget alone is refused.
+ * Whether a fresh agy conversation would be briefed on all of `messages`: whole, with nothing left out or cut.
+ * A live conversation to resume needs no brief.
  */
-export function antigravityCliReplayKeepsHistory(messages: readonly Message[]): boolean {
+export function antigravityCliHandoffKeepsHistory(messages: readonly Message[]): boolean {
 	const plan = planTurn(messages, undefined);
 	if (plan.kind === "resume") return true;
 	try {
-		const { omitted, truncated } = replayPrompt(plan.replay);
+		const { omitted, truncated } = handoffPrompt(plan.replay);
 		return omitted === 0 && truncated === 0;
 	} catch {
 		return false;
 	}
+}
+
+/** The visible text a handoff carries for one earlier message; none for tool results. */
+function handoffText(message: Message): string {
+	if (message.role === "toolResult") return "";
+	if (typeof message.content === "string") return message.content.trim();
+	const parts: string[] = [];
+	for (const part of message.content) if (part.type === "text" && part.text.trim()) parts.push(part.text.trim());
+	return parts.join("\n\n");
 }
 
 /** A reply that ended in an abort without calling a tool; agy holds its own record of it. */
@@ -156,45 +228,6 @@ function isCancelledReply(message: Message): boolean {
 		message.stopReason === "aborted" &&
 		!message.content.some(block => block.type === "toolCall")
 	);
-}
-
-/** A history message's replay blocks, and whether its text was cut to {@link REPLAYED_MESSAGE_BYTES}. */
-function historyBlocks(message: Message): { blocks: ContentBlock[]; truncated: boolean } {
-	const tag = message.role === "toolResult" ? "tool_result" : message.role;
-	const attrs =
-		message.role === "toolResult"
-			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-			: "";
-	const body: ContentBlock[] = [];
-	if (typeof message.content === "string") body.push({ type: "text", text: message.content });
-	else
-		for (const part of message.content) {
-			switch (part.type) {
-				case "text":
-					body.push({ type: "text", text: part.text });
-					break;
-				case "image":
-					body.push({ type: "image", data: part.data, mimeType: part.mimeType });
-					break;
-				case "thinking":
-					body.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-					break;
-				case "toolCall":
-					body.push({
-						type: "text",
-						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-					});
-					break;
-			}
-		}
-	return {
-		blocks: [
-			{ type: "text", text: `<${tag}${attrs}>` },
-			...capText(body, REPLAYED_MESSAGE_BYTES),
-			{ type: "text", text: `</${tag}>` },
-		],
-		truncated: textBytes(body) > REPLAYED_MESSAGE_BYTES,
-	};
 }
 
 /** Keep each text block's head within `limit` bytes for the message, marking what was cut. */

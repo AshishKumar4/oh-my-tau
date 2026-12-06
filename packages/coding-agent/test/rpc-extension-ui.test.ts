@@ -435,9 +435,10 @@ export default function(pi) {
 				expect(await rpc.request({ type: "login", providerId: "antigravity-cli", id: "login" })).toMatchObject({
 					command: "login",
 					success: false,
-					error: expect.stringMatching(/requires secret input.*Use the terminal UI to log in/),
+					error: expect.stringMatching(/Use the terminal UI to log in/),
 				});
-				expect(uiMethods).toEqual(["input", "open_url"]);
+				// agy keeps its own Google sign-in: OMP never opens a sign-in page for it.
+				expect(uiMethods).not.toContain("open_url");
 			} finally {
 				await rpc.close();
 			}

@@ -6,7 +6,7 @@
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
-import type { Context, Model, StreamFunction, StreamOptions } from "../types";
+import type { Context, CursorToolResultHandler, Model, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { AgyHost } from "./antigravity-cli/host";
@@ -16,6 +16,8 @@ import { StepWriter } from "./antigravity-cli/step-writer";
 export interface AntigravityCliOptions extends StreamOptions {
 	/** Selected model's native `thought_level`. */
 	reasoning?: Effort;
+	/** Receives the results of the tools agy runs itself, while their assistant message is still open. */
+	onToolResult?: CursorToolResultHandler;
 }
 
 interface RetainedHost {
@@ -62,6 +64,7 @@ async function runStep(
 		cwd: options.cwd,
 		reasoning: options.reasoning,
 		signal: options.signal,
+		onToolResult: options.onToolResult,
 	};
 	const sessions = options.providerSessionState;
 	const key = `antigravity-acp:${options.sessionId ?? "default"}`;
