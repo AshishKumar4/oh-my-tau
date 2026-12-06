@@ -4763,7 +4763,11 @@ export async function runFollowUpTurnOnThisThread(options: FollowUpTurnOptions):
 function attachDrivingMonitor(monitor: SubagentRunMonitor, session: AgentSession): () => void {
 	const detach = monitor.attach(session);
 	const disown = session.ownContinuations();
+	// A cancelled run drives no further turn: a lane's next wake opens a run of its own while this one's teardown
+	// is still ahead, and that run, not this one, owns the work it starts.
+	monitor.abortSignal.addEventListener("abort", disown, { once: true });
 	return () => {
+		monitor.abortSignal.removeEventListener("abort", disown);
 		disown();
 		detach();
 	};

@@ -48,7 +48,7 @@ const NATIVE_ANTHROPIC_MODEL = getBundledModel<"anthropic-messages">("anthropic"
 const NATIVE_RESPONSES_MODEL = getBundledModel<"openai-responses">("opencode-zen", "muse-spark-1.3-contributor-free");
 const NATIVE_COMPLETIONS_MODEL = getBundledModel<"openai-completions">(
 	"cloudflare-ai-gateway",
-	"workers-ai/@cf/zai-org/glm-5.3-flash",
+	"workers-ai/@cf/zai-org/glm-5.3",
 );
 const CODEX_MODEL = buildModel({
 	id: "gpt-6-astra",

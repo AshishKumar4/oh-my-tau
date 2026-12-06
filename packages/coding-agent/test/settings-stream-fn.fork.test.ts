@@ -156,7 +156,7 @@ describe("createSettingsAwareStreamFn", () => {
 
 	it("counts a cold request apart from an earlier replaying one", () => {
 		const copilot: Model = {
-			...getBundledModel("github-copilot", "gpt-5.4"),
+			...getBundledModel("github-copilot", "gpt-5.2"),
 			contextWindow: 10_000,
 			maxTokens: 9_000,
 		};

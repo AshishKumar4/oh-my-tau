@@ -87,7 +87,7 @@ const TARGETS: Record<TargetLabel, SwitchTarget> = {
 	astra: { family: "codex-responses", provider: "openai-codex", id: "gpt-6-astra", profile: "codex" },
 	sol: { family: "codex-responses", provider: "openai-codex", id: "gpt-5.6-sol", profile: "codex" },
 	muse: { family: "openai-responses", provider: "opencode-zen", id: "muse-spark-1.3-contributor-free" },
-	glm: { family: "openai-completions", provider: "cloudflare-ai-gateway", id: "workers-ai/@cf/zai-org/glm-5.3-flash" },
+	glm: { family: "openai-completions", provider: "cloudflare-ai-gateway", id: "workers-ai/@cf/zai-org/glm-5.3" },
 };
 
 const USER: Message = { role: "user", content: "list the repo", timestamp: 1 };

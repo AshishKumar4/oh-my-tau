@@ -102,6 +102,11 @@ describe("AgentStorage model perf aggregates", () => {
 					"AgentStorage.close();",
 					`const db = new Database(${JSON.stringify(path.join(agentDir, "agent.db"))});`,
 					'db.run("INSERT OR REPLACE INTO meta VALUES (?, ?)", ["model_perf_backfill", "complete"]);',
+					// A v5 or v6 database predates the v7 frecency columns; drop them so the fixture has that shape.
+					`for (const { name } of db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%_usage'").all()) {`,
+					'\tconst columns = new Set(db.query(`PRAGMA table_info(${name})`).all().map(column => column.name));',
+					'\tfor (const column of ["frecency", "frecency_at", "frecency_count"]) if (columns.has(column)) db.run(`ALTER TABLE ${name} DROP COLUMN ${column}`);',
+					"}",
 					'db.run("DELETE FROM schema_version");',
 					`db.run("INSERT INTO schema_version VALUES (?)", [${version}]);`,
 					"db.close();",

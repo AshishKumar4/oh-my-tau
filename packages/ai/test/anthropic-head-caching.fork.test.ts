@@ -16,7 +16,7 @@ import { describe, expect, it } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { claudeCodeSystemInstruction } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
+import { claudeBillingHeaderPrefix, claudeCodeSystemInstruction } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
@@ -127,6 +127,14 @@ function assistantMessage(text: string, timestamp: number): AssistantMessage {
  * claude-code catalog profile, so a `harnessProfile: null` override is the
  * user's `harness.mode: native` on the same model.
  */
+/**
+ * The system blocks the prompt cache compares. Claude Code's billing block carries per-prompt and per-turn
+ * fields that change on every request (2.1.336), so it stays out of the comparison, as in Claude Code.
+ */
+function cachedSystem(body: MessageCreateParams): TextBlockParam[] {
+	return textSystemBlocks(body).filter(block => !block.text.startsWith(claudeBillingHeaderPrefix));
+}
+
 describe("anthropic cache breakpoints per harness profile", () => {
 	const PROFILED_MODEL = buildModel({ ...MODEL_SPEC, id: "claude-opus-5", name: "Claude Opus 5" });
 	const HEAD_TTL = { type: "ephemeral", ttl: "1h" } as const;
@@ -343,7 +351,7 @@ describe("anthropic cache breakpoints per harness profile", () => {
 					options,
 				);
 				expect(JSON.stringify(second.body.tools)).toBe(JSON.stringify(first.body.tools));
-				expect(JSON.stringify(second.body.system)).toBe(JSON.stringify(first.body.system));
+				expect(JSON.stringify(cachedSystem(second.body))).toBe(JSON.stringify(cachedSystem(first.body)));
 				expect(findCachedMessageIndices(first.body)).toEqual([0]);
 				expect(findCachedMessageIndices(second.body)).toEqual([1, 2]);
 			}
@@ -366,8 +374,8 @@ describe("anthropic cache breakpoints per harness profile", () => {
 			const first = (await capture("/work/a", "Role: spawn 1")).body;
 			const second = (await capture("/work/b", "Role: spawn 2")).body;
 			expect(JSON.stringify(second.tools)).toBe(JSON.stringify(first.tools));
-			const firstSystem = textSystemBlocks(first);
-			const secondSystem = textSystemBlocks(second);
+			const firstSystem = cachedSystem(first);
+			const secondSystem = cachedSystem(second);
 			const anchorIndex = firstSystem.findIndex(block => block.cache_control != null);
 			expect(firstSystem[anchorIndex]?.text).toBe(STATIC_PROMPT[1]);
 			expect(JSON.stringify(secondSystem.slice(0, anchorIndex + 1))).toBe(
