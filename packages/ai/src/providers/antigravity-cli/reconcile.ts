@@ -20,6 +20,8 @@ export interface Ledger {
 	pendingToolCallId?: string;
 	/** Calls agy ran itself in the last step; their results follow it in omp's transcript, and agy has them. */
 	nativeToolCallIds?: readonly string[];
+	/** Digests of the input agy took while the last step ran; omp's transcript records it after that step. */
+	steered?: readonly string[];
 }
 
 /** New user-side input for agy. */
@@ -36,13 +38,22 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		messages.length > ledger.entries.length &&
 		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
 	) {
-		// agy keeps its own record of a turn that was cancelled in place, and of the tools it ran itself.
+		// agy keeps its own record of a turn that was cancelled in place, of the tools it ran itself, and of the
+		// input it took mid-step.
 		const native = new Set(ledger.nativeToolCallIds);
-		const tail = messages
-			.slice(ledger.entries.length)
-			.filter(
-				message => !isCancelledReply(message) && !(message.role === "toolResult" && native.has(message.toolCallId)),
-			);
+		const steered = new Map<string, number>();
+		for (const digest of ledger.steered ?? []) steered.set(digest, (steered.get(digest) ?? 0) + 1);
+		const tail = messages.slice(ledger.entries.length).filter(message => {
+			if (isCancelledReply(message) || (message.role === "toolResult" && native.has(message.toolCallId)))
+				return false;
+			if (message.role !== "user" || steered.size === 0) return true;
+			const digest = transcriptDigest([message]);
+			const left = steered.get(digest);
+			if (left === undefined) return true;
+			if (left > 1) steered.set(digest, left - 1);
+			else steered.delete(digest);
+			return false;
+		});
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&

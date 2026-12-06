@@ -175,6 +175,8 @@ interface ActiveStep {
 	aborted: boolean;
 	/** The abort cancelled agy's turn in place; the process and conversation stay live. */
 	cancelledInPlace: boolean;
+	/** Digests of the input agy took while this step ran; OMP records it after the step. */
+	steered: string[];
 }
 
 interface PendingCall {
@@ -271,6 +273,7 @@ export class AgyHost implements ProviderSessionState {
 			controller: new AbortController(),
 			aborted: false,
 			cancelledInPlace: false,
+			steered: [],
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
@@ -398,10 +401,11 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * Deliver the user's queued input into agy's running turn: wait for the reply in flight to close, then send
-	 * the input as a new prompt, which agy reads as a steer and answers by settling the prompt it replaces. The
-	 * input is accepted once sent: agy holds it from then on. A step parked on an OMP tool call, or one that is
-	 * ending, refuses it, and the agent loop sends it with the next request.
+	 * Deliver queued input (the user's steering, peer messages, background notices) into agy's running turn: wait
+	 * for the reply in flight to close, then send the input as a new prompt, which agy reads as a steer and answers
+	 * by settling the prompt it replaces. The input is accepted once sent: agy holds it from then on, so the next
+	 * request skips it. A step parked on an OMP tool call, or one that is ending, refuses it, and the agent loop
+	 * sends it with the next request.
 	 */
 	async #steer(step: ActiveStep, source: LiveSteering, signal: AbortSignal): Promise<void> {
 		try {
@@ -432,6 +436,7 @@ export class AgyHost implements ProviderSessionState {
 				this.#releaseHeld(step.writer);
 				this.#prompt(blocks);
 				claim.accept();
+				step.steered.push(...claim.messages.map(message => transcriptDigest([message])));
 				logger.debug("Antigravity CLI steered its running turn", { messages: claim.messages.length });
 			}
 		} catch (error) {
@@ -646,7 +651,11 @@ export class AgyHost implements ProviderSessionState {
 		const payload = reply.providerPayload;
 		if (payload?.type !== "antigravityCli" || payload.prompts === undefined) return undefined;
 		const nativeToolCallIds = reply.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
-		const ledger: Ledger = { entries: ledgerEntries(messages.slice(0, index + 1)), nativeToolCallIds };
+		const ledger: Ledger = {
+			entries: ledgerEntries(messages.slice(0, index + 1)),
+			nativeToolCallIds,
+			steered: payload.steered,
+		};
 		const plan = planTurn(messages, ledger);
 		if (plan.kind !== "resume") return undefined;
 		let replayedTurns: number;
@@ -807,7 +816,7 @@ export class AgyHost implements ProviderSessionState {
 		}
 		step.cancelledInPlace = true;
 		this.#settleNative(step);
-		this.#ledger = { entries: ledgerEntries(step.messages) };
+		this.#ledger = { entries: ledgerEntries(step.messages), steered: step.steered };
 		const settled = this.#cancelTurn()
 			.catch(() => {
 				this.#ledger = undefined;
@@ -891,8 +900,9 @@ export class AgyHost implements ProviderSessionState {
 			conversationId,
 			digest,
 			prompts: this.#conversation?.prompts,
+			steered: step.steered.length > 0 ? step.steered : undefined,
 		});
-		this.#ledger = { entries, pendingToolCallId: id, nativeToolCallIds: nativeIds(step) };
+		this.#ledger = { entries, pendingToolCallId: id, nativeToolCallIds: nativeIds(step), steered: step.steered };
 		step.done.resolve();
 		return result.promise;
 	}
@@ -1077,8 +1087,9 @@ export class AgyHost implements ProviderSessionState {
 			conversationId: turn.conversationId,
 			digest: transcriptDigest(transcript),
 			prompts: this.#conversation?.prompts,
+			steered: step.steered.length > 0 ? step.steered : undefined,
 		});
-		this.#ledger = { entries, nativeToolCallIds: nativeIds(step) };
+		this.#ledger = { entries, nativeToolCallIds: nativeIds(step), steered: step.steered };
 		step.done.resolve();
 	}
 

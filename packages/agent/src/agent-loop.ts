@@ -66,7 +66,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { type HarnessProfile, resolveHarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
+import { type HarnessProfile, isAgentClient, resolveHarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
 import { cloneJsonTree, isRecord, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
@@ -1367,6 +1367,32 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	// Asides an agent client's live steering took; no queue takes them back.
+	const liveAsides = new WeakSet<AgentMessage>();
+	/**
+	 * An agent client answers live input inside the turn it is running, so that input belongs to this
+	 * turn, not the next request. An abort hands steering back to the agent's queue, but asides have no
+	 * other owner, so a turn that ends here keeps them whether or not they were delivered. Deferred input
+	 * of a turn that continues still goes with the next request.
+	 */
+	const recordAgentClientLiveInput = (ending: boolean): void => {
+		const dropping = ending || signal?.aborted === true;
+		const delivered = liveAccepted.filter(message => liveAsides.has(message) || !signal?.aborted);
+		for (const message of delivered) {
+			if (message.role === "user") message.liveSteered = true;
+		}
+		const recorded = dropping
+			? [...delivered, ...liveDeferred.filter(message => liveAsides.has(message))]
+			: delivered;
+		for (const message of recorded) {
+			currentContext.messages.push(message);
+			newMessages.push(message);
+			(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+		}
+		emitInputMessages(stream, recorded);
+		liveAccepted = [];
+		if (dropping) liveDeferred = [];
+	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
@@ -1557,7 +1583,7 @@ async function runLoopBody(
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
 					laps?.lap("prepareProviderMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
-					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
+					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall, liveAsides);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 					laps?.lap("beforeModelCallMs");
 				} catch (error) {
@@ -1769,6 +1795,7 @@ async function runLoopBody(
 							status: message.stopReason === "aborted" ? "aborted" : "error",
 						});
 					}
+					if (preparedProviderCall.agentClient) recordAgentClientLiveInput(true);
 					await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, { willContinue: false });
 					turnOpen = false;
 
@@ -1877,7 +1904,8 @@ async function runLoopBody(
 						config,
 						telemetry,
 						invokeAgentSpan,
-						[...liveAccepted, ...liveDeferred],
+						// An agent client chose these calls after answering its live input.
+						preparedProviderCall.agentClient ? liveDeferred : [...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
@@ -1969,6 +1997,7 @@ async function runLoopBody(
 					hasMoreToolCalls = true;
 				}
 
+				if (preparedProviderCall.agentClient) recordAgentClientLiveInput(false);
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
@@ -2094,6 +2123,8 @@ interface PreparedProviderCall {
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
+	/** The provider runs its own agent loop, so one response is the client's whole turn. */
+	agentClient: boolean;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 }
@@ -2126,21 +2157,52 @@ export function steeringQueueState(messages: readonly AgentMessage[], count = me
  * transforms (steering envelope, redaction) — never the whole transcript.
  * Provider-context transforms rewrite images, so image-bearing steering waits
  * for the boundary rather than risk bytes the next request would not replay.
+ * An agent client's response spans the client's own model calls and tools, the
+ * steps where asides (peer messages, background notices) land, so it is offered
+ * those too; `liveAsides` collects the ones it takes.
  */
 function openLiveSteering(
 	config: AgentLoopConfig,
 	loopSignal: AbortSignal | undefined,
 	prepared: PreparedProviderCall,
+	liveAsides: WeakSet<AgentMessage>,
 ): LiveSteeringChannel | undefined {
 	const { getSteeringMessages, waitForSteeringMessages } = config;
 	if (!getSteeringMessages || !waitForSteeringMessages || prepared.ownedDialect) return undefined;
 	const bound = (signal: AbortSignal): AbortSignal => (loopSignal ? AbortSignal.any([signal, loopSignal]) : signal);
+	const getAsides = prepared.agentClient ? config.getAsideMessages : undefined;
 	return new LiveSteeringChannel({
-		wait: signal => waitForSteeringMessages(bound(signal)),
+		wait: async signal => {
+			if (!getAsides) return waitForSteeringMessages(bound(signal));
+			const settled = new AbortController();
+			const scope = AbortSignal.any([bound(signal), settled.signal]);
+			// Aside queues have no wake callback; poll their peeks as a running tool batch does.
+			const asideQueued = (async () => {
+				while (
+					!scope.aborted &&
+					!(
+						(await config.hasIrcInterrupts?.()) ||
+						(await config.hasQueuedAsides?.()) ||
+						(await config.hasBackgroundCompletions?.())
+					)
+				) {
+					await Bun.sleep(STEERING_INTERRUPT_POLL_MS);
+				}
+			})();
+			asideQueued.catch(() => undefined);
+			try {
+				await Promise.race([waitForSteeringMessages(scope), asideQueued]);
+			} finally {
+				settled.abort();
+			}
+		},
 		take: async signal => {
-			const messages = await getSteeringMessages(bound(signal));
-			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
-			return messages;
+			const steering = await getSteeringMessages(bound(signal));
+			if (steering.length > 0) config.onLiveSteeringTaken?.(steering);
+			if (!getAsides) return steering;
+			const asides = resolveAsides(await getAsides("work"));
+			for (const aside of asides) liveAsides.add(aside);
+			return [...steering, ...asides];
 		},
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
@@ -2234,7 +2296,7 @@ async function prepareProviderCall(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, agentClient: isAgentClient(model) };
 }
 
 /**

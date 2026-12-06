@@ -1594,7 +1594,7 @@ describe("steering a running agy turn", () => {
 		}
 	}
 
-	it("sends queued input once the reply in flight ends, and the turn continues to its end", async () => {
+	it("sends queued input once the reply in flight ends, the turn continues to its end, and the next request skips it", async () => {
 		const state = await fixture();
 		const steering = new Steering();
 		const run = step(state.host, [user("watch the runs")], {}, undefined, { liveSteering: steering });
@@ -1622,6 +1622,20 @@ describe("steering a running agy turn", () => {
 		]);
 		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
 		expect(fake.created).toHaveLength(1);
+		// The agent loop records the steer after the reply that answered it; agy already holds it.
+		const next = step(state.host, [
+			user("watch the runs"),
+			run.writer.output,
+			user("stop and tell me the status"),
+			user("thanks, carry on"),
+		]);
+		const followUp = await fake.prompts.next();
+		expect(followUp.request.prompt).toEqual([{ type: "text", text: "thanks, carry on" }]);
+		fake.text("Carrying on.");
+		followUp.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+		expect(fake.created).toHaveLength(1);
+		expect(fake.promptHistory).toHaveLength(3);
 	});
 
 	it("leaves input for the next request when the step ends before agy can take it", async () => {

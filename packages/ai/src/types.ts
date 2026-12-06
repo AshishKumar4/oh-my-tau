@@ -1443,6 +1443,8 @@ export interface AntigravityCliPayload {
 	 * only when agy's saved copy holds exactly this many.
 	 */
 	prompts?: number;
+	/** Digests of the input agy took while the step ran; the transcript records that input after the step. */
+	steered?: string[];
 	/** Written by OMP builds that rewound agy's conversation store; read by none. */
 	checkpoint?: AntigravityCliCheckpoint;
 }

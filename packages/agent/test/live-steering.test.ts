@@ -216,6 +216,115 @@ describe("agent loop live steering", () => {
 		expect(liveSteeredTexts(transcript)).toEqual(["use tabs"]);
 	});
 
+	describe("an agent client, whose one response is its whole turn", () => {
+		/** Peer messages and background notices convert to user input, as the session's conversion does. */
+		const convertWithAsides = (messages: AgentMessage[]): Message[] =>
+			messages.flatMap(message =>
+				message.role === "custom"
+					? [{ role: "user" as const, content: `<aside>${message.content}</aside>`, timestamp: message.timestamp }]
+					: convertToLlm([message]),
+			);
+		const peerMessage = (text: string): AgentMessage => ({
+			role: "custom",
+			customType: "irc",
+			content: text,
+			display: true,
+			timestamp: Date.now(),
+		});
+
+		async function runAgentClient(
+			steer: (live: LiveSteering, queue: AgentMessage[], asides: AgentMessage[]) => Promise<void>,
+			setup: SteeredRunOptions = {},
+		): Promise<{ contexts: string[][]; transcript: AgentMessage[] }> {
+			const queue: AgentMessage[] = [];
+			const asides: AgentMessage[] = [];
+			const mock = createMockModel({ responses: [setup.first ?? { content: ["first"] }, { content: ["second"] }] });
+			const contexts: string[][] = [];
+			const streamFn: StreamFn = async (_model, context, options) => {
+				contexts.push(context.messages.map(textOf));
+				if (contexts.length === 1) {
+					if (!options?.liveSteering) throw new Error("live steering was not offered");
+					await steer(options.liveSteering, queue, asides);
+				}
+				return mock.stream(mock.model, context, options);
+			};
+			const config: AgentLoopConfig = {
+				model: { ...mock.model, provider: "antigravity-cli" },
+				convertToLlm: convertWithAsides,
+				getSteeringMessages: async () => queue.splice(0),
+				// Only the aside peek can wake a wait here.
+				waitForSteeringMessages: () => new Promise(() => {}),
+				hasQueuedAsides: () => asides.length > 0,
+				getAsideMessages: async () => asides.splice(0),
+				getToolContext: setup.getToolContext,
+			};
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: setup.tools ?? [] };
+			const run = agentLoop([createUserMessage("start")], context, config, undefined, streamFn);
+			await Array.fromAsync(run);
+			return { contexts, transcript: await run.result() };
+		}
+
+		it("takes peer messages live with the user's steering and records both in the turn that answered them", async () => {
+			let claimedView: string[] | undefined;
+			const { contexts, transcript } = await runAgentClient(async (live, queue, asides) => {
+				const signal = new AbortController().signal;
+				asides.push(peerMessage("lane-a: done"));
+				await live.wait(signal);
+				queue.push(createUserMessage("use tabs"));
+				const claim = await live.claim(signal);
+				claimedView = claim?.messages.map(textOf);
+				claim?.accept();
+			});
+
+			expect(claimedView).toEqual(["<user>use tabs</user>", "<aside>lane-a: done</aside>"]);
+			// The client answered both inside its turn, so nothing calls it again.
+			expect(contexts).toHaveLength(1);
+			expect(convertWithAsides(transcript).map(textOf)).toEqual([
+				"<user>start</user>",
+				"first",
+				"<user>use tabs</user>",
+				"<aside>lane-a: done</aside>",
+			]);
+			expect(liveSteeredTexts(transcript)).toEqual(["use tabs"]);
+		});
+
+		it("runs the tool it chose after the steer without interrupting it, and sends only the result next", async () => {
+			const schema = type({});
+			let softInterrupted: boolean | undefined;
+			let steeringSignal: AbortSignal | undefined;
+			const wait: AgentTool<typeof schema, Record<string, never>> = {
+				name: "wait",
+				label: "Wait",
+				description: "Waits for background work",
+				parameters: schema,
+				async execute() {
+					softInterrupted = steeringSignal?.aborted === true;
+					return { content: [{ type: "text", text: "job finished" }], details: {} };
+				},
+			};
+			const { contexts, transcript } = await runAgentClient(
+				async (live, queue) => {
+					queue.push(createUserMessage("check the job"));
+					(await live.claim(new AbortController().signal))?.accept();
+				},
+				{
+					first: { content: [{ type: "toolCall", id: "call-1", name: "wait", arguments: {} }] },
+					tools: [wait],
+					getToolContext: toolCall => {
+						steeringSignal = toolCall?.steeringSignal;
+						return { toolCall } as AgentToolContext;
+					},
+				},
+			);
+
+			expect(softInterrupted).toBe(false);
+			// The steer follows the tool result it cannot split from its call.
+			expect(contexts[1]).toEqual(["<user>start</user>", "", "", "<user>check the job</user>"]);
+			expect(contexts).toHaveLength(2);
+			expect(liveSteeredTexts(transcript)).toEqual(["check the job"]);
+		});
+	});
+
 	it("requeues live steering when its run aborts, even after the queue was replaced", async () => {
 		// The steer left the queue for the response (before any ack); queue edits
 		// (Alt+Up, Esc's clear) must not lose it, and the empty-submit interrupt redelivers it.
