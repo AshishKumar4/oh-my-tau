@@ -74,6 +74,9 @@ function admits(kind: ToolKind, title: string | null | undefined, offered: Reado
 /** A native call agy announced, with what it has reported about it so far. */
 export interface NativeCall {
 	call: ToolCall;
+	/** agy's own name for the tool; `call` may name the OMP tool it stands in for. */
+	agyName: string;
+	title: string | undefined;
 	status: ToolCallStatus;
 	content: ToolCallContent[];
 	rawOutput: unknown;
@@ -94,19 +97,23 @@ export function nativeCall(update: {
 	rawInput?: unknown;
 	rawOutput?: unknown;
 }): NativeCall {
+	const agyName = toolName(update);
+	const title = update.title ?? undefined;
+	const input = isRecord(update.rawInput) ? update.rawInput : undefined;
 	const call: ToolCall & CursorExecResolvedCarrier = {
 		type: "toolCall",
 		id: wireSafe(`agy_${update.toolCallId}`),
-		name: wireSafe(toolName(update)),
-		arguments: isRecord(update.rawInput) ? update.rawInput : update.title ? { title: update.title } : {},
+		...asOmpCall(agyName, input, title),
 	};
 	call[kCursorExecResolved] = true;
 	return {
 		call,
+		agyName,
+		title,
 		status: update.status ?? "pending",
 		content: update.content ? [...update.content] : [],
 		rawOutput: update.rawOutput,
-		hasInput: isRecord(update.rawInput),
+		hasInput: input !== undefined,
 		delivered: false,
 	};
 }
@@ -125,7 +132,7 @@ export function updateNativeCall(
 	if (update.content) native.content = [...update.content];
 	if (update.rawOutput !== undefined) native.rawOutput = update.rawOutput;
 	if (!native.hasInput && isRecord(update.rawInput)) {
-		native.call.arguments = update.rawInput;
+		Object.assign(native.call, asOmpCall(native.agyName, update.rawInput, native.title));
 		native.hasInput = true;
 	}
 }
@@ -150,6 +157,68 @@ export function nativeResult(native: NativeCall): ToolResultMessage {
 		isError: native.status === "failed" || !settled,
 		timestamp: Date.now(),
 	};
+}
+
+/** One of agy's own tools under the name and arguments of the OMP tool it stands in for. */
+type OmpCall = { name: string; arguments: Record<string, unknown> };
+
+const text = (value: unknown): string | undefined => (typeof value === "string" && value ? value : undefined);
+
+/** A 1-based line window as OMP's `read` selector. */
+function lineSelector(start: unknown, end: unknown): string {
+	if (typeof start !== "number") return "";
+	return typeof end === "number" ? `:${start}-${end}` : `:${start}-`;
+}
+
+/**
+ * agy's own tools by the OMP tool each stands in for, so OMP shows the call with that tool's card and a later model
+ * reads it in OMP's vocabulary. Each maps agy's input (or, before agy reports it, the call's title) to that tool's
+ * arguments, or gives up when neither holds what the tool needs. agy's edits keep agy's name: OMP's edit card
+ * draws the diff OMP's own edit tool reports, which agy's result does not carry.
+ */
+const AS_OMP_TOOL: Record<string, (input: Record<string, unknown>, title: string | undefined) => OmpCall | undefined> =
+	{
+		run_command: (input, title) => {
+			const command = text(input.CommandLine) ?? title;
+			return command === undefined ? undefined : { name: "bash", arguments: { command } };
+		},
+		read_file: (input, title) => {
+			const path = text(input.Path) ?? title;
+			return path === undefined
+				? undefined
+				: { name: "read", arguments: { path: `${path}${lineSelector(input.StartLine, input.EndLine)}` } };
+		},
+		list_dir: (input, title) => {
+			const path = text(input.DirectoryPath) ?? title;
+			return path === undefined ? undefined : { name: "read", arguments: { path } };
+		},
+		read_url_content: (input, title) => {
+			const path = text(input.Url) ?? title;
+			return path === undefined ? undefined : { name: "read", arguments: { path } };
+		},
+		write_file: input => {
+			const path = text(input.Path);
+			return path === undefined
+				? undefined
+				: { name: "write", arguments: { path, content: typeof input.Content === "string" ? input.Content : "" } };
+		},
+		grep_search: input => {
+			const pattern = text(input.Query);
+			if (pattern === undefined) return undefined;
+			const path = text(input.SearchPath);
+			return { name: "grep", arguments: path === undefined ? { pattern } : { pattern, path } };
+		},
+		search_web: (input, title) => {
+			const query = text(input.query) ?? title;
+			return query === undefined ? undefined : { name: "web_search", arguments: { query } };
+		},
+	};
+
+/** The call as OMP records it: the OMP tool agy's tool stands in for, else agy's own name and input. */
+function asOmpCall(agyName: string, input: Record<string, unknown> | undefined, title: string | undefined): OmpCall {
+	const omp = AS_OMP_TOOL[agyName]?.(input ?? {}, title);
+	if (omp) return omp;
+	return { name: wireSafe(agyName), arguments: input ?? (title ? { title } : {}) };
 }
 
 function toolName(update: { name?: string | null; title?: string | null; kind?: ToolKind | null }): string {

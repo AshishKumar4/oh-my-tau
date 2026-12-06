@@ -822,6 +822,43 @@ describe("Agent", () => {
 		expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, toolName: call.name, ...expected }]);
 	});
 
+	it("ends a provider-run call's execution when its result arrives, while the provider's message streams", async () => {
+		const call = cursorCall("agy-run-1", "bash", { command: "bun test" });
+		const hostRun = cursorCall("cursor-run-1", "read", { path: "a.txt" });
+		const agent: Agent = scriptedAgent(async (stream, options) => {
+			const partial = createAssistantMessage([call, hostRun]);
+			stream.push({ type: "start", partial });
+			// The calls stream long before their results; let the agent take the streaming message in.
+			await Bun.sleep(0);
+			// A host executor (Cursor's bridge) reports its own call's execution before handing over the result.
+			agent.emitExternalEvent({ type: "tool_execution_start", toolCallId: hostRun.id, toolName: "read", args: {} });
+			agent.emitExternalEvent({ type: "tool_execution_end", toolCallId: hostRun.id, toolName: "read", result: {} });
+			await options?.cursorOnToolResult?.(resultFor(hostRun, "hello"));
+			// agy ran this one itself and reports only the result.
+			await options?.cursorOnToolResult?.(resultFor(call, "3 pass"));
+			stream.push({ type: "done", reason: "stop", message: partial });
+		});
+		const events = record(agent);
+		await agent.prompt("trigger");
+
+		const executions = events.flatMap(event =>
+			event.type === "tool_execution_start" || event.type === "tool_execution_end" ? [event] : [],
+		);
+		expect(executions.map(event => [event.type, event.toolCallId])).toEqual([
+			["tool_execution_start", hostRun.id],
+			["tool_execution_end", hostRun.id],
+			["tool_execution_start", call.id],
+			["tool_execution_end", call.id],
+		]);
+		expect(executions[2]).toMatchObject({ args: { command: "bun test" } });
+		expect(executions[3]).toMatchObject({ result: { content: [{ type: "text", text: "3 pass" }] }, isError: false });
+		// The card settles before the provider's message ends; the result still follows that message.
+		const ended = events.findIndex(event => event.type === "tool_execution_end" && event.toolCallId === call.id);
+		const closed = events.findIndex(event => event.type === "message_end" && event.message.role === "assistant");
+		expect(ended).toBeLessThan(closed);
+		expect(toolResults(agent).map(result => result.toolCallId)).toEqual([hostRun.id, call.id]);
+	});
+
 	it("masks Cursor results before and after the host callback", async () => {
 		const secret = "private-cursor-value";
 		const redact = (text: string) => text.replaceAll(secret, "@@keyed@@");

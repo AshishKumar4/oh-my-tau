@@ -1467,8 +1467,10 @@ describe("agy as its own agent", () => {
 		await run.done;
 
 		const calls = run.writer.output.content.filter(block => block.type === "toolCall");
+		// agy's shell runs show as OMP's bash, so OMP draws them with its own card; a tool OMP has no match for
+		// keeps agy's name.
 		expect(calls.map(call => [call.name, call.arguments])).toEqual([
-			["run_command", { CommandLine: "bun test" }],
+			["bash", { command: "bun test" }],
 			["view_file", { title: "view_file" }],
 		]);
 		expect(calls.every(call => isCursorExecResolved(call))).toBe(true);

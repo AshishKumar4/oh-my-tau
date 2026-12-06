@@ -20,6 +20,7 @@ import {
 	type TextContent,
 	type ThinkingBudgets,
 	type Tool,
+	type ToolCall,
 	type ToolChoice,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
@@ -518,6 +519,10 @@ export class Agent {
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
+	/** Calls of this run whose execution ended (`tool_execution_end`), whoever ran them. */
+	#endedToolCalls = new Set<string>();
+	/** Calls of this run the provider ran itself, reported here from their results. */
+	#providerRunCalls = new Set<string>();
 	#cursorToolResultDrain: CursorToolResultEntry[] | undefined;
 
 	streamFn: StreamFn;
@@ -1344,6 +1349,7 @@ export class Agent {
 				break;
 			case "tool_execution_end":
 				this.#state.pendingToolCalls.delete(event.toolCallId);
+				this.#endedToolCalls.add(event.toolCallId);
 				break;
 		}
 
@@ -1981,6 +1987,8 @@ export class Agent {
 
 		// Clear Cursor tool result buffer at start of each run
 		this.#cursorToolResultBuffer = [];
+		this.#endedToolCalls.clear();
+		this.#providerRunCalls.clear();
 
 		const reasoning = this.#state.thinkingLevel;
 
@@ -2055,6 +2063,13 @@ export class Agent {
 				entry.pending = pending;
 				await pending;
 				entry.pending = undefined;
+			}
+			// A host executor (Cursor's) reports its calls' execution itself. A provider whose own agent ran the
+			// call (agy) reports only its result: end the call's execution now, so its card settles while the
+			// provider's message, which can span many calls, still streams. A re-run's result replaces the first.
+			const reported = this.#providerRunCalls.has(message.toolCallId);
+			if (reported || !this.#endedToolCalls.has(message.toolCallId)) {
+				this.#endProviderExecution(entry.toolResult, !reported);
 			}
 			return entry.toolResult;
 		};
@@ -2276,6 +2291,7 @@ export class Agent {
 
 					case "tool_execution_end":
 						this.#state.pendingToolCalls.delete(event.toolCallId);
+						this.#endedToolCalls.add(event.toolCallId);
 						break;
 
 					case "turn_end":
@@ -2499,6 +2515,29 @@ export class Agent {
 	 * toolCall blocks; it also copied `preambleText` into every text block on
 	 * multi-text turns, producing duplicated text on replay.
 	 */
+	/** Report a call the provider ran as executed, with its arguments from the streaming message. */
+	#endProviderExecution(result: ToolResultMessage, start: boolean): void {
+		const { toolCallId, toolName } = result;
+		this.#providerRunCalls.add(toolCallId);
+		if (start) {
+			const message = this.#state.streamMessage;
+			const call =
+				message?.role === "assistant"
+					? message.content.find(
+							(block): block is ToolCall => block.type === "toolCall" && block.id === toolCallId,
+						)
+					: undefined;
+			this.emitExternalEvent({ type: "tool_execution_start", toolCallId, toolName, args: call?.arguments ?? {} });
+		}
+		this.emitExternalEvent({
+			type: "tool_execution_end",
+			toolCallId,
+			toolName,
+			result: { content: result.content, details: result.details },
+			isError: result.isError,
+		});
+	}
+
 	async #emitCursorSplitAssistantMessage(assistantMessage: AssistantMessage): Promise<void> {
 		const buffer = this.#cursorToolResultBuffer;
 		this.#cursorToolResultBuffer = [];

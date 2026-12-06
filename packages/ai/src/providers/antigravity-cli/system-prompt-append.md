@@ -6,3 +6,6 @@ Waiting costs nothing. Every check on running work costs a full model call, so w
 - Use `schedule` only as a deadline. Give it a TimerCondition, so an earlier event still wakes you.
 - `wait` blocks until work you started through the ide-tools tools finishes or a message arrives. Call it when only that work remains.
 </waiting>
+<subagents>
+Start a subagent with the ide-tools `task` tool, not `invoke_subagent`. Its subagents run the user's own agents, and the user sees them work.
+</subagents>
