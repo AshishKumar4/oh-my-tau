@@ -705,18 +705,28 @@ export class AgyHost implements ProviderSessionState {
 	 * result as a late result: the old process that held it is gone. Anything else starts over with a handoff.
 	 */
 	async #restore(messages: readonly Message[], cwd: string): Promise<TurnPlan | undefined> {
-		const index = messages.findLastIndex(message => message.role === "assistant");
+		// Replies aborted after the recorded one (an exit mid-step, before OMP named the conversation on them) count
+		// as cancelled; every call in them is agy's own.
+		const calls: string[] = [];
+		let index = messages.length - 1;
+		for (; index >= 0; index--) {
+			const message = messages[index];
+			if (message?.role !== "assistant") continue;
+			if (message.providerPayload?.type === "antigravityCli") break;
+			if (message.stopReason !== "aborted") return undefined;
+			for (const block of message.content) if (block.type === "toolCall") calls.push(block.id);
+		}
 		const reply = messages[index];
 		if (reply?.role !== "assistant") return undefined;
 		const payload = reply.providerPayload;
 		if (payload?.type !== "antigravityCli" || payload.prompts === undefined) return undefined;
-		const calls = reply.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
+		const replyCalls = reply.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
 		// A step that parked on an OMP tool ends with that call; every other call in a reply is agy's own.
-		const pendingToolCallId = reply.stopReason === "toolUse" ? calls.at(-1) : undefined;
+		const pendingToolCallId = reply.stopReason === "toolUse" ? replyCalls.pop() : undefined;
 		const ledger: Ledger = {
 			entries: ledgerEntries(messages.slice(0, index + 1)),
 			pendingToolCallId,
-			nativeToolCallIds: pendingToolCallId === undefined ? calls : calls.slice(0, -1),
+			nativeToolCallIds: [...replyCalls, ...calls],
 			steered: payload.steered,
 		};
 		const plan = planTurn(messages, ledger);
