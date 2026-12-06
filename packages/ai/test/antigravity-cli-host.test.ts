@@ -1617,6 +1617,38 @@ describe("agy as its own agent", () => {
 		await resumed.done;
 		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 3 });
 
+		// An older build left the cut-short reply aborted without naming the conversation; agy's own call in it stays agy's.
+		const unnamed: AssistantMessage = {
+			...reply,
+			content: [{ type: "toolCall", id: "agy_n1", name: "bash", arguments: { command: "ls" } }],
+			stopReason: "aborted",
+			providerPayload: undefined,
+		};
+		const listing: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "agy_n1",
+			toolName: "bash",
+			content: [{ type: "text", text: "a.txt" }],
+			isError: false,
+			timestamp: 0,
+		};
+		const older = await restartWith(["remember zebra", "and its colour?"]);
+		const olderRun = step(older.host, [
+			user("remember zebra"),
+			reply,
+			user("and its colour?"),
+			unnamed,
+			listing,
+			user("what was it?"),
+		]);
+		const olderAgy = await older.started.next();
+		const olderPrompt = await olderAgy.prompts.next();
+		expect(olderAgy.created).toEqual([]);
+		expect(olderPrompt.request.prompt).toEqual([{ type: "text", text: "what was it?" }]);
+		olderAgy.text("Zebra.");
+		olderPrompt.response.resolve({ stopReason: "end_turn" });
+		await olderRun.done;
+
 		// A step parked on an OMP tool: its result reaches agy as a late result in the resumed conversation.
 		const parkedRun = step(first.host, [user("remember zebra"), reply, user("read a.txt")]);
 		const parkedPrompt = await fake.prompts.next();
