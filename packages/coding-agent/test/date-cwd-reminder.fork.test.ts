@@ -279,6 +279,60 @@ describe("date-cwd reminder on the provider wire", () => {
 			Array.isArray(message.content) ? message.content.filter(part => part.type === "image") : [],
 		).length;
 
+	it("sends an agent client only what the user wrote: agy keeps its own date and working directory", async () => {
+		using tempDir = TempDir.createSync("@pi-date-cwd-agent-client-");
+		const api = "test-date-cwd-agent-client";
+		const contexts: Context[] = [];
+		registerCustomApi(api, (_model, context) => {
+			contexts.push(context);
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message: createAssistantMessage("ok") }));
+			return stream;
+		});
+		// Antigravity CLI is the agent client: its catalog policy, not the transport, sets that.
+		const model = buildModel({
+			id: "gemini-4-neon",
+			name: "Gemini 4 Neon",
+			api,
+			provider: "antigravity-cli",
+			baseUrl: "https://antigravity.google",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400_000,
+			maxTokens: 1024,
+		});
+		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		authStorage.keys.setRuntime(model.provider, "agy");
+		try {
+			const { session } = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				sessionManager: SessionManager.inMemory(tempDir.path()),
+				authStorage,
+				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+			});
+			sessions.push(session);
+			await session.prompt("run the tests");
+		} finally {
+			authStorage.close();
+		}
+		expect(contexts).toHaveLength(1);
+		expect(contexts[0]?.messages).toMatchObject([
+			{ role: "user", content: [{ type: "text", text: "run the tests" }] },
+		]);
+	});
+
 	it("keeps the first turn's reminder across a cwd move while the image cap drops the same images", async () => {
 		using tempDir = TempDir.createSync("@pi-date-cwd-image-cap-");
 		const opened = await openImageCapSession(tempDir, sessionManager => {
