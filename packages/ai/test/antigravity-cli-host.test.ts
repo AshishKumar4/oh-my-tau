@@ -1524,7 +1524,7 @@ describe("agy as its own agent", () => {
 		await writes.done;
 	});
 
-	it("resumes agy's saved conversation after a restart only when it holds exactly the recorded prompts", async () => {
+	it("resumes agy's saved conversation after a restart only when it holds the recorded prompts", async () => {
 		const first = await fixture();
 		const run = step(first.host, [user("remember zebra")]);
 		const fake = await first.started.next();
@@ -1560,11 +1560,11 @@ describe("agy as its own agent", () => {
 		await resumed.done;
 		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
 
-		// A saved copy that does not match is not resumed: a new conversation starts with a handoff.
+		// A saved copy that lacks a recorded prompt is not resumed: a new conversation starts with a handoff.
 		const diverged = await fixture({
 			startTransport: async input => {
 				const other = new FakeAgy(input);
-				other.replayedPrompts = ["remember zebra", "a turn this transcript never sent", "another"];
+				other.replayedPrompts = [];
 				diverged.instances.push(other);
 				diverged.started.push(other);
 				return other;
@@ -1617,6 +1617,17 @@ describe("agy as its own agent", () => {
 		next.response.resolve({ stopReason: "end_turn" });
 		await resumed.done;
 		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 3 });
+
+		// agy also took a steer an older build never recorded: agy keeps it, and the new input still goes.
+		const steered = await restartWith(["remember zebra", "<steer the transcript never recorded>"]);
+		const steeredRun = step(steered.host, [user("remember zebra"), reply, user("what was it?")]);
+		const steeredAgy = await steered.started.next();
+		const steeredPrompt = await steeredAgy.prompts.next();
+		expect(steeredAgy.created).toEqual([]);
+		expect(steeredPrompt.request.prompt).toEqual([{ type: "text", text: "what was it?" }]);
+		steeredAgy.text("Zebra.");
+		steeredPrompt.response.resolve({ stopReason: "end_turn" });
+		await steeredRun.done;
 
 		// An older build left the cut-short reply aborted without naming the conversation; agy's own call in it stays agy's.
 		const unnamed: AssistantMessage = {

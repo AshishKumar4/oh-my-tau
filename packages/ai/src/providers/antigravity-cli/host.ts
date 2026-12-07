@@ -736,19 +736,17 @@ export class AgyHost implements ProviderSessionState {
 			return undefined;
 		}
 		const conversation = this.#conversation;
-		const received =
-			conversation?.id === payload.conversationId && turns.length >= payload.prompts
-				? receivedInput(plan.input, turns.slice(payload.prompts))
-				: undefined;
+		const holdsRecorded = conversation?.id === payload.conversationId && turns.length >= payload.prompts;
+		const received = receivedInput(plan.input, turns.slice(payload.prompts));
 		// An aborted reply to input agy never got ran in another conversation (a handoff): agy lacks that work.
 		const input = new Set<Message>(plan.input);
 		let sent = 0;
 		let elsewhere = false;
 		for (const message of messages.slice(index + 1)) {
 			if (input.has(message)) sent++;
-			else if (aborted.has(message) && sent > (received ?? 0)) elsewhere = true;
+			else if (aborted.has(message) && sent > received) elsewhere = true;
 		}
-		if (!conversation || received === undefined || elsewhere) {
+		if (!conversation || !holdsRecorded || elsewhere) {
 			await this.#unloadConversation();
 			this.#conversation = undefined;
 			return undefined;

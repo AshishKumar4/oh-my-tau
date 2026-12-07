@@ -311,19 +311,23 @@ export function inputBlocks(message: InputMessage): ContentBlock[] {
 
 /**
  * How many of `input` agy already received, given the prompts it replayed past the recorded ones (`turns`, each
- * the text of one prompt): a step an OMP exit cut short sent them. Undefined when the turns are not that input.
+ * the text of one prompt): a step an OMP exit cut short sent them. Matching stops at the first turn that is not the
+ * next input; that turn and the rest are prompts agy took that the transcript never recorded, such as a steer an
+ * older OMP build left unrecorded. agy keeps them; only the input after the matched part goes to agy.
  */
-export function receivedInput(input: readonly InputMessage[], turns: readonly string[]): number | undefined {
+export function receivedInput(input: readonly InputMessage[], turns: readonly string[]): number {
 	let taken = 0;
 	for (const turn of turns) {
 		let text = "";
+		let next = taken;
 		while (text.length < turn.length) {
-			const message = input[taken];
-			if (!message) return undefined;
-			taken++;
+			const message = input[next];
+			if (!message) break;
+			next++;
 			for (const block of inputBlocks(message)) if (block.type === "text") text += block.text;
 		}
-		if (text !== turn) return undefined;
+		if (text !== turn) break;
+		taken = next;
 	}
 	return taken;
 }
