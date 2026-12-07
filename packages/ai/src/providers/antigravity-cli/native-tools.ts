@@ -142,19 +142,24 @@ export function isSettled(native: NativeCall): boolean {
 	return native.status === "completed" || native.status === "failed";
 }
 
-/** The result OMP records for a native call; an unsettled call reads as interrupted. */
-export function nativeResult(native: NativeCall): ToolResultMessage {
+/**
+ * The result OMP records for a native call. A call agy has not finished reads as still running when its step ended
+ * on its own (a background command), or as interrupted when an abort or failure ended it.
+ */
+export function nativeResult(native: NativeCall, unfinished: "running" | "interrupted"): ToolResultMessage {
 	const settled = isSettled(native);
 	const reported = resultText(native);
-	const text = settled
-		? reported || "(no output)"
-		: `${reported ? `${reported}\n` : ""}(interrupted before it finished)`;
+	const note =
+		unfinished === "running"
+			? "(still running when this step ended; agy gets its result)"
+			: "(interrupted before it finished)";
+	const text = settled ? reported || "(no output)" : `${reported ? `${reported}\n` : ""}${note}`;
 	return {
 		role: "toolResult",
 		toolCallId: native.call.id,
 		toolName: native.call.name,
 		content: [{ type: "text", text: bounded(text) }],
-		isError: native.status === "failed" || !settled,
+		isError: native.status === "failed" || (!settled && unfinished === "interrupted"),
 		timestamp: Date.now(),
 	};
 }

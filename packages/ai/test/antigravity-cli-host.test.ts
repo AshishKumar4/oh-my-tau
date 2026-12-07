@@ -1475,10 +1475,11 @@ describe("agy as its own agent", () => {
 		]);
 		expect(calls.every(call => isCursorExecResolved(call))).toBe(true);
 		expect(run.writer.output.stopReason).toBe("stop");
-		// The finished call carries agy's output; the one agy never finished reads as interrupted.
+		// The finished call carries agy's output; one still running when agy ended the turn (a background command)
+		// says so, and is no error.
 		expect(results.map(message => [message.toolCallId, message.isError, message.content])).toEqual([
 			[calls[0]!.id, false, [{ type: "text", text: "3 pass" }]],
-			[calls[1]!.id, true, [{ type: "text", text: "(interrupted before it finished)" }]],
+			[calls[1]!.id, false, [{ type: "text", text: "(still running when this step ended; agy gets its result)" }]],
 		]);
 
 		// The next request resumes past those results: agy already has them.
@@ -1649,6 +1650,25 @@ describe("agy as its own agent", () => {
 		olderPrompt.response.resolve({ stopReason: "end_turn" });
 		await olderRun.done;
 
+		// agy never got "and its colour?": the aborted reply to it ran in another conversation, so this one lacks
+		// that work and the request starts over with a handoff.
+		const elsewhere = await restartWith(["remember zebra"]);
+		const elsewhereRun = step(elsewhere.host, [
+			user("remember zebra"),
+			reply,
+			user("and its colour?"),
+			unnamed,
+			listing,
+			user("what was it?"),
+		]);
+		const elsewhereAgy = await elsewhere.started.next();
+		const handoff = await elsewhereAgy.prompts.next();
+		expect(elsewhereAgy.created).toHaveLength(1);
+		expect(textOf(handoff.request.prompt)).toContain("<handoff>");
+		elsewhereAgy.text("Zebra.");
+		handoff.response.resolve({ stopReason: "end_turn" });
+		await elsewhereRun.done;
+
 		// A step parked on an OMP tool: its result reaches agy as a late result in the resumed conversation.
 		const parkedRun = step(first.host, [user("remember zebra"), reply, user("read a.txt")]);
 		const parkedPrompt = await fake.prompts.next();
@@ -1754,12 +1774,26 @@ describe("steering a running agy turn", () => {
 	it("steers the turn between two replies, ends the step where agy takes it up, and continues the turn in the next request", async () => {
 		const state = await fixture();
 		const steering = new Steering();
-		const run = step(state.host, [user("watch the runs")], {}, undefined, { liveSteering: steering });
+		const results: ToolResultMessage[] = [];
+		const run = step(state.host, [user("watch the runs")], {}, undefined, {
+			liveSteering: steering,
+			onToolResult: message => {
+				results.push(message);
+			},
+		});
 		const fake = await state.started.next();
 		// agy settles the prompt a steer replaces when it takes the steer up, not when the steer arrives.
 		fake.autoSteer = false;
 		const first = await fake.prompts.next();
 		fake.text("Checking the runs. ");
+		// A background command keeps running through the steer; it does not hold the step open.
+		fake.native({
+			toolCallId: "bg",
+			title: "run_command",
+			kind: "execute",
+			status: "in_progress",
+			rawInput: { CommandLine: "pytest" },
+		});
 		steering.queue("stop and tell me the status");
 		steering.queue("and the GPU use");
 		await Bun.sleep(5);
@@ -1777,7 +1811,8 @@ describe("steering a running agy turn", () => {
 		// agy takes the steer up and settles the prompt it replaced: the step ends there.
 		first.response.resolve({ stopReason: "end_turn" });
 		await run.done;
-		expect(run.writer.output.content).toEqual([{ type: "text", text: "Checking the runs. " }]);
+		expect(run.writer.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
+		expect(results.map(message => message.isError)).toEqual([false]);
 		expect(run.writer.output.stopReason).toBe("stop");
 		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
 		// agy answers before the next request arrives; its answer waits for that request.

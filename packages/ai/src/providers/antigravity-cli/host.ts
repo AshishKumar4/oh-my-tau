@@ -183,8 +183,6 @@ interface ActiveStep {
 	cancelledInPlace: boolean;
 	/** Digests of the input agy took while this step ran; OMP records it after the step. */
 	steered: string[];
-	/** agy took up input steered into this step: the step ends once its own tool calls report. */
-	steerTaken: boolean;
 }
 
 /**
@@ -297,7 +295,6 @@ export class AgyHost implements ProviderSessionState {
 			aborted: false,
 			cancelledInPlace: false,
 			steered: [],
-			steerTaken: false,
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
@@ -477,10 +474,7 @@ export class AgyHost implements ProviderSessionState {
 				step.steered.push(...claim.messages.map(message => transcriptDigest([message])));
 				logger.debug("Antigravity CLI steered its running turn", { messages: claim.messages.length });
 				void turn.response.promise.then(
-					() => {
-						step.steerTaken = true;
-						this.#endStepAtSteer(step);
-					},
+					() => this.#endStepAtSteer(step),
 					() => undefined,
 				);
 				return;
@@ -708,12 +702,14 @@ export class AgyHost implements ProviderSessionState {
 		// Replies aborted after the recorded one (an exit mid-step, before OMP named the conversation on them) count
 		// as cancelled; every call in them is agy's own.
 		const calls: string[] = [];
+		const aborted = new Set<Message>();
 		let index = messages.length - 1;
 		for (; index >= 0; index--) {
 			const message = messages[index];
 			if (message?.role !== "assistant") continue;
 			if (message.providerPayload?.type === "antigravityCli") break;
 			if (message.stopReason !== "aborted") return undefined;
+			aborted.add(message);
 			for (const block of message.content) if (block.type === "toolCall") calls.push(block.id);
 		}
 		const reply = messages[index];
@@ -743,7 +739,15 @@ export class AgyHost implements ProviderSessionState {
 			conversation?.id === payload.conversationId && turns.length >= payload.prompts
 				? receivedInput(plan.input, turns.slice(payload.prompts))
 				: undefined;
-		if (!conversation || received === undefined) {
+		// An aborted reply to input agy never got ran in another conversation (a handoff): agy lacks that work.
+		const input = new Set<Message>(plan.input);
+		let sent = 0;
+		let elsewhere = false;
+		for (const message of messages.slice(index + 1)) {
+			if (input.has(message)) sent++;
+			else if (aborted.has(message) && sent > (received ?? 0)) elsewhere = true;
+		}
+		if (!conversation || received === undefined || elsewhere) {
 			await this.#unloadConversation();
 			this.#conversation = undefined;
 			return undefined;
@@ -892,7 +896,7 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		step.cancelledInPlace = true;
-		this.#settleNative(step);
+		this.#settleNative(step, "interrupted");
 		// agy keeps the cancelled reply and its own tool calls. Input steered into the step goes back to the user,
 		// so a resend reaches agy again.
 		this.#ledger = { entries: ledgerEntries(step.messages), nativeToolCallIds: nativeIds(step) };
@@ -980,7 +984,7 @@ export class AgyHost implements ProviderSessionState {
 		};
 		this.#pending = pending;
 		this.#releaseHeld(step.writer);
-		this.#settleNative(step);
+		this.#settleNative(step, "running");
 		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
 		this.#finishStep(step, conversationId, "toolUse", this.#callUsage?.take(), id);
 		return result.promise;
@@ -1062,9 +1066,7 @@ export class AgyHost implements ProviderSessionState {
 				const native = step?.native.get(update.toolCallId);
 				if (!step || !native || native.delivered) return;
 				updateNativeCall(native, update);
-				if (!isSettled(native)) return;
-				this.#deliverNative(step, native);
-				this.#endStepAtSteer(step);
+				if (isSettled(native)) this.#deliverNative(step, native, "running");
 				return;
 			}
 		}
@@ -1078,24 +1080,24 @@ export class AgyHost implements ProviderSessionState {
 		step.native.set(update.toolCallId, native);
 		this.#releaseHeld(step.writer);
 		step.writer.toolCall(native.call);
-		if (isSettled(native)) this.#deliverNative(step, native);
+		if (isSettled(native)) this.#deliverNative(step, native, "running");
 	}
 
-	#deliverNative(step: ActiveStep, native: NativeCall): void {
+	#deliverNative(step: ActiveStep, native: NativeCall, unfinished: "running" | "interrupted"): void {
 		if (native.delivered) return;
 		native.delivered = true;
-		void Promise.resolve(step.onToolResult?.(nativeResult(native))).catch(error =>
+		void Promise.resolve(step.onToolResult?.(nativeResult(native, unfinished))).catch(error =>
 			logger.warn("Antigravity CLI tool result was not recorded", { error: String(error) }),
 		);
 	}
 
 	/**
-	 * Give every native call of the ending step a result, so OMP's transcript never holds an unpaired call:
-	 * one agy did not finish reads as interrupted. Results reach OMP before the step's message closes.
+	 * Give every native call of the ending step a result, so OMP's transcript never holds an unpaired call. Results
+	 * reach OMP before the step's message closes; see {@link nativeResult} for a call agy has not finished.
 	 */
-	#settleNative(step: ActiveStep): void {
+	#settleNative(step: ActiveStep, unfinished: "running" | "interrupted"): void {
 		if (step.writer.done) return;
-		for (const native of step.native.values()) this.#deliverNative(step, native);
+		for (const native of step.native.values()) this.#deliverNative(step, native, unfinished);
 	}
 
 	/**
@@ -1172,7 +1174,7 @@ export class AgyHost implements ProviderSessionState {
 			this.#fail(new Error("Antigravity CLI ended the request without a usable response"));
 			return;
 		}
-		this.#settleNative(step);
+		this.#settleNative(step, "running");
 		this.#finishStep(
 			step,
 			turn.conversationId,
@@ -1201,14 +1203,15 @@ export class AgyHost implements ProviderSessionState {
 
 	/**
 	 * End the step where agy took up live input: agy's answer belongs after that input in OMP's transcript, so it
-	 * starts the next request's message. The step's own tool calls report first; the turn runs on meanwhile, and
-	 * the bridge holds what agy reports until the next request takes the turn over.
+	 * starts the next request's message. A call of the step agy has not finished, such as a background command,
+	 * keeps running in agy. The turn runs on, and the bridge holds what agy reports until the next request takes the
+	 * turn over.
 	 */
 	#endStepAtSteer(step: ActiveStep): void {
 		const turn = this.#turn;
-		if (!step.steerTaken || this.#step !== step || step.writer.done || step.aborted || this.#pending) return;
-		if (!turn || turn.cancelling || [...step.native.values()].some(native => !native.delivered)) return;
+		if (this.#step !== step || step.writer.done || step.aborted || this.#pending || !turn || turn.cancelling) return;
 		this.#releaseHeld(step.writer);
+		this.#settleNative(step, "running");
 		this.#bridge = { updates: [], offered: step.offered, attached: Promise.withResolvers() };
 		this.#bridge.attached.promise.catch(() => undefined);
 		this.#finishStep(step, turn.conversationId, "stop", this.#callUsage?.take());
@@ -1245,7 +1248,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#closeReply();
 		const step = this.#step;
 		if (step) {
-			this.#settleNative(step);
+			this.#settleNative(step, "interrupted");
 			step.controller.abort(error);
 			step.interrupted.reject(error);
 			step.done.reject(error);
