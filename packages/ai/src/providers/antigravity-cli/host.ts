@@ -186,7 +186,7 @@ interface ActiveStep {
 }
 
 /**
- * agy's turn running on between two OMP requests: a step ended where agy took up live input, and the next request
+ * agy's turn running on between two OMP requests: a step ended where agy took live input, and the next request
  * continues the turn. What agy reports in between waits here for that request.
  */
 interface Bridge {
@@ -434,9 +434,9 @@ export class AgyHost implements ProviderSessionState {
 
 	/**
 	 * Deliver queued input (the user's steering, peer messages, background notices) into agy's running turn: once
-	 * the step has a reply and the reply in flight closes, send the input as a new prompt. agy reads it as a steer
-	 * and settles the prompt it replaces when it takes the steer up; the step ends there, so agy's answer starts the
-	 * next request's message, after the input. The input is accepted once sent: agy holds it from then on, so the
+	 * the step has a reply and the reply in flight closes, send the input as a new prompt. agy 1.5.25 answers the
+	 * prompt it replaces end_turn as soon as it arrives and carries the turn on under it; the step ends there, so
+	 * what agy does next starts the next request's message, after the input. The input is accepted once sent: agy holds it from then on, so the
 	 * next request skips it. A step parked on an OMP tool call, or one that is ending, refuses it, and the agent loop
 	 * sends it with the next request. Input queued later waits for the next request's step.
 	 */
@@ -1202,7 +1202,7 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * End the step where agy took up live input: agy's answer belongs after that input in OMP's transcript, so it
+	 * End the step where agy took live input: what agy does next belongs after that input in OMP's transcript, so it
 	 * starts the next request's message. A call of the step agy has not finished, such as a background command,
 	 * keeps running in agy. The turn runs on, and the bridge holds what agy reports until the next request takes the
 	 * turn over.

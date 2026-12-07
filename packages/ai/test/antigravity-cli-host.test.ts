@@ -1771,7 +1771,7 @@ describe("steering a running agy turn", () => {
 		}
 	}
 
-	it("steers the turn between two replies, ends the step where agy takes it up, and continues the turn in the next request", async () => {
+	it("steers the turn between two replies, ends the step there, and continues the turn in the next request", async () => {
 		const state = await fixture();
 		const steering = new Steering();
 		const results: ToolResultMessage[] = [];
@@ -1782,11 +1782,9 @@ describe("steering a running agy turn", () => {
 			},
 		});
 		const fake = await state.started.next();
-		// agy settles the prompt a steer replaces when it takes the steer up, not when the steer arrives.
-		fake.autoSteer = false;
-		const first = await fake.prompts.next();
+		await fake.prompts.next();
 		fake.text("Checking the runs. ");
-		// A background command keeps running through the steer; it does not hold the step open.
+		// A command still running at the steer does not hold the step open.
 		fake.native({
 			toolCallId: "bg",
 			title: "run_command",
@@ -1806,16 +1804,16 @@ describe("steering a running agy turn", () => {
 			{ type: "text", text: "and the GPU use" },
 		]);
 		expect(steering.settled).toEqual(["accepted"]);
-		await Bun.sleep(5);
-		expect(run.writer.done).toBe(false);
-		// agy takes the steer up and settles the prompt it replaced: the step ends there.
-		first.response.resolve({ stopReason: "end_turn" });
+		// agy 1.5.25 answers the prompt a steer replaces end_turn as soon as the steer arrives (seen live), and
+		// carries the turn on under the steer: the step ends there.
 		await run.done;
 		expect(run.writer.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
 		expect(results.map(message => message.isError)).toEqual([false]);
 		expect(run.writer.output.stopReason).toBe("stop");
 		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
-		// agy answers before the next request arrives; its answer waits for that request.
+		// agy goes on before the next request arrives; what it reports waits for that request. The command it ran
+		// before the steer finishes meanwhile.
+		fake.native({ sessionUpdate: "tool_call_update", toolCallId: "bg", status: "completed" });
 		fake.text("Status: both runs are healthy. ");
 		// The agent loop records the steer after the step and asks again: the request continues the running turn.
 		const next = step(state.host, [
