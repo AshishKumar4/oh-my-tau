@@ -436,9 +436,10 @@ export class AgyHost implements ProviderSessionState {
 	 * Deliver queued input (the user's steering, peer messages, background notices) into agy's running turn: once
 	 * the step has a reply and the reply in flight closes, send the input as a new prompt. agy 1.5.25 answers the
 	 * prompt it replaces end_turn as soon as it arrives and carries the turn on under it; the step ends there, so
-	 * what agy does next starts the next request's message, after the input. The input is accepted once sent: agy holds it from then on, so the
-	 * next request skips it. A step parked on an OMP tool call, or one that is ending, refuses it, and the agent loop
-	 * sends it with the next request. Input queued later waits for the next request's step.
+	 * what agy does next starts the next request's message, after the input. The input is accepted once sent: agy
+	 * holds it from then on, so the next request skips it. A step parked on an OMP tool call, or one that is ending,
+	 * refuses it, and the agent loop sends it with the next request. Input queued later waits for the next request's
+	 * step.
 	 */
 	async #steer(step: ActiveStep, source: LiveSteering, signal: AbortSignal): Promise<void> {
 		try {
