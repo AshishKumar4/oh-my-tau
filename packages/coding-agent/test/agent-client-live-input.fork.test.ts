@@ -150,18 +150,12 @@ it("puts an agent client's question to the user through the session's forms, ins
 	);
 	await created.session.prompt("plan the runs");
 
-		expect(delivered?.join("")).toContain("use tabs");
-		expect(contexts).toHaveLength(2);
-		const transcript = session.messages.flatMap(message =>
-			message.role === "user" || message.role === "assistant" ? [[message.role, textOf(message)]] : [],
-		);
-		expect(transcript).toEqual([
-			["user", "format the file"],
-			["assistant", "Formatting the file."],
-			["user", "use tabs"],
-			["assistant", "Switched to tabs."],
-		]);
-	} finally {
-		authStorage.close();
-	}
+	expect(forms).toHaveLength(1);
+	expect(forms[0]).toContain("Gemini 4 Neon");
+	expect(forms[0]).toContain("Which run should start first?");
+	expect(answer).toEqual({ action: "accept", content: { a1: "Run 2" } });
+	expect(transcriptOf(created.session.messages)).toEqual([
+		["user", "plan the runs"],
+		["assistant", "Starting Run 2."],
+	]);
 });
