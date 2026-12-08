@@ -32,7 +32,8 @@ export type TurnPlan =
 	| {
 			kind: "fresh";
 			replay: Message[];
-			/** Why the live conversation cannot continue, for diagnostics. */ reason: string;
+			/** Why the live conversation cannot continue, for diagnostics. */
+			reason: string;
 	  };
 
 /**
