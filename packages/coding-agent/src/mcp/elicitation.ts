@@ -14,6 +14,7 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { fromJsonSchema, type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import type { CreateElicitationRequest } from "@oh-my-pi/pi-utils/acp";
 import { Lexer, type Token } from "@oh-my-pi/pi-utils/marked";
 import { decodeEntities } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import type {
@@ -22,7 +23,13 @@ import type {
 	ExtensionUIDialogOptions,
 } from "../extensibility/extensions/types";
 import type { HtmlFormData, HtmlFormValue } from "../tools/html-form/data";
-import type { MCPElicitFieldSchema, MCPElicitRequest, MCPElicitResult, MCPElicitValue } from "./protocol";
+import {
+	type MCPElicitFieldSchema,
+	type MCPElicitRequest,
+	type MCPElicitResult,
+	type MCPElicitValue,
+	parseFormElicitation,
+} from "./protocol";
 import type { MCPElicitHandler } from "./types";
 
 /** Label of a select's empty choice: no answer yet, or none for an optional field. */
@@ -60,6 +67,23 @@ export function elicitHandler(ctx: ElicitContext | undefined): MCPElicitHandler 
 	if (!ask) return undefined;
 	const steering = ctx?.toolCall?.steeringSignal;
 	return (serverName, request, signal) => elicitFromUser(ask, serverName, request, signal, steering);
+}
+
+/**
+ * Puts a form an agent client's own agent sends (agy's questions) to the user, under `agentName`.
+ * Rejects when the session cannot show a form or `request` is no form elicitation; the agent then asks in its reply.
+ */
+export async function elicitForAgent(
+	ctx: ElicitContext,
+	agentName: string,
+	request: CreateElicitationRequest,
+	signal: AbortSignal,
+): Promise<MCPElicitResult> {
+	const ask = elicitHandler(ctx);
+	if (!ask) throw new Error("This session cannot show the user a form");
+	const form = parseFormElicitation(request);
+	if (typeof form === "string") throw new Error(`${agentName} sent a malformed question: ${form}`);
+	return ask(agentName, form, signal);
 }
 
 async function elicitFromUser(

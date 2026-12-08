@@ -37,6 +37,7 @@ import type {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { HarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
+import type { CreateElicitationRequest, CreateElicitationResponse } from "@oh-my-pi/pi-utils/acp";
 import type { Api, FetchImpl, KnownApi, Model, Provider, ThinkingBudgets, Usage } from "@oh-my-pi/pi-catalog/types";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ApiKey } from "./auth-retry";
@@ -754,6 +755,12 @@ export interface StreamOptions {
 	 * with the caller for its next request.
 	 */
 	liveSteering?: LiveSteering;
+	/**
+	 * Puts a form the provider's own agent asks to the user, such as agy's questions (ACP form elicitations, in
+	 * MCP's restricted JSON Schema). Rejects when the session cannot ask the user; the agent then asks in its reply
+	 * instead. Providers that run no agent of their own ignore it.
+	 */
+	elicit?: (request: CreateElicitationRequest, signal: AbortSignal) => Promise<CreateElicitationResponse>;
 	/** Canonical Codex compaction classification; ignored by other providers. */
 	codexCompaction?: CodexCompactionRequestContext;
 	/** Codex fork lineage for cache-sharing child requests; ignored by other providers. */

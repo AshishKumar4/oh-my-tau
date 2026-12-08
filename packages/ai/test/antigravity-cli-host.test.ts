@@ -33,7 +33,9 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type {
+	ClientCapabilities,
 	ContentBlock,
+	CreateElicitationResponse,
 	PromptRequest,
 	PromptResponse,
 	RequestPermissionRequest,
@@ -111,6 +113,8 @@ class FakeAgy implements AgyTransport {
 	readonly configurations: string[] = [];
 	/** `_meta` of each session/new and session/load, in order. */
 	readonly sessionMeta: unknown[] = [];
+	/** What OMP declared it can do at initialize. */
+	clientCapabilities: ClientCapabilities | undefined;
 	readonly abort = new AbortController();
 	readonly exit = Promise.withResolvers<number>();
 	readonly exited = this.exit.promise;
@@ -153,10 +157,13 @@ class FakeAgy implements AgyTransport {
 		this.connection = {
 			signal: this.abort.signal,
 			// agy 1.5.25 advertises the system-prompt addition it accepts.
-			initialize: async () => ({
-				protocolVersion: 1,
-				agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-			}),
+			initialize: async params => {
+				this.clientCapabilities = params.clientCapabilities;
+				return {
+					protocolVersion: 1,
+					agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+				};
+			},
 			newSession: async params => {
 				this.sessionMeta.push(params._meta);
 				this.currentId = crypto.randomUUID();
@@ -251,6 +258,22 @@ class FakeAgy implements AgyTransport {
 			sessionId: this.currentId,
 			update: { sessionUpdate: "tool_call", title: "", ...update } as SessionNotification["update"],
 		});
+	}
+	/** agy's `ask_question`, sent as a form elicitation; aborting `signal` stands for agy cancelling it. */
+	ask(question: string, options: string[], signal?: AbortSignal): Promise<CreateElicitationResponse> {
+		return this.options.onElicitation(
+			{
+				sessionId: this.currentId,
+				mode: "form",
+				message: question,
+				requestedSchema: {
+					type: "object",
+					properties: { a1: { type: "string", enum: options } },
+					required: ["a1"],
+				},
+			},
+			signal,
+		);
 	}
 	permission(toolCall: RequestPermissionRequest["toolCall"]): RequestPermissionResponse {
 		return this.options.onPermission({
@@ -1885,6 +1908,71 @@ describe("steering a running agy turn", () => {
 		steer.response.resolve({ stopReason: "end_turn" });
 		state.host.close();
 		expect((await call).isError).toBe(true);
+	});
+
+	it("puts agy's questions to the user while its turn waits, and holds live steering until they are answered", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		const asked: string[] = [];
+		const answer = Promise.withResolvers<CreateElicitationResponse>();
+		const run = step(state.host, [user("plan the runs")], {}, undefined, {
+			liveSteering: steering,
+			elicit: async request => {
+				asked.push(request.message);
+				return answer.promise;
+			},
+		});
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		// OMP declares forms, so agy asks through them instead of in its reply.
+		expect(fake.clientCapabilities?.elicitation).toEqual({ form: {} });
+		fake.text("I need a decision. ");
+		fake.usage();
+		const reply = fake.ask("Which run first?", ["Run 1", "Run 2"]);
+		steering.queue("also check the GPUs");
+		await Bun.sleep(5);
+		expect(asked).toEqual(["Which run first?"]);
+		// A steer now would read as the answer: it waits for the user's.
+		expect(fake.promptHistory).toHaveLength(1);
+		answer.resolve({ action: "accept", content: { a1: "Run 1" } });
+		expect(await reply).toEqual({ action: "accept", content: { a1: "Run 1" } });
+		const steer = await fake.prompts.next();
+		expect(steer.request.prompt).toEqual([{ type: "text", text: "also check the GPUs" }]);
+		await run.done;
+	});
+
+	it("refuses agy's questions where the session cannot ask, and cancels an open one when the request aborts", async () => {
+		const state = await fixture();
+		const headless = step(state.host, [user("plan the runs")]);
+		const fake = await state.started.next();
+		const first = await fake.prompts.next();
+		// agy then asks in its reply.
+		await expect(fake.ask("Which run first?", ["Run 1", "Run 2"])).rejects.toThrow("cannot ask the user");
+		fake.text("Which run first?");
+		first.response.resolve({ stopReason: "end_turn" });
+		await headless.done;
+
+		const controller = new AbortController();
+		const opened = Promise.withResolvers<AbortSignal>();
+		const asking = step(
+			state.host,
+			[user("plan the runs"), headless.writer.output, user("ask me")],
+			{},
+			controller.signal,
+			{
+				elicit: (_request, signal) => {
+					opened.resolve(signal);
+					return new Promise(() => {});
+				},
+			},
+		);
+		await fake.prompts.next();
+		const reply = fake.ask("Which run first?", ["Run 1", "Run 2"]);
+		const signal = await opened.promise;
+		controller.abort();
+		expect(signal.aborted).toBe(true);
+		expect(await reply).toEqual({ action: "cancel" });
+		await expect(asking.done).rejects.toThrow("Request was aborted");
 	});
 
 	it("leaves input for the next request when the step ends before agy can take it", async () => {

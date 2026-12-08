@@ -9,7 +9,6 @@
  */
 import * as path from "node:path";
 import * as url from "node:url";
-import { type } from "@oh-my-pi/omptype";
 import { getProjectDir, isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { MCPTransportError } from "./errors";
@@ -27,11 +26,12 @@ import {
 	type MCPDiscoverResult,
 	MCP_ASK_CAPABILITIES,
 	type MCPAskMethod,
-	MCPElicitRequest,
+	type MCPElicitRequest,
 	MCPErrorCode,
 	type MCPInputRequiredResult,
 	MCPMeta,
 	type MCPSubscriptionFilter,
+	parseFormElicitation,
 	resultTypeOf,
 	subscriptionIdOf,
 } from "./protocol";
@@ -616,24 +616,12 @@ async function requestWithInput<T>(
 /**
  * Decode the params of an `elicitation/create` ask into a form-mode request.
  *
- * @throws when the ask is URL mode (never declared), lacks a message, has a field form mode does not allow, or requires a field it does not define.
+ * @throws when the params are no form elicitation (see {@link parseFormElicitation}).
  */
 function elicitRequestOf(connection: MCPServerConnection, method: string, params: unknown): MCPElicitRequest {
-	const fail = (why: string): never => {
-		throw new Error(`MCP server "${connection.name}" sent a malformed elicitation on ${method}: ${why}`);
-	};
-	const request = MCPElicitRequest(params);
-	if (request instanceof type.errors) return fail(request.summary);
-	const { properties, required } = request.requestedSchema;
-	// A required field the form never shows could never be answered.
-	const missing = required?.find(name => !Object.hasOwn(properties, name));
-	if (missing !== undefined) return fail(`it requires "${missing}", a field it does not define`);
-	// `oneOf` matches exactly one entry: a repeated choice could never be picked.
-	for (const name of Object.keys(properties)) {
-		const field = properties[name];
-		if (field.type === "string" && field.oneOf && new Set(field.oneOf.map(c => c.const)).size < field.oneOf.length) {
-			return fail(`its field "${name}" repeats a choice`);
-		}
+	const request = parseFormElicitation(params);
+	if (typeof request === "string") {
+		throw new Error(`MCP server "${connection.name}" sent a malformed elicitation on ${method}: ${request}`);
 	}
 	return request;
 }

@@ -210,7 +210,7 @@ import {
 	resolveMCPTransformContext,
 	shouldFilterBrowserMCPForPrelude,
 } from "./mcp";
-import { elicitHandler } from "./mcp/elicitation";
+import { elicitForAgent, elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
 import { MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
@@ -5536,6 +5536,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				...streamOptions,
 				thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
 				kimiApiFormat: streamOptions?.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
+				// An agent client's questions (agy's) reach the user through the form surface MCP elicitations use.
+				elicit: (request, signal) =>
+					elicitForAgent(toolContextStore.getContext(), streamModel.name, request, signal),
 			});
 		};
 		// Prompt-cache warmer for the main agent loop only: refreshes the last

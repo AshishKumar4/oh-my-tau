@@ -4,10 +4,12 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
-import { $which, isRecord, logger, prompt, stableStringifyJson, VERSION } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, prompt, stableStringifyJson, untilAborted, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	ClientSideConnection,
+	type CreateElicitationRequest,
+	type CreateElicitationResponse,
 	ndJsonStream,
 	type PromptResponse,
 	RequestError,
@@ -19,7 +21,16 @@ import {
 import { ProviderDisabledError } from "../../error/auth";
 import { ProviderHttpError } from "../../error/classes";
 import { isProviderDisabled, onDisabledProvidersChange } from "../../registry/oauth";
-import type { Context, LiveSteering, Message, Model, ProviderSessionState, Tool, ToolResultMessage } from "../../types";
+import type {
+	Context,
+	LiveSteering,
+	Message,
+	Model,
+	ProviderSessionState,
+	StreamOptions,
+	Tool,
+	ToolResultMessage,
+} from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import { agyLaunchEnv, resolveAgyBinary } from "./binary";
@@ -90,6 +101,8 @@ export interface AgyStepOptions {
 	 * steer, so it reaches agy between two model replies instead of waiting for a turn that may last hours.
 	 */
 	liveSteering?: LiveSteering;
+	/** Puts agy's questions (`ask_question`, sent as form elicitations) to the user; see {@link StreamOptions.elicit}. */
+	elicit?: StreamOptions["elicit"];
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -121,6 +134,11 @@ export interface AgyTransportOptions {
 	onCall: McpCallHandler;
 	onUpdate(notification: SessionNotification): void;
 	onPermission(request: RequestPermissionRequest): RequestPermissionResponse;
+	/** `signal` aborts when agy cancels the elicitation. */
+	onElicitation(
+		request: CreateElicitationRequest,
+		signal: AbortSignal | undefined,
+	): Promise<CreateElicitationResponse>;
 }
 
 /** A scheduled host deadline; cancellation must be idempotent. */
@@ -173,6 +191,7 @@ interface ActiveStep {
 	/** Names of the OMP tools this request offers; they decide which of agy's own tool calls may run. */
 	offered: ReadonlySet<string>;
 	onToolResult: AgyStepOptions["onToolResult"];
+	elicit: AgyStepOptions["elicit"];
 	/** agy's own tool calls in this step, by ACP tool call id. */
 	native: Map<string, NativeCall>;
 	done: PromiseWithResolvers<void>;
@@ -236,7 +255,9 @@ export class AgyHost implements ProviderSessionState {
 	 * to close, so agy reads it at its next model call rather than in the middle of one.
 	 */
 	#replyOpen = false;
-	readonly #replyClosed = new Set<() => void>();
+	/** Questions agy has open with the user; live steering waits for their answers. */
+	#asking = 0;
+	readonly #steerWakers = new Set<() => void>();
 	/** A load in progress, counting the user turns agy replays from the saved conversation. */
 	#loading: { turns: string[]; inUserTurn: boolean } | undefined;
 	/** An in-place cancellation still settling; the next step waits for it. Never rejects. */
@@ -288,6 +309,7 @@ export class AgyHost implements ProviderSessionState {
 			messages: context.messages,
 			offered: new Set((context.tools ?? []).map(tool => tool.name)),
 			onToolResult: options.onToolResult,
+			elicit: options.elicit,
 			native: new Map(),
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
@@ -445,8 +467,11 @@ export class AgyHost implements ProviderSessionState {
 		try {
 			while (!signal.aborted) {
 				await source.wait(signal);
-				while ((this.#replyOpen || step.writer.output.content.length === 0) && !signal.aborted) {
-					await this.#nextReplyClose(signal);
+				while (
+					(this.#replyOpen || this.#asking > 0 || step.writer.output.content.length === 0) &&
+					!signal.aborted
+				) {
+					await this.#steerWake(signal);
 				}
 				if (signal.aborted) return;
 				const claim = await source.claim(signal);
@@ -485,21 +510,55 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	#nextReplyClose(signal: AbortSignal): Promise<void> {
+	/** Resolves when the reply in flight closes, a question to the user closes, or `signal` aborts. */
+	#steerWake(signal: AbortSignal): Promise<void> {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const done = () => {
-			this.#replyClosed.delete(done);
+			this.#steerWakers.delete(done);
 			signal.removeEventListener("abort", done);
 			resolve();
 		};
-		this.#replyClosed.add(done);
+		this.#steerWakers.add(done);
 		signal.addEventListener("abort", done, { once: true });
 		return promise;
 	}
 
+	#wakeSteering(): void {
+		for (const done of this.#steerWakers) done();
+	}
+
 	#closeReply(): void {
 		this.#replyOpen = false;
-		for (const done of this.#replyClosed) done();
+		this.#wakeSteering();
+	}
+
+	/**
+	 * Put a question agy asks (its `ask_question` tool, sent as a form elicitation) to the user through the step's
+	 * `elicit`. A question that arrives between two requests waits for the next one, like a tool call. Without a
+	 * step that can ask, the request is refused and agy asks in its reply instead.
+	 */
+	async #onElicitation(
+		token: object,
+		request: CreateElicitationRequest,
+		signal: AbortSignal | undefined,
+	): Promise<CreateElicitationResponse> {
+		const bridge = this.#bridge;
+		if (bridge) await bridge.attached.promise.catch(() => undefined);
+		const step = this.#process?.token === token ? this.#step : undefined;
+		const elicit = step && !step.writer.done && !step.aborted ? step.elicit : undefined;
+		if (!step || !elicit) throw new Error("This session cannot ask the user");
+		const asked = signal ? AbortSignal.any([signal, step.controller.signal]) : step.controller.signal;
+		this.#asking++;
+		try {
+			return await untilAborted(asked, () => elicit(request, asked));
+		} catch (error) {
+			// A cancelled turn or elicitation has no answer; agy stops waiting for it.
+			if (asked.aborted) return { action: "cancel" };
+			throw error;
+		} finally {
+			this.#asking--;
+			this.#wakeSteering();
+		}
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
@@ -577,6 +636,7 @@ export class AgyHost implements ProviderSessionState {
 					request,
 					this.#process?.token === token ? (this.#bridge ?? this.#step)?.offered : undefined,
 				),
+			onElicitation: (request, signal) => this.#onElicitation(token, request, signal),
 		});
 		void starting.then(
 			transport => {
@@ -613,7 +673,12 @@ export class AgyHost implements ProviderSessionState {
 		const initialized = await this.#setup(
 			agy.connection.initialize({
 				protocolVersion: 1,
-				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+				// Forms carry agy's questions; a session that cannot ask refuses each one, and agy asks in chat.
+				clientCapabilities: {
+					fs: { readTextFile: false, writeTextFile: false },
+					terminal: false,
+					elicitation: { form: {} },
+				},
 				clientInfo: { name: "oh-my-pi", title: "oh-my-pi", version: VERSION },
 			}),
 		);
@@ -1322,6 +1387,8 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				() => ({
 					requestPermission: options.onPermission,
 					sessionUpdate: options.onUpdate,
+					unstable_createElicitation: (request, elicitation) =>
+						options.onElicitation(request, elicitation?.signal),
 				}),
 				ndJsonStream(input, child.stdout),
 			);

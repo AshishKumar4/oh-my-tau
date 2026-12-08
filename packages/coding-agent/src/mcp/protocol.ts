@@ -190,6 +190,27 @@ export const MCPElicitRequest = type({
 });
 export type MCPElicitRequest = typeof MCPElicitRequest.infer;
 
+/**
+ * `params` as a form-mode elicitation, or the problem that makes it none: URL mode, a missing message, a field form
+ * mode does not allow, a required field it does not define, or a repeated choice.
+ */
+export function parseFormElicitation(params: unknown): MCPElicitRequest | string {
+	const request = MCPElicitRequest(params);
+	if (request instanceof type.errors) return request.summary;
+	const { properties, required } = request.requestedSchema;
+	// A required field the form never shows could never be answered.
+	const missing = required?.find(name => !Object.hasOwn(properties, name));
+	if (missing !== undefined) return `it requires "${missing}", a field it does not define`;
+	// `oneOf` matches exactly one entry: a repeated choice could never be picked.
+	for (const name of Object.keys(properties)) {
+		const field = properties[name];
+		if (field.type === "string" && field.oneOf && new Set(field.oneOf.map(c => c.const)).size < field.oneOf.length) {
+			return `its field "${name}" repeats a choice`;
+		}
+	}
+	return request;
+}
+
 /** One field of an elicitation form. */
 export type MCPElicitFieldSchema = MCPElicitRequest["requestedSchema"]["properties"][string];
 

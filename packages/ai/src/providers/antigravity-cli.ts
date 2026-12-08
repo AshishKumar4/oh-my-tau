@@ -66,6 +66,7 @@ async function runStep(
 		signal: options.signal,
 		onToolResult: options.onToolResult,
 		liveSteering: options.liveSteering,
+		elicit: options.elicit,
 	};
 	const sessions = options.providerSessionState;
 	const key = `antigravity-acp:${options.sessionId ?? "default"}`;
