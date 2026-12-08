@@ -544,169 +544,54 @@ describe("advisor", () => {
 			expect(delivered).toHaveLength(4);
 		});
 
-		it("defers non-blockers per update and flushes the backlog on the next completed update", async () => {
+		it("delivers every admitted note at once, whatever the reviewed turn's state", async () => {
 			const { tool, delivered, say } = adviseHarness();
-			const note = "The result still needs a focused regression test.";
-			tool.beginUpdate(true);
-			expect(await say(note)).toContain("Queued for the end of the turn");
-			await say(note);
-			await say("A destructive command is running.", "blocker");
-			expect(delivered).toEqual([{ note: "A destructive command is running.", severity: "blocker" }]);
-
-			tool.beginUpdate(true);
-			await say("Minor naming cleanup.", "nit");
-			await say("Minor   naming cleanup.", "concern");
-			tool.beginUpdate(false);
-			expect(delivered.slice(1)).toEqual([
-				{ note, severity: "concern" },
-				{ note: "Minor naming cleanup.", severity: "concern" },
-			]);
-			await say(note);
-			expect(delivered).toHaveLength(3);
-		});
-
-		it("flushes every deferred concern past the per-update budget on a late catch-up (#10271)", async () => {
-			const { tool, notes, say } = adviseHarness();
-			const concerns = ["Scope navigation.", "BFS has no pill controls.", "Dispatched KeyboardEvent is untrusted."];
-			for (const note of concerns) {
-				tool.beginUpdate(true);
-				await say(note);
-			}
-			expect(notes()).toEqual([]);
-			tool.beginUpdate(false);
-			expect(notes()).toEqual(concerns);
-		});
-
-		it("drops in-progress notes past the budget without promising delivery (#3520)", async () => {
-			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			expect(await say("First mid-turn concern.")).toContain("Queued for the end of the turn");
-			for (const note of ["Second mid-turn concern.", "Third mid-turn concern."]) {
-				const text = await say(note);
-				expect(text).toContain("Dropped:");
-				expect(text).toContain("budget");
-				expect(text).not.toContain("delivered automatically");
-				expect(text).not.toContain("queued");
-			}
-			tool.beginUpdate(false);
-			expect(notes()).toEqual(["First mid-turn concern."]);
-		});
-
-		it("lets a concern displace a pending nit of the same update while blockers deliver live", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			await say("Nit: rename the helper.", "nit");
-			await say("Concern: the helper drops the lock early.");
-			await say("Blocker: the write path is broken.", "blocker");
-			expect(delivered).toEqual([{ note: "Blocker: the write path is broken.", severity: "blocker" }]);
-			tool.beginUpdate(false);
-			expect(delivered[1]).toEqual({ note: "Concern: the helper drops the lock early.", severity: "concern" });
-			expect(delivered).toHaveLength(2);
-		});
-
-		it("keeps a prior update's pending reservation when the current update displaces its own", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			await say("Nit from the first review.", "nit");
-			tool.beginUpdate(true);
-			await say("Nit from the second review.", "nit");
-			expect(await say("Concern from the second review.")).toContain("Queued for the end of the turn");
-			tool.beginUpdate(false);
+			tool.beginUpdate(3);
+			expect(await say("Minor naming cleanup.", "nit")).toContain("Delivered.");
+			expect(await say("The helper drops the lock early.")).toContain("Delivered.");
+			expect(await say("A destructive command is running.", "blocker")).toContain("Delivered.");
 			expect(delivered).toEqual([
-				{ note: "Nit from the first review.", severity: "nit" },
-				{ note: "Concern from the second review.", severity: "concern" },
+				{ note: "Minor naming cleanup.", severity: "nit" },
+				{ note: "The helper drops the lock early.", severity: "concern" },
+				{ note: "A destructive command is running.", severity: "blocker" },
 			]);
 		});
 
-		it("evicts the lowest-rank pending note at capacity", async () => {
-			const { tool, notes, say } = adviseHarness(3);
-			tool.beginUpdate(true);
-			await say("Nit: naming.", "nit");
-			await say("Nit: formatting.", "nit");
-			await say("Concern: lock leak.");
-			await say("Concern: null deref.");
-			tool.beginUpdate(false);
-			expect(notes()).toHaveLength(3);
-			expect(notes()).toEqual(expect.arrayContaining(["Concern: lock leak.", "Concern: null deref."]));
-			expect(notes().filter(n => n.startsWith("Nit:"))).toHaveLength(1);
-		});
-
-		it("rate-limits an equal-rank newcomer after a pending note escalates in place", async () => {
+		it("rate-limits over-budget notes without promising delivery, and escalations keep their slot (#3520)", async () => {
 			const { tool, delivered, say } = adviseHarness(2);
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			await say("Issue A.", "nit");
 			await say("Issue A.");
 			await say("Issue B.");
-			expect(await say("Issue C.")).toContain("Dropped:");
-			tool.beginUpdate(false);
-			expect(delivered).toEqual([
-				{ note: "Issue A.", severity: "concern" },
-				{ note: "Issue B.", severity: "concern" },
-			]);
-		});
-
-		it("does not let a suppressed phrase burn the deferred slot ahead of a real concern", async () => {
-			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			expect(await say("Stop.")).toContain("nothing actionable");
-			await say("The migration drops the users table without a backup.");
-			tool.beginUpdate(false);
-			expect(notes()).toEqual(["The migration drops the users table without a backup."]);
-		});
-
-		it("rate-limits live over-budget notes, including escalations past a delivered nit", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			tool.beginUpdate(false);
-			expect(await say("First live nit.", "nit")).toContain("Delivered.");
-			for (const note of ["Second distinct live concern.", "Third distinct live concern."]) {
+			for (const note of ["Issue C.", "Issue D."]) {
 				const text = await say(note);
 				expect(text).toContain("Dropped:");
 				expect(text).toContain("budget");
-				expect(text).not.toContain("Duplicate");
+				expect(text).not.toContain("Delivered");
 			}
-			expect(delivered).toEqual([{ note: "First live nit.", severity: "nit" }]);
+			expect(await say("Issue C.", "blocker")).toContain("Delivered.");
+			expect(delivered).toEqual([
+				{ note: "Issue A.", severity: "nit" },
+				{ note: "Issue A.", severity: "concern" },
+				{ note: "Issue B.", severity: "concern" },
+				{ note: "Issue C.", severity: "blocker" },
+			]);
+			tool.beginUpdate();
+			await say("Issue D.");
+			expect(delivered).toHaveLength(5);
 		});
 
-		it("delivers a blocker escalation of a reserved note live and does not re-flush the reservation", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			const escalated = { note: "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!", severity: "blocker" };
-			tool.beginUpdate(true);
-			await say("The migration drops the users table without a backup.");
-			expect(delivered).toEqual([]);
-			tool.beginUpdate(true);
-			await say(escalated.note, "blocker");
-			expect(delivered).toEqual([escalated]);
-			tool.beginUpdate(false);
-			expect(delivered).toEqual([escalated]);
-		});
-
-		it("flushDeferredNotes delivers the backlog without resetting the update budget", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			await say("Nit held behind the turn.", "nit");
-			tool.flushDeferredNotes();
-			expect(delivered).toEqual([{ note: "Nit held behind the turn.", severity: "nit" }]);
-			expect(await say("Concern after the flush.")).toContain("budget");
-			expect(delivered).toHaveLength(1);
-			tool.beginUpdate(false);
-			await say("Concern after the flush.");
-			expect(delivered).toHaveLength(2);
-		});
-
-		it("resetDeliveredNotes resets the guard and the pending backlog together", async () => {
+		it("does not let a suppressed phrase burn the slot ahead of a real concern", async () => {
 			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			await say("Queued but never flushed.");
-			tool.resetDeliveredNotes();
-			tool.flushDeferredNotes();
-			expect(notes()).toEqual([]);
-			await say("Queued but never flushed.");
-			expect(notes()).toEqual(["Queued but never flushed."]);
+			tool.beginUpdate();
+			expect(await say("Stop.")).toContain("nothing actionable");
+			await say("The migration drops the users table without a backup.");
+			expect(notes()).toEqual(["The migration drops the users table without a backup."]);
 		});
 
 		it("emits and admits nothing from a cancelled review", async () => {
 			const { tool, notes, say } = adviseHarness();
-			tool.beginUpdate(false);
+			tool.beginUpdate();
 			await say("Stale finding.", "blocker", AbortSignal.abort());
 			expect(notes()).toEqual([]);
 			await say("Stale finding.", "blocker");
@@ -812,8 +697,10 @@ describe("advisor", () => {
 				{ note: "first note" },
 				{ note: "second <note> & more", severity: "blocker", advisor: 'Arch "X"' },
 			]);
-			expect(content).toMatch(/<advisory guidance="[^"]*">\nfirst note\n<\/advisory>/);
-			expect(content).toMatch(/<advisory advisor="Arch &quot;X&quot;" severity="blocker" guidance="[^"]*">/);
+			expect(content).toMatch(/<advisory by="ADVISORY AGENT, NOT USER" guidance="[^"]*">\nfirst note\n<\/advisory>/);
+			expect(content).toMatch(
+				/<advisory by="ADVISORY AGENT, NOT USER" advisor="Arch &quot;X&quot;" severity="blocker" guidance="[^"]*">/,
+			);
 			expect(content).not.toContain("[blocker]");
 			expect(content).toContain("second &lt;note&gt; &amp; more");
 			expect(content.split('severity="')).toHaveLength(2);
@@ -1107,13 +994,13 @@ describe("advisor", () => {
 		it.each([true, false])(
 			"renders willContinue=%p with the matching heading and update state",
 			async willContinue => {
-				const states: boolean[] = [];
-				const h = advisorHarness({ host: { beginAdvisorUpdate: inProgress => states.push(inProgress) } });
+				let updates = 0;
+				const h = advisorHarness({ host: { beginAdvisorUpdate: () => updates++ } });
 				h.runtime.onTurnEnd(h.messages, { willContinue });
 				await Promise.resolve();
 				expect(h.sent()).toContain("### Session update\n");
 				expect(h.sent().includes("[in progress — more steps follow]")).toBe(willContinue);
-				expect(states).toEqual([willContinue]);
+				expect(updates).toBe(1);
 			},
 		);
 

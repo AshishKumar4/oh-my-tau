@@ -77,11 +77,10 @@ export interface AdvisorRuntimeHost {
 	maintainContext?(incoming: AgentMessage, signal: AbortSignal): Promise<boolean>;
 	/**
 	 * Called immediately before each `agent.prompt(batch)` cycle. Lets the host
-	 * clear per-update advisor state and apply the in-progress delivery policy.
-	 * The host owns these gates because it routes `advise()` results back to the
-	 * primary.
+	 * clear per-update advisor state; it owns that state because it routes
+	 * `advise()` results back to the primary.
 	 */
-	beginAdvisorUpdate?(inProgress: boolean): void;
+	beginAdvisorUpdate?(): void;
 	/**
 	 * Called with the error of every failed advisor turn, before the retry sleep
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
@@ -1489,7 +1488,7 @@ export class AdvisorRuntime {
 				let prompted = false;
 				const reviewStart = (): number => (prompted ? this.agent.reviewStart?.() : undefined) ?? messageSnapshot;
 				try {
-					this.host.beginAdvisorUpdate?.(wip);
+					this.host.beginAdvisorUpdate?.();
 					// Candidate 4 (multi-message split): deliver the Session update as
 					// multiple user messages so the provider prompt cache can
 					// incrementally hit each appended message (cache_read grows with

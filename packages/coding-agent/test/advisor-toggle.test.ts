@@ -18,6 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompactionKeepRecentTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -873,6 +874,47 @@ describe("AgentSession advisor toggle", () => {
 		return { live, mock, advisorAgent, quotaError, yielded: yielded.promise };
 	}
 
+	it("delivers mid-turn advice with the next model call, marked as not from the user", async () => {
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "first-step", name: "missing-tool", arguments: {} }],
+					stopReason: "toolUse",
+				},
+				{ content: ["primary complete"] },
+			],
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, "advisor.syncBacklog": "strict" });
+		settings.setModelRole("advisor", advisorRole);
+		// The session's own conversion: advisor cards reach the model as developer input.
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: mock.stream,
+			convertToLlm,
+		});
+		const live = newSession({ agent, sessionManager: SessionManager.inMemory(), settings });
+		expect(live.setAdvisorEnabled(true)).toBe(true);
+		const advisorAgent = live.getAdvisorAgent()!;
+		const advise = advisorAgent.state.tools.find(tool => tool.name === "advise");
+		if (!(advise instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
+		// The review of the first step runs while the primary is mid-turn, with more steps to follow.
+		vi.spyOn(advisorAgent, "prompt")
+			.mockImplementationOnce(async () => {
+				await advise.execute("mid-turn-nit", { note: "Name the helper after what it returns.", severity: "nit" });
+				await advise.execute("mid-turn-concern", { note: "The retry loop never backs off.", severity: "concern" });
+			})
+			.mockResolvedValue(undefined);
+
+		await live.prompt("Trigger advisor");
+		await live.waitForIdle();
+
+		const second = JSON.stringify(mock.calls[1]!.context.messages);
+		expect(second).toContain('<advisory by=\\"ADVISORY AGENT, NOT USER\\"');
+		expect(second).toContain("Name the helper after what it returns.");
+		expect(second).toContain("The retry loop never backs off.");
+		expect(mock.calls).toHaveLength(2);
+	});
+
 	it("retries an advisor after a short authoritative usage-limit block", async () => {
 		const { live, advisorAgent, quotaError, yielded } = quotaSession([{ content: ["primary complete"] }], {
 			"retry.enabled": true,
@@ -902,15 +944,7 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("marks structurally classified advisor usage limits", async () => {
-		const note = "The final result still needs a regression test.";
-		const { live, mock, advisorAgent, quotaError, yielded } = quotaSession([
-			{ content: ["primary complete"] },
-			{
-				content: [{ type: "toolCall", id: "continuing-turn", name: "missing-tool", arguments: {} }],
-				stopReason: "toolUse",
-			},
-			{ content: ["primary still complete"] },
-		]);
+		const { live, advisorAgent, quotaError, yielded } = quotaSession([{ content: ["primary complete"] }]);
 		vi.spyOn(advisorAgent, "prompt").mockRejectedValue(quotaError());
 		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 
@@ -928,29 +962,6 @@ describe("AgentSession advisor toggle", () => {
 		live.agent.state.isStreaming = false;
 		// Repaint contract: advisor_yielded fires even though the failed batch stays requeued.
 		await yielded;
-
-		const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
-		if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
-		adviseTool.beginUpdate(true);
-		const deferred = await adviseTool.execute("deferred-before-quota", { note, severity: "nit" });
-		expect(deferred.content.length).toBeGreaterThan(0);
-		// A note deferred behind an in-progress turn holds only a reservation:
-		// out of the primary transcript until the terminal-boundary flush.
-		const mentions = (messages: readonly unknown[]) =>
-			messages.some(message => JSON.stringify(message).includes(note));
-		expect(mentions(live.messages)).toBe(false);
-
-		// The tool boundary keeps the note out of the continuing model request;
-		// terminal completion then releases it into the primary transcript.
-		await live.prompt("Complete another primary turn");
-		await live.waitForIdle();
-		expect(mentions(mock.calls[2]!.context.messages)).toBe(false);
-		expect(
-			live.messages.some(
-				message =>
-					message.role === "custom" && typeof message.content === "string" && message.content.includes(note),
-			),
-		).toBe(true);
 	});
 
 	function nextAdvisorYield(live: AgentSession): Promise<void> {
@@ -1115,12 +1126,10 @@ describe("AgentSession advisor toggle", () => {
 			if (!(tool instanceof advisorModule.AdviseTool)) throw new Error("Expected advise tool");
 			// The model-visible prompt carries the same resolved budget.
 			expect(advisorPrompt()).toContain(`max ${budget} non-blockers/update (\`blocker\` exempt)`);
-			tool.beginUpdate(true);
+			tool.beginUpdate();
 			for (let i = 1; i <= budget + 1; i++) {
 				const result = await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "concern" });
-				expect(JSON.stringify(result.content)).toContain(
-					i > budget ? "budget is spent" : "Queued for the end of the turn",
-				);
+				expect(JSON.stringify(result.content)).toContain(i > budget ? "budget is spent" : "Delivered.");
 			}
 		};
 

@@ -11,7 +11,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { escapeXmlAttribute, escapeXmlText, logger } from "@oh-my-pi/pi-utils";
 import adviseDescription from "../prompts/advisor/advise-tool.md" with { type: "text" };
-import { AdvisorEmissionGuard, type AdvisorSuppressionReason, normalizeAdvisorNote } from "./emission-guard";
+import { AdvisorEmissionGuard, type AdvisorSuppressionReason } from "./emission-guard";
 
 const adviseSchema = type({
 	note: type("string").describe(
@@ -30,16 +30,22 @@ export interface AdviseDetails {
 }
 
 /**
+ * Who wrote the note. Agents read advisories as ordinary input (agy turns every
+ * prompt into a user request), so the tag itself says the user did not write it.
+ */
+const ADVISOR_AUTHOR = "ADVISORY AGENT, NOT USER";
+
+/**
  * Behavioral framing for the watched agent — advice, not orders. Carried as a
  * tag attribute (rather than a prose header) so the rendered agent-facing output
  * stays a clean `<advisory>` block. The primary agent's system prompt never
- * mentions advisories, so this is its only cue for how to treat them.
+ * mentions advisories, so this and {@link ADVISOR_AUTHOR} are its only cues.
  */
 const ADVISOR_GUIDANCE = "weigh, don't blindly obey";
 
 /**
  * Render a batch of advisor notes as the agent-facing message body: one
- * `<advisory>` element per note, severity as an attribute. Shared by the
+ * `<advisory>` element per note, its author and severity as attributes. Shared by the
  * non-interrupting YieldQueue dispatcher and the interrupting steer path so both
  * build byte-identical content.
  */
@@ -52,7 +58,7 @@ export function formatAdvisorBatchContent(notes: readonly AdvisorNote[], opts?: 
 				opts?.currentTurn !== undefined && n.turn !== undefined && opts.currentTurn > n.turn
 					? ` turns_ago="${opts.currentTurn - n.turn}"`
 					: "";
-			return `<advisory${who}${severity}${age} guidance="${ADVISOR_GUIDANCE}">\n${escapeXmlText(n.note)}\n</advisory>`;
+			return `<advisory by="${ADVISOR_AUTHOR}"${who}${severity}${age} guidance="${ADVISOR_GUIDANCE}">\n${escapeXmlText(n.note)}\n</advisory>`;
 		})
 		.join("\n");
 }
@@ -164,10 +170,6 @@ export function deriveAdvisorTelemetry(
  */
 export const ADVISOR_DEFAULT_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "grep", "glob"]);
 
-function advisorNoteDedupeKey(note: string): string {
-	return normalizeAdvisorNote(note);
-}
-
 /** Rank advisor severities so the dedupe state can detect a real escalation
  *  (nit → concern → blocker) versus a verbatim repeat. `undefined` defers to
  *  `nit` because the schema treats an omitted severity as a plain nit. */
@@ -190,8 +192,6 @@ export function compareAdvisorNotes(a: AdvisorNote, b: AdvisorNote): number {
 
 /** Admission acks: one line each — the advisor needs the verdict, not a policy essay. */
 const ADVISOR_ACK_SENT = "Delivered.";
-/** Held behind the in-progress primary turn; flushed when it completes. */
-const ADVISOR_ACK_DEFERRED = "Queued for the end of the turn. Do not re-raise.";
 /** The review was cancelled (superseded, reset, disposed); its turn is discarded. */
 const ADVISOR_ACK_CANCELLED = "Dropped: this review was cancelled.";
 /** A suppressed note is never described as recorded or queued. */
@@ -209,35 +209,19 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 	readonly parameters = adviseSchema;
 	readonly intent = "omit" as const;
 	/**
-	 * Single admission authority for every emission. The tool owns no parallel
-	 * dedupe/budget state: the guard's {@link AdvisorAdmission} decides whether
-	 * a note routes, holds pending, or is suppressed — and names any displaced
-	 * pending note.
+	 * Single admission authority for every emission: the guard decides whether
+	 * a note routes or is suppressed.
 	 */
 	readonly #guard: AdvisorEmissionGuard;
-	#inProgressUpdate = false;
 	/** Primary-turn count the in-flight update reviews (stamped on emitted notes
 	 *  so merged batches can report how stale each review was at delivery). */
 	#coveredTurn: number | undefined;
-	/** Notes admitted but withheld while the primary was mid-turn, in arrival
-	 *  order. Flushed deterministically at the completed-update transition or an
-	 *  explicit {@link flushDeferredNotes}, so delivery does not depend on the
-	 *  advisor model choosing to re-raise (it may not — the deferred
-	 *  acknowledgment tells it the note is queued). Only these still-pending
-	 *  notes can be displaced by the guard; routed notes are never retracted. */
-	#deferredNotes: {
-		key: string;
-		note: string;
-		severity?: AdviseDetails["severity"];
-		turn?: number;
-	}[] = [];
 
 	/**
 	 * @param onAdvice Route an admitted note to the primary (channel selection +
 	 *   delivery). Never re-filters — the note already cleared the guard.
 	 * @param guard The admission authority: noise/empty/dedupe filter, rank-aware
-	 *   escalation, and the per-update non-blocker budget, decided the moment a
-	 *   note is emitted (live or deferred). Defaults to a stock
+	 *   escalation, and the per-update non-blocker budget. Defaults to a stock
 	 *   {@link AdvisorEmissionGuard} (default budget
 	 *   {@link ADVISOR_DEFAULT_BUDGET_PER_UPDATE}).
 	 */
@@ -249,41 +233,20 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 	}
 
 	/**
-	 * Start one advisor update: resets the guard's per-update budget and marks
-	 * whether the update reviews an in-progress primary turn. Non-blockers
-	 * emitted while in progress are withheld so partial work does not interrupt
-	 * the primary before it can finish its planned steps. Transitioning to a
-	 * completed update flushes the withheld backlog, oldest first — each note
-	 * was admitted when emitted, so the flush routes without re-admission and a
-	 * backlog of one note per originating update reaches the primary intact.
+	 * Start one advisor update: resets the guard's per-update budget and stamps
+	 * the primary turn the update reviews. Every admitted note routes at once,
+	 * whether the primary is mid-turn or done: it reaches the primary at its
+	 * next model call.
 	 */
-	beginUpdate(inProgress: boolean, coveredTurn?: number): void {
-		const wasInProgress = this.#inProgressUpdate;
-		this.#inProgressUpdate = inProgress;
+	beginUpdate(coveredTurn?: number): void {
 		this.#coveredTurn = coveredTurn;
 		this.#guard.beginUpdate();
-		if (wasInProgress && !inProgress) this.#flushDeferred();
 	}
 
-	/**
-	 * Mark the primary no longer mid-turn and flush the withheld backlog
-	 * WITHOUT starting a new advisor update or resetting the guard's budget.
-	 * Called at the primary's terminal boundary (final yield), where no advisor
-	 * review follows but reserved notes must still reach the primary. Flushed
-	 * notes stay charged to their originating update as routed deliveries.
-	 */
-	flushDeferredNotes(): void {
-		this.#inProgressUpdate = false;
-		this.#flushDeferred();
-	}
-
-	/** Clear all note state when the advisor starts a fresh conversation: the
-	 *  guard's dedupe/budget memory and this tool's pending backlog reset
-	 *  together, so a re-primed advisor can re-raise old issues. */
+	/** Clear all note state when the advisor starts a fresh conversation, so a
+	 *  re-primed advisor can re-raise old issues. */
 	resetDeliveredNotes(): void {
 		this.#guard.reset();
-		this.#inProgressUpdate = false;
-		this.#deferredNotes = [];
 	}
 
 	async execute(
@@ -295,58 +258,10 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 	): Promise<AgentToolResult<AdviseDetails>> {
 		// A cancelled review emits nothing: its output describes superseded work.
 		if (signal?.aborted) return this.#result(ADVISOR_ACK_CANCELLED, args);
-		const rank = advisorSeverityRank(args.severity);
-		const key = advisorNoteDedupeKey(args.note);
-		if (this.#inProgressUpdate && args.severity !== "blocker") {
-			// Withheld, not delivered: reserve for the deterministic flush at the
-			// completed-update transition / terminal boundary.
-			const pending = this.#deferredNotes.find(item => item.key === key);
-			if (pending) {
-				// Re-raise of a still-queued note is not a new admission: escalate
-				// severity in place (never a second slot) and keep the dedupe rank
-				// coherent so equal/lower repeats of the text stay suppressed.
-				if (rank > advisorSeverityRank(pending.severity)) {
-					pending.severity = args.severity;
-					this.#guard.escalatePending(args.note, rank);
-				}
-				return this.#result(ADVISOR_ACK_DEFERRED, args);
-			}
-			const decision = this.#guard.admit(args.note, { rank, pending: true });
-			if (!decision.accepted) return this.#suppressed(args, decision.reason);
-			// The guard centrally names the still-pending note displaced by this
-			// strictly-higher-severity admission; only same-update pending notes
-			// can be displaced, so the backlog lookup is a drop, not a policy.
-			if (decision.displacedKey !== undefined) {
-				const displacedIndex = this.#deferredNotes.findIndex(item => item.key === decision.displacedKey);
-				if (displacedIndex !== -1) this.#deferredNotes.splice(displacedIndex, 1);
-			}
-			this.#deferredNotes.push({ key, note: args.note, severity: args.severity, turn: this.#coveredTurn });
-			return this.#result(ADVISOR_ACK_DEFERRED, args);
-		}
-		// Live path (completed update, or a blocker that must interrupt now). A
-		// blocker re-raise of a still-queued note pulls the reservation first:
-		// the guard admits it as a rank escalation (nit/concern → blocker), so
-		// it interrupts at blocker severity now instead of arriving late at the
-		// lower deferred severity.
-		const reservedIndex = this.#deferredNotes.findIndex(item => item.key === key);
-		if (reservedIndex !== -1) this.#deferredNotes.splice(reservedIndex, 1);
-		const decision = this.#guard.admit(args.note, { rank, pending: false });
+		const decision = this.#guard.admit(args.note, advisorSeverityRank(args.severity));
 		if (!decision.accepted) return this.#suppressed(args, decision.reason);
 		this.onAdvice(args.note, args.severity, this.#coveredTurn);
 		return this.#result(ADVISOR_ACK_SENT, args);
-	}
-
-	/** Route every withheld note, oldest first, without re-admission — each was
-	 *  admitted when emitted. Routed notes are marked so their originating
-	 *  update's slots stay charged and can no longer be displaced. */
-	#flushDeferred(): void {
-		if (this.#deferredNotes.length === 0) return;
-		const pending = this.#deferredNotes;
-		this.#deferredNotes = [];
-		for (const { note, severity, turn } of pending) {
-			this.#guard.markRouted(note);
-			this.onAdvice(note, severity, turn ?? this.#coveredTurn);
-		}
 	}
 
 	/** Truthful suppression acknowledgment keyed by the guard's reason: a

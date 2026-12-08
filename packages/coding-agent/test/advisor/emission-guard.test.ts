@@ -6,31 +6,18 @@ import {
 } from "../../src/advisor/emission-guard";
 
 type GuardOptions = { capacity?: number; budgetPerUpdate?: number } | undefined;
-type Expectation = true | AdvisorSuppressionReason | { displacedKey: string };
-/** `[note, rank, expected, pending?]` admits a note; the rest drive the guard between admissions. */
-type Step =
-	| [note: string, rank: number, expected: Expectation, pending?: boolean]
-	| "next-update"
-	| "reset"
-	| { route: string }
-	| { escalate: string; rank: number };
+type Expectation = true | AdvisorSuppressionReason;
+/** `[note, rank, expected]` admits a note; the rest drive the guard between admissions. */
+type Step = [note: string, rank: number, expected: Expectation] | "next-update" | "reset";
 
 function play(options: GuardOptions, steps: Step[]) {
 	const guard = new AdvisorEmissionGuard(options);
 	steps.forEach((step, i) => {
 		if (step === "next-update") return guard.beginUpdate();
 		if (step === "reset") return guard.reset();
-		if ("route" in step) return guard.markRouted(step.route);
-		if ("escalate" in step) return guard.escalatePending(step.escalate, step.rank);
-		const [note, rank, expected, pending = false] = step;
-		const decision = guard.admit(note, { rank, pending });
-		const want =
-			expected === true
-				? { accepted: true }
-				: typeof expected === "string"
-					? { accepted: false, reason: expected }
-					: { accepted: true, ...expected };
-		expect({ step: i, decision }).toEqual({ step: i, decision: want });
+		const [note, rank, expected] = step;
+		const want = expected === true ? { accepted: true } : { accepted: false, reason: expected };
+		expect({ step: i, decision: guard.admit(note, rank) }).toEqual({ step: i, decision: want });
 	});
 }
 
@@ -107,22 +94,7 @@ describe("AdvisorEmissionGuard", () => {
 			],
 		],
 		[
-			"lets a higher-severity note displace a still-pending nit and names it",
-			{ budgetPerUpdate: 1 },
-			[
-				["Nit: rename the helper for clarity.", 1, true, true],
-				[
-					"Concern: the helper drops the lock early.",
-					2,
-					{ displacedKey: "nit rename the helper for clarity" },
-					true,
-				],
-				["Nit: also fix the comment.", 1, "rate-limit", true],
-				["Concern: second concern.", 2, "rate-limit", true],
-			],
-		],
-		[
-			"never displaces a routed note — delivery cannot be retracted",
+			"rate-limits a higher-severity note once the budget is spent",
 			{ budgetPerUpdate: 1 },
 			[
 				["Nit: rename the helper.", 1, true],
@@ -130,16 +102,7 @@ describe("AdvisorEmissionGuard", () => {
 			],
 		],
 		[
-			"stops displacing a pending note once markRouted reports it delivered",
-			{ budgetPerUpdate: 1 },
-			[
-				["Nit: rename the helper.", 1, true, true],
-				{ route: "Nit: rename the helper." },
-				["Concern: the helper drops the lock early.", 2, "rate-limit", true],
-			],
-		],
-		[
-			"admits a same-text blocker escalation of a routed note without reopening budget",
+			"admits a same-text blocker escalation without reopening budget",
 			{ budgetPerUpdate: 1 },
 			[
 				[migration, 1, true],
@@ -149,27 +112,7 @@ describe("AdvisorEmissionGuard", () => {
 			],
 		],
 		[
-			"releases the budget slot when a still-pending note escalates to blocker",
-			{ budgetPerUpdate: 1 },
-			[
-				[migration, 2, true, true],
-				[migration, 3, true],
-				["Concern: the rollback path is untested.", 2, true, true],
-			],
-		],
-		[
-			"tracks in-place pending escalation so eviction compares the real rank",
-			{ budgetPerUpdate: 1 },
-			[
-				["Issue A.", 1, true, true],
-				{ escalate: "Issue A.", rank: 2 },
-				["Issue B.", 2, "rate-limit", true],
-				["Issue A.", 2, "duplicate", true],
-				["Issue A.", 3, true],
-			],
-		],
-		[
-			"charges one slot for a same-update severity re-raise of a routed note",
+			"charges one slot for a same-update severity re-raise",
 			{ budgetPerUpdate: 2 },
 			[
 				["The helper drops the lock early.", 1, true],
@@ -205,21 +148,6 @@ describe("AdvisorEmissionGuard", () => {
 				["first", 1, true],
 			],
 		],
-		[
-			// escalatePending shares admit's FIFO-bounded recording, so a re-tracked key stays evictable.
-			"keeps dedupe history bounded when a pending escalation re-tracks an evicted key",
-			{ capacity: 1 },
-			[
-				["Issue A.", 1, true, true],
-				"next-update",
-				["Issue B.", 1, true, true],
-				{ escalate: "Issue A.", rank: 2 },
-				"next-update",
-				["Issue C.", 1, true, true],
-				"next-update",
-				["Issue A.", 2, true, true],
-			],
-		],
 	])("%s", (_label, options, steps) => play(options, steps));
 
 	it("end-to-end: the reporter's 309-call spam log yields a single unique note", () => {
@@ -234,7 +162,7 @@ describe("AdvisorEmissionGuard", () => {
 		const perCycle = Math.ceil(stream.length / 50);
 		stream.forEach((note, i) => {
 			if (i % perCycle === 0) guard.beginUpdate();
-			if (guard.admit(note, { rank: 1, pending: false }).accepted) accepted.push(note);
+			if (guard.admit(note, 1).accepted) accepted.push(note);
 		});
 		expect(accepted).toEqual(["Concrete-but-repeated nit: x"]);
 	});

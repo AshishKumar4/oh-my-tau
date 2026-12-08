@@ -673,7 +673,7 @@ export class SessionAdvisors {
 	#advisorContinuation: { userMessage: AgentMessage | undefined } | undefined;
 	/**
 	 * True while a terminal-boundary {@link onPrimaryTurnEnd} callback runs
-	 * (deferred flush + catch-up wait). The agent loop still reports
+	 * (its catch-up wait). The agent loop still reports
 	 * `isStreaming` during this window; #routeAdvice uses the flag to preserve
 	 * non-blocker notes as cards instead of steering a fresh turn against
 	 * completed work.
@@ -681,8 +681,8 @@ export class SessionAdvisors {
 	#advisorTerminalBoundaryOpen = false;
 	/**
 	 * Notes routed while {@link #advisorTerminalBoundaryOpen} is set. Everything
-	 * raised during a terminal-boundary window — deferred flush plus reviews
-	 * finishing during the catch-up wait — collects here and delivers as ONE
+	 * raised during a terminal-boundary window — reviews finishing during the
+	 * catch-up wait — collects here and delivers as ONE
 	 * merged message when the window closes (#flushAdvisorBoundaryNotes), so N
 	 * simultaneous notes never force N separate cards or continuation turns.
 	 */
@@ -738,12 +738,6 @@ export class SessionAdvisors {
 				void this.#host.modelRegistry.authStorage.credentials
 					.poll()
 					.catch(err => logger.debug("advisor external credential poll failed", { err: String(err) }));
-			}
-			if (!this.#advisorPrimaryWillContinue) {
-				// Flush notes deferred during tool-loop steps at every terminal boundary.
-				// Delivery never pauses: advice already produced against work the
-				// reviewers saw still reaches the primary during an advisor continuation.
-				for (const advisor of this.#advisors) advisor.adviseTool.flushDeferredNotes();
 			}
 			// A boundary of a continuation the advisor itself started is captured but
 			// never schedules a review: the next genuinely started boundary reviews it.
@@ -1759,18 +1753,9 @@ export class SessionAdvisors {
 				withImageDescriptions: message => this.#host.imageDescriptions?.withDescriptions(message) ?? message,
 				includeReasoning: descriptor.config.includeReasoning,
 				getModelIdentity: () => formatModelString(advisorRef.agent.state.model),
-				beginAdvisorUpdate: inProgress => {
+				beginAdvisorUpdate: () => {
 					advisorRef.recorder.beginTurn();
-					// Flushes the deferred backlog on the in-progress→completed
-					// transition (notes already cleared admission when reserved) and
-					// resets the guard's per-update budget for this prompt's live
-					// notes — both owned by the tool now. A queued WIP review may
-					// start after a terminal boundary flushed deferred notes; do not
-					// re-arm in-progress deferral.
-					advisorRef.adviseTool.beginUpdate(
-						inProgress && this.#advisorPrimaryWillContinue,
-						advisorRef.pendingCoveredTurn,
-					);
+					advisorRef.adviseTool.beginUpdate(advisorRef.pendingCoveredTurn);
 				},
 				onTurnError: (error, failedMessages, signal) =>
 					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
@@ -1894,22 +1879,23 @@ export class SessionAdvisors {
 	}
 
 	/**
-	 * Route one accepted advice note from `advisor` to the primary. Concern and
-	 * blocker interrupt the running agent through the steering channel; a plain nit
-	 * rides the non-interrupting YieldQueue aside during streaming. After a terminal
-	 * text answer with no queued work, a note below `advisor.continueSeverity` is
-	 * preserved as a visible advisor card, while one at or above it wakes the
-	 * primary for one continuation. After a deliberate user interrupt auto-resume is
-	 * suppressed while idle/unwinding (the note becomes a preserved card re-entering
-	 * on resume); a live-streaming turn is steered in directly. Never re-runs
-	 * admission — the note cleared the emission guard inside AdviseTool when it was
-	 * emitted, so a deferred flush replays the backlog without re-filtering.
+	 * Route one accepted advice note from `advisor` to the primary as soon as the
+	 * advisor emits it, mid-turn or not. Concern and blocker interrupt the running
+	 * agent through the steering channel; a plain nit rides the non-interrupting
+	 * YieldQueue aside during streaming. Either reaches the primary at its next
+	 * model call. After a terminal text answer with no queued work, a note below
+	 * `advisor.continueSeverity` is preserved as a visible advisor card, while one
+	 * at or above it wakes the primary for one continuation. After a deliberate
+	 * user interrupt auto-resume is suppressed while idle/unwinding (the note
+	 * becomes a preserved card re-entering on resume); a live-streaming turn is
+	 * steered in directly. Never re-runs admission — the note cleared the emission
+	 * guard inside AdviseTool when it was emitted.
 	 */
 	#routeAdvice(advisor: ActiveAdvisor, note: string, severity?: AdvisorSeverity, turn?: number): void {
 		// The implicit single ("default") advisor stamps no source name, so its
 		// agent-facing `<advisory>` bytes stay identical to the pre-multi-advisor path.
 		const source = advisor.slug ? advisor.name : undefined;
-		// Inside a terminal-boundary callback (deferred flush + catch-up wait) the
+		// Inside a terminal-boundary callback (its catch-up wait) the
 		// loop still reports streaming, so a delivered note would steer a fresh turn
 		// — waking the primary to act on advice produced against work that already
 		// finished, and N simultaneous notes would force N separate deliveries

@@ -137,6 +137,8 @@ describe("advisor tool-call loop guard", () => {
 			configs?: AdvisorConfig[];
 			primaryToolSteps?: number;
 			advice?: AdviceArgs[] | ((context: Context) => AdviceArgs | undefined);
+			/** Holds a review's reply until the returned promise settles. */
+			holdReview?: (context: Context) => Promise<void> | undefined;
 		} = {},
 	): { advisor: Agent; contexts: Context[]; reviewStarts: Context[] } {
 		const { repeats = 8, primaryToolSteps = 0, advice } = options;
@@ -174,7 +176,8 @@ describe("advisor tool-call loop guard", () => {
 				repeating ? "toolUse" : "stop",
 			);
 			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
+			const held = isReviewStart ? options.holdReview?.(context) : undefined;
+			void (held ?? Promise.resolve()).then(() => {
 				stream.push({ type: "start", partial: message });
 				stream.push({ type: "done", reason: repeating ? "toolUse" : "stop", message });
 			});
@@ -417,13 +420,14 @@ describe("advisor tool-call loop guard", () => {
 		expect(delivered).toContain("second update");
 	});
 
-	it("cancels reviews of the handoff a deferred concern continues and reviews the fix instead", async () => {
-		// A concern deferred during the run steers a continuation at the final
-		// boundary while the review of the pre-fix handoff is still queued
+	it("cancels reviews of the handoff a late concern continues and reviews the fix instead", async () => {
+		// A review of the run finishes only after the run ended; its concern steers
+		// a continuation while the review of the pre-fix handoff is still queued
 		// (catch-up off). That review would re-raise the issue as a blocker
 		// against the fix in progress; it is cancelled, and the continuation's
 		// boundary reviews pre- and post-fix work together.
 		const seen = (context: Context) => JSON.stringify(context.messages).split("primary complete").length - 1;
+		const runEnded = Promise.withResolvers<void>();
 		const { reviewStarts } = createAdvisor({
 			settings: { "advisor.syncBacklog": "off" },
 			repeats: 0,
@@ -433,12 +437,16 @@ describe("advisor tool-call loop guard", () => {
 					{ note: "drop the hash pin", severity: "concern" } as const,
 					{ note: "hash pin still present", severity: "blocker" } as const,
 				][seen(context)],
+			holdReview: context => (seen(context) === 0 ? runEnded.promise : undefined),
 		});
 
 		await live().prompt("only update");
 		await live().agent.waitForIdle();
+		runEnded.resolve();
 		expect(await live().waitForAdvisorCatchup(2_000)).toBe(true);
+		// The concern's continuation runs, and its final boundary owes the cancelled review.
 		await live().agent.waitForIdle();
+		expect(await live().waitForAdvisorCatchup(2_000)).toBe(true);
 		expect(
 			live().agent.state.messages.some(message => JSON.stringify(message).includes("hash pin still present")),
 		).toBe(false);
