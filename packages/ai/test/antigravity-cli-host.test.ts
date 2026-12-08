@@ -1776,11 +1776,12 @@ describe("agy as its own agent", () => {
 // agy between two model replies instead of waiting for the turn to end.
 describe("steering a running agy turn", () => {
 	class Steering implements LiveSteering {
-		readonly #queued: UserMessage[] = [];
+		readonly #queued: LiveSteerClaim["messages"][number][] = [];
 		readonly #wakers = new Set<() => void>();
 		readonly settled: string[] = [];
-		queue(text: string): void {
-			this.#queued.push({ role: "user", content: text, timestamp: 0 });
+		/** Queue user input, or developer input such as an advisor note. */
+		queue(text: string, role: "user" | "developer" = "user"): void {
+			this.#queued.push({ role, content: text, timestamp: 0 });
 			for (const wake of this.#wakers) wake();
 		}
 		wait(signal: AbortSignal): Promise<void> {
@@ -1827,7 +1828,8 @@ describe("steering a running agy turn", () => {
 			rawInput: { CommandLine: "pytest" },
 		});
 		steering.queue("stop and tell me the status");
-		steering.queue("and the GPU use");
+		// An advisor note reaches the session as developer input; agy takes it like the user's steering.
+		steering.queue("<advisory>check the GPU use</advisory>", "developer");
 		await Bun.sleep(5);
 		// The reply is still streaming: the steer waits for it to end.
 		expect(fake.promptHistory).toHaveLength(1);
@@ -1835,7 +1837,7 @@ describe("steering a running agy turn", () => {
 		const steer = await fake.prompts.next();
 		expect(steer.request.prompt).toEqual([
 			{ type: "text", text: "stop and tell me the status" },
-			{ type: "text", text: "and the GPU use" },
+			{ type: "text", text: "<advisory>check the GPU use</advisory>" },
 		]);
 		expect(steering.settled).toEqual(["accepted"]);
 		// agy 1.5.25 answers the prompt a steer replaces end_turn as soon as the steer arrives (seen live), and
@@ -1854,7 +1856,7 @@ describe("steering a running agy turn", () => {
 			user("watch the runs"),
 			run.writer.output,
 			user("stop and tell me the status"),
-			user("and the GPU use"),
+			{ role: "developer", content: "<advisory>check the GPU use</advisory>", timestamp: 0 },
 		]);
 		await Bun.sleep(5);
 		fake.text("GPUs are idle.");

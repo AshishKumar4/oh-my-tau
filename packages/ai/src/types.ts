@@ -950,7 +950,12 @@ export interface LiveSteering {
  * exactly once; later calls are ignored.
  */
 export interface LiveSteerClaim {
-	readonly messages: readonly UserMessage[];
+	/**
+	 * The input as the provider would receive it in its next request. A provider rejects what it cannot deliver
+	 * live: Codex's `response.steer` takes user input only, while an agent client (agy) takes developer input too,
+	 * such as advisor notes and finished-job results.
+	 */
+	readonly messages: readonly (UserMessage | DeveloperMessage)[];
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
 	/** Not delivered: the caller sends the input with its next request. */

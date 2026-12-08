@@ -17,7 +17,7 @@
  * ```
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { LiveSteering, UserMessage } from "../../types";
+import type { LiveSteerClaim, LiveSteering } from "../../types";
 import type { InputItem } from "./request-transformer";
 
 /** Server acknowledgement of one `response.steer` submission. */
@@ -61,7 +61,7 @@ const EMPTY_CLAIM_BACKOFF_MS = 25;
 export class CodexSteerPump {
 	readonly #source: LiveSteering;
 	readonly #socket: CodexSteerSocket;
-	readonly #toInput: (messages: readonly UserMessage[]) => InputItem[] | undefined;
+	readonly #toInput: (messages: LiveSteerClaim["messages"]) => InputItem[] | undefined;
 	readonly #stop = new AbortController();
 	readonly #accepted: CodexAcceptedSteer[] = [];
 	#responseId: string | undefined;
@@ -72,7 +72,7 @@ export class CodexSteerPump {
 	constructor(
 		source: LiveSteering,
 		socket: CodexSteerSocket,
-		toInput: (messages: readonly UserMessage[]) => InputItem[] | undefined,
+		toInput: (messages: LiveSteerClaim["messages"]) => InputItem[] | undefined,
 	) {
 		this.#source = source;
 		this.#socket = socket;

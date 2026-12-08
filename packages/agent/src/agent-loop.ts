@@ -10,6 +10,7 @@ import {
 	type ComputerAction,
 	type ComputerSafetyCheck,
 	type Context,
+	type DeveloperMessage,
 	EventStream,
 	isApiKeyResolver,
 	type Model,
@@ -2200,15 +2201,17 @@ function openLiveSteering(
 				await config.convertToLlm(transformed, prepared.model),
 				prepared.model,
 			);
-			const userMessages: UserMessage[] = [];
+			// Custom messages (advisor notes, job results) arrive as developer input; each provider decides
+			// whether it can deliver that live.
+			const input: (UserMessage | DeveloperMessage)[] = [];
 			for (const message of converted) {
-				if (message.role !== "user") return undefined;
+				if (message.role !== "user" && message.role !== "developer") return undefined;
 				if (typeof message.content !== "string" && message.content.some(part => part.type === "image")) {
 					return undefined;
 				}
-				userMessages.push(message);
+				input.push(message);
 			}
-			return userMessages.length > 0 ? userMessages : undefined;
+			return input.length > 0 ? input : undefined;
 		},
 	});
 }

@@ -7,7 +7,7 @@
  * after that response, so the transcript matches what the model saw; anything
  * it declined is injected at the next boundary like ordinary steering.
  */
-import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
+import type { DeveloperMessage, LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "./types";
 
@@ -19,9 +19,9 @@ export interface LiveSteeringQueue {
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
-	 * `undefined` when that view is not purely user messages.
+	 * `undefined` when that view holds anything but user and developer input.
 	 */
-	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<UserMessage[] | undefined>;
+	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<(UserMessage | DeveloperMessage)[] | undefined>;
 }
 
 /** One provider call's {@link LiveSteering} source. */
@@ -59,7 +59,7 @@ export class LiveSteeringChannel implements LiveSteering {
 			return undefined;
 		}
 		if (messages.length === 0) return undefined;
-		let providerMessages: UserMessage[] | undefined;
+		let providerMessages: (UserMessage | DeveloperMessage)[] | undefined;
 		try {
 			providerMessages = await this.#queue.toProvider(messages, signal);
 		} catch (error) {

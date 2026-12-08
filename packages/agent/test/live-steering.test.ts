@@ -158,8 +158,8 @@ describe("agent loop live steering", () => {
 		expect(liveSteeredTexts(transcript)).toEqual([]);
 	});
 
-	it("keeps steering whose provider view is not a user message out of the live response", async () => {
-		let claimed = true;
+	it("offers a note as developer input, and sends it with the next request when the provider rejects it", async () => {
+		let roles: string[] | undefined;
 		const card: AgentMessage = {
 			role: "custom",
 			customType: "note",
@@ -169,12 +169,15 @@ describe("agent loop live steering", () => {
 		};
 		const { contexts } = await runSteered(
 			async live => {
-				claimed = (await live.claim(new AbortController().signal)) !== undefined;
+				// A provider that steers user input only (Codex) rejects it.
+				const claim = await live.claim(new AbortController().signal);
+				roles = claim?.messages.map(message => message.role);
+				claim?.reject();
 			},
 			{ initialQueue: [card] },
 		);
 
-		expect(claimed).toBe(false);
+		expect(roles).toEqual(["developer"]);
 		expect(contexts[1]).toEqual(["<user>start</user>", "first", "heads up"]);
 	});
 
@@ -217,13 +220,29 @@ describe("agent loop live steering", () => {
 	});
 
 	describe("an agent client, whose one response is its whole turn", () => {
-		/** Peer messages and background notices convert to user input, as the session's conversion does. */
+		/**
+		 * As the session converts them: peer messages are user input, every other notice (advisor notes, finished
+		 * jobs) developer input.
+		 */
 		const convertWithAsides = (messages: AgentMessage[]): Message[] =>
-			messages.flatMap(message =>
+			messages.flatMap((message): Message[] =>
 				message.role === "custom"
-					? [{ role: "user" as const, content: `<aside>${message.content}</aside>`, timestamp: message.timestamp }]
+					? [
+							{
+								role: message.customType === "irc" ? "user" : "developer",
+								content: `<aside>${message.content}</aside>`,
+								timestamp: message.timestamp,
+							},
+						]
 					: convertToLlm([message]),
 			);
+		const notice = (text: string): AgentMessage => ({
+			role: "custom",
+			customType: "advisor",
+			content: text,
+			display: true,
+			timestamp: Date.now(),
+		});
 		const peerMessage = (text: string): AgentMessage => ({
 			role: "custom",
 			customType: "irc",
@@ -263,6 +282,25 @@ describe("agent loop live steering", () => {
 			await Array.fromAsync(run);
 			return { contexts, transcript: await run.result() };
 		}
+
+		it("takes advisor notes live as developer input, and steering queued after one still goes live", async () => {
+			const claimed: string[][] = [];
+			const { contexts } = await runAgentClient(async (live, queue) => {
+				const signal = new AbortController().signal;
+				queue.push(notice("check the budget"));
+				const note = await live.claim(signal);
+				claimed.push(note?.messages.map(message => `${message.role}:${textOf(message)}`) ?? []);
+				note?.accept();
+				queue.push(createUserMessage("use tabs"));
+				const steer = await live.claim(signal);
+				claimed.push(steer?.messages.map(message => `${message.role}:${textOf(message)}`) ?? []);
+				steer?.accept();
+			});
+
+			// A provider that steers user input only (Codex) rejects the note; an agent client takes it.
+			expect(claimed).toEqual([["developer:<aside>check the budget</aside>"], ["user:<user>use tabs</user>"]]);
+			expect(contexts[1]?.slice(-2)).toEqual(["<aside>check the budget</aside>", "<user>use tabs</user>"]);
+		});
 
 		it("takes peer messages live with the user's steering, and the next response continues from them", async () => {
 			let claimedView: string[] | undefined;

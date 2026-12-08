@@ -58,7 +58,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	const tail = messages.slice(ledger.entries.length).filter(message => {
 		if (isCancelledReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
 			return false;
-		if (message.role !== "user" || steered.size === 0) return true;
+		if (!isInputMessage(message) || steered.size === 0) return true;
 		const digest = transcriptDigest([message]);
 		const left = steered.get(digest);
 		if (left === undefined) return true;
