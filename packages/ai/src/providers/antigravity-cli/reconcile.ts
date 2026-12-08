@@ -29,44 +29,69 @@ export type InputMessage = UserMessage | DeveloperMessage;
 
 export type TurnPlan =
 	| { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
-	| { kind: "fresh"; replay: Message[] };
+	| {
+			kind: "fresh";
+			replay: Message[];
+			/** Why the live conversation cannot continue, for diagnostics. */ reason: string;
+	  };
 
-/** Reuse only a visible prefix the live conversation holds; otherwise reseed. */
+/**
+ * Continue the live conversation when the transcript still holds, at the same position, the last message that
+ * conversation holds, and everything after it is new input or what agy already has. Messages before it may differ
+ * from what agy received (OMP prunes, shakes or rewrites them for the model): agy keeps its own copy, so they do
+ * not matter. A rollback, an edited last reply or another model's reply after it starts over instead.
+ */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	if (
-		ledger &&
-		messages.length > ledger.entries.length &&
-		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
-	) {
-		// agy keeps its own record of a turn that was cancelled in place, of the tools it ran itself, and of the
-		// input it took mid-step.
-		const native = new Set(ledger.nativeToolCallIds);
-		const steered = new Map<string, number>();
-		for (const digest of ledger.steered ?? []) steered.set(digest, (steered.get(digest) ?? 0) + 1);
-		const tail = messages.slice(ledger.entries.length).filter(message => {
-			if (isCancelledReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
-				return false;
-			if (message.role !== "user" || steered.size === 0) return true;
-			const digest = transcriptDigest([message]);
-			const left = steered.get(digest);
-			if (left === undefined) return true;
-			if (left > 1) steered.set(digest, left - 1);
-			else steered.delete(digest);
-			return false;
-		});
-		const first = tail[0];
-		const toolResult =
-			ledger.pendingToolCallId !== undefined &&
-			first?.role === "toolResult" &&
-			first.toolCallId === ledger.pendingToolCallId
-				? first
-				: undefined;
-		const input = toolResult ? tail.slice(1) : tail;
-		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
-			return { kind: "resume", toolResult, input };
-		}
+	const fresh = (reason: string): TurnPlan => ({ kind: "fresh", replay: [...messages], reason });
+	if (!ledger) return fresh("no live conversation");
+	if (messages.length <= ledger.entries.length) return fresh("the transcript ends before what agy holds");
+	const anchor = ledger.entries.length - 1;
+	if (anchor >= 0 && !holds(ledger.entries[anchor]!, messages[anchor]!)) {
+		return fresh(`the last message agy holds changed (message ${anchor}, ${messages[anchor]!.role})`);
 	}
-	return { kind: "fresh", replay: [...messages] };
+	// agy keeps its own record of a turn that was cancelled in place, of the tools it ran itself, and of the
+	// input it took mid-step.
+	const native = new Set(ledger.nativeToolCallIds);
+	const steered = new Map<string, number>();
+	for (const digest of ledger.steered ?? []) steered.set(digest, (steered.get(digest) ?? 0) + 1);
+	const tail = messages.slice(ledger.entries.length).filter(message => {
+		if (isCancelledReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
+			return false;
+		if (message.role !== "user" || steered.size === 0) return true;
+		const digest = transcriptDigest([message]);
+		const left = steered.get(digest);
+		if (left === undefined) return true;
+		if (left > 1) steered.set(digest, left - 1);
+		else steered.delete(digest);
+		return false;
+	});
+	const first = tail[0];
+	const toolResult =
+		ledger.pendingToolCallId !== undefined &&
+		first?.role === "toolResult" &&
+		first.toolCallId === ledger.pendingToolCallId
+			? first
+			: undefined;
+	if (ledger.pendingToolCallId !== undefined && !toolResult) return fresh("the parked tool call has no result");
+	const input = toolResult ? tail.slice(1) : tail;
+	const foreign = input.find(message => !isInputMessage(message));
+	if (foreign) {
+		const tool = foreign.role === "toolResult" ? ` for ${foreign.toolName}` : "";
+		return fresh(`${foreign.role} message${tool} after what agy holds`);
+	}
+	return { kind: "resume", toolResult, input: input.filter(isInputMessage) };
+}
+
+/**
+ * How many messages before the last one agy holds no longer read as agy received them. A resume ignores them; the
+ * count only explains a conversation that later behaves unexpectedly.
+ */
+export function ledgerDrift(messages: readonly Message[], ledger: Ledger): number {
+	let drift = 0;
+	for (let index = 0; index < ledger.entries.length - 1 && index < messages.length; index++) {
+		if (!holds(ledger.entries[index]!, messages[index]!)) drift++;
+	}
+	return drift;
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
@@ -112,15 +137,17 @@ export const HANDOFF_BUDGET_BYTES = 48_000;
  * compaction summary fits whole.
  */
 const HANDOFF_MESSAGE_BYTES = 16_000;
+/** Room the handoff's own wording and tags take beside the handed-off text. */
+const HANDOFF_FRAME_BYTES = 2_000;
 
 /**
  * Brief a fresh agy conversation on the earlier one, then send the new input. The brief holds the earlier
- * user and assistant text, newest kept first within {@link HANDOFF_BUDGET_BYTES}, without tool calls, tool
- * results or thinking; agy reads the workspace for the current state. The work in progress is kept whole: the
- * last reply with its tool calls, and the results that followed it, so a conversation that lost its process
- * mid-tool continues where it stopped. `omitted` counts the earliest messages left out, and `truncated` the
- * kept ones cut to {@link HANDOFF_MESSAGE_BYTES}. New input is never cut: input over
- * {@link PROMPT_BUDGET_BYTES} alone is an error, not a silent truncation.
+ * user and assistant text, newest kept first, without tool calls, tool results or thinking; agy reads the
+ * workspace for the current state. A last reply cut short mid-tool (a parked or aborted call) is the work in
+ * progress: its tool calls and the results that followed it come along, within half the budget, so the
+ * conversation continues where it stopped. The whole prompt stays within what agy reads of one prompt
+ * ({@link PROMPT_BUDGET_BYTES}): the new input is never cut, and the brief shrinks to fit beside it. `omitted`
+ * counts the earliest messages left out, and `truncated` the kept ones cut short.
  */
 export function handoffPrompt(messages: readonly Message[]): {
 	blocks: ContentBlock[];
@@ -137,17 +164,21 @@ export function handoffPrompt(messages: readonly Message[]): {
 		);
 	}
 	const earlier = messages.slice(0, split);
-	// The last reply that called a tool, and the results after it, are the work in progress.
 	const last = earlier.findLastIndex(message => message.role === "assistant");
+	const reply = earlier[last];
+	const cutShort = reply?.role === "assistant" && reply.stopReason !== "stop" && reply.stopReason !== "length";
 	const inProgress =
-		last >= 0 && earlier.slice(last + 1).some(message => message.role === "toolResult") ? earlier.slice(last) : [];
+		cutShort && earlier.slice(last + 1).some(message => message.role === "toolResult") ? earlier.slice(last) : [];
 	const history = earlier.slice(0, earlier.length - inProgress.length).flatMap(message => {
 		const text = handoffText(message);
 		return text ? [{ role: message.role, text }] : [];
 	});
 	if (history.length === 0 && inProgress.length === 0) return { blocks: input, omitted: 0, truncated: 0 };
-	const current = inProgress.flatMap(message => inProgressBlocks(message));
-	let truncated = inProgress.filter(message => inProgressBytes(message) > HANDOFF_MESSAGE_BYTES).length;
+	const budget = Math.max(0, Math.min(HANDOFF_BUDGET_BYTES, PROMPT_BUDGET_BYTES - inputBytes) - HANDOFF_FRAME_BYTES);
+	// Each message of the work in progress gets an even share of half the budget.
+	const share = Math.min(HANDOFF_MESSAGE_BYTES, Math.floor(budget / 2 / Math.max(1, inProgress.length)));
+	const current = inProgress.flatMap(message => inProgressBlocks(message, share));
+	let truncated = inProgress.filter(message => inProgressBytes(message) > share).length;
 	const kept: string[] = [];
 	let used = textBytes(current);
 	for (let index = history.length - 1; index >= 0; index--) {
@@ -156,7 +187,7 @@ export function handoffPrompt(messages: readonly Message[]): {
 		const body = capped?.type === "text" ? capped.text : text;
 		const entry = `<${role}>\n${body}\n</${role}>`;
 		const size = Buffer.byteLength(entry);
-		if (used + size > HANDOFF_BUDGET_BYTES) break;
+		if (used + size > budget) break;
 		kept.unshift(entry);
 		if (Buffer.byteLength(text) > HANDOFF_MESSAGE_BYTES) truncated++;
 		used += size;
@@ -166,7 +197,7 @@ export function handoffPrompt(messages: readonly Message[]): {
 	const blocks: ContentBlock[] = [{ type: "text", text: `${brief}\n` }];
 	if (current.length > 0) {
 		blocks.push(
-			{ type: "text", text: "<in_progress>\nThe last reply and the tool results that followed it:\n" },
+			{ type: "text", text: "<in_progress>\nThe last reply, cut short, and the tool results that followed it:\n" },
 			...current,
 			{ type: "text", text: "</in_progress>\n" },
 		);
@@ -174,14 +205,14 @@ export function handoffPrompt(messages: readonly Message[]): {
 	return { blocks: [...blocks, ...input], omitted, truncated };
 }
 
-/** A message of the work in progress, whole but for text over {@link HANDOFF_MESSAGE_BYTES}. */
-function inProgressBlocks(message: Message): ContentBlock[] {
+/** A message of the work in progress, whole but for text over `limit` bytes. */
+function inProgressBlocks(message: Message, limit: number): ContentBlock[] {
 	const body: ContentBlock[] = [];
 	if (message.role === "toolResult") {
 		const attrs = ` name=${JSON.stringify(message.toolName)}${message.isError ? " error=true" : ""}`;
 		return [
 			{ type: "text", text: `<tool_result${attrs}>` },
-			...capText(contentBlocks(message.content), HANDOFF_MESSAGE_BYTES),
+			...capText(contentBlocks(message.content), limit),
 			{ type: "text", text: "</tool_result>" },
 		];
 	}
@@ -199,7 +230,7 @@ function inProgressBlocks(message: Message): ContentBlock[] {
 		}
 	return [
 		{ type: "text", text: `<${message.role}>` },
-		...capText(body, HANDOFF_MESSAGE_BYTES),
+		...capText(body, limit),
 		{ type: "text", text: `</${message.role}>` },
 	];
 }
@@ -311,23 +342,20 @@ export function inputBlocks(message: InputMessage): ContentBlock[] {
 
 /**
  * How many of `input` agy already received, given the prompts it replayed past the recorded ones (`turns`, each
- * the text of one prompt): a step an OMP exit cut short sent them. Matching stops at the first turn that is not the
- * next input; that turn and the rest are prompts agy took that the transcript never recorded, such as a steer an
- * older OMP build left unrecorded. agy keeps them; only the input after the matched part goes to agy.
+ * the text of one prompt): a step an OMP exit cut short sent them. Undefined when the turns are not that input in
+ * order: agy then holds turns the transcript does not, such as ones a rollback dropped, and must start over.
  */
-export function receivedInput(input: readonly InputMessage[], turns: readonly string[]): number {
+export function receivedInput(input: readonly InputMessage[], turns: readonly string[]): number | undefined {
 	let taken = 0;
 	for (const turn of turns) {
 		let text = "";
-		let next = taken;
 		while (text.length < turn.length) {
-			const message = input[next];
-			if (!message) break;
-			next++;
+			const message = input[taken];
+			if (!message) return undefined;
+			taken++;
 			for (const block of inputBlocks(message)) if (block.type === "text") text += block.text;
 		}
-		if (text !== turn) break;
-		taken = next;
+		if (text !== turn) return undefined;
 	}
 	return taken;
 }

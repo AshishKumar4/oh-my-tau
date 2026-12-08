@@ -51,6 +51,7 @@ import {
 	type Ledger,
 	receivedInput,
 	lateToolResultPrompt,
+	ledgerDrift,
 	ledgerEntries,
 	planTurn,
 	type TurnPlan,
@@ -339,14 +340,21 @@ export class AgyHost implements ProviderSessionState {
 			const pendingBeforeSetup = this.#pending;
 			const parked = pendingBeforeSetup !== undefined && pendingBeforeSetup.state !== "detached";
 			const parkedTurnMoves = parked && processMoves;
-			if (
-				plan.kind === "resume" &&
-				(!this.#conversation ||
-					parkedTurnMoves ||
-					(this.#bridge && processMoves) ||
-					(plan.toolResult && !this.#pending))
-			) {
-				plan = planTurn(context.messages, undefined);
+			if (plan.kind === "resume") {
+				const reason = !this.#conversation
+					? "no live conversation"
+					: parkedTurnMoves
+						? "the parked turn's tools or folder changed"
+						: this.#bridge && processMoves
+							? "the running turn's tools or folder changed"
+							: plan.toolResult && !this.#pending
+								? "the parked call is gone"
+								: undefined;
+				if (reason) plan = { kind: "fresh", replay: [...context.messages], reason };
+			}
+			if (plan.kind === "resume" && this.#ledger) {
+				const drift = ledgerDrift(context.messages, this.#ledger);
+				if (drift > 0) logger.debug("Antigravity CLI continues past earlier messages OMP rewrote", { drift });
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (processMoves) {
@@ -367,7 +375,7 @@ export class AgyHost implements ProviderSessionState {
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step);
-					plan = { kind: "fresh", replay: [...context.messages] };
+					plan = { kind: "fresh", replay: [...context.messages], reason: "agy could not load its conversation" };
 				}
 			}
 			// A new process (an OMP restart, a lost host) resumes agy's own saved conversation when it still
@@ -377,6 +385,12 @@ export class AgyHost implements ProviderSessionState {
 				if (restored) plan = restored;
 			}
 			if (plan.kind === "fresh") {
+				if (this.#conversation) {
+					logger.warn("Antigravity CLI starts a new conversation with a handoff", {
+						replaced: this.#conversation.id,
+						reason: plan.reason,
+					});
+				}
 				await this.#setup(this.#unloadConversation());
 				const agy = this.#requireProcess();
 				const created = await this.#setup(
@@ -801,17 +815,19 @@ export class AgyHost implements ProviderSessionState {
 			return undefined;
 		}
 		const conversation = this.#conversation;
-		const holdsRecorded = conversation?.id === payload.conversationId && turns.length >= payload.prompts;
-		const received = receivedInput(plan.input, turns.slice(payload.prompts));
+		const received =
+			conversation?.id === payload.conversationId && turns.length >= payload.prompts
+				? receivedInput(plan.input, turns.slice(payload.prompts))
+				: undefined;
 		// An aborted reply to input agy never got ran in another conversation (a handoff): agy lacks that work.
 		const input = new Set<Message>(plan.input);
 		let sent = 0;
 		let elsewhere = false;
 		for (const message of messages.slice(index + 1)) {
 			if (input.has(message)) sent++;
-			else if (aborted.has(message) && sent > received) elsewhere = true;
+			else if (aborted.has(message) && sent > (received ?? 0)) elsewhere = true;
 		}
-		if (!conversation || !holdsRecorded || elsewhere) {
+		if (!conversation || received === undefined || elsewhere) {
 			await this.#unloadConversation();
 			this.#conversation = undefined;
 			return undefined;

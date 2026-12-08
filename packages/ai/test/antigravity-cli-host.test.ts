@@ -1641,16 +1641,16 @@ describe("agy as its own agent", () => {
 		await resumed.done;
 		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 3 });
 
-		// agy also took a steer an older build never recorded: agy keeps it, and the new input still goes.
-		const steered = await restartWith(["remember zebra", "<steer the transcript never recorded>"]);
-		const steeredRun = step(steered.host, [user("remember zebra"), reply, user("what was it?")]);
-		const steeredAgy = await steered.started.next();
-		const steeredPrompt = await steeredAgy.prompts.next();
-		expect(steeredAgy.created).toEqual([]);
-		expect(steeredPrompt.request.prompt).toEqual([{ type: "text", text: "what was it?" }]);
-		steeredAgy.text("Zebra.");
-		steeredPrompt.response.resolve({ stopReason: "end_turn" });
-		await steeredRun.done;
+		// agy holds a turn the transcript does not (one a rollback dropped): it starts over with a handoff.
+		const rolledBack = await restartWith(["remember zebra", "a turn the transcript dropped"]);
+		const rolledBackRun = step(rolledBack.host, [user("remember zebra"), reply, user("what was it?")]);
+		const rolledBackAgy = await rolledBack.started.next();
+		const rolledBackPrompt = await rolledBackAgy.prompts.next();
+		expect(rolledBackAgy.created).toHaveLength(1);
+		expect(textOf(rolledBackPrompt.request.prompt)).toContain("<handoff>");
+		rolledBackAgy.text("Zebra.");
+		rolledBackPrompt.response.resolve({ stopReason: "end_turn" });
+		await rolledBackRun.done;
 
 		// An older build left the cut-short reply aborted without naming the conversation; agy's own call in it stays agy's.
 		const unnamed: AssistantMessage = {

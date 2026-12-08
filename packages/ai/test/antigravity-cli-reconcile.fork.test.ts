@@ -113,6 +113,36 @@ describe("agy prompts", () => {
 		expect(text).not.toContain("-TAIL");
 	});
 
+	it("keeps the whole new input inside agy's prompt limit, and hands a finished reply over as text", () => {
+		const finished: Message[] = [
+			user("audit the repo"),
+			{ ...assistant("Done: the audit found 3 issues.", []), stopReason: "stop" },
+		];
+		const calls = Array.from({ length: 30 }, (_, index) => `agy_native-${index}`);
+		finished.push({ ...assistant("Ran the checks.", calls), stopReason: "stop" });
+		for (const id of calls) finished.push(toolResult(id, `OUTPUT-${"o".repeat(16_000)}`));
+		const input = `NEW: ${"x".repeat(150_000)} END`;
+		const { blocks } = handoffPrompt([...finished, user(input)]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		// agy reads at most PROMPT_BUDGET_BYTES of a prompt; the input is never what falls off.
+		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(PROMPT_BUDGET_BYTES);
+		expect(blocks.at(-1)).toEqual({ type: "text", text: input });
+		// A finished reply's own tool results are done work, not work in progress.
+		expect(text).not.toContain("<in_progress>");
+		expect(text).not.toContain("OUTPUT-");
+		expect(text).toContain("Ran the checks.");
+
+		// A reply cut short mid-tool brings its calls and results, sharing half the budget.
+		const cut = [...finished.slice(0, -31), { ...assistant("Running.", calls), stopReason: "toolUse" as const }];
+		for (const id of calls) cut.push(toolResult(id, `OUTPUT-${"o".repeat(16_000)}`));
+		const resumed = handoffPrompt([...cut, user("continue")]);
+		const resumedText = resumed.blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		expect(resumedText).toContain("<in_progress>");
+		expect(resumedText.split("OUTPUT-").length - 1).toBe(30);
+		expect(Buffer.byteLength(resumedText)).toBeLessThanOrEqual(HANDOFF_BUDGET_BYTES + "continue".length);
+		expect(resumedText).toContain("Done: the audit found 3 issues.");
+	});
+
 	it("refuses new input larger than agy's prompt limit instead of losing its end", () => {
 		expect(() => handoffPrompt([user("x".repeat(PROMPT_BUDGET_BYTES + 1))])).toThrow(/accepts at most/);
 	});

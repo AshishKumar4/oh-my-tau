@@ -27,14 +27,32 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
 	});
 
-	it("reseeds when a tool result changes without being pruned or a pruned result belongs to another call", () => {
+	it("continues past earlier messages OMP rewrote, but not past a changed last reply, a rollback or another model", () => {
+		const messages = turn();
+		const ledger = { entries: ledgerEntries(messages) };
+		// agy keeps its own copy of what it received: a rewritten earlier result does not matter.
 		const rewritten = turn();
-		const ledger = { entries: ledgerEntries(rewritten) };
 		rewritten[2] = toolResultMessage("agy_1", "different output");
-		expect(planTurn([...rewritten, user("next")], ledger).kind).toBe("fresh");
+		expect(planTurn([...rewritten, user("next")], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [user("next")],
+		});
 
-		const foreign = turn();
-		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
-		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
+		const edited = turn();
+		edited[3] = assistantMessage([{ type: "text", text: "edited" }], { stopReason: "stop" });
+		expect(planTurn([...edited, user("next")], ledger)).toMatchObject({
+			kind: "fresh",
+			reason: "the last message agy holds changed (message 3, assistant)",
+		});
+
+		const rolledBack = turn().slice(0, 2);
+		expect(planTurn([...rolledBack, user("next")], ledger)).toMatchObject({ kind: "fresh" });
+
+		const otherModel = [...turn(), user("next"), assistantMessage([{ type: "text", text: "from another model" }])];
+		expect(planTurn([...otherModel, user("again")], ledger)).toMatchObject({
+			kind: "fresh",
+			reason: "assistant message after what agy holds",
+		});
 	});
 });
