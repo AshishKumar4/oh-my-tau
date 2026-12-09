@@ -122,6 +122,8 @@ class FakeAgy implements AgyTransport {
 	closed = false;
 	cancelMode: "ack" | "hold" | "reject" = "ack";
 	autoSteer = true;
+	/** Prompts agy refuses while the running one waits for a permission or question answer, as agy 1.5.25 does. */
+	refuseWhileAwaitingAnswer = 0;
 	failLoad = false;
 	/** The prompts a load replays from the saved conversation, each split into two chunks as agy streams them. */
 	replayedPrompts: string[] = [];
@@ -199,6 +201,15 @@ class FakeAgy implements AgyTransport {
 				return { configOptions: [...models, ...reasoning] };
 			},
 			prompt: request => {
+				if (this.#pending.size > 0 && this.refuseWhileAwaitingAnswer > 0) {
+					this.refuseWhileAwaitingAnswer--;
+					this.promptHistory.push({ request, response: Promise.withResolvers<PromptResponse>() });
+					return Promise.reject(
+						new Error(
+							`Can't add this prompt to session ${request.sessionId}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+						),
+					);
+				}
 				if (this.autoSteer) for (const old of this.#pending) old.response.resolve({ stopReason: "end_turn" });
 				const prompt = { request, response: Promise.withResolvers<PromptResponse>() };
 				this.#pending.add(prompt);
@@ -1839,10 +1850,10 @@ describe("steering a running agy turn", () => {
 			{ type: "text", text: "stop and tell me the status" },
 			{ type: "text", text: "<advisory>check the GPU use</advisory>" },
 		]);
-		expect(steering.settled).toEqual(["accepted"]);
-		// agy 1.5.25 answers the prompt a steer replaces end_turn as soon as the steer arrives (seen live), and
-		// carries the turn on under the steer: the step ends there.
+		// agy 1.5.25 answers the prompt a steer replaces end_turn as soon as it takes the steer (seen live), and
+		// carries the turn on under the steer: the input is accepted and the step ends there.
 		await run.done;
+		expect(steering.settled).toEqual(["accepted"]);
 		expect(run.writer.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
 		expect(results.map(message => message.isError)).toEqual([false]);
 		expect(run.writer.output.stopReason).toBe("stop");
@@ -1868,6 +1879,49 @@ describe("steering a running agy turn", () => {
 		]);
 		expect(fake.promptHistory).toHaveLength(2);
 		expect(fake.created).toHaveLength(1);
+	});
+
+	it("sends a steer again when agy refuses it while awaiting a permission answer, and keeps the conversation", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		const run = step(state.host, [user("watch the runs")], {}, undefined, { liveSteering: steering });
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		fake.text("Checking. ");
+		fake.usage();
+		// agy's permission request crosses the steer: agy refuses it and keeps its turn running.
+		fake.refuseWhileAwaitingAnswer = 1;
+		steering.queue("status?");
+		const steer = await fake.prompts.next();
+		expect(steer.request.prompt).toEqual([{ type: "text", text: "status?" }]);
+		await run.done;
+		// The second send was taken; the first, refused, cost nothing.
+		expect(fake.promptHistory).toHaveLength(3);
+		expect(steering.settled).toEqual(["accepted"]);
+		expect(run.writer.output.stopReason).toBe("stop");
+		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
+
+		// The next request brings new input while agy's turn still runs; a refusal there is sent again too.
+		fake.refuseWhileAwaitingAnswer = 1;
+		const next = step(state.host, [
+			user("watch the runs"),
+			run.writer.output,
+			user("status?"),
+			user("and the GPUs?"),
+		]);
+		await Bun.sleep(5);
+		// Refused, the input waits for the reply agy is writing to close, then goes again.
+		fake.text("Looking. ");
+		fake.usage();
+		const followUp = await fake.prompts.next();
+		expect(followUp.request.prompt).toEqual([{ type: "text", text: "and the GPUs?" }]);
+		fake.text("All healthy; GPUs idle.");
+		fake.usage();
+		followUp.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+		expect(fake.created).toHaveLength(1);
+		expect(fake.promptHistory).toHaveLength(5);
+		expect(next.writer.output.content).toEqual([{ type: "text", text: "Looking. All healthy; GPUs idle." }]);
 	});
 
 	it("lets agy act on the steer before the next request takes its turn over", async () => {

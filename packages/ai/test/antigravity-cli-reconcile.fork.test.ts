@@ -143,6 +143,29 @@ describe("agy prompts", () => {
 		expect(resumedText).toContain("Done: the audit found 3 issues.");
 	});
 
+	it("leads a lossy handoff with the newest compaction summary, so the oldest work stays covered", () => {
+		const summary: Message = {
+			role: "user",
+			content: "<summary>\nSUMMARY: trained LoopRes 9B; the 27B pilot is paused.\n</summary>",
+			historyRewriteAt: 1,
+			timestamp: 1,
+		};
+		const turns: Message[] = [];
+		for (let index = 0; index < 40; index++) {
+			turns.push(user(`question ${index} ${"q".repeat(2_000)}`));
+			turns.push({ ...assistant(`answer ${index} ${"a".repeat(2_000)}`, []), stopReason: "stop" });
+		}
+		const { blocks, omitted } = handoffPrompt([summary, ...turns, user("what next?")]);
+		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		expect(omitted).toBeGreaterThan(0);
+		// The summary leads; the newest messages follow; the oldest after the summary give way.
+		expect(text.indexOf("SUMMARY: trained LoopRes 9B")).toBeGreaterThan(-1);
+		expect(text.indexOf("SUMMARY: trained LoopRes 9B")).toBeLessThan(text.indexOf("answer 39"));
+		expect(text).not.toContain("question 0 ");
+		expect(text).not.toContain("<user>\n<summary>");
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "what next?" });
+	});
+
 	it("refuses new input larger than agy's prompt limit instead of losing its end", () => {
 		expect(() => handoffPrompt([user("x".repeat(PROMPT_BUDGET_BYTES + 1))])).toThrow(/accepts at most/);
 	});

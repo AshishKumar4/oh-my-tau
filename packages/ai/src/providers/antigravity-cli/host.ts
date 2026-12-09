@@ -236,6 +236,23 @@ interface Turn {
 	stopWatching?: () => void;
 }
 
+/** A prompt sent to steer a running turn, which agy may refuse (see {@link isBusyRefusal}). */
+interface SteerSend {
+	running: Turn;
+	/** Resolves when agy refuses the prompt and keeps running `running`. */
+	refused: PromiseWithResolvers<void>;
+}
+
+/**
+ * agy 1.5.25 refuses a prompt that arrives while the running one waits for a permission or question answer, keeps
+ * running that prompt, and asks for the new one again after the answer: "Can't add this prompt to session …: the
+ * running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this
+ * prompt again". OMP answers permissions at once, so this is a request crossing a steer in flight.
+ */
+function isBusyRefusal(error: unknown): boolean {
+	return error instanceof Error && error.message.includes("waiting for a permission or question answer");
+}
+
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
@@ -256,6 +273,8 @@ export class AgyHost implements ProviderSessionState {
 	 * to close, so agy reads it at its next model call rather than in the middle of one.
 	 */
 	#replyOpen = false;
+	/** Counts reply openings and closings agy reported; a refused steer restores the reply state only when unchanged. */
+	#replyEpoch = 0;
 	/** Questions agy has open with the user; live steering waits for their answers. */
 	#asking = 0;
 	readonly #steerWakers = new Set<() => void>();
@@ -428,17 +447,21 @@ export class AgyHost implements ProviderSessionState {
 					}
 					if (steer.length > 0) {
 						const previous = this.#turn;
-						this.#prompt(steer);
+						if (!previous) this.#prompt(steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
-						if (previous)
-							await this.#setup(
-								withTimeout(
-									previous.response.promise,
+						else if (
+							!(await this.#setup(
+								this.#steerInto(
+									previous,
+									steer,
+									() => !step.aborted,
+									step.controller.signal,
 									this.#options.cancelTimeoutMs,
-									"Antigravity CLI did not accept steering",
-									this.#options.schedule,
 								),
-							);
+							))
+						) {
+							throw new Error("Antigravity CLI did not accept steering");
+						}
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (plan.toolResult) {
@@ -471,11 +494,11 @@ export class AgyHost implements ProviderSessionState {
 	/**
 	 * Deliver queued input (the user's steering, peer messages, background notices) into agy's running turn: once
 	 * the step has a reply and the reply in flight closes, send the input as a new prompt. agy 1.5.25 answers the
-	 * prompt it replaces end_turn as soon as it arrives and carries the turn on under it; the step ends there, so
-	 * what agy does next starts the next request's message, after the input. The input is accepted once sent: agy
-	 * holds it from then on, so the next request skips it. A step parked on an OMP tool call, or one that is ending,
-	 * refuses it, and the agent loop sends it with the next request. Input queued later waits for the next request's
-	 * step.
+	 * prompt it replaces end_turn as soon as it takes the new one and carries the turn on under it; the step ends
+	 * there, so what agy does next starts the next request's message, after the input. The input is accepted once
+	 * agy takes it ({@link #steerInto}), so the next request skips it. A step parked on an OMP tool call, or one that
+	 * is ending, refuses it, and the agent loop sends it with the next request. Input queued later waits for the
+	 * next request's step.
 	 */
 	async #steer(step: ActiveStep, source: LiveSteering, signal: AbortSignal): Promise<void> {
 		try {
@@ -495,28 +518,21 @@ export class AgyHost implements ProviderSessionState {
 				}
 				const turn = this.#turn;
 				const blocks = claim.messages.flatMap(inputBlocks);
-				const deliverable =
-					!signal.aborted &&
-					blocks.length > 0 &&
-					this.#step === step &&
-					!step.aborted &&
-					!step.writer.done &&
-					turn !== undefined &&
-					!turn.cancelling &&
-					this.#pending === undefined;
-				if (!deliverable) {
+				const deliverable = () =>
+					this.#step === step && !step.aborted && !step.writer.done && this.#pending === undefined;
+				if (!turn || blocks.length === 0 || !deliverable()) {
 					claim.reject();
 					return;
 				}
 				this.#releaseHeld(step.writer);
-				this.#prompt(blocks);
+				if (!(await this.#steerInto(turn, blocks, deliverable, signal))) {
+					claim.reject();
+					return;
+				}
 				claim.accept();
 				step.steered.push(...claim.messages.map(message => transcriptDigest([message])));
 				logger.debug("Antigravity CLI steered its running turn", { messages: claim.messages.length });
-				void turn.response.promise.then(
-					() => this.#endStepAtSteer(step),
-					() => undefined,
-				);
+				this.#endStepAtSteer(step);
 				return;
 			}
 		} catch (error) {
@@ -543,6 +559,7 @@ export class AgyHost implements ProviderSessionState {
 
 	#closeReply(): void {
 		this.#replyOpen = false;
+		this.#replyEpoch++;
 		this.#wakeSteering();
 	}
 
@@ -869,7 +886,11 @@ export class AgyHost implements ProviderSessionState {
 		conversation.requestedEffort = effort;
 	}
 
-	#prompt(blocks: ContentBlock[]): void {
+	/**
+	 * Start a turn with `blocks`. With `steer`, the prompt steers the running turn: if agy refuses it (see
+	 * {@link isBusyRefusal}), the running turn stays current and `steer.refused` resolves instead of the step failing.
+	 */
+	#prompt(blocks: ContentBlock[], steer?: SteerSend): void {
 		assertAdmitted();
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
@@ -881,16 +902,13 @@ export class AgyHost implements ProviderSessionState {
 			cancelling: false,
 		};
 		turn.stopped.promise.catch(() => undefined);
+		const reply = { open: this.#replyOpen, epoch: this.#replyEpoch };
 		this.#held = undefined;
 		this.#turn?.stopWatching?.();
 		this.#turn = turn;
 		this.#replyOpen = true;
 		this.#turns.add(turn);
-		turn.stopWatching = this.#callUsage?.watchErrors(message => {
-			if (this.#turn !== turn || turn.cancelling) return;
-			const exhausted = quotaNotice(RETRY_NOTICE, message);
-			if (exhausted) this.#rateLimited(exhausted);
-		});
+		this.#watchErrors(turn);
 		void turn.response.promise
 			.finally(() => turn.stopWatching?.())
 			.then(
@@ -901,6 +919,14 @@ export class AgyHost implements ProviderSessionState {
 				error => {
 					this.#turns.delete(turn);
 					if (this.#turn !== turn || turn.cancelling) return;
+					if (steer && this.#turns.has(steer.running) && isBusyRefusal(error)) {
+						this.#turn = steer.running;
+						conversation.prompts--;
+						if (this.#replyEpoch === reply.epoch) this.#replyOpen = reply.open;
+						this.#watchErrors(steer.running);
+						steer.refused.resolve();
+						return;
+					}
 					this.#fail(error);
 				},
 			)
@@ -911,6 +937,54 @@ export class AgyHost implements ProviderSessionState {
 				.then(turn.response.resolve, turn.response.reject);
 		} catch (error) {
 			turn.response.reject(error);
+		}
+	}
+
+	/** Fail `turn` with a rate limit when agy's log reports a retry on an exhausted quota. */
+	#watchErrors(turn: Turn): void {
+		turn.stopWatching = this.#callUsage?.watchErrors(message => {
+			if (this.#turn !== turn || turn.cancelling) return;
+			const exhausted = quotaNotice(RETRY_NOTICE, message);
+			if (exhausted) this.#rateLimited(exhausted);
+		});
+	}
+
+	/**
+	 * Send `blocks` into agy's running turn and resolve true once agy takes them, which it shows by ending the
+	 * prompt they replace. Resolves false when that turn ends some other way first, `deliverable` turns false, or
+	 * `signal` aborts. A send agy refuses waits for the answer agy waits on, then goes again. `acceptTimeoutMs`
+	 * bounds how long one send may go unanswered either way.
+	 */
+	async #steerInto(
+		running: Turn,
+		blocks: ContentBlock[],
+		deliverable: () => boolean,
+		signal: AbortSignal,
+		acceptTimeoutMs?: number,
+	): Promise<boolean> {
+		for (;;) {
+			if (signal.aborted || !deliverable() || this.#turn !== running || running.cancelling) return false;
+			const refused = Promise.withResolvers<void>();
+			this.#prompt(blocks, { running, refused });
+			const answered = Promise.race([
+				running.response.promise.then(
+					() => true,
+					() => false,
+				),
+				refused.promise.then(() => undefined),
+			]);
+			const taken = await (acceptTimeoutMs === undefined
+				? answered
+				: withTimeout(
+						answered,
+						acceptTimeoutMs,
+						"Antigravity CLI did not accept steering",
+						this.#options.schedule,
+					));
+			if (taken !== undefined) return taken;
+			logger.debug("Antigravity CLI refused steering while it waits for an answer; sending it again");
+			while ((this.#asking > 0 || this.#replyOpen) && !signal.aborted) await this.#steerWake(signal);
+			await Bun.sleep(STEER_REFUSED_BACKOFF_MS);
 		}
 	}
 
@@ -1113,6 +1187,7 @@ export class AgyHost implements ProviderSessionState {
 		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
 		if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
 			this.#replyOpen = true;
+			this.#replyEpoch++;
 		}
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
@@ -1340,6 +1415,8 @@ export class AgyHost implements ProviderSessionState {
 const PROVIDER = "antigravity-cli";
 /** Back-off when the steering source woke but had nothing deliverable yet (input still being prepared). */
 const STEER_CLAIM_BACKOFF_MS = 25;
+/** Back-off before sending a refused steer again; OMP has answered the permission that crossed it by then. */
+const STEER_REFUSED_BACKOFF_MS = 50;
 
 function nativeIds(step: ActiveStep): string[] {
 	return [...step.native.values()].map(native => native.call.id);

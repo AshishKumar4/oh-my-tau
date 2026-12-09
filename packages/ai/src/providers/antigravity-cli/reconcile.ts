@@ -170,18 +170,35 @@ export function handoffPrompt(messages: readonly Message[]): {
 	const cutShort = reply?.role === "assistant" && reply.stopReason !== "stop" && reply.stopReason !== "length";
 	const inProgress =
 		cutShort && earlier.slice(last + 1).some(message => message.role === "toolResult") ? earlier.slice(last) : [];
-	const history = earlier.slice(0, earlier.length - inProgress.length).flatMap(message => {
-		const text = handoffText(message);
+	// The newest summary of compacted history leads the brief, so even a brief that leaves recent messages out
+	// covers the oldest work.
+	const summaryAt = earlier.findLastIndex(
+		message => message.role === "user" && message.historyRewriteAt !== undefined,
+	);
+	const summaryText = summaryAt >= 0 ? handoffText(earlier[summaryAt]!) : "";
+	const history = earlier.slice(0, earlier.length - inProgress.length).flatMap((message, index) => {
+		const text = index === summaryAt ? "" : handoffText(message);
 		return text ? [{ role: message.role, text }] : [];
 	});
-	if (history.length === 0 && inProgress.length === 0) return { blocks: input, omitted: 0, truncated: 0 };
+	if (history.length === 0 && inProgress.length === 0 && !summaryText) {
+		return { blocks: input, omitted: 0, truncated: 0 };
+	}
 	const budget = Math.max(0, Math.min(HANDOFF_BUDGET_BYTES, PROMPT_BUDGET_BYTES - inputBytes) - HANDOFF_FRAME_BYTES);
-	// Each message of the work in progress gets an even share of half the budget.
-	const share = Math.min(HANDOFF_MESSAGE_BYTES, Math.floor(budget / 2 / Math.max(1, inProgress.length)));
+	let truncated = 0;
+	let summary = "";
+	if (summaryText) {
+		// The summary may take half the budget; it is written to be read whole.
+		const capped = capText([{ type: "text", text: summaryText }], Math.floor(budget / 2))[0];
+		summary = `<compacted_history>\n${capped?.type === "text" ? capped.text : summaryText}\n</compacted_history>`;
+		if (Buffer.byteLength(summaryText) > Math.floor(budget / 2)) truncated++;
+	}
+	// Each message of the work in progress gets an even share of half of what the summary leaves.
+	const left = budget - Buffer.byteLength(summary);
+	const share = Math.min(HANDOFF_MESSAGE_BYTES, Math.floor(left / 2 / Math.max(1, inProgress.length)));
 	const current = inProgress.flatMap(message => inProgressBlocks(message, share));
-	let truncated = inProgress.filter(message => inProgressBytes(message) > share).length;
+	truncated += inProgress.filter(message => inProgressBytes(message) > share).length;
 	const kept: string[] = [];
-	let used = textBytes(current);
+	let used = textBytes(current) + Buffer.byteLength(summary);
 	for (let index = history.length - 1; index >= 0; index--) {
 		const { role, text } = history[index]!;
 		const capped = capText([{ type: "text", text }], HANDOFF_MESSAGE_BYTES)[0];
@@ -194,7 +211,8 @@ export function handoffPrompt(messages: readonly Message[]): {
 		used += size;
 	}
 	const omitted = history.length - kept.length;
-	const brief = prompt.render(handoffTemplate, { omitted, messages: kept.join("\n") }).trimEnd();
+	const messagesText = (summary ? [summary, ...kept] : kept).join("\n");
+	const brief = prompt.render(handoffTemplate, { omitted, messages: messagesText }).trimEnd();
 	const blocks: ContentBlock[] = [{ type: "text", text: `${brief}\n` }];
 	if (current.length > 0) {
 		blocks.push(
@@ -267,7 +285,6 @@ function handoffText(message: Message): string {
 	return parts.join("\n\n");
 }
 
-/** A reply that ended in an abort without calling a tool; agy holds its own record of it. */
 /** A reply aborted in place; the only calls it may carry are agy's own, which agy ran and keeps. */
 function isCancelledReply(message: Message, native: ReadonlySet<string>): boolean {
 	return (
