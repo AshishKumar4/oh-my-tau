@@ -27,7 +27,6 @@ import type {
 	Message,
 	Tool,
 	ToolResultMessage,
-	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -1322,6 +1321,72 @@ describe("AgyHost quota retry notices", () => {
 			expect(run.writer.output.content).toEqual([]);
 		});
 	}
+
+	it("resumes agy's saved conversation after a failed turn: a retry asks agy to continue, new input goes as is", async () => {
+		let replayed: string[] = [];
+		const state = await fixture({
+			startTransport: async input => {
+				const agy = new FakeAgy(input);
+				agy.replayedPrompts = replayed;
+				state.instances.push(agy);
+				state.started.push(agy);
+				return agy;
+			},
+		});
+		const first = step(state.host, [user("remember zebra")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Noted.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const reply = first.writer.output;
+		const conversationId = fake.currentId;
+
+		// agy runs into an exhausted quota on the next turn: OMP cancels it and stops the process.
+		const failed = step(state.host, [user("remember zebra"), reply, user("what was it?")]);
+		await fake.prompts.next();
+		fake.text(
+			"⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
+		);
+		await expect(failed.done).rejects.toThrow();
+		await fake.cancellations.next();
+		expect(fake.closed).toBe(true);
+
+		// The agent retries the same request: agy already holds the question and owes its answer.
+		replayed = ["remember zebra", "what was it?"];
+		const retry = step(state.host, [user("remember zebra"), reply, user("what was it?")]);
+		const agy = await state.started.next();
+		const resumed = await agy.prompts.next();
+		expect(agy.loads).toEqual([conversationId]);
+		expect(agy.created).toEqual([]);
+		expect(resumed.request.prompt).toEqual([{ type: "text", text: "Continue." }]);
+		agy.text("Zebra.");
+		resumed.response.resolve({ stopReason: "end_turn" });
+		await retry.done;
+		const answer = retry.writer.output;
+		expect(answer.providerPayload).toMatchObject({ conversationId, prompts: 3 });
+
+		// Another failure, kept in the transcript this time; the user moves on with new input.
+		const history = [user("remember zebra"), reply, user("what was it?"), answer, user("and its colour?")];
+		const failedAgain = step(state.host, history);
+		await agy.prompts.next();
+		agy.text(
+			"⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
+		);
+		await expect(failedAgain.done).rejects.toThrow();
+		await agy.cancellations.next();
+		const errorReply: AssistantMessage = { ...failedAgain.writer.output, stopReason: "error" };
+		replayed = ["remember zebra", "what was it?", "Continue.", "and its colour?"];
+		const moveOn = step(state.host, [...history, errorReply, user("never mind; list the runs")]);
+		const third = await state.started.next();
+		const next = await third.prompts.next();
+		expect(third.loads).toEqual([conversationId]);
+		expect(third.created).toEqual([]);
+		expect(next.request.prompt).toEqual([{ type: "text", text: "never mind; list the runs" }]);
+		third.text("Two runs.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await moveOn.done;
+	});
 
 	it("streams lines before a split notice and still fails with a 429", async () => {
 		const { fake, run, error } = await quotaFailure((fake, text) => {

@@ -434,7 +434,7 @@ export class AgyHost implements ProviderSessionState {
 				// A detached call, or one a previous OMP process left parked, gets its result as a late result.
 				if (plan.toolResult && (pending === undefined || pending.state === "detached")) {
 					this.#releasePending();
-					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
+					await this.#send(step, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
 					pending?.expiry.cancel();
 					const steer = [
@@ -442,27 +442,10 @@ export class AgyHost implements ProviderSessionState {
 						...plan.input.flatMap(inputBlocks),
 					];
 					if (this.#bridge) this.#attach(this.#bridge, steer.length > 0);
-					else if (steer.length === 0 && !plan.toolResult) {
-						throw new Error("Antigravity CLI has nothing new to send for this request");
-					}
-					if (steer.length > 0) {
-						const previous = this.#turn;
-						if (!previous) this.#prompt(steer);
-						// The old prompt settling proves agy accepted the steer before the held tool resumes.
-						else if (
-							!(await this.#setup(
-								this.#steerInto(
-									previous,
-									steer,
-									() => !step.aborted,
-									step.controller.signal,
-									this.#options.cancelTimeoutMs,
-								),
-							))
-						) {
-							throw new Error("Antigravity CLI did not accept steering");
-						}
-					}
+					// agy holds everything this request carries, yet owes it a reply: an exit or a failure cut its turn off.
+					else if (steer.length === 0 && !plan.toolResult) this.#prompt([{ type: "text", text: CONTINUE_PROMPT }]);
+					// The old prompt settling proves agy accepted the steer before the held tool resumes.
+					if (steer.length > 0) await this.#send(step, steer);
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (plan.toolResult) {
 						if (this.#pending !== pending || !pending || pending.state !== "parked")
@@ -596,8 +579,6 @@ export class AgyHost implements ProviderSessionState {
 	close(reason: Error = new Error("Antigravity CLI session closed")): void {
 		liveHosts.delete(this);
 		this.#fail(reason);
-		this.#conversation = undefined;
-		this.#callUsage = undefined;
 	}
 
 	/** Stop and await process exit. agy's conversation store is agy's: its retention is agy's own. */
@@ -790,14 +771,15 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * Resume the agy conversation that ran the transcript's last reply, in a new OMP process. agy's saved copy must
-	 * hold the prompts that reply recorded; prompts past them must be input the transcript added after it, which a
-	 * step cut short by the exit had sent, and only the rest goes to agy. A call the reply left parked gets its
-	 * result as a late result: the old process that held it is gone. Anything else starts over with a handoff.
+	 * Resume the agy conversation that ran the transcript's last reply, in a new process: after an OMP restart, or
+	 * after a failed turn stopped the old one. agy's saved copy must hold the prompts that reply recorded; prompts
+	 * past them must be input the transcript added after it, which a step cut short by the exit or the failure had
+	 * sent, and only the rest goes to agy. A call the reply left parked gets its result as a late result: the old
+	 * process that held it is gone. Anything else starts over with a handoff.
 	 */
 	async #restore(messages: readonly Message[], cwd: string): Promise<TurnPlan | undefined> {
-		// Replies aborted after the recorded one (an exit mid-step, before OMP named the conversation on them) count
-		// as cancelled; every call in them is agy's own.
+		// Replies an abort, an exit or a failure cut off after the recorded one name no conversation; agy keeps its
+		// own record of them, and every call in them is agy's own.
 		const calls: string[] = [];
 		const aborted = new Set<Message>();
 		let index = messages.length - 1;
@@ -805,7 +787,7 @@ export class AgyHost implements ProviderSessionState {
 			const message = messages[index];
 			if (message?.role !== "assistant") continue;
 			if (message.providerPayload?.type === "antigravityCli") break;
-			if (message.stopReason !== "aborted") return undefined;
+			if (message.stopReason !== "aborted" && message.stopReason !== "error") return undefined;
 			aborted.add(message);
 			for (const block of message.content) if (block.type === "toolCall") calls.push(block.id);
 		}
@@ -947,6 +929,20 @@ export class AgyHost implements ProviderSessionState {
 			const exhausted = quotaNotice(RETRY_NOTICE, message);
 			if (exhausted) this.#rateLimited(exhausted);
 		});
+	}
+
+	/** Start a turn with `blocks`, or steer them into the turn agy is running and wait until it takes them. */
+	async #send(step: ActiveStep, blocks: ContentBlock[]): Promise<void> {
+		const running = this.#turn;
+		if (!running) {
+			this.#prompt(blocks);
+			return;
+		}
+		const signal = step.controller.signal;
+		const timeout = this.#options.cancelTimeoutMs;
+		if (!(await this.#setup(this.#steerInto(running, blocks, () => !step.aborted, signal, timeout)))) {
+			throw new Error("Antigravity CLI did not accept steering");
+		}
 	}
 
 	/**
@@ -1398,8 +1394,14 @@ export class AgyHost implements ProviderSessionState {
 		step.done.resolve();
 	}
 
+	/**
+	 * End the step with `error` and stop the process. agy's conversation stays in its store: the next request
+	 * resumes it through {@link #restore} when the transcript still lines up, rather than starting over.
+	 */
 	#fail(error: unknown): void {
 		this.#ledger = undefined;
+		this.#conversation = undefined;
+		this.#callUsage = undefined;
 		this.#closeReply();
 		const step = this.#step;
 		if (step) {
@@ -1415,6 +1417,8 @@ export class AgyHost implements ProviderSessionState {
 const PROVIDER = "antigravity-cli";
 /** Back-off when the steering source woke but had nothing deliverable yet (input still being prepared). */
 const STEER_CLAIM_BACKOFF_MS = 25;
+/** Asks agy to finish a turn an exit or a failure cut off, when the request brings nothing it lacks. */
+const CONTINUE_PROMPT = "Continue.";
 /** Back-off before sending a refused steer again; OMP has answered the permission that crossed it by then. */
 const STEER_REFUSED_BACKOFF_MS = 50;
 

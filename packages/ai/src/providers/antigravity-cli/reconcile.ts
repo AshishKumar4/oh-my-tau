@@ -50,13 +50,13 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	if (anchor >= 0 && !holds(ledger.entries[anchor]!, messages[anchor]!)) {
 		return fresh(`the last message agy holds changed (message ${anchor}, ${messages[anchor]!.role})`);
 	}
-	// agy keeps its own record of a turn that was cancelled in place, of the tools it ran itself, and of the
-	// input it took mid-step.
+	// agy keeps its own record of a turn an abort or failure cut off, of the tools it ran itself, and of the input
+	// it took mid-step.
 	const native = new Set(ledger.nativeToolCallIds);
 	const steered = new Map<string, number>();
 	for (const digest of ledger.steered ?? []) steered.set(digest, (steered.get(digest) ?? 0) + 1);
 	const tail = messages.slice(ledger.entries.length).filter(message => {
-		if (isCancelledReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
+		if (isCutOffReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
 			return false;
 		if (!isInputMessage(message) || steered.size === 0) return true;
 		const digest = transcriptDigest([message]);
@@ -285,11 +285,14 @@ function handoffText(message: Message): string {
 	return parts.join("\n\n");
 }
 
-/** A reply aborted in place; the only calls it may carry are agy's own, which agy ran and keeps. */
-function isCancelledReply(message: Message, native: ReadonlySet<string>): boolean {
+/**
+ * A reply an abort or a failure cut off; agy keeps its own record of it. The only calls it may carry are agy's own,
+ * which agy ran and keeps.
+ */
+function isCutOffReply(message: Message, native: ReadonlySet<string>): boolean {
 	return (
 		message.role === "assistant" &&
-		message.stopReason === "aborted" &&
+		(message.stopReason === "aborted" || message.stopReason === "error") &&
 		message.content.every(block => block.type !== "toolCall" || native.has(block.id))
 	);
 }
