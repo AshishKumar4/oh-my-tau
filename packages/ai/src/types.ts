@@ -1451,10 +1451,11 @@ export interface AntigravityCliPayload {
 	/** Structural digest of the transcript through this message. */
 	digest: string;
 	/**
-	 * Prompts the conversation had received when the step ended. A later process resumes the conversation
-	 * only when agy's saved copy holds exactly this many.
+	 * Text blocks the conversation had received when the step ended. A later process resumes the conversation
+	 * only when agy's saved copy holds this many, and any block after them is input the transcript records after
+	 * the step or a continue prompt.
 	 */
-	prompts?: number;
+	textBlocks?: number;
 	/** Digests of the input agy took while the step ran; the transcript records that input after the step. */
 	steered?: string[];
 	/** Written by OMP builds that rewound agy's conversation store; read by none. */

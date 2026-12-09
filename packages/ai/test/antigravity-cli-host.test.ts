@@ -124,8 +124,11 @@ class FakeAgy implements AgyTransport {
 	/** Prompts agy refuses while the running one waits for a permission or question answer, as agy 1.5.25 does. */
 	refuseWhileAwaitingAnswer = 0;
 	failLoad = false;
-	/** The prompts a load replays from the saved conversation, each split into two chunks as agy streams them. */
-	replayedPrompts: string[] = [];
+	/**
+	 * The text blocks a load replays from the saved conversation, in runs agy answered: one user chunk per block, and
+	 * prompts agy took back to back replay as one run (measured on 1.5.25).
+	 */
+	replayed: string[][] = [];
 	configureGate: Promise<void> | undefined;
 	currentId = "";
 	#pending = new Set<FakePrompt>();
@@ -176,9 +179,8 @@ class FakeAgy implements AgyTransport {
 				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
-				for (const prompt of this.replayedPrompts) {
-					const half = Math.ceil(prompt.length / 2);
-					for (const text of [prompt.slice(0, half), prompt.slice(half)]) {
+				for (const run of this.replayed) {
+					for (const text of run) {
 						this.options.onUpdate({
 							sessionId: this.currentId,
 							update: { sessionUpdate: "user_message_chunk", content: { type: "text", text } },
@@ -332,6 +334,20 @@ async function fixture(options: AgyHostOptions = {}, roster?: readonly string[])
 		await rm(dir, { recursive: true, force: true });
 	});
 	return { host, started, instances, dir, clock };
+}
+
+/** A new OMP process whose agy replays `replayed` from each saved conversation it loads. */
+async function restartWith(replayed: string[][]) {
+	const state = await fixture({
+		startTransport: async input => {
+			const agy = new FakeAgy(input);
+			agy.replayed = replayed;
+			state.instances.push(agy);
+			state.started.push(agy);
+			return agy;
+		},
+	});
+	return state;
 }
 
 function step(
@@ -1323,11 +1339,11 @@ describe("AgyHost quota retry notices", () => {
 	}
 
 	it("resumes agy's saved conversation after a failed turn: a retry asks agy to continue, new input goes as is", async () => {
-		let replayed: string[] = [];
+		let replayed: string[][] = [];
 		const state = await fixture({
 			startTransport: async input => {
 				const agy = new FakeAgy(input);
-				agy.replayedPrompts = replayed;
+				agy.replayed = replayed;
 				state.instances.push(agy);
 				state.started.push(agy);
 				return agy;
@@ -1353,7 +1369,21 @@ describe("AgyHost quota retry notices", () => {
 		expect(fake.closed).toBe(true);
 
 		// The agent retries the same request: agy already holds the question and owes its answer.
-		replayed = ["remember zebra", "what was it?"];
+		replayed = [["remember zebra"], ["what was it?"]];
+		const firstRetry = step(state.host, [user("remember zebra"), reply, user("what was it?")]);
+		const retried = await state.started.next();
+		const continued = await retried.prompts.next();
+		expect(retried.loads).toEqual([conversationId]);
+		expect(retried.created).toEqual([]);
+		expect(continued.request.prompt).toEqual([{ type: "text", text: "Continue." }]);
+		// The retry fails too; agy keeps the continue prompt, which the transcript never records.
+		retried.text(
+			"⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).",
+		);
+		await expect(firstRetry.done).rejects.toThrow();
+		await retried.cancellations.next();
+
+		replayed = [["remember zebra"], ["what was it?"], ["Continue."]];
 		const retry = step(state.host, [user("remember zebra"), reply, user("what was it?")]);
 		const agy = await state.started.next();
 		const resumed = await agy.prompts.next();
@@ -1364,7 +1394,7 @@ describe("AgyHost quota retry notices", () => {
 		resumed.response.resolve({ stopReason: "end_turn" });
 		await retry.done;
 		const answer = retry.writer.output;
-		expect(answer.providerPayload).toMatchObject({ conversationId, prompts: 3 });
+		expect(answer.providerPayload).toMatchObject({ conversationId, textBlocks: 4 });
 
 		// Another failure, kept in the transcript this time; the user moves on with new input.
 		const history = [user("remember zebra"), reply, user("what was it?"), answer, user("and its colour?")];
@@ -1376,7 +1406,7 @@ describe("AgyHost quota retry notices", () => {
 		await expect(failedAgain.done).rejects.toThrow();
 		await agy.cancellations.next();
 		const errorReply: AssistantMessage = { ...failedAgain.writer.output, stopReason: "error" };
-		replayed = ["remember zebra", "what was it?", "Continue.", "and its colour?"];
+		replayed = [["remember zebra"], ["what was it?"], ["Continue."], ["Continue."], ["and its colour?"]];
 		const moveOn = step(state.host, [...history, errorReply, user("never mind; list the runs")]);
 		const third = await state.started.next();
 		const next = await third.prompts.next();
@@ -1623,7 +1653,7 @@ describe("agy as its own agent", () => {
 		await writes.done;
 	});
 
-	it("resumes agy's saved conversation after a restart only when it holds the recorded prompts", async () => {
+	it("resumes agy's saved conversation after a restart only when it holds the recorded input", async () => {
 		const first = await fixture();
 		const run = step(first.host, [user("remember zebra")]);
 		const fake = await first.started.next();
@@ -1632,19 +1662,11 @@ describe("agy as its own agent", () => {
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await run.done;
 		const reply = run.writer.output;
-		expect(reply.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 1 });
+		expect(reply.providerPayload).toMatchObject({ conversationId: fake.currentId, textBlocks: 1 });
 		const history = [user("remember zebra"), reply, user("what was it?")];
 
 		// A new process whose saved copy matches continues the conversation with only the new input.
-		const restarted = await fixture({
-			startTransport: async input => {
-				const agy = new FakeAgy(input);
-				agy.replayedPrompts = ["remember zebra"];
-				restarted.instances.push(agy);
-				restarted.started.push(agy);
-				return agy;
-			},
-		});
+		const restarted = await restartWith([["remember zebra"]]);
 		const resumed = step(restarted.host, history);
 		const agy = await restarted.started.next();
 		const next = await agy.prompts.next();
@@ -1657,18 +1679,40 @@ describe("agy as its own agent", () => {
 		agy.text("Zebra.");
 		next.response.resolve({ stopReason: "end_turn" });
 		await resumed.done;
-		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
+		const answer = resumed.writer.output;
+		expect(answer.providerPayload).toMatchObject({ conversationId: fake.currentId, textBlocks: 2 });
+
+		// agy took the second prompt before it answered the first, so its load replays both as one run: the saved copy
+		// still holds every recorded block, and only the new input goes to agy.
+		const longer = [...history, answer, user("and its colour?")];
+		const merged = await restartWith([["remember zebra", "what was it?"]]);
+		const mergedRun = step(merged.host, longer);
+		const mergedAgy = await merged.started.next();
+		const mergedPrompt = await mergedAgy.prompts.next();
+		expect(mergedAgy.loads).toEqual([fake.currentId]);
+		expect(mergedAgy.created).toEqual([]);
+		expect(mergedPrompt.request.prompt).toEqual([{ type: "text", text: "and its colour?" }]);
+		mergedAgy.text("Black and white.");
+		mergedPrompt.response.resolve({ stopReason: "end_turn" });
+		await mergedRun.done;
+
+		// An older build recorded no blocks: agy already holds the input that ends its replay, an exit cut that step
+		// short, and gets only the rest.
+		if (answer.providerPayload?.type !== "antigravityCli") throw new Error("Expected an agy step record");
+		const { textBlocks: _, ...olderPayload } = answer.providerPayload;
+		const olderAnswer: AssistantMessage = { ...answer, providerPayload: olderPayload };
+		const older = await restartWith([["remember zebra", "what was it?"], ["and its colour?"]]);
+		const olderRun = step(older.host, [...history, olderAnswer, user("and its colour?"), user("and its size?")]);
+		const olderAgy = await older.started.next();
+		const olderPrompt = await olderAgy.prompts.next();
+		expect(olderAgy.created).toEqual([]);
+		expect(olderPrompt.request.prompt).toEqual([{ type: "text", text: "and its size?" }]);
+		olderAgy.text("Horse-sized.");
+		olderPrompt.response.resolve({ stopReason: "end_turn" });
+		await olderRun.done;
 
 		// A saved copy that lacks a recorded prompt is not resumed: a new conversation starts with a handoff.
-		const diverged = await fixture({
-			startTransport: async input => {
-				const other = new FakeAgy(input);
-				other.replayedPrompts = [];
-				diverged.instances.push(other);
-				diverged.started.push(other);
-				return other;
-			},
-		});
+		const diverged = await restartWith([]);
 		const fresh = step(diverged.host, history);
 		const other = await diverged.started.next();
 		const handoff = await other.prompts.next();
@@ -1691,21 +1735,9 @@ describe("agy as its own agent", () => {
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await run.done;
 		const reply = run.writer.output;
-		const restartWith = async (replayed: string[]) => {
-			const state = await fixture({
-				startTransport: async input => {
-					const agy = new FakeAgy(input);
-					agy.replayedPrompts = replayed;
-					state.instances.push(agy);
-					state.started.push(agy);
-					return agy;
-				},
-			});
-			return state;
-		};
 
 		// The exit came after agy got "and its colour?" but before its reply reached the transcript.
-		const cut = await restartWith(["remember zebra", "and its colour?"]);
+		const cut = await restartWith([["remember zebra"], ["and its colour?"]]);
 		const resumed = step(cut.host, [user("remember zebra"), reply, user("and its colour?"), user("what was it?")]);
 		const agy = await cut.started.next();
 		const next = await agy.prompts.next();
@@ -1715,10 +1747,10 @@ describe("agy as its own agent", () => {
 		agy.text("Zebra, striped.");
 		next.response.resolve({ stopReason: "end_turn" });
 		await resumed.done;
-		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 3 });
+		expect(resumed.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, textBlocks: 3 });
 
 		// agy holds a turn the transcript does not (one a rollback dropped): it starts over with a handoff.
-		const rolledBack = await restartWith(["remember zebra", "a turn the transcript dropped"]);
+		const rolledBack = await restartWith([["remember zebra"], ["a turn the transcript dropped"]]);
 		const rolledBackRun = step(rolledBack.host, [user("remember zebra"), reply, user("what was it?")]);
 		const rolledBackAgy = await rolledBack.started.next();
 		const rolledBackPrompt = await rolledBackAgy.prompts.next();
@@ -1743,7 +1775,7 @@ describe("agy as its own agent", () => {
 			isError: false,
 			timestamp: 0,
 		};
-		const older = await restartWith(["remember zebra", "and its colour?"]);
+		const older = await restartWith([["remember zebra"], ["and its colour?"]]);
 		const olderRun = step(older.host, [
 			user("remember zebra"),
 			reply,
@@ -1762,7 +1794,7 @@ describe("agy as its own agent", () => {
 
 		// agy never got "and its colour?": the aborted reply to it ran in another conversation, so this one lacks
 		// that work and the request starts over with a handoff.
-		const elsewhere = await restartWith(["remember zebra"]);
+		const elsewhere = await restartWith([["remember zebra"]]);
 		const elsewhereRun = step(elsewhere.host, [
 			user("remember zebra"),
 			reply,
@@ -1787,7 +1819,7 @@ describe("agy as its own agent", () => {
 		const parked = parkedRun.writer.output;
 		expect(parked.stopReason).toBe("toolUse");
 		parkedPrompt.response.resolve({ stopReason: "end_turn" });
-		const late = await restartWith(["remember zebra", "read a.txt"]);
+		const late = await restartWith([["remember zebra"], ["read a.txt"]]);
 		const lateRun = step(late.host, [
 			user("remember zebra"),
 			reply,
@@ -1824,17 +1856,9 @@ describe("agy as its own agent", () => {
 		await expect(run.done).rejects.toThrow("Request was aborted");
 		await fake.cancellations.next();
 		const aborted: AssistantMessage = { ...run.writer.output, stopReason: "aborted" };
-		expect(aborted.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 1 });
+		expect(aborted.providerPayload).toMatchObject({ conversationId: fake.currentId, textBlocks: 1 });
 
-		const restarted = await fixture({
-			startTransport: async input => {
-				const agy = new FakeAgy(input);
-				agy.replayedPrompts = ["watch the runs"];
-				restarted.instances.push(agy);
-				restarted.started.push(agy);
-				return agy;
-			},
-		});
+		const restarted = await restartWith([["watch the runs"]]);
 		const resumed = step(restarted.host, [user("watch the runs"), aborted, ...results, user("status?")]);
 		const agy = await restarted.started.next();
 		const next = await agy.prompts.next();
@@ -1922,7 +1946,7 @@ describe("steering a running agy turn", () => {
 		expect(run.writer.output.content.map(block => block.type)).toEqual(["text", "toolCall"]);
 		expect(results.map(message => message.isError)).toEqual([false]);
 		expect(run.writer.output.stopReason).toBe("stop");
-		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
+		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, textBlocks: 3 });
 		// agy goes on before the next request arrives; what it reports waits for that request. The command it ran
 		// before the steer finishes meanwhile.
 		fake.native({ sessionUpdate: "tool_call_update", toolCallId: "bg", status: "completed" });
@@ -1964,7 +1988,7 @@ describe("steering a running agy turn", () => {
 		expect(fake.promptHistory).toHaveLength(3);
 		expect(steering.settled).toEqual(["accepted"]);
 		expect(run.writer.output.stopReason).toBe("stop");
-		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, prompts: 2 });
+		expect(run.writer.output.providerPayload).toMatchObject({ conversationId: fake.currentId, textBlocks: 2 });
 
 		// The next request brings new input while agy's turn still runs; a refusal there is sent again too.
 		fake.refuseWhileAwaitingAnswer = 1;

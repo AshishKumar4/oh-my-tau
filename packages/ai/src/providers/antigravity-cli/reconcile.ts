@@ -361,24 +361,57 @@ export function inputBlocks(message: InputMessage): ContentBlock[] {
 	return contentBlocks(message.content);
 }
 
+/** Asks agy to finish a reply an exit or a failure cut off, when a request brings nothing it lacks. */
+export const CONTINUE_PROMPT = "Continue.";
+
 /**
- * How many of `input` agy already received, given the prompts it replayed past the recorded ones (`turns`, each
- * the text of one prompt): a step an OMP exit cut short sent them. Undefined when the turns are not that input in
- * order: agy then holds turns the transcript does not, such as ones a rollback dropped, and must start over.
+ * Text blocks `blocks` adds to agy's saved conversation. A load replays one user chunk per text block it received,
+ * and prompts it took back to back as one run of chunks, so only blocks count what it holds (measured on 1.5.25).
  */
-export function receivedInput(input: readonly InputMessage[], turns: readonly string[]): number | undefined {
-	let taken = 0;
-	for (const turn of turns) {
-		let text = "";
-		while (text.length < turn.length) {
-			const message = input[taken];
-			if (!message) return undefined;
-			taken++;
-			for (const block of inputBlocks(message)) if (block.type === "text") text += block.text;
+export function textBlockCount(blocks: readonly ContentBlock[]): number {
+	return blocks.filter(block => block.type === "text").length;
+}
+
+/**
+ * How many of `input` agy already received, given the text blocks it replayed from its saved conversation: a step
+ * an exit or a failure cut short sent them. The blocks past the `recorded` ones must be that input in order, apart
+ * from continue prompts; otherwise agy holds input the transcript does not, such as turns a rollback dropped, and
+ * the result is undefined. A step recorded by an older build counts no blocks: agy then received the longest
+ * leading part of `input` that ends its replay.
+ */
+export function receivedInput(
+	input: readonly InputMessage[],
+	replayed: readonly string[],
+	recorded: number | undefined,
+): number | undefined {
+	const texts = input.map(message =>
+		inputBlocks(message).flatMap(block => (block.type === "text" ? [block.text] : [])),
+	);
+	if (recorded === undefined) {
+		for (let count = input.length; count > 0; count--) {
+			if (texts[count - 1]?.length === 0) continue;
+			const tail = texts.slice(0, count).flat();
+			const start = replayed.length - tail.length;
+			if (start >= 0 && tail.every((text, index) => replayed[start + index] === text)) return count;
 		}
-		if (text !== turn) return undefined;
+		return 0;
 	}
-	return taken;
+	if (replayed.length < recorded) return undefined;
+	let taken = 0;
+	let next = 0;
+	for (const text of replayed.slice(recorded)) {
+		// A message without text reaches agy only as images, which a load does not count.
+		if (next === 0) while (texts[taken]?.length === 0) taken++;
+		const message = texts[taken];
+		if (message?.[next] === text) {
+			next++;
+			if (next === message.length) {
+				taken++;
+				next = 0;
+			}
+		} else if (next > 0 || text !== CONTINUE_PROMPT) return undefined;
+	}
+	return next === 0 ? taken : undefined;
 }
 
 /** Whether a transcript message can be sent directly as ACP user input. */
