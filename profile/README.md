@@ -17,7 +17,7 @@ OMP's own `reviewer`, `task` and `scout` agents fill the other lanes.
 
 ## Install
 
-From an oh-my-tau checkout, after `./scripts/install-harness.sh`:
+From an oh-my-tau checkout, after installing with `scripts/install.sh`:
 
 ```sh
 omp plugin install ./profile

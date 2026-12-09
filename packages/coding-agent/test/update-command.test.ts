@@ -33,7 +33,6 @@ describe("update command plugin dispatch", () => {
 		await command.run();
 
 		expect(write).toHaveBeenCalledWith(`${FORK_UPDATE_HINT}\n`);
-		expect(FORK_UPDATE_HINT).toContain("./scripts/install-harness.sh");
 		expect(pluginSpy).not.toHaveBeenCalled();
 	});
 });

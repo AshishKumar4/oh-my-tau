@@ -13,7 +13,7 @@ import { initTheme } from "../ui/theme/service";
  * would replace this fork, so `omp update` never does.
  */
 export const FORK_UPDATE_HINT =
-	"This is an oh-my-tau build: update it by running ./scripts/install-harness.sh again from your oh-my-tau checkout (the installer keeps one at ~/.omp/src/oh-my-pi).";
+	"This is an oh-my-tau build. Update it by running its installer again: ~/.omp/src/oh-my-pi/scripts/install.sh";
 
 export default class Update extends Command {
 	static description = commandHelp.description;

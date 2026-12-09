@@ -10,45 +10,92 @@ I want supported models to feel at home in OMP. The Claude Code, Codex and Gemin
 
 The goal is to reduce interface differences, not to reproduce the original clients. Conversation forks and Fusion mode extend how agents share context and divide work. These changes do not guarantee identical behavior or cost savings. Provider subscriptions and usage limits still apply.
 
-## Setup
+## Install
 
-You need Bun, Rust/Cargo, Git, and Python 3 for the installer. Install and sign in to Claude Code or Codex to record the corresponding profile. Gemini CLI needs no sign-in: the installer records it in API-key mode against a local gateway that answers for it, so the recording never reaches Google. Connect Devin with `/login devin` or `DEVIN_API_KEY` if you want to use the default SWE-2 sidekick.
+```sh
+curl -fsSL https://raw.githubusercontent.com/AshishKumar4/oh-my-tau/main/scripts/install.sh | bash
+```
 
-1. Install the fork:
+The installer builds OMP from source and puts `omp` on your PATH. It:
 
-   ```sh
-   git clone https://github.com/AshishKumar4/oh-my-tau.git
-   cd oh-my-tau
-   ./scripts/install-harness.sh
-   ```
+1. Checks for Bun and Rust and offers to install the ones you lack.
+2. Keeps the source in `~/.omp/src/oh-my-pi`.
+3. Builds `omp` and installs it over your current `omp`, or into `~/.local/bin`. It keeps a copy of the old binary in `~/.omp`.
+4. Records the Claude Code, Codex and Gemini CLI prompts for the clients it finds (see [profiles](#profiles-and-forks)).
+5. Offers to set up [Antigravity CLI](#gemini-through-antigravity-cli-agy).
 
-2. Start OMP in your project:
+You need git. The first build takes a few minutes. On Windows, run the installer in WSL.
 
-   ```sh
-   cd /path/to/your/project
-   omp
-   ```
+Then start OMP in your project:
 
-3. Inside OMP, use `/login` if needed to connect a provider, then `/model` to choose a supported model. Or select one when starting OMP:
+```sh
+cd /path/to/your/project
+omp
+```
 
-   ```sh
-   omp --model openai-codex/gpt-6-astra
-   omp --model anthropic/claude-opus-5
-   ```
+Inside OMP, use `/login` to connect a provider and `/model` to choose a model. Or choose the model when you start:
 
-The installer records profiles for the clients it finds on your PATH. Claude Code, Codex and Gemini CLI prompts load from your local profile cache; they are not bundled in this repository. Without a valid capture, the Claude Code and Codex profiles keep their tool adaptations but use OMP's prompt. Gemini models stay native until a Gemini CLI capture exists.
+```sh
+omp --model openai-codex/gpt-6-astra
+omp --model anthropic/claude-opus-5
+```
+
+To update, run the installer again: `~/.omp/src/oh-my-pi/scripts/install.sh`. Its options:
+
+| Option | Effect |
+| --- | --- |
+| `--agy` / `--no-agy` | Set up Antigravity CLI without asking, or skip it. |
+| `--no-record` | Skip recording client profiles. |
+| `--record-only` | Only record client profiles. Run it after you update Claude Code, Codex or Gemini CLI. |
+| `-y`, `--yes` | Answer yes to every question. |
+
+`--help` also lists the environment variables, such as `OMP_INSTALL_DIR` for another install location.
 
 ### My working setup (optional)
 
-To also use my working rules, the `expert` and `debugger` agents, and my lane-orchestration playbook, run this from the checkout:
+To also use my working rules, the `expert` and `debugger` agents, and my lane-orchestration playbook, install the profile from the installer's checkout:
 
 ```sh
-omp plugin install ./profile
+omp plugin install ~/.omp/src/oh-my-pi/profile
 ```
 
 See [profile/README.md](profile/README.md) for what it contains.
 
+## Gemini through Antigravity CLI (agy)
+
+agy is Google's Antigravity CLI. OMP runs it as an agent on your own Google sign-in, so models such as Gemini 4 Neon work inside OMP.
+
+Set it up once:
+
+1. Install agy with Google's installer:
+
+   ```sh
+   curl -fsSL https://antigravity.google/cli/install.sh | bash
+   ```
+
+2. Run `agy`, sign in with Google, then quit agy.
+3. Enable agy in OMP: run `omp login antigravity-cli`, or `/login` inside OMP.
+4. Start OMP on an agy model:
+
+   ```sh
+   omp --model antigravity-cli/gemini-4-neon
+   ```
+
+   `omp models antigravity-cli` lists every model agy offers.
+
+The installer does steps 1 and 3 for you when you answer yes, or with `--agy`. The sign-in in step 2 is yours alone: OMP never signs in for you and never reads agy's credentials.
+
+### How OMP works with agy
+
+agy is the agent. It keeps its own prompt and runs its own file, shell, search and web tools; OMP shows those calls with its own tool cards. OMP offers its other tools (subagents, memory, IRC and the like) to agy over MCP, including `read`, `write` and `grep`, which open, message and search OMP's own links such as `history://` and `agent://`. OMP answers agy's permission requests from the session's tools, so a session without write or shell tools keeps agy from writing or running commands too. agy reads your project's `AGENTS.md` itself. OMP adds a short note to agy's system prompt, through the extension agy offers for it, so agy waits for events instead of polling and starts subagents with OMP's `task` tool.
+
+Messages you send while agy works reach it between two of its own model calls, and so do advisor notes and finished jobs. agy's questions open OMP's question form. OMP continues agy's saved conversation, also after a restart. When the session and agy's conversation part ways (a rewind, or a switch onto agy from another model), agy starts a new conversation with a short handoff of the earlier text; a switch with long history compacts first.
+
+agy runs in its normal home (`~/.gemini/antigravity-cli`). OMP prefers the `agy` on your `PATH` and otherwise downloads Google's release itself. Enabling agy stores a marker row in OMP, never a credential; a hold on that row keeps OMP from starting agy. OMP's agy sessions share the home with your own: OMP writes nothing into agy's config, leaves every conversation in agy's store, and changes no agy settings. OMP starts agy with `AGY_CLI_AUTO_COMPACT_OVERRIDE=90%` unless you set that variable yourself.
+
 ## Profiles and forks
+
+The installer records each client's system prompt from the clients installed on your machine; the prompts are not bundled in this repository. Sign in to Claude Code or Codex first. Gemini CLI needs no sign-in: the installer records it in API-key mode against a local gateway that answers for it, so the recording never reaches Google. Recording needs Python 3. Without a capture, the Claude Code and Codex profiles keep their tool adaptations but use OMP's prompt, and Gemini models stay native.
 
 `harness.mode` accepts `auto` (the default), `native`, `claude-code`, `codex`, `gemini-cli`, or `pi`. Each session, including each subagent, resolves `auto` from its own active model:
 
@@ -85,7 +132,7 @@ Background `bash` and `eval` commands, whether started in the background or move
 
 ## Fusion mode
 
-Fusion mode is inspired by Devin Fusion. A lead agent plans and reviews the work; a persistent sidekick implements and verifies it.
+Fusion mode is inspired by Devin Fusion. A lead agent plans and reviews the work; a persistent sidekick implements and verifies it. The default sidekick is Devin's SWE-2: connect Devin with `/login devin` or `DEVIN_API_KEY`.
 
 Inside OMP:
 
@@ -110,9 +157,7 @@ On the four GPT-6 Codex models listed above, thinking-effort changes use `config
 
 The status line can show prompt-cache health from per-request usage. Context accounting includes the served profile prompt.
 
-## Updates and configuration
-
-Run `./scripts/install-harness.sh` again to update the installation. After updating Claude Code, Codex or Gemini CLI, use `--record-only` to refresh local profile data. Use `--build-only` to skip recording.
+## Configuration
 
 Set `OMP_HARNESS_CACHE_DIR` to choose a different local profile cache. The default is `~/.omp/cache/harness`. Configure Fusion through `/fusion` or the settings panel.
 
@@ -136,10 +181,6 @@ You can also use `model: "@review"` in an agent file or select it in `/agents`. 
 ## Auth and memory
 
 An Anthropic org-wide OAuth denial blocks that credential for 6 hours. Fresh usage reports, including valid cache hits, can clear recovered quota blocks. Stale reports do not extend quota blocks. Usage reports do not clear auth or policy blocks.
-
-Antigravity CLI runs your own agy in its normal home (`~/.gemini/antigravity-cli`) on the sign-in you make by running `agy` yourself. OMP prefers the `agy` on your `PATH` and falls back to its managed install. `/login antigravity-cli` and `omp login antigravity-cli` only enable the provider: OMP stores a marker row, never a credential, and a hold on that row keeps OMP from starting agy. A row an earlier build stored acts as that marker; its token is never read. OMP's agy sessions share the home with your own: OMP writes nothing into agy's config, leaves every conversation in agy's store, and changes no agy settings. OMP starts agy with `AGY_CLI_AUTO_COMPACT_OVERRIDE=90%` unless you set that variable yourself.
-
-agy is the agent: it keeps its own prompt and runs its own file, shell, search and web tools. OMP offers its other tools (subagents, memory, IRC and the like) over MCP, including `read`, `write` and `grep`, which open, message and search OMP's own links such as `history://` and `agent://`, records each of agy's tool calls with its result in the session, and answers agy's permission requests from the session's tools, so a session without write or shell tools keeps agy from writing or running commands too. agy reads your project's `AGENTS.md` itself; OMP sends none of its own prompt. OMP continues agy's saved conversation, also after a restart. When the session and agy's conversation part ways (a rewind, or a switch onto agy from another model), agy starts a new conversation with a short handoff of the earlier text; a switch with long history compacts first.
 
 Programmatic OAuth credential holds exclude an account from selection and pinning until you release it. Holds survive resets and usage-block healing. There is no slash-command or CLI hold toggle.
 
