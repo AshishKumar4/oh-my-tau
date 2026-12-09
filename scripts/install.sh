@@ -244,11 +244,12 @@ restore_claude_config() {
 	rm -f "$WORK_DIR/claude.json.orig"
 }
 
+# Runs on exit: its own status must not become the script's.
 cleanup() {
 	restore_claude_config
-	[ -n "$GATEWAY_PID" ] && kill "$GATEWAY_PID" 2>/dev/null || true
-	[ -n "$BROKER_PID" ] && kill "$BROKER_PID" 2>/dev/null || true
-	[ -n "$WORK_DIR" ] && rm -rf "$WORK_DIR"
+	if [ -n "$GATEWAY_PID" ]; then kill "$GATEWAY_PID" 2>/dev/null || true; fi
+	if [ -n "$BROKER_PID" ]; then kill "$BROKER_PID" 2>/dev/null || true; fi
+	if [ -n "$WORK_DIR" ]; then rm -rf "$WORK_DIR"; fi
 }
 trap cleanup EXIT
 
@@ -564,9 +565,11 @@ EOF
 		info "    $SRC_DIR/scripts/install.sh --record-only"
 		echo
 	fi
+	local update="curl -fsSL https://raw.githubusercontent.com/AshishKumar4/oh-my-tau/main/scripts/install.sh | bash"
+	[ -f "$SRC_DIR/scripts/install.sh" ] && update="$SRC_DIR/scripts/install.sh"
 	cat <<EOF
 ${BOLD}Update${RESET}
-    $SRC_DIR/scripts/install.sh
+    $update
 EOF
 }
 
