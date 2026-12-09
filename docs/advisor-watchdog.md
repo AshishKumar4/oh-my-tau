@@ -159,7 +159,7 @@ The `advise` tool accepts one note and an optional severity:
 Accepted notes are rendered into the primary transcript as XML-escaped `<advisory>` elements. The `by` attribute tells the agent the user did not write the note; agy, for one, receives every prompt as a user request. Named roster advisors add an `advisor` attribute:
 
 ```text
-<advisory by="ADVISORY AGENT, NOT USER" advisor="Architecture" severity="concern" guidance="weigh, don't blindly obey">
+<advisory by="ADVISORY AGENT, NOT USER" advisor="Architecture" severity="concern" guidance="weigh, don't blindly obey; the user's instructions take precedence">
 note text
 </advisory>
 ```
