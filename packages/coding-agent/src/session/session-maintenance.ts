@@ -5491,12 +5491,12 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether Antigravity CLI would be briefed on all of this session's history when it has no live
-	 * conversation to resume: a fresh agy conversation gets a short handoff of the context it reads
-	 * (its own view: after another model's native compaction it reads the history behind it), and a
-	 * handoff over its budget leaves the oldest messages out or cuts a long one
-	 * (`antigravityCliHandoffKeepsHistory`). A report of agy's own does not prove the conversation
-	 * is still live, so the handoff is always judged. True for any other model.
+	 * Whether Antigravity CLI keeps all of this session's history in view after the switch
+	 * (`antigravityCliHandoffKeepsHistory`): a session that recorded an agy step resumes agy's saved
+	 * conversation and syncs what it missed; otherwise a fresh agy conversation gets a short handoff
+	 * of the context it reads (its own view: after another model's native compaction it reads the
+	 * history behind it), and a handoff over its budget leaves the oldest messages out or cuts a long
+	 * one. True for any other model.
 	 */
 	#handoffKeepsHistory(model: Model): boolean {
 		if (model.api !== "antigravity-acp") return true;

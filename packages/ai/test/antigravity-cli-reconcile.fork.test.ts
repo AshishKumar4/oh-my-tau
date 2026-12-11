@@ -175,8 +175,14 @@ describe("agy prompts", () => {
 		const history: Message[] = [user("run the tests"), { ...reply, stopReason: "stop" }];
 		const ledger = { entries: ledgerEntries(history), nativeToolCallIds: ["agy_native-1"] };
 		const next = [...history, toolResult("agy_native-1", "3 passed"), user("now commit")];
-		expect(planTurn(next, ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [user("now commit")] });
-		// Any other tool result after the reply is not agy's to skip.
-		expect(planTurn([...history, toolResult("other", "x"), user("now commit")], ledger).kind).toBe("fresh");
+		expect(planTurn(next, ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			foreign: [],
+			input: [user("now commit")],
+		});
+		// Any other tool result after the reply is not agy's to skip: agy gets it in an update.
+		const other = toolResult("other", "x");
+		expect(planTurn([...history, other, user("now commit")], ledger)).toMatchObject({ foreign: [other] });
 	});
 });

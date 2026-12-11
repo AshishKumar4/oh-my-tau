@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { ledgerDrift, ledgerEntries, planTurn, type TurnPlan } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import {
+	ledgerDrift,
+	ledgerEntries,
+	PROMPT_BUDGET_BYTES,
+	planTurn,
+	type TurnPlan,
+	updatePrompt,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { AssistantMessage, Message, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
@@ -28,13 +35,18 @@ describe("antigravity-cli planTurn", () => {
 		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
 		const next = user("commit and push the changes");
 
-		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+		expect(planTurn([...messages, next], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			foreign: [],
+			input: [next],
+		});
 	});
 
 	it("continues past whatever OMP rewrote of what agy holds, but not past a rollback, a branch switch or another model", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages) };
-		const resumed: TurnPlan = { kind: "resume", toolResult: undefined, input: [user("next")] };
+		const resumed: TurnPlan = { kind: "resume", toolResult: undefined, foreign: [], input: [user("next")] };
 		// agy keeps its own copy of what it received: a rewritten earlier result does not matter.
 		const rewritten = turn();
 		rewritten[2] = toolResultMessage("agy_1", "different output", { timestamp: 2 });
@@ -72,11 +84,65 @@ describe("antigravity-cli planTurn", () => {
 			timestamp: 4,
 		});
 		expect(planTurn([...otherBranch, user("next")], ledger)).toMatchObject({ kind: "fresh" });
+	});
 
-		const otherModel = [...turn(), user("next"), assistantMessage([{ type: "text", text: "from another model" }])];
-		expect(planTurn([...otherModel, user("again")], ledger)).toMatchObject({
-			kind: "fresh",
-			reason: "assistant message after what agy holds",
+	it("syncs what other models and compactions added instead of starting over", () => {
+		const messages = turn();
+		const ledger = { entries: ledgerEntries(messages) };
+		// Another model answered in between: agy gets those turns as an update, then the new input.
+		const other = assistantMessage([{ type: "text", text: "from another model" }], { timestamp: 5 });
+		expect(planTurn([...turn(), user("next"), other, user("again")], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			foreign: [user("next"), other],
+			input: [user("again")],
 		});
+
+		// A compaction after agy's turn replaced it: agy keeps what was compacted, and gets the summary and what
+		// followed its turn.
+		const summary: UserMessage = { role: "user", content: "SUMMARY", timestamp: 9, historyRewriteAt: 9 };
+		const kept = assistantMessage([{ type: "text", text: "kept from before agy's turn" }], { timestamp: 2 });
+		const later = assistantMessage([{ type: "text", text: "another model, later" }], { timestamp: 7 });
+		const goOn: UserMessage = { ...user("go on"), timestamp: 10 };
+		expect(planTurn([summary, kept, later, goOn], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			foreign: [summary, later],
+			input: [goOn],
+		});
+		// A summary older than agy's turn does not explain its loss: the transcript was rolled back.
+		const older: UserMessage = { ...summary, historyRewriteAt: 2 };
+		expect(planTurn([older, goOn], ledger)).toMatchObject({ kind: "fresh" });
+	});
+
+	it("ends a parked call the transcript never answered with an interrupted result", () => {
+		const call = assistantMessage([{ type: "toolCall", id: "omp_1", name: "task", arguments: {} }], {
+			stopReason: "toolUse",
+			timestamp: 4,
+		});
+		const messages = [...turn(), user("delegate it"), call];
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: "omp_1" };
+		const plan = planTurn([...messages, user("never mind")], ledger);
+		expect(plan).toMatchObject({
+			kind: "resume",
+			toolResult: { toolCallId: "omp_1", toolName: "task", isError: true },
+			foreign: [],
+			input: [user("never mind")],
+		});
+	});
+
+	it("updates agy within one prompt, keeping the summary and the newest messages", () => {
+		const summary: UserMessage = { role: "user", content: "SUMMARY", timestamp: 9, historyRewriteAt: 9 };
+		const replies = Array.from({ length: 40 }, (_, i) =>
+			assistantMessage([{ type: "text", text: `reply ${i} ${"x".repeat(6000)}` }], { timestamp: 10 + i }),
+		);
+		const { blocks, omitted } = updatePrompt([summary, ...replies], [{ type: "text", text: "go on" }]);
+		const text = blocks.map(block => (block.type === "text" ? block.text : "")).join("");
+		expect(omitted).toBeGreaterThan(0);
+		expect(text).toContain("SUMMARY");
+		expect(text).toContain("reply 39 ");
+		expect(text).not.toContain("reply 0 ");
+		expect(Buffer.byteLength(text)).toBeLessThan(PROMPT_BUDGET_BYTES);
+		expect(updatePrompt([], [])).toEqual({ blocks: [], omitted: 0 });
 	});
 });

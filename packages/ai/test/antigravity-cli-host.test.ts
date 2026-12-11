@@ -953,7 +953,8 @@ describe("AgyHost stateful steps", () => {
 			...reply,
 			content: [{ type: "text", text: "Another branch" }],
 			stopReason: "stop",
-			timestamp: reply.timestamp + 1,
+			// Made later than any reply this test streams.
+			timestamp: reply.timestamp + 60_000,
 		};
 		const branch = step(state.host, [user("read a.txt"), other, user("go on")]);
 		const prompt = await state.fake.prompts.next();
@@ -1664,6 +1665,51 @@ describe("agy as its own agent", () => {
 		fake.text("Fixed.");
 		second.response.resolve({ stopReason: "end_turn" });
 		await writes.done;
+	});
+
+	it("keeps agy's conversation across another model's turns, live and after a restart", async () => {
+		const state = await fixture();
+		const run = step(state.host, [user("remember zebra")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Noted.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const reply = run.writer.output;
+		const other: AssistantMessage = {
+			...reply,
+			provider: "anthropic",
+			api: "anthropic-messages",
+			model: "claude-opus-5-5",
+			providerPayload: undefined,
+			content: [{ type: "text", text: "Opus says the stripes are white." }],
+			timestamp: reply.timestamp + 2,
+		};
+		const history = [user("remember zebra"), reply, user("what colour?"), other, user("and now?")];
+
+		// The same process: agy hears what it missed, then the new input, in its own conversation.
+		const back = step(state.host, history);
+		const synced = await fake.prompts.next();
+		expect(fake.created).toHaveLength(1);
+		const text = textOf(synced.request.prompt);
+		expect(text).toContain("what colour?");
+		expect(text).toContain("Opus says the stripes are white.");
+		expect(text.indexOf("Opus says")).toBeLessThan(text.indexOf("and now?"));
+		fake.text("Black too.");
+		synced.response.resolve({ stopReason: "end_turn" });
+		await back.done;
+
+		// A new process loads agy's saved copy and syncs the same way, without a handoff.
+		const restarted = await restartWith([["remember zebra"]]);
+		const resumed = step(restarted.host, history);
+		const agy = await restarted.started.next();
+		const next = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(textOf(next.request.prompt)).toContain("Opus says the stripes are white.");
+		agy.text("Black too.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
 	});
 
 	it("resumes agy's saved conversation after a restart only when it holds the recorded input", async () => {

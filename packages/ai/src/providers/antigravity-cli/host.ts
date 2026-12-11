@@ -35,6 +35,7 @@ import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import { agyLaunchEnv, resolveAgyBinary } from "./binary";
 import { CallUsageLog } from "./call-usage";
+import { AGY_PROVIDER } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	isSettled,
@@ -60,6 +61,7 @@ import {
 	handoffPrompt,
 	toolResultImagesPrompt,
 	transcriptDigest,
+	updatePrompt,
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
 import systemPromptAppendTemplate from "./system-prompt-append.md" with { type: "text" };
@@ -360,11 +362,11 @@ export class AgyHost implements ProviderSessionState {
 			let plan = planTurn(context.messages, this.#ledger);
 			const pendingBeforeSetup = this.#pending;
 			const parked = pendingBeforeSetup !== undefined && pendingBeforeSetup.state !== "detached";
-			const parkedTurnMoves = parked && processMoves;
+			// A live conversation that cannot take this request in place resyncs from agy's saved copy below.
 			if (plan.kind === "resume") {
 				const reason = !this.#conversation
 					? "no live conversation"
-					: parkedTurnMoves
+					: parked && processMoves
 						? "the parked turn's tools or folder changed"
 						: this.#bridge && processMoves
 							? "the running turn's tools or folder changed"
@@ -382,7 +384,8 @@ export class AgyHost implements ProviderSessionState {
 				}
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
-			if (processMoves) {
+			// Abandoning a turn stops a process that would not cancel it.
+			if (processMoves || !this.#process) {
 				if (plan.kind === "resume") await this.#setup(this.#unloadConversation());
 				await this.#startProcess(tools, toolsKey, cwd, step);
 			}
@@ -403,9 +406,9 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages], reason: "agy could not load its conversation" };
 				}
 			}
-			// A new process (an OMP restart, a lost host) resumes agy's own saved conversation when it still
-			// matches this transcript; only otherwise does agy start over with a handoff.
-			if (plan.kind === "fresh" && !this.#conversation) {
+			// Whatever stopped the live conversation (an OMP restart, a failed turn, a process that had to move),
+			// agy's saved copy resumes when it still matches this transcript; only otherwise does agy start over.
+			if (plan.kind === "fresh" && !plan.diverged) {
 				const restored = await this.#setup(this.#restore(context.messages, cwd));
 				if (restored) plan = restored;
 			}
@@ -437,15 +440,24 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
+				const input = plan.input.flatMap(inputBlocks);
+				const update = updatePrompt(plan.foreign, input);
+				if (plan.foreign.length > 0) {
+					logger.debug("Antigravity CLI syncs what the conversation gained without it", {
+						messages: plan.foreign.length,
+						omitted: update.omitted,
+					});
+				}
 				// A detached call, or one a previous OMP process left parked, gets its result as a late result.
 				if (plan.toolResult && (pending === undefined || pending.state === "detached")) {
 					this.#releasePending();
-					await this.#send(step, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
+					await this.#send(step, [...lateToolResultPrompt(plan.toolResult), ...update.blocks, ...input]);
 				} else {
 					pending?.expiry.cancel();
 					const steer = [
 						...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []),
-						...plan.input.flatMap(inputBlocks),
+						...update.blocks,
+						...input,
 					];
 					if (this.#bridge) this.#attach(this.#bridge, steer.length > 0);
 					// agy holds everything this request carries, yet owes it a reply: an exit or a failure cut its turn off.
@@ -777,21 +789,22 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * Resume the agy conversation that ran the transcript's last reply, in a new process: after an OMP restart, or
-	 * after a failed turn stopped the old one. agy's saved copy must hold the text blocks that reply recorded; blocks
-	 * past them must be input the transcript added after it, which a step cut short by the exit or the failure had
-	 * sent, and only the rest goes to agy. A call the reply left parked gets its result as a late result: the old
-	 * process that held it is gone. Anything else starts over with a handoff.
+	 * Resume the agy conversation that ran agy's last recorded reply in the transcript, from agy's saved copy:
+	 * after an OMP restart, a failed turn, or anything else that stopped the live one. The saved copy must hold the
+	 * text blocks that reply recorded; blocks past them must be input the transcript added after it, which a step
+	 * cut short had sent, and only the rest goes to agy, with an update on what other models added. A call the
+	 * reply left parked gets its result as a late result: the process that held it is gone. A saved copy holding
+	 * turns the transcript dropped (a rollback) starts over with a handoff.
 	 */
 	async #restore(messages: readonly Message[], cwd: string): Promise<TurnPlan | undefined> {
-		// Replies an abort, an exit or a failure cut off after the recorded one name no conversation; agy keeps its
-		// own record of them, and every call in them is agy's own.
+		// agy's replies an abort, an exit or a failure cut off after the recorded one name no conversation; agy keeps
+		// its own record of them, and every call in them is agy's own. Other models' replies reach it in an update.
 		const calls: string[] = [];
 		const aborted = new Set<Message>();
 		let index = messages.length - 1;
 		for (; index >= 0; index--) {
 			const message = messages[index];
-			if (message?.role !== "assistant") continue;
+			if (message?.role !== "assistant" || message.provider !== AGY_PROVIDER) continue;
 			if (message.providerPayload?.type === "antigravityCli") break;
 			if (message.stopReason !== "aborted" && message.stopReason !== "error") return undefined;
 			aborted.add(message);
@@ -1425,7 +1438,6 @@ export class AgyHost implements ProviderSessionState {
 	}
 }
 
-const PROVIDER = "antigravity-cli";
 /** Back-off when the steering source woke but had nothing deliverable yet (input still being prepared). */
 const STEER_CLAIM_BACKOFF_MS = 25;
 /** Back-off before sending a refused steer again; OMP has answered the permission that crossed it by then. */
@@ -1436,18 +1448,18 @@ function nativeIds(step: ActiveStep): string[] {
 }
 
 function pauseError(): ProviderDisabledError {
-	return new ProviderDisabledError(PROVIDER, "it is listed in disabledProviders");
+	return new ProviderDisabledError(AGY_PROVIDER, "it is listed in disabledProviders");
 }
 
 /** The operator's pause (`disabledProviders`) admits no agy turn, prompt, tool result or process. */
 function assertAdmitted(): void {
-	if (isProviderDisabled(PROVIDER)) throw pauseError();
+	if (isProviderDisabled(AGY_PROVIDER)) throw pauseError();
 }
 
 /** Hosts that have started agy; a pause stops every one of them at once. */
 const liveHosts = new Set<AgyHost>();
 onDisabledProvidersChange(() => {
-	if (!isProviderDisabled(PROVIDER)) return;
+	if (!isProviderDisabled(AGY_PROVIDER)) return;
 	for (const host of liveHosts) host.close(pauseError());
 });
 

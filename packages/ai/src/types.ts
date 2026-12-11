@@ -1453,7 +1453,7 @@ export interface AntigravityCliPayload {
 	/**
 	 * Text blocks the conversation had received when the step ended. A later process resumes the conversation
 	 * only when agy's saved copy holds this many, and any block after them is input the transcript records after
-	 * the step or a continue prompt.
+	 * the step, a continue prompt or an update.
 	 */
 	textBlocks?: number;
 	/** Digests of the input agy took while the step ran; the transcript records that input after the step. */

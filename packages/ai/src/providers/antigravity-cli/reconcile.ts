@@ -5,6 +5,8 @@ import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import type { DeveloperMessage, ImageContent, Message, TextContent, ToolResultMessage, UserMessage } from "../../types";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
+import updateTemplate from "./update.md" with { type: "text" };
+import { AGY_PROVIDER } from "./credentials";
 import handoffTemplate from "./handoff.md" with { type: "text" };
 
 /** What the live conversation received for one transcript message. */
@@ -14,6 +16,8 @@ export interface LedgerEntry {
 	toolCallId: string | undefined;
 	/** Which message this is, whatever OMP later does to its content. */
 	identity: string;
+	/** When the message was made: a compaction after it replaces it with a summary agy still lacks. */
+	timestamp: number;
 	/** Fingerprints of the last message's content blocks, naming what a later rewrite of it changed. */
 	blocks?: readonly string[];
 }
@@ -32,33 +36,61 @@ export interface Ledger {
 export type InputMessage = UserMessage | DeveloperMessage;
 
 export type TurnPlan =
-	| { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
+	| {
+			kind: "resume";
+			/** The result of the call agy's last step parked on. */
+			toolResult?: ToolResultMessage;
+			/** What the conversation gained without agy (another model's turns, a compaction): see {@link updatePrompt}. */
+			foreign: Message[];
+			input: InputMessage[];
+	  }
 	| {
 			kind: "fresh";
 			replay: Message[];
 			/** Why the live conversation cannot continue, for diagnostics. */
 			reason: string;
+			/** The transcript dropped turns agy holds (a rollback): agy's saved copy cannot resume either. */
+			diverged?: true;
 	  };
 
 /**
- * Continue the live conversation when the transcript still holds the last message that conversation holds, and
- * everything after it is new input or what agy already has. agy keeps its own copy of everything it received, so
- * OMP may rewrite any of it for the model (prune, shake, redact) or add and drop messages before it: only that the
- * message is still there matters. A rollback past it, or another model's reply after it, starts over instead.
+ * Continue the live conversation, syncing it with whatever the transcript gained since agy's last turn. agy keeps
+ * its own copy of everything it received, so OMP may rewrite any of it for the model (prune, shake, redact) or add
+ * and drop messages before it. What agy lacks reaches it as an update ahead of the new input: another model's
+ * turns, and the summary of a compaction that replaced agy's last message. Only a rollback past that message
+ * (the transcript dropped it, and no later compaction explains why) starts over: agy holds turns the transcript
+ * abandoned.
  */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	const fresh = (reason: string): TurnPlan => ({ kind: "fresh", replay: [...messages], reason });
 	if (!ledger) return fresh("no live conversation");
 	const last = ledger.entries.at(-1);
-	const anchor = last ? anchorIndex(messages, last) : -1;
-	if (last && anchor < 0) return fresh("the transcript no longer holds the last message agy holds");
-	if (anchor === messages.length - 1) return fresh("nothing follows what agy holds");
+	let after: readonly Message[] = messages;
+	if (last) {
+		const anchor = anchorIndex(messages, last);
+		if (anchor >= 0) after = messages.slice(anchor + 1);
+		else {
+			const summaryAt = messages.findLastIndex(
+				message => isCompactionSummary(message) && message.historyRewriteAt > last.timestamp,
+			);
+			if (summaryAt < 0) {
+				const reason = "the transcript no longer holds the last message agy holds";
+				return { kind: "fresh", replay: [...messages], reason, diverged: true };
+			}
+			// A compaction after agy's turn: agy keeps what the summary replaced, so it gets the summary and what
+			// came after its turn.
+			after = [
+				messages[summaryAt]!,
+				...messages.slice(summaryAt + 1).filter(message => message.timestamp > last.timestamp),
+			];
+		}
+	}
 	// agy keeps its own record of a turn an abort or failure cut off, of the tools it ran itself, and of the input
 	// it took mid-step.
 	const native = new Set(ledger.nativeToolCallIds);
 	const steered = new Map<string, number>();
 	for (const digest of ledger.steered ?? []) steered.set(digest, (steered.get(digest) ?? 0) + 1);
-	const tail = messages.slice(anchor + 1).filter(message => {
+	const tail = after.filter(message => {
 		if (isCutOffReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
 			return false;
 		if (!isInputMessage(message) || steered.size === 0) return true;
@@ -69,21 +101,42 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		else steered.delete(digest);
 		return false;
 	});
+	const pending = ledger.pendingToolCallId;
 	const first = tail[0];
-	const toolResult =
-		ledger.pendingToolCallId !== undefined &&
-		first?.role === "toolResult" &&
-		first.toolCallId === ledger.pendingToolCallId
-			? first
-			: undefined;
-	if (ledger.pendingToolCallId !== undefined && !toolResult) return fresh("the parked tool call has no result");
-	const input = toolResult ? tail.slice(1) : tail;
-	const foreign = input.find(message => !isInputMessage(message));
-	if (foreign) {
-		const tool = foreign.role === "toolResult" ? ` for ${foreign.toolName}` : "";
-		return fresh(`${foreign.role} message${tool} after what agy holds`);
+	const answered = pending !== undefined && first?.role === "toolResult" && first.toolCallId === pending;
+	// A parked call the transcript never answered (an interrupt dropped it) still needs a result to end agy's step.
+	const toolResult = answered ? first : pending !== undefined ? unansweredResult(messages, pending) : undefined;
+	const rest = answered ? tail.slice(1) : tail;
+	let split = rest.length;
+	while (split > 0 && isNewInput(rest[split - 1]!)) split--;
+	return { kind: "resume", toolResult, foreign: rest.slice(0, split), input: rest.slice(split).filter(isNewInput) };
+}
+
+/** A compaction's summary of the history it replaced. */
+function isCompactionSummary(message: Message): message is UserMessage & { historyRewriteAt: number } {
+	return message.role === "user" && message.historyRewriteAt !== undefined;
+}
+
+/** Input agy takes as is; a compaction summary reaches it inside an update instead. */
+function isNewInput(message: Message): message is InputMessage {
+	return isInputMessage(message) && !isCompactionSummary(message);
+}
+
+function unansweredResult(messages: readonly Message[], toolCallId: string): ToolResultMessage {
+	let toolName = "tool";
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content)
+			if (block.type === "toolCall" && block.id === toolCallId) toolName = block.name;
 	}
-	return { kind: "resume", toolResult, input: input.filter(isInputMessage) };
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text: "No result: the call was interrupted before it finished." }],
+		isError: true,
+		timestamp: Date.now(),
+	};
 }
 
 /** How the transcript up to the last message agy holds drifted from what agy received; see {@link ledgerDrift}. */
@@ -188,6 +241,7 @@ export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
 		digest: transcriptDigest([message]),
 		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
 		identity: messageIdentity(message),
+		timestamp: message.timestamp,
 		blocks: index === messages.length - 1 ? blockFingerprints(message) : undefined,
 	}));
 }
@@ -303,6 +357,60 @@ export function handoffPrompt(messages: readonly Message[]): {
 	return { blocks: [...blocks, ...input], omitted, truncated };
 }
 
+/** The first and last text blocks of an update, which a replay of agy's saved copy skips over. */
+const UPDATE_OPEN = "<conversation_update>";
+const UPDATE_CLOSE = "</conversation_update>\n";
+/** What an update may carry beside the new input; agy keeps its own copy of everything before it. */
+const UPDATE_BUDGET_BYTES = 96_000;
+/** One tool result in an update; the call's arguments and the replies around it carry the rest. */
+const UPDATE_TOOL_RESULT_BYTES = 4_000;
+
+/**
+ * Tell agy what the conversation gained without it (`foreign`), within what one prompt holds beside the new
+ * `input`. A compaction summary always comes along; the other messages are kept newest first, and `omitted`
+ * counts the earliest left out.
+ */
+export function updatePrompt(
+	foreign: readonly Message[],
+	input: readonly ContentBlock[],
+): { blocks: ContentBlock[]; omitted: number } {
+	if (foreign.length === 0) return { blocks: [], omitted: 0 };
+	const room = PROMPT_BUDGET_BYTES - textBytes(input);
+	const budget = Math.max(0, Math.min(UPDATE_BUDGET_BYTES, room) - HANDOFF_FRAME_BYTES);
+	const summary = isCompactionSummary(foreign[0]!) ? updateBlocks(foreign[0]!, budget) : [];
+	const first = summary.length > 0 ? 1 : 0;
+	const kept: ContentBlock[][] = [];
+	let used = textBytes(summary);
+	let index = foreign.length - 1;
+	for (; index >= first; index--) {
+		const blocks = updateBlocks(foreign[index]!, budget);
+		const size = textBytes(blocks);
+		if (used + size > budget) break;
+		kept.unshift(blocks);
+		used += size;
+	}
+	const omitted = index + 1 - first;
+	const header = prompt.render(updateTemplate, { omitted }).trimEnd();
+	return {
+		blocks: [{ type: "text", text: `${header}\n` }, ...summary, ...kept.flat(), { type: "text", text: UPDATE_CLOSE }],
+		omitted,
+	};
+}
+
+function updateBlocks(message: Message, budget: number): ContentBlock[] {
+	if (!isCompactionSummary(message)) {
+		return inProgressBlocks(
+			message,
+			message.role === "toolResult" ? UPDATE_TOOL_RESULT_BYTES : HANDOFF_MESSAGE_BYTES,
+		);
+	}
+	return [
+		{ type: "text", text: "<compacted_history>\n" },
+		...capText([{ type: "text", text: handoffText(message) }], Math.floor(budget / 2)),
+		{ type: "text", text: "\n</compacted_history>" },
+	];
+}
+
 /** A message of the work in progress, whole but for text over `limit` bytes. */
 function inProgressBlocks(message: Message, limit: number): ContentBlock[] {
 	const body: ContentBlock[] = [];
@@ -341,15 +449,17 @@ function inProgressBytes(message: Message): number {
 }
 
 /**
- * Whether a fresh agy conversation would be briefed on every message of `messages`, none left out. A message the
- * brief cuts to {@link HANDOFF_MESSAGE_BYTES} still counts as kept: compacting cannot shorten it. A live
- * conversation to resume needs no brief.
+ * Whether agy keeps all of `messages` in view. A transcript that records an agy step resumes agy's saved
+ * conversation and syncs what it missed, so no brief is needed. Otherwise a fresh agy conversation is briefed,
+ * and keeps everything when no message is left out; a message the brief cuts to {@link HANDOFF_MESSAGE_BYTES}
+ * still counts as kept: compacting cannot shorten it.
  */
 export function antigravityCliHandoffKeepsHistory(messages: readonly Message[]): boolean {
-	const plan = planTurn(messages, undefined);
-	if (plan.kind === "resume") return true;
+	if (messages.some(message => message.role === "assistant" && message.providerPayload?.type === "antigravityCli")) {
+		return true;
+	}
 	try {
-		return handoffPrompt(plan.replay).omitted === 0;
+		return handoffPrompt(messages).omitted === 0;
 	} catch {
 		return false;
 	}
@@ -365,12 +475,13 @@ function handoffText(message: Message): string {
 }
 
 /**
- * A reply an abort or a failure cut off; agy keeps its own record of it. The only calls it may carry are agy's own,
- * which agy ran and keeps.
+ * A reply of agy's that an abort or a failure cut off; agy keeps its own record of it. The only calls it may carry
+ * are agy's own, which agy ran and keeps.
  */
 function isCutOffReply(message: Message, native: ReadonlySet<string>): boolean {
 	return (
 		message.role === "assistant" &&
+		message.provider === AGY_PROVIDER &&
 		(message.stopReason === "aborted" || message.stopReason === "error") &&
 		message.content.every(block => block.type !== "toolCall" || native.has(block.id))
 	);
@@ -454,9 +565,9 @@ export function textBlockCount(blocks: readonly ContentBlock[]): number {
 /**
  * How many of `input` agy already received, given the text blocks it replayed from its saved conversation: a step
  * an exit or a failure cut short sent them. The blocks past the `recorded` ones must be that input in order, apart
- * from continue prompts; otherwise agy holds input the transcript does not, such as turns a rollback dropped, and
- * the result is undefined. A step recorded by an older build counts no blocks: agy then received the longest
- * leading part of `input` that ends its replay.
+ * from continue prompts and updates; otherwise agy holds input the transcript does not, such as turns a rollback
+ * dropped, and the result is undefined. A step recorded by an older build counts no blocks: agy then received the
+ * longest leading part of `input` that ends its replay.
  */
 export function receivedInput(
 	input: readonly InputMessage[],
@@ -478,7 +589,12 @@ export function receivedInput(
 	if (replayed.length < recorded) return undefined;
 	let taken = 0;
 	let next = 0;
+	let updating = false;
 	for (const text of replayed.slice(recorded)) {
+		if (updating || (next === 0 && text.startsWith(UPDATE_OPEN))) {
+			updating = text !== UPDATE_CLOSE;
+			continue;
+		}
 		// A message without text reaches agy only as images, which a load does not count.
 		if (next === 0) while (texts[taken]?.length === 0) taken++;
 		const message = texts[taken];
@@ -490,7 +606,7 @@ export function receivedInput(
 			}
 		} else if (next > 0 || text !== CONTINUE_PROMPT) return undefined;
 	}
-	return next === 0 ? taken : undefined;
+	return next === 0 && !updating ? taken : undefined;
 }
 
 /** Whether a transcript message can be sent directly as ACP user input. */

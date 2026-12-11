@@ -423,6 +423,25 @@ describe("SessionMaintenance.switchCompaction", () => {
 			expect(maintenance(live(fits), { sessionManager: fits }).switchCompaction(agy)).toBeUndefined();
 		});
 
+		it("asks for no pass on a return to agy, which resumes its saved conversation and syncs what it missed", () => {
+			const back = stored(40, 6_000);
+			back.appendMessage({
+				...codexTurn("agy's last turn", 200),
+				api: "antigravity-acp",
+				provider: "antigravity-cli",
+				model: "gemini-4-neon",
+				providerPayload: {
+					type: "antigravityCli",
+					conversationId: "agy-conversation",
+					digest: "d",
+					textBlocks: 41,
+				},
+			});
+			back.appendMessage({ role: "user", content: "over to GPT", timestamp: 201 });
+			back.appendMessage(codexTurn("GPT's turn", 202));
+			expect(maintenance(live(back), { sessionManager: back }).switchCompaction(agy)).toBeUndefined();
+		});
+
 		it("asks for no pass when the handoff only cuts one long message, which compacting cannot shorten", () => {
 			const cut = stored(1, 30_000);
 			expect(maintenance(live(cut), { sessionManager: cut }).switchCompaction(agy)).toBeUndefined();
