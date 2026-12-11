@@ -1,4 +1,4 @@
-import { expect, it, spyOn } from "bun:test";
+import { expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -36,13 +36,16 @@ it("does not duplicate a message on re-persist attempts", async () => {
 	expect(await persist(msg)).toHaveLength(1);
 });
 
-it("caches missing-key checks across a growing branch", async () => {
+it("persists each message once while other entries land between them", async () => {
 	const { sessionManager, persist } = setup();
-	const getBranch = spyOn(sessionManager, "getBranchView");
-	for (let i = 0; i < 25; i++) await persist(user(`Cache perf ${i}`, 2000 + i));
-	expect(getBranch).toHaveBeenCalledTimes(1);
-	getBranch.mockRestore();
-	expect(sessionManager.getBranch().filter(e => e.type === "message")).toHaveLength(25);
+	const messages = Array.from({ length: 25 }, (_, i) => user(`Interleaved ${i}`, 2000 + i));
+	for (const message of messages) {
+		sessionManager.appendCustomEntry("tool_execution_start", { message: message.timestamp });
+		await persist(message);
+		await persist(message);
+	}
+	const persisted = sessionManager.getBranch().filter(e => e.type === "message");
+	expect(persisted.map(e => e.message.timestamp)).toEqual(messages.map(m => m.timestamp));
 });
 
 it("reflects the NEW branch after a rewind (stale cache would wrongly skip)", async () => {

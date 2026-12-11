@@ -472,10 +472,9 @@ export class TurnRecovery {
 	// to served does not by itself move attribution — only a settled turn does.
 	/**
 	 * Attribution of the newest turn that produced output, tagged with the
-	 * session it belongs to. Anchoring rather than resetting follows
-	 * `#ensurePersistedMessageKeys`: every real switch mints a new session id, so
-	 * stale attribution drops itself and no mutation call site has to remember to
-	 * clear it. The id — not the file — is the anchor because an unpersisted
+	 * session it belongs to, rather than reset: every real switch mints a new
+	 * session id, so stale attribution drops itself and no mutation call site has
+	 * to remember to clear it. The id — not the file — is the anchor because an unpersisted
 	 * session has no file, and comparing two `undefined`s would never invalidate.
 	 */
 	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
