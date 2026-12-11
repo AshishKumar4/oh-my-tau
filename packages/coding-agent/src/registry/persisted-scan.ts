@@ -328,33 +328,75 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 		.map(name => path.join(dir, name));
 }
 
+/** What a transcript's opening records say about its agent; see {@link readTranscriptPrefix}. */
+export interface TranscriptPrefix {
+	activity?: string;
+	createdAt?: number;
+	/** True when the file is only a SessionManager header (no session_init, no messages). */
+	incomplete: boolean;
+	history: Pick<AgentHistorySummary, "agent" | "modelRole" | "resolvedModel" | "resolvedModelIsFallback" | "readOnly">;
+}
+
 /**
- * Read only the small session prefix needed by the Hub. A subagent's first
- * `session_init` is written before its conversation, so this never walks a
- * multi-megabyte historical transcript just to populate one roster row.
+ * Read only the small session prefix needed by the Hub, or reuse what an earlier
+ * read of the same transcript (same size and mtime) found: a root with thousands
+ * of transcripts otherwise reads the head of every one on each start. The output
+ * and patch artifacts beside the transcript are checked each time.
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
 ): Promise<PersistedAgentMetadata> {
-	// Settle immediately instead of leaving a rejecting promise pending while
-	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
-	// surface as an unhandled rejection if the stream errors first or takes
-	// long. ENOENT stays the tolerated optional-file race (a transcript listed
-	// by readdir can vanish before its metadata is read); the fault is captured
-	// and rethrown only after the stream has settled, so the roster latch drops
-	// and the next call retries.
-	const stat: Promise<{ file?: fs.Stats; error?: unknown }> = fs.promises.stat(sessionFile).then(
-		file => ({ file }),
-		error => (isFilesystemError(error) ? { error } : { file: undefined }),
-	);
 	const artifactBase = sessionFile.slice(0, -".jsonl".length);
 	const outputPath = `${artifactBase}.md`;
 	const patchPath = `${artifactBase}.patch`;
 	const artifactFiles = Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
+	// ENOENT stays the tolerated optional-file race (a transcript listed by
+	// readdir can vanish before its metadata is read) and degrades to an
+	// incomplete record; a transient fault (EACCES/EMFILE/EIO) surfaces once the
+	// artifact checks settle, so the roster latch drops and the next call retries.
+	let file: fs.Stats | undefined;
+	let statError: unknown;
+	try {
+		file = await fs.promises.stat(sessionFile);
+	} catch (error) {
+		if (isFilesystemError(error)) statError = error;
+	}
+	const stamp = file ? `${file.size}:${file.mtimeMs}` : undefined;
+	const cache = subagentHistoryCache();
+	let prefix = stamp === undefined ? undefined : cache?.getPrefix(sessionFile, stamp);
+	if (!prefix && statError === undefined) {
+		prefix = await readTranscriptPrefix(sessionFile).catch(async error => {
+			await artifactFiles.catch(() => undefined);
+			throw error;
+		});
+		if (stamp !== undefined) cache?.putPrefix(sessionFile, stamp, prefix);
+	}
+	const [hasOutput, hasPatch] = await artifactFiles;
+	if (statError !== undefined) throw statError;
+	return {
+		activity: prefix?.activity,
+		createdAt: prefix?.createdAt ?? file?.birthtimeMs,
+		lastActivity: file?.mtimeMs,
+		incomplete: prefix?.incomplete ?? true,
+		history: {
+			...prefix?.history,
+			...(hasOutput ? { outputPath } : {}),
+			...(hasPatch ? { patchPath } : {}),
+			...(nestedPatchPaths.length > 0 ? { nestedPatchPaths: [...nestedPatchPaths] } : {}),
+		},
+	};
+}
+
+/**
+ * A transcript's opening records, up to its `session_init`: a subagent writes it
+ * before its conversation, so this never walks a multi-megabyte historical
+ * transcript just to populate one roster row.
+ */
+async function readTranscriptPrefix(sessionFile: string): Promise<TranscriptPrefix> {
 	let createdAt: number | undefined;
 	let activity: string | undefined;
-	let history: AgentHistorySummary = {};
+	let history: TranscriptPrefix["history"] = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
 	try {
@@ -410,23 +452,7 @@ async function readPersistedAgentMetadata(
 		// prefix still yields what it can.
 		if (isFilesystemError(error)) throw error;
 	}
-	const [statResult, [hasOutput, hasPatch]] = await Promise.all([stat, artifactFiles]);
-	// A transient stat fault surfaces now that both reads have settled; ENOENT
-	// already degraded to an undefined file above.
-	if (statResult.error !== undefined) throw statResult.error;
-	const file = statResult.file;
-	return {
-		activity,
-		createdAt: createdAt ?? file?.birthtimeMs,
-		lastActivity: file?.mtimeMs,
-		incomplete: !hasSessionInit && !hasConversation,
-		history: {
-			...history,
-			...(hasOutput ? { outputPath } : {}),
-			...(hasPatch ? { patchPath } : {}),
-			...(nestedPatchPaths.length > 0 ? { nestedPatchPaths: [...nestedPatchPaths] } : {}),
-		},
-	};
+	return { activity, createdAt, incomplete: !hasSessionInit && !hasConversation, history };
 }
 
 async function readPersistedVibeChildIds(sessionFile: string, shouldContinue: () => boolean): Promise<Set<string>> {
