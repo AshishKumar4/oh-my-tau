@@ -111,6 +111,19 @@ function resolveTrustWeights(): TrustWeights {
  * call via {@link RecallOptions.contentPreviewChars}.
  */
 export const RECALL_CONTENT_PREVIEW_CHARS = 500;
+/**
+ * The most of one row recall reads to score its words and center its preview. Retention keeps whole transcripts
+ * in one row (tens of megabytes); reading all of one on every recall froze the host for seconds. A longer row is
+ * scored on its start and its end: a transcript's opening ask and its latest work.
+ */
+const RECALL_ANALYZED_CHARS = 256_000;
+
+/** The text recall scores for `text`: all of it, or its start and end within {@link RECALL_ANALYZED_CHARS}. */
+function analyzedText(text: string): string {
+	if (text.length <= RECALL_ANALYZED_CHARS) return text;
+	const half = RECALL_ANALYZED_CHARS / 2;
+	return `${text.slice(0, half)}\n${text.slice(text.length - half)}`;
+}
 
 /**
  * Clip `content` to at most `limit` characters, marking each cut end with `…` so
@@ -140,7 +153,7 @@ function clipToQueryGroups(
 	if (limit <= 0 || fullLength <= limit) {
 		return { content, truncated: false, fullLength };
 	}
-	const start = queryWindowStart(content, limit - 2, queryGroups);
+	const start = queryWindowStart(content.slice(0, RECALL_ANALYZED_CHARS), limit - 2, queryGroups);
 	if (start === 0) {
 		return { content: `${content.slice(0, Math.max(0, limit - 1))}…`, truncated: true, fullLength };
 	}
@@ -816,10 +829,13 @@ function scoreCandidate(
 	options: RecallOptionsInternal,
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
-	const searchableContent = asString(candidate.row.embed_text) || content;
+	const fullSearchable = asString(candidate.row.embed_text) || content;
+	const searchableContent = analyzedText(fullSearchable);
 	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
 	const minRel = minimumRelevance(queryTokens);
-	if (lexical < minRel && candidate.signals.dense < 0.65) return null;
+	// A row longer than what recall reads may hold the query in its middle; full-text search matched it anyway.
+	const matchedUnread = fullSearchable.length > searchableContent.length && candidate.signals.fts > 0;
+	if (lexical < minRel && candidate.signals.dense < 0.65 && !matchedUnread) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
 	const importance = asNumber(candidate.row.importance, 0.5);
 	const decay =

@@ -156,6 +156,21 @@ describe("recall precision regressions", () => {
 		expect(context).not.toContain("## Recent Signals");
 	});
 
+	it("recalls a transcript-sized row by its latest work without reading it whole", async () => {
+		using beam = makeBeam();
+		seedPrecisionFixture(beam);
+		const filler = "routine shard rebalance log line without the answer\n".repeat(800_000);
+		beam.remember(`${filler}The zebrafish cluster runs on node kestrel-nine.\n`, {
+			source: "imported_fixture",
+			importance: 0.6,
+			scope: "global",
+		});
+		const started = performance.now();
+		const results = await beam.recall("zebrafish cluster kestrel node", 5, { queryTime: "2026-05-30T12:00:00.000Z" });
+		expect(performance.now() - started).toBeLessThan(1_500);
+		expect(results.some(result => (result.full_length ?? 0) > 40_000_000)).toBe(true);
+	});
+
 	it("does not recall flat facts through storage-only fact/entity fields", () => {
 		using beam = makeBeam();
 		storeFactStrings(beam, ["redis cluster runs on port 6379"], 0, "repro-source");
