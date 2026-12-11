@@ -12,6 +12,10 @@ export interface LedgerEntry {
 	digest: string;
 	/** Set for tool results: omp may prune them later while agy keeps the original. */
 	toolCallId: string | undefined;
+	/** Which message this is, whatever OMP later does to its content. */
+	identity: string;
+	/** Fingerprints of the last message's content blocks, naming what a later rewrite of it changed. */
+	blocks?: readonly string[];
 }
 
 /** The leading transcript represented by the live conversation, one entry per message. */
@@ -37,25 +41,24 @@ export type TurnPlan =
 	  };
 
 /**
- * Continue the live conversation when the transcript still holds, at the same position, the last message that
- * conversation holds, and everything after it is new input or what agy already has. Messages before it may differ
- * from what agy received (OMP prunes, shakes or rewrites them for the model): agy keeps its own copy, so they do
- * not matter. A rollback, an edited last reply or another model's reply after it starts over instead.
+ * Continue the live conversation when the transcript still holds the last message that conversation holds, and
+ * everything after it is new input or what agy already has. agy keeps its own copy of everything it received, so
+ * OMP may rewrite any of it for the model (prune, shake, redact) or add and drop messages before it: only that the
+ * message is still there matters. A rollback past it, or another model's reply after it, starts over instead.
  */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	const fresh = (reason: string): TurnPlan => ({ kind: "fresh", replay: [...messages], reason });
 	if (!ledger) return fresh("no live conversation");
-	if (messages.length <= ledger.entries.length) return fresh("the transcript ends before what agy holds");
-	const anchor = ledger.entries.length - 1;
-	if (anchor >= 0 && !holds(ledger.entries[anchor]!, messages[anchor]!)) {
-		return fresh(`the last message agy holds changed (message ${anchor}, ${messages[anchor]!.role})`);
-	}
+	const last = ledger.entries.at(-1);
+	const anchor = last ? anchorIndex(messages, last) : -1;
+	if (last && anchor < 0) return fresh("the transcript no longer holds the last message agy holds");
+	if (anchor === messages.length - 1) return fresh("nothing follows what agy holds");
 	// agy keeps its own record of a turn an abort or failure cut off, of the tools it ran itself, and of the input
 	// it took mid-step.
 	const native = new Set(ledger.nativeToolCallIds);
 	const steered = new Map<string, number>();
 	for (const digest of ledger.steered ?? []) steered.set(digest, (steered.get(digest) ?? 0) + 1);
-	const tail = messages.slice(ledger.entries.length).filter(message => {
+	const tail = messages.slice(anchor + 1).filter(message => {
 		if (isCutOffReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
 			return false;
 		if (!isInputMessage(message) || steered.size === 0) return true;
@@ -83,16 +86,90 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "resume", toolResult, input: input.filter(isInputMessage) };
 }
 
+/** How the transcript up to the last message agy holds drifted from what agy received; see {@link ledgerDrift}. */
+export interface LedgerDrift {
+	/** Earlier messages that no longer read as agy received them. Counted only while none moved. */
+	rewritten: number;
+	/** Messages OMP added (positive) or dropped (negative) before the last one agy holds. */
+	moved: number;
+	/** What OMP changed in the last message agy holds, block by block. */
+	lastMessage: string[];
+}
+
+/** Changed blocks named in {@link LedgerDrift.lastMessage} before the rest is only counted. */
+const DRIFT_BLOCKS_NAMED = 8;
+
 /**
- * How many messages before the last one agy holds no longer read as agy received them. A resume ignores them; the
- * count only explains a conversation that later behaves unexpectedly.
+ * How the transcript drifted from what agy received, or undefined when it did not. A resume ignores the drift: agy
+ * keeps its own copy. It only explains a conversation that later behaves unexpectedly, and names what OMP rewrote.
  */
-export function ledgerDrift(messages: readonly Message[], ledger: Ledger): number {
-	let drift = 0;
-	for (let index = 0; index < ledger.entries.length - 1 && index < messages.length; index++) {
-		if (!holds(ledger.entries[index]!, messages[index]!)) drift++;
+export function ledgerDrift(messages: readonly Message[], ledger: Ledger): LedgerDrift | undefined {
+	const last = ledger.entries.at(-1);
+	const anchor = last ? anchorIndex(messages, last) : -1;
+	if (!last || anchor < 0) return undefined;
+	const moved = anchor - (ledger.entries.length - 1);
+	let rewritten = 0;
+	if (moved === 0) {
+		for (let index = 0; index < anchor; index++) if (!holds(ledger.entries[index]!, messages[index]!)) rewritten++;
 	}
-	return drift;
+	const message = messages[anchor]!;
+	const lastMessage = holds(last, message) ? [] : blockChanges(last.blocks ?? [], blockFingerprints(message));
+	if (rewritten === 0 && moved === 0 && lastMessage.length === 0) return undefined;
+	return { rewritten, moved, lastMessage };
+}
+
+/**
+ * Where the transcript holds the entry's message, searching from the end, where agy's last message sits. Inputs made
+ * in the same millisecond share an identity, so one that still reads as agy received it wins over a rewritten one.
+ */
+function anchorIndex(messages: readonly Message[], entry: LedgerEntry): number {
+	let identified = -1;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (messageIdentity(message) !== entry.identity) continue;
+		if (holds(entry, message)) return index;
+		if (identified < 0) identified = index;
+	}
+	return identified;
+}
+
+/** Which message this is: its role and creation time, and the call a tool result answers. */
+function messageIdentity(message: Message): string {
+	return message.role === "toolResult"
+		? `toolResult:${message.timestamp}:${message.toolCallId}`
+		: `${message.role}:${message.timestamp}`;
+}
+
+/** One fingerprint per model-visible content block: its kind, its call id, and a hash of the rest. */
+function blockFingerprints(message: Message): string[] {
+	return modelContent(message).map(block => {
+		const hash = createHash("sha256").update(stableStringifyJson(block)).digest("hex").slice(0, 12);
+		const id = block.type === "toolCall" ? block.id : "";
+		return `${block.type}|${id}|${hash}`;
+	});
+}
+
+function blockChanges(before: readonly string[], after: readonly string[]): string[] {
+	const changes: string[] = [];
+	const label = (fingerprint: string, index: number) => {
+		const [kind, id] = fingerprint.split("|");
+		return id ? `${kind} ${id}` : `${kind} #${index}`;
+	};
+	let unnamed = 0;
+	for (let index = 0; index < Math.max(before.length, after.length); index++) {
+		const was = before[index];
+		const now = after[index];
+		if (was === now) continue;
+		if (changes.length === DRIFT_BLOCKS_NAMED) {
+			unnamed++;
+			continue;
+		}
+		if (now === undefined) {
+			if (was !== undefined) changes.push(`removed ${label(was, index)}`);
+		} else changes.push(`${was === undefined ? "added" : "changed"} ${label(now, index)}`);
+	}
+	if (unnamed > 0) changes.push(`${unnamed} more blocks changed`);
+	return changes;
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
@@ -107,9 +184,11 @@ export function transcriptDigest(messages: readonly Message[]): string {
 
 /** Record `messages` as the transcript the live conversation now holds. */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map(message => ({
+	return messages.map((message, index) => ({
 		digest: transcriptDigest([message]),
 		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
+		identity: messageIdentity(message),
+		blocks: index === messages.length - 1 ? blockFingerprints(message) : undefined,
 	}));
 }
 
@@ -428,25 +507,34 @@ function contentBlocks(content: string | readonly (TextContent | ImageContent)[]
 	);
 }
 
+/** A content block as the model reads it. */
+type ModelBlock =
+	| { type: "text"; text: string }
+	| { type: "image"; data: string; mimeType: string }
+	| { type: "thinking"; thinking: string }
+	| { type: "toolCall"; id: string; name: string; arguments: unknown };
+
+function modelContent(message: Message): ModelBlock[] {
+	if (typeof message.content === "string") return [{ type: "text", text: message.content }];
+	return message.content.flatMap((part): ModelBlock[] => {
+		switch (part.type) {
+			case "text":
+				return [{ type: part.type, text: part.text }];
+			case "image":
+				return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
+			case "thinking":
+				return [{ type: part.type, thinking: part.thinking }];
+			case "toolCall":
+				return [{ type: part.type, id: part.id, name: part.name, arguments: part.arguments }];
+			// Opaque blocks from other providers are not sent to agy.
+			default:
+				return [];
+		}
+	});
+}
+
 function messageContent(message: Message): unknown {
-	const content =
-		typeof message.content === "string"
-			? [{ type: "text", text: message.content }]
-			: message.content.flatMap((part): unknown[] => {
-					switch (part.type) {
-						case "text":
-							return [{ type: part.type, text: part.text }];
-						case "image":
-							return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
-						case "thinking":
-							return [{ type: part.type, thinking: part.thinking }];
-						case "toolCall":
-							return [{ type: part.type, id: part.id, name: part.name, arguments: part.arguments }];
-						// Opaque blocks from other providers are not sent to agy.
-						default:
-							return [];
-					}
-				});
+	const content = modelContent(message);
 	return message.role === "toolResult"
 		? {
 				role: message.role,

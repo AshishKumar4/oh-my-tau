@@ -375,7 +375,11 @@ export class AgyHost implements ProviderSessionState {
 			}
 			if (plan.kind === "resume" && this.#ledger) {
 				const drift = ledgerDrift(context.messages, this.#ledger);
-				if (drift > 0) logger.debug("Antigravity CLI continues past earlier messages OMP rewrote", { drift });
+				// agy keeps what it received; a rewrite of its last message is rare enough to name.
+				if (drift) {
+					const report = drift.lastMessage.length > 0 ? logger.warn : logger.debug;
+					report("Antigravity CLI continues past messages OMP rewrote", { ...drift });
+				}
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (processMoves) {

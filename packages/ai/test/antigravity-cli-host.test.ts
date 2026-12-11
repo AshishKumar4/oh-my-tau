@@ -932,23 +932,36 @@ describe("AgyHost stateful steps", () => {
 		expect((await state.output).isError).toBe(true);
 	});
 
-	it("cancels and reseeds an edited assistant prefix instead of silently reusing history", async () => {
+	it("keeps the conversation when OMP rewrites agy's last reply, and reseeds when another reply replaced it", async () => {
 		const state = await parked();
-		const edited = {
-			...state.first.writer.output,
-			content: state.first.writer.output.content.map(block =>
-				block.type === "text" ? { ...block, text: "Edited text" } : block,
-			),
+		const reply = state.first.writer.output;
+		const rewritten: AssistantMessage = {
+			...reply,
+			content: reply.content.map(block => (block.type === "text" ? { ...block, text: "Rewritten text" } : block)),
 		};
-		const next = step(state.host, [state.messages[0]!, edited, result(edited)]);
-		await state.fake.cancellations.next();
-		const prompt = await state.fake.prompts.next();
-		expect((await state.output).isError).toBe(true);
-		expect(state.fake.created).toHaveLength(2);
-		expect(textOf(prompt.request.prompt)).toContain("Edited text");
-		state.fake.text("Edited history received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
+		// agy keeps the reply it wrote; the parked call gets its result in the same turn.
+		const next = step(state.host, [user("read a.txt"), rewritten, result(rewritten)]);
+		expect(await state.output).toEqual({ content: [{ type: "text", text: "actual file body" }], isError: false });
+		state.fake.text("Done.");
+		state.prompt.response.resolve({ stopReason: "end_turn" });
 		await next.done;
+		expect(state.fake.created).toHaveLength(1);
+		expect(state.fake.promptHistory).toHaveLength(1);
+
+		// A branch switch puts a different reply where agy's was: agy lacks it, so it starts over.
+		const other: AssistantMessage = {
+			...reply,
+			content: [{ type: "text", text: "Another branch" }],
+			stopReason: "stop",
+			timestamp: reply.timestamp + 1,
+		};
+		const branch = step(state.host, [user("read a.txt"), other, user("go on")]);
+		const prompt = await state.fake.prompts.next();
+		expect(state.fake.created).toHaveLength(2);
+		expect(textOf(prompt.request.prompt)).toContain("Another branch");
+		state.fake.text("Branch received.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await branch.done;
 	});
 
 	it("restarts on tool-set changes and carries the actual result and historical images into the reseed", async () => {
