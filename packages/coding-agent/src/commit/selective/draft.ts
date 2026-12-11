@@ -39,7 +39,7 @@ import {
 	toLines,
 	UNRECORDED,
 } from "./attribution";
-import type { ChangeJournal, ChangeRecord } from "./journal";
+import type { ChangeJournal, ChangeRecord, JournaledPath } from "./journal";
 import { formatTextPatch } from "./patch";
 
 /** Files above this size are selected whole, without line attribution. */
@@ -230,7 +230,7 @@ function subtree(roots: Iterable<string>, children: Map<string, string[]>): Set<
  * Agent ids a scope spec covers.
  * @throws on an agent id that neither the journal nor the caller knows.
  */
-function resolveScope(spec: ScopeSpec, caller: string, parents: Map<string, string | undefined>): Set<string> {
+function resolveScope(spec: ScopeSpec, caller: string, parents: ReadonlyMap<string, string | undefined>): Set<string> {
 	const children = new Map<string, string[]>();
 	for (const [id, parent] of parents) {
 		if (parent === undefined) continue;
@@ -288,34 +288,31 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const [headSha, branch] = await Promise.all([repo.headSha(source.signal), repo.currentBranch(source.signal)]);
 	const head = headSha ?? null;
 
-	const records = source.journal ? await source.journal.read() : [];
-	const parents = new Map<string, string | undefined>();
-	for (const record of records) {
-		if (!parents.has(record.agent) || record.parent !== undefined) parents.set(record.agent, record.parent);
-	}
+	const journal = source.journal ? await source.journal.index() : undefined;
+	const parents: ReadonlyMap<string, string | undefined> = journal?.parents ?? new Map();
 	const scope = resolveScope(source.agents, source.caller, parents);
 	const realRoot = await fs.realpath(root).catch(() => root);
 	// Journaled paths keep the spelling the agent used, which may run through a symlinked
 	// directory (`~/.agent` → `~/.dotfiles/agent`). Resolve the directory, not the file: the
 	// file may be a symlink itself or already deleted.
 	const realDirs = new Map<string, string>();
-	const byPath = new Map<string, ChangeRecord[]>();
-	for (const record of records) {
-		let rel = path.relative(root, record.path);
+	const byPath = new Map<string, JournaledPath[]>();
+	for (const [journaledPath, journaled] of journal?.paths ?? []) {
+		let rel = path.relative(root, journaledPath);
 		if (rel.startsWith("..") || path.isAbsolute(rel)) {
-			const dir = path.dirname(record.path);
+			const dir = path.dirname(journaledPath);
 			let realDir = realDirs.get(dir);
 			if (realDir === undefined) {
 				realDir = await fs.realpath(dir).catch(() => dir);
 				realDirs.set(dir, realDir);
 			}
-			rel = path.relative(realRoot, path.join(realDir, path.basename(record.path)));
+			rel = path.relative(realRoot, path.join(realDir, path.basename(journaledPath)));
 		}
 		if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
 		rel = rel.split(path.sep).join("/");
 		const list = byPath.get(rel);
-		if (list) list.push(record);
-		else byPath.set(rel, [record]);
+		if (list) list.push(journaled);
+		else byPath.set(rel, [journaled]);
 	}
 
 	const [statusText, staged] = await Promise.all([
@@ -332,13 +329,13 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const recent = head && byPath.size > 0 ? await recentCommits(repo, head, byPath, source.signal) : [];
 	const files: FileChange[] = [];
 	const skipped: string[] = [];
-	const load = (entry: { path: string }) =>
+	const load = async (entry: { path: string }) =>
 		loadFile(
 			repo,
 			root,
 			{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
 			entry.path,
-			byPath.get(entry.path) ?? [],
+			source.journal ? await source.journal.records(byPath.get(entry.path)?.flatMap(j => j.spans) ?? []) : [],
 			source.journal,
 			source.signal,
 		);
@@ -435,11 +432,11 @@ interface RecentCommit {
 async function recentCommits(
 	repo: VcsGitRepo,
 	head: string,
-	byPath: ReadonlyMap<string, readonly ChangeRecord[]>,
+	byPath: ReadonlyMap<string, readonly JournaledPath[]>,
 	signal: AbortSignal | undefined,
 ): Promise<RecentCommit[]> {
 	let since = Number.POSITIVE_INFINITY;
-	for (const list of byPath.values()) since = Math.min(since, list[0].at);
+	for (const list of byPath.values()) for (const journaled of list) since = Math.min(since, journaled.firstAt);
 	const commits: RecentCommit[] = [];
 	for (let rev: string | undefined = head; rev !== undefined && commits.length < RECENT_COMMIT_LIMIT;) {
 		const details = await repo.commitDetails(rev, signal);

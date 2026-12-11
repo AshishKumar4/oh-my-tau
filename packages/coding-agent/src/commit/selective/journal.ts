@@ -14,7 +14,9 @@
  * line changes against the content the previous record left ({@link ChangeRecord.gap},
  * {@link ChangeRecord.edit}); {@link ChangeJournal.snapshots} replays that chain.
  *
- * `draft.ts` reads the journal to preselect an agent's own lines when committing.
+ * `draft.ts` reads the journal to preselect an agent's own lines when committing: through
+ * {@link ChangeJournal.index}, which reads only what was appended since its last call, and the
+ * records of the files a draft holds.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -85,6 +87,39 @@ export interface ChangeInput extends JournalAgent {
 	before: string | null;
 	after: string | null;
 }
+
+/** Where one record's line sits in the journal file. */
+export interface RecordSpan {
+	offset: number;
+	length: number;
+}
+
+/** One journaled path: when it was first written, and where its records sit, oldest first. */
+export interface JournaledPath {
+	firstAt: number;
+	spans: readonly RecordSpan[];
+}
+
+/** What the journal holds, without its records: see {@link ChangeJournal.index}. */
+export interface JournalIndex {
+	/** Each agent's parent, as its records name it. */
+	parents: ReadonlyMap<string, string | undefined>;
+	/** Every journaled path, as written. */
+	paths: ReadonlyMap<string, JournaledPath>;
+}
+
+/** A {@link JournalIndex} as built, and how far into which version of the file it has read. */
+interface FileIndex {
+	parents: Map<string, string | undefined>;
+	paths: Map<string, { firstAt: number; spans: RecordSpan[] }>;
+	dev: number;
+	ino: number;
+	/** Bytes read: always the end of a complete line. */
+	read: number;
+}
+
+/** Bytes of journal read per slice while indexing; the event loop runs between slices. */
+const INDEX_SLICE_BYTES = 4 * 1024 * 1024;
 
 /** One recorded write with the content around it, as replayed by {@link ChangeJournal.snapshots}. */
 export interface RecordedWrite {
@@ -166,6 +201,36 @@ function applyDelta(lines: readonly string[], delta: LineDelta): readonly string
 	return parts.flat();
 }
 
+/** A journal line's record; undefined for a torn line (a crash mid-append) or an older version's commit record. */
+function parseRecord(line: string): ChangeRecord | undefined {
+	try {
+		const record: ChangeRecord = JSON.parse(line);
+		return record.type === "change" ? record : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Add the complete lines in `bytes`, which start `start` bytes into the file, to `index`. */
+function indexLines(index: FileIndex, bytes: Buffer, start: number): void {
+	let offset = 0;
+	while (offset < bytes.length) {
+		const newline = bytes.indexOf(0x0a, offset);
+		const end = newline < 0 ? bytes.length : newline;
+		const record = end > offset ? parseRecord(bytes.toString("utf8", offset, end)) : undefined;
+		if (record) {
+			if (!index.parents.has(record.agent) || record.parent !== undefined) {
+				index.parents.set(record.agent, record.parent);
+			}
+			const span = { offset: start + offset, length: end - offset };
+			const journaled = index.paths.get(record.path);
+			if (journaled) journaled.spans.push(span);
+			else index.paths.set(record.path, { firstAt: record.at, spans: [span] });
+		}
+		offset = end + 1;
+	}
+}
+
 const journals = new Map<string, ChangeJournal>();
 
 /** Journal for one artifacts directory, shared by every session writing to it. */
@@ -180,9 +245,16 @@ export class ChangeJournal {
 	 */
 	#tips = new Map<string, string | null>();
 	#tipChars = 0;
+	#index: FileIndex | undefined;
+	/** The read extending {@link #index}; concurrent callers share it. */
+	#indexing: Promise<JournalIndex> | undefined;
 
 	constructor(dir: string) {
 		this.dir = dir;
+	}
+
+	get #file(): string {
+		return path.join(this.dir, CHANGE_JOURNAL_FILE);
 	}
 
 	/** The process-wide journal for `artifactsDir`. */
@@ -240,26 +312,72 @@ export class ChangeJournal {
 
 	/** Every record, oldest first. Waits for queued appends. */
 	async read(): Promise<ChangeRecord[]> {
-		await this.flush();
-		let text: string;
+		const { paths } = await this.index();
+		return this.records([...paths.values()].flatMap(journaled => journaled.spans));
+	}
+
+	/**
+	 * Which paths the journal holds and where their records sit, and each agent's parent. Waits for
+	 * queued appends. The file only grows, so each call reads just the lines added since the last one,
+	 * whichever process appended them; a replaced or truncated file is read again from its start.
+	 */
+	index(): Promise<JournalIndex> {
+		this.#indexing ??= this.flush()
+			.then(() => this.#extendIndex())
+			.finally(() => {
+				this.#indexing = undefined;
+			});
+		return this.#indexing;
+	}
+
+	/** The records at `spans`, in file order. */
+	async records(spans: readonly RecordSpan[]): Promise<ChangeRecord[]> {
+		if (spans.length === 0) return [];
+		const handle = await fs.open(this.#file, "r");
 		try {
-			text = await Bun.file(path.join(this.dir, CHANGE_JOURNAL_FILE)).text();
-		} catch (error) {
-			if (isEnoent(error)) return [];
-			throw error;
-		}
-		const records: ChangeRecord[] = [];
-		for (const line of text.split("\n")) {
-			if (!line) continue;
-			try {
-				const record = JSON.parse(line) as ChangeRecord;
-				// Journals of older versions also hold commit records.
-				if (record.type === "change") records.push(record);
-			} catch {
-				// A torn final line from a crash mid-append; earlier records stay valid.
+			const records: ChangeRecord[] = [];
+			for (const span of [...spans].sort((a, b) => a.offset - b.offset)) {
+				const bytes = Buffer.allocUnsafe(span.length);
+				await handle.read(bytes, 0, span.length, span.offset);
+				const record = parseRecord(bytes.toString("utf8"));
+				if (record) records.push(record);
 			}
+			return records;
+		} finally {
+			await handle.close();
 		}
-		return records;
+	}
+
+	async #extendIndex(): Promise<JournalIndex> {
+		let handle: fs.FileHandle;
+		try {
+			handle = await fs.open(this.#file, "r");
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			this.#index = undefined;
+			return { parents: new Map(), paths: new Map() };
+		}
+		try {
+			const stat = await handle.stat();
+			let index = this.#index;
+			if (!index || index.dev !== stat.dev || index.ino !== stat.ino || stat.size < index.read) {
+				index = this.#index = { parents: new Map(), paths: new Map(), dev: stat.dev, ino: stat.ino, read: 0 };
+			}
+			const buffer = Buffer.allocUnsafe(Math.min(INDEX_SLICE_BYTES, Math.max(stat.size - index.read, 1)));
+			while (index.read < stat.size) {
+				const length = Math.min(buffer.length, stat.size - index.read);
+				const { bytesRead } = await handle.read(buffer, 0, length, index.read);
+				const end = buffer.subarray(0, bytesRead).lastIndexOf(0x0a) + 1;
+				// A line still being appended: it is read once it ends. Lines are far shorter than a slice.
+				if (end === 0) break;
+				indexLines(index, buffer.subarray(0, end), index.read);
+				index.read += end;
+				await Bun.sleep(0);
+			}
+			return index;
+		} finally {
+			await handle.close();
+		}
 	}
 
 	/**
