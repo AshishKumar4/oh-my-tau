@@ -312,24 +312,21 @@ export function findOpenRouterRouteVariant(selector: string, models: Model<Api>[
 }
 
 /**
- * The first model in `models` whose `provider/id` is `selector`. Callers pass the same catalog
- * arrays many times (thousands of models, once per grant pattern on every spawn), so each array is
- * indexed once; registries publish new arrays rather than mutating published ones.
+ * The first model in `models` whose `provider/id` is `selector`. Callers scan whole catalogs (thousands of
+ * models, several times per resolve and once per grant pattern on every spawn), so the match is checked in
+ * place rather than by building each model's `provider/id` string.
  */
 export function findExactModel(models: readonly Model<Api>[], selector: string): Model<Api> | undefined {
-	let index = exactModelIndexes.get(models);
-	if (!index) {
-		index = new Map();
-		for (const model of models) {
-			const key = `${model.provider}/${model.id}`;
-			if (!index.has(key)) index.set(key, model);
-		}
-		exactModelIndexes.set(models, index);
-	}
-	return index.get(selector);
+	return models.find(
+		({ provider, id }) =>
+			provider.length + 1 + id.length === selector.length &&
+			selector.charCodeAt(provider.length) === SLASH &&
+			selector.startsWith(provider) &&
+			selector.endsWith(id),
+	);
 }
 
-const exactModelIndexes = new WeakMap<readonly Model<Api>[], Map<string, Model<Api>>>();
+const SLASH = "/".charCodeAt(0);
 
 const AMAZON_BEDROCK_PROVIDER = "amazon-bedrock";
 const BEDROCK_INFERENCE_PROFILE_ARN =
