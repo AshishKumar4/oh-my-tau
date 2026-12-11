@@ -193,10 +193,14 @@ function deriveCodex(body: unknown, headers: Headers): Derivation | undefined {
 		} else if (role === "user") ambient.push(...textParts(item));
 	}
 	const fallback = codexFallback(body);
+	// Codex 0.177 serves each model family its own base prompt (GPT-6.3 Astra's differs from
+	// GPT-6.2 Sol's), so a recording is kept per model, as Claude Code's are.
+	const model = stringField(body, "model");
 	return {
 		profile: "codex",
 		clientVersion: identity.clientVersion,
 		entrypoint: identity.entrypoint,
+		...(model !== undefined && { model }),
 		instructions,
 		...toolSurface(declared),
 		ambient,

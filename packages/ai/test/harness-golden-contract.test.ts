@@ -13,7 +13,7 @@ import { CODEX_BASE_URL, CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createCodexModel, withOfficialAnthropicEndpoint } from "./helpers";
 import claudeCodeGoldenJson from "./fixtures/harness/claude-code-2.1.284.golden.json" with { type: "json" };
-import codexGoldenJson from "./fixtures/harness/codex-0.169.0.golden.json" with { type: "json" };
+import codexGoldenJson from "./fixtures/harness/codex-0.177.1.golden.json" with { type: "json" };
 import {
 	anthropicDeclarations,
 	anthropicFraming,

@@ -78,7 +78,7 @@ class "openai" {
 	// nobody has captured. Widen one id at a time as each is verified against a
 	// real client request.
 	on-api "openai-codex-responses" {
-		models "gpt-6-astra" "gpt-6.1-sol" "gpt-6-sol" "gpt-6-luna" "gpt-5.6-sol" {
+		models "gpt-6.3-astra" "gpt-6-astra" "gpt-6.1-sol" "gpt-6-sol" "gpt-6-luna" "gpt-5.6-sol" {
 			harness-profile "codex"
 		}
 	}

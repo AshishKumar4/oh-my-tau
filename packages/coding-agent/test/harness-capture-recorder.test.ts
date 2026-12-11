@@ -386,7 +386,7 @@ describe("harness capture recorder", () => {
 
 		await post(gateway, "/v1/responses", codexBody({ fallbackMetadata: false }), CODEX_HEADERS);
 
-		const file = `${CODEX_VERSION}-${CODEX_ENTRYPOINT}.json`;
+		const file = `${CODEX_VERSION}-${CODEX_ENTRYPOINT}-gpt-5.6-sol.json`;
 		expect(await profileFiles("codex")).toEqual([file]);
 		const capture = await readCapture("codex", file);
 		expect(isRecord(capture) ? capture.tools : undefined).toEqual(["exec", "wait", "now"]);
@@ -403,7 +403,7 @@ describe("harness capture recorder", () => {
 	it("records only Codex's base prompt, never the recording machine's own developer blocks", async () => {
 		await recordTurn("/v1/responses", codexBody({ fallbackMetadata: false }), CODEX_HEADERS);
 
-		const capture = await readCapture("codex", `${CODEX_VERSION}-${CODEX_ENTRYPOINT}.json`);
+		const capture = await readCapture("codex", `${CODEX_VERSION}-${CODEX_ENTRYPOINT}-gpt-5.6-sol.json`);
 		expect(isRecord(capture) ? capture.instructions : undefined).toEqual([CODEX_BASE_PROMPT]);
 
 		const served = await servedPrompt("codex");
