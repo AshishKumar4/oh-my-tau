@@ -15,3 +15,5 @@ export const SUBAGENT_WORKER_ARG = "__omp_worker_subagent";
 export const STATS_ACTIVITY_WORKER_ARG = "__omp_worker_stats_activity";
 /** Transcript-index worker selector shared by the CLI dispatcher and `transcript-index-client.ts`. */
 export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
+/** Transcript-render worker selector shared by the CLI dispatcher and `transcript-render-client.ts`. */
+export const TRANSCRIPT_RENDER_WORKER_ARG = "__omp_worker_transcript_render";

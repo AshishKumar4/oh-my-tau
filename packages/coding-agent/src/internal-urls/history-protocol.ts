@@ -46,7 +46,7 @@ import {
 	type HookMessage,
 	type PythonExecutionMessage,
 } from "../session/messages";
-import { loadSessionMessagesReadOnly } from "../session/session-loader";
+import { renderTranscriptFile } from "../session/transcript-render-client";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import { artifactsDirsFromRegistry, sessionFilesFromDisk } from "./registry-helpers";
@@ -548,14 +548,23 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Unknown agent: ${agentId}\nKnown agents: ${knownStr}\nList all with history://`);
 		}
 
+		const title = `# ${ref.id} (${ref.status})`;
+		if (!ref.session && ref.sessionFile) {
+			const content = await renderTranscriptFile(ref.sessionFile, historyViewOptions(url, title));
+			return {
+				url: url.href,
+				content,
+				contentType: "text/markdown",
+				size: Buffer.byteLength(content, "utf-8"),
+				sourcePath: ref.sessionFile,
+				notes: [`Source: session file (read-only, ${ref.status})`],
+			};
+		}
 		const notes: string[] = [];
 		let messages: readonly AgentMessage[];
 		if (ref.session) {
 			messages = ref.session.messages;
 			notes.push("Source: live session");
-		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile);
-			notes.push(`Source: session file (read-only, ${ref.status})`);
 		} else {
 			// No live session and no retained sessionFile — try the disk scan before
 			// giving up, in case the transcript lingers under an artifacts dir.
@@ -582,7 +591,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = renderTranscriptMessages(messages, historyViewOptions(url, `# ${ref.id} (${ref.status})`)).text;
+		const content = renderTranscriptMessages(messages, historyViewOptions(url, title)).text;
 		return {
 			url: url.href,
 			content,
@@ -607,8 +616,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findOnDisk(agentId, preferredArtifactDir);
 		if (!match) return undefined;
-		const messages = await loadSessionMessagesReadOnly(match.file);
-		const content = renderTranscriptMessages(messages, historyViewOptions(url, `# ${match.id} (on disk)`)).text;
+		const content = await renderTranscriptFile(match.file, historyViewOptions(url, `# ${match.id} (on disk)`));
 		return {
 			url: "",
 			content,
