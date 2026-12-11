@@ -161,12 +161,13 @@ provider "openai-codex" {
 			cache-write 0
 		}
 	}
-	// GPT-6.2 Astra lists at $8/$40 with $0.40 cached input; GPT-6.2 Sol keeps
-	// GPT-6.1 Sol's $2/$10 with $0.10 cached input (OpenAI API docs, 2026-11-17,
-	// https://developers.openai.com/api/docs/models/gpt-6.2-astra).
-	// Both document 922K max input (1.05M total); the curated maximum applies
+	// GPT-6.2 and GPT-6.3 Astra list at $8/$40 with $0.40 cached input; GPT-6.2
+	// Sol keeps GPT-6.1 Sol's $2/$10 with $0.10 cached input (OpenAI API docs,
+	// https://developers.openai.com/api/docs/models/gpt-6.2-astra, 2026-11-17, and
+	// https://developers.openai.com/api/docs/models/gpt-6.3-astra, 2026-12-11).
+	// All document 922K max input (1.05M total); the curated maximum applies
 	// only with extended context on, and a higher live maximum still wins.
-	models "gpt-6.2-astra" "gpt-6.2-astra-wm" {
+	models "gpt-6.2-astra" "gpt-6.2-astra-wm" "gpt-6.3-astra" "gpt-6.3-astra-wm" {
 		cost-patch {
 			input 8.0
 			output 40.0
@@ -191,6 +192,14 @@ provider "openai-codex" {
 			flex 0.5
 			priority 2
 			ultrafast 6
+		}
+	}
+	// GPT-6.3 Astra bills Fast at 2x Standard and has no Ultrafast tier
+	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-12-11).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		service-tier-cost {
+			flex 0.5
+			priority 2
 		}
 	}
 	class "openai" {
