@@ -14,6 +14,7 @@ import {
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -585,8 +586,11 @@ describe("history:// protocol", () => {
 		registerRoot(rootB, "running");
 
 		const tool = new ReadTool(makeToolSession(dir, rootA));
-		const result = await tool.execute("history-index-a", { path: "history://" });
-		const output = readText(result);
-		expect(output).toMatch(/\| Scanner \| parked \|/);
+		// The listing does not wait for the root's roster to restore: a transcript it has not reached lists from disk.
+		const first = readText(await tool.execute("history-index-a", { path: "history://" }));
+		expect(first).toMatch(/\| Scanner \| (on disk|parked) \|/);
+		await ensurePersistedRoster(AgentRegistry.global(), rootA);
+		const restored = readText(await tool.execute("history-index-a2", { path: "history://" }));
+		expect(restored).toMatch(/\| Scanner \| parked \|/);
 	});
 });

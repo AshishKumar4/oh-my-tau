@@ -1153,6 +1153,11 @@ export function getComposerCacheDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "composer.db"), "cache");
 }
 
+/** Get the subagent usage-history cache database (~/.omp/agent/cache/subagent-history.db; XDG default: $XDG_CACHE_HOME/omp/cache/subagent-history.db). */
+export function getSubagentHistoryCachePath(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, path.join("cache", "subagent-history.db"), "cache");
+}
+
 /** Get the parsed task-agent cache (~/.omp/agent/cache/task-agents.bin; XDG default: $XDG_CACHE_HOME/omp/cache/task-agents.bin). */
 export function getTaskAgentsCachePath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "task-agents.bin"), "cache");

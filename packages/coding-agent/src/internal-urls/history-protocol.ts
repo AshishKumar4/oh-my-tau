@@ -26,7 +26,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, resolveRootSessionFile, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
@@ -435,15 +435,23 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * roster is refreshed first, and its artifact dir leads every on-disk scan.
 	 * Both the bare index and `history://<id>` lookups read this one source.
 	 */
-	async #roster(context: ResolveContext | undefined): Promise<Omit<RefLookup, "ref">> {
+	/**
+	 * The agents known to the caller's root. A caller resolving a possibly-parked id
+	 * refreshes its root's persisted roster first (`wait`): a same-named parked ref
+	 * restored by another root's scan must not be served (or listed as known) in its
+	 * place. The refresh is latched per root, so a settled roster never re-scans. A
+	 * listing only starts it: a root with thousands of transcripts takes a minute to
+	 * restore, and the transcripts it has not reached yet list from disk meanwhile.
+	 */
+	async #roster(context: ResolveContext | undefined, options = { wait: true }): Promise<Omit<RefLookup, "ref">> {
 		const registry = AgentRegistry.global();
-		// A caller resolving a possibly-parked id refreshes its own root's
-		// persisted roster first: a same-named parked ref restored by another
-		// root's scan must not be served (or listed as known) in its place.
-		// The refresh is latched per root, so a settled roster never re-scans.
-		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(registry, context.sessionFile)
-			: undefined;
+		let rootSessionFile: string | undefined;
+		if (context?.sessionFile) {
+			const refresh = ensurePersistedRoster(registry, context.sessionFile);
+			rootSessionFile = options.wait
+				? await refresh
+				: await resolveRootSessionFile(registry, context.sessionFile).catch(() => undefined);
+		}
 		// On-disk fallbacks scan the caller root's artifact directory first, so a
 		// same-named transcript restored by another root's scan never shadows
 		// this caller's own on-disk transcript.
@@ -459,6 +467,15 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * skipping advisor transcripts.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
+		// A ref already registered from the caller's own tree is the one a refresh would confirm: serve it without
+		// waiting for the refresh.
+		const known = AgentRegistry.global().get(agentId);
+		if (known && known.kind !== "advisor" && known.sessionFile && context?.sessionFile) {
+			const { visible, preferredArtifactDir } = await this.#roster(context, { wait: false });
+			const root = preferredArtifactDir ? `${preferredArtifactDir}.jsonl` : undefined;
+			if (root && sessionFileBelongsToRoot(known.sessionFile, root))
+				return { ref: known, visible, preferredArtifactDir };
+		}
 		const { visible, preferredArtifactDir } = await this.#roster(context);
 		let ref = AgentRegistry.global().get(agentId);
 		if (ref?.kind === "advisor") ref = undefined;
@@ -502,7 +519,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			// `history://?live` lists only agents a message reaches without a
 			// revival: running or idle, no parked refs or on-disk transcripts.
 			const live = url.searchParams.has("live");
-			const { visible: roster, preferredArtifactDir } = await this.#roster(context);
+			const { visible: roster, preferredArtifactDir } = await this.#roster(context, { wait: false });
 			const visible = live ? roster.filter(ref => ref.status === "running" || ref.status === "idle") : roster;
 			const content = await this.#renderIndex(visible, {
 				includeDisk: !live,

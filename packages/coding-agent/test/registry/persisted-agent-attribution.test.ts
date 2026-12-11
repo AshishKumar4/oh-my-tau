@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SubagentHistoryCache } from "@oh-my-pi/pi-coding-agent/registry/history-cache";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -244,5 +245,33 @@ describe("persisted agent model attribution", () => {
 		await registerPersistedSubagents(registry, rootFile);
 		expect(changed).toEqual(["Worker"]);
 		expect(ref.history?.directCost).toBeCloseTo(0.75);
+	});
+
+	it("restores a later process's history from the store, reading only transcripts that changed", async () => {
+		using tempDir = TempDir.createSync("@omp-history-store-");
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const worker = path.join(tempDir.path(), "main", "Worker.jsonl");
+		const historyCache = SubagentHistoryCache.open(path.join(tempDir.path(), "cache", "subagent-history.db"));
+		const restore = async () => {
+			const registry = new AgentRegistry();
+			await registerPersistedSubagents(registry, rootFile, { historyCache });
+			return registry.get("Worker")?.history;
+		};
+		await historyFor(tempDir.path(), "Worker", [assistant("a1", "si", SONNET, "stop", text("done"), 0.5)]);
+		// A whole second, so the stamp survives rewriting the file below.
+		const mtime = 1_765_000_000;
+		await fs.utimes(worker, mtime, mtime);
+		const first = await restore();
+		expect(first?.directCost).toBeCloseTo(0.5);
+
+		// Same size and mtime: the stored history serves, even where the bytes now say otherwise.
+		const original = await Bun.file(worker).text();
+		await Bun.write(worker, original.replace('"total":0.5', '"total":0.9'));
+		await fs.utimes(worker, mtime, mtime);
+		expect(await restore()).toEqual(first);
+
+		// A transcript that grew is read again.
+		await fs.appendFile(worker, `${assistant("a2", "a1", SONNET, "stop", text("more"), 0.25)}\n`);
+		expect((await restore())?.directCost).toBeCloseTo(1.15);
 	});
 });

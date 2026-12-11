@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type AgentRef, type AgentRegistryApi, MAIN_AGENT_ID } from "./agent-registry";
+import type { SubagentHistoryCache } from "./history-cache";
 
 export interface PersistedScanOptions {
 	shouldContinue?: () => boolean;
@@ -14,6 +15,8 @@ export interface PersistedScanOptions {
 	owned?: Map<string, string>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
+	/** Where computed histories persist across processes; this process's store by default. */
+	historyCache?: SubagentHistoryCache;
 }
 
 /**
@@ -75,7 +78,10 @@ function latchOwnershipValid(registry: AgentRegistryApi, owned: Map<string, stri
 	return true;
 }
 
-async function resolveRootSessionFile(registry: AgentRegistryApi, hint?: string | null): Promise<string | undefined> {
+export async function resolveRootSessionFile(
+	registry: AgentRegistryApi,
+	hint?: string | null,
+): Promise<string | undefined> {
 	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
 	const candidate =
 		typeof hint === "string" && hint.endsWith(".jsonl")

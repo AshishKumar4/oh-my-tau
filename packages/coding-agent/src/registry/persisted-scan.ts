@@ -19,6 +19,7 @@ import {
 } from "./agent-registry";
 import { type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
+import { subagentHistoryCache } from "./history-cache";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
@@ -474,6 +475,7 @@ export async function scanPersistedSubagents(
 		options.onCopiedRef,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
+	const historyCache = options.historyCache ?? subagentHistoryCache();
 	let nextTranscript = 0;
 	const workers = Array.from({ length: Math.min(4, transcripts.length) }, async () => {
 		for (;;) {
@@ -485,8 +487,10 @@ export async function scanPersistedSubagents(
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
 			const stamp = await transcriptStamp(transcript.sessionFile);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue);
+			const cached = stamp === undefined ? undefined : historyCache?.get(transcript.sessionFile, stamp);
+			const history = cached ?? (await readPersistedAgentHistory(transcript, shouldContinue));
 			if (!shouldContinue()) return;
+			if (!cached && stamp !== undefined) historyCache?.put(transcript.sessionFile, stamp, history);
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
 			}
