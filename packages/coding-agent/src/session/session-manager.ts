@@ -692,6 +692,8 @@ export class SessionEntryIndex {
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
 	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
 	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
+	/** The deepest fork on `branch` (a branch memo) up to `scanned`; see {@link #deepestFork}. */
+	#forkMemo: { branch: readonly SessionEntry[]; scanned: number; fork: SessionTreePosition["branch"] } | undefined;
 
 	clear(): void {
 		this.#entriesById.clear();
@@ -703,6 +705,7 @@ export class SessionEntryIndex {
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
+		this.#forkMemo = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
@@ -853,18 +856,38 @@ export class SessionEntryIndex {
 		return memo.count;
 	}
 
-	#computeTreePosition(): SessionTreePosition | undefined {
+	/**
+	 * The deepest fork on the active branch. An append to the leaf grows the branch memo in place and
+	 * marks only that branch's own entries as holding a user turn, so a fork found earlier stays the
+	 * deepest unless one of the new entries starts a deeper one: only those are checked.
+	 */
+	#deepestFork(): SessionTreePosition["branch"] {
 		const path = this.branchView();
-		let branch: SessionTreePosition["branch"];
-		for (let index = path.length - 1; index >= 0 && branch === undefined; index--) {
-			const entry = path[index]!;
-			const siblings = this.#children.get(entry.parentId);
-			if (!siblings || siblings.length < 2) continue;
-			const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
-			if (branches.length < 2) continue;
-			branches.sort(entriesByTimestamp);
-			branch = { index: branches.indexOf(entry) + 1, count: branches.length };
+		let memo = this.#forkMemo;
+		if (memo?.branch !== path) memo = this.#forkMemo = { branch: path, scanned: 0, fork: undefined };
+		for (let index = path.length - 1; index >= memo.scanned; index--) {
+			const fork = this.#forkAt(path[index]!);
+			if (fork) {
+				memo.fork = fork;
+				break;
+			}
 		}
+		memo.scanned = path.length;
+		return memo.fork;
+	}
+
+	/** Which of its counted siblings `entry` is, when it has any. */
+	#forkAt(entry: SessionEntry): SessionTreePosition["branch"] {
+		const siblings = this.#children.get(entry.parentId);
+		if (!siblings || siblings.length < 2) return undefined;
+		const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
+		if (branches.length < 2) return undefined;
+		branches.sort(entriesByTimestamp);
+		return { index: branches.indexOf(entry) + 1, count: branches.length };
+	}
+
+	#computeTreePosition(): SessionTreePosition | undefined {
+		const branch = this.#deepestFork();
 
 		let ahead = 0;
 		const seen = new Set<string>();

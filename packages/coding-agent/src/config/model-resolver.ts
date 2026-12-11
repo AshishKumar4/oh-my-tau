@@ -307,9 +307,29 @@ export function findOpenRouterRouteVariant(selector: string, models: Model<Api>[
 	const modelId = selector.slice(prefix.length);
 	const route = getOpenRouterRouteSuffix(modelId);
 	if (!route) return undefined;
-	const base = models.find(model => model.provider === "openrouter" && model.id === route.baseId);
+	const base = findExactModel(models, `openrouter/${route.baseId}`);
 	return base ? cloneModelWithRequestedId(base, modelId) : undefined;
 }
+
+/**
+ * The first model in `models` whose `provider/id` is `selector`. Callers pass the same catalog
+ * arrays many times (thousands of models, once per grant pattern on every spawn), so each array is
+ * indexed once; registries publish new arrays rather than mutating published ones.
+ */
+export function findExactModel(models: readonly Model<Api>[], selector: string): Model<Api> | undefined {
+	let index = exactModelIndexes.get(models);
+	if (!index) {
+		index = new Map();
+		for (const model of models) {
+			const key = `${model.provider}/${model.id}`;
+			if (!index.has(key)) index.set(key, model);
+		}
+		exactModelIndexes.set(models, index);
+	}
+	return index.get(selector);
+}
+
+const exactModelIndexes = new WeakMap<readonly Model<Api>[], Map<string, Model<Api>>>();
 
 const AMAZON_BEDROCK_PROVIDER = "amazon-bedrock";
 const BEDROCK_INFERENCE_PROFILE_ARN =
@@ -1888,8 +1908,7 @@ export function resolveModelOverride(
 	const availableModels = modelRegistry.getAvailable();
 	if (options?.exactOnly) {
 		const find = (selector: string) =>
-			availableModels.find(model => `${model.provider}/${model.id}` === selector) ??
-			findOpenRouterRouteVariant(selector, availableModels);
+			findExactModel(availableModels, selector) ?? findOpenRouterRouteVariant(selector, availableModels);
 		const exact = (selector: string) => {
 			// Some real ids end in a level-shaped segment, so the literal id wins over a suffix split.
 			const literal = find(selector);

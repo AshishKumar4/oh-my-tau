@@ -38,6 +38,9 @@ describe("SessionManager.getTreePosition", () => {
 		// Rewound on it: the deepest fork above stays named alongside the turns ahead.
 		session.branch(turns[1]![1]);
 		expect(session.getTreePosition()).toEqual({ branch: { index: 1, count: 2 }, ahead: 1 });
+		// Asking again there forks deeper, and the new fork is the one named.
+		session.appendMessage(userMsg("prompt 3, asked again"));
+		expect(session.getTreePosition()).toEqual({ branch: { index: 2, count: 2 }, ahead: 0 });
 	});
 
 	it("has none on a single line, nor for branches without a user turn such as a dropped failed reply", () => {
