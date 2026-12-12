@@ -63,6 +63,7 @@ import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/d
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
+import { cloneJsonTree } from "@oh-my-pi/pi-utils";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
@@ -3022,7 +3023,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				) {
 					return undefined;
 				}
-				return structuredClone(produced.snapshot);
+				return cloneJsonTree(produced.snapshot);
 			},
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
@@ -5702,7 +5703,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							resolveForkCredentialId(authStorage, snapshot, dispatchAgentSessionId) ?? undefined;
 						producedForkRequest = {
 							snapshot: {
-								request: structuredClone(snapshot),
+								request: cloneJsonTree(snapshot),
 								messageFingerprints: dispatchFingerprints,
 								...(credentialId !== undefined ? { credentialId } : {}),
 							},

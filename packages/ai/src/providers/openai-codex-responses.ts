@@ -3015,8 +3015,9 @@ class CodexStreamProcessor {
 		if (!requestMetadata) return;
 		const body = this.runtime.requestBodyForState;
 		// Spread each item into a fresh record so the payload type and consumers
-		// see plain serialized input items, not the internal wire interface.
-		const input = structuredCloneJSON((body.input ?? []).map(item => ({ ...item })));
+		// see plain serialized input items, not the internal wire interface. The
+		// copy shares strings: a long context is megabytes of text per request.
+		const input = cloneJsonTree((body.input ?? []).map(item => ({ ...item })));
 		const snapshot: CodexRequestSnapshot = {
 			provider: this.model.provider,
 			model: this.model.id,
