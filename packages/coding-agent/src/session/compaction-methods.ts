@@ -101,6 +101,44 @@ export function resolveMethodSettings(
 	};
 }
 
+/**
+ * Whether `candidate` is actually selectable for `reason` on `model`: the one
+ * availability rule behind automatic compaction's method-order loop, its
+ * speculation and its recovery checks, so every caller agrees with what would
+ * really run.
+ *
+ * Shake rewrites earlier tool results in place. A model whose thinking is bound
+ * to the exact preceding conversation (`thinking.prefixBinding`) then loses
+ * every thinking block behind the first rewrite, so routine passes skip shake
+ * for it; an overflow still takes any recovery.
+ *
+ * `excludeMedia` skips `snapcompact` regardless of model support: it archives
+ * history onto base64-encoded image frames (up to ~3 MB), which is the opposite
+ * of what a byte/payload-limit 413 recovery needs — a request already rejected
+ * for being too large in bytes should not be retried with an even larger,
+ * media-heavy one (#11482).
+ */
+export function isCompactionMethodUsable(
+	candidate: CompactionMethod,
+	reason: "overflow" | "threshold" | "idle" | "incomplete",
+	model: Model | null | undefined,
+	settings: CompactionSettings,
+	excludeMedia = false,
+): boolean {
+	switch (candidate) {
+		case "remote":
+			return canUseRemoteCompaction(model, resolveMethodSettings(settings, candidate));
+		case "snapcompact":
+			return !excludeMedia && !!model && sendsImageInputOnWire(model);
+		case "handoff":
+			return reason !== "overflow";
+		case "shake":
+			return reason === "overflow" || model?.thinking?.prefixBinding !== true;
+		case "soft":
+			return true;
+	}
+}
+
 /** Whether server compaction has either a configured endpoint or an active native route. */
 export function canUseRemoteCompaction(model: Model | null | undefined, settings: EngineCompactionSettings): boolean {
 	return (
@@ -123,13 +161,7 @@ export function resolveSpeculationMethod(
 ): "remote" | "handoff" | "soft" | undefined {
 	for (const candidate of resolveCompactionMethodOrder(settings.methodOrder)) {
 		if (skipRemote && candidate === "remote") continue;
-		const available =
-			candidate === "remote"
-				? canUseRemoteCompaction(model, resolveMethodSettings(settings, candidate))
-				: candidate === "snapcompact"
-					? !!model && sendsImageInputOnWire(model)
-					: true;
-		if (!available) continue;
+		if (!isCompactionMethodUsable(candidate, "threshold", model, settings)) continue;
 		return candidate === "remote" || candidate === "handoff" || candidate === "soft" ? candidate : undefined;
 	}
 	return undefined;

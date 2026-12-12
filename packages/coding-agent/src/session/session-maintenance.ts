@@ -106,6 +106,7 @@ import {
 	type CompactionMethod,
 	canUseRemoteCompaction,
 	DEFAULT_COMPACTION_METHOD_ORDER,
+	isCompactionMethodUsable,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
 	resolveSpeculationMethod,
@@ -236,33 +237,6 @@ function throwIfNativeCompactionFailureBlocks(
 	) {
 		throw failure.error;
 	}
-}
-
-/**
- * Whether `candidate` is actually selectable for `reason` on `model` — mirrors the
- * per-candidate availability check in {@link SessionMaintenance.runAutoCompaction}'s
- * method-order loop so every caller agrees with what would really be selected.
- *
- * `excludeMedia` skips `snapcompact` regardless of model support: it archives
- * history onto base64-encoded image frames (up to ~3 MB), which is the opposite
- * of what a byte/payload-limit 413 recovery needs — a request already rejected
- * for being too large in bytes should not be retried with an even larger,
- * media-heavy one (#11482).
- */
-function isCompactionMethodUsable(
-	candidate: CompactionMethod,
-	reason: "overflow" | "threshold" | "idle" | "incomplete",
-	model: Model | undefined,
-	settings: CompactionSettings,
-	excludeMedia = false,
-): boolean {
-	return candidate === "remote"
-		? canUseRemoteCompaction(model, resolveMethodSettings(settings, candidate))
-		: candidate === "snapcompact"
-			? !excludeMedia && model !== undefined && sendsImageInputOnWire(model)
-			: candidate === "handoff"
-				? reason !== "overflow"
-				: true;
 }
 
 /**

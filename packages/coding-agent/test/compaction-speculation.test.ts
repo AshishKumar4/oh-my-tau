@@ -285,6 +285,23 @@ describe("async speculative compaction", () => {
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("passes over shake for prefix-bound thinking, arming server compaction instead", async () => {
+		// GPT-6.2 binds its reasoning to the exact preceding conversation: a shake would drop it all.
+		useModel("openai-codex", "gpt-6.2-astra", ["shake", "remote"]);
+		expect(model.thinking?.prefixBinding).toBe(true);
+		const compactSpy = stubCompact(() => ({
+			preserveData: { openaiRemoteCompaction: { provider: model.provider, replacementHistory: [] } },
+		}));
+		await arm();
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+
+		// Without prefix binding shake stays first: local, instant, nothing to speculate.
+		useModel("openai-codex", "gpt-5.6-sol", ["shake", "remote"]);
+		expect(model.thinking?.prefixBinding).not.toBe(true);
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(maintenance.speculationState).toBe("idle");
+	});
+
 	it("does not recall unused memory while arming native Codex compaction", async () => {
 		useModel("openai-codex", "gpt-5.6-sol");
 		cfgMemoryBackend.override(maintenanceSettings, "hindsight");
