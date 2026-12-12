@@ -2422,6 +2422,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		normalizeResponsesToolCallIdForTransform,
 		{ targetCompat: filteredCompat },
 	);
+	const removedReasoningIds = removedResponsesReasoningIds(options.context.messages);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
 		options.nativeHistory?.filterReasoning
 			? items.filter(item => item?.type !== "reasoning")
@@ -2525,6 +2526,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					{
 						supportsImageDetailOriginal,
 						supportsComputerUse: options.model.supportsComputerUse === true,
+						removedReasoningIds,
 					},
 				);
 				const replayNativeItems =
@@ -3531,6 +3533,29 @@ export function accumulateCustomToolCallInputDelta(
 
 export function finalizeCustomToolCallInputDone(block: ResponsesToolCallBlock, input: string): void {
 	block.arguments = { input };
+}
+
+/**
+ * Reasoning items the API reported removed (`prefix_mismatch`) in replies on this
+ * branch. Each is bound to a prefix that no longer exists, so the removal holds
+ * on every later request; a branch that drops the reporting reply drops the
+ * record with it, and the items are offered again.
+ */
+export function removedResponsesReasoningIds(messages: readonly Message[]): ReadonlySet<string> {
+	const removed = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		for (const transformation of message.inputTransformations ?? []) {
+			if (
+				transformation.type === "reasoning" &&
+				transformation.reason === "prefix_mismatch" &&
+				typeof transformation.id === "string"
+			) {
+				removed.add(transformation.id);
+			}
+		}
+	}
+	return removed;
 }
 
 /**

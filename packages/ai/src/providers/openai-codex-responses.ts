@@ -175,6 +175,7 @@ import {
 	computerCallStreamingBlock,
 	customToolCallStreamingBlock,
 	functionCallStreamingBlock,
+	removedResponsesReasoningIds,
 	scaleUsageCost,
 } from "./openai-shared";
 import {
@@ -4772,6 +4773,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	};
 
 	const transformedMessages = transformMessages(context.messages, model, normalizeCodexToolCallId);
+	const removedReasoningIds = removedResponsesReasoningIds(context.messages);
 	// gpt-5.x reject raw Harmony control-token spellings anywhere in replayed
 	// input, including the model's own tool-call arguments (#6913).
 	const escapeControlTokens = isHarmonyDialectModel(model);
@@ -4843,6 +4845,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 					keepItemStatus: true,
+					removedReasoningIds,
 				});
 				if (sanitizedHistoryItems) {
 					const rawReplayItems =

@@ -95,6 +95,11 @@ interface OpenAIResponsesReplaySanitizeOptions {
 	supportsComputerUse?: boolean;
 	/** Keep the `status` of replayed messages and tool calls; see {@link stripOpenAIResponsesOutputOnlyStatusesForReplay}. */
 	keepItemStatus?: boolean;
+	/**
+	 * Reasoning items the API already removed for good (`removedResponsesReasoningIds`): replaying them only
+	 * sends their encrypted content to be removed again.
+	 */
+	removedReasoningIds?: ReadonlySet<string>;
 }
 /**
  * Removes response-only lifecycle status from item types that reject it when replayed as input.
@@ -297,7 +302,10 @@ export function sanitizeOpenAIResponsesHistoryItemsForReplay(
 	items: Array<Record<string, unknown>>,
 	options: OpenAIResponsesReplaySanitizeOptions = {},
 ): ResponseInput {
-	const replayItems = dropMalformedOpenAIResponsesToolCalls(items);
+	const removed = options.removedReasoningIds;
+	const replayItems = dropMalformedOpenAIResponsesToolCalls(
+		removed?.size ? items.filter(item => item.type !== "reasoning" || !removed.has(String(item.id))) : items,
+	);
 	const supportsImageDetailOriginal = options.supportsImageDetailOriginal === true;
 	const computerLinkedReasoningItems =
 		options.supportsComputerUse === false
