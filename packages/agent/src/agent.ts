@@ -566,6 +566,8 @@ export class Agent {
 	 * ends an interruptible wait without interrupting other tools.
 	 */
 	hasQueuedAsides?: AgentLoopConfig["hasQueuedAsides"];
+	/** Hook that peeks whether the aside provider holds any queued message for the next work boundary. */
+	hasAsideMessages?: AgentLoopConfig["hasAsideMessages"];
 
 	constructor(opts: AgentOptions = {}) {
 		this.#state = { ...this.#state, ...opts.initialState };
@@ -2227,6 +2229,7 @@ export class Agent {
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,
+			hasAsideMessages: this.hasAsideMessages,
 			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),

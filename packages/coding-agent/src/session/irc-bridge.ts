@@ -83,6 +83,11 @@ export class IrcBridge {
 		return this.#asides.length > 0;
 	}
 
+	/** Whether {@link drainPending} has a record to hand over: any queued interrupt, quiet ones included, or aside. */
+	hasDrainable(): boolean {
+		return this.#interrupts.length > 0 || this.#asides.length > 0;
+	}
+
 	/**
 	 * Whether a queued record wakes a turn once the session idles. Parked deferred wakes do
 	 * not: they wait for a turn of their own after the driven run or pooled contract that

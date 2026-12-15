@@ -3084,6 +3084,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
+		// The queues the provider below drains at a work boundary, whatever their kind (advisor notes,
+		// MCP notices, late diagnostics). An agent client's live steering waits on it.
+		this.agent.hasAsideMessages = () => this.#irc.hasDrainable() || this.yieldQueue.hasDeliverable();
 		this.agent.setAsideMessageProvider(boundary => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
@@ -7681,6 +7684,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.hasIrcInterrupts = undefined;
 		this.agent.hasBackgroundCompletions = undefined;
 		this.agent.hasQueuedAsides = undefined;
+		this.agent.hasAsideMessages = undefined;
 		this.#advisors.stopRuntime();
 		this.#eval.beginDispose();
 	}

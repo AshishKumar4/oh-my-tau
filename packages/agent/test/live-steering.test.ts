@@ -273,7 +273,7 @@ describe("agent loop live steering", () => {
 				getSteeringMessages: async () => queue.splice(0),
 				// Only the aside peek can wake a wait here.
 				waitForSteeringMessages: () => new Promise(() => {}),
-				hasQueuedAsides: () => asides.length > 0,
+				hasAsideMessages: () => asides.length > 0,
 				getAsideMessages: async () => asides.splice(0),
 				getToolContext: setup.getToolContext,
 			};

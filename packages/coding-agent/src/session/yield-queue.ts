@@ -117,11 +117,12 @@ export class YieldQueue {
 	}
 
 	/**
-	 * Non-consuming check for an entry of `kind` that the drain would deliver.
+	 * Non-consuming check for an entry of `kind` (without it, of any kind) that the drain would deliver.
 	 * Unlike {@link has}, it skips entries the dispatcher reports stale, since
 	 * the drain drops those without a message.
 	 */
-	hasDeliverable(kind: string): boolean {
+	hasDeliverable(kind?: string): boolean {
+		if (kind === undefined) return [...this.#entries.keys()].some(queued => this.hasDeliverable(queued));
 		const entries = this.#entries.get(kind);
 		if (!entries || entries.length === 0) return false;
 		const isStale = this.#dispatchers.get(kind)?.isStale;

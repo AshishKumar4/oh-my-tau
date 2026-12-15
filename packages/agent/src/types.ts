@@ -472,6 +472,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	hasQueuedAsides?: () => boolean | Promise<boolean>;
 	/**
+	 * Peeks whether {@link getAsideMessages} holds a queued message for the next work boundary,
+	 * whatever its kind. Non-consuming. It never ends a wait or interrupts a tool: an agent client's
+	 * live steering uses it to deliver asides into the turn the client is running.
+	 */
+	hasAsideMessages?: () => boolean | Promise<boolean>;
+	/**
 	 * Receives a tool's `onUpdate` frames that arrive after this run's event
 	 * stream ended: a call that returned while its background job keeps
 	 * reporting (`details.async`), whose run yielded before the job settled.

@@ -2165,16 +2165,9 @@ function openLiveSteering(
 			if (!getAsides) return waitForSteeringMessages(bound(signal));
 			const settled = new AbortController();
 			const scope = AbortSignal.any([bound(signal), settled.signal]);
-			// Aside queues have no wake callback; poll their peeks as a running tool batch does.
+			// Aside queues have no wake callback; poll for anything `take` would drain, not only what may end a wait.
 			const asideQueued = (async () => {
-				while (
-					!scope.aborted &&
-					!(
-						(await config.hasIrcInterrupts?.()) ||
-						(await config.hasQueuedAsides?.()) ||
-						(await config.hasBackgroundCompletions?.())
-					)
-				) {
+				while (!scope.aborted && !(await config.hasAsideMessages?.())) {
 					await Bun.sleep(STEERING_INTERRUPT_POLL_MS);
 				}
 			})();
