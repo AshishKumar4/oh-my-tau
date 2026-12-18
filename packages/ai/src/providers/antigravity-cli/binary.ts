@@ -76,16 +76,32 @@ export function agyGeminiDir(): string {
 export const AGY_AUTO_COMPACT_DEFAULT = "90%";
 
 /**
+ * The variables agy reads as "this is an SSH session". With any of them set, agy keeps its sign-in
+ * in a separate file store that a sign-in made in a desktop terminal never reaches.
+ */
+const AGY_SSH_SESSION_VARIABLES = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] as const;
+
+/**
  * The environment every agy process OMP starts runs with: OMP's own, plus settings agy reads.
+ * - SSH session variables are dropped: agy runs as a child of OMP on this machine, and a terminal
+ *   (often tmux) can keep them long after its SSH connection ended. Without them, every OMP session
+ *   uses the sign-in that `agy` keeps on this machine, whatever terminal OMP started from.
  * - `AGY_CLI_DISABLE_AUTO_UPDATE`: the user's agy, or OMP's managed install, updates on its own.
  * - `AGY_CLI_AUTO_COMPACT_OVERRIDE`: agy's own compaction threshold, `90%` unless the user set it.
  */
 export function agyLaunchEnv(base: Record<string, string | undefined> = Bun.env): Record<string, string | undefined> {
-	return {
+	const env: Record<string, string | undefined> = {
 		...base,
 		AGY_CLI_DISABLE_AUTO_UPDATE: "1",
 		AGY_CLI_AUTO_COMPACT_OVERRIDE: base.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? AGY_AUTO_COMPACT_DEFAULT,
 	};
+	for (const name of AGY_SSH_SESSION_VARIABLES) delete env[name];
+	return env;
+}
+
+/** Where to sign in so OMP's agy, launched with {@link agyLaunchEnv}, finds the sign-in. */
+export function agySignInHint(binary = "agy"): string {
+	return `Run \`${binary}\` in a desktop terminal on this machine and sign in with Google; an agy started over SSH keeps a separate sign-in that OMP does not use.`;
 }
 
 /**

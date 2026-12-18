@@ -71,7 +71,8 @@ console.log(JSON.stringify({ credentials, prompts }));
 			const result = JSON.parse(text);
 			expect(result.credentials).toBe(AGY_PROVIDER_MARKER);
 			expect(result.prompts).toHaveLength(1);
-			expect(result.prompts[0].message).toContain(`run \`${executable}\` in a terminal`);
+			// The prompt names the agy OMP resolved, the one whose sign-in OMP runs on.
+			expect(result.prompts[0].message).toContain(`\`${executable}\``);
 			expect(result.prompts[0].allowEmpty).toBe(true);
 			expect(await Bun.file(ran).exists()).toBe(false);
 		},

@@ -4,7 +4,7 @@
  * local marker key.
  */
 import * as AIError from "../../error";
-import { resolveAgyBinary } from "../../providers/antigravity-cli/binary";
+import { agySignInHint, resolveAgyBinary } from "../../providers/antigravity-cli/binary";
 import { AGY_PROVIDER_MARKER } from "../../providers/antigravity-cli/credentials";
 import type { OAuthController } from "./types";
 
@@ -18,7 +18,7 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<string
 	const binary = await resolveAgyBinary(ctrl.fetch);
 	ctrl.signal?.throwIfAborted();
 	await ctrl.onPrompt({
-		message: `Antigravity CLI uses agy's own sign-in. If you have not signed in to agy yet, run \`${binary}\` in a terminal and sign in with Google there. Press Enter to enable Antigravity CLI in OMP.`,
+		message: `Antigravity CLI uses agy's own sign-in. If you have not signed in to agy yet: ${agySignInHint(binary)} Press Enter to enable Antigravity CLI in OMP.`,
 		allowEmpty: true,
 	});
 	ctrl.signal?.throwIfAborted();

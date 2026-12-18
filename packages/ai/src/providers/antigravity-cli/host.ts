@@ -33,7 +33,7 @@ import type {
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
-import { agyLaunchEnv, resolveAgyBinary } from "./binary";
+import { agyLaunchEnv, agySignInHint, resolveAgyBinary } from "./binary";
 import { CallUsageLog } from "./call-usage";
 import { AGY_PROVIDER } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
@@ -1662,7 +1662,7 @@ export function describeToolArguments(
 
 function mapAgyError(error: unknown): Error {
 	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new Error("Antigravity CLI is not signed in. Run `agy` in a terminal and sign in with Google.");
+		return new Error(`Antigravity CLI is not signed in. ${agySignInHint()}`);
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }
