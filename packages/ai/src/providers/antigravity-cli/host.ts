@@ -20,6 +20,8 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { ProviderDisabledError } from "../../error/auth";
 import { ProviderHttpError } from "../../error/classes";
+import { attach, create, Flag } from "../../error/flags";
+import { ProviderResponseError } from "../../error/provider";
 import { isProviderDisabled, onDisabledProvidersChange } from "../../registry/oauth";
 import type {
 	Context,
@@ -74,17 +76,24 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+/**
+ * Pauses before agy's conversation continues past agy's own error in a step that already has output. Seen on
+ * 2026-12-18: a 403 asking to verify the account cleared within a minute, and the model catalog agy refreshes every
+ * 6 minutes lacked the selected model until its next refresh. Past the last pause, the error fails the step.
+ */
+const FAILED_TURN_PAUSES_MS = [30_000, 60_000, 120_000, 240_000];
 // agy <1.5.14 streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
 const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
-// agy ≥1.5.14 retries silently and ends a turn whose retries all failed with one "⚠ <error>" line.
+// agy ≥1.5.14 retries silently and ends a turn that failed with one "⚠ <error>" line. That line follows the last
+// `usage_update`, which closes every model reply; a warning line the model wrote comes before it.
 const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
-// A trailing warning line, withheld until the turn either continues or ends on it.
+// A trailing warning line, withheld until the model's reply closes, the turn continues, or the turn ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
 const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
-// The official heads of agy's final quota warning; any other final warning is ordinary text.
+// The official heads of agy's final quota warning; agy's other final errors are failures, not exhausted quota.
 const TERMINAL_QUOTA_HEADS = [
 	"RESOURCE_EXHAUSTED (code 429): ",
 	"Individual quota reached.",
@@ -207,6 +216,10 @@ interface ActiveStep {
 	cancelledInPlace: boolean;
 	/** Digests of the input agy took while this step ran; OMP records it after the step. */
 	steered: string[];
+	/** agy's own errors this step paused on before its conversation continued. */
+	failedTurns: number;
+	/** The pause before the conversation continues past agy's error; input steered meanwhile continues it instead. */
+	pause?: AgyTimer;
 }
 
 /**
@@ -341,6 +354,7 @@ export class AgyHost implements ProviderSessionState {
 			aborted: false,
 			cancelledInPlace: false,
 			steered: [],
+			failedTurns: 0,
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
@@ -487,6 +501,7 @@ export class AgyHost implements ProviderSessionState {
 			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
 			stopSteering.abort();
+			step.pause?.cancel();
 			options.signal?.removeEventListener("abort", onAbort);
 			if (this.#step === step) this.#step = undefined;
 		}
@@ -517,18 +532,25 @@ export class AgyHost implements ProviderSessionState {
 					await Bun.sleep(STEER_CLAIM_BACKOFF_MS);
 					continue;
 				}
-				const turn = this.#turn;
 				const blocks = claim.messages.flatMap(inputBlocks);
 				const deliverable = () =>
 					this.#step === step && !step.aborted && !step.writer.done && this.#pending === undefined;
-				if (!turn || blocks.length === 0 || !deliverable()) {
+				const turn = this.#turn;
+				if ((!turn && !step.pause) || blocks.length === 0 || !deliverable()) {
 					claim.reject();
 					return;
 				}
-				this.#releaseHeld(step.writer);
-				if (!(await this.#steerInto(turn, blocks, deliverable, signal))) {
-					claim.reject();
-					return;
+				if (turn) {
+					this.#releaseHeld(step.writer);
+					if (!(await this.#steerInto(turn, blocks, deliverable, signal))) {
+						claim.reject();
+						return;
+					}
+				} else {
+					// Paused past agy's error: the input continues the conversation in place of a continue prompt.
+					step.pause?.cancel();
+					step.pause = undefined;
+					this.#prompt(blocks);
 				}
 				claim.accept();
 				step.steered.push(...claim.messages.map(message => transcriptDigest([message])));
@@ -1221,6 +1243,8 @@ export class AgyHost implements ProviderSessionState {
 				return;
 			}
 			case "usage_update":
+				// The model's reply is complete, so a warning line it ended on is its own text.
+				this.#releaseHeld(writer);
 				this.#contextTokens = update.used;
 				this.#closeReply();
 				return;
@@ -1335,17 +1359,19 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		const writer = step.writer;
-		const exhausted = this.#held && finalQuotaNotice(this.#held.text);
-		if (exhausted) {
-			this.#fail(rateLimitError(exhausted));
+		// A warning still withheld followed agy's last model reply: agy wrote it.
+		const notice = this.#held && finalNotice(this.#held.text);
+		if (notice && isQuotaHead(notice)) {
+			this.#fail(rateLimitError(notice));
+			return;
+		}
+		if (notice) {
+			this.#held = undefined;
+			this.#afterFailedTurn(step, notice);
 			return;
 		}
 		this.#releaseHeld(writer);
-		if (
-			!writer.output.content.some(
-				block => (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
-			)
-		) {
+		if (!hasOutput(writer)) {
 			this.#fail(new Error("Antigravity CLI ended the request without a usable response"));
 			return;
 		}
@@ -1356,6 +1382,35 @@ export class AgyHost implements ProviderSessionState {
 			response.stopReason === "max_tokens" ? "length" : "stop",
 			this.#callUsage?.take() ?? response.usage,
 		);
+	}
+
+	/**
+	 * agy ended the turn on its own error, which is no answer from the model. agy's conversation keeps everything up
+	 * to the error. A step without output fails as a transient error, so OMP retries the request and the conversation
+	 * continues from agy's saved copy. A step with output cannot be retried without repeating it, so the same
+	 * conversation continues here after a pause; past the last pause, the error fails the step.
+	 */
+	#afterFailedTurn(step: ActiveStep, notice: string): void {
+		const pauseMs = hasOutput(step.writer) ? FAILED_TURN_PAUSES_MS[step.failedTurns] : undefined;
+		if (pauseMs === undefined) {
+			this.#fail(failedTurnError(notice));
+			return;
+		}
+		step.failedTurns++;
+		logger.warn("Antigravity CLI ended the turn on its own error; the conversation continues after a pause", {
+			notice,
+			attempt: step.failedTurns,
+			pauseMs,
+		});
+		step.pause = this.#options.schedule(pauseMs, () => {
+			step.pause = undefined;
+			if (this.#step !== step || step.aborted || step.writer.done || this.#turn) return;
+			try {
+				this.#prompt([{ type: "text", text: CONTINUE_PROMPT }]);
+			} catch (error) {
+				this.#fail(error);
+			}
+		});
 	}
 
 	/**
@@ -1587,14 +1642,34 @@ function quotaNotice(notice: RegExp, text: string): string | undefined {
 	return detail && QUOTA_EXHAUSTED.test(detail) ? detail : undefined;
 }
 
+/** The detail of a final `⚠` line, such as "PERMISSION_DENIED (code 403): Verify your account to continue.". */
+function finalNotice(text: string): string | undefined {
+	return FINAL_NOTICE.exec(text)?.[1]?.trim() || undefined;
+}
+
 /**
- * The detail of agy's final quota warning, such as "⚠ Individual quota reached. … Resets in 124h22m23s.":
- * only a warning that opens with one of agy's official heads. Any other final warning, even one that
- * mentions a 429, is the model's own text.
+ * Whether agy's final error is its quota warning, such as "Individual quota reached. … Resets in 124h22m23s.": only
+ * one that opens with an official head. Another error, even one that mentions a 429, is no exhausted quota.
  */
-function finalQuotaNotice(text: string): string | undefined {
-	const detail = FINAL_NOTICE.exec(text)?.[1]?.trim();
-	return detail && TERMINAL_QUOTA_HEADS.some(head => detail.startsWith(head)) ? detail : undefined;
+function isQuotaHead(notice: string): boolean {
+	return TERMINAL_QUOTA_HEADS.some(head => notice.startsWith(head));
+}
+
+function hasOutput(writer: StepWriter): boolean {
+	return writer.output.content.some(
+		block => (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
+	);
+}
+
+/** agy's own error that ended a turn: transient, since agy keeps the conversation and its errors seen so far cleared. */
+function failedTurnError(notice: string): ProviderResponseError {
+	return attach(
+		new ProviderResponseError(`Antigravity CLI stopped the turn: ${notice}`, {
+			provider: AGY_PROVIDER,
+			kind: "output",
+		}),
+		create(Flag.Transient),
+	);
 }
 
 /** The 429 that lets omp rotate credentials or fall back on an exhausted agy account. */

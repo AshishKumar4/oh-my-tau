@@ -390,6 +390,11 @@ async function parked(options: AgyHostOptions = {}, firstOptions: AgyStepOptions
 	return { ...state, fake, prompt, output, messages: [...messages, first.writer.output], first };
 }
 
+/** The text a step's assistant message shows. */
+function replyText(message: AssistantMessage): string {
+	return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+}
+
 function textOf(blocks: ContentBlock[]): string {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
@@ -1499,13 +1504,14 @@ describe("AgyHost quota retry notices", () => {
 			"\n⚠ Careful",
 		];
 		for (const chunk of chunks) fake.text(chunk);
+		fake.usage();
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await run.done;
 		expect(run.writer.output.content).toEqual([{ type: "text", text: chunks.join("") }]);
 	});
 
-	// A final warning is a quota notice only in agy's own words; one quoting a 429 is a reply, and
-	// a false 429 would park a healthy account.
+	// A warning line the model ends its reply on is followed by the reply's usage report (agy 1.6.1); one quoting
+	// a 429 is a reply, and a false 429 would park a healthy account.
 	it.each([
 		"⚠ The log shows code 429 from yesterday.",
 		"⚠ The README says the quota reached its cap last week.",
@@ -1516,6 +1522,7 @@ describe("AgyHost quota retry notices", () => {
 		const fake = await state.started.next();
 		const prompt = await fake.prompts.next();
 		fake.text(`Done.\n${warning}`);
+		fake.usage();
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await run.done;
 		expect(run.writer.output.content).toEqual([{ type: "text", text: `Done.\n${warning}` }]);
@@ -1563,6 +1570,87 @@ describe("AgyHost quota retry notices", () => {
 		await run.done;
 		expect(run.writer.output.content).toEqual([{ type: "text", text: prose.join("") }]);
 		expect(fake.closed).toBe(false);
+	});
+});
+
+// Contract: agy reports its own error as a final "⚠ <error>" line after its last model reply and answers the
+// prompt end_turn (agy 1.6.1). That is no answer from the model: the error never reaches the transcript as the
+// model's text, and the work continues in agy's conversation, which keeps everything up to the error.
+describe("agy's own errors", () => {
+	const verify = "\n⚠ PERMISSION_DENIED (code 403): Verify your account to continue.\n";
+
+	async function pausedOnError() {
+		const state = await fixture();
+		const run = step(state.host, [user("check the runs")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Checking the runs.");
+		fake.usage();
+		fake.text(verify);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await Bun.sleep(1);
+		return { ...state, run, fake };
+	}
+
+	function pauses(clock: { timers: Map<object, { ms: number }> }): number[] {
+		return [...clock.timers.values()].map(timer => timer.ms).filter(ms => ms >= 30_000);
+	}
+
+	it("continues the same conversation after a pause when the step already has output", async () => {
+		const { run, fake, clock, instances } = await pausedOnError();
+		expect(fake.promptHistory).toHaveLength(1);
+		expect(pauses(clock)).toEqual([30_000]);
+		clock.fire(30_000);
+		const resumed = await fake.prompts.next();
+		expect(resumed.request).toEqual({ sessionId: fake.created[0], prompt: [{ type: "text", text: "Continue." }] });
+		fake.text("All runs passed.");
+		fake.usage();
+		resumed.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const text = replyText(run.writer.output);
+		expect(text).toContain("Checking the runs.");
+		expect(text).toContain("All runs passed.");
+		expect(text).not.toContain("Verify your account");
+		expect(run.writer.output.stopReason).toBe("stop");
+		expect(instances).toHaveLength(1);
+		expect(fake.closed).toBe(false);
+	});
+
+	it("fails the step with agy's error once the last pause passes", async () => {
+		const { run, fake, clock } = await pausedOnError();
+		for (const pause of [30_000, 60_000, 120_000, 240_000]) {
+			expect(pauses(clock)).toEqual([pause]);
+			clock.fire(pause);
+			const resumed = await fake.prompts.next();
+			fake.text(verify);
+			resumed.response.resolve({ stopReason: "end_turn" });
+			await Bun.sleep(1);
+		}
+		const error = await run.done.then(
+			() => undefined,
+			(failure: unknown) => failure,
+		);
+		expect(String(error)).toContain("Verify your account to continue.");
+		expect(AIError.retriable(AIError.classify(error))).toBe(true);
+		expect(replyText(run.writer.output)).not.toContain("Verify your account");
+		expect(pauses(clock)).toEqual([]);
+	});
+
+	it("fails a step without output as a transient error, so OMP retries the request", async () => {
+		const state = await fixture();
+		const run = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const error = await run.done.then(
+			() => undefined,
+			(failure: unknown) => failure,
+		);
+		expect(String(error)).toContain("unknown model key MODEL_PLACEHOLDER_M535");
+		expect(AIError.retriable(AIError.classify(error))).toBe(true);
+		expect(pauses(state.clock)).toEqual([]);
+		expect(fake.closed).toBe(true);
 	});
 });
 
@@ -2193,5 +2281,27 @@ describe("steering a running agy turn", () => {
 		expect(fake.promptHistory).toHaveLength(1);
 		// Never claimed (still queued for the agent loop) or explicitly refused: never lost.
 		expect(steering.settled).not.toContain("accepted");
+	});
+
+	it("continues a conversation paused on agy's own error with the input steered meanwhile", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		const run = step(state.host, [user("check the runs")], {}, undefined, { liveSteering: steering });
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Checking the runs.");
+		fake.usage();
+		fake.text("\n⚠ PERMISSION_DENIED (code 403): Verify your account to continue.\n");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await Bun.sleep(1);
+		steering.queue("what is the status?");
+		const steered = await fake.prompts.next();
+		expect(steered.request.prompt).toEqual([{ type: "text", text: "what is the status?" }]);
+		await run.done;
+		expect(steering.settled).toEqual(["accepted"]);
+		expect(replyText(run.writer.output)).not.toContain("Verify your account");
+		// The input took the pause's place: no continue prompt follows.
+		expect([...state.clock.timers.values()].filter(timer => timer.ms >= 30_000)).toEqual([]);
+		expect(fake.promptHistory).toHaveLength(2);
 	});
 });
