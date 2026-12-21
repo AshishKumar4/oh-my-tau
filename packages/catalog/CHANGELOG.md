@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Claude Opus 5.6 and Sonnet 5.6 for Anthropic API keys and Anthropic OAuth.
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
