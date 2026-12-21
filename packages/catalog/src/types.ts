@@ -772,6 +772,12 @@ export interface AnthropicCompat {
 	 */
 	supportsThinkingDisplayUpdates?: boolean;
 	/**
+	 * Whether the model withholds each thinking summary until that block's
+	 * reasoning ends and sends empty `thinking_delta` events meanwhile. The
+	 * stream watchdog then counts those events as progress.
+	 */
+	sendsThinkingHeartbeat?: boolean;
+	/**
 	 * Whether the endpoint accepts `thinking.block_binding` and reports
 	 * `input_transformations` under the thinking-binding-controls beta.
 	 */

@@ -1041,6 +1041,13 @@ const PROVIDER_MAX_RETRIES = 10;
 /** Idle-timeout multiple pings may extend the deadline without progress (#4900). */
 const PING_PROGRESS_MAX_IDLE_MULTIPLIER = 3;
 
+/**
+ * How long empty thinking deltas alone keep a stream alive on a model that sends them as a
+ * heartbeat (`compat.sendsThinkingHeartbeat`). Outlasts a full 128k-token block at 40 tokens/s,
+ * so only a relay repeating stale frames reaches it.
+ */
+const THINKING_HEARTBEAT_MAX_MS = 60 * 60_000;
+
 /** Body drain window after `message_stop`: cancelling earlier makes Bun close the socket instead of pooling it. */
 const ANTHROPIC_POST_STOP_GRACE_MS = 2_500;
 
@@ -2444,7 +2451,15 @@ const streamAnthropicOnce = (
 						abortSignal: options?.signal,
 						isProgressItem: item => {
 							const event = item as AnthropicStreamEvent;
-							if (isEmptyContentDelta(event)) return false;
+							if (isEmptyContentDelta(event)) {
+								// Models that withhold a summary until the reasoning ends prove life with these.
+								return (
+									model.compat.sendsThinkingHeartbeat === true &&
+									event.type === "content_block_delta" &&
+									event.delta.type === "thinking_delta" &&
+									Date.now() - lastNonPingProgressAtMs < THINKING_HEARTBEAT_MAX_MS
+								);
+							}
 							if (event.type === "ping") {
 								if (!sawNonPingEvent) return false;
 								if (pingProgressCapMs === undefined) return true;

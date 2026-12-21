@@ -10,6 +10,7 @@
 
 - Refused Claude Opus 5.6 and Sonnet 5.6 requests can now use Anthropic's fallback credit when retried on a permitted model
 - Claude Opus 5.6 and Sonnet 5.6 are now marked as unable to turn thinking off
+- Added the `sends-thinking-heartbeat` rule, set for Claude Opus 5.6 and Sonnet 5.6, and Sonnet 5 as a fallback-credit target for Sonnet 5.6
 
 ## [19.4.5] - 2026-12-05
 

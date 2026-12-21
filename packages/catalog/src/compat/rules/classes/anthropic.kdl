@@ -517,12 +517,15 @@ class "anthropic" {
 	}
 	// The 5.6 Messages API defaults to medium and rejects explicit thinking-off
 	// tags. Set the mode on Stencil too, whose roster does not carry a wire mode.
+	// Summaries arrive only after a block's reasoning ends, with empty deltas until then:
+	// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks#summaries-that-dont-stream
 	on-api "anthropic-messages" {
 		family "opus" {
 			revision "=5.6" {
 				thinking-mode "anthropic-adaptive"
 				thinking-efforts "low" "medium" "high" "xhigh" "max"
 				thinking-default-level "medium"
+				sends-thinking-heartbeat #true
 			}
 		}
 		family "sonnet" {
@@ -530,6 +533,7 @@ class "anthropic" {
 				thinking-mode "anthropic-adaptive"
 				thinking-efforts "low" "medium" "high" "xhigh" "max"
 				thinking-default-level "medium"
+				sends-thinking-heartbeat #true
 			}
 		}
 	}

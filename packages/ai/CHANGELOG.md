@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Claude Opus 5.6 and Sonnet 5.6 streams no longer stall out while the model reasons silently: the empty thinking deltas they send until a summary is ready now count as progress for up to an hour
 - Claude Opus 5.6 and Sonnet 5.6 replies that end with `schema_enforcement_failed` are now treated as failed and retried instead of being accepted with invalid tool input
 
 ## [19.4.5] - 2026-12-05
