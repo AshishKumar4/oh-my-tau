@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- In a Chrome relay tab, `tab.waitForDownload()` no longer misses a download that finished while Chrome had detached omp, for example a PDF Chrome showed in its viewer and omp saved as the tab's download ([#23760](https://github.com/can1357/oh-my-pi/pull/23760) by [@H4vC](https://github.com/H4vC)).
 - A Node or Bun program omp runs no longer occasionally leaves a file it writes out of the session's change tracking.
 - A session no longer keeps a branch of its history alive after the session manager replaced it, nor after it is disposed: the index of persisted messages held the branch view it last read, and with it every message in it (a restored reply among them)
 - A terminal session's start loads the SDK, the TUI host, the Python kernel and the archive reader again only when it needs them: its socket's subagent registry took three channel names from the task tool's index, which pulled the whole SDK into the graph every start evaluates (launch and main: 555 ms to 329 ms)
