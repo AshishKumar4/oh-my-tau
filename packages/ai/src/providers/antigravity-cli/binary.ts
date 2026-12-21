@@ -1,4 +1,5 @@
 /** Managed agy releases, installed from Google's manifest without running its shell-profile installer. */
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -70,6 +71,35 @@ async function assertStockAgy(file: string, patched: ReadonlySet<string>): Promi
  */
 export function agyGeminiDir(): string {
 	return path.join(os.homedir(), ".gemini");
+}
+
+/**
+ * The account agy is signed in to, as the non-secret user-scope id agy writes to `credential-user-scope` in its
+ * user configuration folder when the user signs in, and removes when they sign out. A process started earlier keeps
+ * the account it started on. Undefined while agy is signed out, or for an agy that keeps no such file. OMP reads no
+ * credential to tell accounts apart.
+ */
+export function agySignInScope(env: Record<string, string | undefined> = Bun.env): string | undefined {
+	try {
+		return readFileSync(path.join(agyUserConfigDir(env), "credential-user-scope"), "utf8").trim() || undefined;
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+}
+
+/** agy's user configuration folder: `antigravity` under the folder Go's `os.UserConfigDir` names. */
+function agyUserConfigDir(env: Record<string, string | undefined>): string {
+	switch (process.platform) {
+		case "win32":
+			return path.join(env.AppData ?? path.join(os.homedir(), "AppData", "Roaming"), "antigravity");
+		case "darwin":
+			return path.join(os.homedir(), "Library", "Application Support", "antigravity");
+		default: {
+			const xdg = env.XDG_CONFIG_HOME;
+			return path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), ".config"), "antigravity");
+		}
+	}
 }
 
 /** agy's default auto-compaction threshold under OMP: a share of the model's window. */

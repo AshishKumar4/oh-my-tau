@@ -1654,6 +1654,100 @@ describe("agy's own errors", () => {
 	});
 });
 
+// Contract: an agy process keeps the account it started on. When the user signs agy in to another account, every
+// session moves its conversation to a new process on that account by itself: no OMP restart, no handoff, only the
+// prompt cache is lost.
+describe("following agy's sign-in", () => {
+	async function signedIn(scope: string) {
+		const account = { scope: scope as string | undefined };
+		const state = await fixture({ signInScope: () => account.scope });
+		return { ...state, account };
+	}
+
+	it("moves the conversation to a new process when agy signed in to another account between steps", async () => {
+		const state = await signedIn("u-alice");
+		const first = step(state.host, [user("hello")]);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		alice.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const id = state.host.conversationId;
+		if (!id) throw new Error("Completed turn lost its conversation");
+
+		// Signed out, nothing moves: a new process could not sign in.
+		state.account.scope = undefined;
+		const idle = step(state.host, [user("hello"), first.writer.output, user("still there?")]);
+		const same = await alice.prompts.next();
+		expect(state.instances).toHaveLength(1);
+		alice.text("Yes.");
+		same.response.resolve({ stopReason: "end_turn" });
+		await idle.done;
+
+		state.account.scope = "u-bob";
+		const second = step(state.host, [
+			user("hello"),
+			first.writer.output,
+			user("still there?"),
+			idle.writer.output,
+			user("continue"),
+		]);
+		const bob = await state.started.next();
+		const continuation = await bob.prompts.next();
+		expect(alice.closed).toBe(true);
+		expect(bob.loads).toEqual([id]);
+		expect(bob.created).toEqual([]);
+		expect(continuation.request.prompt).toEqual([{ type: "text", text: "continue" }]);
+		bob.text("Continued.");
+		continuation.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		expect(replyText(second.writer.output)).toBe("Continued.");
+	});
+
+	it("continues on the new account when the quota runs out on an account agy signed out of", async () => {
+		const state = await signedIn("u-alice");
+		const run = step(state.host, [user("check the runs")]);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		alice.text("Checking the runs.");
+		alice.usage();
+		state.account.scope = "u-bob";
+		alice.text("\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 127h53m50s.\n");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const bob = await state.started.next();
+		const resumed = await bob.prompts.next();
+		expect(alice.closed).toBe(true);
+		expect(bob.loads).toEqual([alice.created[0]]);
+		expect(resumed.request).toEqual({ sessionId: alice.created[0], prompt: [{ type: "text", text: "Continue." }] });
+		bob.text("All runs passed.");
+		bob.usage();
+		resumed.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const text = replyText(run.writer.output);
+		expect(text).toContain("Checking the runs.");
+		expect(text).toContain("All runs passed.");
+		expect(text).not.toContain("quota");
+		expect(run.writer.output.stopReason).toBe("stop");
+	});
+
+	it("still reports the quota when agy is signed in to the account that ran out", async () => {
+		const state = await signedIn("u-alice");
+		const run = step(state.host, [user("check the runs")]);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		alice.text("Checking the runs.");
+		alice.usage();
+		alice.text("\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 127h53m50s.\n");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const error = await run.done.then(
+			() => undefined,
+			(failure: unknown) => failure,
+		);
+		expect(String(error)).toContain("Antigravity CLI rate limited: Individual quota reached.");
+		expect(state.instances).toHaveLength(1);
+	});
+});
+
 // Contract (Antigravity terms §6): agy is the agent. It runs its own file, shell, search and web tools, which
 // OMP records as already executed and pairs with the results agy reports; OMP offers only its other tools over
 // MCP, and OMP's tool set decides which of agy's actions may run.

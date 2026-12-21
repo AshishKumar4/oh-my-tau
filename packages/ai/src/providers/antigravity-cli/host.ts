@@ -35,7 +35,7 @@ import type {
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
-import { agyLaunchEnv, agySignInHint, resolveAgyBinary } from "./binary";
+import { agyLaunchEnv, agySignInHint, agySignInScope, resolveAgyBinary } from "./binary";
 import { CallUsageLog } from "./call-usage";
 import { AGY_PROVIDER } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
@@ -171,6 +171,8 @@ export interface AgyHostOptions {
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	schedule?: AgyScheduler;
+	/** The account agy is signed in to now (see {@link agySignInScope}). */
+	signInScope?: () => string | undefined;
 }
 
 interface AgyProcess extends AgyTransport {
@@ -178,6 +180,8 @@ interface AgyProcess extends AgyTransport {
 	toolsKey: string;
 	tools: ReadonlyMap<string, McpToolDefinition>;
 	cwd: string;
+	/** The account agy was signed in to when this process started; the process keeps it. */
+	signInScope: string | undefined;
 	onClosed(): void;
 	/** Session `_meta` carrying OMP's system-prompt addition, when this agy accepts one. */
 	sessionMeta?: Record<string, unknown>;
@@ -201,6 +205,8 @@ interface Conversation {
 
 interface ActiveStep {
 	writer: StepWriter;
+	model: Model;
+	effort: string | undefined;
 	messages: readonly Message[];
 	/** Names of the OMP tools this request offers; they decide which of agy's own tool calls may run. */
 	offered: ReadonlySet<string>;
@@ -315,6 +321,7 @@ export class AgyHost implements ProviderSessionState {
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			schedule: options.schedule ?? scheduleTimer,
+			signInScope: options.signInScope ?? agySignInScope,
 		};
 		if (
 			this.#options.holdLimitMs <= 0 ||
@@ -343,6 +350,8 @@ export class AgyHost implements ProviderSessionState {
 		assertAdmitted();
 		const step: ActiveStep = {
 			writer,
+			model,
+			effort: options.reasoning,
 			messages: context.messages,
 			offered: new Set((context.tools ?? []).map(tool => tool.name)),
 			onToolResult: options.onToolResult,
@@ -372,7 +381,16 @@ export class AgyHost implements ProviderSessionState {
 			const tools = (context.tools ?? []).filter(tool => !NATIVE_EQUIVALENTS.has(tool.name)).map(toMcpTool);
 			const toolsKey = stableStringifyJson(tools);
 			const agy = this.#process;
-			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
+			// A process keeps the account it started on, so one that agy signed out of moves like a changed tool set.
+			const moved = !agy
+				? undefined
+				: this.#signedInElsewhere(agy)
+					? "agy signed in to another account"
+					: agy.toolsKey !== toolsKey || agy.cwd !== cwd
+						? "its tools or folder changed"
+						: undefined;
+			const processMoves = !agy || moved !== undefined;
+			if (moved) logger.debug("Antigravity CLI moves to a new process", { reason: moved });
 			let plan = planTurn(context.messages, this.#ledger);
 			const pendingBeforeSetup = this.#pending;
 			const parked = pendingBeforeSetup !== undefined && pendingBeforeSetup.state !== "detached";
@@ -380,10 +398,10 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const reason = !this.#conversation
 					? "no live conversation"
-					: parked && processMoves
-						? "the parked turn's tools or folder changed"
-						: this.#bridge && processMoves
-							? "the running turn's tools or folder changed"
+					: parked && moved
+						? `the parked turn's process moves: ${moved}`
+						: this.#bridge && moved
+							? `the running turn's process moves: ${moved}`
 							: plan.toolResult && !this.#pending
 								? "the parked call is gone"
 								: undefined;
@@ -661,6 +679,8 @@ export class AgyHost implements ProviderSessionState {
 		assertAdmitted();
 		liveHosts.add(this);
 		const token = {};
+		// Read before agy starts: a sign-in made while it starts moves it again at the next step, never the reverse.
+		const signInScope = this.#options.signInScope();
 		const starting = this.#options.startTransport({
 			geminiDir: this.#geminiDir,
 			cwd,
@@ -705,6 +725,7 @@ export class AgyHost implements ProviderSessionState {
 			toolsKey,
 			tools: new Map(tools.map(tool => [tool.name, tool])),
 			cwd,
+			signInScope,
 			onClosed: () => {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI ACP connection closed"));
 			},
@@ -1328,17 +1349,54 @@ export class AgyHost implements ProviderSessionState {
 
 	/**
 	 * agy retries quota failures itself, reporting each attempt as message text (<1.5.14) or only
-	 * in its per-call log. Stop its retry loop and surface a 429 so omp can rotate credentials or
-	 * fall back; a turn that already ended has no loop to stop.
+	 * in its per-call log, and ends the turn on its final quota warning. Stop its retry loop; a turn
+	 * that already ended has no loop to stop. When agy has signed in to another account since this
+	 * process started, the step continues there; otherwise surface a 429 so omp can rotate
+	 * credentials or fall back.
 	 */
 	#rateLimited(detail: string): void {
+		const step = this.#step;
+		const moving = step && this.#process && this.#signedInElsewhere(this.#process) ? step : undefined;
 		const error = rateLimitError(detail);
+		const settle = () => (moving && this.#step === moving ? this.#moveAccount(moving, detail) : this.#fail(error));
 		if (!this.#turn) {
-			this.#fail(error);
+			settle();
 			return;
 		}
-		const fail = () => this.#fail(error);
-		this.#cancelTurn().then(fail, fail);
+		this.#cancelTurn().then(settle, () => this.#fail(error));
+	}
+
+	/** Whether agy has signed in to another account since `agy` started; `agy` keeps the old one. */
+	#signedInElsewhere(agy: AgyProcess): boolean {
+		const current = this.#options.signInScope();
+		return current !== undefined && current !== agy.signInScope;
+	}
+
+	/**
+	 * The quota ran out on an account agy has since signed out of: move the conversation to a new process on the
+	 * account agy is signed in to now and let it continue there. agy's saved conversation keeps everything up to the
+	 * quota error, so only the prompt cache is lost.
+	 */
+	#moveAccount(step: ActiveStep, detail: string): void {
+		const agy = this.#process;
+		const conversation = this.#conversation;
+		if (!agy || !conversation) {
+			this.#fail(rateLimitError(detail));
+			return;
+		}
+		logger.warn("Antigravity CLI quota ran out on the account agy signed out of; continuing on the new one", {
+			detail,
+			conversationId: conversation.id,
+		});
+		void (async () => {
+			// Starting stops the old process and waits for it to exit, so it lets go of the conversation first.
+			await this.#startProcess([...agy.tools.values()], agy.toolsKey, agy.cwd, step);
+			await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
+			await this.#setup(this.#configure(step.model, step.effort));
+			this.#prompt([{ type: "text", text: CONTINUE_PROMPT }]);
+		})().catch(error => {
+			if (this.#step === step) this.#fail(error);
+		});
 	}
 
 	#turnEnded(turn: Turn, response: PromptResponse): void {
@@ -1362,7 +1420,8 @@ export class AgyHost implements ProviderSessionState {
 		// A warning still withheld followed agy's last model reply: agy wrote it.
 		const notice = this.#held && finalNotice(this.#held.text);
 		if (notice && isQuotaHead(notice)) {
-			this.#fail(rateLimitError(notice));
+			this.#held = undefined;
+			this.#rateLimited(notice);
 			return;
 		}
 		if (notice) {
