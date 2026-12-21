@@ -406,6 +406,7 @@ export type StopReason =
 	| "refusal"
 	| "sensitive"
 	| "model_context_window_exceeded"
+	| "schema_enforcement_failed"
 	| "compaction";
 
 export type CacheCreation = {

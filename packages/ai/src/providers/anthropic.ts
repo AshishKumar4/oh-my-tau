@@ -5596,6 +5596,8 @@ const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {
 	stop_sequence: "stop",
 	// Content flagged by safety filters (not yet in SDK types).
 	sensitive: "error",
+	// Strict tool or structured output never matched its schema: the content is invalid.
+	schema_enforcement_failed: "error",
 };
 
 function mapStopReason(reason: string): StopReason {

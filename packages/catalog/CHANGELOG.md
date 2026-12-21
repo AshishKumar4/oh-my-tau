@@ -6,6 +6,11 @@
 
 - Added Claude Opus 5.6 and Sonnet 5.6 for Anthropic API keys and Anthropic OAuth.
 
+### Fixed
+
+- Refused Claude Opus 5.6 and Sonnet 5.6 requests can now use Anthropic's fallback credit when retried on a permitted model
+- Claude Opus 5.6 and Sonnet 5.6 are now marked as unable to turn thinking off
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
