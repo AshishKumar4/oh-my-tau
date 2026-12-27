@@ -73,6 +73,11 @@ export function agyGeminiDir(): string {
 	return path.join(os.homedir(), ".gemini");
 }
 
+/** Homes of the accounts added beside agy's own sign-in, one folder each. */
+export function agyAccountsDir(): string {
+	return path.join(getAntigravityCliDir(), "accounts");
+}
+
 /**
  * The copy of its sign-in agy keeps outside the system keyring. A sign-in made by an agy that cannot reach the
  * keyring lands only here, while the keyring still holds the previous account; from then on every sign-in and token
@@ -84,15 +89,23 @@ function agySignInFile(geminiDir: string): string {
 }
 
 /**
+ * When agy signed in to the account it has in `geminiDir`: agy creates its `antigravity-unified-session` marker then,
+ * removes it on sign-out, and leaves it alone on a token refresh. Undefined while agy is signed out.
+ */
+export function agySignedInAtMs(geminiDir: string): number | undefined {
+	return statSync(path.join(geminiDir, "antigravity-unified-session"), { throwIfNoEntry: false })?.mtimeMs;
+}
+
+/**
  * Identifies the sign-in agy has now in `geminiDir`, without reading a credential. A process started earlier keeps
  * the account it started on, so a changed value means it may run on an account the user has left. Undefined while
- * agy is signed out. It names when agy created its `antigravity-unified-session` marker, which signing out removes
- * and a token refresh leaves alone, and which copy of the sign-in is current (see {@link agySignInFile}).
+ * agy is signed out. It names when agy signed in, and which copy of the sign-in is current (see
+ * {@link agySignInFile}).
  */
 export function agySignInScope(geminiDir: string): string | undefined {
-	const session = statSync(path.join(geminiDir, "antigravity-unified-session"), { throwIfNoEntry: false });
-	if (!session) return undefined;
-	return `${session.mtimeMs} ${existsSync(agySignInFile(geminiDir)) ? "file" : "keyring"}`;
+	const signedInAt = agySignedInAtMs(geminiDir);
+	if (signedInAt === undefined) return undefined;
+	return `${signedInAt} ${existsSync(agySignInFile(geminiDir)) ? "file" : "keyring"}`;
 }
 
 /** agy's default auto-compaction threshold under OMP: a share of the model's window. */
@@ -112,6 +125,8 @@ const NO_SESSION_BUS = "unix:path=/nonexistent";
  * - SSH session variables are dropped: agy runs as a child of OMP on this machine, and a terminal
  *   (often tmux) can keep them long after its SSH connection ended. Without them, every OMP session
  *   uses the sign-in that `agy` keeps on this machine, whatever terminal OMP started from.
+ * - `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` for an added account: agy has one keyring entry for all its homes, so only a
+ *   file in the account's own home keeps the sign-ins apart.
  * - While agy's sign-in file exists, Linux agy gets no session bus: it would read the keyring first, which can
  *   still hold the account the user left (see {@link agySignInFile}).
  * - `AGY_CLI_DISABLE_AUTO_UPDATE`: the user's agy, or OMP's managed install, updates on its own.
@@ -127,7 +142,9 @@ export function agyLaunchEnv(
 		AGY_CLI_AUTO_COMPACT_OVERRIDE: base.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? AGY_AUTO_COMPACT_DEFAULT,
 	};
 	for (const name of AGY_SSH_SESSION_VARIABLES) delete env[name];
-	if (process.platform === "linux" && existsSync(agySignInFile(geminiDir))) {
+	if (path.dirname(geminiDir) === agyAccountsDir()) {
+		env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+	} else if (process.platform === "linux" && existsSync(agySignInFile(geminiDir))) {
 		env.DBUS_SESSION_BUS_ADDRESS = NO_SESSION_BUS;
 	}
 	return env;

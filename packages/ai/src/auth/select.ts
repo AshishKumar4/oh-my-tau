@@ -1,5 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { AGY_PROVIDER, AGY_PROVIDER_MARKER } from "../providers/antigravity-cli/credentials";
 import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
@@ -353,6 +354,12 @@ export class CredentialSelector {
 		filter?: (credential: ApiKeyCredential) => boolean,
 		strict = false,
 	): Promise<ApiKeySelection | undefined> {
+		if (provider === AGY_PROVIDER) {
+			const own = this.#deps.pool
+				.entries(provider)
+				.find(({ credential }) => credential.type === "api_key" && credential.key === AGY_PROVIDER_MARKER);
+			if (own) this.#deps.blocks.liftBeforeAgySignIn(own.id);
+		}
 		const credentials = this.#deps.pool
 			.entries(provider)
 			.map((entry, index) => ({ credential: entry.credential, credentialId: entry.id, index }))

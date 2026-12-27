@@ -1,6 +1,8 @@
 import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
+import { removeAgyAccount } from "../providers/antigravity-cli/accounts";
+import { AGY_PROVIDER } from "../providers/antigravity-cli/credentials";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import { type AccountPolicies, isPoolCredential } from "./policy";
@@ -733,6 +735,8 @@ export class CredentialPool implements CredentialsApi {
 		const remainingEntries = entries.filter((_entry, entryIndex) => entryIndex !== index);
 		const deleted = await this.#store.deleteAuthCredential(credentialId, "deleted by user");
 		if (!deleted) return false;
+		const removed = entries[index]?.credential;
+		if (provider === AGY_PROVIDER && removed?.type === "api_key") await removeAgyAccount(removed.key);
 		this.replace(provider, remainingEntries);
 		this.reset(provider);
 		return true;

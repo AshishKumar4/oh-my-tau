@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added several Antigravity CLI accounts: `/login antigravity-cli` can sign in more Google accounts through agy's own login, each in a home of its own that shares the user's conversations, rules and settings. When one runs out of quota, the session continues the same conversation, and the reply it was writing, on the next one
+- Added `StreamOptions.rotateApiKey`: a provider that can continue a reply it has begun on another credential asks for the next one
+
 ### Fixed
 
 - Claude Opus 5.6 and Sonnet 5.6 streams no longer stall out while the model reasons silently: the empty thinking deltas they send until a summary is ready now count as progress for up to an hour

@@ -4,6 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import * as path from "node:path";
 import { $which, isRecord, logger, prompt, stableStringifyJson, untilAborted, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
@@ -35,7 +36,7 @@ import type {
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
-import { agyLaunchEnv, agySignInHint, agySignInScope, resolveAgyBinary } from "./binary";
+import { agyAccountsDir, agyLaunchEnv, agySignInHint, agySignInScope, resolveAgyBinary } from "./binary";
 import { CallUsageLog } from "./call-usage";
 import { AGY_PROVIDER } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
@@ -117,6 +118,13 @@ export interface AgyStepOptions {
 	liveSteering?: LiveSteering;
 	/** Puts agy's questions (`ask_question`, sent as form elicitations) to the user; see {@link StreamOptions.elicit}. */
 	elicit?: StreamOptions["elicit"];
+	/** Home of the agy account to run on, whose conversations are the host's; the host's own home without one. */
+	accountHome?: string;
+	/**
+	 * Called when the account cannot serve the step (its quota ran out, or it is signed out) with that error: the
+	 * home of another account to continue on, or undefined when none is left.
+	 */
+	nextAccountHome?: (error: Error) => Promise<string | undefined>;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -171,8 +179,8 @@ export interface AgyHostOptions {
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	schedule?: AgyScheduler;
-	/** The sign-in agy has now (see {@link agySignInScope}). */
-	signInScope?: () => string | undefined;
+	/** The sign-in agy has now in one of its homes (see {@link agySignInScope}). */
+	signInScope?: (geminiDir: string) => string | undefined;
 }
 
 interface AgyProcess extends AgyTransport {
@@ -180,7 +188,9 @@ interface AgyProcess extends AgyTransport {
 	toolsKey: string;
 	tools: ReadonlyMap<string, McpToolDefinition>;
 	cwd: string;
-	/** The sign-in agy had when this process started; the process keeps its account. */
+	/** Home of the account this process runs on. */
+	accountHome: string;
+	/** The sign-in agy had there when this process started; the process keeps its account. */
 	signInScope: string | undefined;
 	onClosed(): void;
 	/** Session `_meta` carrying OMP's system-prompt addition, when this agy accepts one. */
@@ -212,6 +222,9 @@ interface ActiveStep {
 	offered: ReadonlySet<string>;
 	onToolResult: AgyStepOptions["onToolResult"];
 	elicit: AgyStepOptions["elicit"];
+	/** Home of the account this step runs on; it changes when that account's quota runs out. */
+	accountHome: string;
+	nextAccountHome: AgyStepOptions["nextAccountHome"];
 	/** agy's own tool calls in this step, by ACP tool call id. */
 	native: Map<string, NativeCall>;
 	done: PromiseWithResolvers<void>;
@@ -311,7 +324,10 @@ export class AgyHost implements ProviderSessionState {
 	#announced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
-	/** geminiDir is agy's configuration and conversation directory: its normal home, shared with the user's agy. */
+	/**
+	 * geminiDir is agy's configuration and conversation directory: its normal home, shared with the user's agy. Every
+	 * account's home links to the conversations there.
+	 */
 	constructor(geminiDir: string, options: AgyHostOptions = {}) {
 		this.#geminiDir = geminiDir;
 		this.#options = {
@@ -321,7 +337,7 @@ export class AgyHost implements ProviderSessionState {
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			schedule: options.schedule ?? scheduleTimer,
-			signInScope: options.signInScope ?? (() => agySignInScope(geminiDir)),
+			signInScope: options.signInScope ?? agySignInScope,
 		};
 		if (
 			this.#options.holdLimitMs <= 0 ||
@@ -356,6 +372,8 @@ export class AgyHost implements ProviderSessionState {
 			offered: new Set((context.tools ?? []).map(tool => tool.name)),
 			onToolResult: options.onToolResult,
 			elicit: options.elicit,
+			accountHome: options.accountHome ?? this.#geminiDir,
+			nextAccountHome: options.nextAccountHome,
 			native: new Map(),
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
@@ -384,11 +402,13 @@ export class AgyHost implements ProviderSessionState {
 			// A process keeps the account it started on, so one that agy signed out of moves like a changed tool set.
 			const moved = !agy
 				? undefined
-				: this.#signedInElsewhere(agy)
-					? "agy signed in to another account"
-					: agy.toolsKey !== toolsKey || agy.cwd !== cwd
-						? "its tools or folder changed"
-						: undefined;
+				: agy.accountHome !== step.accountHome
+					? "another account serves the session"
+					: this.#signedInElsewhere(agy)
+						? "agy signed in to another account"
+						: agy.toolsKey !== toolsKey || agy.cwd !== cwd
+							? "its tools or folder changed"
+							: undefined;
 			const processMoves = !agy || moved !== undefined;
 			if (moved) logger.debug("Antigravity CLI moves to a new process", { reason: moved });
 			let plan = planTurn(context.messages, this.#ledger);
@@ -516,7 +536,7 @@ export class AgyHost implements ProviderSessionState {
 			await step.done.promise;
 		} catch (error) {
 			if (!step.cancelledInPlace) this.#fail(error);
-			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
+			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error, step.accountHome);
 		} finally {
 			stopSteering.abort();
 			step.pause?.cancel();
@@ -697,9 +717,10 @@ export class AgyHost implements ProviderSessionState {
 		addLiveHost(this);
 		const token = {};
 		// Read before agy starts: a sign-in made while it starts moves it again at the next step, never the reverse.
-		const signInScope = this.#options.signInScope();
+		const accountHome = step.accountHome;
+		const signInScope = this.#options.signInScope(accountHome);
 		const starting = this.#options.startTransport({
-			geminiDir: this.#geminiDir,
+			geminiDir: accountHome,
 			cwd,
 			tools,
 			signal: step.controller.signal,
@@ -742,6 +763,7 @@ export class AgyHost implements ProviderSessionState {
 			toolsKey,
 			tools: new Map(tools.map(tool => [tool.name, tool])),
 			cwd,
+			accountHome,
 			signInScope,
 			onClosed: () => {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI ACP connection closed"));
@@ -1368,15 +1390,21 @@ export class AgyHost implements ProviderSessionState {
 	/**
 	 * agy retries quota failures itself, reporting each attempt as message text (<1.5.14) or only
 	 * in its per-call log, and ends the turn on its final quota warning. Stop its retry loop; a turn
-	 * that already ended has no loop to stop. When agy has signed in to another account since this
-	 * process started, the step continues there; otherwise surface a 429 so omp can rotate
-	 * credentials or fall back.
+	 * that already ended has no loop to stop. The step then continues on another account when there is
+	 * one; otherwise surface a 429 so omp can wait or fall back.
 	 */
 	#rateLimited(detail: string): void {
 		const step = this.#step;
-		const moving = step && this.#process && this.#signedInElsewhere(this.#process) ? step : undefined;
 		const error = rateLimitError(detail);
-		const settle = () => (moving && this.#step === moving ? this.#moveAccount(moving, detail) : this.#fail(error));
+		const settle = () => {
+			if (!step || this.#step !== step) {
+				this.#fail(error);
+				return;
+			}
+			this.#continueOnAnotherAccount(step, error).catch(failure => {
+				if (this.#step === step) this.#fail(failure);
+			});
+		};
 		if (!this.#turn) {
 			settle();
 			return;
@@ -1386,35 +1414,49 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Whether agy has signed in to another account since `agy` started; `agy` keeps the old one. */
 	#signedInElsewhere(agy: AgyProcess): boolean {
-		const current = this.#options.signInScope();
+		const current = this.#options.signInScope(agy.accountHome);
 		return current !== undefined && current !== agy.signInScope;
 	}
 
 	/**
-	 * The quota ran out on an account agy has since signed out of: move the conversation to a new process on the
-	 * account agy is signed in to now and let it continue there. agy's saved conversation keeps everything up to the
-	 * quota error, so only the prompt cache is lost.
+	 * The quota ran out: move the conversation to a new process on another account and let it continue there. That is
+	 * the account agy is signed in to now, when it signed out of the exhausted one, or else the next one OMP offers.
+	 * agy's saved conversation keeps everything up to the quota error, so only the prompt cache is lost.
 	 */
-	#moveAccount(step: ActiveStep, detail: string): void {
+	async #continueOnAnotherAccount(step: ActiveStep, exhausted: Error): Promise<void> {
 		const agy = this.#process;
 		const conversation = this.#conversation;
-		if (!agy || !conversation) {
-			this.#fail(rateLimitError(detail));
-			return;
+		if (!agy || !conversation) throw exhausted;
+		if (!this.#signedInElsewhere(agy)) {
+			const next = await this.#nextAccountHome(step, exhausted);
+			if (next === undefined) throw exhausted;
+			step.accountHome = next;
 		}
-		logger.warn("Antigravity CLI quota ran out on the account agy signed out of; continuing on the new one", {
-			detail,
-			conversationId: conversation.id,
-		});
-		void (async () => {
-			// Starting stops the old process and waits for it to exit, so it lets go of the conversation first.
-			await this.#startProcess([...agy.tools.values()], agy.toolsKey, agy.cwd, step);
-			await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
-			await this.#setup(this.#configure(step.model, step.effort));
-			this.#prompt([{ type: "text", text: CONTINUE_PROMPT }]);
-		})().catch(error => {
-			if (this.#step === step) this.#fail(error);
-		});
+		while (true) {
+			logger.warn("Antigravity CLI quota ran out; the conversation continues on another account", {
+				detail: exhausted.message,
+				conversationId: conversation.id,
+				account: path.basename(step.accountHome),
+			});
+			try {
+				// Starting stops the old process and waits for it to exit, so it lets go of the conversation first.
+				await this.#startProcess([...agy.tools.values()], agy.toolsKey, agy.cwd, step);
+				await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
+				await this.#setup(this.#configure(step.model, step.effort));
+				break;
+			} catch (error) {
+				const failure = mapAgyError(error, step.accountHome);
+				if (this.#step !== step || !(failure instanceof ProviderHttpError) || failure.status !== 401) throw failure;
+				const next = await this.#nextAccountHome(step, failure);
+				if (next === undefined) throw exhausted;
+				step.accountHome = next;
+			}
+		}
+		this.#prompt([{ type: "text", text: CONTINUE_PROMPT }]);
+	}
+
+	#nextAccountHome(step: ActiveStep, error: Error): Promise<string | undefined> {
+		return Promise.race([Promise.resolve(step.nextAccountHome?.(error)), step.interrupted.promise]);
 	}
 
 	#turnEnded(turn: Turn, response: PromptResponse): void {
@@ -1836,9 +1878,15 @@ export function describeToolArguments(
 	return message.length > MAX_DIAGNOSTIC_MESSAGE ? `${message.slice(0, MAX_DIAGNOSTIC_MESSAGE)}...` : message;
 }
 
-function mapAgyError(error: unknown): Error {
+function mapAgyError(error: unknown, accountHome: string): Error {
 	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new Error(`Antigravity CLI is not signed in. ${agySignInHint()}`);
+		const added = path.dirname(accountHome) === agyAccountsDir();
+		return new ProviderHttpError(
+			added
+				? `Antigravity CLI is not signed in to ${path.basename(accountHome)}. Add that account again with /login antigravity-cli.`
+				: `Antigravity CLI is not signed in. ${agySignInHint()}`,
+			401,
+		);
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }

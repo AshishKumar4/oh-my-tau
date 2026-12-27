@@ -24,6 +24,7 @@ import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import {
 	type ApiKeyResolution,
+	type AuthRetryKeyState,
 	createAuthRetryKeyState,
 	isApiKeyResolver,
 	preferAuthRetryError,
@@ -848,7 +849,10 @@ function streamSimpleRequest<TApi extends Api>(
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
 		// Retryable auth failures are buffered until replay is safe.
-		const runAttempt = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
+		const runAttempt = async (
+			resolved?: ApiKeyResolution,
+			retryState?: AuthRetryKeyState,
+		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
 			const flushBuffered = (): void => {
@@ -856,7 +860,7 @@ function streamSimpleRequest<TApi extends Api>(
 				bufferedEvents.length = 0;
 			};
 			const credential = typeof resolved === "object" ? resolved : undefined;
-			const credentialId = credential?.credentialId;
+			let credentialId = credential?.credentialId;
 			// A credential known not to offer the requested tier serves at standard
 			// speed; sending the tier anyway would only buy a rejected round trip.
 			const withheldTier = credential?.serviceTierUnavailable === true && requestOptions.serviceTier !== undefined;
@@ -872,6 +876,13 @@ function streamSimpleRequest<TApi extends Api>(
 					credentialId,
 					credentialScope: credential?.credentialScope,
 					...(withheldTier ? { serviceTier: undefined } : {}),
+					rotateApiKey:
+						retryState &&
+						((error: unknown) =>
+							resolveNextAuthRetryKey(retryState, apiKeyResolver, error, signal, next => {
+								// The rest of this reply comes from the next credential.
+								if (typeof next === "object") credentialId = next.credentialId;
+							})),
 				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
@@ -966,7 +977,7 @@ function streamSimpleRequest<TApi extends Api>(
 				return;
 			}
 			const retryState = createAuthRetryKeyState(lastKey);
-			let failure = await runAttempt(initial);
+			let failure = await runAttempt(initial, retryState);
 			if (!failure) return;
 			let reportedFailure = failure;
 			while (true) {
@@ -984,7 +995,7 @@ function streamSimpleRequest<TApi extends Api>(
 					},
 				);
 				if (nextKey === undefined) break;
-				const next = await runAttempt(nextResolved);
+				const next = await runAttempt(nextResolved, retryState);
 				if (!next) return;
 				reportedFailure =
 					preferAuthRetryError(reportedFailure.error, next.error) === reportedFailure.error
@@ -1973,6 +1984,7 @@ function mapOptionsForApi<TApi extends Api>(
 				reasoning,
 				// agy runs some tools itself; the agent places their results like Cursor's exec results.
 				onToolResult: options?.cursorOnToolResult,
+				rotateApiKey: options?.rotateApiKey,
 			});
 		}
 		default:

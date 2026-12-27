@@ -1,5 +1,7 @@
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getAgentDbPath, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { agyGeminiDir, agySignedInAtMs } from "../providers/antigravity-cli/binary";
+import { AGY_PROVIDER } from "../providers/antigravity-cli/credentials";
 import type { Provider, ServiceTier } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, UsageReport } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
@@ -14,6 +16,7 @@ import {
 	type BlocksApi,
 	CREDENTIAL_FAMILY_HOLD_PREFIX,
 	CREDENTIAL_HOLD_SCOPE,
+	isManualCredentialHoldScope,
 	type StoredCredentialBlock,
 } from "./types";
 
@@ -195,6 +198,8 @@ export interface CredentialBlocksDeps {
 /** Temporary rate-limit blocks: id-keyed in memory, mirrored to the store, healed by live usage. */
 export class CredentialBlocks implements BlocksApi {
 	readonly #deps: CredentialBlocksDeps;
+	/** agy's sign-in the blocks of its own marker were last checked against. */
+	#agySignedInAtMs: number | undefined;
 	/** Backoff key (provider:type, optionally scoped) -> credential row id -> live in-memory block. */
 	#credentialBackoff: Map<string, Map<number, CredentialBackoff>> = new Map();
 	/** `provider\0serviceTierBlockScope` -> deadline of a tier refusal against a key with no stored row. */
@@ -682,6 +687,22 @@ export class CredentialBlocks implements BlocksApi {
 				if (key === providerKey || key.startsWith(scopedPrefix)) this.#deleteCredentialBackoff(key, credentialId);
 			}
 		}
+	}
+
+	/**
+	 * The user can sign agy in to another Google account while the stored marker of agy's own sign-in stays the same:
+	 * a block from before that sign-in was the previous account's. Manual holds stay.
+	 */
+	liftBeforeAgySignIn(credentialId: number): void {
+		const signedInAt = agySignedInAtMs(agyGeminiDir());
+		if (signedInAt === undefined || signedInAt === this.#agySignedInAtMs) return;
+		this.#agySignedInAtMs = signedInAt;
+		// The store keeps whole seconds.
+		const since = Math.floor(signedInAt / 1000) * 1000;
+		const own = this.list([credentialId]).some(
+			block => !isManualCredentialHoldScope(block.blockScope) && (block.updatedAtMs ?? 0) >= since,
+		);
+		if (!own) this.clearAll(AGY_PROVIDER, credentialId);
 	}
 
 	/** Clear exactly one block scope, preserving unrelated account and model blocks. */

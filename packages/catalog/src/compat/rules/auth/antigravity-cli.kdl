@@ -1,7 +1,8 @@
 // agy keeps its own sign-in in its normal home (~/.gemini/antigravity-cli), made by running
-// `agy` itself. omp stores no Antigravity credential: login stores a local, non-secret marker
-// key that enables the provider, kept off the auth broker and out of exports. omp never reads
-// a token or calls a Google endpoint with one (Antigravity terms §6(a)).
+// `agy` itself, and one more in a home of its own for each account added through agy's login. omp
+// stores no Antigravity credential: login stores a local, non-secret marker key that names the
+// account, kept off the auth broker and out of exports. omp never reads a token or calls a Google
+// endpoint with one (Antigravity terms §6(a)).
 auth "antigravity-cli" {
 	name "Antigravity CLI (Gemini, Claude, GPT-OSS)"
 	logo "google-antigravity"

@@ -1,13 +1,14 @@
 /**
  * Antigravity CLI provider: one stateful ACP conversation spans multiple omp
  * stream calls. An MCP request parks at each tool boundary until the next
- * stream call supplies its result. agy runs in its normal home on its own
- * sign-in; inference always runs through the official CLI.
+ * stream call supplies its result. agy runs on its own sign-in, or on one of
+ * the accounts added beside it; inference always runs through the official CLI.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
 import type { Context, CursorToolResultHandler, Model, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { agyAccountHome } from "./antigravity-cli/accounts";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { AgyHost } from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
@@ -56,11 +57,18 @@ async function runStep(
 	writer: StepWriter,
 ): Promise<void> {
 	options.signal?.throwIfAborted();
-	// The key is the local marker an `antigravity-cli` row holds; it is never read or sent.
+	// The key is the local marker an `antigravity-cli` row holds: it names the agy account and is never sent.
 	if (!options.apiKey) throw new Error("Antigravity CLI is not enabled. Run /login antigravity-cli.");
-	// One account: agy's own sign-in, in its normal home. OMP passes agy no credential.
 	const directory = agyGeminiDir();
+	const { rotateApiKey } = options;
 	const stepOptions = {
+		accountHome: agyAccountHome(options.apiKey),
+		nextAccountHome:
+			rotateApiKey &&
+			(async (error: Error) => {
+				const marker = await rotateApiKey(error);
+				return marker === undefined ? undefined : agyAccountHome(marker);
+			}),
 		cwd: options.cwd,
 		reasoning: options.reasoning,
 		signal: options.signal,

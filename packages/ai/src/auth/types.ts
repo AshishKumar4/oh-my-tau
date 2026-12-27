@@ -1,4 +1,5 @@
 import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
+import { AGY_PROVIDER_MARKER, agyAccountEmail } from "../providers/antigravity-cli/credentials";
 import type { SessionCredential } from "./affinity";
 import type {
 	OAuthAuthInfo,
@@ -48,6 +49,10 @@ const MASK_MIN_HIDDEN = 12;
  * key, however short or oddly shaped, is shown whole.
  */
 export function maskApiKey(key: string): string {
+	// An agy marker is no secret: it names the account.
+	if (key === AGY_PROVIDER_MARKER) return "agy's own sign-in";
+	const agyAccount = agyAccountEmail(key);
+	if (agyAccount) return agyAccount;
 	const prefix = /^[A-Za-z]{2,8}-(?:[A-Za-z]{2,8}-)?/.exec(key)?.[0] ?? "";
 	if (key.length - prefix.length - 4 < MASK_MIN_HIDDEN) return "…";
 	return `${prefix}…${key.slice(-4)}`;

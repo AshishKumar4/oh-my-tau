@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { AuthStorage, SqliteAuthCredentialStore } from "../src/auth-storage";
+import { AuthStorage, maskApiKey, SqliteAuthCredentialStore } from "../src/auth-storage";
 import { AGY_PROVIDER_MARKER } from "../src/providers/antigravity-cli/credentials";
 
 const directories: string[] = [];
@@ -12,8 +12,8 @@ afterEach(async () => {
 });
 
 // Contract: agy keeps its own sign-in in its normal home. OMP stores no Antigravity credential:
-// `/login antigravity-cli` returns a local marker key and runs nothing to sign in, and the marker
-// never reaches the broker or an export.
+// `/login antigravity-cli` returns a local marker key, runs nothing to sign in unless the user adds
+// an account, and the marker never reaches the broker or an export.
 describe("Antigravity CLI provider marker", () => {
 	it("is a device-bound, non-refreshing local key", () => {
 		expect(AGY_PROVIDER_MARKER).toBe("agy");
@@ -77,5 +77,142 @@ console.log(JSON.stringify({ credentials, prompts }));
 			expect(await Bun.file(ran).exists()).toBe(false);
 		},
 		15_000,
+	);
+
+	it("rotates between the stored accounts when one runs out of quota, and stores no other key", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-accounts-"));
+		directories.push(dir);
+		const storage = new AuthStorage(await SqliteAuthCredentialStore.open(path.join(dir, "agent.db")));
+		try {
+			for (const key of ["agy", "agy:bob@example.com", "agy:../../evil", "ya29.secret", "agy:bob@example.com"]) {
+				await storage.credentials.addApiKey("antigravity-cli", key).catch(() => undefined);
+			}
+			const keys = storage.credentials
+				.pooledApiKeys("antigravity-cli")
+				.map(row => row.credential.key)
+				.sort();
+			expect(keys).toEqual(["agy", "agy:bob@example.com"]);
+			expect(keys.map(maskApiKey)).toEqual(["agy's own sign-in", "bob@example.com"]);
+
+			const first = await storage.keys.get("antigravity-cli", "session");
+			expect(await storage.keys.get("antigravity-cli", "session")).toBe(first);
+			await storage.limits.rotate("antigravity-cli", "session", {
+				apiKey: first,
+				error: Object.assign(
+					new Error("Antigravity CLI rate limited: Individual quota reached. Resets in 66h35m0s."),
+					{ status: 429 },
+				),
+			});
+			const second = await storage.keys.get("antigravity-cli", "session");
+			expect([first, second].sort()).toEqual(keys);
+			const [block] = storage.blocks.list(storage.credentials.list("antigravity-cli").map(row => row.id));
+			expect((block?.blockedUntilMs ?? 0) - Date.now()).toBeGreaterThan(66 * 3_600_000);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("lifts agy's own spent quota once agy is signed in to another account, and keeps a manual hold", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-switch-"));
+		directories.push(root);
+		const url = (file: string) => JSON.stringify(new URL(`../src/${file}`, import.meta.url).href);
+		const runner = `
+import * as fs from "node:fs";
+import { AuthStorage, SqliteAuthCredentialStore } from ${url("auth-storage.ts")};
+const signIn = at => { fs.writeFileSync(process.env.HOME + "/.gemini/antigravity-unified-session", ""); fs.utimesSync(process.env.HOME + "/.gemini/antigravity-unified-session", at, at); };
+fs.mkdirSync(process.env.HOME + "/.gemini");
+const now = Date.now() / 1000;
+signIn(now - 3600);
+const storage = new AuthStorage(await SqliteAuthCredentialStore.open(process.env.HOME + "/agent.db"));
+const { id } = await storage.credentials.addApiKey("antigravity-cli", "agy");
+const scopes = async () => { await storage.keys.get("antigravity-cli", "s"); return storage.blocks.list([id]).map(block => block.blockScope); };
+const seen = [await scopes()];
+await storage.limits.rotate("antigravity-cli", "s", { apiKey: "agy", error: Object.assign(new Error("Individual quota reached. Resets in 66h35m0s."), { status: 429 }) });
+seen.push(await scopes());
+signIn(now + 5);
+seen.push(await scopes());
+storage.holdCredential("antigravity-cli", id);
+signIn(now + 10);
+seen.push(await scopes());
+storage.close();
+console.log(JSON.stringify(seen));
+`;
+		const child = Bun.spawn([process.execPath, "--eval", runner], {
+			env: { ...process.env, HOME: root, USERPROFILE: root, PI_CONFIG_DIR: ".omp-fixture" },
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		expect(JSON.parse(await new Response(child.stdout).text())).toEqual([[], [""], [], ["hold"]]);
+	}, 15_000);
+
+	it.skipIf(process.platform === "win32")(
+		"adds an account through agy's own login, in a home that shares the user's conversations and rules",
+		async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-add-"));
+			directories.push(root);
+			const executable = path.join(root, "fixture-agy");
+			// agy's login: it prints a link, reads the code, keeps the sign-in in the home it was given, names the account.
+			await fs.writeFile(
+				executable,
+				`#!${process.execPath}
+import * as fs from "node:fs";
+const home = process.argv[process.argv.indexOf("--gemini-dir") + 1];
+if (!process.argv.includes("--login") || process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1") process.exit(3);
+console.log("Open this link in a browser to log in with Google:\\n\\n  https://accounts.google.com/o/oauth2/auth?x=1\\n");
+const code = await new Promise(resolve => process.stdin.once("data", data => resolve(String(data).trim())));
+if (code !== "good-code") { console.log("Error: bad code"); process.exit(1); }
+fs.writeFileSync(home + "/antigravity-cli/antigravity-oauth-token", "agy's");
+console.log("Logged in as Bob@example.com.");
+process.exit(0);
+`,
+				{ mode: 0o700 },
+			);
+			const gemini = path.join(root, ".gemini");
+			await fs.mkdir(gemini);
+			await fs.writeFile(path.join(gemini, "AGENTS.md"), "my rules");
+			const url = (file: string) => JSON.stringify(new URL(`../src/${file}`, import.meta.url).href);
+			const runner = `
+import * as fs from "node:fs";
+import { loginAntigravityCli } from ${url("registry/oauth/antigravity-cli.ts")};
+import { agyAccountHome, removeAgyAccount } from ${url("providers/antigravity-cli/accounts.ts")};
+import { agyAccountsDir } from ${url("providers/antigravity-cli/binary.ts")};
+const links = [];
+const login = code => loginAntigravityCli({
+	onPrompt: async () => "add",
+	onAuth: info => links.push(info.url),
+	onManualCodeInput: async () => code,
+});
+const failure = await login("bad-code").catch(error => String(error));
+const marker = await login("good-code");
+const home = agyAccountHome(marker);
+fs.writeFileSync(home + "/antigravity-cli/conversations/one.db", "conversation");
+const added = { homes: fs.readdirSync(agyAccountsDir()), rules: fs.readFileSync(home + "/AGENTS.md", "utf8") };
+await removeAgyAccount(marker);
+console.log(JSON.stringify({ failure, marker, links, added, left: fs.readdirSync(agyAccountsDir()) }));
+`;
+			const child = Bun.spawn([process.execPath, "--eval", runner], {
+				env: {
+					...process.env,
+					HOME: root,
+					USERPROFILE: root,
+					PI_CONFIG_DIR: ".omp-fixture",
+					PI_AGY_PATH: executable,
+				},
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const result = JSON.parse(await new Response(child.stdout).text());
+			expect(await child.exited).toBe(0);
+			expect(result).toEqual({
+				failure: expect.stringContaining("agy could not sign in: Error: bad code"),
+				marker: "agy:bob@example.com",
+				links: Array(2).fill("https://accounts.google.com/o/oauth2/auth?x=1"),
+				added: { homes: ["bob@example.com"], rules: "my rules" },
+				left: [],
+			});
+			// Removing the account leaves the conversation it shares.
+			expect(await fs.readdir(path.join(gemini, "antigravity-cli", "conversations"))).toEqual(["one.db"]);
+		},
+		20_000,
 	);
 });

@@ -761,6 +761,12 @@ export interface StreamOptions {
 	 * instead. Providers that run no agent of their own ignore it.
 	 */
 	elicit?: (request: CreateElicitationRequest, signal: AbortSignal) => Promise<CreateElicitationResponse>;
+	/**
+	 * Sets the credential in use aside for `error` (a spent quota, a lost sign-in) and returns the key of the next
+	 * one, or undefined when none is left. For a provider that can continue a reply it has already begun on another
+	 * credential; every other one fails with the error, and the request is retried from its start.
+	 */
+	rotateApiKey?: (error: unknown) => Promise<string | undefined>;
 	/** Canonical Codex compaction classification; ignored by other providers. */
 	codexCompaction?: CodexCompactionRequestContext;
 	/** Codex fork lineage for cache-sharing child requests; ignored by other providers. */

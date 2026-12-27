@@ -30,6 +30,7 @@ import {
 } from "./credential-cipher";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import {
+	type ApiKeyCredential,
 	type AuthCredential,
 	CREDENTIAL_FAMILY_HOLD_PREFIX,
 	CREDENTIAL_HOLD_SCOPE,
@@ -38,7 +39,7 @@ import {
 	type StoredAuthCredential,
 	type StoredCredentialBlock,
 } from "./types";
-import { AGY_PROVIDER, AGY_PROVIDER_MARKER } from "../providers/antigravity-cli/credentials";
+import { AGY_PROVIDER, AGY_PROVIDER_MARKER, agyAccountEmail } from "../providers/antigravity-cli/credentials";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type {
@@ -199,16 +200,22 @@ function normalizeStoredIdentityKey(identityKey: string | null | undefined): str
 	return normalized && normalized.length > 0 ? normalized : null;
 }
 
-/** agy's marker is all an `antigravity-cli` row may hold: whatever a write brings, no token is stored. */
-const AGY_MARKER_CREDENTIAL: AuthCredential = { type: "api_key", key: AGY_PROVIDER_MARKER, source: "login" };
+/** agy's own sign-in, by its marker. */
+const AGY_MARKER_CREDENTIAL: ApiKeyCredential = { type: "api_key", key: AGY_PROVIDER_MARKER, source: "login" };
 
 /**
  * Credentials as they will be stored, before any identity matching or return: every write
- * matches, persists and reports these alone. agy collapses to its single marker.
+ * matches, persists and reports these alone. An `antigravity-cli` row may hold only the marker of an agy account:
+ * whatever else a write brings becomes agy's own marker, so no token is stored.
  */
 function canonicalCredentials(provider: string, credentials: readonly AuthCredential[]): AuthCredential[] {
-	if (provider === AGY_PROVIDER) return credentials.length > 0 ? [AGY_MARKER_CREDENTIAL] : [];
-	return [...credentials];
+	if (provider !== AGY_PROVIDER) return [...credentials];
+	const markers = credentials.map(credential =>
+		credential.type === "api_key" && agyAccountEmail(credential.key) !== undefined
+			? credential.key
+			: AGY_PROVIDER_MARKER,
+	);
+	return [...new Set(markers)].map(key => ({ ...AGY_MARKER_CREDENTIAL, key }));
 }
 
 export function serializeCredential(provider: string, incoming: AuthCredential): SerializedCredentialRecord | null {

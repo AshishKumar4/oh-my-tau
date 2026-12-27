@@ -31,6 +31,7 @@ import type {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type {
 	ClientCapabilities,
 	ContentBlock,
@@ -124,6 +125,8 @@ class FakeAgy implements AgyTransport {
 	/** Prompts agy refuses while the running one waits for a permission or question answer, as agy 1.5.25 does. */
 	refuseWhileAwaitingAnswer = 0;
 	failLoad = false;
+	/** No sign-in in this process's home: agy refuses to open a conversation. */
+	signedOut = false;
 	/**
 	 * The text blocks a load replays from the saved conversation, in runs agy answered: one user chunk per block, and
 	 * prompts agy took back to back replay as one run (measured on 1.5.25).
@@ -176,6 +179,7 @@ class FakeAgy implements AgyTransport {
 			},
 			loadSession: async params => {
 				this.sessionMeta.push(params._meta);
+				if (this.signedOut) throw new RequestError(-32000, "Authentication required");
 				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
@@ -1807,6 +1811,112 @@ describe("following agy's sign-in", () => {
 		);
 		expect(String(error)).toContain("Antigravity CLI rate limited: Individual quota reached.");
 		expect(state.instances).toHaveLength(1);
+	});
+});
+
+// Contract: with several agy accounts, a spent quota moves the running step to the next account in the same
+// conversation. The user sees one reply; the error surfaces only when no account is left.
+describe("several agy accounts", () => {
+	const QUOTA = "\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 127h53m50s.\n";
+
+	async function pool(homes: string[], signedOut: string[] = []) {
+		const state = await fixture({
+			signInScope: () => undefined,
+			startTransport: async input => {
+				const agy = new FakeAgy(input);
+				agy.signedOut = signedOut.includes(input.geminiDir);
+				state.instances.push(agy);
+				state.started.push(agy);
+				return agy;
+			},
+		});
+		const errors: Error[] = [];
+		const [accountHome, ...rest] = homes;
+		const nextAccountHome = async (error: Error) => {
+			errors.push(error);
+			return rest.shift();
+		};
+		return { ...state, errors, options: { accountHome, nextAccountHome } };
+	}
+
+	it("continues the reply on the next account when the quota runs out, and stays there", async () => {
+		const state = await pool(["/accounts/alice", "/accounts/bob"]);
+		const run = step(state.host, [user("check the runs")], {}, undefined, state.options);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		alice.text("Checking the runs.");
+		alice.usage();
+		alice.text(QUOTA);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const bob = await state.started.next();
+		const resumed = await bob.prompts.next();
+		expect(alice.closed).toBe(true);
+		expect([alice.options.geminiDir, bob.options.geminiDir]).toEqual(["/accounts/alice", "/accounts/bob"]);
+		expect(bob.loads).toEqual([alice.created[0]]);
+		expect(resumed.request.prompt).toEqual([{ type: "text", text: "Continue." }]);
+		expect(AIError.isUsageLimit(state.errors[0])).toBe(true);
+		bob.text("All runs passed.");
+		resumed.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const text = replyText(run.writer.output);
+		expect(text).toContain("Checking the runs.");
+		expect(text).toContain("All runs passed.");
+		expect(text).not.toContain("quota");
+
+		const next = step(state.host, [user("check the runs"), run.writer.output, user("thanks")], {}, undefined, {
+			accountHome: "/accounts/bob",
+		});
+		const same = await bob.prompts.next();
+		bob.text("You are welcome.");
+		same.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+		expect(state.instances).toHaveLength(2);
+	});
+
+	it("passes over an account that is signed out, and reports the quota when none is left", async () => {
+		const state = await pool(["/accounts/alice", "/accounts/bob", "/accounts/carol"], ["/accounts/bob"]);
+		const run = step(state.host, [user("check the runs")], {}, undefined, state.options);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		alice.text("Checking the runs.");
+		alice.usage();
+		alice.text(QUOTA);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await state.started.next();
+		const carol = await state.started.next();
+		const resumed = await carol.prompts.next();
+		expect(carol.options.geminiDir).toBe("/accounts/carol");
+		expect(state.errors.map(error => AIError.status(error))).toEqual([429, 401]);
+		carol.text("Still checking.");
+		carol.usage();
+		carol.text(QUOTA);
+		resumed.response.resolve({ stopReason: "end_turn" });
+		const error = await run.done.then(
+			() => undefined,
+			(failure: unknown) => failure,
+		);
+		expect(String(error)).toContain("Individual quota reached.");
+		expect(state.instances).toHaveLength(3);
+	});
+
+	it("moves an idle session when OMP picks another account for it", async () => {
+		const state = await pool(["/accounts/alice"]);
+		const first = step(state.host, [user("hello")], {}, undefined, state.options);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		alice.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const second = step(state.host, [user("hello"), first.writer.output, user("continue")], {}, undefined, {
+			accountHome: "/accounts/bob",
+		});
+		const bob = await state.started.next();
+		const continuation = await bob.prompts.next();
+		expect(bob.loads).toEqual(alice.created);
+		expect(continuation.request.prompt).toEqual([{ type: "text", text: "continue" }]);
+		bob.text("Continued.");
+		continuation.response.resolve({ stopReason: "end_turn" });
+		await second.done;
 	});
 });
 

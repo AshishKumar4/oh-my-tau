@@ -261,6 +261,32 @@ describe("streamSimple resolver auth retry", () => {
 		if (cause) expect(contexts[1]?.error).toMatchObject(cause);
 	});
 
+	it("lets a provider continue the reply it has begun on the next credential", async () => {
+		const contexts: ApiKeyResolveContext[] = [];
+		const attempts = provider(() => stream => {
+			void (async () => {
+				const begun = assistant(["begun"]);
+				stream.push({ type: "start", partial: begun });
+				stream.push({ type: "text_start", contentIndex: 0, partial: begun });
+				const next = await attempts[0]?.rotateApiKey?.(usageLimitError());
+				const message = assistant(["begun", String(next)]);
+				stream.push({ type: "done", reason: "stop", message });
+			})();
+		});
+		const result = await streamSimple(model, context, {
+			apiKey: context => {
+				contexts.push(context);
+				return context.error === undefined
+					? { apiKey: "first", credentialId: 1 }
+					: { apiKey: "second", credentialId: 2 };
+			},
+		}).result();
+		expect(attempts).toHaveLength(1);
+		expect(result.content.map(block => (block.type === "text" ? block.text : ""))).toEqual(["begun", "second"]);
+		expect(result.credentialId).toBe(2);
+		expect(contexts.at(-1)).toMatchObject({ lastChance: true, previousKey: "first" });
+	});
+
 	it("does not retry after replay-unsafe content has been emitted", async () => {
 		const failure = authError();
 		provider(() => stream => {
