@@ -171,7 +171,7 @@ export interface AgyHostOptions {
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	schedule?: AgyScheduler;
-	/** The account agy is signed in to now (see {@link agySignInScope}). */
+	/** The sign-in agy has now (see {@link agySignInScope}). */
 	signInScope?: () => string | undefined;
 }
 
@@ -180,7 +180,7 @@ interface AgyProcess extends AgyTransport {
 	toolsKey: string;
 	tools: ReadonlyMap<string, McpToolDefinition>;
 	cwd: string;
-	/** The account agy was signed in to when this process started; the process keeps it. */
+	/** The sign-in agy had when this process started; the process keeps its account. */
 	signInScope: string | undefined;
 	onClosed(): void;
 	/** Session `_meta` carrying OMP's system-prompt addition, when this agy accepts one. */
@@ -321,7 +321,7 @@ export class AgyHost implements ProviderSessionState {
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			schedule: options.schedule ?? scheduleTimer,
-			signInScope: options.signInScope ?? agySignInScope,
+			signInScope: options.signInScope ?? (() => agySignInScope(geminiDir)),
 		};
 		if (
 			this.#options.holdLimitMs <= 0 ||
@@ -633,9 +633,21 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	/**
+	 * Stop an idle process that runs on an account agy has signed out of; the next step starts one on the new account.
+	 * Left running, its hourly token refresh writes the old account over the new sign-in.
+	 */
+	leaveOldAccount(): void {
+		const idle = !this.#step && !this.#turn && !this.#bridge && !this.#cancelling;
+		if (!idle || (this.#pending && this.#pending.state !== "detached")) return;
+		if (!this.#process || !this.#signedInElsewhere(this.#process)) return;
+		logger.debug("Antigravity CLI stops an idle process on the account agy signed out of");
+		this.#retireProcess();
+	}
+
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
 	close(reason: Error = new Error("Antigravity CLI session closed")): void {
-		liveHosts.delete(this);
+		removeLiveHost(this);
 		this.#fail(reason);
 	}
 
@@ -666,18 +678,23 @@ export class AgyHost implements ProviderSessionState {
 		return this.#process;
 	}
 
-	async #startProcess(tools: McpToolDefinition[], toolsKey: string, cwd: string, step: ActiveStep): Promise<void> {
+	/** Stop the process and keep a tool call OMP still runs after its turn ended: the next process gets its result. */
+	#retireProcess(): void {
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
-		const previous = this.#process;
 		this.#stopProcess();
 		if (detached) {
 			this.#pending = detached;
 			this.#ledger = ledger;
 		}
-		if (previous) await this.#setup(previous.exited);
+	}
+
+	async #startProcess(tools: McpToolDefinition[], toolsKey: string, cwd: string, step: ActiveStep): Promise<void> {
+		this.#retireProcess();
+		// A stopped process lets go of the conversation when it exits.
+		await this.#setup(Promise.all(this.#exits));
 		assertAdmitted();
-		liveHosts.add(this);
+		addLiveHost(this);
 		const token = {};
 		// Read before agy starts: a sign-in made while it starts moves it again at the next step, never the reverse.
 		const signInScope = this.#options.signInScope();
@@ -738,6 +755,7 @@ export class AgyHost implements ProviderSessionState {
 				if (this.#process === agy) this.#fail(new Error(`Antigravity CLI exited with code ${code}`));
 			},
 			() => {
+				this.#exits.delete(transport.exited);
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI process exit failed"));
 			},
 		);
@@ -1570,8 +1588,32 @@ function assertAdmitted(): void {
 	if (isProviderDisabled(AGY_PROVIDER)) throw pauseError();
 }
 
-/** Hosts that have started agy; a pause stops every one of them at once. */
+/** How often idle processes are checked against agy's sign-in: far below agy's hourly token refresh. */
+const SIGN_IN_CHECK_MS = 5_000;
+
+/** Hosts that have started agy; a pause stops every one of them at once, a new sign-in the idle ones. */
 const liveHosts = new Set<AgyHost>();
+let signInCheck: NodeJS.Timeout | undefined;
+
+function addLiveHost(host: AgyHost): void {
+	liveHosts.add(host);
+	signInCheck ??= setInterval(() => {
+		try {
+			for (const live of liveHosts) live.leaveOldAccount();
+		} catch (error) {
+			// The next step reads the sign-in again and reports what it cannot read.
+			logger.warn("Antigravity CLI sign-in check failed", { error: String(error) });
+		}
+	}, SIGN_IN_CHECK_MS).unref();
+}
+
+function removeLiveHost(host: AgyHost): void {
+	liveHosts.delete(host);
+	if (liveHosts.size > 0) return;
+	clearInterval(signInCheck);
+	signInCheck = undefined;
+}
+
 onDisabledProvidersChange(() => {
 	if (!isProviderDisabled(AGY_PROVIDER)) return;
 	for (const host of liveHosts) host.close(pauseError());
@@ -1594,7 +1636,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",
-				env: agyLaunchEnv(),
+				env: agyLaunchEnv(options.geminiDir),
 			},
 		);
 		let closed = false;

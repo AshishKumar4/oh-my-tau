@@ -1730,6 +1730,68 @@ describe("following agy's sign-in", () => {
 		expect(run.writer.output.stopReason).toBe("stop");
 	});
 
+	it("stops an idle process on the account agy signed out of, and continues its conversation on the new one", async () => {
+		const state = await signedIn("u-alice");
+		const first = step(state.host, [user("hello")]);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		state.account.scope = "u-bob";
+		// A running step keeps its process.
+		state.host.leaveOldAccount();
+		expect(alice.closed).toBe(false);
+		alice.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const id = state.host.conversationId;
+		if (!id) throw new Error("Completed turn lost its conversation");
+
+		// Signed out, the idle process stays: no other account could serve the session.
+		state.account.scope = undefined;
+		state.host.leaveOldAccount();
+		expect(alice.closed).toBe(false);
+		state.account.scope = "u-bob";
+		state.host.leaveOldAccount();
+		expect(alice.closed).toBe(true);
+		expect(state.instances).toHaveLength(1);
+
+		const second = step(state.host, [user("hello"), first.writer.output, user("continue")]);
+		const bob = await state.started.next();
+		const continuation = await bob.prompts.next();
+		expect(bob.loads).toEqual([id]);
+		expect(continuation.request.prompt).toEqual([{ type: "text", text: "continue" }]);
+		state.host.leaveOldAccount();
+		expect(bob.closed).toBe(false);
+		bob.text("Continued.");
+		continuation.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		expect(replyText(second.writer.output)).toBe("Continued.");
+	});
+
+	it("delivers the result of a tool that outlived its process to the new account's process", async () => {
+		const account = { scope: "u-alice" };
+		const state = await parked({ holdLimitMs: 10, signInScope: () => account.scope });
+		account.scope = "u-bob";
+		// agy still waits for the tool: its turn is alive.
+		state.host.leaveOldAccount();
+		expect(state.fake.closed).toBe(false);
+		state.clock.fire(10);
+		await state.fake.cancellations.next();
+		await state.output;
+		await Bun.sleep(1);
+		state.host.leaveOldAccount();
+		expect(state.fake.closed).toBe(true);
+
+		const late = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
+		const bob = await state.started.next();
+		const prompt = await bob.prompts.next();
+		expect(bob.loads).toEqual(state.fake.created);
+		expect(textOf(prompt.request.prompt)).toContain("late actual body");
+		bob.text("Late result received.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await late.done;
+		expect(replyText(late.writer.output)).toBe("Late result received.");
+	});
+
 	it("still reports the quota when agy is signed in to the account that ran out", async () => {
 		const state = await signedIn("u-alice");
 		const run = step(state.host, [user("check the runs")]);

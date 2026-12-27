@@ -1,5 +1,5 @@
 /** Managed agy releases, installed from Google's manifest without running its shell-profile installer. */
-import { readFileSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -74,32 +74,25 @@ export function agyGeminiDir(): string {
 }
 
 /**
- * The account agy is signed in to, as the non-secret user-scope id agy writes to `credential-user-scope` in its
- * user configuration folder when the user signs in, and removes when they sign out. A process started earlier keeps
- * the account it started on. Undefined while agy is signed out, or for an agy that keeps no such file. OMP reads no
- * credential to tell accounts apart.
+ * The copy of its sign-in agy keeps outside the system keyring. A sign-in made by an agy that cannot reach the
+ * keyring lands only here, while the keyring still holds the previous account; from then on every sign-in and token
+ * refresh writes it, and signing out deletes it. So while it exists it is never older than the keyring. OMP looks
+ * only at whether it exists.
  */
-export function agySignInScope(env: Record<string, string | undefined> = Bun.env): string | undefined {
-	try {
-		return readFileSync(path.join(agyUserConfigDir(env), "credential-user-scope"), "utf8").trim() || undefined;
-	} catch (error) {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	}
+function agySignInFile(geminiDir: string): string {
+	return path.join(geminiDir, "antigravity-cli", "antigravity-oauth-token-unified");
 }
 
-/** agy's user configuration folder: `antigravity` under the folder Go's `os.UserConfigDir` names. */
-function agyUserConfigDir(env: Record<string, string | undefined>): string {
-	switch (process.platform) {
-		case "win32":
-			return path.join(env.AppData ?? path.join(os.homedir(), "AppData", "Roaming"), "antigravity");
-		case "darwin":
-			return path.join(os.homedir(), "Library", "Application Support", "antigravity");
-		default: {
-			const xdg = env.XDG_CONFIG_HOME;
-			return path.join(xdg && path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), ".config"), "antigravity");
-		}
-	}
+/**
+ * Identifies the sign-in agy has now in `geminiDir`, without reading a credential. A process started earlier keeps
+ * the account it started on, so a changed value means it may run on an account the user has left. Undefined while
+ * agy is signed out. It names when agy created its `antigravity-unified-session` marker, which signing out removes
+ * and a token refresh leaves alone, and which copy of the sign-in is current (see {@link agySignInFile}).
+ */
+export function agySignInScope(geminiDir: string): string | undefined {
+	const session = statSync(path.join(geminiDir, "antigravity-unified-session"), { throwIfNoEntry: false });
+	if (!session) return undefined;
+	return `${session.mtimeMs} ${existsSync(agySignInFile(geminiDir)) ? "file" : "keyring"}`;
 }
 
 /** agy's default auto-compaction threshold under OMP: a share of the model's window. */
@@ -111,21 +104,32 @@ export const AGY_AUTO_COMPACT_DEFAULT = "90%";
  */
 const AGY_SSH_SESSION_VARIABLES = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] as const;
 
+/** A session bus address nothing listens on: agy finds no keyring there and reads its sign-in file. */
+const NO_SESSION_BUS = "unix:path=/nonexistent";
+
 /**
  * The environment every agy process OMP starts runs with: OMP's own, plus settings agy reads.
  * - SSH session variables are dropped: agy runs as a child of OMP on this machine, and a terminal
  *   (often tmux) can keep them long after its SSH connection ended. Without them, every OMP session
  *   uses the sign-in that `agy` keeps on this machine, whatever terminal OMP started from.
+ * - While agy's sign-in file exists, Linux agy gets no session bus: it would read the keyring first, which can
+ *   still hold the account the user left (see {@link agySignInFile}).
  * - `AGY_CLI_DISABLE_AUTO_UPDATE`: the user's agy, or OMP's managed install, updates on its own.
  * - `AGY_CLI_AUTO_COMPACT_OVERRIDE`: agy's own compaction threshold, `90%` unless the user set it.
  */
-export function agyLaunchEnv(base: Record<string, string | undefined> = Bun.env): Record<string, string | undefined> {
+export function agyLaunchEnv(
+	geminiDir: string,
+	base: Record<string, string | undefined> = Bun.env,
+): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {
 		...base,
 		AGY_CLI_DISABLE_AUTO_UPDATE: "1",
 		AGY_CLI_AUTO_COMPACT_OVERRIDE: base.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? AGY_AUTO_COMPACT_DEFAULT,
 	};
 	for (const name of AGY_SSH_SESSION_VARIABLES) delete env[name];
+	if (process.platform === "linux" && existsSync(agySignInFile(geminiDir))) {
+		env.DBUS_SESSION_BUS_ADDRESS = NO_SESSION_BUS;
+	}
 	return env;
 }
 
