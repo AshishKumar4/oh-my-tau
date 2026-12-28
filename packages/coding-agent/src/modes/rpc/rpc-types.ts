@@ -78,6 +78,7 @@ export type RpcCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
+	| { id?: string; type: "get_status" }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
 	| {
@@ -201,6 +202,9 @@ export type RpcCommand =
 // ============================================================================
 // RPC State
 // ============================================================================
+
+/** {@link RpcSessionState} without the prompt and tool schemas, which make up most of it. */
+export type RpcSessionStatus = Omit<RpcSessionState, "systemPrompt" | "dumpTools">;
 
 export interface RpcSessionState {
 	model?: Model;
@@ -504,6 +508,7 @@ export type RpcResponse =
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
+	| { id?: string; type: "response"; command: "get_status"; success: true; data: RpcSessionStatus }
 	| {
 			id?: string;
 			type: "response";

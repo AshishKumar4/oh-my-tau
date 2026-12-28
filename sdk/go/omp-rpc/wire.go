@@ -8968,6 +8968,13 @@ func (c Commands) GetState(ctx context.Context) (SessionState, error) {
 	return out, err
 }
 
+// GetStatus sends "get_status": `get_state` without the system prompt and tool schemas: a few KB, for a client that follows the session.
+func (c Commands) GetStatus(ctx context.Context) (SessionState, error) {
+	var out SessionState
+	err := c.call(ctx, "get_status", nil, 0, &out)
+	return out, err
+}
+
 // SetFastModeCommand holds the parameters of "set_fast_mode".
 type SetFastModeCommand struct {
 	Enabled bool `json:"enabled"`

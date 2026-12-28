@@ -153,6 +153,7 @@ Important edge behavior from runtime:
 ### State
 
 - `{ id?, type: "get_state" }`
+- `{ id?, type: "get_status" }` → `get_state` without `systemPrompt` and `dumpTools`, which make up most of its size: use it to follow a session
 - `{ id?, type: "set_fast_mode", enabled: boolean }`
 - `{ id?, type: "set_slow_mode", enabled: boolean }`
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
@@ -1875,6 +1876,8 @@ type as omptype schemas. `bun run gen:rpc` emits:
   trait implemented by one params struct per command (crate `omp-rpc`).
 - `sdk/go/omp-rpc/wire.go`: Go types, frame decoders, and one `Commands` method per
   command (module `github.com/can1357/oh-my-pi/sdk/go/omp-rpc`).
+- `sdk/swift/omp-rpc/Sources/OmpRpc/Wire.swift`: Swift types and one struct per command
+  (package `OmpRpc`); it brings no transport.
 
 The Rust and Go packages ship hand-written process transports on top of the
 generated types: they negotiate v2 and reassemble chunks, page message history,

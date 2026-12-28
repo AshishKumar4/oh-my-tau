@@ -86,7 +86,7 @@ class SessionWatch {
 		this.#send({ type: "set_form_dialog", format: "fields" });
 		const events = ["agent_start", "agent_end", "tool_execution_start", "tool_execution_end"];
 		this.#send({ type: "set_event_filter", events });
-		this.#send({ type: "get_state" });
+		this.#send({ type: "get_status" });
 	}
 
 	get ready(): boolean {
@@ -124,7 +124,7 @@ class SessionWatch {
 	#onFrame(frame: Record<string, unknown>): void {
 		switch (frame.type) {
 			case "response":
-				if (frame.command !== "get_state" || !isRecord(frame.data)) return;
+				if (frame.command !== "get_status" || !isRecord(frame.data)) return;
 				this.#ready = true;
 				this.#streaming = frame.data.isStreaming === true;
 				break;

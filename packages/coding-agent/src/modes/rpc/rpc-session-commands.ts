@@ -40,6 +40,7 @@ import type {
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
 	RpcSessionState,
+	RpcSessionStatus,
 	RpcSubagentSubscriptionLevel,
 } from "./rpc-types";
 import { requireSwitched } from "../../session/model-switch";
@@ -52,6 +53,7 @@ const RPC_SESSION_COMMANDS = [
 	"abort_branch_summary",
 	"set_label",
 	"get_state",
+	"get_status",
 	"set_fast_mode",
 	"set_slow_mode",
 	"get_available_commands",
@@ -311,6 +313,47 @@ export class RpcSessionCommands {
 		this.#modelPicker = new RpcModelPicker(session);
 	}
 
+	/** The session as a client shows it. */
+	#status(): RpcSessionStatus {
+		const session = this.#session;
+		const queuedMessages = session.getQueuedMessages();
+		return {
+			model: session.model,
+			thinkingLevel: session.thinkingLevel,
+			configuredThinkingLevel: session.configuredThinkingLevel(),
+			thinkingLevels: session.getAvailableEffortSelectors(),
+			isStreaming: session.isStreaming,
+			isCompacting: session.isCompacting,
+			steeringMode: session.steeringMode,
+			followUpMode: session.followUpMode,
+			interruptMode: session.interruptMode,
+			sessionFile: session.sessionFile,
+			sessionId: session.sessionManager.getSessionId(),
+			sessionName: session.sessionName,
+			autoCompactionEnabled: session.autoCompactionEnabled,
+			queuedMessageCount: session.queuedMessageCount,
+			hasPendingAsyncWork: session.wakeSources !== undefined,
+			// A scheduled goal continuation will start a turn: not settled.
+			isSettled: isSessionSettled(session, this.#goal.turnScheduled),
+			queuedMessages: {
+				steering: [...queuedMessages.steering],
+				followUp: [...queuedMessages.followUp],
+				liveSteered: queuedMessages.liveSteered,
+			},
+			todoPhases: session.getTodoPhases(),
+			fastModeEnabled: session.isFastModeEnabled(),
+			tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
+			fastModeActive: session.isFastModeActive(),
+			slowModeSupported: session.isSlowModeSupported(),
+			slowModeEnabled: session.isSlowModeEnabled(),
+			slowModeScope: session.getSlowModeScope(),
+			usageLimit: session.getUsageLimitState(),
+			messageCount: session.messages.length,
+			contextUsage: session.getContextUsage(),
+			goal: session.getGoalModeState() ?? null,
+		};
+	}
+
 	async handle(command: RpcSessionCommand): Promise<RpcResponse> {
 		const session = this.#session;
 		const id = command.id;
@@ -353,42 +396,16 @@ export class RpcSessionCommands {
 				return rpcSuccess(id, "set_label");
 			}
 
+			case "get_status": {
+				await this.#goal.settled();
+				return rpcSuccess(id, command.type, this.#status());
+			}
+
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await this.#goal.settled();
-				const queuedMessages = session.getQueuedMessages();
 				const state: RpcSessionState = {
-					model: session.model,
-					thinkingLevel: session.thinkingLevel,
-					configuredThinkingLevel: session.configuredThinkingLevel(),
-					thinkingLevels: session.getAvailableEffortSelectors(),
-					isStreaming: session.isStreaming,
-					isCompacting: session.isCompacting,
-					steeringMode: session.steeringMode,
-					followUpMode: session.followUpMode,
-					interruptMode: session.interruptMode,
-					sessionFile: session.sessionFile,
-					sessionId: session.sessionManager.getSessionId(),
-					sessionName: session.sessionName,
-					autoCompactionEnabled: session.autoCompactionEnabled,
-					queuedMessageCount: session.queuedMessageCount,
-					hasPendingAsyncWork: session.wakeSources !== undefined,
-					// A scheduled goal continuation will start a turn: not settled.
-					isSettled: isSessionSettled(session, this.#goal.turnScheduled),
-					queuedMessages: {
-						steering: [...queuedMessages.steering],
-						followUp: [...queuedMessages.followUp],
-						liveSteered: queuedMessages.liveSteered,
-					},
-					todoPhases: session.getTodoPhases(),
-					fastModeEnabled: session.isFastModeEnabled(),
-					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
-					fastModeActive: session.isFastModeActive(),
-					slowModeSupported: session.isSlowModeSupported(),
-					slowModeEnabled: session.isSlowModeEnabled(),
-					slowModeScope: session.getSlowModeScope(),
-					usageLimit: session.getUsageLimitState(),
-					messageCount: session.messages.length,
+					...this.#status(),
 					systemPrompt: session.systemPrompt,
 					dumpTools: session.agent.state.tools.map(tool => ({
 						name: tool.name,
@@ -396,8 +413,6 @@ export class RpcSessionCommands {
 						parameters: toolWireSchema(tool),
 						examples: tool.examples,
 					})),
-					contextUsage: session.getContextUsage(),
-					goal: session.getGoalModeState() ?? null,
 				};
 				return rpcSuccess(id, "get_state", state);
 			}

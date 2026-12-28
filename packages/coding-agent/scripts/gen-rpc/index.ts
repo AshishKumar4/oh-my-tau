@@ -7,6 +7,7 @@
  * - `sdk/python/omp-rpc/src/omp_rpc/_wire.py`: Python types, parsers, and client methods
  * - `sdk/rust/omp-rpc/src/wire.rs`: Rust serde types, frame decoders, and `Command` impls
  * - `sdk/go/omp-rpc/wire.go`: Go types, frame decoders, and `Commands` methods
+ * - `sdk/swift/omp-rpc/Sources/OmpRpc/Wire.swift`: Swift types and command structs
  */
 import * as path from "node:path";
 import { buildRpcWireBundle } from "../../src/modes/rpc/wire";
@@ -14,6 +15,7 @@ import { emitGo } from "./go";
 import { buildWireModel } from "./model";
 import { emitPython } from "./python";
 import { emitRust } from "./rust";
+import { emitSwift } from "./swift";
 import { emitTypeScript } from "./typescript";
 
 const PACKAGE_DIR = path.resolve(import.meta.dir, "../..");
@@ -30,6 +32,7 @@ export function generateRpcArtifacts(): Map<string, string> {
 		[path.join(SDK_DIR, "python/omp-rpc/src/omp_rpc/_wire.py"), emitPython(model)],
 		[path.join(SDK_DIR, "rust/omp-rpc/src/wire.rs"), emitRust(model)],
 		[path.join(SDK_DIR, "go/omp-rpc/wire.go"), emitGo(model)],
+		[path.join(SDK_DIR, "swift/omp-rpc/Sources/OmpRpc/Wire.swift"), emitSwift(model)],
 	]);
 }
 

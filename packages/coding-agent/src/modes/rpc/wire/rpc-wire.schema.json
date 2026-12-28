@@ -175,6 +175,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_status",
+				"doc": "`get_state` without the system prompt and tool schemas: a few KB, for a client that follows the session.",
+				"params": null,
+				"result": "SessionState",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "set_fast_mode",
 				"doc": "Enable or disable fast mode for the session.",
 				"params": "SetFastModeParams",

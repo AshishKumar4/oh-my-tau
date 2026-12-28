@@ -7010,6 +7010,20 @@ impl Command for GetStateCommand {
 	}
 }
 
+/// `get_state` without the system prompt and tool schemas: a few KB, for a client that follows the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetStatusCommand {}
+
+impl Command for GetStatusCommand {
+	const NAME: &'static str = "get_status";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SessionState;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SessionState>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
 /// Enable or disable fast mode for the session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetFastModeCommand {

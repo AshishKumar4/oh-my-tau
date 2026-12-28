@@ -4041,6 +4041,11 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_session_state(self._command("get_state", params), "get_state")
 
+    def get_status(self) -> SessionState:
+        """`get_state` without the system prompt and tool schemas: a few KB, for a client that follows the session."""
+        params: dict[str, object] = {}
+        return parse_session_state(self._command("get_status", params), "get_status")
+
     def set_fast_mode(self, enabled: bool) -> FastModeResult:
         """Enable or disable fast mode for the session."""
         params: dict[str, object] = {}

@@ -100,6 +100,11 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 
 	{ name: "get_state", doc: "Snapshot the session state.", result: "SessionState" },
 	{
+		name: "get_status",
+		doc: "`get_state` without the system prompt and tool schemas: a few KB, for a client that follows the session.",
+		result: "SessionState",
+	},
+	{
 		name: "set_fast_mode",
 		doc: "Enable or disable fast mode for the session.",
 		params: { enabled: "boolean" },
