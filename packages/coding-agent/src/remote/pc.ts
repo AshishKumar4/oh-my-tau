@@ -114,8 +114,15 @@ export async function usageSummary(agy: AgyAccounts): Promise<UsageSummary> {
 		);
 		const accounts = stored.map(({ id, provider, credential, disabledCause }): UsageAccount => {
 			const { email, accountId } = credential.type === "oauth" ? credential : {};
+			// Some providers name no email: a sign-in that is the only one of its provider needs none.
+			const isOnly =
+				stored.filter(entry => entry.provider === provider && entry.credential.type === "oauth").length === 1;
 			const same = rows.filter(
-				row => row.provider === provider && email && row.identity.email?.toLowerCase() === email.toLowerCase(),
+				row =>
+					row.provider === provider &&
+					(email
+						? row.identity.email?.toLowerCase() === email.toLowerCase()
+						: isOnly && credential.type === "oauth"),
 			);
 			const row = same.find(row => row.identity.accountId === accountId) ?? same[0];
 			if (row) rows.splice(rows.indexOf(row), 1);

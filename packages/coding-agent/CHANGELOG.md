@@ -4,7 +4,7 @@
 
 ### Added
 
-- `omp remote` lets a paired phone follow and control this PC's sessions over a private network: pairing by QR code and a confirmed six-digit code, device keys, instant removal, a hub with every session and its open question, starting, resuming and ending sessions, usage, statistics, settings, timed account holds and clearing rate-limit blocks ([docs](../../docs/remote.md))
+- `omp remote` lets a paired phone follow and control this PC's sessions over a private network: pairing by QR code and a confirmed six-digit code, device keys, instant removal, a hub with every session and its open question, starting, resuming and ending sessions, usage, statistics, settings, timed account holds, clearing rate-limit blocks, and the limits and Google accounts of Antigravity CLI ([docs](../../docs/remote.md))
 - A terminal session serves the RPC protocol on a private local socket (`~/.omp/run/sessions/<pid>.sock`), so another client of the same user can follow and control it beside the terminal: prompts, questions, stop, model, subagents and session switches
 - RPC `get_status` answers like `get_state` without the system prompt and tool schemas, which were over 90% of it
 - Swift types for the RPC protocol (`sdk/swift/omp-rpc`)

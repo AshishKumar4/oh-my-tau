@@ -25,7 +25,8 @@ From the phone you can also:
 - Start a session in a folder, or resume a saved one. It runs in `tmux`, so it needs no window and keeps running when the service stops. Open it on the PC with `tmux -L omp-remote attach`.
 - End a session. It saves first, as when its terminal closes.
 - Read usage and statistics.
-- Set an account aside, until a time you choose or until you release it, and clear the rate limits omp waits out.
+- Set an account aside, until a time you choose or until you release it, let sessions use one account of a provider only, and clear the rate limits omp waits out.
+- See what is left of the Google accounts of `agy`, add one, and sign in or out. `agy` asks Google for the limits at most every 5 minutes, and only while the app asks for them. To sign in, open the page on the phone and paste the code Google shows; omp does not see the sign-in itself.
 - Change settings. Credentials are never sent: the phone sees only whether one is set, and they can be changed only on the PC.
 
 ## Security
