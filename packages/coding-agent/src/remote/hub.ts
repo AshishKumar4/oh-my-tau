@@ -7,7 +7,10 @@
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
  *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held, until?, family?}
- *                                                    {id, op:"unblock", provider, credentialId}
+ *                                                    {id, op:"unblock" | "use" | "signOut", provider, credentialId}
+ *          {id, op:"signIn", add?, accepted?} answers {warning} until the user accepts it, then {id, url}: the phone
+ *                                                    opens it, and sends what Google shows there with
+ *          {id, op:"signInCode", signIn, code}
  *   hub    {t:"result", id, data} | {t:"result", id, error}
  *
  *   phone  {op:"open", pid} | {op:"close", pid}      open and close a session; its conversation is read from its
@@ -16,6 +19,7 @@
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
 import { createConnection, type Socket } from "node:net";
+import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
@@ -43,7 +47,9 @@ import {
 	themeNames,
 	unblockAccount,
 	usageSummary,
+	useOnly,
 } from "./pc";
+import { AgyAccounts } from "./agy";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
 import { Transcript } from "./transcript";
@@ -429,6 +435,7 @@ function isRunning(pid: number): boolean {
 
 export class Hub {
 	readonly #lifetime = new AbortController();
+	readonly #agy = new AgyAccounts();
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	readonly #joinedAt = new Map<number, number>();
@@ -648,7 +655,7 @@ export class Hub {
 	async #run(request: Record<string, unknown>): Promise<unknown> {
 		switch (request.op) {
 			case "usage":
-				return usageSummary();
+				return usageSummary(this.#agy);
 			case "stats":
 				return statsSummary(typeof request.range === "string" ? request.range : undefined);
 			case "recent":
@@ -681,6 +688,18 @@ export class Hub {
 					until: typeof request.until === "number" ? request.until : undefined,
 					family: typeof request.family === "string" ? request.family : undefined,
 				});
+				return {};
+			case "use":
+				if (typeof request.provider !== "string") throw new Error("Name an account");
+				await useOnly(request.provider, Number(request.credentialId));
+				return {};
+			case "signIn":
+				return this.#agy.signIn({ add: request.add === true, accepted: request.accepted === true });
+			case "signInCode":
+				return this.#agy.enterCode(String(request.signIn), String(request.code));
+			case "signOut":
+				if (request.provider !== AGY_PROVIDER) throw new Error("Sign out of this account on your PC");
+				await this.#agy.signOut(Number(request.credentialId));
 				return {};
 			case "unblock":
 				if (typeof request.provider !== "string") throw new Error("Name an account");

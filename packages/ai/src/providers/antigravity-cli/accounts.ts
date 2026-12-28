@@ -61,56 +61,64 @@ export async function removeAgyAccount(marker: string): Promise<void> {
 const SIGN_IN_URL = /https:\/\/accounts\.google\.com\/\S+(?=\s)/;
 const SIGNED_IN = /^Logged in as (\S+@\S+?)\.?$/m;
 
-/** Sign one more Google account in through agy's own login. Returns the marker to store for it. */
-export async function signInAgyAccount(binary: string, ctrl: OAuthController): Promise<string> {
+/** Sign in through agy's own login; `home` is where agy keeps it, its normal one by default. Returns the email. */
+async function runAgyLogin(binary: string, ctrl: OAuthController, home?: string): Promise<string> {
 	const askCode = ctrl.onManualCodeInput ?? (() => ctrl.onPrompt?.({ message: "Paste the code Google shows:" }));
+	const child = Bun.spawn([binary, "acp", "--login", ...(home ? ["--gemini-dir", home] : [])], {
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "ignore",
+		signal: ctrl.signal,
+		// OMP shows the link itself.
+		env: { ...agyLaunchEnv(home ?? agyGeminiDir()), BROWSER: "true", DISPLAY: undefined, WAYLAND_DISPLAY: undefined },
+	});
+	try {
+		let output = "";
+		let asked = false;
+		const decoder = new TextDecoder();
+		for await (const chunk of child.stdout) {
+			output += decoder.decode(chunk, { stream: true });
+			const url = asked ? undefined : SIGN_IN_URL.exec(output)?.[0];
+			if (!url) continue;
+			asked = true;
+			ctrl.onAuth?.({ url, instructions: "Sign in with the Google account, then paste the code Google shows." });
+			const code = await askCode(ctrl.signal);
+			ctrl.signal?.throwIfAborted();
+			child.stdin.write(`${code?.trim() ?? ""}\n`);
+			await child.stdin.flush();
+		}
+		const status = await child.exited;
+		ctrl.signal?.throwIfAborted();
+		const email = SIGNED_IN.exec(output)?.[1];
+		if (status !== 0 || !email) {
+			const reason = output.trim().split("\n").at(-1) || `agy exited with code ${status}`;
+			throw new AIError.OAuthError(`agy could not sign in: ${reason}`, {
+				kind: "validation",
+				provider: AGY_PROVIDER,
+			});
+		}
+		return email;
+	} finally {
+		child.kill("SIGKILL");
+	}
+}
+
+/** Sign agy itself in: the account in its normal home, which the user's own agy runs on too. */
+export function signInAgy(binary: string, ctrl: OAuthController): Promise<string> {
+	return runAgyLogin(binary, ctrl);
+}
+
+/** Sign one more Google account in. Returns the marker to store for it. */
+export async function signInAgyAccount(binary: string, ctrl: OAuthController): Promise<string> {
 	// agy names the account only once it is signed in.
 	const home = path.join(agyAccountsDir(), `.sign-in-${crypto.randomUUID()}`);
 	try {
 		linkSharedState(home);
-		const child = Bun.spawn([binary, "acp", "--login", "--gemini-dir", home], {
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "ignore",
-			signal: ctrl.signal,
-			// OMP shows the link itself.
-			env: { ...agyLaunchEnv(home), BROWSER: "true", DISPLAY: undefined, WAYLAND_DISPLAY: undefined },
-		});
-		try {
-			let output = "";
-			let asked = false;
-			const decoder = new TextDecoder();
-			for await (const chunk of child.stdout) {
-				output += decoder.decode(chunk, { stream: true });
-				const url = asked ? undefined : SIGN_IN_URL.exec(output)?.[0];
-				if (!url) continue;
-				asked = true;
-				ctrl.onAuth?.({
-					url,
-					instructions: "Sign in with the Google account to add, then paste the code Google shows.",
-				});
-				const code = await askCode(ctrl.signal);
-				ctrl.signal?.throwIfAborted();
-				child.stdin.write(`${code?.trim() ?? ""}\n`);
-				await child.stdin.flush();
-			}
-			const status = await child.exited;
-			ctrl.signal?.throwIfAborted();
-			const email = SIGNED_IN.exec(output)?.[1];
-			if (status !== 0 || !email) {
-				const reason = output.trim().split("\n").at(-1) || `agy exited with code ${status}`;
-				throw new AIError.OAuthError(`agy could not sign in: ${reason}`, {
-					kind: "validation",
-					provider: AGY_PROVIDER,
-				});
-			}
-			const marker = agyAccountMarker(email);
-			await removeAgyAccount(marker);
-			await fs.rename(home, path.join(agyAccountsDir(), email.toLowerCase()));
-			return marker;
-		} finally {
-			child.kill("SIGKILL");
-		}
+		const email = await runAgyLogin(binary, ctrl, home);
+		const marker = agyAccountMarker(email);
+		await removeAgyAccount(marker);
+		await fs.rename(home, path.join(agyAccountsDir(), email.toLowerCase()));
+		return marker;
 	} finally {
 		await fs.rm(home, { recursive: true, force: true }).catch(error => {
 			if (!isEnoent(error)) throw error;

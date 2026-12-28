@@ -11,13 +11,16 @@ import {
 	isManualCredentialHoldScope,
 } from "@oh-my-pi/pi-ai/auth/types";
 import { $which } from "@oh-my-pi/pi-utils";
+import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import "../config/all-settings";
-import { all, lookup } from "../config/registry";
+import { type AnySetting, all, lookup } from "../config/registry";
+import { SETTING_TABS, TAB_GROUPS } from "../config/settings-defs";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage } from "../sdk";
 import { listRecentProjects, listRecentSessions, sessionDisplayName } from "../session/session-listing";
 import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import { resolveRestartCmd } from "../subprocess/worker-client";
+import type { AgyAccounts } from "./agy";
 
 const REPORT_TIMEOUT_MS = 60_000;
 const RECENT_LIMIT = 40;
@@ -76,8 +79,8 @@ function percentLeft({ amount }: UsageLimit): number | undefined {
 	return left === undefined ? undefined : Math.round(Math.min(1, Math.max(0, left)) * 1000) / 10;
 }
 
-/** What `omp usage` knows, as a phone shows it: every signed-in account with what is left of each limit. */
-export async function usageSummary(): Promise<UsageSummary> {
+/** What `omp usage` knows, as a phone shows it: every signed-in account with what is left of each limit; and agy's. */
+export async function usageSummary(agy: AgyAccounts): Promise<UsageSummary> {
 	const { generatedAt, reports }: { generatedAt: number; reports: UsageReport[] } = JSON.parse(
 		await omp("usage", "--json"),
 	);
@@ -100,6 +103,15 @@ export async function usageSummary(): Promise<UsageSummary> {
 	try {
 		const stored = auth.credentials.list();
 		const blocks = Map.groupBy(auth.blocks.list(stored.map(({ id }) => id)), block => block.credentialId);
+		const agyFacts = new Map(
+			await Promise.all(
+				stored.flatMap(({ id, provider, credential }) =>
+					provider === AGY_PROVIDER && credential.type === "api_key"
+						? [agy.facts(credential.key).then(facts => [id, facts] as const)]
+						: [],
+				),
+			),
+		);
 		const accounts = stored.map(({ id, provider, credential, disabledCause }): UsageAccount => {
 			const { email, accountId } = credential.type === "oauth" ? credential : {};
 			const same = rows.filter(
@@ -114,7 +126,7 @@ export async function usageSummary(): Promise<UsageSummary> {
 				provider,
 				label: email ?? row?.label ?? accountId ?? (credential.type === "oauth" ? provider : `API key ${id}`),
 				credentialId: id,
-				isKey: credential.type !== "oauth",
+				isKey: credential.type !== "oauth" && !agyFacts.has(id),
 				hold: hold && { until: until(hold.blockedUntilMs) },
 				familyHolds: own.flatMap(({ blockScope, blockedUntilMs }) =>
 					blockScope.startsWith(CREDENTIAL_FAMILY_HOLD_PREFIX)
@@ -126,6 +138,7 @@ export async function usageSummary(): Promise<UsageSummary> {
 				),
 				problem: disabledCause ?? undefined,
 				limits: row?.limits ?? [],
+				...agyFacts.get(id),
 			};
 		});
 		const others = rows.map(({ provider, label, limits }) => ({
@@ -227,16 +240,27 @@ export interface SettingRow {
 	description?: string;
 	tab?: string;
 	group?: string;
-	options?: readonly string[];
+	/** The values it can have, as the terminal names them. */
+	choices?: { value: string; label: string; description?: string }[];
+	/** It has another value than omp comes with. */
+	changed?: boolean;
+	/** What it puts at risk. */
+	warning?: string;
 	/** Absent for a credential, which only says whether it is set. */
 	value?: unknown;
 	credential?: { set: boolean };
 }
 
+/** Every setting, in the order of the terminal's own settings; those it does not show come last. */
 export async function listSettings(): Promise<SettingRow[]> {
 	const settings = await Settings.loadReadOnly();
-	return all().map(setting => {
-		const { label, description, tab, group } = setting.ui ?? {};
+	const place = ({ ui }: AnySetting): number => {
+		if (!ui) return Number.MAX_SAFE_INTEGER;
+		return SETTING_TABS.indexOf(ui.tab) * 100 + (ui.group ? TAB_GROUPS[ui.tab].indexOf(ui.group) + 1 : 0);
+	};
+	const sorted = all().toSorted((a, b) => place(a) - place(b));
+	return sorted.map(setting => {
+		const { label, description, tab, group, warning, options } = setting.ui ?? {};
 		const value = setting.get(settings);
 		return {
 			id: setting.id,
@@ -245,7 +269,11 @@ export async function listSettings(): Promise<SettingRow[]> {
 			description,
 			tab,
 			group,
-			options: setting.enumValues,
+			choices: Array.isArray(options)
+				? options.map(({ value, label, description }) => ({ value: String(value), label, description }))
+				: setting.enumValues?.map(value => ({ value, label: value })),
+			changed: settings.rawValue(setting) !== undefined || undefined,
+			warning,
 			...(setting.isCredential ? { credential: { set: value !== undefined && value !== "" } } : { value }),
 		};
 	});
@@ -305,6 +333,15 @@ export function holdAccount(
 				blockedUntilMs: until ?? CREDENTIAL_HOLD_UNTIL_MS,
 			});
 	});
+}
+
+/** Let sessions use this account of the provider and set its others aside. */
+export async function useOnly(provider: string, credentialId: number): Promise<void> {
+	const auth = await discoverAuthStorage(undefined, { settings: await Settings.loadReadOnly() });
+	const others = auth.credentials.list(provider).filter(({ id }) => id !== credentialId);
+	auth.close();
+	await holdAccount(provider, credentialId, { held: false });
+	for (const { id } of others) await holdAccount(provider, id, { held: true });
 }
 
 /** Forget the rate limits OMP waits out for an account, such as after its limits were reset. Holds stay. */

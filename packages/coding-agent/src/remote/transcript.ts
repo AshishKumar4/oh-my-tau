@@ -5,9 +5,8 @@
  * was started with, and a session that serves no socket can be read all the same. Files reach over a gigabyte, so
  * only as much is read as a page needs.
  */
-import { type FSWatcher, watch } from "node:fs";
+import { unwatchFile, watchFile } from "node:fs";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { isHistoryEntry } from "../modes/rpc/rpc-messages";
 import type { SessionEntry } from "../session/session-entries";
@@ -21,7 +20,7 @@ const PAGE_CHARS = 48_000;
 /** Some providers write hundreds of thoughts, words and calls as one message: it is shown in parts of this size. */
 const PART_BLOCKS = 8;
 const PART_CHARS = 6_000;
-const CHANGE_DELAY_MS = 40;
+const WATCH_MS = 250;
 
 type Json = Record<string, unknown>;
 
@@ -58,8 +57,7 @@ export class Transcript {
 	#end = 0;
 	#leaf: string | null = null;
 	#isOpen = false;
-	#watcher: FSWatcher | undefined;
-	#timer: NodeJS.Timeout | undefined;
+	#listener: (() => void) | undefined;
 	/** One reader at a time. */
 	#turn: Promise<unknown> = Promise.resolve();
 
@@ -77,21 +75,17 @@ export class Transcript {
 	}
 
 	close(): void {
-		this.#watcher?.close();
-		clearTimeout(this.#timer);
+		if (this.#listener) unwatchFile(this.file, this.#listener);
 	}
 
-	/** Calls `changed` when the file grew. Its folder is watched, since the file can still be missing. */
+	/**
+	 * Calls `changed` when the file grew, or appeared. It looks at the file in short turns: a system has few watchers
+	 * for each user, and agy alone holds dozens.
+	 */
 	watch(changed: () => void): void {
-		const name = path.basename(this.file);
-		this.#watcher ??= watch(path.dirname(this.file), { persistent: false }, (_event, written) => {
-			if (written !== name) return;
-			this.#timer ??= setTimeout(() => {
-				this.#timer = undefined;
-				changed();
-			}, CHANGE_DELAY_MS);
-		});
-		this.#watcher.on("error", () => this.#watcher?.close());
+		if (this.#listener) return;
+		this.#listener = changed;
+		watchFile(this.file, { persistent: false, interval: WATCH_MS }, changed);
 	}
 
 	/** The newest page, down to line `after`; or the one that ends just before entry `before`. */
