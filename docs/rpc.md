@@ -1140,19 +1140,32 @@ Pi-family adapter must dialect around.
 }
 ```
 
-After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 30). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
+After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 16). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
 
 | Frame | Meaning |
 | --- | --- |
 | `{ type: "entry", entry }` | A saved entry. An assistant message replaces the live text |
 | `{ type: "status", status }` | The status fields that changed; `null` for one that is gone |
-| `{ type: "live", phase?, text?, tool? }` | The running reply: text to append, or a new phase (`start`, `thinking`, `text`, `tool`, `end`). `start` clears the text, and can come twice in one reply |
+| `{ type: "live", phase?, text?, thinking?, tool?, intent?, code?, lines? }` | The running reply: `text` or `thinking` to append, or a new phase (`start`, `thinking`, `text`, `tool`, `end`). `start` clears both, and can come twice in one reply. While a tool call is written, `intent` says what it is for, and `code` is the last 420 characters of its `lines` lines; each frame replaces the one before |
+| `{ type: "notice", level, message }` | Something to know that no entry keeps |
 | `{ type: "tool", toolCallId, output?, done?, isError? }` | The end of a running tool's output so far, or its end |
 | `{ type: "snapshot", snapshot }` | Another conversation, or a rewound one, is on screen now |
 
-`status.agents` lists every running subagent and the last ten that ended, with what each does now. It changes at most once a second. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
+`status.agents` lists every running subagent and the last ten that ended: what each does now and with which tool, its tool calls, its context in percent, and in `call` the tool call that started it. It changes at most once a second. `status.retry` is set while a failed provider waits to be asked again. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
 
-Entries are compact. They keep the text, the tool calls with short arguments, the first 400 characters of tool output and the first 2,000 of an edit's `diff`. Thinking and images are named but empty, and signatures, provider payloads and other tool details are left out. `elided` counts the characters missing from a block. `get_entry` returns the whole entry.
+Entries are compact. `get_entry` returns the whole one, and `elided` counts the characters missing from a block.
+
+| Part | What is kept |
+| --- | --- |
+| Text | The first 20,000 characters |
+| Thinking | The first 4,000 characters of a block |
+| Tool call | Its arguments, each cut at 240 characters; a command, code or message at 2,000. `lines` counts the lines of a longer one |
+| Output | The first 700 characters in `text` and the last 900 in `tail` |
+| `details` | The same names for every tool, each only when it has a value: `ms`, `exitCode`, `timedOut`, `language`, `totalLines`, `matchCount`, `job`, `to`, `changes` (`path`, `diff`, `added`, `removed`), `todos`, `agents`, `jobs`, `sources`, `answers` |
+| `notice` of a `custom_message` | `jobs` with the output of each, or the first 5,000 characters of a subagent's report; `from` and `message` of another agent; `notes` of the advisor; `files` with late diagnostics |
+| Images | Their type, without the data |
+
+Signatures and provider payloads are left out.
 
 ### Subagent subscriptions
 

@@ -804,6 +804,10 @@ export interface FollowAgent {
 	task?: string;
 	/** What it does now. */
 	doing?: string;
+	/** The tool it does that with. */
+	tool?: string;
+	/** The tool call that started it. */
+	call?: string;
 	model?: string;
 	/** Epoch ms. */
 	startedAt?: number;
@@ -811,6 +815,19 @@ export interface FollowAgent {
 	seconds?: number;
 	/** Once it ended. */
 	cost?: number;
+	/** Tool calls so far. */
+	tools?: number;
+	/** Of its context, in use. */
+	contextPercent?: number;
+}
+
+/** The provider failed and is asked again. */
+export interface FollowRetry {
+	attempt: number;
+	of: number;
+	/** Epoch ms. */
+	at: number;
+	error: string;
 }
 
 export interface FollowGoal {
@@ -838,6 +855,9 @@ export interface FollowStatus {
 	/** Every running agent and the last ones that ended. */
 	agents?: FollowAgent[];
 	usageLimit?: UsageLimitState;
+	/** US dollars, to the cent. */
+	cost?: number;
+	retry?: FollowRetry;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -883,6 +903,12 @@ export interface LiveFrame {
 	thinking?: string;
 	phase?: ReplyPhase;
 	tool?: string;
+	/** What the call being written is for. */
+	intent?: string;
+	/** The end of the code or text it has so far. */
+	code?: string;
+	/** How many lines that has. */
+	lines?: number;
 }
 
 /** A running tool call: the end of its output so far, or its end. */

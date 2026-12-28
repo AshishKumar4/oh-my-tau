@@ -3572,6 +3572,12 @@ pub struct FollowAgent {
 	/// What it does now.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub doing: Option<String>,
+	/// The tool it does that with.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tool: Option<String>,
+	/// The tool call that started it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub call: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<String>,
 	/// Epoch ms.
@@ -3583,6 +3589,22 @@ pub struct FollowAgent {
 	/// Once it ended.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cost: Option<f64>,
+	/// Tool calls so far.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tools: Option<i64>,
+	/// Of its context, in use.
+	#[serde(rename = "contextPercent", default, skip_serializing_if = "Option::is_none")]
+	pub context_percent: Option<i64>,
+}
+
+/// The provider failed and is asked again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowRetry {
+	pub attempt: i64,
+	pub of: i64,
+	/// Epoch ms.
+	pub at: f64,
+	pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3628,6 +3650,11 @@ pub struct FollowStatus {
 	pub agents: Option<Vec<FollowAgent>>,
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
+	/// US dollars, to the cent.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cost: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub retry: Option<FollowRetry>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -3706,6 +3733,15 @@ pub struct LiveFrame {
 	pub phase: Option<ReplyPhase>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub tool: Option<String>,
+	/// What the call being written is for.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intent: Option<String>,
+	/// The end of the code or text it has so far.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub code: Option<String>,
+	/// How many lines that has.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lines: Option<i64>,
 }
 
 /// A running tool call: the end of its output so far, or its end.

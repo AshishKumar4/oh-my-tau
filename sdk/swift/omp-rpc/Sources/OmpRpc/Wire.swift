@@ -3411,6 +3411,10 @@ extension Wire {
 		public var task: String?
 		/// What it does now.
 		public var doing: String?
+		/// The tool it does that with.
+		public var tool: String?
+		/// The tool call that started it.
+		public var call: String?
 		public var model: String?
 		/// Epoch ms.
 		public var startedAt: Double?
@@ -3418,17 +3422,25 @@ extension Wire {
 		public var seconds: Int?
 		/// Once it ended.
 		public var cost: Double?
+		/// Tool calls so far.
+		public var tools: Int?
+		/// Of its context, in use.
+		public var contextPercent: Int?
 
-		public init(id: String, name: String, status: Wire.SubagentStatus, task: String? = nil, doing: String? = nil, model: String? = nil, startedAt: Double? = nil, seconds: Int? = nil, cost: Double? = nil) {
+		public init(id: String, name: String, status: Wire.SubagentStatus, task: String? = nil, doing: String? = nil, tool: String? = nil, call: String? = nil, model: String? = nil, startedAt: Double? = nil, seconds: Int? = nil, cost: Double? = nil, tools: Int? = nil, contextPercent: Int? = nil) {
 			self.id = id
 			self.name = name
 			self.status = status
 			self.task = task
 			self.doing = doing
+			self.tool = tool
+			self.call = call
 			self.model = model
 			self.startedAt = startedAt
 			self.seconds = seconds
 			self.cost = cost
+			self.tools = tools
+			self.contextPercent = contextPercent
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3438,10 +3450,14 @@ extension Wire {
 			self.status = try object.decode(Wire.SubagentStatus.self, forKey: "status")
 			self.task = try object.decodeIfPresent(String.self, forKey: "task")
 			self.doing = try object.decodeIfPresent(String.self, forKey: "doing")
+			self.tool = try object.decodeIfPresent(String.self, forKey: "tool")
+			self.call = try object.decodeIfPresent(String.self, forKey: "call")
 			self.model = try object.decodeIfPresent(String.self, forKey: "model")
 			self.startedAt = try object.decodeIfPresent(Double.self, forKey: "startedAt")
 			self.seconds = try object.decodeIfPresent(Int.self, forKey: "seconds")
 			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
+			self.tools = try object.decodeIfPresent(Int.self, forKey: "tools")
+			self.contextPercent = try object.decodeIfPresent(Int.self, forKey: "contextPercent")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3451,10 +3467,48 @@ extension Wire {
 			try object.encode(status, forKey: "status")
 			try object.encodeIfPresent(task, forKey: "task")
 			try object.encodeIfPresent(doing, forKey: "doing")
+			try object.encodeIfPresent(tool, forKey: "tool")
+			try object.encodeIfPresent(call, forKey: "call")
 			try object.encodeIfPresent(model, forKey: "model")
 			try object.encodeIfPresent(startedAt, forKey: "startedAt")
 			try object.encodeIfPresent(seconds, forKey: "seconds")
 			try object.encodeIfPresent(cost, forKey: "cost")
+			try object.encodeIfPresent(tools, forKey: "tools")
+			try object.encodeIfPresent(contextPercent, forKey: "contextPercent")
+		}
+	}
+}
+
+extension Wire {
+	/// The provider failed and is asked again.
+	public struct FollowRetry: Codable, Hashable, Sendable {
+		public var attempt: Int
+		public var of: Int
+		/// Epoch ms.
+		public var at: Double
+		public var error: String
+
+		public init(attempt: Int, of: Int, at: Double, error: String) {
+			self.attempt = attempt
+			self.of = of
+			self.at = at
+			self.error = error
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.attempt = try object.decode(Int.self, forKey: "attempt")
+			self.of = try object.decode(Int.self, forKey: "of")
+			self.at = try object.decode(Double.self, forKey: "at")
+			self.error = try object.decode(String.self, forKey: "error")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(attempt, forKey: "attempt")
+			try object.encode(of, forKey: "of")
+			try object.encode(at, forKey: "at")
+			try object.encode(error, forKey: "error")
 		}
 	}
 }
@@ -3504,8 +3558,11 @@ extension Wire {
 		/// Every running agent and the last ones that ended.
 		public var agents: [Wire.FollowAgent]?
 		public var usageLimit: Wire.UsageLimitState?
+		/// US dollars, to the cent.
+		public var cost: Double?
+		public var retry: Wire.FollowRetry?
 
-		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.model = model
@@ -3522,6 +3579,8 @@ extension Wire {
 			self.goal = goal
 			self.agents = agents
 			self.usageLimit = usageLimit
+			self.cost = cost
+			self.retry = retry
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3542,6 +3601,8 @@ extension Wire {
 			self.goal = try object.decodeIfPresent(Wire.FollowGoal.self, forKey: "goal")
 			self.agents = try object.decodeIfPresent([Wire.FollowAgent].self, forKey: "agents")
 			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
+			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
+			self.retry = try object.decodeIfPresent(Wire.FollowRetry.self, forKey: "retry")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3562,6 +3623,8 @@ extension Wire {
 			try object.encodeIfPresent(goal, forKey: "goal")
 			try object.encodeIfPresent(agents, forKey: "agents")
 			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
+			try object.encodeIfPresent(cost, forKey: "cost")
+			try object.encodeIfPresent(retry, forKey: "retry")
 		}
 	}
 }
@@ -3698,12 +3761,21 @@ extension Wire {
 		public var thinking: String?
 		public var phase: Wire.ReplyPhase?
 		public var tool: String?
+		/// What the call being written is for.
+		public var intent: String?
+		/// The end of the code or text it has so far.
+		public var code: String?
+		/// How many lines that has.
+		public var lines: Int?
 
-		public init(text: String? = nil, thinking: String? = nil, phase: Wire.ReplyPhase? = nil, tool: String? = nil) {
+		public init(text: String? = nil, thinking: String? = nil, phase: Wire.ReplyPhase? = nil, tool: String? = nil, intent: String? = nil, code: String? = nil, lines: Int? = nil) {
 			self.text = text
 			self.thinking = thinking
 			self.phase = phase
 			self.tool = tool
+			self.intent = intent
+			self.code = code
+			self.lines = lines
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3712,6 +3784,9 @@ extension Wire {
 			self.thinking = try object.decodeIfPresent(String.self, forKey: "thinking")
 			self.phase = try object.decodeIfPresent(Wire.ReplyPhase.self, forKey: "phase")
 			self.tool = try object.decodeIfPresent(String.self, forKey: "tool")
+			self.intent = try object.decodeIfPresent(String.self, forKey: "intent")
+			self.code = try object.decodeIfPresent(String.self, forKey: "code")
+			self.lines = try object.decodeIfPresent(Int.self, forKey: "lines")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3721,6 +3796,9 @@ extension Wire {
 			try object.encodeIfPresent(thinking, forKey: "thinking")
 			try object.encodeIfPresent(phase, forKey: "phase")
 			try object.encodeIfPresent(tool, forKey: "tool")
+			try object.encodeIfPresent(intent, forKey: "intent")
+			try object.encodeIfPresent(code, forKey: "code")
+			try object.encodeIfPresent(lines, forKey: "lines")
 		}
 	}
 }

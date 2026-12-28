@@ -2,7 +2,8 @@
  * What a phone reaches after the gateway let it in, all on one connection: every live session of this user with the
  * question it waits on, the sessions it opens, and the usage, settings and work of this PC.
  *
- *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs
+ *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs,
+ *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
  *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held}
@@ -14,6 +15,7 @@
  */
 import { createConnection, type Socket } from "node:net";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
+import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
 import {
@@ -24,15 +26,29 @@ import {
 	type MeshDown,
 	type MeshPeer,
 } from "../irc/mesh-protocol";
-import type { RpcExtensionUIRequest, RpcFollowSnapshot } from "../modes/rpc/rpc-types";
+import type { RpcExtensionUIRequest, RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import { RpcFrameDecoder } from "../modes/rpc/rpc-frame";
-import { changeSetting, holdAccount, listSettings, recentWork, startSession, statsSummary, usageSummary } from "./pc";
+import { isClosedTodo } from "../tools/details/todo";
+import { nameCard } from "../utils/title-card";
+import { windowNames } from "../utils/tmux-window-names";
+import {
+	changeSetting,
+	holdAccount,
+	listSettings,
+	recentWork,
+	startSession,
+	statsSummary,
+	themeNames,
+	usageSummary,
+} from "./pc";
 import { sessionEndpoint } from "./session-endpoint";
 
 const CHANGE_DELAY_MS = 150;
 /** A line changes with every word; a list is read more slowly than that. */
 const LINE_DELAY_MS = 1500;
 const LINE_CHARS = 140;
+const WINDOW_NAMES_MS = 15_000;
+const OUTPUT_LINES = 2;
 const REJOIN_DELAY_MS = 1_000;
 /** A session joins the room before its socket is up; one that never opens it is of an older build. */
 const SOCKET_WAIT_MS = 30_000;
@@ -43,6 +59,9 @@ type Dialog = Extract<RpcExtensionUIRequest, { method: "select" | "editor" | "fo
 export interface HubSession {
 	pid: number;
 	sessionId?: string;
+	/** What the owner calls it: the name of its tmux window. */
+	name?: string;
+	/** What it is about, headed by that name. */
 	title?: string;
 	project: string;
 	cwd?: string;
@@ -51,6 +70,18 @@ export interface HubSession {
 	dialog?: Dialog;
 	/** What it does now, or the last thing it said. */
 	line?: string;
+	/** The tool behind {@link line}, or `thinking` or `writing`; absent at rest. */
+	doing?: string;
+	/** The end of what its command puts out. */
+	output?: string;
+	model?: string;
+	contextPercent?: number;
+	cost?: number;
+	/** Todos done, and all of them. */
+	todos?: [done: number, all: number];
+	todo?: string;
+	/** Running agents. */
+	agents?: { id: string; name: string }[];
 	/** Epoch ms of the last change of `status`. */
 	since: number;
 	runningAgents: number;
@@ -127,7 +158,6 @@ export class HubClient {
 	}
 }
 
-/** Follows one session over its own socket, as a client that never answers by itself. */
 /** The last line with words in it, without Markdown marks, short enough for two lines on a phone. */
 function lastLine(text: string): string | undefined {
 	const line = text.split("\n").findLast(line => /\p{L}/u.test(line) && !line.trimStart().startsWith("```"));
@@ -136,13 +166,15 @@ function lastLine(text: string): string | undefined {
 	return (plain.length > LINE_CHARS ? `…${plain.slice(-LINE_CHARS)}` : plain).toWellFormed();
 }
 
+/** Follows one session over its own socket, as a client that never answers by itself. */
 class SessionWatch {
 	readonly #socket: Socket;
 	readonly #changed: (delay?: number) => void;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
-	#streaming = false;
-	#tool: string | undefined;
+	#tool: { id: string; name: string; line: string } | undefined;
+	#output: string | undefined;
+	#status: RpcFollowStatus = {};
 	/** The reply so far, or the last one. */
 	#said = "";
 	#thought = "";
@@ -179,13 +211,31 @@ class SessionWatch {
 	}
 
 	get streaming(): boolean {
-		return this.#streaming;
+		return this.#status.working === true;
+	}
+
+	/** What a row of the list shows beside the title. */
+	get facts(): Partial<HubSession> {
+		const { model, contextPercent, cost, todos, agents } = this.#status;
+		const tasks = (todos ?? []).flatMap(phase => phase.tasks);
+		const isWriting = this.#phase === "text";
+		return {
+			line: this.line,
+			doing: this.streaming ? (this.#tool?.name ?? (isWriting ? "writing" : "thinking")) : undefined,
+			output: this.streaming && this.#tool ? this.#output : undefined,
+			model: model?.name,
+			contextPercent,
+			cost,
+			todos: tasks.length > 0 ? [tasks.filter(isClosedTodo).length, tasks.length] : undefined,
+			todo: tasks.find(task => task.status === "in_progress")?.content,
+			agents: agents?.flatMap(({ id, name, status }) => (status === "running" ? [{ id, name }] : [])),
+		};
 	}
 
 	/** One line for a list: its running tool, its latest thought, or the end of what it said. */
 	get line(): string | undefined {
-		if (this.#streaming && this.#tool) return this.#tool;
-		if (this.#streaming && this.#phase === "thinking") return lastLine(this.#thought) ?? "Thinking";
+		if (this.streaming && this.#tool) return this.#tool.line;
+		if (this.streaming && this.#phase === "thinking") return lastLine(this.#thought) ?? "Thinking";
 		return lastLine(this.#said);
 	}
 
@@ -202,7 +252,7 @@ class SessionWatch {
 	}
 
 	#show({ entries, status, live, thinking }: RpcFollowSnapshot): void {
-		this.#streaming = status.working === true;
+		this.#status = status;
 		for (const entry of entries) this.#entry(entry);
 		if (live) this.#said = live;
 		this.#thought = thinking ?? "";
@@ -211,7 +261,7 @@ class SessionWatch {
 	/** An assistant's entry has what it said and the tools it starts now; a result ends its tool. */
 	#entry(entry: object): void {
 		const message = isRecord(entry) && "message" in entry && isRecord(entry.message) ? entry.message : undefined;
-		if (message?.role === "toolResult") this.#tool = undefined;
+		if (message?.role === "toolResult" && message.toolCallId === this.#tool?.id) this.#tool = undefined;
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
 		const blocks = message.content.filter(isRecord);
 		const text = blocks.flatMap(block => (typeof block.text === "string" ? [block.text] : [])).join("\n");
@@ -219,14 +269,13 @@ class SessionWatch {
 		const call = blocks.findLast(block => block.type === "toolCall");
 		if (!call) return;
 		const args = isRecord(call.arguments) ? call.arguments : {};
-		const subject = ["command", "file_path", "path", "pattern", "query", "url"]
+		// What it is for says more on a phone than the command itself.
+		const subject = [INTENT_FIELD, "description", "title", "command", "file_path", "path", "pattern", "query", "url"]
 			.map(key => args[key])
-			.find(value => typeof value === "string");
-		this.#tool = subject
-			? call.name === "bash"
-				? String(subject)
-				: `${String(call.name)} ${String(subject)}`
-			: String(call.name);
+			.find(value => typeof value === "string" && value);
+		const name = String(call.name);
+		this.#output = undefined;
+		this.#tool = { id: String(call.id), name, line: lastLine(String(subject ?? "").split("\n", 1)[0]!) ?? name };
 	}
 
 	#send(frame: object): void {
@@ -247,11 +296,17 @@ class SessionWatch {
 				this.#entry((frame as { entry: object }).entry);
 				break;
 			case "status": {
-				const { working } = (frame as { status: { working?: boolean | null } }).status;
-				if (working === undefined) return;
-				this.#streaming = working === true;
-				if (!this.#streaming) this.#tool = undefined;
+				// Null takes a field away.
+				const changes = Object.entries(frame.status as object).map(([key, value]) => [key, value ?? undefined]);
+				this.#status = { ...this.#status, ...Object.fromEntries(changes) };
+				if (!this.streaming) this.#tool = undefined;
 				break;
+			}
+			case "tool": {
+				const { toolCallId, output } = frame as { toolCallId: string; output?: string };
+				if (!output || toolCallId !== this.#tool?.id) return;
+				this.#output = output.trimEnd().split("\n").slice(-OUTPUT_LINES).join("\n");
+				return this.#changed(LINE_DELAY_MS);
 			}
 			case "live": {
 				const { phase, text, thinking } = frame as { phase?: string; text?: string; thinking?: string };
@@ -281,6 +336,8 @@ export class Hub {
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	readonly #joinedAt = new Map<number, number>();
+	#windows = new Map<number, string>();
+	#windowTimer: NodeJS.Timeout | undefined;
 	/** Status each session last had, and since when. */
 	readonly #since = new Map<number, { status: HubSession["status"]; at: number }>();
 	#peers = new Map<number, MeshPeer>();
@@ -299,6 +356,7 @@ export class Hub {
 
 	stop(): void {
 		this.#lifetime.abort();
+		clearTimeout(this.#windowTimer);
 		clearTimeout(this.#timer);
 		for (const watch of this.#watches.values()) watch.close();
 	}
@@ -318,12 +376,13 @@ export class Hub {
 			return {
 				pid: peer.pid,
 				sessionId: peer.sessionId,
-				title: peer.title,
+				name: this.#windows.get(peer.pid),
+				title: peer.title && nameCard(peer.title, this.#windows.get(peer.pid)),
 				project: peer.project,
 				cwd: peer.cwd,
 				status,
 				dialog,
-				line: live?.line,
+				...live?.facts,
 				since: since.at,
 				runningAgents: peer.agents.filter(agent => agent.status === "running").length,
 				controllable: live !== undefined,
@@ -331,12 +390,35 @@ export class Hub {
 		});
 	}
 
+	/** Reads the window names now, and on as long as a phone looks: tmux does not say when one changes. */
+	#readWindows(): void {
+		clearTimeout(this.#windowTimer);
+		windowNames([...this.#peers.keys()])
+			.then(
+				names => {
+					this.#windows = names;
+					this.#changed();
+				},
+				error => logger.warn("Could not read the tmux window names", { error: String(error) }),
+			)
+			.finally(() => {
+				if (this.#clients.size === 0 || this.#lifetime.signal.aborted) return;
+				clearTimeout(this.#windowTimer);
+				this.#windowTimer = setTimeout(() => this.#readWindows(), WINDOW_NAMES_MS);
+			});
+	}
+
 	connect(send: Send): HubClient {
 		// Bring the others up to date first: from here on all phones have the same list.
 		this.#publish();
 		const client = new HubClient(this, send);
 		this.#clients.add(client);
+		this.#readWindows();
 		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(json => JSON.parse(json)) });
+		themeNames().then(
+			theme => client.send({ t: "sessions", theme }),
+			error => logger.warn("Could not read the theme for a phone", { error: String(error) }),
+		);
 		return client;
 	}
 
@@ -379,7 +461,9 @@ export class Hub {
 			this.#since.delete(pid);
 			this.#joinedAt.delete(pid);
 		}
-		for (const pid of this.#peers.keys()) if (!this.#watches.has(pid)) this.#watch(pid);
+		const joined = [...this.#peers.keys()].filter(pid => !this.#watches.has(pid));
+		for (const pid of joined) this.#watch(pid);
+		if (joined.length > 0) this.#readWindows();
 		this.#changed();
 	}
 
@@ -388,7 +472,7 @@ export class Hub {
 		this.#joinedAt.set(pid, joinedAt);
 		const watch = new SessionWatch(
 			pid,
-			() => this.#changed(),
+			delay => this.#changed(delay),
 			() => {
 				if (this.#watches.get(pid) !== watch || Date.now() - joinedAt > SOCKET_WAIT_MS) return;
 				setTimeout(() => {

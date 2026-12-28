@@ -11,6 +11,8 @@
 - RPC `get_history_page` reads a session from its newest entries back, also while a reply runs, and `get_entry` reads one whole entry
 - `omp stats --json --range <range>` reports a time range other than the last day
 - RPC `follow` keeps a client of a live terminal session current over a slow link: compact entries once, then only what changes, and after a lost connection only what is new ([docs](../../docs/rpc.md#following-a-session))
+- A session in a tmux window that you named carries that name in its title, in place of the generated code: `🦗 dew: Take over session work` ([docs](../../docs/config-usage.md#session-title-prompt-override))
+- RPC `follow` streams the thinking of a reply and the end of a tool call while it is written, and its compact entries keep thinking, durations, exit codes, changed files, todos, subagents, sources, answers and the output of background jobs
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls
 
 ### Fixed

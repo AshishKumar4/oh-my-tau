@@ -221,6 +221,16 @@ export async function listSettings(): Promise<SettingRow[]> {
 	});
 }
 
+/** The themes the terminal uses; a phone starts with the same. */
+export async function themeNames(): Promise<{ dark?: string; light?: string }> {
+	const settings = await Settings.loadReadOnly();
+	const read = (id: string) => {
+		const name = lookup(id)?.get(settings);
+		return typeof name === "string" ? name : undefined;
+	};
+	return { dark: read("theme.dark"), light: read("theme.light") };
+}
+
 /** Save a global setting, or with null remove it, as `omp config` does. Credentials are typed on the PC only. */
 export async function changeSetting(id: string, value: unknown): Promise<void> {
 	const setting = lookup(id);

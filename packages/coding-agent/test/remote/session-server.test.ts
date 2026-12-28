@@ -200,9 +200,12 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(opened).toMatchObject({ data: { reset: true, hasMore: false, status: { working: false } } });
 		expect(entriesOf(opened).at(-1)).toMatchObject({
 			id: edit,
-			message: { content: [{ text: "y".repeat(400), elided: 9_600 }], details: { added: 2, removed: 1 } },
+			message: {
+				content: [{ text: "y".repeat(700), tail: "y".repeat(900), elided: 8_400 }],
+				details: { changes: [{ added: 2, removed: 1 }] },
+			},
 		});
-		expect(JSON.stringify(opened).length).toBeLessThan(3_000);
+		expect(JSON.stringify(opened).length).toBeLessThan(4_500);
 		expect(await client.call({ type: "get_entry", entryId: edit })).toMatchObject({
 			data: { entry: { message: { details } } },
 		});

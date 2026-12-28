@@ -997,6 +997,10 @@ class FollowAgent:
     task: str | None = None
     doing: str | None = None
     """What it does now."""
+    tool: str | None = None
+    """The tool it does that with."""
+    call: str | None = None
+    """The tool call that started it."""
     model: str | None = None
     started_at: float | None = None
     """Epoch ms."""
@@ -1004,6 +1008,20 @@ class FollowAgent:
     """Once it ended."""
     cost: float | None = None
     """Once it ended."""
+    tools: int | None = None
+    """Tool calls so far."""
+    context_percent: int | None = None
+    """Of its context, in use."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FollowRetry:
+    """The provider failed and is asked again."""
+    attempt: int
+    of: int
+    at: float
+    """Epoch ms."""
+    error: str
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1033,6 +1051,9 @@ class FollowStatus:
     agents: tuple[FollowAgent, ...] | None = None
     """Every running agent and the last ones that ended."""
     usage_limit: UsageLimitState | None = None
+    cost: float | None = None
+    """US dollars, to the cent."""
+    retry: FollowRetry | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1081,6 +1102,12 @@ class LiveFrame:
     thinking: str | None = None
     phase: ReplyPhase | None = None
     tool: str | None = None
+    intent: str | None = None
+    """What the call being written is for."""
+    code: str | None = None
+    """The end of the code or text it has so far."""
+    lines: int | None = None
+    """How many lines that has."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2797,10 +2824,24 @@ def parse_follow_agent(value: object, path: str = "FollowAgent") -> FollowAgent:
         status=required(payload, "status", _decode_subagent_status, path),
         task=optional(payload, "task", decode_str, path),
         doing=optional(payload, "doing", decode_str, path),
+        tool=optional(payload, "tool", decode_str, path),
+        call=optional(payload, "call", decode_str, path),
         model=optional(payload, "model", decode_str, path),
         started_at=optional(payload, "startedAt", decode_float, path),
         seconds=optional(payload, "seconds", decode_int, path),
         cost=optional(payload, "cost", decode_float, path),
+        tools=optional(payload, "tools", decode_int, path),
+        context_percent=optional(payload, "contextPercent", decode_int, path),
+    )
+
+
+def parse_follow_retry(value: object, path: str = "FollowRetry") -> FollowRetry:
+    payload = expect_object(value, path)
+    return FollowRetry(
+        attempt=required(payload, "attempt", decode_int, path),
+        of=required(payload, "of", decode_int, path),
+        at=required(payload, "at", decode_float, path),
+        error=required(payload, "error", decode_str, path),
     )
 
 
@@ -2831,6 +2872,8 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         goal=optional(payload, "goal", parse_follow_goal, path),
         agents=optional(payload, "agents", array(parse_follow_agent), path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
+        cost=optional(payload, "cost", decode_float, path),
+        retry=optional(payload, "retry", parse_follow_retry, path),
     )
 
 
@@ -2878,6 +2921,9 @@ def parse_live_frame(value: object, path: str = "LiveFrame") -> LiveFrame:
         thinking=optional(payload, "thinking", decode_str, path),
         phase=optional(payload, "phase", _decode_reply_phase, path),
         tool=optional(payload, "tool", decode_str, path),
+        intent=optional(payload, "intent", decode_str, path),
+        code=optional(payload, "code", decode_str, path),
+        lines=optional(payload, "lines", decode_int, path),
     )
 
 
@@ -5040,6 +5086,7 @@ __all__ = [
     "FollowAgent",
     "FollowGoal",
     "FollowModel",
+    "FollowRetry",
     "FollowSnapshot",
     "FollowStatus",
     "FormBlock",
@@ -5272,6 +5319,7 @@ __all__ = [
     "parse_follow_agent",
     "parse_follow_goal",
     "parse_follow_model",
+    "parse_follow_retry",
     "parse_follow_snapshot",
     "parse_follow_status",
     "parse_form_block",

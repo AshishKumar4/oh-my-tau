@@ -3431,6 +3431,10 @@ type FollowAgent struct {
 	Task   *string        `json:"task,omitempty"`
 	// What it does now.
 	Doing *string `json:"doing,omitempty"`
+	// The tool it does that with.
+	Tool *string `json:"tool,omitempty"`
+	// The tool call that started it.
+	Call  *string `json:"call,omitempty"`
 	Model *string `json:"model,omitempty"`
 	// Epoch ms.
 	StartedAt *float64 `json:"startedAt,omitempty"`
@@ -3438,6 +3442,10 @@ type FollowAgent struct {
 	Seconds *int64 `json:"seconds,omitempty"`
 	// Once it ended.
 	Cost *float64 `json:"cost,omitempty"`
+	// Tool calls so far.
+	Tools *int64 `json:"tools,omitempty"`
+	// Of its context, in use.
+	ContextPercent *int64 `json:"contextPercent,omitempty"`
 }
 
 func (v *FollowAgent) UnmarshalJSON(data []byte) error {
@@ -3452,10 +3460,41 @@ func (v *FollowAgent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("status", &out.Status)
 	d.optional("task", &out.Task)
 	d.optional("doing", &out.Doing)
+	d.optional("tool", &out.Tool)
+	d.optional("call", &out.Call)
 	d.optional("model", &out.Model)
 	d.optional("startedAt", &out.StartedAt)
 	d.optional("seconds", &out.Seconds)
 	d.optional("cost", &out.Cost)
+	d.optional("tools", &out.Tools)
+	d.optional("contextPercent", &out.ContextPercent)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// The provider failed and is asked again.
+type FollowRetry struct {
+	Attempt int64 `json:"attempt"`
+	Of      int64 `json:"of"`
+	// Epoch ms.
+	At    float64 `json:"at"`
+	Error string  `json:"error"`
+}
+
+func (v *FollowRetry) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowRetry", v.decodeFrom)
+}
+
+func (v *FollowRetry) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowRetry
+	d := fieldDecoder{raw: raw, owner: "FollowRetry"}
+	d.required("attempt", &out.Attempt)
+	d.required("of", &out.Of)
+	d.required("at", &out.At)
+	d.required("error", &out.Error)
 	if d.err != nil {
 		return d.err
 	}
@@ -3504,6 +3543,9 @@ type FollowStatus struct {
 	// Every running agent and the last ones that ended.
 	Agents     []FollowAgent    `json:"agents,omitempty"`
 	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
+	// US dollars, to the cent.
+	Cost  *float64     `json:"cost,omitempty"`
+	Retry *FollowRetry `json:"retry,omitempty"`
 }
 
 func (v *FollowStatus) UnmarshalJSON(data []byte) error {
@@ -3529,6 +3571,8 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("goal", &out.Goal)
 	d.optional("agents", &out.Agents)
 	d.optional("usageLimit", &out.UsageLimit)
+	d.optional("cost", &out.Cost)
+	d.optional("retry", &out.Retry)
 	if d.err != nil {
 		return d.err
 	}
@@ -3679,6 +3723,12 @@ type LiveFrame struct {
 	Thinking *string     `json:"thinking,omitempty"`
 	Phase    *ReplyPhase `json:"phase,omitempty"`
 	Tool     *string     `json:"tool,omitempty"`
+	// What the call being written is for.
+	Intent *string `json:"intent,omitempty"`
+	// The end of the code or text it has so far.
+	Code *string `json:"code,omitempty"`
+	// How many lines that has.
+	Lines *int64 `json:"lines,omitempty"`
 }
 
 func (v *LiveFrame) UnmarshalJSON(data []byte) error {
@@ -3693,6 +3743,9 @@ func (v *LiveFrame) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("thinking", &out.Thinking)
 	d.optional("phase", &out.Phase)
 	d.optional("tool", &out.Tool)
+	d.optional("intent", &out.Intent)
+	d.optional("code", &out.Code)
+	d.optional("lines", &out.Lines)
 	if d.err != nil {
 		return d.err
 	}

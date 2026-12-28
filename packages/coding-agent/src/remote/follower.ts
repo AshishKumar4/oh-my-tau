@@ -4,7 +4,8 @@
  * Saved entries are the truth; the text of a running reply is a preview that its saved entry replaces. So a phone
  * that was away names the last entry it has and receives what is newer.
  */
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
 import type { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
@@ -24,8 +25,15 @@ const STATUS_DELAY_MS = 120;
 const TOOL_OUTPUT_DELAY_MS = 500;
 /** Agents change tools several times a second, all of them at once. */
 const AGENTS_DELAY_MS = 1000;
-const TOOL_OUTPUT_CHARS = 400;
-const DEFAULT_LIMIT = 30;
+const TOOL_OUTPUT_CHARS = 700;
+/** Code is written faster than anyone reads it: its end is enough, at this pace. */
+const CODE_DELAY_MS = 350;
+const CODE_CHARS = 420;
+/** Where a call keeps what it is for, and its code. */
+const INTENT_KEYS = [INTENT_FIELD, "description", "title", "path", "file_path"];
+const CODE_KEYS = ["command", "code", "content", "new_string", "input", "message", "prompt"];
+/** Two or three screens of a phone, and most often under 15 KB on the wire. */
+const DEFAULT_LIMIT = 16;
 
 /** What the phone shows of the session around its transcript. */
 function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
@@ -73,6 +81,11 @@ export class Follower {
 	/** Latest unsent output of each running tool. */
 	readonly #toolOutput = new Map<string, string>();
 	#toolTimer: NodeJS.Timeout | undefined;
+	/** The call being written. */
+	#call: ToolCall | undefined;
+	#codeTimer: NodeJS.Timeout | undefined;
+	#cost: number | undefined;
+	#retry: RpcFollowStatus["retry"];
 
 	constructor(
 		session: AgentSession,
@@ -91,7 +104,10 @@ export class Follower {
 			session.subscribe(event => this.#onEvent(event)),
 			sessionManager.onEntryAppended(entry => {
 				this.#flushText();
+				clearTimeout(this.#codeTimer);
+				this.#codeTimer = undefined;
 				if (isHistoryEntry(entry)) this.#output({ type: "entry", entry: compactEntry(entry) });
+				if (entry.type === "message" && entry.message.role === "assistant") this.#readCost();
 				this.#statusLater();
 			}),
 			session.registerSessionChangeCallback(() => this.#restart()),
@@ -104,6 +120,12 @@ export class Follower {
 		clearTimeout(this.#textTimer);
 		clearTimeout(this.#statusTimer);
 		clearTimeout(this.#toolTimer);
+		clearTimeout(this.#codeTimer);
+	}
+
+	#readCost(): void {
+		const cost = Math.round(this.#session.getSessionStatsWithoutAiu().cost * 100) / 100;
+		this.#cost = cost || undefined;
 	}
 
 	/** Everything since entry `after`, or the newest `limit` entries when that one is not part of the conversation. */
@@ -113,6 +135,7 @@ export class Follower {
 		this.#navigation = sessionManager.branchNavigationRevision;
 		const { entries, hasMore, metAfter } = pageRpcHistory(sessionManager, { after, limit });
 		this.#sent.clear();
+		this.#readCost();
 		const { streamMessage } = this.#session.agent.state;
 		this.#reply = streamMessage?.role === "assistant" ? streamMessage : undefined;
 		const live = messageText(this.#reply);
@@ -148,8 +171,17 @@ export class Follower {
 				status,
 				model: progress?.resolvedModel,
 				startedAt,
+				call: agent.parentToolCallId,
+				tools: progress?.toolCount || undefined,
+				contextPercent:
+					progress?.contextTokens && progress.contextWindow
+						? Math.round((progress.contextTokens / progress.contextWindow) * 100)
+						: undefined,
 				...(isRunning(agent)
-					? { doing: oneLine(progress?.currentToolIntent ?? tool) }
+					? {
+							doing: oneLine(progress?.currentToolIntent ?? (tool || progress?.lastIntent)),
+							tool: progress?.currentTool,
+						}
 					: { seconds: Math.round((progress?.durationMs ?? 0) / 1000), cost: progress?.cost }),
 			};
 		});
@@ -158,7 +190,8 @@ export class Follower {
 
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
-		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), agents: this.#agentRows() })) {
+		const own = { agents: this.#agentRows(), cost: this.#cost, retry: this.#retry };
+		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
 			const json = JSON.stringify(value) ?? "null";
 			if ((this.#sent.get(key) ?? "null") === json) continue;
 			this.#sent.set(key, json);
@@ -196,6 +229,7 @@ export class Follower {
 	/** A reply begins, or begins again: the loop guard drops what was written and restarts the same message. */
 	#startReply(reply: AssistantMessage): void {
 		this.#reply = reply;
+		this.#retry = undefined;
 		this.#sentChars = 0;
 		this.#sentThought = 0;
 		this.#output({ type: "live", phase: "start" });
@@ -216,12 +250,28 @@ export class Follower {
 					this.#textTimer ??= setTimeout(() => this.#flushText(), TEXT_DELAY_MS);
 				} else if (update.type === "text_start") this.#live({ phase: "text" });
 				else if (update.type === "thinking_start") this.#live({ phase: "thinking" });
-				else if (update.type === "toolcall_start") {
+				else if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
 					const call = update.partial.content[update.contentIndex];
-					this.#live({ phase: "tool", tool: call?.type === "toolCall" ? call.name : undefined });
+					if (call?.type !== "toolCall") return;
+					this.#call = call;
+					if (update.type === "toolcall_start") this.#live({ phase: "tool", tool: call.name });
+					else this.#codeTimer ??= setTimeout(() => this.#flushCode(), CODE_DELAY_MS);
 				}
 				return;
 			}
+			case "notice":
+				return this.#output(event);
+			case "auto_retry_start":
+				this.#retry = {
+					attempt: event.attempt,
+					of: event.maxAttempts,
+					at: Date.now() + event.delayMs,
+					error: oneLine(event.errorMessage) ?? "The provider failed",
+				};
+				break;
+			case "auto_retry_end":
+				this.#retry = undefined;
+				break;
 			case "tool_execution_update": {
 				const text = toolText(event.partialResult);
 				if (!text) return;
@@ -244,6 +294,25 @@ export class Follower {
 				break;
 		}
 		this.#statusLater();
+	}
+
+	/** What the call being written is for, and the end of its code. */
+	#flushCode(): void {
+		this.#codeTimer = undefined;
+		const args = this.#call?.arguments;
+		if (!args) return;
+		const first = (keys: readonly string[]) =>
+			keys.map(key => args[key]).find(value => typeof value === "string" && value);
+		const intent = first(INTENT_KEYS);
+		const code = first(CODE_KEYS);
+		if (typeof code !== "string") return;
+		this.#output({
+			type: "live",
+			tool: this.#call?.name,
+			intent: typeof intent === "string" ? oneLine(intent) : undefined,
+			code: code.slice(-CODE_CHARS).toWellFormed(),
+			lines: code.split("\n").length,
+		});
 	}
 
 	#flushTools(): void {

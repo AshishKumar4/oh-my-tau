@@ -3672,6 +3672,14 @@
 					"type": "string",
 					"description": "What it does now."
 				},
+				"tool": {
+					"type": "string",
+					"description": "The tool it does that with."
+				},
+				"call": {
+					"type": "string",
+					"description": "The tool call that started it."
+				},
 				"model": {
 					"type": "string"
 				},
@@ -3686,6 +3694,14 @@
 				"cost": {
 					"type": "number",
 					"description": "Once it ended."
+				},
+				"tools": {
+					"type": "integer",
+					"description": "Tool calls so far."
+				},
+				"contextPercent": {
+					"type": "integer",
+					"description": "Of its context, in use."
 				}
 			},
 			"required": [
@@ -3694,6 +3710,31 @@
 				"status"
 			],
 			"description": "A subagent of a followed session."
+		},
+		"FollowRetry": {
+			"type": "object",
+			"properties": {
+				"attempt": {
+					"type": "integer"
+				},
+				"of": {
+					"type": "integer"
+				},
+				"at": {
+					"type": "number",
+					"description": "Epoch ms."
+				},
+				"error": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"attempt",
+				"of",
+				"at",
+				"error"
+			],
+			"description": "The provider failed and is asked again."
 		},
 		"FollowGoal": {
 			"type": "object",
@@ -3777,6 +3818,13 @@
 				},
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState"
+				},
+				"cost": {
+					"type": "number",
+					"description": "US dollars, to the cent."
+				},
+				"retry": {
+					"$ref": "#/$defs/FollowRetry"
 				}
 			},
 			"description": "What a phone shows of a session around its transcript; a field without a value is absent."
@@ -3901,6 +3949,18 @@
 				},
 				"tool": {
 					"type": "string"
+				},
+				"intent": {
+					"type": "string",
+					"description": "What the call being written is for."
+				},
+				"code": {
+					"type": "string",
+					"description": "The end of the code or text it has so far."
+				},
+				"lines": {
+					"type": "integer",
+					"description": "How many lines that has."
 				}
 			},
 			"required": [

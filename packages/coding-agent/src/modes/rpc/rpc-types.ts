@@ -218,14 +218,21 @@ export interface RpcFollowAgent {
 	name: string;
 	task?: string;
 	status: RpcSubagentSnapshot["status"];
-	/** What it does now. */
+	/** What it does now, and with which tool. */
 	doing?: string;
+	tool?: string;
+	/** The call that started it. */
+	call?: string;
 	model?: string;
 	/** Epoch ms. */
 	startedAt?: number;
 	/** Once it ended. */
 	seconds?: number;
 	cost?: number;
+	/** Tool calls so far. */
+	tools?: number;
+	/** Percent of its context in use. */
+	contextPercent?: number;
 }
 
 /** What a phone shows of a session around its transcript; a field without a value is absent. */
@@ -248,6 +255,10 @@ export interface RpcFollowStatus {
 	/** Every running agent and the last ones that ended. */
 	agents?: RpcFollowAgent[];
 	usageLimit?: RpcSessionState["usageLimit"];
+	/** US dollars, to the cent. */
+	cost?: number;
+	/** The provider failed and is asked again at `at`, epoch ms. */
+	retry?: { attempt: number; of: number; at: number; error: string };
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -274,7 +285,20 @@ export type RpcFollowFrame =
 	/** Fields of the status that changed; null for one that is gone. */
 	| { type: "status"; status: Record<string, unknown> }
 	/** The reply being written: text or thinking to append, or what it does now (`start` clears both). */
-	| { type: "live"; text?: string; thinking?: string; phase?: RpcReplyPhase; tool?: string }
+	| {
+			type: "live";
+			text?: string;
+			thinking?: string;
+			phase?: RpcReplyPhase;
+			tool?: string;
+			/** What the call being written is for. */
+			intent?: string;
+			/** The end of the code or text it has so far. */
+			code?: string;
+			lines?: number;
+	  }
+	/** Something to know that no entry keeps. */
+	| Extract<AgentSessionEvent, { type: "notice" }>
 	/** A running tool call: the end of its output so far, or its end. */
 	| { type: "tool"; toolCallId: string; output?: string; done?: boolean; isError?: boolean };
 
