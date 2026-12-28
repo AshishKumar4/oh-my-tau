@@ -131,7 +131,7 @@ export class HubClient {
 /** The last line with words in it, without Markdown marks, short enough for two lines on a phone. */
 function lastLine(text: string): string | undefined {
 	const line = text.split("\n").findLast(line => /\p{L}/u.test(line) && !line.trimStart().startsWith("```"));
-	const plain = line?.replace(/[*`#>|]/g, "").trim();
+	const plain = line?.replace(/^[\s>]+|[*`#|]/g, "").trim();
 	if (!plain) return undefined;
 	return (plain.length > LINE_CHARS ? `…${plain.slice(-LINE_CHARS)}` : plain).toWellFormed();
 }

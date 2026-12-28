@@ -108,8 +108,12 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 	};
 }
 
+const MAX_ENDED = 10;
+
 export class RpcSubagentRegistry {
 	#subagents = new Map<string, RpcSubagentSnapshot>();
+	/** The last ones that ended, oldest first. */
+	#ended: RpcSubagentSnapshot[] = [];
 	#transcriptSessionFilesBySubagentId = new Map<string, string>();
 	#staleSubagentIds = new Set<string>();
 	#unsubscribers: Array<() => void> = [];
@@ -126,6 +130,7 @@ export class RpcSubagentRegistry {
 		this.#output = output;
 		if (running) {
 			this.#subagents = new Map(running.#subagents);
+			this.#ended = [...running.#ended];
 			this.#transcriptSessionFilesBySubagentId = new Map(running.#transcriptSessionFilesBySubagentId);
 		}
 		this.#unsubscribers.push(
@@ -159,6 +164,7 @@ export class RpcSubagentRegistry {
 			addPruned(this.#staleSubagentIds, subagentId, MAX_RETAINED_TRANSCRIPT_REFERENCES);
 		}
 		this.#subagents.clear();
+		this.#ended = [];
 		this.#transcriptSessionFilesBySubagentId.clear();
 	}
 
@@ -177,6 +183,11 @@ export class RpcSubagentRegistry {
 
 	getSubscriptionLevel(): RpcSubagentSubscriptionLevel {
 		return this.#subscriptionLevel;
+	}
+
+	/** Those that ended since the conversation began, the last {@link MAX_ENDED} of them. */
+	getEnded(): readonly RpcSubagentSnapshot[] {
+		return this.#ended.filter(({ id }) => !this.#subagents.has(id));
 	}
 
 	getSubagents(): RpcSubagentSnapshot[] {
@@ -229,6 +240,7 @@ export class RpcSubagentRegistry {
 		this.#rememberTranscriptSession(payload.id, sessionFile);
 		if (isTerminalLifecycleStatus(payload.status)) {
 			this.#subagents.delete(payload.id);
+			this.#ended = [...this.#ended.filter(ended => ended.id !== payload.id), snapshot].slice(-MAX_ENDED);
 		} else {
 			this.#subagents.set(payload.id, snapshot);
 		}

@@ -24,7 +24,6 @@ const STATUS_DELAY_MS = 120;
 const TOOL_OUTPUT_DELAY_MS = 500;
 /** Agents change tools several times a second, all of them at once. */
 const AGENTS_DELAY_MS = 1000;
-const ENDED_AGENTS = 10;
 const TOOL_OUTPUT_CHARS = 400;
 const DEFAULT_LIMIT = 30;
 
@@ -135,10 +134,9 @@ export class Follower {
 	}
 
 	#agentRows(): RpcFollowAgent[] | undefined {
-		const all = this.#agents?.getSubagents() ?? [];
+		if (!this.#agents) return undefined;
 		const isRunning = ({ status }: RpcSubagentSnapshot) => status === "running" || status === "pending";
-		const ended = all.filter(agent => !isRunning(agent)).sort((a, b) => b.lastUpdate - a.lastUpdate);
-		const rows = [...all.filter(isRunning), ...ended.slice(0, ENDED_AGENTS)].map(agent => {
+		const rows = [...this.#agents.getSubagents(), ...[...this.#agents.getEnded()].reverse()].map(agent => {
 			const { id, status, progress, lastUpdate } = agent;
 			const startedAt = this.#agentStarts.get(id) ?? lastUpdate - (progress?.durationMs ?? 0);
 			this.#agentStarts.set(id, startedAt);
