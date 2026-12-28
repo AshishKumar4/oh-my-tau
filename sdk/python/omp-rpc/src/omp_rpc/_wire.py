@@ -976,6 +976,14 @@ class AvailableSlashCommand:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class HistoryPage:
+    entries: tuple[JsonObject, ...]
+    leaf_id: str | None
+    has_more: bool
+    """Older entries precede the first one; page on with its id as `before`."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionEntries:
     """OMP-native session entries in append order."""
     entries: tuple[JsonObject, ...]
@@ -2654,6 +2662,15 @@ def parse_available_slash_command(value: object, path: str = "AvailableSlashComm
     )
 
 
+def parse_history_page(value: object, path: str = "HistoryPage") -> HistoryPage:
+    payload = expect_object(value, path)
+    return HistoryPage(
+        entries=required(payload, "entries", array(decode_json_object), path),
+        leaf_id=required(payload, "leafId", nullable(decode_str), path),
+        has_more=required(payload, "hasMore", decode_bool, path),
+    )
+
+
 def parse_session_entries(value: object, path: str = "SessionEntries") -> SessionEntries:
     payload = expect_object(value, path)
     return SessionEntries(
@@ -4070,6 +4087,15 @@ class WireClient:
             params["since"] = since
         return parse_session_entries(self._command("get_entries", params), "get_entries")
 
+    def get_history_page(self, *, before: str | None = None, limit: int | None = None) -> HistoryPage:
+        """The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs."""
+        params: dict[str, object] = {}
+        if before is not None:
+            params["before"] = before
+        if limit is not None:
+            params["limit"] = limit
+        return parse_history_page(self._command("get_history_page", params), "get_history_page")
+
     def get_tree(self) -> SessionTree:
         """Read the raw session tree."""
         params: dict[str, object] = {}
@@ -4759,6 +4785,7 @@ __all__ = [
     "GoalUpdatedEvent",
     "HandoffResult",
     "HarnessCacheStats",
+    "HistoryPage",
     "HookMessage",
     "HostToolDefinition",
     "HostUriSchemeDefinition",
@@ -4977,6 +5004,7 @@ __all__ = [
     "parse_goal_updated_event",
     "parse_handoff_result",
     "parse_harness_cache_stats",
+    "parse_history_page",
     "parse_hook_message",
     "parse_host_tool_definition",
     "parse_host_uri_scheme_definition",

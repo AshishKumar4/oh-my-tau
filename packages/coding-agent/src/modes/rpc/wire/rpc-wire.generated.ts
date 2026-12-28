@@ -789,6 +789,13 @@ export interface AvailableSlashCommand {
 	subcommands?: SlashSubcommand[];
 }
 
+export interface HistoryPage {
+	entries: Record<string, unknown>[];
+	leafId: string | null;
+	/** Older entries precede the first one; page on with its id as `before`. */
+	hasMore: boolean;
+}
+
 /** OMP-native session entries in append order. */
 export interface SessionEntries {
 	entries: Record<string, unknown>[];
@@ -1901,6 +1908,11 @@ export interface GetEntriesParams {
 	since?: string;
 }
 
+export interface GetHistoryPageParams {
+	before?: string;
+	limit?: number;
+}
+
 export interface SetTodosParams {
 	phases: TodoPhase[];
 }
@@ -2231,6 +2243,7 @@ export interface RpcWireCommands {
 	set_form_dialog: { params: SetFormDialogParams; result: SetFormDialogResult };
 	get_available_commands: { params: undefined; result: GetAvailableCommandsResult };
 	get_entries: { params: GetEntriesParams; result: SessionEntries };
+	get_history_page: { params: GetHistoryPageParams; result: HistoryPage };
 	get_tree: { params: undefined; result: SessionTree };
 	set_todos: { params: SetTodosParams; result: SetTodosResult };
 	set_host_tools: { params: SetHostToolsParams; result: SetHostToolsResult };

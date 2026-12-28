@@ -252,6 +252,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_history_page",
+				"doc": "The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.",
+				"params": "GetHistoryPageParams",
+				"result": "HistoryPage",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_tree",
 				"doc": "Read the raw session tree.",
 				"params": null,
@@ -3587,6 +3598,38 @@
 			"required": [
 				"name",
 				"source"
+			]
+		},
+		"HistoryPage": {
+			"type": "object",
+			"properties": {
+				"entries": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"properties": {},
+						"additionalProperties": {}
+					}
+				},
+				"leafId": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"hasMore": {
+					"type": "boolean",
+					"description": "Older entries precede the first one; page on with its id as `before`."
+				}
+			},
+			"required": [
+				"entries",
+				"leafId",
+				"hasMore"
 			]
 		},
 		"SessionEntries": {
@@ -7281,6 +7324,17 @@
 			"properties": {
 				"since": {
 					"type": "string"
+				}
+			}
+		},
+		"GetHistoryPageParams": {
+			"type": "object",
+			"properties": {
+				"before": {
+					"type": "string"
+				},
+				"limit": {
+					"type": "integer"
 				}
 			}
 		},

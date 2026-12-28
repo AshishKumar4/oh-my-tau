@@ -3399,6 +3399,30 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type HistoryPage struct {
+	Entries []map[string]json.RawMessage `json:"entries"`
+	LeafID  *string                      `json:"leafId"`
+	// Older entries precede the first one; page on with its id as `before`.
+	HasMore bool `json:"hasMore"`
+}
+
+func (v *HistoryPage) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "HistoryPage", v.decodeFrom)
+}
+
+func (v *HistoryPage) decodeFrom(raw map[string]json.RawMessage) error {
+	var out HistoryPage
+	d := fieldDecoder{raw: raw, owner: "HistoryPage"}
+	d.required("entries", &out.Entries)
+	d.nullable("leafId", &out.LeafID)
+	d.required("hasMore", &out.HasMore)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // OMP-native session entries in append order.
 type SessionEntries struct {
 	Entries []map[string]json.RawMessage `json:"entries"`
@@ -9042,6 +9066,19 @@ type GetEntriesCommand struct {
 func (c Commands) GetEntries(ctx context.Context, p GetEntriesCommand) (SessionEntries, error) {
 	var out SessionEntries
 	err := c.call(ctx, "get_entries", p, 0, &out)
+	return out, err
+}
+
+// GetHistoryPageCommand holds the parameters of "get_history_page".
+type GetHistoryPageCommand struct {
+	Before *string `json:"before,omitempty"`
+	Limit  *int64  `json:"limit,omitempty"`
+}
+
+// GetHistoryPage sends "get_history_page": The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.
+func (c Commands) GetHistoryPage(ctx context.Context, p GetHistoryPageCommand) (HistoryPage, error) {
+	var out HistoryPage
+	err := c.call(ctx, "get_history_page", p, 0, &out)
 	return out, err
 }
 

@@ -160,6 +160,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "set_form_dialog", format: "html" | "fields" }`
 - `{ id?, type: "get_available_commands" }`
 - `{ id?, type: "get_entries", since?: string }`
+- `{ id?, type: "get_history_page", before?: string, limit?: number }` → `data: { entries, leafId, hasMore }`: the newest entries of the current branch that a reader sees (messages, compactions, model changes; no bookkeeping), oldest first. Pass the first entry's `id` as `before` for the page above it. It works while a reply runs, and its cost does not grow with the session. `limit` is 1 to 256 (default 50), and a page stops early at 768 KiB
 - `{ id?, type: "get_tree" }`
 - `{ id?, type: "set_todos", phases: TodoPhase[] }`
 - `{ id?, type: "set_host_tools", tools: RpcHostToolDefinition[] }`

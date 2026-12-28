@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import { pageRpcHistory } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-commands";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -96,6 +97,35 @@ describe("RPC durable history (persisted SessionManager)", () => {
 			expect(delta.leafId).toBe(d);
 		} finally {
 			await second.close();
+		}
+	});
+
+	test("history pages walk the current branch from its newest visible entry, while entries keep arriving", async () => {
+		await using dir = await TempDir.create("@rpc-history-page-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		try {
+			const say = (text: string) => manager.appendMessage({ role: "user", content: text, timestamp: 1 });
+			const first = say("one");
+			say("abandoned");
+			manager.branch(first);
+			manager.appendCustomEntry("bookkeeping", {});
+			manager.appendCustomMessageEntry("hidden", "for the model only", false);
+			const kept = [first, ...["two", "three", "four", "five"].map(say)];
+
+			const newest = pageRpcHistory(manager, { limit: 2 });
+			expect(newest.entries.map(entry => entry.id)).toEqual(kept.slice(3));
+			expect(newest.hasMore).toBe(true);
+			say("six, while the reader scrolls up");
+			const seen = [...newest.entries];
+			for (let more = newest.hasMore; more;) {
+				const page = pageRpcHistory(manager, { limit: 2, before: seen[0]!.id });
+				seen.unshift(...page.entries);
+				more = page.hasMore;
+			}
+			expect(seen.map(entry => entry.id)).toEqual(kept);
+			expect(() => pageRpcHistory(manager, { before: "gone" })).toThrow("not found");
+		} finally {
+			await manager.close();
 		}
 	});
 });

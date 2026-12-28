@@ -5,6 +5,7 @@
 ### Added
 
 - A terminal session serves the RPC protocol on a private local socket (`~/.omp/run/sessions/<pid>.sock`), so another client of the same user can follow and control it beside the terminal: prompts, questions, stop, model, subagents and session switches
+- RPC `get_history_page` reads a session from its newest entries back, also while a reply runs
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls
 
 ### Fixed

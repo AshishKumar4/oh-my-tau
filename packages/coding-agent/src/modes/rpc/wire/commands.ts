@@ -144,6 +144,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { "since?": "string" },
 		result: "SessionEntries",
 	},
+	{
+		name: "get_history_page",
+		doc: "The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.",
+		params: { "before?": "string", "limit?": "number.integer" },
+		result: "HistoryPage",
+	},
 	{ name: "get_tree", doc: "Read the raw session tree.", result: "SessionTree" },
 	{
 		name: "set_todos",

@@ -3553,6 +3553,16 @@ pub struct AvailableSlashCommand {
 	pub subcommands: Option<Vec<SlashSubcommand>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryPage {
+	pub entries: Vec<Map<String, Value>>,
+	#[serde(rename = "leafId", deserialize_with = "Deserialize::deserialize")]
+	pub leaf_id: Option<String>,
+	/// Older entries precede the first one; page on with its id as `before`.
+	#[serde(rename = "hasMore")]
+	pub has_more: bool,
+}
+
 /// OMP-native session entries in append order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntries {
@@ -5796,6 +5806,14 @@ pub struct GetEntriesParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetHistoryPageParams {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetTodosParams {
 	pub phases: Vec<TodoPhase>,
 }
@@ -7104,6 +7122,25 @@ impl Command for GetEntriesCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<SessionEntries>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetHistoryPageCommand {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub before: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+impl Command for GetHistoryPageCommand {
+	const NAME: &'static str = "get_history_page";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = HistoryPage;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<HistoryPage>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

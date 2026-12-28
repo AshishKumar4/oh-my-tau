@@ -372,6 +372,11 @@ export const stateDefs = {
 		"subcommands?": "SlashSubcommand[]",
 		source: "SlashCommandSource",
 	},
+	HistoryPage: {
+		entries: `${JSON_OBJECT}[]`,
+		leafId: "string | null",
+		hasMore: doc("boolean", "Older entries precede the first one; page on with its id as `before`."),
+	},
 	SessionEntries: doc(
 		{ entries: `${JSON_OBJECT}[]`, leafId: "string | null" },
 		"OMP-native session entries in append order.",

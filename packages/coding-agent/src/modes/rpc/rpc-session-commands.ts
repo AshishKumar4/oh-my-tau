@@ -7,6 +7,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { toError } from "@oh-my-pi/pi-utils";
 import {
 	type WordCompletionEngine,
 	type WordCompletionMethod,
@@ -24,7 +25,7 @@ import { canTurnThinkingOff } from "../../thinking/levels";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import { cfgSpellingAutocomplete } from "../settings";
-import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
+import { pageRpcHistory, pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import type { RpcSessionEventForwarder } from "./rpc-session-events";
 import { isSessionSettled } from "../../session/session-settle";
@@ -55,6 +56,7 @@ const RPC_SESSION_COMMANDS = [
 	"set_slow_mode",
 	"get_available_commands",
 	"get_entries",
+	"get_history_page",
 	"get_tree",
 	"set_todos",
 	"set_subagent_subscription",
@@ -275,6 +277,10 @@ function isSubagentSubscriptionLevel(value: unknown): value is RpcSubagentSubscr
 	return value === "off" || value === "progress" || value === "events";
 }
 
+function pageErrorResponse(id: string | undefined, command: string, error: unknown): RpcResponse {
+	return rpcError(id, command, toError(error).message, error instanceof RpcMessagesPageError ? error.code : undefined);
+}
+
 export interface RpcSessionCommandsOptions {
 	/** Absent when the session has no subagent bus: subagent commands then fail. */
 	subagents: RpcSubagentRegistry | undefined;
@@ -436,6 +442,18 @@ export class RpcSessionCommands {
 					);
 				} catch (err) {
 					return rpcError(id, "get_entries", err instanceof Error ? err.message : String(err), "unknown_since");
+				}
+			}
+
+			case "get_history_page": {
+				try {
+					return rpcSuccess(
+						id,
+						command.type,
+						pageRpcHistory(session.sessionManager, { before: command.before, limit: command.limit }),
+					);
+				} catch (pageError) {
+					return pageErrorResponse(id, command.type, pageError);
 				}
 			}
 
@@ -728,12 +746,7 @@ export class RpcSessionCommands {
 						),
 					);
 				} catch (pageError) {
-					return rpcError(
-						id,
-						"get_messages_page",
-						pageError instanceof Error ? pageError.message : String(pageError),
-						pageError instanceof RpcMessagesPageError ? pageError.code : undefined,
-					);
+					return pageErrorResponse(id, command.type, pageError);
 				}
 			}
 

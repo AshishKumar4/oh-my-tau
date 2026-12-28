@@ -4,6 +4,7 @@
  * Commands are sent as JSON lines on stdin.
  * Responses and events are emitted as JSON lines on stdout.
  */
+import type { RpcHistoryPage } from "./rpc-messages";
 import type { HtmlForm } from "../../tools/html-form/parse";
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
@@ -90,6 +91,7 @@ export type RpcCommand =
 	| { id?: string; type: "set_form_dialog"; format: RpcFormFormat }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "get_entries"; since?: string }
+	| { id?: string; type: "get_history_page"; before?: string; limit?: number }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -527,6 +529,7 @@ export type RpcResponse =
 			success: true;
 			data: { entries: SessionEntry[]; leafId: string | null };
 	  }
+	| { id?: string; type: "response"; command: "get_history_page"; success: true; data: RpcHistoryPage }
 	| {
 			id?: string;
 			type: "response";

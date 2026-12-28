@@ -1,5 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { SessionEntry } from "../../session/session-entries";
+import type { SessionManager } from "../../session/session-manager";
 
 const DEFAULT_RPC_MESSAGE_PAGE_LIMIT = 100;
 const MAX_RPC_MESSAGE_PAGE_LIMIT = 256;
@@ -9,8 +11,8 @@ const MAX_RPC_MESSAGE_CURSOR_CHARS = 2048;
 export const RPC_MESSAGES_PAGE_BUSY_ERROR = "Cannot page messages while the session is changing";
 export const RPC_MESSAGES_PAGE_STALE_ERROR = "RPC message cursor is stale";
 
-/** Machine-readable reasons a `get_messages_page` request can fail; carried as `code` on the error response. */
-export type RpcMessagesPageErrorCode = "session_busy" | "stale_cursor";
+/** Machine-readable reasons a `get_messages_page` or `get_history_page` request can fail; carried as `code` on the error response. */
+export type RpcMessagesPageErrorCode = "session_busy" | "stale_cursor" | "entry_not_found";
 
 /** Paging failure that maps to a structured wire `code`, so clients can react without matching message text. */
 export class RpcMessagesPageError extends Error {
@@ -124,4 +126,66 @@ export function pageRpcMessages(
 		...(nextOffset < messages.length ? { nextCursor: encodeCursor(snapshot, nextOffset) } : {}),
 		totalMessages: messages.length,
 	};
+}
+
+/** Entries a reader of the conversation sees; the others are the session's own bookkeeping. */
+const HISTORY_ENTRY_TYPES: Record<SessionEntry["type"], boolean> = {
+	message: true,
+	custom_message: true,
+	compaction: true,
+	branch_summary: true,
+	model_change: true,
+	thinking_level_change: true,
+	reset_boundary: true,
+	model_usage: false,
+	service_tier_change: false,
+	sampling_change: false,
+	custom: false,
+	label: false,
+	title_change: false,
+	ttsr_injection: false,
+	session_init: false,
+	mode_change: false,
+	credential_pin: false,
+};
+
+const DEFAULT_RPC_HISTORY_PAGE_LIMIT = 50;
+
+export interface RpcHistoryPage {
+	/** Oldest first. */
+	entries: SessionEntry[];
+	leafId: string | null;
+	/** Whether older entries precede `entries[0]`. */
+	hasMore: boolean;
+}
+
+/**
+ * The newest visible entries of the current branch, or those just before entry `before`. Entry ids never change, so
+ * pages stay valid while a reply runs, and the walk from the leaf costs the page, not the session.
+ */
+export function pageRpcHistory(
+	sessionManager: Pick<SessionManager, "getEntry" | "getLeafId">,
+	options: { before?: string; limit?: number } = {},
+): RpcHistoryPage {
+	const limit = options.limit ?? DEFAULT_RPC_HISTORY_PAGE_LIMIT;
+	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RPC_MESSAGE_PAGE_LIMIT)
+		throw new Error(`RPC history page limit must be between 1 and ${MAX_RPC_MESSAGE_PAGE_LIMIT}`);
+	const leafId = sessionManager.getLeafId();
+	const before = options.before === undefined ? undefined : sessionManager.getEntry(options.before);
+	if (options.before !== undefined && !before)
+		throw new RpcMessagesPageError(`Entry ${options.before} not found`, "entry_not_found");
+	const entries: SessionEntry[] = [];
+	let pageBytes = 0;
+	for (let id = before ? before.parentId : leafId; id !== null;) {
+		const entry = sessionManager.getEntry(id);
+		if (!entry) break;
+		id = entry.parentId;
+		if (!HISTORY_ENTRY_TYPES[entry.type] || (entry.type === "custom_message" && !entry.display)) continue;
+		const entryBytes = Buffer.byteLength(JSON.stringify(entry));
+		if (entries.length === limit || (entries.length > 0 && pageBytes + entryBytes > MAX_RPC_MESSAGE_PAGE_BYTES))
+			return { entries: entries.reverse(), leafId, hasMore: true };
+		entries.push(entry);
+		pageBytes += entryBytes;
+	}
+	return { entries: entries.reverse(), leafId, hasMore: false };
 }
