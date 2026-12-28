@@ -162,18 +162,17 @@ function collectCommands(defs: WireDefs): RpcWireCommand[] {
 /**
  * Resolves every wire definition in one scope and emits the generator bundle.
  *
- * @throws when two definitions emit conflicting JSON Schema for one name, or an
+ * @throws when two definitions share a name or emit conflicting JSON Schema for one, or an
  * inline command definition collides with a shared one.
  */
 export function buildRpcWireBundle(): RpcWireBundle {
-	const defs: WireDefs = {
-		...messageDefs,
-		...modelDefs,
-		...stateDefs,
-		...eventDefs,
-		...frameDefs,
-		...notificationDefs,
-	};
+	const defs: WireDefs = {};
+	for (const group of [messageDefs, modelDefs, stateDefs, eventDefs, frameDefs, notificationDefs]) {
+		for (const [name, def] of Object.entries(group)) {
+			if (name in defs) throw new Error(`Wire definition ${name} exists twice`);
+			defs[name] = def;
+		}
+	}
 	const open = new Set([...Object.keys(messageDefs), "SelectOptionDetail"]);
 	const commands = collectCommands(defs);
 	const exported = type.scope(defs).export() as Record<string, { toJsonSchema(): Record<string, unknown> }>;

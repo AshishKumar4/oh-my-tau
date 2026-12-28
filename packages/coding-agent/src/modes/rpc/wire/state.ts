@@ -416,9 +416,9 @@ export const stateDefs = {
 		{ type: "'status'", status: doc(JSON_OBJECT, "Fields of `FollowStatus`; null for one that is gone.") },
 		"What changed in the status.",
 	),
-	LivePhase: "'start' | 'thinking' | 'text' | 'tool' | 'end'",
+	ReplyPhase: "'start' | 'thinking' | 'text' | 'tool' | 'end'",
 	LiveFrame: doc(
-		{ type: "'live'", "text?": "string", "phase?": "LivePhase", "tool?": "string" },
+		{ type: "'live'", "text?": "string", "phase?": "ReplyPhase", "tool?": "string" },
 		"The reply being written: text to append, or what it does now (`start` clears the text).",
 	),
 	ToolFrame: doc(

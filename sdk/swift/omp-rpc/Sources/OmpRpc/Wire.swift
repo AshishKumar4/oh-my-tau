@@ -3612,15 +3612,14 @@ extension Wire {
 }
 
 extension Wire {
-	public struct LivePhase: RawRepresentable, Codable, Hashable, Sendable {
+	public struct ReplyPhase: RawRepresentable, Codable, Hashable, Sendable {
 		public var rawValue: String
 		public init(rawValue: String) { self.rawValue = rawValue }
-		public static let connecting = Self(rawValue: "connecting")
-		public static let listening = Self(rawValue: "listening")
-		public static let working = Self(rawValue: "working")
-		public static let speaking = Self(rawValue: "speaking")
-		public static let muted = Self(rawValue: "muted")
-		public static let error = Self(rawValue: "error")
+		public static let start = Self(rawValue: "start")
+		public static let thinking = Self(rawValue: "thinking")
+		public static let text = Self(rawValue: "text")
+		public static let tool = Self(rawValue: "tool")
+		public static let end = Self(rawValue: "end")
 	}
 }
 
@@ -3628,10 +3627,10 @@ extension Wire {
 	/// The reply being written: text to append, or what it does now (`start` clears the text).
 	public struct LiveFrame: Codable, Hashable, Sendable {
 		public var text: String?
-		public var phase: Wire.LivePhase?
+		public var phase: Wire.ReplyPhase?
 		public var tool: String?
 
-		public init(text: String? = nil, phase: Wire.LivePhase? = nil, tool: String? = nil) {
+		public init(text: String? = nil, phase: Wire.ReplyPhase? = nil, tool: String? = nil) {
 			self.text = text
 			self.phase = phase
 			self.tool = tool
@@ -3640,7 +3639,7 @@ extension Wire {
 		public init(from decoder: any Decoder) throws {
 			let object = try decoder.container(keyedBy: WireKey.self)
 			self.text = try object.decodeIfPresent(String.self, forKey: "text")
-			self.phase = try object.decodeIfPresent(Wire.LivePhase.self, forKey: "phase")
+			self.phase = try object.decodeIfPresent(Wire.ReplyPhase.self, forKey: "phase")
 			self.tool = try object.decodeIfPresent(String.self, forKey: "tool")
 		}
 
@@ -5708,6 +5707,19 @@ extension Wire {
 			try object.encode("subagent_event", forKey: "type")
 			try object.encode(payload, forKey: "payload")
 		}
+	}
+}
+
+extension Wire {
+	public struct LivePhase: RawRepresentable, Codable, Hashable, Sendable {
+		public var rawValue: String
+		public init(rawValue: String) { self.rawValue = rawValue }
+		public static let connecting = Self(rawValue: "connecting")
+		public static let listening = Self(rawValue: "listening")
+		public static let working = Self(rawValue: "working")
+		public static let speaking = Self(rawValue: "speaking")
+		public static let muted = Self(rawValue: "muted")
+		public static let error = Self(rawValue: "error")
 	}
 }
 

@@ -34,6 +34,8 @@ import type {
 	RpcDictationTranscriptFrame,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcFollowFrame,
+	RpcFollowStatus,
 	RpcHostToolCallRequest,
 	RpcHostToolCancelRequest,
 	RpcHostToolDefinition,
@@ -198,6 +200,16 @@ export type UiRequests = Assert<
 	}>
 >;
 
+type FollowFrameType = RpcFollowFrame["type"];
+export type FollowFrames = Assert<
+	AllTrue<{
+		[K in FollowFrameType]: Outbound<
+			Extract<RpcFollowFrame, { type: K }>,
+			Extract<Wire.RpcNotification, { type: K }>
+		>;
+	}>
+>;
+
 export type Frames = Assert<
 	AllTrue<{
 		ready: Outbound<RpcReadyFrame, Wire.ReadyEvent>;
@@ -254,6 +266,9 @@ export type InboundSet = Assert<
 export type State = Assert<
 	AllTrue<{
 		sessionState: Outbound<RpcSessionState, Wire.SessionState>;
+		followStatus: Outbound<RpcFollowStatus, Wire.FollowStatus>;
+		followModel: Outbound<NonNullable<RpcFollowStatus["model"]>, Wire.FollowModel>;
+		followGoal: Outbound<NonNullable<RpcFollowStatus["goal"]>, Wire.FollowGoal>;
 		queuedMessages: Outbound<RpcSessionState["queuedMessages"], Wire.QueuedMessagesState>;
 		dumpTool: Outbound<NonNullable<RpcSessionState["dumpTools"]>[number], Wire.ToolDescriptor>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;

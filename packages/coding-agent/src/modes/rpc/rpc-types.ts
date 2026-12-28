@@ -246,11 +246,11 @@ export type RpcFollowFrame =
 	/** Fields of the status that changed; null for one that is gone. */
 	| { type: "status"; status: Record<string, unknown> }
 	/** The reply being written: text to append, or what it does now (`start` clears the text). */
-	| { type: "live"; text?: string; phase?: RpcLivePhase; tool?: string }
+	| { type: "live"; text?: string; phase?: RpcReplyPhase; tool?: string }
 	/** A running tool call: the end of its output so far, or its end. */
 	| { type: "tool"; toolCallId: string; output?: string; done?: boolean; isError?: boolean };
 
-export type RpcLivePhase = "start" | "thinking" | "text" | "tool" | "end";
+export type RpcReplyPhase = "start" | "thinking" | "text" | "tool" | "end";
 
 /** {@link RpcSessionState} without the prompt and tool schemas, which make up most of it. */
 export type RpcSessionStatus = Omit<RpcSessionState, "systemPrompt" | "dumpTools">;

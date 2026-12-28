@@ -135,9 +135,9 @@ _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"}
 _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
 
 
-LivePhase: TypeAlias = Literal["connecting", "listening", "working", "speaking", "muted", "error"]
-_LIVE_PHASE_VALUES: Final[frozenset[str]] = frozenset({"connecting", "listening", "working", "speaking", "muted", "error"})
-_decode_live_phase = cast("Decoder[LivePhase]", literal(_LIVE_PHASE_VALUES))
+ReplyPhase: TypeAlias = Literal["start", "thinking", "text", "tool", "end"]
+_REPLY_PHASE_VALUES: Final[frozenset[str]] = frozenset({"start", "thinking", "text", "tool", "end"})
+_decode_reply_phase = cast("Decoder[ReplyPhase]", literal(_REPLY_PHASE_VALUES))
 
 
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
@@ -184,6 +184,11 @@ _decode_prompt_status = cast("Decoder[PromptStatus]", literal(_PROMPT_STATUS_VAL
 SubagentLifecycleStatus: TypeAlias = Literal["started", "completed", "failed", "aborted"]
 _SUBAGENT_LIFECYCLE_STATUS_VALUES: Final[frozenset[str]] = frozenset({"started", "completed", "failed", "aborted"})
 _decode_subagent_lifecycle_status = cast("Decoder[SubagentLifecycleStatus]", literal(_SUBAGENT_LIFECYCLE_STATUS_VALUES))
+
+
+LivePhase: TypeAlias = Literal["connecting", "listening", "working", "speaking", "muted", "error"]
+_LIVE_PHASE_VALUES: Final[frozenset[str]] = frozenset({"connecting", "listening", "working", "speaking", "muted", "error"})
+_decode_live_phase = cast("Decoder[LivePhase]", literal(_LIVE_PHASE_VALUES))
 
 
 LiveRole: TypeAlias = Literal["user", "assistant"]
@@ -1050,7 +1055,7 @@ class LiveFrame:
     """The reply being written: text to append, or what it does now (`start` clears the text)."""
     type: Literal["live"] = "live"
     text: str | None = None
-    phase: LivePhase | None = None
+    phase: ReplyPhase | None = None
     tool: str | None = None
 
 
@@ -2829,7 +2834,7 @@ def parse_live_frame(value: object, path: str = "LiveFrame") -> LiveFrame:
     required(payload, "type", cast('Decoder[Literal["live"]]', literal(frozenset({"live"}))), path)
     return LiveFrame(
         text=optional(payload, "text", decode_str, path),
-        phase=optional(payload, "phase", _decode_live_phase, path),
+        phase=optional(payload, "phase", _decode_reply_phase, path),
         tool=optional(payload, "tool", decode_str, path),
     )
 
@@ -5078,6 +5083,7 @@ __all__ = [
     "ReadyEvent",
     "RedactedThinkingContent",
     "RemoveQueuedMessageResult",
+    "ReplyPhase",
     "RestoredQueuedMessage",
     "RetryFallbackAppliedEvent",
     "RetryFallbackSucceededEvent",

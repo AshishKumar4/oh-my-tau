@@ -3638,31 +3638,28 @@ pub struct StatusFrame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum LivePhase {
-	#[serde(rename = "connecting")]
-	Connecting,
-	#[serde(rename = "listening")]
-	Listening,
-	#[serde(rename = "working")]
-	Working,
-	#[serde(rename = "speaking")]
-	Speaking,
-	#[serde(rename = "muted")]
-	Muted,
-	#[serde(rename = "error")]
-	Error,
+pub enum ReplyPhase {
+	#[serde(rename = "start")]
+	Start,
+	#[serde(rename = "thinking")]
+	Thinking,
+	#[serde(rename = "text")]
+	Text,
+	#[serde(rename = "tool")]
+	Tool,
+	#[serde(rename = "end")]
+	End,
 }
 
-impl LivePhase {
+impl ReplyPhase {
 	/// Wire value.
 	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::Connecting => "connecting",
-			Self::Listening => "listening",
-			Self::Working => "working",
-			Self::Speaking => "speaking",
-			Self::Muted => "muted",
-			Self::Error => "error",
+			Self::Start => "start",
+			Self::Thinking => "thinking",
+			Self::Text => "text",
+			Self::Tool => "tool",
+			Self::End => "end",
 		}
 	}
 }
@@ -3673,7 +3670,7 @@ pub struct LiveFrame {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub text: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub phase: Option<LivePhase>,
+	pub phase: Option<ReplyPhase>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub tool: Option<String>,
 }
@@ -4622,6 +4619,36 @@ pub struct SubagentProgressEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentEvent {
 	pub payload: SubagentEventPayload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LivePhase {
+	#[serde(rename = "connecting")]
+	Connecting,
+	#[serde(rename = "listening")]
+	Listening,
+	#[serde(rename = "working")]
+	Working,
+	#[serde(rename = "speaking")]
+	Speaking,
+	#[serde(rename = "muted")]
+	Muted,
+	#[serde(rename = "error")]
+	Error,
+}
+
+impl LivePhase {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Connecting => "connecting",
+			Self::Listening => "listening",
+			Self::Working => "working",
+			Self::Speaking => "speaking",
+			Self::Muted => "muted",
+			Self::Error => "error",
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

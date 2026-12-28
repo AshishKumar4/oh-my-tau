@@ -3603,35 +3603,34 @@ func (v StatusFrame) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"status"`, nil)
 }
 
-type LivePhase string
+type ReplyPhase string
 
 const (
-	LivePhaseConnecting LivePhase = "connecting"
-	LivePhaseListening  LivePhase = "listening"
-	LivePhaseWorking    LivePhase = "working"
-	LivePhaseSpeaking   LivePhase = "speaking"
-	LivePhaseMuted      LivePhase = "muted"
-	LivePhaseError      LivePhase = "error"
+	ReplyPhaseStart    ReplyPhase = "start"
+	ReplyPhaseThinking ReplyPhase = "thinking"
+	ReplyPhaseText     ReplyPhase = "text"
+	ReplyPhaseTool     ReplyPhase = "tool"
+	ReplyPhaseEnd      ReplyPhase = "end"
 )
 
-func (v *LivePhase) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "LivePhase")
+func (v *ReplyPhase) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ReplyPhase")
 	if err != nil {
 		return err
 	}
-	switch value := LivePhase(s); value {
-	case LivePhaseConnecting, LivePhaseListening, LivePhaseWorking, LivePhaseSpeaking, LivePhaseMuted, LivePhaseError:
+	switch value := ReplyPhase(s); value {
+	case ReplyPhaseStart, ReplyPhaseThinking, ReplyPhaseText, ReplyPhaseTool, ReplyPhaseEnd:
 		*v = value
 		return nil
 	}
-	return unknownValue("LivePhase", s)
+	return unknownValue("ReplyPhase", s)
 }
 
 // The reply being written: text to append, or what it does now (`start` clears the text).
 type LiveFrame struct {
-	Text  *string    `json:"text,omitempty"`
-	Phase *LivePhase `json:"phase,omitempty"`
-	Tool  *string    `json:"tool,omitempty"`
+	Text  *string     `json:"text,omitempty"`
+	Phase *ReplyPhase `json:"phase,omitempty"`
+	Tool  *string     `json:"tool,omitempty"`
 }
 
 func (v *LiveFrame) UnmarshalJSON(data []byte) error {
@@ -5747,6 +5746,30 @@ func (v *SubagentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v SubagentEvent) MarshalJSON() ([]byte, error) {
 	type plain SubagentEvent
 	return encodeObject(plain(v), `"type":"subagent_event"`, nil)
+}
+
+type LivePhase string
+
+const (
+	LivePhaseConnecting LivePhase = "connecting"
+	LivePhaseListening  LivePhase = "listening"
+	LivePhaseWorking    LivePhase = "working"
+	LivePhaseSpeaking   LivePhase = "speaking"
+	LivePhaseMuted      LivePhase = "muted"
+	LivePhaseError      LivePhase = "error"
+)
+
+func (v *LivePhase) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LivePhase")
+	if err != nil {
+		return err
+	}
+	switch value := LivePhase(s); value {
+	case LivePhaseConnecting, LivePhaseListening, LivePhaseWorking, LivePhaseSpeaking, LivePhaseMuted, LivePhaseError:
+		*v = value
+		return nil
+	}
+	return unknownValue("LivePhase", s)
 }
 
 type LiveRole string

@@ -3820,14 +3820,13 @@
 			],
 			"description": "What changed in the status."
 		},
-		"LivePhase": {
+		"ReplyPhase": {
 			"enum": [
-				"connecting",
-				"listening",
-				"working",
-				"speaking",
-				"muted",
-				"error"
+				"start",
+				"thinking",
+				"text",
+				"tool",
+				"end"
 			],
 			"type": "string"
 		},
@@ -3841,7 +3840,7 @@
 					"type": "string"
 				},
 				"phase": {
-					"$ref": "#/$defs/LivePhase"
+					"$ref": "#/$defs/ReplyPhase"
 				},
 				"tool": {
 					"type": "string"
@@ -5492,6 +5491,17 @@
 				"payload"
 			],
 			"description": "A subagent's own session event; sent only at subscription level \"events\"."
+		},
+		"LivePhase": {
+			"enum": [
+				"connecting",
+				"listening",
+				"working",
+				"speaking",
+				"muted",
+				"error"
+			],
+			"type": "string"
 		},
 		"LiveRole": {
 			"enum": [

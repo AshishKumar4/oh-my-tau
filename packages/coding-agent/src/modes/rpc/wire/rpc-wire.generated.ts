@@ -852,13 +852,13 @@ export interface StatusFrame {
 	status: Record<string, unknown>;
 }
 
-export type LivePhase = "connecting" | "listening" | "working" | "speaking" | "muted" | "error";
+export type ReplyPhase = "start" | "thinking" | "text" | "tool" | "end";
 
 /** The reply being written: text to append, or what it does now (`start` clears the text). */
 export interface LiveFrame {
 	type: "live";
 	text?: string;
-	phase?: LivePhase;
+	phase?: ReplyPhase;
 	tool?: string;
 }
 
@@ -1360,6 +1360,8 @@ export interface SubagentEvent {
 	type: "subagent_event";
 	payload: SubagentEventPayload;
 }
+
+export type LivePhase = "connecting" | "listening" | "working" | "speaking" | "muted" | "error";
 
 export type LiveRole = "user" | "assistant";
 
