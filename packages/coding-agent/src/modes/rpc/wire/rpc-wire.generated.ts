@@ -1451,6 +1451,130 @@ export interface FormUiRequest {
 	timeout?: number;
 }
 
+/** A run of inline text; "\n" is a line break. */
+export interface FormSpan {
+	text: string;
+	style?: "code" | "strong" | "em" | "mark";
+}
+
+export interface FormChoiceOption {
+	value: string;
+	label: FormSpan[];
+	checked: boolean;
+	disabled: boolean;
+}
+
+export interface FormChoiceField {
+	kind: "choice";
+	name: string;
+	multi: boolean;
+	/** From a `<select>`: draw a single choice as a dropdown. */
+	select: boolean;
+	/** Offer a free-text "Other" answer beside the options. */
+	other: boolean;
+	/** Empty for radio and checkbox groups, whose question is the text around them. */
+	label: FormSpan[];
+	options: FormChoiceOption[];
+	required: boolean;
+}
+
+export interface FormTextField {
+	kind: "text";
+	name: string;
+	/** The `<input type>`; `textarea` for textareas. */
+	type: string;
+	multiline: boolean;
+	label: FormSpan[];
+	value: string;
+	placeholder: string;
+	required: boolean;
+	rows: number;
+	min?: number;
+	max?: number;
+	pattern?: string;
+	minLength?: number;
+	maxLength?: number;
+}
+
+export type FormField = FormChoiceField | FormTextField;
+
+export interface FormTextBlock {
+	kind: "text";
+	spans: FormSpan[];
+	heading: boolean;
+}
+
+export interface FormListBlock {
+	kind: "list";
+	items: FormSpan[][];
+	ordered: boolean;
+}
+
+export interface FormPreBlock {
+	kind: "pre";
+	text: string;
+}
+
+export interface FormTableBlock {
+	kind: "table";
+	rows: FormSpan[][][];
+	headerRows: number;
+}
+
+export interface FormImageBlock {
+	kind: "image";
+	src: string;
+	alt: string;
+}
+
+export interface FormSvgBlock {
+	kind: "svg";
+	markup: string;
+	alt: string;
+}
+
+export interface FormMermaidBlock {
+	kind: "mermaid";
+	source: string;
+}
+
+export interface FormFieldBlock {
+	kind: "field";
+	field: FormField;
+	/** Index past the last block that sits between this group's options. */
+	optionsEnd?: number;
+}
+
+export type FormBlock = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormMermaidBlock | FormFieldBlock;
+
+export interface FormSection {
+	title: FormSpan[];
+	blocks: FormBlock[];
+	fieldset: boolean;
+}
+
+/** A yes/no card of a `<booldeck>`, answered with a boolean or skipped. */
+export interface FormCard {
+	name: string;
+	blocks: FormBlock[];
+	yes: string;
+	no: string;
+}
+
+export interface FormFields {
+	sections: FormSection[];
+	cards: FormCard[];
+}
+
+/** A form as parsed fields, sent in place of `form` after `set_form_dialog` selects `fields`; answered the same way. */
+export interface FormFieldsUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "form_fields";
+	form: FormFields;
+	timeout?: number;
+}
+
 /** Close the dialog opened by request `targetId`; a later answer to it is ignored. */
 export interface CancelUiRequest {
 	type: "extension_ui_request";
@@ -1509,7 +1633,7 @@ export interface OpenUrlUiRequest {
 }
 
 /** Extension UI request, discriminated by `method`. */
-export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
+export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | FormFieldsUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
 
 /** Answer to one `ui.askDialog` question: exact option labels, plus optional free text. */
 export interface AskAnswer {
@@ -1547,7 +1671,7 @@ export interface AnswersUiResponse {
 	answers: AskAnswer[];
 }
 
-/** Answers a `form` request with the submitted form data. */
+/** Answers a `form` or `form_fields` request with the submitted form data. */
 export interface DataUiResponse {
 	type: "extension_ui_response";
 	id: string;
@@ -1759,6 +1883,14 @@ export interface SetAskDialogParams {
 
 export interface SetAskDialogResult {
 	enabled: boolean;
+}
+
+export interface SetFormDialogParams {
+	format: "html" | "fields";
+}
+
+export interface SetFormDialogResult {
+	format: "html" | "fields";
 }
 
 export interface GetAvailableCommandsResult {
@@ -2096,6 +2228,7 @@ export interface RpcWireCommands {
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
 	goal: { params: GoalParams; result: GoalResult };
 	set_ask_dialog: { params: SetAskDialogParams; result: SetAskDialogResult };
+	set_form_dialog: { params: SetFormDialogParams; result: SetFormDialogResult };
 	get_available_commands: { params: undefined; result: GetAvailableCommandsResult };
 	get_entries: { params: GetEntriesParams; result: SessionEntries };
 	get_tree: { params: undefined; result: SessionTree };

@@ -21,6 +21,7 @@ import type {
 	AgentEvent as WireAgentEvent,
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
+import type { ExtensionFormDialogResult } from "../extensibility/extensions";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
@@ -198,6 +199,21 @@ const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
  */
 export type CollabGuestUiResult = { kind: "answered"; value: CollabUiResponseValue } | { kind: "unavailable" };
 
+/** Mirrors dialogs of the terminal to users elsewhere, who may answer first. */
+export interface GuestDialogHost {
+	/** Null when no answer can come from this host. */
+	requestGuestUi(
+		request: CollabUiRequestDraft,
+		signal?: AbortSignal,
+		options?: { retainOnReconnect?: boolean },
+	): Promise<CollabGuestUiResult> | null;
+	/** Shows a whole form at once; a host without it is asked field by field. */
+	requestGuestForm?(
+		html: string,
+		signal?: AbortSignal,
+	): Promise<{ kind: "answered"; value: ExtensionFormDialogResult | undefined } | { kind: "unavailable" }> | null;
+}
+
 interface PendingCollabUiRequest {
 	request: CollabUiRequest;
 	promise: Promise<CollabGuestUiResult>;
@@ -258,7 +274,7 @@ export class CollabRelayUnavailableError extends Error {
 	}
 }
 
-export class CollabHost {
+export class CollabHost implements GuestDialogHost {
 	#ctx: InteractiveModeContext;
 	#socket: CollabSocket | null = null;
 	#link = "";

@@ -6174,6 +6174,581 @@ func (v FormUiRequest) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"extension_ui_request","method":"form"`, nil)
 }
 
+// A run of inline text; "\n" is a line break.
+type FormSpan struct {
+	Text  string         `json:"text"`
+	Style *FormSpanStyle `json:"style,omitempty"`
+}
+
+func (v *FormSpan) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormSpan", v.decodeFrom)
+}
+
+func (v *FormSpan) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormSpan
+	d := fieldDecoder{raw: raw, owner: "FormSpan"}
+	d.required("text", &out.Text)
+	d.optional("style", &out.Style)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type FormSpanStyle string
+
+const (
+	FormSpanStyleCode   FormSpanStyle = "code"
+	FormSpanStyleStrong FormSpanStyle = "strong"
+	FormSpanStyleEm     FormSpanStyle = "em"
+	FormSpanStyleMark   FormSpanStyle = "mark"
+)
+
+func (v *FormSpanStyle) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "FormSpanStyle")
+	if err != nil {
+		return err
+	}
+	switch value := FormSpanStyle(s); value {
+	case FormSpanStyleCode, FormSpanStyleStrong, FormSpanStyleEm, FormSpanStyleMark:
+		*v = value
+		return nil
+	}
+	return unknownValue("FormSpanStyle", s)
+}
+
+type FormChoiceOption struct {
+	Value    string     `json:"value"`
+	Label    []FormSpan `json:"label"`
+	Checked  bool       `json:"checked"`
+	Disabled bool       `json:"disabled"`
+}
+
+func (v *FormChoiceOption) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormChoiceOption", v.decodeFrom)
+}
+
+func (v *FormChoiceOption) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormChoiceOption
+	d := fieldDecoder{raw: raw, owner: "FormChoiceOption"}
+	d.required("value", &out.Value)
+	d.required("label", &out.Label)
+	d.required("checked", &out.Checked)
+	d.required("disabled", &out.Disabled)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type FormChoiceField struct {
+	Name  string `json:"name"`
+	Multi bool   `json:"multi"`
+	// From a `<select>`: draw a single choice as a dropdown.
+	Select bool `json:"select"`
+	// Offer a free-text "Other" answer beside the options.
+	Other bool `json:"other"`
+	// Empty for radio and checkbox groups, whose question is the text around them.
+	Label    []FormSpan         `json:"label"`
+	Options  []FormChoiceOption `json:"options"`
+	Required bool               `json:"required"`
+}
+
+func (v *FormChoiceField) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormChoiceField", v.decodeFrom)
+}
+
+func (v *FormChoiceField) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormChoiceField
+	d := fieldDecoder{raw: raw, owner: "FormChoiceField"}
+	d.constant("kind", "choice")
+	d.required("name", &out.Name)
+	d.required("multi", &out.Multi)
+	d.required("select", &out.Select)
+	d.required("other", &out.Other)
+	d.required("label", &out.Label)
+	d.required("options", &out.Options)
+	d.required("required", &out.Required)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormChoiceField) MarshalJSON() ([]byte, error) {
+	type plain FormChoiceField
+	return encodeObject(plain(v), `"kind":"choice"`, nil)
+}
+
+type FormTextField struct {
+	Name string `json:"name"`
+	// The `<input type>`; `textarea` for textareas.
+	Type        string     `json:"type"`
+	Multiline   bool       `json:"multiline"`
+	Label       []FormSpan `json:"label"`
+	Value       string     `json:"value"`
+	Placeholder string     `json:"placeholder"`
+	Required    bool       `json:"required"`
+	Rows        float64    `json:"rows"`
+	Min         *float64   `json:"min,omitempty"`
+	Max         *float64   `json:"max,omitempty"`
+	Pattern     *string    `json:"pattern,omitempty"`
+	MinLength   *float64   `json:"minLength,omitempty"`
+	MaxLength   *float64   `json:"maxLength,omitempty"`
+}
+
+func (v *FormTextField) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormTextField", v.decodeFrom)
+}
+
+func (v *FormTextField) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormTextField
+	d := fieldDecoder{raw: raw, owner: "FormTextField"}
+	d.constant("kind", "text")
+	d.required("name", &out.Name)
+	d.required("type", &out.Type)
+	d.required("multiline", &out.Multiline)
+	d.required("label", &out.Label)
+	d.required("value", &out.Value)
+	d.required("placeholder", &out.Placeholder)
+	d.required("required", &out.Required)
+	d.required("rows", &out.Rows)
+	d.optional("min", &out.Min)
+	d.optional("max", &out.Max)
+	d.optional("pattern", &out.Pattern)
+	d.optional("minLength", &out.MinLength)
+	d.optional("maxLength", &out.MaxLength)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormTextField) MarshalJSON() ([]byte, error) {
+	type plain FormTextField
+	return encodeObject(plain(v), `"kind":"text"`, nil)
+}
+
+type FormField struct {
+	// Value holds one variant, chosen by "kind" on decode.
+	Value FormFieldVariant
+}
+
+// FormFieldVariant is implemented by the types FormField can hold.
+type FormFieldVariant interface {
+	isFormField()
+}
+
+func (FormChoiceField) isFormField() {}
+func (FormTextField) isFormField()   {}
+
+func (v FormField) MarshalJSON() ([]byte, error) {
+	return encodeVariant("FormField", v.Value)
+}
+
+func (v *FormField) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormField", v.decodeFrom)
+}
+
+func (v *FormField) decodeFrom(raw map[string]json.RawMessage) error {
+	tag, err := unionTag(raw, "FormField", "kind")
+	if err != nil {
+		return err
+	}
+	var value FormFieldVariant
+	switch tag {
+	case "choice":
+		value, err = decodeVariant[FormChoiceField](raw)
+	case "text":
+		value, err = decodeVariant[FormTextField](raw)
+	default:
+		return unknownValue("FormField.kind", tag)
+	}
+	if err != nil {
+		return err
+	}
+	v.Value = value
+	return nil
+}
+
+type FormTextBlock struct {
+	Spans   []FormSpan `json:"spans"`
+	Heading bool       `json:"heading"`
+}
+
+func (v *FormTextBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormTextBlock", v.decodeFrom)
+}
+
+func (v *FormTextBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormTextBlock
+	d := fieldDecoder{raw: raw, owner: "FormTextBlock"}
+	d.constant("kind", "text")
+	d.required("spans", &out.Spans)
+	d.required("heading", &out.Heading)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormTextBlock) MarshalJSON() ([]byte, error) {
+	type plain FormTextBlock
+	return encodeObject(plain(v), `"kind":"text"`, nil)
+}
+
+type FormListBlock struct {
+	Items   [][]FormSpan `json:"items"`
+	Ordered bool         `json:"ordered"`
+}
+
+func (v *FormListBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormListBlock", v.decodeFrom)
+}
+
+func (v *FormListBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormListBlock
+	d := fieldDecoder{raw: raw, owner: "FormListBlock"}
+	d.constant("kind", "list")
+	d.required("items", &out.Items)
+	d.required("ordered", &out.Ordered)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormListBlock) MarshalJSON() ([]byte, error) {
+	type plain FormListBlock
+	return encodeObject(plain(v), `"kind":"list"`, nil)
+}
+
+type FormPreBlock struct {
+	Text string `json:"text"`
+}
+
+func (v *FormPreBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormPreBlock", v.decodeFrom)
+}
+
+func (v *FormPreBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormPreBlock
+	d := fieldDecoder{raw: raw, owner: "FormPreBlock"}
+	d.constant("kind", "pre")
+	d.required("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormPreBlock) MarshalJSON() ([]byte, error) {
+	type plain FormPreBlock
+	return encodeObject(plain(v), `"kind":"pre"`, nil)
+}
+
+type FormTableBlock struct {
+	Rows       [][][]FormSpan `json:"rows"`
+	HeaderRows float64        `json:"headerRows"`
+}
+
+func (v *FormTableBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormTableBlock", v.decodeFrom)
+}
+
+func (v *FormTableBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormTableBlock
+	d := fieldDecoder{raw: raw, owner: "FormTableBlock"}
+	d.constant("kind", "table")
+	d.required("rows", &out.Rows)
+	d.required("headerRows", &out.HeaderRows)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormTableBlock) MarshalJSON() ([]byte, error) {
+	type plain FormTableBlock
+	return encodeObject(plain(v), `"kind":"table"`, nil)
+}
+
+type FormImageBlock struct {
+	Src string `json:"src"`
+	Alt string `json:"alt"`
+}
+
+func (v *FormImageBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormImageBlock", v.decodeFrom)
+}
+
+func (v *FormImageBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormImageBlock
+	d := fieldDecoder{raw: raw, owner: "FormImageBlock"}
+	d.constant("kind", "image")
+	d.required("src", &out.Src)
+	d.required("alt", &out.Alt)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormImageBlock) MarshalJSON() ([]byte, error) {
+	type plain FormImageBlock
+	return encodeObject(plain(v), `"kind":"image"`, nil)
+}
+
+type FormSvgBlock struct {
+	Markup string `json:"markup"`
+	Alt    string `json:"alt"`
+}
+
+func (v *FormSvgBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormSvgBlock", v.decodeFrom)
+}
+
+func (v *FormSvgBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormSvgBlock
+	d := fieldDecoder{raw: raw, owner: "FormSvgBlock"}
+	d.constant("kind", "svg")
+	d.required("markup", &out.Markup)
+	d.required("alt", &out.Alt)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormSvgBlock) MarshalJSON() ([]byte, error) {
+	type plain FormSvgBlock
+	return encodeObject(plain(v), `"kind":"svg"`, nil)
+}
+
+type FormMermaidBlock struct {
+	Source string `json:"source"`
+}
+
+func (v *FormMermaidBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormMermaidBlock", v.decodeFrom)
+}
+
+func (v *FormMermaidBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormMermaidBlock
+	d := fieldDecoder{raw: raw, owner: "FormMermaidBlock"}
+	d.constant("kind", "mermaid")
+	d.required("source", &out.Source)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormMermaidBlock) MarshalJSON() ([]byte, error) {
+	type plain FormMermaidBlock
+	return encodeObject(plain(v), `"kind":"mermaid"`, nil)
+}
+
+type FormFieldBlock struct {
+	Field FormField `json:"field"`
+	// Index past the last block that sits between this group's options.
+	OptionsEnd *float64 `json:"optionsEnd,omitempty"`
+}
+
+func (v *FormFieldBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormFieldBlock", v.decodeFrom)
+}
+
+func (v *FormFieldBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormFieldBlock
+	d := fieldDecoder{raw: raw, owner: "FormFieldBlock"}
+	d.constant("kind", "field")
+	d.required("field", &out.Field)
+	d.optional("optionsEnd", &out.OptionsEnd)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormFieldBlock) MarshalJSON() ([]byte, error) {
+	type plain FormFieldBlock
+	return encodeObject(plain(v), `"kind":"field"`, nil)
+}
+
+type FormBlock struct {
+	// Value holds one variant, chosen by "kind" on decode.
+	Value FormBlockVariant
+}
+
+// FormBlockVariant is implemented by the types FormBlock can hold.
+type FormBlockVariant interface {
+	isFormBlock()
+}
+
+func (FormTextBlock) isFormBlock()    {}
+func (FormListBlock) isFormBlock()    {}
+func (FormPreBlock) isFormBlock()     {}
+func (FormTableBlock) isFormBlock()   {}
+func (FormImageBlock) isFormBlock()   {}
+func (FormSvgBlock) isFormBlock()     {}
+func (FormMermaidBlock) isFormBlock() {}
+func (FormFieldBlock) isFormBlock()   {}
+
+func (v FormBlock) MarshalJSON() ([]byte, error) {
+	return encodeVariant("FormBlock", v.Value)
+}
+
+func (v *FormBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormBlock", v.decodeFrom)
+}
+
+func (v *FormBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	tag, err := unionTag(raw, "FormBlock", "kind")
+	if err != nil {
+		return err
+	}
+	var value FormBlockVariant
+	switch tag {
+	case "text":
+		value, err = decodeVariant[FormTextBlock](raw)
+	case "list":
+		value, err = decodeVariant[FormListBlock](raw)
+	case "pre":
+		value, err = decodeVariant[FormPreBlock](raw)
+	case "table":
+		value, err = decodeVariant[FormTableBlock](raw)
+	case "image":
+		value, err = decodeVariant[FormImageBlock](raw)
+	case "svg":
+		value, err = decodeVariant[FormSvgBlock](raw)
+	case "mermaid":
+		value, err = decodeVariant[FormMermaidBlock](raw)
+	case "field":
+		value, err = decodeVariant[FormFieldBlock](raw)
+	default:
+		return unknownValue("FormBlock.kind", tag)
+	}
+	if err != nil {
+		return err
+	}
+	v.Value = value
+	return nil
+}
+
+type FormSection struct {
+	Title    []FormSpan  `json:"title"`
+	Blocks   []FormBlock `json:"blocks"`
+	Fieldset bool        `json:"fieldset"`
+}
+
+func (v *FormSection) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormSection", v.decodeFrom)
+}
+
+func (v *FormSection) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormSection
+	d := fieldDecoder{raw: raw, owner: "FormSection"}
+	d.required("title", &out.Title)
+	d.required("blocks", &out.Blocks)
+	d.required("fieldset", &out.Fieldset)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// A yes/no card of a `<booldeck>`, answered with a boolean or skipped.
+type FormCard struct {
+	Name   string      `json:"name"`
+	Blocks []FormBlock `json:"blocks"`
+	Yes    string      `json:"yes"`
+	No     string      `json:"no"`
+}
+
+func (v *FormCard) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormCard", v.decodeFrom)
+}
+
+func (v *FormCard) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormCard
+	d := fieldDecoder{raw: raw, owner: "FormCard"}
+	d.required("name", &out.Name)
+	d.required("blocks", &out.Blocks)
+	d.required("yes", &out.Yes)
+	d.required("no", &out.No)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type FormFields struct {
+	Sections []FormSection `json:"sections"`
+	Cards    []FormCard    `json:"cards"`
+}
+
+func (v *FormFields) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormFields", v.decodeFrom)
+}
+
+func (v *FormFields) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormFields
+	d := fieldDecoder{raw: raw, owner: "FormFields"}
+	d.required("sections", &out.Sections)
+	d.required("cards", &out.Cards)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// A form as parsed fields, sent in place of `form` after `set_form_dialog` selects `fields`; answered the same way.
+type FormFieldsUiRequest struct {
+	ID      string     `json:"id"`
+	Form    FormFields `json:"form"`
+	Timeout *int64     `json:"timeout,omitempty"`
+}
+
+func (v *FormFieldsUiRequest) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FormFieldsUiRequest", v.decodeFrom)
+}
+
+func (v *FormFieldsUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FormFieldsUiRequest
+	d := fieldDecoder{raw: raw, owner: "FormFieldsUiRequest"}
+	d.constant("type", "extension_ui_request")
+	d.required("id", &out.ID)
+	d.constant("method", "form_fields")
+	d.required("form", &out.Form)
+	d.optional("timeout", &out.Timeout)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v FormFieldsUiRequest) MarshalJSON() ([]byte, error) {
+	type plain FormFieldsUiRequest
+	return encodeObject(plain(v), `"type":"extension_ui_request","method":"form_fields"`, nil)
+}
+
 // Close the dialog opened by request `targetId`; a later answer to it is ignored.
 type CancelUiRequest struct {
 	ID       string `json:"id"`
@@ -6401,6 +6976,7 @@ func (InputUiRequest) isExtensionUiRequest()         {}
 func (EditorUiRequest) isExtensionUiRequest()        {}
 func (AskUiRequest) isExtensionUiRequest()           {}
 func (FormUiRequest) isExtensionUiRequest()          {}
+func (FormFieldsUiRequest) isExtensionUiRequest()    {}
 func (CancelUiRequest) isExtensionUiRequest()        {}
 func (NotifyUiRequest) isExtensionUiRequest()        {}
 func (SetStatusUiRequest) isExtensionUiRequest()     {}
@@ -6436,6 +7012,8 @@ func (v *ExtensionUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[AskUiRequest](raw)
 	case "form":
 		value, err = decodeVariant[FormUiRequest](raw)
+	case "form_fields":
+		value, err = decodeVariant[FormFieldsUiRequest](raw)
 	case "cancel":
 		value, err = decodeVariant[CancelUiRequest](raw)
 	case "notify":
@@ -6597,7 +7175,7 @@ func (v AnswersUiResponse) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"extension_ui_response"`, nil)
 }
 
-// Answers a `form` request with the submitted form data.
+// Answers a `form` or `form_fields` request with the submitted form data.
 type DataUiResponse struct {
 	ID string `json:"id"`
 	// Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).
@@ -7631,6 +8209,45 @@ func (v *SetAskDialogResult) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type SetFormDialogResult struct {
+	Format SetFormDialogResultFormat `json:"format"`
+}
+
+func (v *SetFormDialogResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SetFormDialogResult", v.decodeFrom)
+}
+
+func (v *SetFormDialogResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SetFormDialogResult
+	d := fieldDecoder{raw: raw, owner: "SetFormDialogResult"}
+	d.required("format", &out.Format)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SetFormDialogResultFormat string
+
+const (
+	SetFormDialogResultFormatHTML   SetFormDialogResultFormat = "html"
+	SetFormDialogResultFormatFields SetFormDialogResultFormat = "fields"
+)
+
+func (v *SetFormDialogResultFormat) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetFormDialogResultFormat")
+	if err != nil {
+		return err
+	}
+	switch value := SetFormDialogResultFormat(s); value {
+	case SetFormDialogResultFormatHTML, SetFormDialogResultFormatFields:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetFormDialogResultFormat", s)
+}
+
 type GetAvailableCommandsResult struct {
 	Commands []AvailableSlashCommand `json:"commands"`
 }
@@ -8375,6 +8992,38 @@ func (c Commands) SetAskDialog(ctx context.Context, p SetAskDialogCommand) (bool
 	var out SetAskDialogResult
 	err := c.call(ctx, "set_ask_dialog", p, 0, &out)
 	return out.Enabled, err
+}
+
+// SetFormDialogCommand holds the parameters of "set_form_dialog".
+type SetFormDialogCommand struct {
+	Format SetFormDialogCommandFormat `json:"format"`
+}
+
+// SetFormDialog sends "set_form_dialog": Choose how forms arrive: their HTML (`form`, the default) or parsed fields (`form_fields`).
+func (c Commands) SetFormDialog(ctx context.Context, p SetFormDialogCommand) (SetFormDialogResultFormat, error) {
+	var out SetFormDialogResult
+	err := c.call(ctx, "set_form_dialog", p, 0, &out)
+	return out.Format, err
+}
+
+type SetFormDialogCommandFormat string
+
+const (
+	SetFormDialogCommandFormatHTML   SetFormDialogCommandFormat = "html"
+	SetFormDialogCommandFormatFields SetFormDialogCommandFormat = "fields"
+)
+
+func (v *SetFormDialogCommandFormat) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SetFormDialogCommandFormat")
+	if err != nil {
+		return err
+	}
+	switch value := SetFormDialogCommandFormat(s); value {
+	case SetFormDialogCommandFormatHTML, SetFormDialogCommandFormatFields:
+		*v = value
+		return nil
+	}
+	return unknownValue("SetFormDialogCommandFormat", s)
 }
 
 // GetAvailableCommands sends "get_available_commands": List the slash-command catalog.

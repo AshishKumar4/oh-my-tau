@@ -219,6 +219,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "set_form_dialog",
+				"doc": "Choose how forms arrive: their HTML (`form`, the default) or parsed fields (`form_fields`).",
+				"params": "SetFormDialogParams",
+				"result": "SetFormDialogResult",
+				"nullable": false,
+				"unwrap": "format",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_available_commands",
 				"doc": "List the slash-command catalog.",
 				"params": null,
@@ -5703,6 +5714,463 @@
 			],
 			"description": "The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required."
 		},
+		"FormSpan": {
+			"type": "object",
+			"properties": {
+				"text": {
+					"type": "string"
+				},
+				"style": {
+					"enum": [
+						"code",
+						"strong",
+						"em",
+						"mark"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"text"
+			],
+			"description": "A run of inline text; \"\\n\" is a line break."
+		},
+		"FormChoiceOption": {
+			"type": "object",
+			"properties": {
+				"value": {
+					"type": "string"
+				},
+				"label": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"checked": {
+					"type": "boolean"
+				},
+				"disabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"value",
+				"label",
+				"checked",
+				"disabled"
+			]
+		},
+		"FormChoiceField": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "choice"
+				},
+				"name": {
+					"type": "string"
+				},
+				"multi": {
+					"type": "boolean"
+				},
+				"select": {
+					"type": "boolean",
+					"description": "From a `<select>`: draw a single choice as a dropdown."
+				},
+				"other": {
+					"type": "boolean",
+					"description": "Offer a free-text \"Other\" answer beside the options."
+				},
+				"label": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					},
+					"description": "Empty for radio and checkbox groups, whose question is the text around them."
+				},
+				"options": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormChoiceOption"
+					}
+				},
+				"required": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"kind",
+				"name",
+				"multi",
+				"select",
+				"other",
+				"label",
+				"options",
+				"required"
+			]
+		},
+		"FormTextField": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "text"
+				},
+				"name": {
+					"type": "string"
+				},
+				"type": {
+					"type": "string",
+					"description": "The `<input type>`; `textarea` for textareas."
+				},
+				"multiline": {
+					"type": "boolean"
+				},
+				"label": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"value": {
+					"type": "string"
+				},
+				"placeholder": {
+					"type": "string"
+				},
+				"required": {
+					"type": "boolean"
+				},
+				"rows": {
+					"type": "number"
+				},
+				"min": {
+					"type": "number"
+				},
+				"max": {
+					"type": "number"
+				},
+				"pattern": {
+					"type": "string"
+				},
+				"minLength": {
+					"type": "number"
+				},
+				"maxLength": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"kind",
+				"name",
+				"type",
+				"multiline",
+				"label",
+				"value",
+				"placeholder",
+				"required",
+				"rows"
+			]
+		},
+		"FormField": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/FormChoiceField"
+				},
+				{
+					"$ref": "#/$defs/FormTextField"
+				}
+			]
+		},
+		"FormTextBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "text"
+				},
+				"spans": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"heading": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"kind",
+				"spans",
+				"heading"
+			]
+		},
+		"FormListBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "list"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/$defs/FormSpan"
+						}
+					}
+				},
+				"ordered": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"kind",
+				"items",
+				"ordered"
+			]
+		},
+		"FormPreBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "pre"
+				},
+				"text": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"text"
+			]
+		},
+		"FormTableBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "table"
+				},
+				"rows": {
+					"type": "array",
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/FormSpan"
+							}
+						}
+					}
+				},
+				"headerRows": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"kind",
+				"rows",
+				"headerRows"
+			]
+		},
+		"FormImageBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "image"
+				},
+				"src": {
+					"type": "string"
+				},
+				"alt": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"src",
+				"alt"
+			]
+		},
+		"FormSvgBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "svg"
+				},
+				"markup": {
+					"type": "string"
+				},
+				"alt": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"markup",
+				"alt"
+			]
+		},
+		"FormMermaidBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "mermaid"
+				},
+				"source": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"source"
+			]
+		},
+		"FormFieldBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "field"
+				},
+				"field": {
+					"$ref": "#/$defs/FormField"
+				},
+				"optionsEnd": {
+					"type": "number",
+					"description": "Index past the last block that sits between this group's options."
+				}
+			},
+			"required": [
+				"kind",
+				"field"
+			]
+		},
+		"FormBlock": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/FormTextBlock"
+				},
+				{
+					"$ref": "#/$defs/FormListBlock"
+				},
+				{
+					"$ref": "#/$defs/FormPreBlock"
+				},
+				{
+					"$ref": "#/$defs/FormTableBlock"
+				},
+				{
+					"$ref": "#/$defs/FormImageBlock"
+				},
+				{
+					"$ref": "#/$defs/FormSvgBlock"
+				},
+				{
+					"$ref": "#/$defs/FormMermaidBlock"
+				},
+				{
+					"$ref": "#/$defs/FormFieldBlock"
+				}
+			]
+		},
+		"FormSection": {
+			"type": "object",
+			"properties": {
+				"title": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"blocks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormBlock"
+					}
+				},
+				"fieldset": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"title",
+				"blocks",
+				"fieldset"
+			]
+		},
+		"FormCard": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"blocks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormBlock"
+					}
+				},
+				"yes": {
+					"type": "string"
+				},
+				"no": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"name",
+				"blocks",
+				"yes",
+				"no"
+			],
+			"description": "A yes/no card of a `<booldeck>`, answered with a boolean or skipped."
+		},
+		"FormFields": {
+			"type": "object",
+			"properties": {
+				"sections": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSection"
+					}
+				},
+				"cards": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormCard"
+					}
+				}
+			},
+			"required": [
+				"sections",
+				"cards"
+			]
+		},
+		"FormFieldsUiRequest": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_request"
+				},
+				"id": {
+					"type": "string"
+				},
+				"method": {
+					"const": "form_fields"
+				},
+				"form": {
+					"$ref": "#/$defs/FormFields"
+				},
+				"timeout": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"method",
+				"form"
+			],
+			"description": "A form as parsed fields, sent in place of `form` after `set_form_dialog` selects `fields`; answered the same way."
+		},
 		"CancelUiRequest": {
 			"type": "object",
 			"properties": {
@@ -5908,6 +6376,9 @@
 					"$ref": "#/$defs/FormUiRequest"
 				},
 				{
+					"$ref": "#/$defs/FormFieldsUiRequest"
+				},
+				{
 					"$ref": "#/$defs/CancelUiRequest"
 				},
 				{
@@ -6060,7 +6531,7 @@
 				"id",
 				"data"
 			],
-			"description": "Answers a `form` request with the submitted form data."
+			"description": "Answers a `form` or `form_fields` request with the submitted form data."
 		},
 		"ExtensionUiResponse": {
 			"anyOf": [
@@ -6759,6 +7230,36 @@
 			},
 			"required": [
 				"enabled"
+			]
+		},
+		"SetFormDialogParams": {
+			"type": "object",
+			"properties": {
+				"format": {
+					"enum": [
+						"html",
+						"fields"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"format"
+			]
+		},
+		"SetFormDialogResult": {
+			"type": "object",
+			"properties": {
+				"format": {
+					"enum": [
+						"html",
+						"fields"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"format"
 			]
 		},
 		"GetAvailableCommandsResult": {

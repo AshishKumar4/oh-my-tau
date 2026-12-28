@@ -1,0 +1,311 @@
+/** One remote client of a live terminal session (see `session-server.ts`). */
+import { Writable } from "node:stream";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { IpcConnection } from "@oh-my-pi/pi-natives";
+import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
+import type { CollabUiRequestDraft, CollabUiResponseValue } from "@oh-my-pi/pi-wire";
+import type { ExtensionFormDialogResult } from "../extensibility/extensions";
+import { agentMesh } from "../irc/mesh";
+import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "../modes/rpc/rpc-frame";
+import { readRpcInputFrames } from "../modes/rpc/rpc-input";
+import {
+	INVALID_FORM_FORMAT_ERROR,
+	isRpcFormFormat,
+	requestRpcEditor,
+	requestRpcFormDialog,
+	requestRpcSelect,
+	resolveRpcSessionPath,
+	RpcInputDispatcher,
+	RpcPendingExtensionRequests,
+	RpcUserInputGate,
+} from "../modes/rpc/rpc-mode";
+import { RpcOutputWriter, streamDeltaOf } from "../modes/rpc/rpc-output";
+import { isRpcSessionCommand, rpcError, RpcSessionCommands, rpcSuccess } from "../modes/rpc/rpc-session-commands";
+import { RpcSessionEventForwarder } from "../modes/rpc/rpc-session-events";
+import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
+import type { RpcCommand, RpcFormFormat, RpcResponse } from "../modes/rpc/rpc-types";
+import { invokeSkillCommandFromText, isKnownSkillCommand } from "../modes/skill-command";
+import type { InteractiveModeContext } from "../modes/types";
+import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
+import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
+import { parseSlashCommand } from "../slash-commands/helpers/parse";
+
+type StreamingBehavior = "steer" | "followUp";
+
+function connectionSink(connection: IpcConnection): Writable {
+	return new Writable({
+		write(chunk: Uint8Array, _encoding, done) {
+			if (connection.send(chunk)) done();
+			else connection.drained().then(() => done(), done);
+		},
+	});
+}
+
+export class SessionClient {
+	readonly #ctx: InteractiveModeContext;
+	readonly #connection: IpcConnection;
+	readonly #encoder = new RpcFrameEncoder();
+	readonly #writer: RpcOutputWriter;
+	readonly #commands: RpcSessionCommands;
+	readonly #subagents: RpcSubagentRegistry | undefined;
+	readonly #dialogs = new RpcPendingExtensionRequests();
+	readonly #gate = new RpcUserInputGate();
+	readonly #unsubscribe: (() => void)[];
+	readonly #onClose: () => void;
+	#formFormat: RpcFormFormat = "html";
+	#closed = false;
+
+	constructor(
+		ctx: InteractiveModeContext,
+		connection: IpcConnection,
+		running: RpcSubagentRegistry | undefined,
+		onClose: () => void,
+	) {
+		this.#ctx = ctx;
+		this.#connection = connection;
+		this.#onClose = onClose;
+		this.#writer = new RpcOutputWriter(connectionSink(connection), () => this.close());
+		const events = new RpcSessionEventForwarder(this.#output);
+		this.#subagents = ctx.subagentEventBus && new RpcSubagentRegistry(ctx.subagentEventBus, this.#output, running);
+		this.#commands = new RpcSessionCommands(ctx.session, {
+			subagents: this.#subagents,
+			events,
+			maxIntactFrameBytes: () => this.#encoder.maxIntactFrameBytes,
+			// The terminal starts goal turns itself, shortly after the last one ended.
+			goal: { settled: async () => {}, turnScheduled: () => ctx.goalModeEnabled && !ctx.goalModePaused },
+		});
+		this.#output({
+			type: "ready",
+			protocolVersion: 1,
+			supportedProtocolVersions: [1, 2],
+			maxFrameBytes: MAX_RPC_FRAME_BYTES,
+			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
+			supportsBashExcludeFromContext: true,
+		});
+		this.#unsubscribe = [
+			ctx.session.subscribe(event => events.forward(event)),
+			ctx.session.registerSessionChangeCallback(() => {
+				this.#subagents?.clear();
+				this.#sendSessionInfo();
+			}),
+			ctx.sessionManager.onSessionNameChanged(() => this.#sendSessionInfo()),
+		];
+
+		const unavailable = (): void => {};
+		const dispatcher = new RpcInputDispatcher({
+			deps: {
+				handleCommand: command => this.#handle(command),
+				output: this.#output,
+				errorResponse: rpcError,
+				pendingExtensionRequests: this.#dialogs,
+				onHostToolResult: unavailable,
+				onHostToolUpdate: unavailable,
+				onHostUriResult: unavailable,
+			},
+			acceptInput: command => this.#gate.accept(command),
+		});
+		const input = new ReadableStream<Uint8Array>({
+			start: controller =>
+				connection.startRaw(
+					chunk => controller.enqueue(chunk),
+					() => controller.close(),
+				),
+		});
+		void readRpcInputFrames(
+			input,
+			frame => dispatcher.dispatch(frame),
+			message => this.#output(rpcError(undefined, "parse", message)),
+		)
+			.catch(error => logger.warn("Remote client input failed", { error: String(error) }))
+			.finally(() => this.close());
+	}
+
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		for (const unsubscribe of this.#unsubscribe) unsubscribe();
+		this.#subagents?.dispose();
+		this.#dialogs.rejectAll("Remote client disconnected");
+		this.#connection.destroy();
+		this.#onClose();
+	}
+
+	/** Resolves with the client's answer, or undefined when the client cancels; rejects when it disconnects. */
+	showDialog(request: CollabUiRequestDraft, signal: AbortSignal): Promise<CollabUiResponseValue> {
+		if (request.kind === "editor") {
+			return requestRpcEditor(this.#dialogs, this.#output, request.title, request.prefill, { signal });
+		}
+		const { title, options, initialIndex, selectionMarker, checkedIndices, markableCount } = request;
+		return requestRpcSelect(this.#dialogs, this.#output, title, options, {
+			signal,
+			initialIndex,
+			selectionMarker,
+			checkedIndices,
+			markableCount,
+		});
+	}
+
+	/** As {@link showDialog}; rejects too when the answer does not fit the form. */
+	showForm(html: string, signal: AbortSignal): Promise<ExtensionFormDialogResult | undefined> {
+		const { maxIntactFrameBytes } = this.#encoder;
+		return requestRpcFormDialog(this.#dialogs, this.#output, maxIntactFrameBytes, html, { signal }, this.#formFormat);
+	}
+
+	#output = (frame: object): void => {
+		const encode = (value: object) => this.#encoder.encodeFrames(value);
+		const delta = streamDeltaOf(frame, encode);
+		if (delta) this.#writer.writeDelta(delta);
+		else this.#writer.write(encode(frame));
+		if (isRecord(frame) && frame.type === "response" && frame.command === "negotiate_protocol" && frame.success)
+			this.#encoder.setProtocolVersion(2);
+	};
+
+	#sendSessionInfo(): void {
+		const { sessionManager } = this.#ctx;
+		this.#output({
+			type: "session_info_update",
+			title: sessionManager.getSessionName(),
+			sessionId: sessionManager.getSessionId(),
+		});
+	}
+
+	async #handle(command: RpcCommand): Promise<RpcResponse> {
+		if (isRpcSessionCommand(command)) return this.#commands.handle(command);
+		const { session } = this.#ctx;
+		const { id } = command;
+		switch (command.type) {
+			case "negotiate_protocol":
+				if (command.protocolVersion !== 2)
+					return rpcError(id, command.type, `Unsupported RPC protocol version: ${command.protocolVersion}`);
+				return rpcSuccess(id, command.type, { protocolVersion: 2 });
+
+			case "set_form_dialog":
+				if (!isRpcFormFormat(command.format)) return rpcError(id, command.type, INVALID_FORM_FORMAT_ERROR);
+				this.#formFormat = command.format;
+				return rpcSuccess(id, command.type, { format: command.format });
+
+			case "prompt":
+				return this.#submit(command, command.streamingBehavior ?? "steer");
+			case "steer":
+				return this.#submit(command, "steer");
+			case "follow_up":
+				return this.#submit(command, "followUp");
+
+			case "abort":
+				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				return rpcSuccess(id, command.type);
+
+			case "abort_and_deliver_queue": {
+				const aborted = await this.#gate.enqueue(async () => {
+					if (!this.#gate.isCurrent(command) || !session.isStreaming || !session.hasInterruptibleInput)
+						return false;
+					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
+					this.#ctx.updatePendingMessagesDisplay();
+					return true;
+				});
+				return rpcSuccess(id, command.type, { aborted });
+			}
+
+			case "resume": {
+				const admitted = Promise.withResolvers<void>();
+				const resuming = session.resume({ onAdmitted: admitted.resolve });
+				await Promise.race([resuming, admitted.promise]);
+				resuming.catch(error => this.#output(rpcError(id, command.type, toError(error).message)));
+				return rpcSuccess(id, command.type);
+			}
+
+			case "clear_context": {
+				const before = session.messages.length;
+				await this.#ctx.handleResetContextCommand();
+				return rpcSuccess(id, command.type, { droppedCount: before - session.messages.length });
+			}
+
+			case "new_session":
+				if (command.sessionId !== undefined || command.parentSession !== undefined)
+					return rpcError(id, command.type, "A terminal session starts new sessions without options");
+				return this.#changeSession(command, () => this.#ctx.handleNewCommand());
+			case "switch_session": {
+				const target = await resolveRpcSessionPath(this.#ctx.sessionManager, command);
+				return this.#changeSession(command, () =>
+					this.#ctx.handleResumeSession(target, { followContinuation: true }),
+				);
+			}
+			case "fork":
+				if (command.entryId !== undefined)
+					return rpcError(id, command.type, "A terminal session forks from its latest message only");
+				return this.#changeSession(command, () => this.#ctx.handleForkCommand());
+
+			default:
+				return rpcError(id, command.type, `${command.type} is not available in a terminal session`);
+		}
+	}
+
+	/** Run a session change as the terminal's own command. It reports a refusal on screen and keeps its session. */
+	async #changeSession(
+		command: Extract<RpcCommand, { type: "new_session" | "switch_session" | "fork" }>,
+		change: () => Promise<void>,
+	): Promise<RpcResponse> {
+		const before = this.#ctx.sessionManager.getSessionFile();
+		await change();
+		const cancelled = this.#ctx.sessionManager.getSessionFile() === before;
+		if (!cancelled) this.#gate.commitSessionChange(command);
+		return rpcSuccess(command.id, command.type, { cancelled });
+	}
+
+	/** Answers once the message is in the session or its queue. */
+	#submit(
+		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
+		behavior: StreamingBehavior,
+	): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const { id, type, message, images } = command;
+			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
+			agentMesh()?.noteUserInput();
+			const parsed = parseSlashCommand(message);
+			const builtin = parsed && lookupBuiltinSlashCommand(parsed.name);
+			if (builtin && !builtin.handle) return rpcError(id, type, `/${builtin.name} works only in the terminal`);
+			const result = builtin && (await this.#runBuiltin(message));
+			if (result && !("prompt" in result))
+				return rpcSuccess(id, type, { agentInvoked: result.agentInvoked === true });
+			await this.#deliver(result ? result.prompt : message, images, behavior);
+			return rpcSuccess(id, type);
+		});
+	}
+
+	#runBuiltin(text: string) {
+		const { session, sessionManager, mcpManager } = this.#ctx;
+		return executeAcpBuiltinSlashCommand(text, {
+			session,
+			sessionManager,
+			settings: session.settings,
+			cwd: sessionManager.getCwd(),
+			output: commandOutput => this.#output({ type: "command_output", text: commandOutput }),
+			refreshCommands: () => this.#ctx.refreshSlashCommandState(),
+			reloadPlugins: () => this.#ctx.refreshSlashCommandState(),
+			mcpManager,
+		});
+	}
+
+	async #deliver(text: string, images: ImageContent[] | undefined, behavior: StreamingBehavior): Promise<void> {
+		const ctx = this.#ctx;
+		if (isKnownSkillCommand(ctx, text)) {
+			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true });
+			return;
+		}
+		// An idle terminal waits for input: hand it over as a submission that leaves the draft in its composer alone.
+		if (!ctx.session.isStreaming && ctx.onInputCallback) {
+			ctx.onInputCallback(ctx.startPendingSubmission({ text, images }, { preserveDraft: true }));
+			return;
+		}
+		const admitted = Promise.withResolvers<void>();
+		const prompting = ctx.withLocalSubmission(
+			text,
+			() => ctx.session.prompt(text, { images, streamingBehavior: behavior, onPromptAdmitted: admitted.resolve }),
+			{ imageCount: images?.length },
+		);
+		await Promise.race([prompting, admitted.promise]);
+		prompting.catch(error => logger.warn("Remote prompt failed", { error: String(error) }));
+		ctx.updatePendingMessagesDisplay();
+	}
+}

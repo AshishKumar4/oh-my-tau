@@ -7,6 +7,7 @@ import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
+import { SessionServer } from "./remote/session-server";
 import {
 	APP_NAME,
 	directoryIsMissing,
@@ -810,6 +811,10 @@ async function runInteractiveMode(
 		}
 		// Guest mutations stay gated through setup dialogs and replay; only a successful startup opens the room.
 		mode.collabController.startupComplete();
+		const sessionServer = new SessionServer(mode);
+		mode.sessionServer = sessionServer;
+		mode.session.addDisposer(() => sessionServer.stop());
+		void sessionServer.start();
 	} catch (error) {
 		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
 		try {

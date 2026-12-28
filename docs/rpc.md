@@ -157,6 +157,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "set_slow_mode", enabled: boolean }`
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
 - `{ id?, type: "set_ask_dialog", enabled: boolean }`
+- `{ id?, type: "set_form_dialog", format: "html" | "fields" }`
 - `{ id?, type: "get_available_commands" }`
 - `{ id?, type: "get_entries", since?: string }`
 - `{ id?, type: "get_tree" }`
@@ -784,6 +785,14 @@ The corresponding `get_state` result reports the same computed state:
 }
 ```
 
+### `set_form_dialog` payload
+
+`set_form_dialog` chooses how a form reaches the host: `html` (the default) sends the `form` request, `fields` sends `form_fields` with the form already parsed (`{ sections, cards }`), for hosts that draw native controls. Both are answered with `data`. The response repeats the format; any other value fails.
+
+```json
+{ "id": "req_form", "type": "set_form_dialog", "format": "fields" }
+```
+
 ### `set_todos` payload
 
 Replaces the todo state for the current session and returns `{ todoPhases }`. The list is recorded on the current session branch and restored when that branch is reloaded, compacted, or resumed, like an interactive `/todo` edit.
@@ -1381,6 +1390,7 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      plus `timeout?: number`. `options` never include an "Other" entry; hosts
      always offer free text.
    - `form` requires no opt-in. It carries the HTML `<form>` of one `ui.formDialog` call as `html: string`, plus `timeout?: number`. Hosts render the form whole; radio and checkbox groups of two or more options offer a free-text "Other" answer, unless the group already has an option labelled `Other`. Hosts must answer every `form` request with submitted `data` or `{ cancelled: true }`; a host without a form renderer must cancel. An unanswered `form` can block the `ask` call indefinitely, because plan mode disables the ask timeout.
+   - `form_fields` replaces `form` after `set_form_dialog` selects `fields`. `form.sections` holds the blocks to draw in order, with each control as a `field` block, and `form.cards` the yes/no cards. A choice with `other: true` also takes free text.
 - `notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`
 - `open_url` (emitted by RPC login flows): includes `url`, optional `launchUrl`, and optional `instructions`. When present, `launchUrl` is a short loopback redirect and is the recommended copy target so terminal truncation cannot corrupt OAuth query parameters.
 

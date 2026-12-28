@@ -4774,6 +4774,227 @@ pub struct FormUiRequest {
 	pub timeout: Option<i64>,
 }
 
+/// A run of inline text; "\n" is a line break.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormSpan {
+	pub text: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub style: Option<FormSpanStyle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormChoiceOption {
+	pub value: String,
+	pub label: Vec<FormSpan>,
+	pub checked: bool,
+	pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormChoiceField {
+	pub name: String,
+	pub multi: bool,
+	/// From a `<select>`: draw a single choice as a dropdown.
+	pub select: bool,
+	/// Offer a free-text "Other" answer beside the options.
+	pub other: bool,
+	/// Empty for radio and checkbox groups, whose question is the text around them.
+	pub label: Vec<FormSpan>,
+	pub options: Vec<FormChoiceOption>,
+	pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormTextField {
+	pub name: String,
+	/// The `<input type>`; `textarea` for textareas.
+	pub r#type: String,
+	pub multiline: bool,
+	pub label: Vec<FormSpan>,
+	pub value: String,
+	pub placeholder: String,
+	pub required: bool,
+	pub rows: f64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub min: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pattern: Option<String>,
+	#[serde(rename = "minLength", default, skip_serializing_if = "Option::is_none")]
+	pub min_length: Option<f64>,
+	#[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
+	pub max_length: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormField {
+	Choice(FormChoiceField),
+	Text(FormTextField),
+}
+
+impl FormField {
+	/// Decodes from JSON, dispatching on `kind`.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("kind").and_then(Value::as_str) {
+			Some("choice") => |value| serde_json::from_value(value).map(Self::Choice),
+			Some("text") => |value| serde_json::from_value(value).map(Self::Text),
+			other => {
+				return Err(serde_json::Error::custom(format!("unknown FormField kind {other:?}")));
+			}
+		};
+		decode(value)
+	}
+}
+
+impl Serialize for FormField {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::Choice(member) => serialize_tagged(member, &[("kind", "choice")], serializer),
+			Self::Text(member) => serialize_tagged(member, &[("kind", "text")], serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for FormField {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormTextBlock {
+	pub spans: Vec<FormSpan>,
+	pub heading: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormListBlock {
+	pub items: Vec<Vec<FormSpan>>,
+	pub ordered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormPreBlock {
+	pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormTableBlock {
+	pub rows: Vec<Vec<Vec<FormSpan>>>,
+	#[serde(rename = "headerRows")]
+	pub header_rows: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormImageBlock {
+	pub src: String,
+	pub alt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormSvgBlock {
+	pub markup: String,
+	pub alt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormMermaidBlock {
+	pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormFieldBlock {
+	pub field: FormField,
+	/// Index past the last block that sits between this group's options.
+	#[serde(rename = "optionsEnd", default, skip_serializing_if = "Option::is_none")]
+	pub options_end: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormBlock {
+	Text(FormTextBlock),
+	List(FormListBlock),
+	Pre(FormPreBlock),
+	Table(FormTableBlock),
+	Image(FormImageBlock),
+	Svg(FormSvgBlock),
+	Mermaid(FormMermaidBlock),
+	Field(FormFieldBlock),
+}
+
+impl FormBlock {
+	/// Decodes from JSON, dispatching on `kind`.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("kind").and_then(Value::as_str) {
+			Some("text") => |value| serde_json::from_value(value).map(Self::Text),
+			Some("list") => |value| serde_json::from_value(value).map(Self::List),
+			Some("pre") => |value| serde_json::from_value(value).map(Self::Pre),
+			Some("table") => |value| serde_json::from_value(value).map(Self::Table),
+			Some("image") => |value| serde_json::from_value(value).map(Self::Image),
+			Some("svg") => |value| serde_json::from_value(value).map(Self::Svg),
+			Some("mermaid") => |value| serde_json::from_value(value).map(Self::Mermaid),
+			Some("field") => |value| serde_json::from_value(value).map(Self::Field),
+			other => {
+				return Err(serde_json::Error::custom(format!("unknown FormBlock kind {other:?}")));
+			}
+		};
+		decode(value)
+	}
+}
+
+impl Serialize for FormBlock {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::Text(member) => serialize_tagged(member, &[("kind", "text")], serializer),
+			Self::List(member) => serialize_tagged(member, &[("kind", "list")], serializer),
+			Self::Pre(member) => serialize_tagged(member, &[("kind", "pre")], serializer),
+			Self::Table(member) => serialize_tagged(member, &[("kind", "table")], serializer),
+			Self::Image(member) => serialize_tagged(member, &[("kind", "image")], serializer),
+			Self::Svg(member) => serialize_tagged(member, &[("kind", "svg")], serializer),
+			Self::Mermaid(member) => serialize_tagged(member, &[("kind", "mermaid")], serializer),
+			Self::Field(member) => serialize_tagged(member, &[("kind", "field")], serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for FormBlock {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormSection {
+	pub title: Vec<FormSpan>,
+	pub blocks: Vec<FormBlock>,
+	pub fieldset: bool,
+}
+
+/// A yes/no card of a `<booldeck>`, answered with a boolean or skipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormCard {
+	pub name: String,
+	pub blocks: Vec<FormBlock>,
+	pub yes: String,
+	pub no: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormFields {
+	pub sections: Vec<FormSection>,
+	pub cards: Vec<FormCard>,
+}
+
+/// A form as parsed fields, sent in place of `form` after `set_form_dialog` selects `fields`; answered the same way.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormFieldsUiRequest {
+	pub id: String,
+	pub form: FormFields,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub timeout: Option<i64>,
+}
+
 /// Close the dialog opened by request `targetId`; a later answer to it is ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CancelUiRequest {
@@ -4844,6 +5065,8 @@ pub enum ExtensionUiRequest {
 	Ask(AskUiRequest),
 	/// The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required.
 	Form(FormUiRequest),
+	/// A form as parsed fields, sent in place of `form` after `set_form_dialog` selects `fields`; answered the same way.
+	FormFields(FormFieldsUiRequest),
 	/// Close the dialog opened by request `targetId`; a later answer to it is ignored.
 	Cancel(CancelUiRequest),
 	Notify(NotifyUiRequest),
@@ -4864,6 +5087,7 @@ impl ExtensionUiRequest {
 			Some("editor") => |value| serde_json::from_value(value).map(Self::Editor),
 			Some("ask") => |value| serde_json::from_value(value).map(Self::Ask),
 			Some("form") => |value| serde_json::from_value(value).map(Self::Form),
+			Some("form_fields") => |value| serde_json::from_value(value).map(Self::FormFields),
 			Some("cancel") => |value| serde_json::from_value(value).map(Self::Cancel),
 			Some("notify") => |value| serde_json::from_value(value).map(Self::Notify),
 			Some("setStatus") => |value| serde_json::from_value(value).map(Self::SetStatus),
@@ -4888,6 +5112,7 @@ impl Serialize for ExtensionUiRequest {
 			Self::Editor(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "editor")], serializer),
 			Self::Ask(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "ask")], serializer),
 			Self::Form(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "form")], serializer),
+			Self::FormFields(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "form_fields")], serializer),
 			Self::Cancel(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "cancel")], serializer),
 			Self::Notify(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "notify")], serializer),
 			Self::SetStatus(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "setStatus")], serializer),
@@ -4945,7 +5170,7 @@ pub struct AnswersUiResponse {
 	pub answers: Vec<AskAnswer>,
 }
 
-/// Answers a `form` request with the submitted form data.
+/// Answers a `form` or `form_fields` request with the submitted form data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataUiResponse {
 	pub id: String,
@@ -4964,7 +5189,7 @@ pub enum ExtensionUiResponse {
 	CancelUiResponse(CancelUiResponse),
 	/// Answers an `ask` request: one `AskAnswer` per question, in question order.
 	AnswersUiResponse(AnswersUiResponse),
-	/// Answers a `form` request with the submitted form data.
+	/// Answers a `form` or `form_fields` request with the submitted form data.
 	DataUiResponse(DataUiResponse),
 }
 
@@ -5547,6 +5772,16 @@ pub struct SetAskDialogParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetAskDialogResult {
 	pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFormDialogParams {
+	pub format: SetFormDialogParamsFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFormDialogResult {
+	pub format: SetFormDialogResultFormat,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6290,6 +6525,30 @@ impl SelectUiRequestSelectionMarker {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FormSpanStyle {
+	#[serde(rename = "code")]
+	Code,
+	#[serde(rename = "strong")]
+	Strong,
+	#[serde(rename = "em")]
+	Em,
+	#[serde(rename = "mark")]
+	Mark,
+}
+
+impl FormSpanStyle {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Code => "code",
+			Self::Strong => "strong",
+			Self::Em => "em",
+			Self::Mark => "mark",
+		}
+	}
+}
+
 /// The constant `true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitTrue;
@@ -6328,6 +6587,42 @@ impl HostUriResultContentType {
 			Self::TextMarkdown => "text/markdown",
 			Self::ApplicationJson => "application/json",
 			Self::TextPlain => "text/plain",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetFormDialogParamsFormat {
+	#[serde(rename = "html")]
+	Html,
+	#[serde(rename = "fields")]
+	Fields,
+}
+
+impl SetFormDialogParamsFormat {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Html => "html",
+			Self::Fields => "fields",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetFormDialogResultFormat {
+	#[serde(rename = "html")]
+	Html,
+	#[serde(rename = "fields")]
+	Fields,
+}
+
+impl SetFormDialogResultFormat {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Html => "html",
+			Self::Fields => "fields",
 		}
 	}
 }
@@ -6762,6 +7057,22 @@ impl Command for SetAskDialogCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<SetAskDialogResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.enabled)
+	}
+}
+
+/// Choose how forms arrive: their HTML (`form`, the default) or parsed fields (`form_fields`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFormDialogCommand {
+	pub format: SetFormDialogParamsFormat,
+}
+
+impl Command for SetFormDialogCommand {
+	const NAME: &'static str = "set_form_dialog";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SetFormDialogResultFormat;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SetFormDialogResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.format)
 	}
 }
 

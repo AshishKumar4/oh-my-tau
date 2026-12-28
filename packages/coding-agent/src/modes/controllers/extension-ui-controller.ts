@@ -15,7 +15,7 @@ import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
-import type { CollabHost } from "../../collab/host";
+import type { GuestDialogHost } from "../../collab/host";
 import type {
 	CompactOptions,
 	ExtensionActions,
@@ -761,7 +761,8 @@ export class ExtensionUiController {
 				form.cards.length > 0
 					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
 					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
-			(host, signal) => this.#runGuestForm(host, form, signal),
+			(host, signal) =>
+				host.requestGuestForm ? host.requestGuestForm(html, signal) : this.#runGuestForm(host, form, signal),
 		);
 	}
 
@@ -773,26 +774,30 @@ export class ExtensionUiController {
 	async #raceGuest<T>(
 		signal: AbortSignal | undefined,
 		local: (signal: AbortSignal | undefined) => Promise<T | undefined>,
-		remote: (host: CollabHost, signal: AbortSignal) => Promise<GuestResult<T | undefined>> | null,
+		remote: (host: GuestDialogHost, signal: AbortSignal) => Promise<GuestResult<T | undefined>> | null,
 	): Promise<T | undefined> {
-		const host = this.ctx.collabHost;
+		const hosts = [this.ctx.collabHost, this.ctx.sessionServer];
 		const remoteAbort = new AbortController();
-		const remoteResult = host ? remote(host, linkedSignal(signal, remoteAbort)) : null;
-		if (!remoteResult) return local(signal);
+		const remoteSignal = linkedSignal(signal, remoteAbort);
+		const remoteResults = hosts.flatMap(host => (host && remote(host, remoteSignal)) ?? []);
+		if (remoteResults.length === 0) return local(signal);
 		const localAbort = new AbortController();
 		const localWinner = local(linkedSignal(signal, localAbort)).then(value => ({ remote: false, value }));
 		const winner = await Promise.race([
 			localWinner,
-			remoteResult.then(result =>
-				result.kind === "unavailable"
-					? localWinner
-					: {
-							remote: true,
-							value: result.kind === "answered" ? result.value : undefined,
-						},
+			...remoteResults.map(remoteResult =>
+				remoteResult.then(result =>
+					result.kind === "unavailable"
+						? localWinner
+						: {
+								remote: true,
+								value: result.kind === "answered" ? result.value : undefined,
+							},
+				),
 			),
 		]);
-		(winner.remote ? localAbort : remoteAbort).abort();
+		remoteAbort.abort();
+		if (winner.remote) localAbort.abort();
 		return winner.value;
 	}
 
@@ -1076,7 +1081,7 @@ export class ExtensionUiController {
 	 * with the reason when an answer breaks a rule.
 	 */
 	async #runGuestForm(
-		host: CollabHost,
+		host: GuestDialogHost,
 		form: HtmlForm,
 		signal: AbortSignal,
 	): Promise<GuestResult<ExtensionFormDialogResult>> {
@@ -1103,7 +1108,7 @@ export class ExtensionUiController {
 
 	/** A guest's verdict on a card: `true`/`false` for its two sides, nothing for Skip. */
 	async #runGuestCard(
-		host: CollabHost,
+		host: GuestDialogHost,
 		card: SwipeCard,
 		question: string,
 		signal: AbortSignal,
@@ -1132,7 +1137,7 @@ export class ExtensionUiController {
 
 	/** A choice group as a guest select: radios pick one (or a typed Other); checkboxes toggle until Next. */
 	async #runGuestFormChoice(
-		host: CollabHost,
+		host: GuestDialogHost,
 		field: ChoiceField,
 		question: string,
 		signal: AbortSignal,
@@ -1211,7 +1216,7 @@ export class ExtensionUiController {
 	}
 
 	async #runGuestFormText(
-		host: CollabHost,
+		host: GuestDialogHost,
 		field: TextField,
 		question: string,
 		signal: AbortSignal,
@@ -1370,7 +1375,7 @@ export class ExtensionUiController {
 	}
 
 	async #runGuestAskDialog(
-		host: CollabHost,
+		host: GuestDialogHost,
 		questions: ExtensionAskDialogQuestion[],
 		signal: AbortSignal,
 	): Promise<GuestResult<ExtensionAskDialogResult>> {
@@ -1385,7 +1390,7 @@ export class ExtensionUiController {
 	}
 
 	async #runGuestAskQuestion(
-		host: CollabHost,
+		host: GuestDialogHost,
 		question: ExtensionAskDialogQuestion,
 		signal: AbortSignal,
 	): Promise<GuestResult<ExtensionAskDialogResultItem | "chat">> {
@@ -1475,7 +1480,7 @@ export class ExtensionUiController {
 	}
 
 	async #requestGuestUiString(
-		host: CollabHost,
+		host: GuestDialogHost,
 		request: CollabUiRequestDraft,
 		signal: AbortSignal,
 	): Promise<GuestResult<string>> {

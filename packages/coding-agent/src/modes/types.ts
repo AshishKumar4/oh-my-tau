@@ -7,6 +7,7 @@ import type { RichTextPart, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
+import type { SessionServer } from "../remote/session-server";
 import type { CollabSessionState } from "../collab/protocol";
 import type { KeyId } from "../config/keybindings/key-id";
 import type { ModelSpeed } from "../config/service-tier";
@@ -648,6 +649,8 @@ export interface InteractiveModeContext {
 	collabController: CollabController;
 	/** Owned room; use {@link collabController}.host for current-session reuse and links. */
 	collabHost?: CollabHost;
+	/** Remote clients of this session; absent until startup completes. */
+	sessionServer?: SessionServer;
 	/** The collab session this process joined as a guest; set with {@link setCollabGuest}. */
 	readonly collabGuest?: CollabGuestLink;
 	/** Join (`guest`) or leave (`undefined`) a collab session as a guest. */

@@ -196,8 +196,8 @@ _WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"aboveEditor", "bel
 _decode_widget_placement = cast("Decoder[WidgetPlacement]", literal(_WIDGET_PLACEMENT_VALUES))
 
 
-ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
-_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
+ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "form_fields", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
+_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "form_fields", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
 _decode_extension_ui_method = cast("Decoder[ExtensionUiMethod]", literal(_EXTENSION_UI_METHOD_VALUES))
 
 
@@ -1683,6 +1683,142 @@ class FormUiRequest:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class FormSpan:
+    """A run of inline text; "\\n" is a line break."""
+    text: str
+    style: Literal["code", "strong", "em", "mark"] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormChoiceOption:
+    value: str
+    label: tuple[FormSpan, ...]
+    checked: bool
+    disabled: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormChoiceField:
+    kind: Literal["choice"] = "choice"
+    name: str
+    multi: bool
+    select: bool
+    """From a `<select>`: draw a single choice as a dropdown."""
+    other: bool
+    """Offer a free-text "Other" answer beside the options."""
+    label: tuple[FormSpan, ...]
+    """Empty for radio and checkbox groups, whose question is the text around them."""
+    options: tuple[FormChoiceOption, ...]
+    required: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormTextField:
+    kind: Literal["text"] = "text"
+    name: str
+    type: str
+    """The `<input type>`; `textarea` for textareas."""
+    multiline: bool
+    label: tuple[FormSpan, ...]
+    value: str
+    placeholder: str
+    required: bool
+    rows: float
+    min: float | None = None
+    max: float | None = None
+    pattern: str | None = None
+    min_length: float | None = None
+    max_length: float | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormTextBlock:
+    kind: Literal["text"] = "text"
+    spans: tuple[FormSpan, ...]
+    heading: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormListBlock:
+    kind: Literal["list"] = "list"
+    items: tuple[tuple[FormSpan, ...], ...]
+    ordered: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormPreBlock:
+    kind: Literal["pre"] = "pre"
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormTableBlock:
+    kind: Literal["table"] = "table"
+    rows: tuple[tuple[tuple[FormSpan, ...], ...], ...]
+    header_rows: float
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormImageBlock:
+    kind: Literal["image"] = "image"
+    src: str
+    alt: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormSvgBlock:
+    kind: Literal["svg"] = "svg"
+    markup: str
+    alt: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormMermaidBlock:
+    kind: Literal["mermaid"] = "mermaid"
+    source: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormFieldBlock:
+    kind: Literal["field"] = "field"
+    field: FormField
+    options_end: float | None = None
+    """Index past the last block that sits between this group's options."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormSection:
+    title: tuple[FormSpan, ...]
+    blocks: tuple[FormBlock, ...]
+    fieldset: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormCard:
+    """A yes/no card of a `<booldeck>`, answered with a boolean or skipped."""
+    name: str
+    blocks: tuple[FormBlock, ...]
+    yes: str
+    no: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormFields:
+    sections: tuple[FormSection, ...]
+    cards: tuple[FormCard, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormFieldsUiRequest:
+    """A form as parsed fields, sent in place of `form` after `set_form_dialog` selects `fields`; answered the same way."""
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["form_fields"] = "form_fields"
+    form: FormFields
+    timeout: int | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class CancelUiRequest:
     """Close the dialog opened by request `targetId`; a later answer to it is ignored."""
     type: Literal["extension_ui_request"] = "extension_ui_request"
@@ -1771,6 +1907,7 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     prompt_style: bool | None = None
     questions: tuple[AskQuestion, ...] | None = None
     html: str | None = None
+    form: FormFields | None = None
     target_id: str | None = None
     notify_type: NotifyType | None = None
     status_key: str | None = None
@@ -1865,6 +2002,12 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 
 RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
+
+
+FormField: TypeAlias = FormChoiceField | FormTextField
+
+
+FormBlock: TypeAlias = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormMermaidBlock | FormFieldBlock
 
 
 RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
@@ -3295,6 +3438,166 @@ def parse_form_ui_request(value: object, path: str = "FormUiRequest") -> FormUiR
     )
 
 
+def parse_form_span(value: object, path: str = "FormSpan") -> FormSpan:
+    payload = expect_object(value, path)
+    return FormSpan(
+        text=required(payload, "text", decode_str, path),
+        style=optional(payload, "style", cast('Decoder[Literal["code", "strong", "em", "mark"]]', literal(frozenset({"code", "strong", "em", "mark"}))), path),
+    )
+
+
+def parse_form_choice_option(value: object, path: str = "FormChoiceOption") -> FormChoiceOption:
+    payload = expect_object(value, path)
+    return FormChoiceOption(
+        value=required(payload, "value", decode_str, path),
+        label=required(payload, "label", array(parse_form_span), path),
+        checked=required(payload, "checked", decode_bool, path),
+        disabled=required(payload, "disabled", decode_bool, path),
+    )
+
+
+def parse_form_choice_field(value: object, path: str = "FormChoiceField") -> FormChoiceField:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["choice"]]', literal(frozenset({"choice"}))), path)
+    return FormChoiceField(
+        name=required(payload, "name", decode_str, path),
+        multi=required(payload, "multi", decode_bool, path),
+        select=required(payload, "select", decode_bool, path),
+        other=required(payload, "other", decode_bool, path),
+        label=required(payload, "label", array(parse_form_span), path),
+        options=required(payload, "options", array(parse_form_choice_option), path),
+        required=required(payload, "required", decode_bool, path),
+    )
+
+
+def parse_form_text_field(value: object, path: str = "FormTextField") -> FormTextField:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
+    return FormTextField(
+        name=required(payload, "name", decode_str, path),
+        type=required(payload, "type", decode_str, path),
+        multiline=required(payload, "multiline", decode_bool, path),
+        label=required(payload, "label", array(parse_form_span), path),
+        value=required(payload, "value", decode_str, path),
+        placeholder=required(payload, "placeholder", decode_str, path),
+        required=required(payload, "required", decode_bool, path),
+        rows=required(payload, "rows", decode_float, path),
+        min=optional(payload, "min", decode_float, path),
+        max=optional(payload, "max", decode_float, path),
+        pattern=optional(payload, "pattern", decode_str, path),
+        min_length=optional(payload, "minLength", decode_float, path),
+        max_length=optional(payload, "maxLength", decode_float, path),
+    )
+
+
+def parse_form_text_block(value: object, path: str = "FormTextBlock") -> FormTextBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
+    return FormTextBlock(
+        spans=required(payload, "spans", array(parse_form_span), path),
+        heading=required(payload, "heading", decode_bool, path),
+    )
+
+
+def parse_form_list_block(value: object, path: str = "FormListBlock") -> FormListBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["list"]]', literal(frozenset({"list"}))), path)
+    return FormListBlock(
+        items=required(payload, "items", array(array(parse_form_span)), path),
+        ordered=required(payload, "ordered", decode_bool, path),
+    )
+
+
+def parse_form_pre_block(value: object, path: str = "FormPreBlock") -> FormPreBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["pre"]]', literal(frozenset({"pre"}))), path)
+    return FormPreBlock(
+        text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_form_table_block(value: object, path: str = "FormTableBlock") -> FormTableBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["table"]]', literal(frozenset({"table"}))), path)
+    return FormTableBlock(
+        rows=required(payload, "rows", array(array(array(parse_form_span))), path),
+        header_rows=required(payload, "headerRows", decode_float, path),
+    )
+
+
+def parse_form_image_block(value: object, path: str = "FormImageBlock") -> FormImageBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["image"]]', literal(frozenset({"image"}))), path)
+    return FormImageBlock(
+        src=required(payload, "src", decode_str, path),
+        alt=required(payload, "alt", decode_str, path),
+    )
+
+
+def parse_form_svg_block(value: object, path: str = "FormSvgBlock") -> FormSvgBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["svg"]]', literal(frozenset({"svg"}))), path)
+    return FormSvgBlock(
+        markup=required(payload, "markup", decode_str, path),
+        alt=required(payload, "alt", decode_str, path),
+    )
+
+
+def parse_form_mermaid_block(value: object, path: str = "FormMermaidBlock") -> FormMermaidBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["mermaid"]]', literal(frozenset({"mermaid"}))), path)
+    return FormMermaidBlock(
+        source=required(payload, "source", decode_str, path),
+    )
+
+
+def parse_form_field_block(value: object, path: str = "FormFieldBlock") -> FormFieldBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["field"]]', literal(frozenset({"field"}))), path)
+    return FormFieldBlock(
+        field=required(payload, "field", parse_form_field, path),
+        options_end=optional(payload, "optionsEnd", decode_float, path),
+    )
+
+
+def parse_form_section(value: object, path: str = "FormSection") -> FormSection:
+    payload = expect_object(value, path)
+    return FormSection(
+        title=required(payload, "title", array(parse_form_span), path),
+        blocks=required(payload, "blocks", array(parse_form_block), path),
+        fieldset=required(payload, "fieldset", decode_bool, path),
+    )
+
+
+def parse_form_card(value: object, path: str = "FormCard") -> FormCard:
+    payload = expect_object(value, path)
+    return FormCard(
+        name=required(payload, "name", decode_str, path),
+        blocks=required(payload, "blocks", array(parse_form_block), path),
+        yes=required(payload, "yes", decode_str, path),
+        no=required(payload, "no", decode_str, path),
+    )
+
+
+def parse_form_fields(value: object, path: str = "FormFields") -> FormFields:
+    payload = expect_object(value, path)
+    return FormFields(
+        sections=required(payload, "sections", array(parse_form_section), path),
+        cards=required(payload, "cards", array(parse_form_card), path),
+    )
+
+
+def parse_form_fields_ui_request(value: object, path: str = "FormFieldsUiRequest") -> FormFieldsUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["form_fields"]]', literal(frozenset({"form_fields"}))), path)
+    return FormFieldsUiRequest(
+        id=required(payload, "id", decode_str, path),
+        form=required(payload, "form", parse_form_fields, path),
+        timeout=optional(payload, "timeout", decode_int, path),
+    )
+
+
 def parse_cancel_ui_request(value: object, path: str = "CancelUiRequest") -> CancelUiRequest:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
@@ -3392,6 +3695,7 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         prompt_style=optional(payload, "promptStyle", decode_bool, path),
         questions=optional(payload, "questions", array(parse_ask_question), path),
         html=optional(payload, "html", decode_str, path),
+        form=optional(payload, "form", parse_form_fields, path),
         target_id=optional(payload, "targetId", decode_str, path),
         notify_type=optional(payload, "notifyType", _decode_notify_type, path),
         status_key=optional(payload, "statusKey", decode_str, path),
@@ -3491,6 +3795,14 @@ def parse_rpc_agent_event(value: object, path: str = "RpcAgentEvent") -> RpcAgen
     return dispatch("type", _RPC_AGENT_EVENT_CASES)(value, path)
 
 
+def parse_form_field(value: object, path: str = "FormField") -> FormField:
+    return dispatch("kind", _FORM_FIELD_CASES)(value, path)
+
+
+def parse_form_block(value: object, path: str = "FormBlock") -> FormBlock:
+    return dispatch("kind", _FORM_BLOCK_CASES)(value, path)
+
+
 def parse_notification(value: object, path: str = "notification") -> RpcNotification:
     """Decodes one unsolicited frame; a `type` this client does not model yields `UnknownNotification`."""
     payload = expect_object(value, path)
@@ -3540,6 +3852,24 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "thinking_level_changed": parse_thinking_level_changed_event,
         "goal_updated": parse_goal_updated_event,
         "queue_update": parse_queue_update_event,
+}
+
+
+_FORM_FIELD_CASES: Final[dict[str, Decoder[FormField]]] = {
+        "choice": parse_form_choice_field,
+        "text": parse_form_text_field,
+}
+
+
+_FORM_BLOCK_CASES: Final[dict[str, Decoder[FormBlock]]] = {
+        "text": parse_form_text_block,
+        "list": parse_form_list_block,
+        "pre": parse_form_pre_block,
+        "table": parse_form_table_block,
+        "image": parse_form_image_block,
+        "svg": parse_form_svg_block,
+        "mermaid": parse_form_mermaid_block,
+        "field": parse_form_field_block,
 }
 
 
@@ -3721,6 +4051,12 @@ class WireClient:
         params: dict[str, object] = {}
         params["enabled"] = enabled
         return required(expect_object(self._command("set_ask_dialog", params), "set_ask_dialog"), "enabled", decode_bool, "set_ask_dialog")
+
+    def set_form_dialog(self, format: Literal["html", "fields"]) -> Literal["html", "fields"]:
+        """Choose how forms arrive: their HTML (`form`, the default) or parsed fields (`form_fields`)."""
+        params: dict[str, object] = {}
+        params["format"] = format
+        return required(expect_object(self._command("set_form_dialog", params), "set_form_dialog"), "format", cast('Decoder[Literal["html", "fields"]]', literal(frozenset({"html", "fields"}))), "set_form_dialog")
 
     def get_available_commands(self) -> tuple[AvailableSlashCommand, ...]:
         """List the slash-command catalog."""
@@ -4395,6 +4731,24 @@ __all__ = [
     "FastModeResult",
     "FileMentionItem",
     "FileMentionMessage",
+    "FormBlock",
+    "FormCard",
+    "FormChoiceField",
+    "FormChoiceOption",
+    "FormField",
+    "FormFieldBlock",
+    "FormFields",
+    "FormFieldsUiRequest",
+    "FormImageBlock",
+    "FormListBlock",
+    "FormMermaidBlock",
+    "FormPreBlock",
+    "FormSection",
+    "FormSpan",
+    "FormSvgBlock",
+    "FormTableBlock",
+    "FormTextBlock",
+    "FormTextField",
     "FormUiRequest",
     "GetSessionLeaseResult",
     "Goal",
@@ -4597,6 +4951,24 @@ __all__ = [
     "parse_fast_mode_result",
     "parse_file_mention_item",
     "parse_file_mention_message",
+    "parse_form_block",
+    "parse_form_card",
+    "parse_form_choice_field",
+    "parse_form_choice_option",
+    "parse_form_field",
+    "parse_form_field_block",
+    "parse_form_fields",
+    "parse_form_fields_ui_request",
+    "parse_form_image_block",
+    "parse_form_list_block",
+    "parse_form_mermaid_block",
+    "parse_form_pre_block",
+    "parse_form_section",
+    "parse_form_span",
+    "parse_form_svg_block",
+    "parse_form_table_block",
+    "parse_form_text_block",
+    "parse_form_text_field",
     "parse_form_ui_request",
     "parse_get_session_lease_result",
     "parse_goal",

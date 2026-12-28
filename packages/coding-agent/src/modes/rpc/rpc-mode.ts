@@ -98,6 +98,8 @@ import type {
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcExtensionUISelectOptionDetail,
+	RpcFormFields,
+	RpcFormFormat,
 	RpcHostToolCallRequest,
 	RpcHostToolCancelRequest,
 	RpcHostToolDefinition,
@@ -824,7 +826,7 @@ export async function openRpcSession(
  * its conversation went on in.
  * @throws Error unless exactly one of `sessionPath` and `sessionId` is given, or when no session matches `sessionId`.
  */
-async function resolveRpcSessionPath(
+export async function resolveRpcSessionPath(
 	sessionManager: RpcSessionLookup,
 	command: { sessionPath?: string; sessionId?: string },
 ): Promise<string> {
@@ -1215,9 +1217,16 @@ export async function requestRpcFormDialog(
 	maxFrameBytes: number,
 	html: string,
 	dialogOptions?: ExtensionUIDialogOptions,
+	format: RpcFormFormat = "html",
 ): Promise<ExtensionFormDialogResult | undefined> {
+	const form = parseHtmlForm(html);
 	// Protocol v1 shrinks an oversized frame and cuts the HTML, so the host could not answer the controls past the cut.
-	const request = { method: "form", html, timeout: dialogOptions?.timeout };
+	const request = {
+		...(format === "fields"
+			? { method: "form_fields", form: { sections: form.sections, cards: form.cards } satisfies RpcFormFields }
+			: { method: "form", html }),
+		timeout: dialogOptions?.timeout,
+	};
 	// A throwaway id measures the frame: Snowflake ids are always 16 characters, so it encodes to the real id's length.
 	const bytes = encodedBytes({ type: "extension_ui_request", id: Snowflake.next(), ...request });
 	if (bytes > maxFrameBytes) {
@@ -1226,7 +1235,6 @@ export async function requestRpcFormDialog(
 		);
 	}
 
-	const form = parseHtmlForm(html);
 	let timedOut = false;
 	const opts: ExtensionUIDialogOptions = {
 		...dialogOptions,
@@ -1398,6 +1406,14 @@ export function registerRpcPersistenceSurface(
 	};
 }
 
+type RpcDialogCommand = Extract<RpcCommand, { type: "set_ask_dialog" | "set_form_dialog" }>;
+
+export const INVALID_FORM_FORMAT_ERROR = 'format must be "html" or "fields"';
+
+export function isRpcFormFormat(value: unknown): value is RpcFormFormat {
+	return value === "html" || value === "fields";
+}
+
 /** Startup options for {@link runRpcMode}. */
 export interface RpcModeOptions {
 	/** `--mode rpc-ui`: route tool UI (e.g. ask) over the protocol, independently of headless extensions. */
@@ -1546,6 +1562,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		readonly supportsEditor = true;
 		/** Set by `set_ask_dialog`; extension ask dialogs use select/editor until the host opts in. */
 		askDialogEnabled = false;
+		/** Set by `set_form_dialog`. */
+		formFormat: RpcFormFormat = "html";
 
 		constructor(
 			private pendingRequests: Map<string, PendingExtensionRequest>,
@@ -1566,6 +1584,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					frameEncoder.maxIntactFrameBytes,
 					html,
 					dialogOptions,
+					this.formFormat,
 				);
 		}
 
@@ -1751,7 +1770,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// correct waiting promise regardless of which code path created the request.
 	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
 	setToolUIContext?.(rpcUiContext, true);
-	const setAskDialog = (command: RpcCommand & { type: "set_ask_dialog" }): RpcResponse => {
+	const setDialogs = (command: RpcDialogCommand): RpcResponse => {
+		if (command.type === "set_form_dialog") {
+			if (!isRpcFormFormat(command.format)) return rpcError(command.id, command.type, INVALID_FORM_FORMAT_ERROR);
+			rpcUiContext.formFormat = command.format;
+			return rpcSuccess(command.id, command.type, { format: command.format });
+		}
 		rpcUiContext.askDialogEnabled = command.enabled === true;
 		return rpcSuccess(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
 	};
@@ -1767,8 +1791,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			inputDispatcher.dispatch(parsed);
 		} else if (isRpcExtensionUIResponse(parsed)) {
 			pendingExtensionRequests.get(parsed.id)?.resolve(parsed);
-		} else if (isRecord(parsed) && parsed.type === "set_ask_dialog") {
-			output(setAskDialog(parsed as RpcCommand & { type: "set_ask_dialog" }));
+		} else if (isRecord(parsed) && (parsed.type === "set_ask_dialog" || parsed.type === "set_form_dialog")) {
+			output(setDialogs(parsed as RpcDialogCommand));
 		} else {
 			heldFrames.push(parsed);
 		}
@@ -2333,7 +2357,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_ask_dialog":
-				return setAskDialog(command);
+			case "set_form_dialog":
+				return setDialogs(command);
 
 			case "set_host_tools": {
 				const tools = normalizeHostToolDefinitions(command.tools);

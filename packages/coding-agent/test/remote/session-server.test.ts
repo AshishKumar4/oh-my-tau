@@ -1,0 +1,181 @@
+/**
+ * A remote client beside a live terminal session: the real InteractiveMode on an in-memory terminal, its real
+ * input loop, and an RPC client on the session's own socket.
+ */
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
+import * as os from "node:os";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
+import { SessionServer } from "@oh-my-pi/pi-coding-agent/remote/session-server";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../../src/ui/theme/service";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
+import { getTestModel } from "../helpers/model-fixtures";
+
+type Frame = Record<string, unknown>;
+
+class Client {
+	readonly frames: Frame[] = [];
+	readonly #socket: Socket;
+	#wake = Promise.withResolvers<void>();
+	#calls = 0;
+
+	constructor() {
+		this.#socket = createConnection(sessionEndpoint(process.pid));
+		let buffered = "";
+		this.#socket.on("data", chunk => {
+			buffered += chunk.toString();
+			const lines = buffered.split("\n");
+			buffered = lines.pop()!;
+			for (const line of lines) this.frames.push(JSON.parse(line));
+			this.#wake.resolve();
+			this.#wake = Promise.withResolvers<void>();
+		});
+	}
+
+	send(frame: Frame): void {
+		this.#socket.write(`${JSON.stringify(frame)}\n`);
+	}
+
+	async next(matches: (frame: Frame) => boolean, from = 0): Promise<Frame> {
+		for (;;) {
+			const found = this.frames.slice(from).find(matches);
+			if (found) return found;
+			await this.#wake.promise;
+		}
+	}
+
+	async call(command: Frame): Promise<Frame> {
+		const id = `call-${++this.#calls}`;
+		this.send({ id, ...command });
+		return this.next(frame => frame.type === "response" && frame.id === id);
+	}
+
+	close(): void {
+		this.#socket.destroy();
+	}
+}
+
+const isDialog = (method: string) => (frame: Frame) => frame.type === "extension_ui_request" && frame.method === method;
+
+describe.skipIf(process.platform === "win32")("remote client of a live terminal session", () => {
+	let home: TempDir;
+	let homedir: ReturnType<typeof spyOn>;
+	let authStorage: AuthStorage;
+	let terminal: ModeTerminal;
+	let session: AgentSession;
+	let mode: InteractiveMode;
+
+	beforeEach(async () => {
+		initTheme();
+		resetSettingsForTest();
+		home = TempDir.createSync("@pi-remote-");
+		homedir = spyOn(os, "homedir").mockReturnValue(home.path());
+		const cwd = home.path();
+		await Settings.init({ inMemory: true, cwd });
+		const settings = Settings.isolated({ "compaction.enabled": false });
+		authStorage = createInMemoryAuthStorage();
+		// Replies carry a listed model's name, so the session can be reopened with it.
+		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+		const mock = createMockModel({
+			id: model.id,
+			provider: model.provider,
+			responses: [{ content: ["First answer"] }],
+		});
+		authStorage.keys.setRuntime(model.provider, "test-key");
+		session = new AgentSession({
+			agent: new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.create(cwd, cwd),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		terminal = createModeTerminal();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
+		await mode.init();
+		const server = new SessionServer(mode);
+		mode.sessionServer = server;
+		session.addDisposer(() => server.stop());
+		await server.start();
+		void (async () => {
+			for (;;) await submitInteractiveInput(mode, session, await mode.getUserInput());
+		})();
+	});
+
+	afterEach(async () => {
+		mode.stop();
+		await session.dispose();
+		terminal.dispose();
+		authStorage.close();
+		homedir.mockRestore();
+		home.removeSync();
+		resetSettingsForTest();
+	});
+
+	it("prompts, answers a form, follows a session change, and loses its socket with the session", async () => {
+		const client = new Client();
+		await client.next(frame => frame.type === "ready");
+		await client.call({ type: "negotiate_protocol", protocolVersion: 2 });
+		await client.call({ type: "set_form_dialog", format: "fields" });
+
+		// A prompt runs as the terminal's own and leaves the draft in its composer alone.
+		mode.composer.setText("half-typed draft");
+		expect(await client.call({ type: "prompt", message: "From the phone" })).toMatchObject({ success: true });
+		const reply = await client.next(
+			frame => frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant",
+		);
+		expect(JSON.stringify(reply)).toContain("First answer");
+		await terminal.waitFor(screen => screen.join("\n").includes("First answer"));
+		expect(terminal.text()).toContain("From the phone");
+		expect(mode.composer.text()).toBe("half-typed draft");
+
+		// The terminal's form reaches every client whole; the first fitting answer closes it everywhere.
+		const answered = mode
+			.getToolUIContext()
+			?.formDialog?.(
+				'<form><p>Which database?</p><label><input type="radio" name="db" value="pg"> Postgres</label><label><input type="radio" name="db" value="sqlite"> SQLite</label></form>',
+			);
+		const form = await client.next(isDialog("form_fields"));
+		expect(JSON.stringify(form.form)).toContain("Which database?");
+		const late = new Client();
+		const lateForm = await late.next(isDialog("form"));
+		client.send({ type: "extension_ui_response", id: form.id, data: { unknown: "pg" } });
+		const again = await client.next(frame => isDialog("form_fields")(frame) && frame.id !== form.id);
+		client.send({ type: "extension_ui_response", id: again.id, data: { db: "pg" } });
+		expect(await answered).toEqual({ data: { db: "pg" } });
+		expect(await late.next(isDialog("cancel"))).toMatchObject({ targetId: lateForm.id });
+		late.close();
+
+		// A session change runs in the terminal, and the client hears of it.
+		const before = session.sessionManager.getSessionId();
+		expect(await client.call({ type: "new_session" })).toMatchObject({ success: true, data: { cancelled: false } });
+		expect(session.sessionManager.getSessionId()).not.toBe(before);
+		await client.next(
+			frame => frame.type === "session_info_update" && frame.sessionId === session.sessionManager.getSessionId(),
+		);
+		expect(await client.call({ type: "switch_session", sessionId: before })).toMatchObject({
+			data: { cancelled: false },
+		});
+		expect(JSON.stringify(await client.call({ type: "get_messages" }))).toContain("First answer");
+
+		// What needs the screen says so instead of opening a picker nobody at the phone can see.
+		expect(await client.call({ type: "prompt", message: "/settings" })).toMatchObject({ success: false });
+
+		client.close();
+		await session.dispose();
+		expect(await fs.exists(sessionEndpoint(process.pid))).toBe(false);
+	}, 20_000);
+});

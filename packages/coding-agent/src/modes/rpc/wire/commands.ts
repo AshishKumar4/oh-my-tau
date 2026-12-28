@@ -126,6 +126,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "enabled",
 	},
 	{
+		name: "set_form_dialog",
+		doc: "Choose how forms arrive: their HTML (`form`, the default) or parsed fields (`form_fields`).",
+		params: { format: "'html' | 'fields'" },
+		result: { format: "'html' | 'fields'" },
+		unwrap: "format",
+	},
+	{
 		name: "get_available_commands",
 		doc: "List the slash-command catalog.",
 		result: { commands: "AvailableSlashCommand[]" },

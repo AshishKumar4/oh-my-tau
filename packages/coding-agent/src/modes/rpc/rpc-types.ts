@@ -4,6 +4,7 @@
  * Commands are sent as JSON lines on stdin.
  * Responses and events are emitted as JSON lines on stdout.
  */
+import type { HtmlForm } from "../../tools/html-form/parse";
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
@@ -86,6 +87,7 @@ export type RpcCommand =
 			token_budget?: number;
 	  }
 	| { id?: string; type: "set_ask_dialog"; enabled: boolean }
+	| { id?: string; type: "set_form_dialog"; format: RpcFormFormat }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "get_entries"; since?: string }
 	| { id?: string; type: "get_tree" }
@@ -510,6 +512,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "set_slow_mode"; success: true; data: { enabled: boolean } }
 	| { id?: string; type: "response"; command: "goal"; success: true; data: RpcGoalResult }
 	| { id?: string; type: "response"; command: "set_ask_dialog"; success: true; data: { enabled: boolean } }
+	| { id?: string; type: "response"; command: "set_form_dialog"; success: true; data: { format: RpcFormFormat } }
 	| {
 			id?: string;
 			type: "response";
@@ -828,6 +831,12 @@ export interface RpcExtensionUISelectOptionDetail {
 }
 
 /** One question of an RPC `ask` dialog. Options never include "Other"; hosts always offer free text. */
+/** How a form dialog reaches the host: its HTML, or the fields OMP parsed from it. */
+export type RpcFormFormat = "html" | "fields";
+
+/** What a host needs to draw a form; its hidden values stay here. */
+export type RpcFormFields = Pick<HtmlForm, "sections" | "cards">;
+
 export interface RpcAskDialogQuestion {
 	id: string;
 	question: string;
@@ -885,6 +894,8 @@ export type RpcExtensionUIRequest =
 	  }
 	/** The whole HTML form of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required. */
 	| { type: "extension_ui_request"; id: string; method: "form"; html: string; timeout?: number }
+	/** The same form as parsed fields, in place of `form` once the host selects them with `set_form_dialog`. */
+	| { type: "extension_ui_request"; id: string; method: "form_fields"; form: RpcFormFields; timeout?: number }
 	| { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string }
 	| {
 			type: "extension_ui_request";

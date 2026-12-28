@@ -118,9 +118,14 @@ export class RpcSubagentRegistry {
 	#output: RpcSubagentOutput;
 	#subscriptionLevel: RpcSubagentSubscriptionLevel = "off";
 
-	constructor(observabilityBus: EventBus, output: RpcSubagentOutput) {
+	/** `running` seeds the subagents that started before this registry; the bus reports only what comes after. */
+	constructor(observabilityBus: EventBus, output: RpcSubagentOutput, running?: RpcSubagentRegistry) {
 		this.#observabilityBus = observabilityBus;
 		this.#output = output;
+		if (running) {
+			this.#subagents = new Map(running.#subagents);
+			this.#transcriptSessionFilesBySubagentId = new Map(running.#transcriptSessionFilesBySubagentId);
+		}
 		this.#unsubscribers.push(
 			observabilityBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
 				this.handleLifecycle(data as SubagentLifecyclePayload);

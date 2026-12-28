@@ -46,6 +46,7 @@ import { requestSupervisedRestart } from "../cli/restart-supervisor";
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
+import { SessionServer } from "../remote/session-server";
 import {
 	formatModelStringWithRouting,
 	type ResolvedModelRoleValue,
@@ -1320,6 +1321,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly collabController: CollabController;
 	/** Owned room; use {@link collabController}.host for current-session reuse and links. */
 	collabHost?: CollabHost;
+	sessionServer?: SessionServer;
 	#collabGuest: CollabGuestLink | undefined;
 	get collabGuest(): CollabGuestLink | undefined {
 		return this.#collabGuest;
