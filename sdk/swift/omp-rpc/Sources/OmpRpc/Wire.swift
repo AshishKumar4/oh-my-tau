@@ -3578,13 +3578,16 @@ extension Wire {
 		public var status: Wire.FollowStatus
 		/// The reply being written.
 		public var live: String?
+		/// What the model thinks for it.
+		public var thinking: String?
 
-		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, live: String? = nil) {
+		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, live: String? = nil, thinking: String? = nil) {
 			self.entries = entries
 			self.reset = reset
 			self.hasMore = hasMore
 			self.status = status
 			self.live = live
+			self.thinking = thinking
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3594,6 +3597,7 @@ extension Wire {
 			self.hasMore = try object.decode(Bool.self, forKey: "hasMore")
 			self.status = try object.decode(Wire.FollowStatus.self, forKey: "status")
 			self.live = try object.decodeIfPresent(String.self, forKey: "live")
+			self.thinking = try object.decodeIfPresent(String.self, forKey: "thinking")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3603,6 +3607,7 @@ extension Wire {
 			try object.encode(hasMore, forKey: "hasMore")
 			try object.encode(status, forKey: "status")
 			try object.encodeIfPresent(live, forKey: "live")
+			try object.encodeIfPresent(thinking, forKey: "thinking")
 		}
 	}
 }
@@ -3687,14 +3692,16 @@ extension Wire {
 }
 
 extension Wire {
-	/// The reply being written: text to append, or what it does now (`start` clears the text).
+	/// The reply being written: text or thinking to append, or what it does now (`start` clears both).
 	public struct LiveFrame: Codable, Hashable, Sendable {
 		public var text: String?
+		public var thinking: String?
 		public var phase: Wire.ReplyPhase?
 		public var tool: String?
 
-		public init(text: String? = nil, phase: Wire.ReplyPhase? = nil, tool: String? = nil) {
+		public init(text: String? = nil, thinking: String? = nil, phase: Wire.ReplyPhase? = nil, tool: String? = nil) {
 			self.text = text
+			self.thinking = thinking
 			self.phase = phase
 			self.tool = tool
 		}
@@ -3702,6 +3709,7 @@ extension Wire {
 		public init(from decoder: any Decoder) throws {
 			let object = try decoder.container(keyedBy: WireKey.self)
 			self.text = try object.decodeIfPresent(String.self, forKey: "text")
+			self.thinking = try object.decodeIfPresent(String.self, forKey: "thinking")
 			self.phase = try object.decodeIfPresent(Wire.ReplyPhase.self, forKey: "phase")
 			self.tool = try object.decodeIfPresent(String.self, forKey: "tool")
 		}
@@ -3710,6 +3718,7 @@ extension Wire {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode("live", forKey: "type")
 			try object.encodeIfPresent(text, forKey: "text")
+			try object.encodeIfPresent(thinking, forKey: "thinking")
 			try object.encodeIfPresent(phase, forKey: "phase")
 			try object.encodeIfPresent(tool, forKey: "tool")
 		}

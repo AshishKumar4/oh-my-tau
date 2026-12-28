@@ -91,7 +91,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		const mock = createMockModel({
 			id: model.id,
 			provider: model.provider,
-			responses: [{ content: ["First answer"] }],
+			responses: [{ content: [{ type: "thinking", thinking: "Short and plain" }, "First answer"] }],
 		});
 		authStorage.keys.setRuntime(model.provider, "test-key");
 		session = new AgentSession({
@@ -212,6 +212,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		await client.next(frame => frame.type === "live" && frame.phase === "end");
 		const live = client.frames.flatMap(frame => (frame.type === "live" && frame.text ? [frame.text] : [])).join("");
 		expect(live).toBe("First answer");
+		const thought = client.frames.flatMap(frame => (frame.type === "live" && frame.thinking ? [frame.thinking] : []));
+		expect(thought.join("")).toBe("Short and plain");
 		const saved = client.frames.filter(isFrame("entry")).map(frame => frame.entry as Frame);
 		expect(saved.map(entry => (entry.message as Frame).role)).toEqual(["user", "assistant"]);
 		expect(JSON.stringify(saved[1])).toContain(live);

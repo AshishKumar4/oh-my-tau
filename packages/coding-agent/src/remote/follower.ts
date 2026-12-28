@@ -68,6 +68,7 @@ export class Follower {
 	/** The reply being written, and how much of its text the phone has. Its deltas lag behind it, so they only wake us. */
 	#reply: AssistantMessage | undefined;
 	#sentChars = 0;
+	#sentThought = 0;
 	#textTimer: NodeJS.Timeout | undefined;
 	#statusTimer: NodeJS.Timeout | undefined;
 	/** Latest unsent output of each running tool. */
@@ -117,12 +118,15 @@ export class Follower {
 		this.#reply = streamMessage?.role === "assistant" ? streamMessage : undefined;
 		const live = messageText(this.#reply);
 		this.#sentChars = live.length;
+		const thinking = messageThought(this.#reply);
+		this.#sentThought = thinking.length;
 		return {
 			entries: entries.map(compactEntry),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
 			...(live ? { live } : {}),
+			...(thinking ? { thinking } : {}),
 		};
 	}
 
@@ -178,10 +182,12 @@ export class Follower {
 	#flushText(): void {
 		clearTimeout(this.#textTimer);
 		this.#textTimer = undefined;
+		const thinking = messageThought(this.#reply).slice(this.#sentThought);
 		const text = messageText(this.#reply).slice(this.#sentChars);
-		if (!text) return;
+		this.#sentThought += thinking.length;
 		this.#sentChars += text.length;
-		this.#output({ type: "live", text });
+		if (thinking) this.#output({ type: "live", thinking });
+		if (text) this.#output({ type: "live", text });
 	}
 
 	#live(frame: Omit<Extract<RpcFollowFrame, { type: "live" }>, "type">): void {
@@ -193,6 +199,7 @@ export class Follower {
 	#startReply(reply: AssistantMessage): void {
 		this.#reply = reply;
 		this.#sentChars = 0;
+		this.#sentThought = 0;
 		this.#output({ type: "live", phase: "start" });
 		this.#flushText();
 	}
@@ -207,7 +214,7 @@ export class Follower {
 				if (event.message.role !== "assistant") return;
 				if (update.type === "start") return this.#startReply(event.message);
 				this.#reply = event.message;
-				if (update.type === "text_delta") {
+				if (update.type === "text_delta" || update.type === "thinking_delta") {
 					this.#textTimer ??= setTimeout(() => this.#flushText(), TEXT_DELAY_MS);
 				} else if (update.type === "text_start") this.#live({ phase: "text" });
 				else if (update.type === "thinking_start") this.#live({ phase: "thinking" });
@@ -250,6 +257,11 @@ export class Follower {
 
 function messageText(message: AssistantMessage | undefined): string {
 	return message?.content.map(part => (part.type === "text" ? part.text : "")).join("") ?? "";
+}
+
+/** Blocks apart by an empty line: a new one is a new thought. */
+function messageThought(message: AssistantMessage | undefined): string {
+	return message?.content.flatMap(part => (part.type === "thinking" ? [part.thinking] : [])).join("\n\n") ?? "";
 }
 
 /** The text a running tool shows so far. */

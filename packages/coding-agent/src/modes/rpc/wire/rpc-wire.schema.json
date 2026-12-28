@@ -3807,6 +3807,10 @@
 				"live": {
 					"type": "string",
 					"description": "The reply being written."
+				},
+				"thinking": {
+					"type": "string",
+					"description": "What the model thinks for it."
 				}
 			},
 			"required": [
@@ -3889,6 +3893,9 @@
 				"text": {
 					"type": "string"
 				},
+				"thinking": {
+					"type": "string"
+				},
 				"phase": {
 					"$ref": "#/$defs/ReplyPhase"
 				},
@@ -3899,7 +3906,7 @@
 			"required": [
 				"type"
 			],
-			"description": "The reply being written: text to append, or what it does now (`start` clears the text)."
+			"description": "The reply being written: text or thinking to append, or what it does now (`start` clears both)."
 		},
 		"ToolFrame": {
 			"type": "object",

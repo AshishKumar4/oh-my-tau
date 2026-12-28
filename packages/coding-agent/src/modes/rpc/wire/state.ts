@@ -416,6 +416,7 @@ export const stateDefs = {
 			hasMore: doc("boolean", "Older entries precede the first one."),
 			status: "FollowStatus",
 			"live?": doc("string", "The reply being written."),
+			"thinking?": doc("string", "What the model thinks for it."),
 		},
 		"Where a followed session stands: all a client needs to draw it.",
 	),
@@ -433,8 +434,8 @@ export const stateDefs = {
 	),
 	ReplyPhase: "'start' | 'thinking' | 'text' | 'tool' | 'end'",
 	LiveFrame: doc(
-		{ type: "'live'", "text?": "string", "phase?": "ReplyPhase", "tool?": "string" },
-		"The reply being written: text to append, or what it does now (`start` clears the text).",
+		{ type: "'live'", "text?": "string", "thinking?": "string", "phase?": "ReplyPhase", "tool?": "string" },
+		"The reply being written: text or thinking to append, or what it does now (`start` clears both).",
 	),
 	ToolFrame: doc(
 		{ type: "'tool'", toolCallId: "string", "output?": "string", "done?": "boolean", "isError?": "boolean" },

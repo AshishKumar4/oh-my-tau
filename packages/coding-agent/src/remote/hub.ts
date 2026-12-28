@@ -24,12 +24,15 @@ import {
 	type MeshDown,
 	type MeshPeer,
 } from "../irc/mesh-protocol";
-import type { RpcExtensionUIRequest } from "../modes/rpc/rpc-types";
+import type { RpcExtensionUIRequest, RpcFollowSnapshot } from "../modes/rpc/rpc-types";
 import { RpcFrameDecoder } from "../modes/rpc/rpc-frame";
 import { changeSetting, holdAccount, listSettings, recentWork, startSession, statsSummary, usageSummary } from "./pc";
 import { sessionEndpoint } from "./session-endpoint";
 
 const CHANGE_DELAY_MS = 150;
+/** A line changes with every word; a list is read more slowly than that. */
+const LINE_DELAY_MS = 1500;
+const LINE_CHARS = 140;
 const REJOIN_DELAY_MS = 1_000;
 /** A session joins the room before its socket is up; one that never opens it is of an older build. */
 const SOCKET_WAIT_MS = 30_000;
@@ -46,8 +49,8 @@ export interface HubSession {
 	status: "asking" | "working" | "idle";
 	/** The request the session waits on, as the session's own connection would carry it. */
 	dialog?: Dialog;
-	/** Tool the session runs now. */
-	tool?: string;
+	/** What it does now, or the last thing it said. */
+	line?: string;
 	/** Epoch ms of the last change of `status`. */
 	since: number;
 	runningAgents: number;
@@ -125,16 +128,28 @@ export class HubClient {
 }
 
 /** Follows one session over its own socket, as a client that never answers by itself. */
+/** The last line with words in it, without Markdown marks, short enough for two lines on a phone. */
+function lastLine(text: string): string | undefined {
+	const line = text.split("\n").findLast(line => /\p{L}/u.test(line) && !line.trimStart().startsWith("```"));
+	const plain = line?.replace(/[*`#>|]/g, "").trim();
+	if (!plain) return undefined;
+	return (plain.length > LINE_CHARS ? `…${plain.slice(-LINE_CHARS)}` : plain).toWellFormed();
+}
+
 class SessionWatch {
 	readonly #socket: Socket;
-	readonly #changed: () => void;
+	readonly #changed: (delay?: number) => void;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
 	#streaming = false;
 	#tool: string | undefined;
+	/** The reply so far, or the last one. */
+	#said = "";
+	#thought = "";
+	#phase: string | undefined;
 	#ready = false;
 
-	constructor(pid: number, changed: () => void, closed: () => void) {
+	constructor(pid: number, changed: (delay?: number) => void, closed: () => void) {
 		this.#changed = changed;
 		this.#socket = createConnection(sessionEndpoint(pid));
 		const decoder = new RpcFrameDecoder();
@@ -152,9 +167,7 @@ class SessionWatch {
 		});
 		this.#send({ type: "negotiate_protocol", protocolVersion: 2 });
 		this.#send({ type: "set_form_dialog", format: "fields" });
-		const events = ["agent_start", "agent_end", "tool_execution_start", "tool_execution_end"];
-		this.#send({ type: "set_event_filter", events });
-		this.#send({ type: "get_status" });
+		this.#send({ type: "follow", limit: 12 });
 	}
 
 	get ready(): boolean {
@@ -169,8 +182,11 @@ class SessionWatch {
 		return this.#streaming;
 	}
 
-	get tool(): string | undefined {
-		return this.#tool;
+	/** One line for a list: its running tool, its latest thought, or the end of what it said. */
+	get line(): string | undefined {
+		if (this.#streaming && this.#tool) return this.#tool;
+		if (this.#streaming && this.#phase === "thinking") return lastLine(this.#thought) ?? "Thinking";
+		return lastLine(this.#said);
 	}
 
 	answer(response: Record<string, unknown>): boolean {
@@ -185,6 +201,34 @@ class SessionWatch {
 		this.#socket.destroy();
 	}
 
+	#show({ entries, status, live, thinking }: RpcFollowSnapshot): void {
+		this.#streaming = status.working === true;
+		for (const entry of entries) this.#entry(entry);
+		if (live) this.#said = live;
+		this.#thought = thinking ?? "";
+	}
+
+	/** An assistant's entry has what it said and the tools it starts now; a result ends its tool. */
+	#entry(entry: object): void {
+		const message = isRecord(entry) && "message" in entry && isRecord(entry.message) ? entry.message : undefined;
+		if (message?.role === "toolResult") this.#tool = undefined;
+		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+		const blocks = message.content.filter(isRecord);
+		const text = blocks.flatMap(block => (typeof block.text === "string" ? [block.text] : [])).join("\n");
+		if (text) this.#said = text;
+		const call = blocks.findLast(block => block.type === "toolCall");
+		if (!call) return;
+		const args = isRecord(call.arguments) ? call.arguments : {};
+		const subject = ["command", "file_path", "path", "pattern", "query", "url"]
+			.map(key => args[key])
+			.find(value => typeof value === "string");
+		this.#tool = subject
+			? call.name === "bash"
+				? String(subject)
+				: `${String(call.name)} ${String(subject)}`
+			: String(call.name);
+	}
+
 	#send(frame: object): void {
 		this.#socket.write(`${JSON.stringify(frame)}\n`);
 	}
@@ -192,23 +236,31 @@ class SessionWatch {
 	#onFrame(frame: Record<string, unknown>): void {
 		switch (frame.type) {
 			case "response":
-				if (frame.command !== "get_status" || !isRecord(frame.data)) return;
+				if (frame.command !== "follow" || !isRecord(frame.data)) return;
 				this.#ready = true;
-				this.#streaming = frame.data.isStreaming === true;
+				this.#show(frame.data as unknown as RpcFollowSnapshot);
 				break;
-			case "agent_start":
-				this.#streaming = true;
+			case "snapshot":
+				this.#show((frame as { snapshot: RpcFollowSnapshot }).snapshot);
 				break;
-			case "agent_end":
-				this.#streaming = false;
-				this.#tool = undefined;
+			case "entry":
+				this.#entry((frame as { entry: object }).entry);
 				break;
-			case "tool_execution_start":
-				this.#tool = typeof frame.toolName === "string" ? frame.toolName : undefined;
+			case "status": {
+				const { working } = (frame as { status: { working?: boolean | null } }).status;
+				if (working === undefined) return;
+				this.#streaming = working === true;
+				if (!this.#streaming) this.#tool = undefined;
 				break;
-			case "tool_execution_end":
-				this.#tool = undefined;
-				break;
+			}
+			case "live": {
+				const { phase, text, thinking } = frame as { phase?: string; text?: string; thinking?: string };
+				if (phase === "start") [this.#said, this.#thought, this.#tool] = ["", "", undefined];
+				if (phase) this.#phase = phase;
+				this.#thought += thinking ?? "";
+				this.#said += text ?? "";
+				return this.#changed(LINE_DELAY_MS);
+			}
 			case "extension_ui_request": {
 				const request = frame as RpcExtensionUIRequest;
 				if (request.method === "cancel") this.#dialogs.delete(request.targetId);
@@ -233,6 +285,8 @@ export class Hub {
 	readonly #since = new Map<number, { status: HubSession["status"]; at: number }>();
 	#peers = new Map<number, MeshPeer>();
 	#timer: NodeJS.Timeout | undefined;
+	/** When {@link #timer} runs. */
+	#due = 0;
 	/** JSON of each session as the phones have it. */
 	#sent = new Map<number, string>();
 
@@ -269,7 +323,7 @@ export class Hub {
 				cwd: peer.cwd,
 				status,
 				dialog,
-				tool: live?.tool,
+				line: live?.line,
 				since: since.at,
 				runningAgents: peer.agents.filter(agent => agent.status === "running").length,
 				controllable: live !== undefined,
@@ -346,8 +400,12 @@ export class Hub {
 	}
 
 	/** Tell every phone what differs, at most once per {@link CHANGE_DELAY_MS}. */
-	#changed(): void {
-		this.#timer ??= setTimeout(() => this.#publish(), CHANGE_DELAY_MS);
+	#changed(delay = CHANGE_DELAY_MS): void {
+		const at = Date.now() + delay;
+		if (this.#timer && this.#due <= at) return;
+		clearTimeout(this.#timer);
+		this.#due = at;
+		this.#timer = setTimeout(() => this.#publish(), delay);
 	}
 
 	#publish(): void {

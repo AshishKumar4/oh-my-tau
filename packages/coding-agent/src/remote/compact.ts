@@ -11,6 +11,7 @@ const TEXT_CHARS = 20_000;
 const OUTPUT_CHARS = 400;
 const DIFF_CHARS = 2_000;
 const ARGUMENT_CHARS = 200;
+const THOUGHT_CHARS = 600;
 
 type Json = Record<string, unknown>;
 
@@ -48,8 +49,10 @@ function compactContent(content: string | readonly unknown[], limit: number): Js
 				left = Math.max(0, left - part.text.length);
 				return text ? [{ type: "text", ...part }] : [];
 			}
-			case "thinking":
-				return [{ type: "thinking", thinking: "", elided: String(block.thinking ?? "").length }];
+			case "thinking": {
+				const { text, elided } = cut(String(block.thinking ?? ""), THOUGHT_CHARS);
+				return [{ type: "thinking", thinking: text, elided }];
+			}
 			case "toolCall":
 				return [compactToolCall(block as unknown as ToolCall)];
 			case "image": {

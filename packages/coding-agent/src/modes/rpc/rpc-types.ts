@@ -261,6 +261,8 @@ export interface RpcFollowSnapshot {
 	status: RpcFollowStatus;
 	/** The reply being written. */
 	live?: string;
+	/** What the model thinks for it. */
+	thinking?: string;
 }
 
 /** Unasked frames of a followed session. */
@@ -271,8 +273,8 @@ export type RpcFollowFrame =
 	| { type: "entry"; entry: object }
 	/** Fields of the status that changed; null for one that is gone. */
 	| { type: "status"; status: Record<string, unknown> }
-	/** The reply being written: text to append, or what it does now (`start` clears the text). */
-	| { type: "live"; text?: string; phase?: RpcReplyPhase; tool?: string }
+	/** The reply being written: text or thinking to append, or what it does now (`start` clears both). */
+	| { type: "live"; text?: string; thinking?: string; phase?: RpcReplyPhase; tool?: string }
 	/** A running tool call: the end of its output so far, or its end. */
 	| { type: "tool"; toolCallId: string; output?: string; done?: boolean; isError?: boolean };
 

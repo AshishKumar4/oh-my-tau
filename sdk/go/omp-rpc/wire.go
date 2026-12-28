@@ -3547,6 +3547,8 @@ type FollowSnapshot struct {
 	Status  FollowStatus `json:"status"`
 	// The reply being written.
 	Live *string `json:"live,omitempty"`
+	// What the model thinks for it.
+	Thinking *string `json:"thinking,omitempty"`
 }
 
 func (v *FollowSnapshot) UnmarshalJSON(data []byte) error {
@@ -3561,6 +3563,7 @@ func (v *FollowSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("hasMore", &out.HasMore)
 	d.required("status", &out.Status)
 	d.optional("live", &out.Live)
+	d.optional("thinking", &out.Thinking)
 	if d.err != nil {
 		return d.err
 	}
@@ -3670,11 +3673,12 @@ func (v *ReplyPhase) UnmarshalJSON(data []byte) error {
 	return unknownValue("ReplyPhase", s)
 }
 
-// The reply being written: text to append, or what it does now (`start` clears the text).
+// The reply being written: text or thinking to append, or what it does now (`start` clears both).
 type LiveFrame struct {
-	Text  *string     `json:"text,omitempty"`
-	Phase *ReplyPhase `json:"phase,omitempty"`
-	Tool  *string     `json:"tool,omitempty"`
+	Text     *string     `json:"text,omitempty"`
+	Thinking *string     `json:"thinking,omitempty"`
+	Phase    *ReplyPhase `json:"phase,omitempty"`
+	Tool     *string     `json:"tool,omitempty"`
 }
 
 func (v *LiveFrame) UnmarshalJSON(data []byte) error {
@@ -3686,6 +3690,7 @@ func (v *LiveFrame) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "LiveFrame"}
 	d.constant("type", "live")
 	d.optional("text", &out.Text)
+	d.optional("thinking", &out.Thinking)
 	d.optional("phase", &out.Phase)
 	d.optional("tool", &out.Tool)
 	if d.err != nil {

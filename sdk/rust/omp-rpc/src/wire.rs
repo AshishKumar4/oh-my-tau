@@ -3644,6 +3644,9 @@ pub struct FollowSnapshot {
 	/// The reply being written.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub live: Option<String>,
+	/// What the model thinks for it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub thinking: Option<String>,
 }
 
 /// Another conversation is on screen now, or this one was rewound.
@@ -3692,11 +3695,13 @@ impl ReplyPhase {
 	}
 }
 
-/// The reply being written: text to append, or what it does now (`start` clears the text).
+/// The reply being written: text or thinking to append, or what it does now (`start` clears both).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveFrame {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub text: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub thinking: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub phase: Option<ReplyPhase>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5715,7 +5720,7 @@ pub enum RpcNotification {
 	Entry(EntryFrame),
 	/// What changed in the status.
 	Status(StatusFrame),
-	/// The reply being written: text to append, or what it does now (`start` clears the text).
+	/// The reply being written: text or thinking to append, or what it does now (`start` clears both).
 	Live(LiveFrame),
 	/// A running tool call: the end of its output so far, or its end.
 	Tool(ToolFrame),

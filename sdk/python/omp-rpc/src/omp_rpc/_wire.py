@@ -1047,6 +1047,8 @@ class FollowSnapshot:
     status: FollowStatus
     live: str | None = None
     """The reply being written."""
+    thinking: str | None = None
+    """What the model thinks for it."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1073,9 +1075,10 @@ class StatusFrame:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LiveFrame:
-    """The reply being written: text to append, or what it does now (`start` clears the text)."""
+    """The reply being written: text or thinking to append, or what it does now (`start` clears both)."""
     type: Literal["live"] = "live"
     text: str | None = None
+    thinking: str | None = None
     phase: ReplyPhase | None = None
     tool: str | None = None
 
@@ -2839,6 +2842,7 @@ def parse_follow_snapshot(value: object, path: str = "FollowSnapshot") -> Follow
         has_more=required(payload, "hasMore", decode_bool, path),
         status=required(payload, "status", parse_follow_status, path),
         live=optional(payload, "live", decode_str, path),
+        thinking=optional(payload, "thinking", decode_str, path),
     )
 
 
@@ -2871,6 +2875,7 @@ def parse_live_frame(value: object, path: str = "LiveFrame") -> LiveFrame:
     required(payload, "type", cast('Decoder[Literal["live"]]', literal(frozenset({"live"}))), path)
     return LiveFrame(
         text=optional(payload, "text", decode_str, path),
+        thinking=optional(payload, "thinking", decode_str, path),
         phase=optional(payload, "phase", _decode_reply_phase, path),
         tool=optional(payload, "tool", decode_str, path),
     )
@@ -4807,7 +4812,7 @@ class WireClient:
         return self._listen("status", listener)
 
     def on_live(self, listener: Callable[[LiveFrame], None]) -> Callable[[], None]:
-        """Subscribe to `live`: The reply being written: text to append, or what it does now (`start` clears the text)."""
+        """Subscribe to `live`: The reply being written: text or thinking to append, or what it does now (`start` clears both)."""
         return self._listen("live", listener)
 
     def on_tool(self, listener: Callable[[ToolFrame], None]) -> Callable[[], None]:

@@ -851,6 +851,8 @@ export interface FollowSnapshot {
 	status: FollowStatus;
 	/** The reply being written. */
 	live?: string;
+	/** What the model thinks for it. */
+	thinking?: string;
 }
 
 /** Another conversation is on screen now, or this one was rewound. */
@@ -874,10 +876,11 @@ export interface StatusFrame {
 
 export type ReplyPhase = "start" | "thinking" | "text" | "tool" | "end";
 
-/** The reply being written: text to append, or what it does now (`start` clears the text). */
+/** The reply being written: text or thinking to append, or what it does now (`start` clears both). */
 export interface LiveFrame {
 	type: "live";
 	text?: string;
+	thinking?: string;
 	phase?: ReplyPhase;
 	tool?: string;
 }
