@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
 	keepTitleCard,
+	nameCard,
 	parseCardReply,
 	parseCardTitleReply,
 	splitCardTitle,
@@ -103,8 +104,6 @@ describe("splitCardTitle", () => {
 	it.each([
 		["a plain title", "Fix flaky park tests"],
 		["an ASCII prefix before a colon", "Fix BUG: the parser"],
-		["a lowercase code", "🧪 flaky: Fix flaky park tests"],
-		["a code longer than 6", "🧪 FLAKIEST: Fix flaky park tests"],
 	])("leaves %s whole", (_case, title) => {
 		expect(splitCardTitle(title)).toBeUndefined();
 	});
@@ -148,5 +147,18 @@ describe("keepTitleCard", () => {
 	it("leaves the new title alone when the current title has no card", () => {
 		expect(keepTitleCard("Fix cache writes", "🔥 NEW: Repair cache")).toBe("🔥 NEW: Repair cache");
 		expect(keepTitleCard(undefined, "Repair cache")).toBe("Repair cache");
+	});
+});
+
+describe("nameCard", () => {
+	it("gives a session the name of its window and keeps the icon and the subject, also when it is titled again", () => {
+		const named = nameCard("🦗 HOPPER: Take over session work", "VR G2: 2");
+		expect(named).toBe("🦗 VR G2  2: Take over session work");
+		expect(splitCardTitle(named)).toEqual({ icon: "🦗", code: "VR G2  2", title: "Take over session work" });
+		expect(keepTitleCard(named, "Fix the lens")).toBe("🦗 VR G2  2: Fix the lens");
+		expect(nameCard(named, undefined)).toBe(named);
+		// Words before a colon are no name, whatever they are written in.
+		expect(nameCard("修正 テスト: パーサー", "dew")).toBe("修正 テスト: パーサー");
+		expect(nameCard("Fix: the parser", "dew")).toBe("Fix: the parser");
 	});
 });

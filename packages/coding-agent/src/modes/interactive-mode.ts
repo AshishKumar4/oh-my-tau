@@ -2401,8 +2401,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.registerSessionChangeCallback(() => {
 				reportTernSession();
 				void this.#syncSessionPinned();
+				this.#nameAfterWindow();
 			}),
 		);
+		this.#nameAfterWindow();
 		this.#syncEditorMaxHeight();
 		this.isInitialized = true;
 
@@ -5725,6 +5727,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!confirmed) return;
 		await this.session.goalRuntime.dropGoal();
 		await this.#exitGoalMode({ reason: "dropped" });
+	}
+
+	#nameAfterWindow(): void {
+		this.session.nameAfterWindow().catch(error => {
+			logger.warn("Could not name the session after its tmux window", { error: errorMessage(error) });
+		});
 	}
 
 	/** Enter through the same goal activation path as `/goal set`, then start its first turn. */

@@ -15,7 +15,7 @@ import { canonicalNerdFontName, nerdFontGlyph } from "./nerd-font-glyphs";
 export interface TitleCard {
 	/** An emoji or a Nerd Fonts glyph. */
 	icon: string;
-	/** 1-6 ASCII capitals or digits naming the subject (`FLAKY`, `Z3`). */
+	/** 1-6 ASCII capitals or digits naming the subject (`FLAKY`, `Z3`), or the name of the session's tmux window. */
 	code: string;
 }
 
@@ -41,6 +41,8 @@ const RGI_EMOJI = /^\p{RGI_Emoji}$/v;
 const CODE = /^[A-Z0-9]{1,6}$/;
 /** The card form, `<icon> <CODE>: <title>`. */
 const CARD_LINE = /^(\S+) ([A-Z0-9]{1,6}): (\S.*)$/u;
+/** The same with a window's name, which can hold any words: only a real icon tells it from a plain title. */
+const NAMED_CARD_LINE = /^(\p{RGI_Emoji}|\p{Co}) ([^:]{1,40}): (\S.*)$/v;
 /**
  * A code heading the title text instead of filling `code` (`WAIT Observe agent
  * waits`); two characters at least, so a leading `A` or `I` stays a word.
@@ -169,9 +171,18 @@ export function parseCardReply(reply: string, icons: TitleIcons): TitleCard | un
  * `undefined` for a plain title (`Fix: the parser` has no icon, so it stays whole).
  */
 export function splitCardTitle(title: string): CardTitleParts | undefined {
-	const line = CARD_LINE.exec(title);
+	const line = CARD_LINE.exec(title) ?? NAMED_CARD_LINE.exec(title);
 	if (!line || !isCardIcon(line[1]!)) return undefined;
 	return { icon: line[1]!, code: line[2]!, title: line[3]! };
+}
+
+/** `title` with `name` for the code of its card; a plain title stays as it is. */
+export function nameCard(title: string, name: string | undefined): string {
+	const card = name ? splitCardTitle(title) : undefined;
+	// The colon ends the name.
+	return card
+		? formatCardTitle({ icon: card.icon, code: name!.replaceAll(":", " ").trim().slice(0, 40) }, card.title)
+		: title;
 }
 
 /**

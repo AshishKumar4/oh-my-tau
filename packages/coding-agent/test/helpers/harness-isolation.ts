@@ -9,3 +9,7 @@ import * as path from "node:path";
 if (!process.env.OMP_HARNESS_CACHE_DIR) {
 	process.env.OMP_HARNESS_CACHE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omp-harness-cache-isolated-"));
 }
+
+// A session takes the name of the tmux window it runs in, which would be the developer's own.
+delete process.env.TMUX;
+delete process.env.TMUX_PANE;
