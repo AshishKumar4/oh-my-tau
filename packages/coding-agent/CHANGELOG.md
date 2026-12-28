@@ -4,6 +4,7 @@
 
 ### Added
 
+- `omp remote` lets a paired phone follow and control this PC's sessions over a private network: pairing by QR code and a confirmed six-digit code, device keys, instant removal, and a hub with every session, its open question, usage and statistics ([docs](../../docs/remote.md))
 - A terminal session serves the RPC protocol on a private local socket (`~/.omp/run/sessions/<pid>.sock`), so another client of the same user can follow and control it beside the terminal: prompts, questions, stop, model, subagents and session switches
 - RPC `get_history_page` reads a session from its newest entries back, also while a reply runs
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls

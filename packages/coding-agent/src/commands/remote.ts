@@ -1,0 +1,24 @@
+/** Remote access for paired phones. */
+import { Args, Command } from "@oh-my-pi/pi-utils/cli";
+import { remoteHelp as commandHelp } from "../cli/command-help";
+import { runRemoteCommand } from "../cli/remote-cli";
+
+export default class Remote extends Command {
+	static description = commandHelp.description;
+
+	static args = {
+		action: Args.string({
+			description: "devices (default), pair, remove, install, uninstall, or serve",
+			required: false,
+			options: ["devices", "pair", "remove", "install", "uninstall", "serve"],
+		}),
+		id: Args.string({ description: "Phone to remove, as `omp remote devices` lists it", required: false }),
+	};
+
+	static examples = ["omp remote install", "omp remote pair", "omp remote devices", "omp remote remove <id>"];
+
+	async run(): Promise<void> {
+		const { args } = await this.parse(Remote);
+		await runRemoteCommand(args.action ?? "devices", args.id);
+	}
+}

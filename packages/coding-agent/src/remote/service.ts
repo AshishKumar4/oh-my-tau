@@ -1,0 +1,111 @@
+/**
+ * The process behind `omp remote serve`: the gateway for paired phones, and a private socket for the other
+ * `omp remote` commands. One line of JSON each way per message.
+ *
+ *   {op:"devices"}      → {devices}
+ *   {op:"remove", id}   → {removed}
+ *   {op:"pair"}         → {offer}, then {phone:{name, code}} answered by {confirm}, then {paired: device | null}
+ */
+import * as path from "node:path";
+import { type IpcConnection, IpcConnection as Ipc, ipcEndpoint, IpcServer } from "@oh-my-pi/pi-natives";
+import { getBaseConfigRoot, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { Gateway, type PairingOffer } from "./gateway";
+import { Hub } from "./hub";
+import { DeviceStore, loadIdentity, type RemoteDevice } from "./identity";
+
+/** Fixed, so the private network can allow this port and no other. */
+export const REMOTE_PORT = 47_821;
+const LISTEN = { framing: "lines", maxFrameBytes: 64 * 1024 } as const;
+
+export type DeviceStatus = RemoteDevice & { connected: boolean };
+
+export interface PairOffer extends PairingOffer {
+	fingerprint: string;
+	port: number;
+}
+
+function controlEndpoint(): string {
+	return ipcEndpoint(path.join(getBaseConfigRoot(), "run"), "remote");
+}
+
+/** Serve until `signal` aborts. */
+export async function serveRemote(signal: AbortSignal, port = REMOTE_PORT): Promise<void> {
+	const identity = await loadIdentity();
+	const devices = new DeviceStore();
+	const hub = new Hub();
+	const gateway = new Gateway(identity, devices, hub);
+
+	const onRequest = async (connection: IpcConnection, request: Record<string, unknown>): Promise<void> => {
+		const reply = (frame: object) => connection.send(JSON.stringify(frame));
+		if (request.op === "devices") {
+			const connected = gateway.connected();
+			const list = (await devices.list()).map(device => ({ ...device, connected: connected.has(device.id) }));
+			reply({ devices: list });
+		} else if (request.op === "remove" && typeof request.id === "string") {
+			reply({ removed: await gateway.removeDevice(request.id) });
+		}
+	};
+
+	const control = await IpcServer.listen(controlEndpoint(), LISTEN, connection => {
+		let answer: ((confirmed: boolean) => void) | undefined;
+		let cancel: (() => void) | undefined;
+		connection.start(
+			line => {
+				const request: unknown = JSON.parse(line);
+				if (!isRecord(request)) return;
+				if (request.op === "pair") {
+					const pairing = gateway.pair((name, code) => {
+						const { promise, resolve } = Promise.withResolvers<boolean>();
+						answer = resolve;
+						connection.send(JSON.stringify({ phone: { name, code } }));
+						return promise;
+					});
+					cancel = pairing.cancel;
+					const offer: PairOffer = {
+						...pairing.offer,
+						fingerprint: identity.fingerprint,
+						port: gateway.port ?? port,
+					};
+					connection.send(JSON.stringify({ offer }));
+					void pairing.paired.then(device => connection.send(JSON.stringify({ paired: device ?? null })));
+				} else if (typeof request.confirm === "boolean") answer?.(request.confirm);
+				else onRequest(connection, request).catch(error => logger.warn("omp remote", { error: String(error) }));
+			},
+			() => {
+				// The command was closed: nobody is there to confirm a phone.
+				answer?.(false);
+				cancel?.();
+			},
+		);
+	});
+
+	try {
+		gateway.start(port);
+		hub.start();
+		await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+	} finally {
+		gateway.stop();
+		hub.stop();
+		await control.close();
+	}
+}
+
+/** Talk to the running service; rejects when none runs. */
+export async function connectService(
+	onFrame: (frame: Record<string, unknown>) => void,
+	onClose: () => void,
+): Promise<IpcConnection> {
+	const connection = await Ipc.connect(controlEndpoint(), { ...LISTEN, timeoutMs: 3_000 });
+	connection.start(line => {
+		const frame: unknown = JSON.parse(line);
+		if (isRecord(frame)) onFrame(frame);
+	}, onClose);
+	return connection;
+}
+
+export async function askService(request: object): Promise<Record<string, unknown>> {
+	const { promise, resolve, reject } = Promise.withResolvers<Record<string, unknown>>();
+	const connection = await connectService(resolve, () => reject(new Error("omp remote stopped")));
+	connection.send(JSON.stringify(request));
+	return promise.finally(() => connection.destroy());
+}

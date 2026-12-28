@@ -15,6 +15,9 @@ import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type { SessionClient } from "./session-client";
 import { sessionEndpoint } from "./session-endpoint";
 
+/** Times one client is asked: again after an answer that does not fit, but not without end. */
+const MAX_ASKS = 3;
+
 type DialogResult<T> = { kind: "answered"; value: T | undefined } | { kind: "unavailable" };
 
 /** Shows a dialog of the terminal on `client` and settles it with the client's answer. */
@@ -89,12 +92,12 @@ export class SessionServer implements GuestDialogHost {
 			resolve(result);
 		};
 		const onAbort = (): void => settle({ kind: "unavailable" });
-		const present: PresentDialog = client => {
+		const present = (client: SessionClient, asks = 1): void => {
 			show(client, settled.signal).then(
 				value => settle({ kind: "answered", value }),
 				() => {
 					// The client left, or its answer did not fit the form: ask it again if it is still there.
-					if (this.#clients.has(client) && !settled.signal.aborted) present(client);
+					if (asks < MAX_ASKS && this.#clients.has(client) && !settled.signal.aborted) present(client, asks + 1);
 				},
 			);
 		};
