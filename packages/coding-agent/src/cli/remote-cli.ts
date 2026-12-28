@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline/promises";
-import { formatAge, isRecord } from "@oh-my-pi/pi-utils";
+import { formatAge, hasFsCode, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { type DeviceStatus, askService, connectService, type PairOffer, serveRemote } from "../remote/service";
@@ -33,7 +33,9 @@ export async function runRemoteCommand(action: string, id: string | undefined): 
 async function serve(): Promise<void> {
 	const stop = new AbortController();
 	for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stop.abort());
-	await serveRemote(stop.signal);
+	await serveRemote(stop.signal).catch(error => {
+		throw hasFsCode(error, "EADDRINUSE") ? new RemoteError("omp remote is already running.") : error;
+	});
 	// Reports still running must not hold the service open.
 	process.exit(0);
 }
@@ -80,8 +82,8 @@ async function pair(): Promise<void> {
 		throw new RemoteError(
 			"Set the address your phone reaches this PC at first: `omp config set remote.host <address>`.",
 		);
-	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const finished = Promise.withResolvers<void>();
+	let prompt: readline.Interface | undefined;
 	const onFrame = async (frame: Record<string, unknown>): Promise<void> => {
 		if (isRecord(frame.offer)) {
 			process.stdout.write(`${qr(host, frame.offer as unknown as PairOffer)}\n\nScan this with the OMP app. `);
@@ -90,7 +92,8 @@ async function pair(): Promise<void> {
 			const code = String(frame.phone.code);
 			process.stdout.write(`\n${frame.phone.name} wants to pair.\n\n   ${chalk.bold(code.slice(0, 3))} `);
 			process.stdout.write(`${chalk.bold(code.slice(3))}\n\n`);
-			const answer = await rl.question("Does the phone show the same code? [y/N] ");
+			prompt = readline.createInterface({ input: process.stdin, output: process.stdout });
+			const answer = await prompt.question("Does the phone show the same code? [y/N] ");
 			service.send(JSON.stringify({ confirm: /^y(es)?$/i.test(answer.trim()) }));
 		} else if ("paired" in frame) {
 			process.stdout.write(isRecord(frame.paired) ? `Paired ${frame.paired.name}.\n` : "No phone was paired.\n");
@@ -101,13 +104,12 @@ async function pair(): Promise<void> {
 		frame => void onFrame(frame),
 		() => finished.resolve(),
 	).catch(() => {
-		rl.close();
 		throw notRunning();
 	});
 	service.send(JSON.stringify({ op: "pair" }));
 	await finished.promise;
 	service.destroy();
-	rl.close();
+	prompt?.close();
 }
 
 function qr(host: string, offer: PairOffer): string {

@@ -264,7 +264,11 @@ export class SessionClient {
 			agentMesh()?.noteUserInput();
 			const parsed = parseSlashCommand(message);
 			const builtin = parsed && lookupBuiltinSlashCommand(parsed.name);
-			if (builtin && !builtin.handle) return rpcError(id, type, `/${builtin.name} works only in the terminal`);
+			if (builtin && !builtin.handle) {
+				if (!builtin.handleRemote) return rpcError(id, type, `/${builtin.name} works only in the terminal`);
+				await builtin.handleRemote(parsed, this.#ctx);
+				return rpcSuccess(id, type, { agentInvoked: this.#ctx.session.isStreaming });
+			}
 			const result = builtin && (await this.#runBuiltin(message));
 			if (result && !("prompt" in result))
 				return rpcSuccess(id, type, { agentInvoked: result.agentInvoked === true });

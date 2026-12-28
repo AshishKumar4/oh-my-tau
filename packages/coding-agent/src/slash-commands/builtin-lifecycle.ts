@@ -448,6 +448,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "new",
+		handleRemote: (_command, ctx) => ctx.handleNewCommand(),
 		icon: "plus",
 		description: "Start a new session",
 		handleTui: clearThen(ctx => ctx.handleNewCommand()),
@@ -471,6 +472,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "clear",
+		handleRemote: (_command, ctx) => ctx.handleResetContextCommand(),
 		icon: "eraser",
 		description: "Clear the conversation context in place, keeping the session",
 		getTuiAutocompleteDescription: runtime =>

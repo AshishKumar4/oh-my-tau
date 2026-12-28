@@ -3,7 +3,9 @@
  * waits on; and the usage and statistics of `omp usage` and `omp stats`.
  *
  *   hub    {t:"sessions", sessions}                  on connect and on every change
- *   phone  {id, op:"usage"} | {id, op:"stats"} | {id, op:"answer", pid, response}
+ *   phone  {id, op:"usage" | "stats" | "recent" | "settings"}
+ *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
+ *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held}
  *   hub    {t:"result", id, data} | {t:"result", id, error}
  */
 import { createConnection, type Socket } from "node:net";
@@ -20,12 +22,14 @@ import {
 } from "../irc/mesh-protocol";
 import type { RpcExtensionUIRequest } from "../modes/rpc/rpc-types";
 import { RpcFrameDecoder } from "../modes/rpc/rpc-frame";
-import { resolveRestartCmd } from "../subprocess/worker-client";
+import { changeSetting, holdAccount, listSettings, omp, recentWork, startSession } from "./pc";
 import { sessionEndpoint } from "./session-endpoint";
 
 const CHANGE_DELAY_MS = 150;
 const REJOIN_DELAY_MS = 1_000;
-const REPORT_TIMEOUT_MS = 60_000;
+/** A session joins the room before its socket is up; one that never opens it is of an older build. */
+const SOCKET_WAIT_MS = 30_000;
+const SOCKET_RETRY_MS = 500;
 
 type Dialog = Extract<RpcExtensionUIRequest, { method: "select" | "editor" | "form_fields" }>;
 
@@ -62,7 +66,7 @@ class SessionWatch {
 	#tool: string | undefined;
 	#ready = false;
 
-	constructor(pid: number, changed: () => void) {
+	constructor(pid: number, changed: () => void, closed: () => void) {
 		this.#changed = changed;
 		this.#socket = createConnection(sessionEndpoint(pid));
 		const decoder = new RpcFrameDecoder();
@@ -76,6 +80,7 @@ class SessionWatch {
 			this.#ready = false;
 			this.#dialogs.clear();
 			changed();
+			closed();
 		});
 		this.#send({ type: "negotiate_protocol", protocolVersion: 2 });
 		this.#send({ type: "set_form_dialog", format: "fields" });
@@ -155,6 +160,7 @@ export class Hub {
 	readonly #lifetime = new AbortController();
 	readonly #clients = new Set<(frame: object) => void>();
 	readonly #watches = new Map<number, SessionWatch>();
+	readonly #joinedAt = new Map<number, number>();
 	/** Status each session last had, and since when. */
 	readonly #since = new Map<number, { status: HubSession["status"]; at: number }>();
 	#peers = new Map<number, MeshPeer>();
@@ -244,15 +250,26 @@ export class Hub {
 			watch.close();
 			this.#watches.delete(pid);
 			this.#since.delete(pid);
+			this.#joinedAt.delete(pid);
 		}
-		for (const pid of this.#peers.keys()) {
-			// A session joins the room before its socket is up; its next state tries again.
-			if (!this.#watches.get(pid)?.ready) {
-				this.#watches.get(pid)?.close();
-				this.#watches.set(pid, new SessionWatch(pid, () => this.#changed()));
-			}
-		}
+		for (const pid of this.#peers.keys()) if (!this.#watches.has(pid)) this.#watch(pid);
 		this.#changed();
+	}
+
+	#watch(pid: number): void {
+		const joinedAt = this.#joinedAt.get(pid) ?? Date.now();
+		this.#joinedAt.set(pid, joinedAt);
+		const watch = new SessionWatch(
+			pid,
+			() => this.#changed(),
+			() => {
+				if (this.#watches.get(pid) !== watch || Date.now() - joinedAt > SOCKET_WAIT_MS) return;
+				setTimeout(() => {
+					if (this.#watches.get(pid) === watch && !this.#lifetime.signal.aborted) this.#watch(pid);
+				}, SOCKET_RETRY_MS).unref();
+			},
+		);
+		this.#watches.set(pid, watch);
 	}
 
 	/** Tell every phone, at most once per {@link CHANGE_DELAY_MS} and only when something differs. */
@@ -282,9 +299,36 @@ export class Hub {
 	async #run(request: Record<string, unknown>): Promise<unknown> {
 		switch (request.op) {
 			case "usage":
-				return ompReport(["usage", "--json"]);
+				return JSON.parse(await omp("usage", "--json"));
 			case "stats":
-				return ompReport(["stats", "--json"]);
+				return JSON.parse(await omp("stats", "--json"));
+			case "recent":
+				return recentWork();
+			case "start":
+				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
+				return {
+					pid: await startSession(
+						request.cwd,
+						typeof request.sessionId === "string" ? request.sessionId : undefined,
+					),
+				};
+			case "end": {
+				const pid = Number(request.pid);
+				if (!this.#peers.has(pid)) throw new Error("This session is not running any more");
+				// As closing its terminal does: the session saves and can be resumed.
+				process.kill(pid, "SIGTERM");
+				return {};
+			}
+			case "settings":
+				return listSettings();
+			case "set":
+				if (typeof request.setting !== "string") throw new Error("Name a setting");
+				await changeSetting(request.setting, request.value);
+				return {};
+			case "hold":
+				if (typeof request.provider !== "string") throw new Error("Name an account");
+				await holdAccount(request.provider, Number(request.credentialId), request.held === true);
+				return {};
 			case "answer": {
 				const watch = this.#watches.get(Number(request.pid));
 				if (!isRecord(request.response) || !watch?.answer(request.response))
@@ -295,21 +339,4 @@ export class Hub {
 				throw new Error(`Unknown request: ${String(request.op)}`);
 		}
 	}
-}
-
-/** A report of this omp's own command line, so the phone and the terminal read the same numbers. */
-async function ompReport(args: string[]): Promise<unknown> {
-	const child = Bun.spawn([...resolveRestartCmd(), ...args], {
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
-		timeout: REPORT_TIMEOUT_MS,
-	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	if (exitCode !== 0) throw new Error(stderr.trim() || `omp ${args[0]} failed`);
-	return JSON.parse(stdout);
 }

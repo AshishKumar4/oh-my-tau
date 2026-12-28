@@ -131,6 +131,8 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */
 	handleTui?: SlashCommandHandler<TuiSlashCommandRuntime>;
+	/** For a remote client of a terminal session, where only `handleTui` exists: opens no picker and leaves the composer alone. */
+	handleRemote?: (command: ParsedSlashCommand, ctx: InteractiveModeContext) => Promise<unknown>;
 }
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */

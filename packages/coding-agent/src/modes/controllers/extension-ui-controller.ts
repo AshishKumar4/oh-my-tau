@@ -264,7 +264,8 @@ export class ExtensionUiController {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
-			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
+			confirm: (title, message, dialogOptions) =>
+				this.showHookConfirm(title, message, { ...dialogOptions, shared: true }),
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
@@ -365,7 +366,7 @@ export class ExtensionUiController {
 			return this.showHookConfirm(
 				"Coding-plan reserve reached",
 				`${confirmation.from} has ${reserve}. Switch to ${confirmation.to}? Choose No to keep using the current plan.`,
-				{ signal },
+				{ signal, shared: true },
 			);
 		});
 
@@ -1540,15 +1541,16 @@ export class ExtensionUiController {
 		this.ctx.hookSelector = undefined;
 	}
 
-	/** Show a Yes/No confirmation dialog for hooks. */
+	/** Show a Yes/No confirmation dialog, on this terminal only unless {@link InteractiveSelectorDialogOptions.shared}. */
 	async showHookConfirm(
 		title: string,
 		message: string,
 		dialogOptions?: InteractiveSelectorDialogOptions,
 	): Promise<boolean> {
-		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
-			kind: "permission",
-		});
+		const prompt = `${title}\n${message}`;
+		const result = dialogOptions?.shared
+			? await this.showCollabAwareSelector(prompt, ["Yes", "No"], dialogOptions, { kind: "permission" })
+			: await this.showHookSelector(prompt, ["Yes", "No"], dialogOptions, { kind: "permission" });
 		return result === "Yes";
 	}
 

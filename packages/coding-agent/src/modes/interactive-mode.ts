@@ -5311,6 +5311,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				const confirmed = await this.showHookConfirm(
 					"Exit plan mode?",
 					"This exits plan mode without approving a plan.",
+					{ shared: true },
 				);
 				if (!confirmed) return false;
 			}
@@ -5719,6 +5720,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const confirmed = await this.showHookConfirm(
 			"Drop goal?",
 			"This removes the goal record. Accumulated usage stays in the session log.",
+			{ shared: true },
 		);
 		if (!confirmed) return;
 		await this.session.goalRuntime.dropGoal();

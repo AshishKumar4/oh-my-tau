@@ -4,13 +4,14 @@
 
 ### Added
 
-- `omp remote` lets a paired phone follow and control this PC's sessions over a private network: pairing by QR code and a confirmed six-digit code, device keys, instant removal, and a hub with every session, its open question, usage and statistics ([docs](../../docs/remote.md))
+- `omp remote` lets a paired phone follow and control this PC's sessions over a private network: pairing by QR code and a confirmed six-digit code, device keys, instant removal, a hub with every session and its open question, starting, resuming and ending sessions, usage, statistics, settings and account holds ([docs](../../docs/remote.md))
 - A terminal session serves the RPC protocol on a private local socket (`~/.omp/run/sessions/<pid>.sock`), so another client of the same user can follow and control it beside the terminal: prompts, questions, stop, model, subagents and session switches
 - RPC `get_history_page` reads a session from its newest entries back, also while a reply runs
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls
 
 ### Fixed
 
+- Confirmations raised by extensions, a reached plan reserve, `/goal drop` and leaving plan mode can be answered by a remote user of the session, as its questions already could
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 

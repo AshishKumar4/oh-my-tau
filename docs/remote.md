@@ -20,6 +20,13 @@ omp remote pair                        # show a QR code for the app
 
 Interactive sessions appear by themselves. A session of an older omp shows in the list but cannot be opened.
 
+From the phone you can also:
+
+- Start a session in a folder, or resume a saved one. It runs in `tmux`, so it needs no window and keeps running when the service stops. Open it on the PC with `tmux -L omp-remote attach`.
+- End a session. It saves first, as when its terminal closes.
+- Read usage and statistics, and hold or release an account.
+- Change settings. Credentials are never sent: the phone sees only whether one is set, and they can be changed only on the PC.
+
 ## Security
 
 - The service listens on `127.0.0.1:47821` only. A private network must forward to it. Allow the phone that port and no other: a userspace Tailscale client forwards every port to this PC's loopback, where other programs listen.
@@ -34,4 +41,4 @@ A paired phone can do what a terminal on this PC can do. With the default approv
 
 Each interactive session serves the [RPC protocol](./rpc.md) on `~/.omp/run/sessions/<pid>.sock`, which only the same user can open. The service carries a phone's connection to that socket. Prompts, session changes and dialogs go through the terminal's own code, so the terminal stays usable, and the first answer to a question closes it everywhere.
 
-`goal`, `login`, `navigate_tree`, `btw`, live voice, dictation and host tools are not available on that socket yet.
+`/goal`, `/plan`, `/loop`, `/new` and `/clear` work as prompts there. Other commands that need the screen are refused by name. The RPC commands `goal`, `login`, `navigate_tree`, `btw`, live voice, dictation and host tools are not available on that socket.
