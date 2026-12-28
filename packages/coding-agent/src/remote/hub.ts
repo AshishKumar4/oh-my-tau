@@ -3,7 +3,7 @@
  * question it waits on, the sessions it opens, and the usage, settings and work of this PC.
  *
  *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs
- *   phone  {id, op:"usage" | "stats" | "recent" | "settings"}
+ *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
  *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held}
  *   hub    {t:"result", id, data} | {t:"result", id, error}
@@ -26,7 +26,7 @@ import {
 } from "../irc/mesh-protocol";
 import type { RpcExtensionUIRequest } from "../modes/rpc/rpc-types";
 import { RpcFrameDecoder } from "../modes/rpc/rpc-frame";
-import { changeSetting, holdAccount, listSettings, omp, recentWork, startSession } from "./pc";
+import { changeSetting, holdAccount, listSettings, recentWork, startSession, statsSummary, usageSummary } from "./pc";
 import { sessionEndpoint } from "./session-endpoint";
 
 const CHANGE_DELAY_MS = 150;
@@ -378,9 +378,9 @@ export class Hub {
 	async #run(request: Record<string, unknown>): Promise<unknown> {
 		switch (request.op) {
 			case "usage":
-				return JSON.parse(await omp("usage", "--json"));
+				return usageSummary();
 			case "stats":
-				return JSON.parse(await omp("stats", "--json"));
+				return statsSummary(typeof request.range === "string" ? request.range : undefined);
 			case "recent":
 				return recentWork();
 			case "start":

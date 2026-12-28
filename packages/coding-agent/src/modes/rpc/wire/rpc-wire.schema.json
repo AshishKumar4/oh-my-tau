@@ -3652,6 +3652,49 @@
 				"name"
 			]
 		},
+		"FollowAgent": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"name": {
+					"type": "string",
+					"description": "Kind of agent, such as `expert`."
+				},
+				"status": {
+					"$ref": "#/$defs/SubagentStatus"
+				},
+				"task": {
+					"type": "string"
+				},
+				"doing": {
+					"type": "string",
+					"description": "What it does now."
+				},
+				"model": {
+					"type": "string"
+				},
+				"startedAt": {
+					"type": "number",
+					"description": "Epoch ms."
+				},
+				"seconds": {
+					"type": "integer",
+					"description": "Once it ended."
+				},
+				"cost": {
+					"type": "number",
+					"description": "Once it ended."
+				}
+			},
+			"required": [
+				"id",
+				"name",
+				"status"
+			],
+			"description": "A subagent of a followed session."
+		},
 		"FollowGoal": {
 			"type": "object",
 			"properties": {
@@ -3724,6 +3767,13 @@
 				},
 				"goal": {
 					"$ref": "#/$defs/FollowGoal"
+				},
+				"agents": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FollowAgent"
+					},
+					"description": "Every running agent and the last ones that ended."
 				},
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState"
@@ -7847,6 +7897,10 @@
 				},
 				"fromByte": {
 					"type": "integer"
+				},
+				"compact": {
+					"type": "boolean",
+					"description": "Entries as a phone draws them, and no `messages`."
 				}
 			}
 		},

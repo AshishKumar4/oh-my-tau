@@ -25,7 +25,7 @@ import { canTurnThinkingOff } from "../../thinking/levels";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import { cfgSpellingAutocomplete } from "../settings";
-import { compactEntry } from "../../remote/compact";
+import { compactEntry, isCompactable } from "../../remote/compact";
 import { pageRpcHistory, pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import type { RpcSessionEventForwarder } from "./rpc-session-events";
@@ -547,7 +547,17 @@ export class RpcSessionCommands {
 					}
 					const sessionFile = this.#subagents.resolveSessionFile(command);
 					const transcript = await readRpcSubagentTranscript(sessionFile, command.fromByte);
-					return rpcSuccess(id, "get_subagent_messages", transcript);
+					return rpcSuccess(
+						id,
+						"get_subagent_messages",
+						command.compact
+							? {
+									...transcript,
+									entries: transcript.entries.filter(isCompactable).map(compactEntry),
+									messages: [],
+								}
+							: transcript,
+					);
 				} catch (err) {
 					return rpcError(id, "get_subagent_messages", err instanceof Error ? err.message : String(err));
 				}

@@ -1150,6 +1150,8 @@ After a lost connection, pass the `id` of the last entry the client has as `afte
 | `{ type: "tool", toolCallId, output?, done?, isError? }` | The end of a running tool's output so far, or its end |
 | `{ type: "snapshot", snapshot }` | Another conversation, or a rewound one, is on screen now |
 
+`status.agents` lists every running subagent and the last ten that ended, with what each does now. It changes at most once a second. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
+
 Entries are compact. They keep the text, the tool calls with short arguments, the first 400 characters of tool output and the first 2,000 of an edit's `diff`. Thinking and images are named but empty, and signatures, provider payloads and other tool details are left out. `elided` counts the characters missing from a block. `get_entry` returns the whole entry.
 
 ### Subagent subscriptions

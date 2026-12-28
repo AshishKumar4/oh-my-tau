@@ -39,7 +39,7 @@ A paired phone can do what a terminal on this PC can do. With the default approv
 
 ## What goes over the network
 
-A phone has one connection for the session list and every session it opens. Each session is sent with [`follow`](./rpc.md#following-a-session): compact entries once, then only what changes. An idle session sends nothing. The connection is compressed as one stream.
+A phone has one connection for the session list and every session it opens. Each session is sent with [`follow`](./rpc.md#following-a-session): compact entries once, then only what changes. An idle session sends nothing. Usage and statistics arrive as short summaries, not as the full reports of `omp usage` and `omp stats`. The connection is compressed as one stream.
 
 ## Sessions on this PC
 

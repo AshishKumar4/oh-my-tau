@@ -988,6 +988,25 @@ class FollowModel:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class FollowAgent:
+    """A subagent of a followed session."""
+    id: str
+    name: str
+    """Kind of agent, such as `expert`."""
+    status: SubagentStatus
+    task: str | None = None
+    doing: str | None = None
+    """What it does now."""
+    model: str | None = None
+    started_at: float | None = None
+    """Epoch ms."""
+    seconds: int | None = None
+    """Once it ended."""
+    cost: float | None = None
+    """Once it ended."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FollowGoal:
     objective: str
     status: GoalStatus
@@ -1011,6 +1030,8 @@ class FollowStatus:
     follow_up: tuple[str, ...] | None = None
     todos: tuple[TodoPhase, ...] | None = None
     goal: FollowGoal | None = None
+    agents: tuple[FollowAgent, ...] | None = None
+    """Every running agent and the last ones that ended."""
     usage_limit: UsageLimitState | None = None
 
 
@@ -2765,6 +2786,21 @@ def parse_follow_model(value: object, path: str = "FollowModel") -> FollowModel:
     )
 
 
+def parse_follow_agent(value: object, path: str = "FollowAgent") -> FollowAgent:
+    payload = expect_object(value, path)
+    return FollowAgent(
+        id=required(payload, "id", decode_str, path),
+        name=required(payload, "name", decode_str, path),
+        status=required(payload, "status", _decode_subagent_status, path),
+        task=optional(payload, "task", decode_str, path),
+        doing=optional(payload, "doing", decode_str, path),
+        model=optional(payload, "model", decode_str, path),
+        started_at=optional(payload, "startedAt", decode_float, path),
+        seconds=optional(payload, "seconds", decode_int, path),
+        cost=optional(payload, "cost", decode_float, path),
+    )
+
+
 def parse_follow_goal(value: object, path: str = "FollowGoal") -> FollowGoal:
     payload = expect_object(value, path)
     return FollowGoal(
@@ -2790,6 +2826,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         follow_up=optional(payload, "followUp", array(decode_str), path),
         todos=optional(payload, "todos", array(parse_todo_phase), path),
         goal=optional(payload, "goal", parse_follow_goal, path),
+        agents=optional(payload, "agents", array(parse_follow_agent), path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
     )
 
@@ -4333,7 +4370,7 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_subagents", params), "get_subagents"), "subagents", array(parse_subagent_snapshot), "get_subagents")
 
-    def get_subagent_messages(self, *, subagent_id: str | None = None, session_file: str | None = None, from_byte: int | None = None) -> SubagentMessages:
+    def get_subagent_messages(self, *, subagent_id: str | None = None, session_file: str | None = None, from_byte: int | None = None, compact: bool | None = None) -> SubagentMessages:
         """Read a subagent transcript by id or registered session file (`subagentId` wins)."""
         params: dict[str, object] = {}
         if subagent_id is not None:
@@ -4342,6 +4379,8 @@ class WireClient:
             params["sessionFile"] = session_file
         if from_byte is not None:
             params["fromByte"] = from_byte
+        if compact is not None:
+            params["compact"] = compact
         return parse_subagent_messages(self._command("get_subagent_messages", params), "get_subagent_messages")
 
     def cancel_subagent(self, subagent_id: str) -> bool:
@@ -4993,6 +5032,7 @@ __all__ = [
     "FastModeResult",
     "FileMentionItem",
     "FileMentionMessage",
+    "FollowAgent",
     "FollowGoal",
     "FollowModel",
     "FollowSnapshot",
@@ -5224,6 +5264,7 @@ __all__ = [
     "parse_fast_mode_result",
     "parse_file_mention_item",
     "parse_file_mention_message",
+    "parse_follow_agent",
     "parse_follow_goal",
     "parse_follow_model",
     "parse_follow_snapshot",

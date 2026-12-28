@@ -5,7 +5,7 @@
  */
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { SessionEntry } from "../session/session-entries";
+import type { FileEntry, SessionEntry } from "../session/session-entries";
 
 const TEXT_CHARS = 20_000;
 const OUTPUT_CHARS = 400;
@@ -134,4 +134,9 @@ export function compactEntry(entry: SessionEntry): Json {
 		default:
 			return head;
 	}
+}
+
+/** Whether a line of a transcript file is an entry {@link compactEntry} can take; its header is not. */
+export function isCompactable(entry: FileEntry): entry is SessionEntry {
+	return entry.type !== "session" && "id" in entry && "parentId" in entry;
 }

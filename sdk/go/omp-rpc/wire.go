@@ -3422,6 +3422,47 @@ func (v *FollowModel) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// A subagent of a followed session.
+type FollowAgent struct {
+	ID string `json:"id"`
+	// Kind of agent, such as `expert`.
+	Name   string         `json:"name"`
+	Status SubagentStatus `json:"status"`
+	Task   *string        `json:"task,omitempty"`
+	// What it does now.
+	Doing *string `json:"doing,omitempty"`
+	Model *string `json:"model,omitempty"`
+	// Epoch ms.
+	StartedAt *float64 `json:"startedAt,omitempty"`
+	// Once it ended.
+	Seconds *int64 `json:"seconds,omitempty"`
+	// Once it ended.
+	Cost *float64 `json:"cost,omitempty"`
+}
+
+func (v *FollowAgent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowAgent", v.decodeFrom)
+}
+
+func (v *FollowAgent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowAgent
+	d := fieldDecoder{raw: raw, owner: "FollowAgent"}
+	d.required("id", &out.ID)
+	d.required("name", &out.Name)
+	d.required("status", &out.Status)
+	d.optional("task", &out.Task)
+	d.optional("doing", &out.Doing)
+	d.optional("model", &out.Model)
+	d.optional("startedAt", &out.StartedAt)
+	d.optional("seconds", &out.Seconds)
+	d.optional("cost", &out.Cost)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type FollowGoal struct {
 	Objective string     `json:"objective"`
 	Status    GoalStatus `json:"status"`
@@ -3455,12 +3496,14 @@ type FollowStatus struct {
 	Compacting     *bool                     `json:"compacting,omitempty"`
 	ContextWindow  *float64                  `json:"contextWindow,omitempty"`
 	// Rounded, so that it changes seldom.
-	ContextPercent *int64           `json:"contextPercent,omitempty"`
-	Steering       []string         `json:"steering,omitempty"`
-	FollowUp       []string         `json:"followUp,omitempty"`
-	Todos          []TodoPhase      `json:"todos,omitempty"`
-	Goal           *FollowGoal      `json:"goal,omitempty"`
-	UsageLimit     *UsageLimitState `json:"usageLimit,omitempty"`
+	ContextPercent *int64      `json:"contextPercent,omitempty"`
+	Steering       []string    `json:"steering,omitempty"`
+	FollowUp       []string    `json:"followUp,omitempty"`
+	Todos          []TodoPhase `json:"todos,omitempty"`
+	Goal           *FollowGoal `json:"goal,omitempty"`
+	// Every running agent and the last ones that ended.
+	Agents     []FollowAgent    `json:"agents,omitempty"`
+	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
 }
 
 func (v *FollowStatus) UnmarshalJSON(data []byte) error {
@@ -3484,6 +3527,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("followUp", &out.FollowUp)
 	d.optional("todos", &out.Todos)
 	d.optional("goal", &out.Goal)
+	d.optional("agents", &out.Agents)
 	d.optional("usageLimit", &out.UsageLimit)
 	if d.err != nil {
 		return d.err
@@ -9533,6 +9577,8 @@ type GetSubagentMessagesCommand struct {
 	SubagentID  *string `json:"subagentId,omitempty"`
 	SessionFile *string `json:"sessionFile,omitempty"`
 	FromByte    *int64  `json:"fromByte,omitempty"`
+	// Entries as a phone draws them, and no `messages`.
+	Compact *bool `json:"compact,omitempty"`
 }
 
 // GetSubagentMessages sends "get_subagent_messages": Read a subagent transcript by id or registered session file (`subagentId` wins).

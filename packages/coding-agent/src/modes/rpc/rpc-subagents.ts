@@ -117,6 +117,8 @@ export class RpcSubagentRegistry {
 	#observabilityBus: EventBus | undefined;
 	#output: RpcSubagentOutput;
 	#subscriptionLevel: RpcSubagentSubscriptionLevel = "off";
+	/** Called after any change of {@link getSubagents}, whatever the subscription level. */
+	onChange: (() => void) | undefined;
 
 	/** `running` seeds the subagents that started before this registry; the bus reports only what comes after. */
 	constructor(observabilityBus: EventBus, output: RpcSubagentOutput, running?: RpcSubagentRegistry) {
@@ -129,9 +131,11 @@ export class RpcSubagentRegistry {
 		this.#unsubscribers.push(
 			observabilityBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
 				this.handleLifecycle(data as SubagentLifecyclePayload);
+				this.onChange?.();
 			}),
 			observabilityBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
 				this.handleProgress(data as SubagentProgressPayload);
+				this.onChange?.();
 			}),
 		);
 	}

@@ -188,7 +188,7 @@ export class SessionClient {
 			case "follow":
 				// From here on the client gets compact changes in place of session events.
 				this.#events.setFilter([]);
-				this.#follower ??= new Follower(session, () => this.#commands.status(), this.#output);
+				this.#follower ??= new Follower(session, () => this.#commands.status(), this.#subagents, this.#output);
 				return rpcSuccess(id, command.type, this.#follower.snapshot(command.after, command.limit));
 
 			case "set_form_dialog":

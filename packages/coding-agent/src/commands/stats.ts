@@ -17,6 +17,10 @@ export default class Stats extends Command {
 		host: Flags.string({ description: "Host to bind", default: "127.0.0.1" }),
 		json: Flags.boolean({ char: "j", description: "Output stats as JSON", default: false }),
 		summary: Flags.boolean({ char: "s", description: "Print summary to console", default: false }),
+		range: Flags.string({
+			description: "Time range of --json",
+			options: ["1h", "24h", "2d", "3d", "7d", "30d", "90d", "all"],
+		}),
 		predictions: Flags.boolean({ description: "Report acceptance across logged composer prediction alternatives" }),
 	};
 
@@ -42,6 +46,7 @@ export default class Stats extends Command {
 			host: flags.host ?? "127.0.0.1",
 			json: flags.json,
 			summary: flags.summary,
+			range: flags.range,
 		};
 
 		initTheme();

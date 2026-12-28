@@ -101,7 +101,14 @@ export type RpcCommand =
 	| { id?: string; type: "set_subagent_subscription"; level: RpcSubagentSubscriptionLevel }
 	| { id?: string; type: "set_event_filter"; events: string[] | null; messageUpdates?: RpcMessageUpdates }
 	| { id?: string; type: "get_subagents" }
-	| { id?: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
+	| {
+			id?: string;
+			type: "get_subagent_messages";
+			subagentId?: string;
+			sessionFile?: string;
+			fromByte?: number;
+			compact?: boolean;
+	  }
 	| { id?: string; type: "cancel_subagent"; subagentId: string }
 	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
 	// Live voice (GPT live bound to this session)
@@ -204,6 +211,23 @@ export type RpcCommand =
 // RPC State
 // ============================================================================
 
+/** A subagent of a followed session. */
+export interface RpcFollowAgent {
+	id: string;
+	/** Kind of agent, such as `expert`. */
+	name: string;
+	task?: string;
+	status: RpcSubagentSnapshot["status"];
+	/** What it does now. */
+	doing?: string;
+	model?: string;
+	/** Epoch ms. */
+	startedAt?: number;
+	/** Once it ended. */
+	seconds?: number;
+	cost?: number;
+}
+
 /** What a phone shows of a session around its transcript; a field without a value is absent. */
 export interface RpcFollowStatus {
 	sessionId?: string;
@@ -221,6 +245,8 @@ export interface RpcFollowStatus {
 	followUp?: string[];
 	todos?: TodoPhase[];
 	goal?: { objective: string; status: GoalModeState["goal"]["status"] };
+	/** Every running agent and the last ones that ended. */
+	agents?: RpcFollowAgent[];
 	usageLimit?: RpcSessionState["usageLimit"];
 }
 

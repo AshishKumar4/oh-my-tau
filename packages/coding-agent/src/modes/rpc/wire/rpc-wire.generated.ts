@@ -795,6 +795,24 @@ export interface FollowModel {
 	name: string;
 }
 
+/** A subagent of a followed session. */
+export interface FollowAgent {
+	id: string;
+	/** Kind of agent, such as `expert`. */
+	name: string;
+	status: SubagentStatus;
+	task?: string;
+	/** What it does now. */
+	doing?: string;
+	model?: string;
+	/** Epoch ms. */
+	startedAt?: number;
+	/** Once it ended. */
+	seconds?: number;
+	/** Once it ended. */
+	cost?: number;
+}
+
 export interface FollowGoal {
 	objective: string;
 	status: GoalStatus;
@@ -817,6 +835,8 @@ export interface FollowStatus {
 	followUp?: string[];
 	todos?: TodoPhase[];
 	goal?: FollowGoal;
+	/** Every running agent and the last ones that ended. */
+	agents?: FollowAgent[];
 	usageLimit?: UsageLimitState;
 }
 
@@ -2060,6 +2080,8 @@ export interface GetSubagentMessagesParams {
 	subagentId?: string;
 	sessionFile?: string;
 	fromByte?: number;
+	/** Entries as a phone draws them, and no `messages`. */
+	compact?: boolean;
 }
 
 export interface CancelSubagentParams {

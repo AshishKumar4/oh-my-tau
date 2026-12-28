@@ -3402,6 +3402,64 @@ extension Wire {
 }
 
 extension Wire {
+	/// A subagent of a followed session.
+	public struct FollowAgent: Codable, Hashable, Sendable {
+		public var id: String
+		/// Kind of agent, such as `expert`.
+		public var name: String
+		public var status: Wire.SubagentStatus
+		public var task: String?
+		/// What it does now.
+		public var doing: String?
+		public var model: String?
+		/// Epoch ms.
+		public var startedAt: Double?
+		/// Once it ended.
+		public var seconds: Int?
+		/// Once it ended.
+		public var cost: Double?
+
+		public init(id: String, name: String, status: Wire.SubagentStatus, task: String? = nil, doing: String? = nil, model: String? = nil, startedAt: Double? = nil, seconds: Int? = nil, cost: Double? = nil) {
+			self.id = id
+			self.name = name
+			self.status = status
+			self.task = task
+			self.doing = doing
+			self.model = model
+			self.startedAt = startedAt
+			self.seconds = seconds
+			self.cost = cost
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.id = try object.decode(String.self, forKey: "id")
+			self.name = try object.decode(String.self, forKey: "name")
+			self.status = try object.decode(Wire.SubagentStatus.self, forKey: "status")
+			self.task = try object.decodeIfPresent(String.self, forKey: "task")
+			self.doing = try object.decodeIfPresent(String.self, forKey: "doing")
+			self.model = try object.decodeIfPresent(String.self, forKey: "model")
+			self.startedAt = try object.decodeIfPresent(Double.self, forKey: "startedAt")
+			self.seconds = try object.decodeIfPresent(Int.self, forKey: "seconds")
+			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(id, forKey: "id")
+			try object.encode(name, forKey: "name")
+			try object.encode(status, forKey: "status")
+			try object.encodeIfPresent(task, forKey: "task")
+			try object.encodeIfPresent(doing, forKey: "doing")
+			try object.encodeIfPresent(model, forKey: "model")
+			try object.encodeIfPresent(startedAt, forKey: "startedAt")
+			try object.encodeIfPresent(seconds, forKey: "seconds")
+			try object.encodeIfPresent(cost, forKey: "cost")
+		}
+	}
+}
+
+extension Wire {
 	public struct FollowGoal: Codable, Hashable, Sendable {
 		public var objective: String
 		public var status: Wire.GoalStatus
@@ -3443,9 +3501,11 @@ extension Wire {
 		public var followUp: [String]?
 		public var todos: [Wire.TodoPhase]?
 		public var goal: Wire.FollowGoal?
+		/// Every running agent and the last ones that ended.
+		public var agents: [Wire.FollowAgent]?
 		public var usageLimit: Wire.UsageLimitState?
 
-		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, usageLimit: Wire.UsageLimitState? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.model = model
@@ -3460,6 +3520,7 @@ extension Wire {
 			self.followUp = followUp
 			self.todos = todos
 			self.goal = goal
+			self.agents = agents
 			self.usageLimit = usageLimit
 		}
 
@@ -3479,6 +3540,7 @@ extension Wire {
 			self.followUp = try object.decodeIfPresent([String].self, forKey: "followUp")
 			self.todos = try object.decodeIfPresent([Wire.TodoPhase].self, forKey: "todos")
 			self.goal = try object.decodeIfPresent(Wire.FollowGoal.self, forKey: "goal")
+			self.agents = try object.decodeIfPresent([Wire.FollowAgent].self, forKey: "agents")
 			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
 		}
 
@@ -3498,6 +3560,7 @@ extension Wire {
 			try object.encodeIfPresent(followUp, forKey: "followUp")
 			try object.encodeIfPresent(todos, forKey: "todos")
 			try object.encodeIfPresent(goal, forKey: "goal")
+			try object.encodeIfPresent(agents, forKey: "agents")
 			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
 		}
 	}
@@ -8923,11 +8986,14 @@ extension Wire {
 			public var subagentId: String?
 			public var sessionFile: String?
 			public var fromByte: Int?
+			/// Entries as a phone draws them, and no `messages`.
+			public var compact: Bool?
 
-			public init(subagentId: String? = nil, sessionFile: String? = nil, fromByte: Int? = nil) {
+			public init(subagentId: String? = nil, sessionFile: String? = nil, fromByte: Int? = nil, compact: Bool? = nil) {
 				self.subagentId = subagentId
 				self.sessionFile = sessionFile
 				self.fromByte = fromByte
+				self.compact = compact
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8936,6 +9002,7 @@ extension Wire {
 				try object.encodeIfPresent(subagentId, forKey: "subagentId")
 				try object.encodeIfPresent(sessionFile, forKey: "sessionFile")
 				try object.encodeIfPresent(fromByte, forKey: "fromByte")
+				try object.encodeIfPresent(compact, forKey: "compact")
 			}
 		}
 

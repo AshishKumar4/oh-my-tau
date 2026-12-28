@@ -7,13 +7,24 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
-import type { RpcFollowFrame, RpcFollowSnapshot, RpcFollowStatus, RpcSessionStatus } from "../modes/rpc/rpc-types";
+import type { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
+import type {
+	RpcFollowAgent,
+	RpcFollowFrame,
+	RpcFollowSnapshot,
+	RpcFollowStatus,
+	RpcSessionStatus,
+	RpcSubagentSnapshot,
+} from "../modes/rpc/rpc-types";
 import { compactEntry } from "./compact";
 
 /** Text arrives this often and the phone types it out; smaller frames only cost packets, some 100 bytes each. */
 const TEXT_DELAY_MS = 100;
 const STATUS_DELAY_MS = 120;
 const TOOL_OUTPUT_DELAY_MS = 500;
+/** Agents change tools several times a second, all of them at once. */
+const AGENTS_DELAY_MS = 1000;
+const ENDED_AGENTS = 10;
 const TOOL_OUTPUT_CHARS = 400;
 const DEFAULT_LIMIT = 30;
 
@@ -39,9 +50,15 @@ function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
 	};
 }
 
+const oneLine = (text: string | undefined): string | undefined =>
+	text?.trim().split("\n", 1)[0]?.slice(0, 140).toWellFormed() || undefined;
+
 export class Follower {
 	readonly #session: AgentSession;
 	readonly #readStatus: () => RpcSessionStatus;
+	readonly #agents: RpcSubagentRegistry | undefined;
+	/** When each agent started, fixed at first sight so that it is sent once. */
+	readonly #agentStarts = new Map<string, number>();
 	readonly #output: (frame: RpcFollowFrame) => void;
 	readonly #unsubscribe: (() => void)[];
 	/** JSON of each status field as the phone has it. */
@@ -57,9 +74,16 @@ export class Follower {
 	readonly #toolOutput = new Map<string, string>();
 	#toolTimer: NodeJS.Timeout | undefined;
 
-	constructor(session: AgentSession, readStatus: () => RpcSessionStatus, output: (frame: RpcFollowFrame) => void) {
+	constructor(
+		session: AgentSession,
+		readStatus: () => RpcSessionStatus,
+		agents: RpcSubagentRegistry | undefined,
+		output: (frame: RpcFollowFrame) => void,
+	) {
 		this.#session = session;
 		this.#readStatus = readStatus;
+		this.#agents = agents;
+		if (agents) agents.onChange = () => this.#statusLater(AGENTS_DELAY_MS);
 		this.#output = output;
 		const { sessionManager } = session;
 		this.#navigation = sessionManager.branchNavigationRevision;
@@ -106,9 +130,33 @@ export class Follower {
 		this.#output({ type: "snapshot", snapshot: this.snapshot(undefined, this.#limit) });
 	}
 
+	#agentRows(): RpcFollowAgent[] | undefined {
+		const all = this.#agents?.getSubagents() ?? [];
+		const isRunning = ({ status }: RpcSubagentSnapshot) => status === "running" || status === "pending";
+		const ended = all.filter(agent => !isRunning(agent)).sort((a, b) => b.lastUpdate - a.lastUpdate);
+		const rows = [...all.filter(isRunning), ...ended.slice(0, ENDED_AGENTS)].map(agent => {
+			const { id, status, progress, lastUpdate } = agent;
+			const startedAt = this.#agentStarts.get(id) ?? lastUpdate - (progress?.durationMs ?? 0);
+			this.#agentStarts.set(id, startedAt);
+			const tool = [progress?.currentTool, progress?.currentToolArgs].filter(Boolean).join(" ");
+			return {
+				id,
+				name: agent.agent,
+				task: oneLine(agent.description ?? agent.assignment ?? agent.task),
+				status,
+				model: progress?.resolvedModel,
+				startedAt,
+				...(isRunning(agent)
+					? { doing: oneLine(progress?.currentToolIntent ?? tool) }
+					: { seconds: Math.round((progress?.durationMs ?? 0) / 1000), cost: progress?.cost }),
+			};
+		});
+		return rows.length > 0 ? rows : undefined;
+	}
+
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
-		for (const [key, value] of Object.entries(phoneStatus(this.#readStatus()))) {
+		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), agents: this.#agentRows() })) {
 			const json = JSON.stringify(value) ?? "null";
 			if ((this.#sent.get(key) ?? "null") === json) continue;
 			this.#sent.set(key, json);
@@ -117,14 +165,14 @@ export class Follower {
 		return changed;
 	}
 
-	#statusLater(): void {
+	#statusLater(delay = STATUS_DELAY_MS): void {
 		this.#statusTimer ??= setTimeout(() => {
 			this.#statusTimer = undefined;
 			// `/tree` and a rewind move to another branch without appending there.
 			if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
 			const status = this.#changedStatus();
 			if (Object.keys(status).length > 0) this.#output({ type: "status", status });
-		}, STATUS_DELAY_MS);
+		}, delay);
 	}
 
 	#flushText(): void {

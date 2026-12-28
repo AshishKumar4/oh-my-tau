@@ -1,12 +1,16 @@
 /** What a phone can do on this PC outside a session: start, resume and end sessions, settings, account holds. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AggregatedStats, DashboardStats } from "@oh-my-pi/omp-stats/shared-types";
+import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { CREDENTIAL_HOLD_SCOPE } from "@oh-my-pi/pi-ai/auth/types";
 import { $which } from "@oh-my-pi/pi-utils";
 import "../config/all-settings";
 import { all, lookup } from "../config/registry";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage } from "../sdk";
 import { listRecentProjects, listRecentSessions, sessionDisplayName } from "../session/session-listing";
+import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 
 const REPORT_TIMEOUT_MS = 60_000;
@@ -32,8 +36,114 @@ async function run(command: string[], cwd?: string): Promise<string> {
 }
 
 /** Run this omp's own command line, so the phone and the terminal go through the same code. */
-export function omp(...args: string[]): Promise<string> {
+function omp(...args: string[]): Promise<string> {
 	return run([...resolveRestartCmd(), ...args]);
+}
+
+export interface UsageSummary {
+	at: number;
+	accounts: {
+		provider: string;
+		label: string;
+		credentialId?: number;
+		held: boolean;
+		problem?: string;
+		/** `left` is a percentage. */
+		limits: { label: string; left?: number; resetsAt?: number }[];
+	}[];
+}
+
+function percentLeft({ amount }: UsageLimit): number | undefined {
+	const { remainingFraction, usedFraction, remaining, used, limit } = amount;
+	const left =
+		remainingFraction ??
+		(usedFraction !== undefined ? 1 - usedFraction : undefined) ??
+		(limit ? (remaining ?? limit - (used ?? 0)) / limit : undefined);
+	return left === undefined ? undefined : Math.round(Math.min(1, Math.max(0, left)) * 1000) / 10;
+}
+
+/** What `omp usage` knows, as a phone shows it: every signed-in account with what is left of each limit. */
+export async function usageSummary(): Promise<UsageSummary> {
+	const { generatedAt, reports }: { generatedAt: number; reports: UsageReport[] } = JSON.parse(
+		await omp("usage", "--json"),
+	);
+	const rows = reports.map(report => {
+		const identity = usageReportIdentity(report);
+		return {
+			identity,
+			provider: report.provider as string,
+			label: identity.email ?? identity.accountId ?? identity.orgName ?? "API key",
+			limits: report.limits.map(limit => ({
+				label: limit.label,
+				left: percentLeft(limit),
+				resetsAt: limit.window?.resetsAt,
+			})),
+		};
+	});
+	const auth = await discoverAuthStorage(undefined, { settings: await Settings.loadReadOnly() });
+	try {
+		const stored = auth.credentials.list().filter(({ credential }) => credential.type === "oauth");
+		const holds = new Set(
+			auth.blocks
+				.list(stored.map(({ id }) => id))
+				.flatMap(block => (block.blockScope === CREDENTIAL_HOLD_SCOPE ? [block.credentialId] : [])),
+		);
+		const accounts: UsageSummary["accounts"] = stored.map(({ id, provider, credential, disabledCause }) => {
+			const { email, accountId } = credential.type === "oauth" ? credential : {};
+			const same = rows.filter(
+				row => row.provider === provider && email && row.identity.email?.toLowerCase() === email.toLowerCase(),
+			);
+			const row = same.find(row => row.identity.accountId === accountId) ?? same[0];
+			if (row) rows.splice(rows.indexOf(row), 1);
+			return {
+				provider,
+				label: email ?? row?.label ?? accountId ?? provider,
+				credentialId: id,
+				held: holds.has(id),
+				problem: disabledCause ?? undefined,
+				limits: row?.limits ?? [],
+			};
+		});
+		const others = rows.map(({ provider, label, limits }) => ({ provider, label, held: false, limits }));
+		return { at: generatedAt, accounts: [...accounts, ...others] };
+	} finally {
+		auth.close();
+	}
+}
+
+export interface StatsSummary {
+	cost: number;
+	requests: number;
+	tokens: number;
+	cacheRate: number;
+	models: { name: string; cost: number; tokens: number }[];
+	projects: { name: string; cost: number; tokens: number }[];
+	series: { at: number; cost: number }[];
+}
+
+const TOP = 8;
+
+/** The headline figures of `omp stats` over a range; its full report is megabytes. */
+export async function statsSummary(range = "7d"): Promise<StatsSummary> {
+	if (!["24h", "7d", "30d", "all"].includes(range)) throw new Error(`Unknown range: ${range}`);
+	const stats: DashboardStats = JSON.parse(await omp("stats", "--json", "--range", range));
+	const tokens = (part: AggregatedStats) =>
+		part.totalInputTokens + part.totalOutputTokens + part.totalCacheReadTokens + part.totalCacheWriteTokens;
+	const share = (name: string, part: AggregatedStats) => ({ name, cost: part.totalCost, tokens: tokens(part) });
+	const top = <Part extends AggregatedStats>(parts: Part[], name: (part: Part) => string) =>
+		[...parts]
+			.sort((a, b) => b.totalCost - a.totalCost)
+			.slice(0, TOP)
+			.map(part => share(name(part), part));
+	return {
+		cost: stats.overall.totalCost,
+		requests: stats.overall.totalRequests,
+		tokens: tokens(stats.overall),
+		cacheRate: stats.overall.cacheRate,
+		models: top(stats.byModel, part => part.model),
+		projects: top(stats.byFolder, part => path.basename(part.folder)),
+		series: stats.timeSeries.map(({ timestamp, cost }) => ({ at: timestamp, cost })),
+	};
 }
 
 export interface RecentWork {

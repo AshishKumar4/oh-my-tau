@@ -3560,6 +3560,31 @@ pub struct FollowModel {
 	pub name: String,
 }
 
+/// A subagent of a followed session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowAgent {
+	pub id: String,
+	/// Kind of agent, such as `expert`.
+	pub name: String,
+	pub status: SubagentStatus,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task: Option<String>,
+	/// What it does now.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub doing: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
+	/// Epoch ms.
+	#[serde(rename = "startedAt", default, skip_serializing_if = "Option::is_none")]
+	pub started_at: Option<f64>,
+	/// Once it ended.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub seconds: Option<i64>,
+	/// Once it ended.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cost: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowGoal {
 	pub objective: String,
@@ -3598,6 +3623,9 @@ pub struct FollowStatus {
 	pub todos: Option<Vec<TodoPhase>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal: Option<FollowGoal>,
+	/// Every running agent and the last ones that ended.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agents: Option<Vec<FollowAgent>>,
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
 }
@@ -6061,6 +6089,9 @@ pub struct GetSubagentMessagesParams {
 	pub session_file: Option<String>,
 	#[serde(rename = "fromByte", default, skip_serializing_if = "Option::is_none")]
 	pub from_byte: Option<i64>,
+	/// Entries as a phone draws them, and no `messages`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compact: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7492,6 +7523,9 @@ pub struct GetSubagentMessagesCommand {
 	pub session_file: Option<String>,
 	#[serde(rename = "fromByte", default, skip_serializing_if = "Option::is_none")]
 	pub from_byte: Option<i64>,
+	/// Entries as a phone draws them, and no `messages`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compact: Option<bool>,
 }
 
 impl Command for GetSubagentMessagesCommand {

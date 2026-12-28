@@ -373,6 +373,20 @@ export const stateDefs = {
 		source: "SlashCommandSource",
 	},
 	FollowModel: { provider: "string", id: "string", name: "string" },
+	FollowAgent: doc(
+		{
+			id: "string",
+			name: doc("string", "Kind of agent, such as `expert`."),
+			"task?": "string",
+			status: "SubagentStatus",
+			"doing?": doc("string", "What it does now."),
+			"model?": "string",
+			"startedAt?": doc("number", "Epoch ms."),
+			"seconds?": doc("number.integer", "Once it ended."),
+			"cost?": doc("number", "Once it ended."),
+		},
+		"A subagent of a followed session.",
+	),
 	FollowGoal: { objective: "string", status: "GoalStatus" },
 	FollowStatus: doc(
 		{
@@ -390,6 +404,7 @@ export const stateDefs = {
 			"followUp?": "string[]",
 			"todos?": "TodoPhase[]",
 			"goal?": "FollowGoal",
+			"agents?": doc("FollowAgent[]", "Every running agent and the last ones that ended."),
 			"usageLimit?": "UsageLimitState",
 		},
 		"What a phone shows of a session around its transcript; a field without a value is absent.",

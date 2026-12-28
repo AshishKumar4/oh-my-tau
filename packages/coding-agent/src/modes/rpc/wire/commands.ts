@@ -218,7 +218,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_subagent_messages",
 		doc: "Read a subagent transcript by id or registered session file (`subagentId` wins).",
-		params: { "subagentId?": "string", "sessionFile?": "string", "fromByte?": "number.integer" },
+		params: {
+			"subagentId?": "string",
+			"sessionFile?": "string",
+			"fromByte?": "number.integer",
+			"compact?": doc("boolean", "Entries as a phone draws them, and no `messages`."),
+		},
 		result: "SubagentMessages",
 	},
 	{
