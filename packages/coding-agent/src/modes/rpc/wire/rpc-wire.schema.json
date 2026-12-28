@@ -274,6 +274,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_entry",
+				"doc": "One whole entry.",
+				"params": "GetEntryParams",
+				"result": "EntryResult",
+				"nullable": false,
+				"unwrap": "entry",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "follow",
+				"doc": "Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.",
+				"params": "FollowParams",
+				"result": "FollowSnapshot",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_tree",
 				"doc": "Read the raw session tree.",
 				"params": null,
@@ -3611,6 +3633,263 @@
 				"source"
 			]
 		},
+		"FollowModel": {
+			"type": "object",
+			"properties": {
+				"provider": {
+					"type": "string"
+				},
+				"id": {
+					"type": "string"
+				},
+				"name": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"provider",
+				"id",
+				"name"
+			]
+		},
+		"FollowGoal": {
+			"type": "object",
+			"properties": {
+				"objective": {
+					"type": "string"
+				},
+				"status": {
+					"$ref": "#/$defs/GoalStatus"
+				}
+			},
+			"required": [
+				"objective",
+				"status"
+			]
+		},
+		"FollowStatus": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"title": {
+					"type": "string"
+				},
+				"model": {
+					"$ref": "#/$defs/FollowModel"
+				},
+				"thinkingLevel": {
+					"$ref": "#/$defs/ConfiguredThinkingLevel"
+				},
+				"thinkingLevels": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ConfiguredThinkingLevel"
+					}
+				},
+				"fastMode": {
+					"type": "boolean"
+				},
+				"working": {
+					"type": "boolean"
+				},
+				"compacting": {
+					"type": "boolean"
+				},
+				"contextWindow": {
+					"type": "number"
+				},
+				"contextPercent": {
+					"type": "integer",
+					"description": "Rounded, so that it changes seldom."
+				},
+				"steering": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"followUp": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"todos": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/TodoPhase"
+					}
+				},
+				"goal": {
+					"$ref": "#/$defs/FollowGoal"
+				},
+				"usageLimit": {
+					"$ref": "#/$defs/UsageLimitState"
+				}
+			},
+			"description": "What a phone shows of a session around its transcript; a field without a value is absent."
+		},
+		"FollowSnapshot": {
+			"type": "object",
+			"properties": {
+				"entries": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"properties": {},
+						"additionalProperties": {}
+					},
+					"description": "Compact entries, oldest first: those after `after`, or the newest ones."
+				},
+				"reset": {
+					"type": "boolean",
+					"description": "The client's own entries are not part of this conversation: replace them."
+				},
+				"hasMore": {
+					"type": "boolean",
+					"description": "Older entries precede the first one."
+				},
+				"status": {
+					"$ref": "#/$defs/FollowStatus"
+				},
+				"live": {
+					"type": "string",
+					"description": "The reply being written."
+				}
+			},
+			"required": [
+				"entries",
+				"reset",
+				"hasMore",
+				"status"
+			],
+			"description": "Where a followed session stands: all a client needs to draw it."
+		},
+		"SnapshotFrame": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "snapshot"
+				},
+				"snapshot": {
+					"$ref": "#/$defs/FollowSnapshot"
+				}
+			},
+			"required": [
+				"type",
+				"snapshot"
+			],
+			"description": "Another conversation is on screen now, or this one was rewound."
+		},
+		"EntryFrame": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "entry"
+				},
+				"entry": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				}
+			},
+			"required": [
+				"type",
+				"entry"
+			],
+			"description": "A saved entry, compact. An assistant message replaces the live text."
+		},
+		"StatusFrame": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "status"
+				},
+				"status": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {},
+					"description": "Fields of `FollowStatus`; null for one that is gone."
+				}
+			},
+			"required": [
+				"type",
+				"status"
+			],
+			"description": "What changed in the status."
+		},
+		"LivePhase": {
+			"enum": [
+				"connecting",
+				"listening",
+				"working",
+				"speaking",
+				"muted",
+				"error"
+			],
+			"type": "string"
+		},
+		"LiveFrame": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "live"
+				},
+				"text": {
+					"type": "string"
+				},
+				"phase": {
+					"$ref": "#/$defs/LivePhase"
+				},
+				"tool": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "The reply being written: text to append, or what it does now (`start` clears the text)."
+		},
+		"ToolFrame": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "tool"
+				},
+				"toolCallId": {
+					"type": "string"
+				},
+				"output": {
+					"type": "string"
+				},
+				"done": {
+					"type": "boolean"
+				},
+				"isError": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"toolCallId"
+			],
+			"description": "A running tool call: the end of its output so far, or its end."
+		},
+		"EntryResult": {
+			"type": "object",
+			"properties": {
+				"entry": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				}
+			},
+			"required": [
+				"entry"
+			]
+		},
 		"HistoryPage": {
 			"type": "object",
 			"properties": {
@@ -5213,17 +5492,6 @@
 				"payload"
 			],
 			"description": "A subagent's own session event; sent only at subscription level \"events\"."
-		},
-		"LivePhase": {
-			"enum": [
-				"connecting",
-				"listening",
-				"working",
-				"speaking",
-				"muted",
-				"error"
-			],
-			"type": "string"
 		},
 		"LiveRole": {
 			"enum": [
@@ -7019,6 +7287,21 @@
 					"$ref": "#/$defs/ConfigUpdateEvent"
 				},
 				{
+					"$ref": "#/$defs/SnapshotFrame"
+				},
+				{
+					"$ref": "#/$defs/EntryFrame"
+				},
+				{
+					"$ref": "#/$defs/StatusFrame"
+				},
+				{
+					"$ref": "#/$defs/LiveFrame"
+				},
+				{
+					"$ref": "#/$defs/ToolFrame"
+				},
+				{
 					"$ref": "#/$defs/RpcFrameErrorEvent"
 				},
 				{
@@ -7342,6 +7625,32 @@
 			"type": "object",
 			"properties": {
 				"before": {
+					"type": "string"
+				},
+				"limit": {
+					"type": "integer"
+				},
+				"compact": {
+					"type": "boolean",
+					"description": "Entries as a phone draws them; `get_entry` has the whole one."
+				}
+			}
+		},
+		"GetEntryParams": {
+			"type": "object",
+			"properties": {
+				"entryId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"entryId"
+			]
+		},
+		"FollowParams": {
+			"type": "object",
+			"properties": {
+				"after": {
 					"type": "string"
 				},
 				"limit": {

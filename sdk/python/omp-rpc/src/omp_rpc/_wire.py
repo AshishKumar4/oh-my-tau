@@ -135,6 +135,11 @@ _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"}
 _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
 
 
+LivePhase: TypeAlias = Literal["connecting", "listening", "working", "speaking", "muted", "error"]
+_LIVE_PHASE_VALUES: Final[frozenset[str]] = frozenset({"connecting", "listening", "working", "speaking", "muted", "error"})
+_decode_live_phase = cast("Decoder[LivePhase]", literal(_LIVE_PHASE_VALUES))
+
+
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
 """Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."""
 _BTW_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "complete", "cancelled", "error", "interrupted"})
@@ -179,11 +184,6 @@ _decode_prompt_status = cast("Decoder[PromptStatus]", literal(_PROMPT_STATUS_VAL
 SubagentLifecycleStatus: TypeAlias = Literal["started", "completed", "failed", "aborted"]
 _SUBAGENT_LIFECYCLE_STATUS_VALUES: Final[frozenset[str]] = frozenset({"started", "completed", "failed", "aborted"})
 _decode_subagent_lifecycle_status = cast("Decoder[SubagentLifecycleStatus]", literal(_SUBAGENT_LIFECYCLE_STATUS_VALUES))
-
-
-LivePhase: TypeAlias = Literal["connecting", "listening", "working", "speaking", "muted", "error"]
-_LIVE_PHASE_VALUES: Final[frozenset[str]] = frozenset({"connecting", "listening", "working", "speaking", "muted", "error"})
-_decode_live_phase = cast("Decoder[LivePhase]", literal(_LIVE_PHASE_VALUES))
 
 
 LiveRole: TypeAlias = Literal["user", "assistant"]
@@ -973,6 +973,95 @@ class AvailableSlashCommand:
     description: str | None = None
     input: SlashCommandInput | None = None
     subcommands: tuple[SlashSubcommand, ...] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FollowModel:
+    provider: str
+    id: str
+    name: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FollowGoal:
+    objective: str
+    status: GoalStatus
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FollowStatus:
+    """What a phone shows of a session around its transcript; a field without a value is absent."""
+    session_id: str | None = None
+    title: str | None = None
+    model: FollowModel | None = None
+    thinking_level: ConfiguredThinkingLevel | None = None
+    thinking_levels: tuple[ConfiguredThinkingLevel, ...] | None = None
+    fast_mode: bool | None = None
+    working: bool | None = None
+    compacting: bool | None = None
+    context_window: float | None = None
+    context_percent: int | None = None
+    """Rounded, so that it changes seldom."""
+    steering: tuple[str, ...] | None = None
+    follow_up: tuple[str, ...] | None = None
+    todos: tuple[TodoPhase, ...] | None = None
+    goal: FollowGoal | None = None
+    usage_limit: UsageLimitState | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FollowSnapshot:
+    """Where a followed session stands: all a client needs to draw it."""
+    entries: tuple[JsonObject, ...]
+    """Compact entries, oldest first: those after `after`, or the newest ones."""
+    reset: bool
+    """The client's own entries are not part of this conversation: replace them."""
+    has_more: bool
+    """Older entries precede the first one."""
+    status: FollowStatus
+    live: str | None = None
+    """The reply being written."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SnapshotFrame:
+    """Another conversation is on screen now, or this one was rewound."""
+    type: Literal["snapshot"] = "snapshot"
+    snapshot: FollowSnapshot
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class EntryFrame:
+    """A saved entry, compact. An assistant message replaces the live text."""
+    type: Literal["entry"] = "entry"
+    entry: JsonObject
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class StatusFrame:
+    """What changed in the status."""
+    type: Literal["status"] = "status"
+    status: JsonObject
+    """Fields of `FollowStatus`; null for one that is gone."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LiveFrame:
+    """The reply being written: text to append, or what it does now (`start` clears the text)."""
+    type: Literal["live"] = "live"
+    text: str | None = None
+    phase: LivePhase | None = None
+    tool: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ToolFrame:
+    """A running tool call: the end of its output so far, or its end."""
+    type: Literal["tool"] = "tool"
+    tool_call_id: str
+    output: str | None = None
+    done: bool | None = None
+    is_error: bool | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2018,7 +2107,7 @@ FormField: TypeAlias = FormChoiceField | FormTextField
 FormBlock: TypeAlias = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormMermaidBlock | FormFieldBlock
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | SnapshotFrame | EntryFrame | StatusFrame | LiveFrame | ToolFrame | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -2659,6 +2748,100 @@ def parse_available_slash_command(value: object, path: str = "AvailableSlashComm
         description=optional(payload, "description", decode_str, path),
         input=optional(payload, "input", parse_slash_command_input, path),
         subcommands=optional(payload, "subcommands", array(parse_slash_subcommand), path),
+    )
+
+
+def parse_follow_model(value: object, path: str = "FollowModel") -> FollowModel:
+    payload = expect_object(value, path)
+    return FollowModel(
+        provider=required(payload, "provider", decode_str, path),
+        id=required(payload, "id", decode_str, path),
+        name=required(payload, "name", decode_str, path),
+    )
+
+
+def parse_follow_goal(value: object, path: str = "FollowGoal") -> FollowGoal:
+    payload = expect_object(value, path)
+    return FollowGoal(
+        objective=required(payload, "objective", decode_str, path),
+        status=required(payload, "status", _decode_goal_status, path),
+    )
+
+
+def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStatus:
+    payload = expect_object(value, path)
+    return FollowStatus(
+        session_id=optional(payload, "sessionId", decode_str, path),
+        title=optional(payload, "title", decode_str, path),
+        model=optional(payload, "model", parse_follow_model, path),
+        thinking_level=optional(payload, "thinkingLevel", _decode_configured_thinking_level, path),
+        thinking_levels=optional(payload, "thinkingLevels", array(_decode_configured_thinking_level), path),
+        fast_mode=optional(payload, "fastMode", decode_bool, path),
+        working=optional(payload, "working", decode_bool, path),
+        compacting=optional(payload, "compacting", decode_bool, path),
+        context_window=optional(payload, "contextWindow", decode_float, path),
+        context_percent=optional(payload, "contextPercent", decode_int, path),
+        steering=optional(payload, "steering", array(decode_str), path),
+        follow_up=optional(payload, "followUp", array(decode_str), path),
+        todos=optional(payload, "todos", array(parse_todo_phase), path),
+        goal=optional(payload, "goal", parse_follow_goal, path),
+        usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
+    )
+
+
+def parse_follow_snapshot(value: object, path: str = "FollowSnapshot") -> FollowSnapshot:
+    payload = expect_object(value, path)
+    return FollowSnapshot(
+        entries=required(payload, "entries", array(decode_json_object), path),
+        reset=required(payload, "reset", decode_bool, path),
+        has_more=required(payload, "hasMore", decode_bool, path),
+        status=required(payload, "status", parse_follow_status, path),
+        live=optional(payload, "live", decode_str, path),
+    )
+
+
+def parse_snapshot_frame(value: object, path: str = "SnapshotFrame") -> SnapshotFrame:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["snapshot"]]', literal(frozenset({"snapshot"}))), path)
+    return SnapshotFrame(
+        snapshot=required(payload, "snapshot", parse_follow_snapshot, path),
+    )
+
+
+def parse_entry_frame(value: object, path: str = "EntryFrame") -> EntryFrame:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["entry"]]', literal(frozenset({"entry"}))), path)
+    return EntryFrame(
+        entry=required(payload, "entry", decode_json_object, path),
+    )
+
+
+def parse_status_frame(value: object, path: str = "StatusFrame") -> StatusFrame:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["status"]]', literal(frozenset({"status"}))), path)
+    return StatusFrame(
+        status=required(payload, "status", decode_json_object, path),
+    )
+
+
+def parse_live_frame(value: object, path: str = "LiveFrame") -> LiveFrame:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["live"]]', literal(frozenset({"live"}))), path)
+    return LiveFrame(
+        text=optional(payload, "text", decode_str, path),
+        phase=optional(payload, "phase", _decode_live_phase, path),
+        tool=optional(payload, "tool", decode_str, path),
+    )
+
+
+def parse_tool_frame(value: object, path: str = "ToolFrame") -> ToolFrame:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["tool"]]', literal(frozenset({"tool"}))), path)
+    return ToolFrame(
+        tool_call_id=required(payload, "toolCallId", decode_str, path),
+        output=optional(payload, "output", decode_str, path),
+        done=optional(payload, "done", decode_bool, path),
+        is_error=optional(payload, "isError", decode_bool, path),
     )
 
 
@@ -3912,6 +4095,11 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "command_output": parse_command_output_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
+        "snapshot": parse_snapshot_frame,
+        "entry": parse_entry_frame,
+        "status": parse_status_frame,
+        "live": parse_live_frame,
+        "tool": parse_tool_frame,
         "rpc_frame_error": parse_rpc_frame_error_event,
         "agent_start": parse_rpc_agent_event,
         "agent_end": parse_rpc_agent_event,
@@ -4092,14 +4280,31 @@ class WireClient:
             params["since"] = since
         return parse_session_entries(self._command("get_entries", params), "get_entries")
 
-    def get_history_page(self, *, before: str | None = None, limit: int | None = None) -> HistoryPage:
+    def get_history_page(self, *, before: str | None = None, limit: int | None = None, compact: bool | None = None) -> HistoryPage:
         """The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs."""
         params: dict[str, object] = {}
         if before is not None:
             params["before"] = before
         if limit is not None:
             params["limit"] = limit
+        if compact is not None:
+            params["compact"] = compact
         return parse_history_page(self._command("get_history_page", params), "get_history_page")
+
+    def get_entry(self, entry_id: str) -> JsonObject:
+        """One whole entry."""
+        params: dict[str, object] = {}
+        params["entryId"] = entry_id
+        return required(expect_object(self._command("get_entry", params), "get_entry"), "entry", decode_json_object, "get_entry")
+
+    def follow(self, *, after: str | None = None, limit: int | None = None) -> FollowSnapshot:
+        """Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has."""
+        params: dict[str, object] = {}
+        if after is not None:
+            params["after"] = after
+        if limit is not None:
+            params["limit"] = limit
+        return parse_follow_snapshot(self._command("follow", params), "follow")
 
     def get_tree(self) -> SessionTree:
         """Read the raw session tree."""
@@ -4545,6 +4750,26 @@ class WireClient:
         """Subscribe to `config_update`: A builtin slash command changed the model configuration."""
         return self._listen("config_update", listener)
 
+    def on_snapshot(self, listener: Callable[[SnapshotFrame], None]) -> Callable[[], None]:
+        """Subscribe to `snapshot`: Another conversation is on screen now, or this one was rewound."""
+        return self._listen("snapshot", listener)
+
+    def on_entry(self, listener: Callable[[EntryFrame], None]) -> Callable[[], None]:
+        """Subscribe to `entry`: A saved entry, compact. An assistant message replaces the live text."""
+        return self._listen("entry", listener)
+
+    def on_status(self, listener: Callable[[StatusFrame], None]) -> Callable[[], None]:
+        """Subscribe to `status`: What changed in the status."""
+        return self._listen("status", listener)
+
+    def on_live(self, listener: Callable[[LiveFrame], None]) -> Callable[[], None]:
+        """Subscribe to `live`: The reply being written: text to append, or what it does now (`start` clears the text)."""
+        return self._listen("live", listener)
+
+    def on_tool(self, listener: Callable[[ToolFrame], None]) -> Callable[[], None]:
+        """Subscribe to `tool`: A running tool call: the end of its output so far, or its end."""
+        return self._listen("tool", listener)
+
     def on_rpc_frame_error(self, listener: Callable[[RpcFrameErrorEvent], None]) -> Callable[[], None]:
         """Subscribe to `rpc_frame_error`: An event could not fit within the transport limits and was dropped."""
         return self._listen("rpc_frame_error", listener)
@@ -4755,6 +4980,7 @@ __all__ = [
     "DictationTranscriptEvent",
     "EditorUiRequest",
     "Effort",
+    "EntryFrame",
     "ExtensionError",
     "ExtensionUiMethod",
     "ExtensionUiRequest",
@@ -4762,6 +4988,10 @@ __all__ = [
     "FastModeResult",
     "FileMentionItem",
     "FileMentionMessage",
+    "FollowGoal",
+    "FollowModel",
+    "FollowSnapshot",
+    "FollowStatus",
     "FormBlock",
     "FormCard",
     "FormChoiceField",
@@ -4801,6 +5031,7 @@ __all__ = [
     "LineRange",
     "LiveConnectResult",
     "LiveEndEvent",
+    "LiveFrame",
     "LiveLevelsEvent",
     "LivePhase",
     "LivePhaseEvent",
@@ -4872,6 +5103,8 @@ __all__ = [
     "SlashCommandSource",
     "SlashSubcommand",
     "SlowModeScope",
+    "SnapshotFrame",
+    "StatusFrame",
     "StopReason",
     "StreamingBehavior",
     "SubagentEvent",
@@ -4902,6 +5135,7 @@ __all__ = [
     "ToolExecutionEndEvent",
     "ToolExecutionStartEvent",
     "ToolExecutionUpdateEvent",
+    "ToolFrame",
     "ToolLoadMode",
     "ToolResultMessage",
     "ToolStreamUpdateEvent",
@@ -4977,12 +5211,17 @@ __all__ = [
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
     "parse_editor_ui_request",
+    "parse_entry_frame",
     "parse_extension_error",
     "parse_extension_ui_request",
     "parse_fallback_content",
     "parse_fast_mode_result",
     "parse_file_mention_item",
     "parse_file_mention_message",
+    "parse_follow_goal",
+    "parse_follow_model",
+    "parse_follow_snapshot",
+    "parse_follow_status",
     "parse_form_block",
     "parse_form_card",
     "parse_form_choice_field",
@@ -5019,6 +5258,7 @@ __all__ = [
     "parse_line_range",
     "parse_live_connect_result",
     "parse_live_end_event",
+    "parse_live_frame",
     "parse_live_levels_event",
     "parse_live_phase_event",
     "parse_live_transcript_event",
@@ -5080,6 +5320,8 @@ __all__ = [
     "parse_shell_fork_outcome",
     "parse_slash_command_input",
     "parse_slash_subcommand",
+    "parse_snapshot_frame",
+    "parse_status_frame",
     "parse_subagent_event",
     "parse_subagent_event_payload",
     "parse_subagent_lifecycle_event",
@@ -5103,6 +5345,7 @@ __all__ = [
     "parse_tool_execution_end_event",
     "parse_tool_execution_start_event",
     "parse_tool_execution_update_event",
+    "parse_tool_frame",
     "parse_tool_result_message",
     "parse_tool_stream_update_event",
     "parse_ttsr_triggered_event",

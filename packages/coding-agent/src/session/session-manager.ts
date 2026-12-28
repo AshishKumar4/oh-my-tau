@@ -1230,11 +1230,7 @@ export class SessionManager {
 	 */
 	#draftOnlySessionCleanupArmed = false;
 
-	/**
-	 * Collab replication tap: invoked for every appended entry with the
-	 * in-memory (pre-blob-externalization) entry, so inline images survive.
-	 */
-	onEntryAppended?: (entry: SessionEntry) => void;
+	readonly #entryListeners = new Set<(entry: SessionEntry) => void>();
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -2483,14 +2479,22 @@ export class SessionManager {
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
-		const callback = this.onEntryAppended;
-		if (callback) {
+		for (const listener of this.#entryListeners) {
 			try {
-				callback(entry);
+				listener(entry);
 			} catch (err) {
-				logger.warn("collab entry hook failed", { error: String(err) });
+				logger.warn("session entry listener failed", { error: String(err) });
 			}
 		}
+	}
+
+	/**
+	 * Hear of every appended entry, in its in-memory form (before images move to the blob store). Returns the
+	 * unsubscribe function.
+	 */
+	onEntryAppended(listener: (entry: SessionEntry) => void): () => void {
+		this.#entryListeners.add(listener);
+		return () => this.#entryListeners.delete(listener);
 	}
 
 	/** `origin`: where an automatic fork that kept nothing branches off (see {@link resolveBranchOrigin}). */

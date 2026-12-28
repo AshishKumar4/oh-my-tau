@@ -30,6 +30,7 @@ import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
+import { Follower } from "./follower";
 
 type StreamingBehavior = "steer" | "followUp";
 
@@ -48,6 +49,8 @@ export class SessionClient {
 	readonly #encoder = new RpcFrameEncoder();
 	readonly #writer: RpcOutputWriter;
 	readonly #commands: RpcSessionCommands;
+	readonly #events: RpcSessionEventForwarder;
+	#follower: Follower | undefined;
 	readonly #subagents: RpcSubagentRegistry | undefined;
 	readonly #dialogs = new RpcPendingExtensionRequests();
 	readonly #gate = new RpcUserInputGate();
@@ -67,6 +70,7 @@ export class SessionClient {
 		this.#onClose = onClose;
 		this.#writer = new RpcOutputWriter(connectionSink(connection), () => this.close());
 		const events = new RpcSessionEventForwarder(this.#output);
+		this.#events = events;
 		this.#subagents = ctx.subagentEventBus && new RpcSubagentRegistry(ctx.subagentEventBus, this.#output, running);
 		this.#commands = new RpcSessionCommands(ctx.session, {
 			subagents: this.#subagents,
@@ -125,6 +129,7 @@ export class SessionClient {
 		if (this.#closed) return;
 		this.#closed = true;
 		for (const unsubscribe of this.#unsubscribe) unsubscribe();
+		this.#follower?.stop();
 		this.#subagents?.dispose();
 		this.#dialogs.rejectAll("Remote client disconnected");
 		this.#connection.destroy();
@@ -179,6 +184,12 @@ export class SessionClient {
 				if (command.protocolVersion !== 2)
 					return rpcError(id, command.type, `Unsupported RPC protocol version: ${command.protocolVersion}`);
 				return rpcSuccess(id, command.type, { protocolVersion: 2 });
+
+			case "follow":
+				// From here on the client gets compact changes in place of session events.
+				this.#events.setFilter([]);
+				this.#follower ??= new Follower(session, () => this.#commands.status(), this.#output);
+				return rpcSuccess(id, command.type, this.#follower.snapshot(command.after, command.limit));
 
 			case "set_form_dialog":
 				if (!isRpcFormFormat(command.format)) return rpcError(id, command.type, INVALID_FORM_FORMAT_ERROR);

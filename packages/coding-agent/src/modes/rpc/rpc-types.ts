@@ -4,7 +4,6 @@
  * Commands are sent as JSON lines on stdin.
  * Responses and events are emitted as JSON lines on stdout.
  */
-import type { RpcHistoryPage } from "./rpc-messages";
 import type { HtmlForm } from "../../tools/html-form/parse";
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
@@ -92,7 +91,9 @@ export type RpcCommand =
 	| { id?: string; type: "set_form_dialog"; format: RpcFormFormat }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "get_entries"; since?: string }
-	| { id?: string; type: "get_history_page"; before?: string; limit?: number }
+	| { id?: string; type: "get_history_page"; before?: string; limit?: number; compact?: boolean }
+	| { id?: string; type: "get_entry"; entryId: string }
+	| { id?: string; type: "follow"; after?: string; limit?: number }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -202,6 +203,54 @@ export type RpcCommand =
 // ============================================================================
 // RPC State
 // ============================================================================
+
+/** What a phone shows of a session around its transcript; a field without a value is absent. */
+export interface RpcFollowStatus {
+	sessionId?: string;
+	title?: string;
+	model?: { provider: string; id: string; name: string };
+	thinkingLevel?: ConfiguredThinkingLevel;
+	thinkingLevels?: ConfiguredThinkingLevel[];
+	fastMode?: boolean;
+	working?: boolean;
+	compacting?: boolean;
+	contextWindow?: number;
+	/** Rounded, so that it changes seldom. */
+	contextPercent?: number;
+	steering?: string[];
+	followUp?: string[];
+	todos?: TodoPhase[];
+	goal?: { objective: string; status: GoalModeState["goal"]["status"] };
+	usageLimit?: RpcSessionState["usageLimit"];
+}
+
+/** Where a followed session stands: all a client needs to draw it. */
+export interface RpcFollowSnapshot {
+	/** Compact entries, oldest first: those after the one the client named, or the newest ones. */
+	entries: object[];
+	/** The client's own entries are not part of this conversation: replace them. */
+	reset: boolean;
+	/** Older entries precede the first one. */
+	hasMore: boolean;
+	status: RpcFollowStatus;
+	/** The reply being written. */
+	live?: string;
+}
+
+/** Unasked frames of a followed session. */
+export type RpcFollowFrame =
+	/** Another conversation is on screen now, or this one was rewound. */
+	| { type: "snapshot"; snapshot: RpcFollowSnapshot }
+	/** A saved entry, compact. An assistant message replaces the live text. */
+	| { type: "entry"; entry: object }
+	/** Fields of the status that changed; null for one that is gone. */
+	| { type: "status"; status: Record<string, unknown> }
+	/** The reply being written: text to append, or what it does now (`start` clears the text). */
+	| { type: "live"; text?: string; phase?: RpcLivePhase; tool?: string }
+	/** A running tool call: the end of its output so far, or its end. */
+	| { type: "tool"; toolCallId: string; output?: string; done?: boolean; isError?: boolean };
+
+export type RpcLivePhase = "start" | "thinking" | "text" | "tool" | "end";
 
 /** {@link RpcSessionState} without the prompt and tool schemas, which make up most of it. */
 export type RpcSessionStatus = Omit<RpcSessionState, "systemPrompt" | "dumpTools">;
@@ -534,7 +583,15 @@ export type RpcResponse =
 			success: true;
 			data: { entries: SessionEntry[]; leafId: string | null };
 	  }
-	| { id?: string; type: "response"; command: "get_history_page"; success: true; data: RpcHistoryPage }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_history_page";
+			success: true;
+			data: { entries: object[]; leafId: string | null; hasMore: boolean };
+	  }
+	| { id?: string; type: "response"; command: "get_entry"; success: true; data: { entry: object } }
+	| { id?: string; type: "response"; command: "follow"; success: true; data: RpcFollowSnapshot }
 	| {
 			id?: string;
 			type: "response";

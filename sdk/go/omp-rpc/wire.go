@@ -3399,6 +3399,315 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
+type FollowModel struct {
+	Provider string `json:"provider"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+}
+
+func (v *FollowModel) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowModel", v.decodeFrom)
+}
+
+func (v *FollowModel) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowModel
+	d := fieldDecoder{raw: raw, owner: "FollowModel"}
+	d.required("provider", &out.Provider)
+	d.required("id", &out.ID)
+	d.required("name", &out.Name)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type FollowGoal struct {
+	Objective string     `json:"objective"`
+	Status    GoalStatus `json:"status"`
+}
+
+func (v *FollowGoal) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowGoal", v.decodeFrom)
+}
+
+func (v *FollowGoal) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowGoal
+	d := fieldDecoder{raw: raw, owner: "FollowGoal"}
+	d.required("objective", &out.Objective)
+	d.required("status", &out.Status)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// What a phone shows of a session around its transcript; a field without a value is absent.
+type FollowStatus struct {
+	SessionID      *string                   `json:"sessionId,omitempty"`
+	Title          *string                   `json:"title,omitempty"`
+	Model          *FollowModel              `json:"model,omitempty"`
+	ThinkingLevel  *ConfiguredThinkingLevel  `json:"thinkingLevel,omitempty"`
+	ThinkingLevels []ConfiguredThinkingLevel `json:"thinkingLevels,omitempty"`
+	FastMode       *bool                     `json:"fastMode,omitempty"`
+	Working        *bool                     `json:"working,omitempty"`
+	Compacting     *bool                     `json:"compacting,omitempty"`
+	ContextWindow  *float64                  `json:"contextWindow,omitempty"`
+	// Rounded, so that it changes seldom.
+	ContextPercent *int64           `json:"contextPercent,omitempty"`
+	Steering       []string         `json:"steering,omitempty"`
+	FollowUp       []string         `json:"followUp,omitempty"`
+	Todos          []TodoPhase      `json:"todos,omitempty"`
+	Goal           *FollowGoal      `json:"goal,omitempty"`
+	UsageLimit     *UsageLimitState `json:"usageLimit,omitempty"`
+}
+
+func (v *FollowStatus) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowStatus", v.decodeFrom)
+}
+
+func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowStatus
+	d := fieldDecoder{raw: raw, owner: "FollowStatus"}
+	d.optional("sessionId", &out.SessionID)
+	d.optional("title", &out.Title)
+	d.optional("model", &out.Model)
+	d.optional("thinkingLevel", &out.ThinkingLevel)
+	d.optional("thinkingLevels", &out.ThinkingLevels)
+	d.optional("fastMode", &out.FastMode)
+	d.optional("working", &out.Working)
+	d.optional("compacting", &out.Compacting)
+	d.optional("contextWindow", &out.ContextWindow)
+	d.optional("contextPercent", &out.ContextPercent)
+	d.optional("steering", &out.Steering)
+	d.optional("followUp", &out.FollowUp)
+	d.optional("todos", &out.Todos)
+	d.optional("goal", &out.Goal)
+	d.optional("usageLimit", &out.UsageLimit)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Where a followed session stands: all a client needs to draw it.
+type FollowSnapshot struct {
+	// Compact entries, oldest first: those after `after`, or the newest ones.
+	Entries []map[string]json.RawMessage `json:"entries"`
+	// The client's own entries are not part of this conversation: replace them.
+	Reset bool `json:"reset"`
+	// Older entries precede the first one.
+	HasMore bool         `json:"hasMore"`
+	Status  FollowStatus `json:"status"`
+	// The reply being written.
+	Live *string `json:"live,omitempty"`
+}
+
+func (v *FollowSnapshot) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowSnapshot", v.decodeFrom)
+}
+
+func (v *FollowSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowSnapshot
+	d := fieldDecoder{raw: raw, owner: "FollowSnapshot"}
+	d.required("entries", &out.Entries)
+	d.required("reset", &out.Reset)
+	d.required("hasMore", &out.HasMore)
+	d.required("status", &out.Status)
+	d.optional("live", &out.Live)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Another conversation is on screen now, or this one was rewound.
+type SnapshotFrame struct {
+	Snapshot FollowSnapshot `json:"snapshot"`
+}
+
+func (v *SnapshotFrame) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SnapshotFrame", v.decodeFrom)
+}
+
+func (v *SnapshotFrame) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SnapshotFrame
+	d := fieldDecoder{raw: raw, owner: "SnapshotFrame"}
+	d.constant("type", "snapshot")
+	d.required("snapshot", &out.Snapshot)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v SnapshotFrame) MarshalJSON() ([]byte, error) {
+	type plain SnapshotFrame
+	return encodeObject(plain(v), `"type":"snapshot"`, nil)
+}
+
+// A saved entry, compact. An assistant message replaces the live text.
+type EntryFrame struct {
+	Entry map[string]json.RawMessage `json:"entry"`
+}
+
+func (v *EntryFrame) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "EntryFrame", v.decodeFrom)
+}
+
+func (v *EntryFrame) decodeFrom(raw map[string]json.RawMessage) error {
+	var out EntryFrame
+	d := fieldDecoder{raw: raw, owner: "EntryFrame"}
+	d.constant("type", "entry")
+	d.required("entry", &out.Entry)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v EntryFrame) MarshalJSON() ([]byte, error) {
+	type plain EntryFrame
+	return encodeObject(plain(v), `"type":"entry"`, nil)
+}
+
+// What changed in the status.
+type StatusFrame struct {
+	// Fields of `FollowStatus`; null for one that is gone.
+	Status map[string]json.RawMessage `json:"status"`
+}
+
+func (v *StatusFrame) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "StatusFrame", v.decodeFrom)
+}
+
+func (v *StatusFrame) decodeFrom(raw map[string]json.RawMessage) error {
+	var out StatusFrame
+	d := fieldDecoder{raw: raw, owner: "StatusFrame"}
+	d.constant("type", "status")
+	d.required("status", &out.Status)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v StatusFrame) MarshalJSON() ([]byte, error) {
+	type plain StatusFrame
+	return encodeObject(plain(v), `"type":"status"`, nil)
+}
+
+type LivePhase string
+
+const (
+	LivePhaseConnecting LivePhase = "connecting"
+	LivePhaseListening  LivePhase = "listening"
+	LivePhaseWorking    LivePhase = "working"
+	LivePhaseSpeaking   LivePhase = "speaking"
+	LivePhaseMuted      LivePhase = "muted"
+	LivePhaseError      LivePhase = "error"
+)
+
+func (v *LivePhase) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LivePhase")
+	if err != nil {
+		return err
+	}
+	switch value := LivePhase(s); value {
+	case LivePhaseConnecting, LivePhaseListening, LivePhaseWorking, LivePhaseSpeaking, LivePhaseMuted, LivePhaseError:
+		*v = value
+		return nil
+	}
+	return unknownValue("LivePhase", s)
+}
+
+// The reply being written: text to append, or what it does now (`start` clears the text).
+type LiveFrame struct {
+	Text  *string    `json:"text,omitempty"`
+	Phase *LivePhase `json:"phase,omitempty"`
+	Tool  *string    `json:"tool,omitempty"`
+}
+
+func (v *LiveFrame) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LiveFrame", v.decodeFrom)
+}
+
+func (v *LiveFrame) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LiveFrame
+	d := fieldDecoder{raw: raw, owner: "LiveFrame"}
+	d.constant("type", "live")
+	d.optional("text", &out.Text)
+	d.optional("phase", &out.Phase)
+	d.optional("tool", &out.Tool)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v LiveFrame) MarshalJSON() ([]byte, error) {
+	type plain LiveFrame
+	return encodeObject(plain(v), `"type":"live"`, nil)
+}
+
+// A running tool call: the end of its output so far, or its end.
+type ToolFrame struct {
+	ToolCallID string  `json:"toolCallId"`
+	Output     *string `json:"output,omitempty"`
+	Done       *bool   `json:"done,omitempty"`
+	IsError    *bool   `json:"isError,omitempty"`
+}
+
+func (v *ToolFrame) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ToolFrame", v.decodeFrom)
+}
+
+func (v *ToolFrame) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ToolFrame
+	d := fieldDecoder{raw: raw, owner: "ToolFrame"}
+	d.constant("type", "tool")
+	d.required("toolCallId", &out.ToolCallID)
+	d.optional("output", &out.Output)
+	d.optional("done", &out.Done)
+	d.optional("isError", &out.IsError)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ToolFrame) MarshalJSON() ([]byte, error) {
+	type plain ToolFrame
+	return encodeObject(plain(v), `"type":"tool"`, nil)
+}
+
+type EntryResult struct {
+	Entry map[string]json.RawMessage `json:"entry"`
+}
+
+func (v *EntryResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "EntryResult", v.decodeFrom)
+}
+
+func (v *EntryResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out EntryResult
+	d := fieldDecoder{raw: raw, owner: "EntryResult"}
+	d.required("entry", &out.Entry)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type HistoryPage struct {
 	Entries []map[string]json.RawMessage `json:"entries"`
 	LeafID  *string                      `json:"leafId"`
@@ -5438,30 +5747,6 @@ func (v *SubagentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v SubagentEvent) MarshalJSON() ([]byte, error) {
 	type plain SubagentEvent
 	return encodeObject(plain(v), `"type":"subagent_event"`, nil)
-}
-
-type LivePhase string
-
-const (
-	LivePhaseConnecting LivePhase = "connecting"
-	LivePhaseListening  LivePhase = "listening"
-	LivePhaseWorking    LivePhase = "working"
-	LivePhaseSpeaking   LivePhase = "speaking"
-	LivePhaseMuted      LivePhase = "muted"
-	LivePhaseError      LivePhase = "error"
-)
-
-func (v *LivePhase) UnmarshalJSON(data []byte) error {
-	s, err := decodeString(data, "LivePhase")
-	if err != nil {
-		return err
-	}
-	switch value := LivePhase(s); value {
-	case LivePhaseConnecting, LivePhaseListening, LivePhaseWorking, LivePhaseSpeaking, LivePhaseMuted, LivePhaseError:
-		*v = value
-		return nil
-	}
-	return unknownValue("LivePhase", s)
 }
 
 type LiveRole string
@@ -7755,6 +8040,11 @@ func (BtwRecordEvent) isRpcNotification()               {}
 func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
+func (SnapshotFrame) isRpcNotification()                {}
+func (EntryFrame) isRpcNotification()                   {}
+func (StatusFrame) isRpcNotification()                  {}
+func (LiveFrame) isRpcNotification()                    {}
+func (ToolFrame) isRpcNotification()                    {}
 func (RpcFrameErrorEvent) isRpcNotification()           {}
 func (AgentStartEvent) isRpcNotification()              {}
 func (AgentEndEvent) isRpcNotification()                {}
@@ -7845,6 +8135,16 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "snapshot":
+		value, err = decodeVariant[SnapshotFrame](raw)
+	case "entry":
+		value, err = decodeVariant[EntryFrame](raw)
+	case "status":
+		value, err = decodeVariant[StatusFrame](raw)
+	case "live":
+		value, err = decodeVariant[LiveFrame](raw)
+	case "tool":
+		value, err = decodeVariant[ToolFrame](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7960,6 +8260,11 @@ func (BtwRecordEvent) isRpcServerFrame()               {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
+func (SnapshotFrame) isRpcServerFrame()                {}
+func (EntryFrame) isRpcServerFrame()                   {}
+func (StatusFrame) isRpcServerFrame()                  {}
+func (LiveFrame) isRpcServerFrame()                    {}
+func (ToolFrame) isRpcServerFrame()                    {}
 func (RpcFrameErrorEvent) isRpcServerFrame()           {}
 func (AgentStartEvent) isRpcServerFrame()              {}
 func (AgentEndEvent) isRpcServerFrame()                {}
@@ -8060,6 +8365,16 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "snapshot":
+		value, err = decodeVariant[SnapshotFrame](raw)
+	case "entry":
+		value, err = decodeVariant[EntryFrame](raw)
+	case "status":
+		value, err = decodeVariant[StatusFrame](raw)
+	case "live":
+		value, err = decodeVariant[LiveFrame](raw)
+	case "tool":
+		value, err = decodeVariant[ToolFrame](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -9080,12 +9395,39 @@ func (c Commands) GetEntries(ctx context.Context, p GetEntriesCommand) (SessionE
 type GetHistoryPageCommand struct {
 	Before *string `json:"before,omitempty"`
 	Limit  *int64  `json:"limit,omitempty"`
+	// Entries as a phone draws them; `get_entry` has the whole one.
+	Compact *bool `json:"compact,omitempty"`
 }
 
 // GetHistoryPage sends "get_history_page": The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.
 func (c Commands) GetHistoryPage(ctx context.Context, p GetHistoryPageCommand) (HistoryPage, error) {
 	var out HistoryPage
 	err := c.call(ctx, "get_history_page", p, 0, &out)
+	return out, err
+}
+
+// GetEntryCommand holds the parameters of "get_entry".
+type GetEntryCommand struct {
+	EntryID string `json:"entryId"`
+}
+
+// GetEntry sends "get_entry": One whole entry.
+func (c Commands) GetEntry(ctx context.Context, p GetEntryCommand) (map[string]json.RawMessage, error) {
+	var out EntryResult
+	err := c.call(ctx, "get_entry", p, 0, &out)
+	return out.Entry, err
+}
+
+// FollowCommand holds the parameters of "follow".
+type FollowCommand struct {
+	After *string `json:"after,omitempty"`
+	Limit *int64  `json:"limit,omitempty"`
+}
+
+// Follow sends "follow": Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.
+func (c Commands) Follow(ctx context.Context, p FollowCommand) (FollowSnapshot, error) {
+	var out FollowSnapshot
+	err := c.call(ctx, "follow", p, 0, &out)
 	return out, err
 }
 

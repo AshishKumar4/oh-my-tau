@@ -3,14 +3,15 @@
  * A connection gets nothing before it proves which device it is, and a removed device is cut off at once.
  *
  *   server  {t:"hello", v, nonce}
- *   phone   {t:"auth", device, sig, open: "hub" | {session: pid}}     signature of `connectPayload`
- *       or  {t:"pair", name, key, proof}                              after scanning the code of `omp remote pair`
+ *   phone   {t:"auth", device, sig}                 signature of `connectPayload`
+ *       or  {t:"pair", name, key, proof}            after scanning the code of `omp remote pair`
  *   server  {t:"ready"} | {t:"code", code} then {t:"paired", device, name} | {t:"error", message} and close
  *
- * After `ready`, a hub connection speaks `hub.ts`; a session connection carries that session's RPC frames.
+ * After `ready` the connection speaks `hub.ts`. A phone need not wait for it: what it sends right after `auth` is
+ * handled once the device is proved, so opening a session costs one round trip. Frames are compressed as one stream
+ * (permessage-deflate with context), which makes a repeated shape almost free.
  */
 import { timingSafeEqual } from "node:crypto";
-import { createConnection, type Socket } from "node:net";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Server, ServerWebSocket } from "bun";
 import type { Hub, HubClient } from "./hub";
@@ -24,13 +25,15 @@ import {
 	type RemoteIdentity,
 	verifyConnect,
 } from "./identity";
-import { sessionEndpoint } from "./session-endpoint";
 
 const PROTOCOL_VERSION = 1;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 /** Connections that have not proved a device yet; more are refused, so strangers cannot pile up. */
 const MAX_UNPROVEN = 16;
 const MAX_HANDSHAKE_CHARS = 4 * 1024;
+/** What a phone may send ahead of its proof. */
+const MAX_EARLY_CHARS = 64 * 1024;
+const MAX_EARLY_MESSAGES = 32;
 /** A prompt with a few photos. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const PAIRING_MS = 2 * 60_000;
@@ -40,10 +43,9 @@ interface Connection {
 	readonly nonce: string;
 	timer?: NodeJS.Timeout;
 	device?: RemoteDevice;
-	/** Set once the first message is taken: a connection gets one attempt. */
-	claimed?: boolean;
+	/** Messages sent right after the first one, which is the only attempt a connection gets. */
+	early?: string[];
 	hub?: HubClient;
-	session?: Socket;
 }
 
 type Phone = ServerWebSocket<Connection>;
@@ -98,19 +100,17 @@ export class Gateway {
 			},
 			websocket: {
 				maxPayloadLength: MAX_FRAME_BYTES,
+				perMessageDeflate: { compress: "dedicated", decompress: "dedicated" },
 				open: phone => {
 					this.#phones.add(phone);
 					phone.data.timer = setTimeout(() => phone.close(), HANDSHAKE_TIMEOUT_MS);
 					send(phone, { t: "hello", v: PROTOCOL_VERSION, nonce: phone.data.nonce });
 				},
 				message: (phone, message) => this.#onMessage(phone, message.toString()),
-				drain: phone => {
-					phone.data.session?.resume();
-				},
+				drain: phone => phone.data.hub?.drained(),
 				close: phone => {
 					this.#phones.delete(phone);
 					clearTimeout(phone.data.timer);
-					phone.data.session?.destroy();
 					phone.data.hub?.close();
 				},
 			},
@@ -155,11 +155,16 @@ export class Gateway {
 	}
 
 	#onMessage(phone: Phone, text: string): void {
-		const { hub, session } = phone.data;
+		const { hub, early } = phone.data;
 		if (hub) return hub.receive(text);
-		if (session) return void session.write(`${text}\n`);
-		if (phone.data.claimed) return refuse(phone, "Unexpected message");
-		phone.data.claimed = true;
+		if (early) {
+			const held = early.reduce((chars, message) => chars + message.length, text.length);
+			if (held > MAX_EARLY_CHARS || early.length === MAX_EARLY_MESSAGES)
+				return refuse(phone, "Too much before the handshake");
+			early.push(text);
+			return;
+		}
+		phone.data.early = [];
 		this.#handshake(phone, text).catch(error => {
 			logger.warn("Remote handshake failed", { error: String(error) });
 			refuse(phone, "Handshake failed");
@@ -181,12 +186,10 @@ export class Gateway {
 		phone.data.device = device;
 		// Removed while it was connecting.
 		if (!(await this.#devices.seen(device.id))) return phone.close();
-		if (message.open === "hub") {
-			send(phone, { t: "ready", name: pcName() });
-			phone.data.hub = this.#hub.connect(frame => send(phone, frame));
-		} else if (isRecord(message.open) && Number.isInteger(message.open.session)) {
-			this.#openSession(phone, Number(message.open.session));
-		} else refuse(phone, "Nothing to open");
+		send(phone, { t: "ready", name: pcName() });
+		phone.data.hub = this.#hub.connect(text => phone.send(text, true) !== -1);
+		for (const text of phone.data.early ?? []) phone.data.hub.receive(text);
+		phone.data.early = undefined;
 	}
 
 	async #acceptPairing(phone: Phone, message: Record<string, unknown>): Promise<void> {
@@ -215,23 +218,6 @@ export class Gateway {
 		pairing.done(device);
 		send(phone, { t: "paired", device: device.id, name: pcName() });
 		phone.close();
-	}
-
-	/** Pipe the phone to a live session. Reading pauses while the phone lags; the session spools meanwhile. */
-	#openSession(phone: Phone, pid: number): void {
-		const session = createConnection(sessionEndpoint(pid));
-		phone.data.session = session;
-		let buffered = "";
-		const decoder = new TextDecoder();
-		session.once("connect", () => send(phone, { t: "ready", name: pcName() }));
-		session.on("data", chunk => {
-			buffered += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-			const lines = buffered.split("\n");
-			buffered = lines.pop() ?? "";
-			for (const line of lines) if (phone.send(line) === -1) session.pause();
-		});
-		session.on("error", () => refuse(phone, "This session is not running any more"));
-		session.on("close", () => phone.close());
 	}
 }
 

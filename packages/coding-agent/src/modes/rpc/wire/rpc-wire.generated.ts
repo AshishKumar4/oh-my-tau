@@ -789,6 +789,92 @@ export interface AvailableSlashCommand {
 	subcommands?: SlashSubcommand[];
 }
 
+export interface FollowModel {
+	provider: string;
+	id: string;
+	name: string;
+}
+
+export interface FollowGoal {
+	objective: string;
+	status: GoalStatus;
+}
+
+/** What a phone shows of a session around its transcript; a field without a value is absent. */
+export interface FollowStatus {
+	sessionId?: string;
+	title?: string;
+	model?: FollowModel;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	thinkingLevels?: ConfiguredThinkingLevel[];
+	fastMode?: boolean;
+	working?: boolean;
+	compacting?: boolean;
+	contextWindow?: number;
+	/** Rounded, so that it changes seldom. */
+	contextPercent?: number;
+	steering?: string[];
+	followUp?: string[];
+	todos?: TodoPhase[];
+	goal?: FollowGoal;
+	usageLimit?: UsageLimitState;
+}
+
+/** Where a followed session stands: all a client needs to draw it. */
+export interface FollowSnapshot {
+	/** Compact entries, oldest first: those after `after`, or the newest ones. */
+	entries: Record<string, unknown>[];
+	/** The client's own entries are not part of this conversation: replace them. */
+	reset: boolean;
+	/** Older entries precede the first one. */
+	hasMore: boolean;
+	status: FollowStatus;
+	/** The reply being written. */
+	live?: string;
+}
+
+/** Another conversation is on screen now, or this one was rewound. */
+export interface SnapshotFrame {
+	type: "snapshot";
+	snapshot: FollowSnapshot;
+}
+
+/** A saved entry, compact. An assistant message replaces the live text. */
+export interface EntryFrame {
+	type: "entry";
+	entry: Record<string, unknown>;
+}
+
+/** What changed in the status. */
+export interface StatusFrame {
+	type: "status";
+	/** Fields of `FollowStatus`; null for one that is gone. */
+	status: Record<string, unknown>;
+}
+
+export type LivePhase = "connecting" | "listening" | "working" | "speaking" | "muted" | "error";
+
+/** The reply being written: text to append, or what it does now (`start` clears the text). */
+export interface LiveFrame {
+	type: "live";
+	text?: string;
+	phase?: LivePhase;
+	tool?: string;
+}
+
+/** A running tool call: the end of its output so far, or its end. */
+export interface ToolFrame {
+	type: "tool";
+	toolCallId: string;
+	output?: string;
+	done?: boolean;
+	isError?: boolean;
+}
+
+export interface EntryResult {
+	entry: Record<string, unknown>;
+}
+
 export interface HistoryPage {
 	entries: Record<string, unknown>[];
 	leafId: string | null;
@@ -1274,8 +1360,6 @@ export interface SubagentEvent {
 	type: "subagent_event";
 	payload: SubagentEventPayload;
 }
-
-export type LivePhase = "connecting" | "listening" | "working" | "speaking" | "muted" | "error";
 
 export type LiveRole = "user" | "assistant";
 
@@ -1799,7 +1883,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | SnapshotFrame | EntryFrame | StatusFrame | LiveFrame | ToolFrame | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -1910,6 +1994,17 @@ export interface GetEntriesParams {
 
 export interface GetHistoryPageParams {
 	before?: string;
+	limit?: number;
+	/** Entries as a phone draws them; `get_entry` has the whole one. */
+	compact?: boolean;
+}
+
+export interface GetEntryParams {
+	entryId: string;
+}
+
+export interface FollowParams {
+	after?: string;
 	limit?: number;
 }
 
@@ -2245,6 +2340,8 @@ export interface RpcWireCommands {
 	get_available_commands: { params: undefined; result: GetAvailableCommandsResult };
 	get_entries: { params: GetEntriesParams; result: SessionEntries };
 	get_history_page: { params: GetHistoryPageParams; result: HistoryPage };
+	get_entry: { params: GetEntryParams; result: EntryResult };
+	follow: { params: FollowParams; result: FollowSnapshot };
 	get_tree: { params: undefined; result: SessionTree };
 	set_todos: { params: SetTodosParams; result: SetTodosResult };
 	set_host_tools: { params: SetHostToolsParams; result: SetHostToolsResult };

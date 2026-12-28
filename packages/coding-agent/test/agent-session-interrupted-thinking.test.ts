@@ -69,13 +69,11 @@ describe("AgentSession interrupted thinking persistence", () => {
 	/** Resolve once an entry matching `waitFor` is appended to the session branch. */
 	function entryAppended(sessionManager: SessionManager, waitFor: (entry: SessionEntry) => boolean): Promise<void> {
 		const appended = Promise.withResolvers<void>();
-		const previous = sessionManager.onEntryAppended;
-		sessionManager.onEntryAppended = entry => {
-			previous?.(entry);
+		const unsubscribe = sessionManager.onEntryAppended(entry => {
 			if (!waitFor(entry)) return;
-			sessionManager.onEntryAppended = previous;
+			unsubscribe();
 			appended.resolve();
-		};
+		});
 		return appended.promise;
 	}
 

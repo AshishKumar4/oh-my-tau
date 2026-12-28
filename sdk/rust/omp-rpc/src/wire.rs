@@ -3554,6 +3554,149 @@ pub struct AvailableSlashCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowModel {
+	pub provider: String,
+	pub id: String,
+	pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowGoal {
+	pub objective: String,
+	pub status: GoalStatus,
+}
+
+/// What a phone shows of a session around its transcript; a field without a value is absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowStatus {
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub title: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<FollowModel>,
+	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
+	pub thinking_level: Option<ConfiguredThinkingLevel>,
+	#[serde(rename = "thinkingLevels", default, skip_serializing_if = "Option::is_none")]
+	pub thinking_levels: Option<Vec<ConfiguredThinkingLevel>>,
+	#[serde(rename = "fastMode", default, skip_serializing_if = "Option::is_none")]
+	pub fast_mode: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub working: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compacting: Option<bool>,
+	#[serde(rename = "contextWindow", default, skip_serializing_if = "Option::is_none")]
+	pub context_window: Option<f64>,
+	/// Rounded, so that it changes seldom.
+	#[serde(rename = "contextPercent", default, skip_serializing_if = "Option::is_none")]
+	pub context_percent: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub steering: Option<Vec<String>>,
+	#[serde(rename = "followUp", default, skip_serializing_if = "Option::is_none")]
+	pub follow_up: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub todos: Option<Vec<TodoPhase>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal: Option<FollowGoal>,
+	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
+	pub usage_limit: Option<UsageLimitState>,
+}
+
+/// Where a followed session stands: all a client needs to draw it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowSnapshot {
+	/// Compact entries, oldest first: those after `after`, or the newest ones.
+	pub entries: Vec<Map<String, Value>>,
+	/// The client's own entries are not part of this conversation: replace them.
+	pub reset: bool,
+	/// Older entries precede the first one.
+	#[serde(rename = "hasMore")]
+	pub has_more: bool,
+	pub status: FollowStatus,
+	/// The reply being written.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub live: Option<String>,
+}
+
+/// Another conversation is on screen now, or this one was rewound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotFrame {
+	pub snapshot: FollowSnapshot,
+}
+
+/// A saved entry, compact. An assistant message replaces the live text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntryFrame {
+	pub entry: Map<String, Value>,
+}
+
+/// What changed in the status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusFrame {
+	/// Fields of `FollowStatus`; null for one that is gone.
+	pub status: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LivePhase {
+	#[serde(rename = "connecting")]
+	Connecting,
+	#[serde(rename = "listening")]
+	Listening,
+	#[serde(rename = "working")]
+	Working,
+	#[serde(rename = "speaking")]
+	Speaking,
+	#[serde(rename = "muted")]
+	Muted,
+	#[serde(rename = "error")]
+	Error,
+}
+
+impl LivePhase {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Connecting => "connecting",
+			Self::Listening => "listening",
+			Self::Working => "working",
+			Self::Speaking => "speaking",
+			Self::Muted => "muted",
+			Self::Error => "error",
+		}
+	}
+}
+
+/// The reply being written: text to append, or what it does now (`start` clears the text).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveFrame {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub text: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub phase: Option<LivePhase>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tool: Option<String>,
+}
+
+/// A running tool call: the end of its output so far, or its end.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolFrame {
+	#[serde(rename = "toolCallId")]
+	pub tool_call_id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub output: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub done: Option<bool>,
+	#[serde(rename = "isError", default, skip_serializing_if = "Option::is_none")]
+	pub is_error: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntryResult {
+	pub entry: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryPage {
 	pub entries: Vec<Map<String, Value>>,
 	#[serde(rename = "leafId", deserialize_with = "Deserialize::deserialize")]
@@ -4479,36 +4622,6 @@ pub struct SubagentProgressEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentEvent {
 	pub payload: SubagentEventPayload,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum LivePhase {
-	#[serde(rename = "connecting")]
-	Connecting,
-	#[serde(rename = "listening")]
-	Listening,
-	#[serde(rename = "working")]
-	Working,
-	#[serde(rename = "speaking")]
-	Speaking,
-	#[serde(rename = "muted")]
-	Muted,
-	#[serde(rename = "error")]
-	Error,
-}
-
-impl LivePhase {
-	/// Wire value.
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Connecting => "connecting",
-			Self::Listening => "listening",
-			Self::Working => "working",
-			Self::Speaking => "speaking",
-			Self::Muted => "muted",
-			Self::Error => "error",
-		}
-	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5541,6 +5654,16 @@ pub enum RpcNotification {
 	SessionInfoUpdate(SessionInfoUpdateEvent),
 	/// A builtin slash command changed the model configuration.
 	ConfigUpdate(ConfigUpdateEvent),
+	/// Another conversation is on screen now, or this one was rewound.
+	Snapshot(SnapshotFrame),
+	/// A saved entry, compact. An assistant message replaces the live text.
+	Entry(EntryFrame),
+	/// What changed in the status.
+	Status(StatusFrame),
+	/// The reply being written: text to append, or what it does now (`start` clears the text).
+	Live(LiveFrame),
+	/// A running tool call: the end of its output so far, or its end.
+	Tool(ToolFrame),
 	/// An event could not fit within the transport limits and was dropped.
 	RpcFrameError(RpcFrameErrorEvent),
 	/// A session event, discriminated by `type`; `set_event_filter` selects which are sent.
@@ -5574,6 +5697,11 @@ impl RpcNotification {
 			Some("command_output") => |value| serde_json::from_value(value).map(Self::CommandOutput),
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
+			Some("snapshot") => |value| serde_json::from_value(value).map(Self::Snapshot),
+			Some("entry") => |value| serde_json::from_value(value).map(Self::Entry),
+			Some("status") => |value| serde_json::from_value(value).map(Self::Status),
+			Some("live") => |value| serde_json::from_value(value).map(Self::Live),
+			Some("tool") => |value| serde_json::from_value(value).map(Self::Tool),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
 			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
@@ -5606,6 +5734,11 @@ impl Serialize for RpcNotification {
 			Self::CommandOutput(member) => serialize_tagged(member, &[("type", "command_output")], serializer),
 			Self::SessionInfoUpdate(member) => serialize_tagged(member, &[("type", "session_info_update")], serializer),
 			Self::ConfigUpdate(member) => serialize_tagged(member, &[("type", "config_update")], serializer),
+			Self::Snapshot(member) => serialize_tagged(member, &[("type", "snapshot")], serializer),
+			Self::Entry(member) => serialize_tagged(member, &[("type", "entry")], serializer),
+			Self::Status(member) => serialize_tagged(member, &[("type", "status")], serializer),
+			Self::Live(member) => serialize_tagged(member, &[("type", "live")], serializer),
+			Self::Tool(member) => serialize_tagged(member, &[("type", "tool")], serializer),
 			Self::RpcFrameError(member) => serialize_tagged(member, &[("type", "rpc_frame_error")], serializer),
 			Self::RpcAgentEvent(member) => member.serialize(serializer),
 			Self::Unknown(value) => value.serialize(serializer),
@@ -5638,7 +5771,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "snapshot" | "entry" | "status" | "live" | "tool" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5809,6 +5942,23 @@ pub struct GetEntriesParams {
 pub struct GetHistoryPageParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub before: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+	/// Entries as a phone draws them; `get_entry` has the whole one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compact: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetEntryParams {
+	#[serde(rename = "entryId")]
+	pub entry_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowParams {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
 }
@@ -7146,6 +7296,9 @@ pub struct GetHistoryPageCommand {
 	pub before: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
+	/// Entries as a phone draws them; `get_entry` has the whole one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compact: Option<bool>,
 }
 
 impl Command for GetHistoryPageCommand {
@@ -7155,6 +7308,42 @@ impl Command for GetHistoryPageCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<HistoryPage>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// One whole entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetEntryCommand {
+	#[serde(rename = "entryId")]
+	pub entry_id: String,
+}
+
+impl Command for GetEntryCommand {
+	const NAME: &'static str = "get_entry";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Map<String, Value>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<EntryResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.entry)
+	}
+}
+
+/// Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FollowCommand {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub after: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+impl Command for FollowCommand {
+	const NAME: &'static str = "follow";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = FollowSnapshot;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<FollowSnapshot>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

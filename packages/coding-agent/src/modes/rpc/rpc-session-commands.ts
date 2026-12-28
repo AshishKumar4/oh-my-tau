@@ -25,6 +25,7 @@ import { canTurnThinkingOff } from "../../thinking/levels";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
 import { cfgSpellingAutocomplete } from "../settings";
+import { compactEntry } from "../../remote/compact";
 import { pageRpcHistory, pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import type { RpcSessionEventForwarder } from "./rpc-session-events";
@@ -59,6 +60,7 @@ const RPC_SESSION_COMMANDS = [
 	"get_available_commands",
 	"get_entries",
 	"get_history_page",
+	"get_entry",
 	"get_tree",
 	"set_todos",
 	"set_subagent_subscription",
@@ -314,7 +316,7 @@ export class RpcSessionCommands {
 	}
 
 	/** The session as a client shows it. */
-	#status(): RpcSessionStatus {
+	status(): RpcSessionStatus {
 		const session = this.#session;
 		const queuedMessages = session.getQueuedMessages();
 		return {
@@ -398,14 +400,14 @@ export class RpcSessionCommands {
 
 			case "get_status": {
 				await this.#goal.settled();
-				return rpcSuccess(id, command.type, this.#status());
+				return rpcSuccess(id, command.type, this.status());
 			}
 
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await this.#goal.settled();
 				const state: RpcSessionState = {
-					...this.#status(),
+					...this.status(),
 					systemPrompt: session.systemPrompt,
 					dumpTools: session.agent.state.tools.map(tool => ({
 						name: tool.name,
@@ -462,14 +464,20 @@ export class RpcSessionCommands {
 
 			case "get_history_page": {
 				try {
-					return rpcSuccess(
-						id,
-						command.type,
-						pageRpcHistory(session.sessionManager, { before: command.before, limit: command.limit }),
-					);
+					const page = pageRpcHistory(session.sessionManager, { before: command.before, limit: command.limit });
+					return rpcSuccess(id, command.type, {
+						...page,
+						entries: command.compact ? page.entries.map(compactEntry) : page.entries,
+					});
 				} catch (pageError) {
 					return pageErrorResponse(id, command.type, pageError);
 				}
+			}
+
+			case "get_entry": {
+				const entry = session.sessionManager.getEntry(command.entryId);
+				if (!entry) return rpcError(id, command.type, `Entry ${command.entryId} not found`, "entry_not_found");
+				return rpcSuccess(id, command.type, { entry });
 			}
 
 			case "get_tree": {

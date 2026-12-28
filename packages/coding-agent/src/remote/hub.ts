@@ -1,12 +1,16 @@
 /**
- * What a phone sees before it opens a session: every live session of this user, kept current, with the question it
- * waits on; and the usage and statistics of `omp usage` and `omp stats`.
+ * What a phone reaches after the gateway let it in, all on one connection: every live session of this user with the
+ * question it waits on, the sessions it opens, and the usage, settings and work of this PC.
  *
- *   hub    {t:"sessions", sessions}                  on connect and on every change
+ *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs
  *   phone  {id, op:"usage" | "stats" | "recent" | "settings"}
  *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held}
  *   hub    {t:"result", id, data} | {t:"result", id, error}
+ *
+ *   phone  {op:"open", pid} | {op:"close", pid}      open and close a session's RPC stream
+ *   both   {s: pid, f: frame}                        its frames
+ *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
 import { createConnection, type Socket } from "node:net";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
@@ -51,9 +55,73 @@ export interface HubSession {
 	controllable: boolean;
 }
 
-export interface HubClient {
-	receive(text: string): void;
-	close(): void;
+/** Sends to the phone; false while more than the network takes is waiting. */
+type Send = (text: string) => boolean;
+
+/** Sessions one phone may have open at a time. */
+const MAX_OPEN = 8;
+
+/** One connected phone. */
+export class HubClient {
+	readonly #hub: Hub;
+	readonly #send: Send;
+	readonly #open = new Map<number, Socket>();
+
+	constructor(hub: Hub, send: Send) {
+		this.#hub = hub;
+		this.#send = send;
+	}
+
+	send(frame: object): void {
+		this.#send(JSON.stringify(frame));
+	}
+
+	receive(text: string): void {
+		let request: unknown;
+		try {
+			request = JSON.parse(text);
+		} catch {
+			return this.send({ t: "result", error: "Bad request" });
+		}
+		if (!isRecord(request)) return;
+		const pid = Number(request.pid);
+		if (typeof request.s === "number") this.#open.get(request.s)?.write(`${JSON.stringify(request.f)}\n`);
+		else if (request.op === "open") this.#openSession(pid);
+		else if (request.op === "close") this.#open.get(pid)?.destroy();
+		else void this.#hub.answer(request, this);
+	}
+
+	/** The network caught up: read on from the sessions. */
+	drained(): void {
+		for (const session of this.#open.values()) session.resume();
+	}
+
+	close(): void {
+		this.#hub.disconnect(this);
+		for (const session of this.#open.values()) session.destroy();
+	}
+
+	/** Reading pauses while the phone lags; the session spools meanwhile. */
+	#openSession(pid: number): void {
+		this.#open.get(pid)?.destroy();
+		if (!Number.isInteger(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
+		const session = createConnection(sessionEndpoint(pid));
+		this.#open.set(pid, session);
+		const decoder = new TextDecoder();
+		let buffered = "";
+		session.on("data", chunk => {
+			buffered += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+			const lines = buffered.split("\n");
+			buffered = lines.pop() ?? "";
+			for (const line of lines) if (line && !this.#send(`{"s":${pid},"f":${line}}`)) session.pause();
+		});
+		session.on("error", () => {});
+		session.on("close", () => {
+			if (this.#open.get(pid) !== session) return;
+			this.#open.delete(pid);
+			this.send({ t: "closed", pid });
+		});
+	}
 }
 
 /** Follows one session over its own socket, as a client that never answers by itself. */
@@ -158,14 +226,15 @@ class SessionWatch {
 
 export class Hub {
 	readonly #lifetime = new AbortController();
-	readonly #clients = new Set<(frame: object) => void>();
+	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	readonly #joinedAt = new Map<number, number>();
 	/** Status each session last had, and since when. */
 	readonly #since = new Map<number, { status: HubSession["status"]; at: number }>();
 	#peers = new Map<number, MeshPeer>();
 	#timer: NodeJS.Timeout | undefined;
-	#sent = "";
+	/** JSON of each session as the phones have it. */
+	#sent = new Map<number, string>();
 
 	start(): void {
 		this.#join().catch(error => {
@@ -208,13 +277,17 @@ export class Hub {
 		});
 	}
 
-	connect(send: (frame: object) => void): HubClient {
-		this.#clients.add(send);
-		send({ t: "sessions", sessions: this.sessions() });
-		return {
-			receive: text => void this.#onRequest(text, send),
-			close: () => this.#clients.delete(send),
-		};
+	connect(send: Send): HubClient {
+		// Bring the others up to date first: from here on all phones have the same list.
+		this.#publish();
+		const client = new HubClient(this, send);
+		this.#clients.add(client);
+		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(json => JSON.parse(json)) });
+		return client;
+	}
+
+	disconnect(client: HubClient): void {
+		this.#clients.delete(client);
 	}
 
 	async #join(): Promise<void> {
@@ -272,27 +345,33 @@ export class Hub {
 		this.#watches.set(pid, watch);
 	}
 
-	/** Tell every phone, at most once per {@link CHANGE_DELAY_MS} and only when something differs. */
+	/** Tell every phone what differs, at most once per {@link CHANGE_DELAY_MS}. */
 	#changed(): void {
-		this.#timer ??= setTimeout(() => {
-			this.#timer = undefined;
-			const frame = { t: "sessions", sessions: this.sessions() };
-			const text = JSON.stringify(frame);
-			if (text === this.#sent) return;
-			this.#sent = text;
-			for (const send of this.#clients) send(frame);
-		}, CHANGE_DELAY_MS);
+		this.#timer ??= setTimeout(() => this.#publish(), CHANGE_DELAY_MS);
 	}
 
-	async #onRequest(text: string, send: (frame: object) => void): Promise<void> {
-		let id: unknown;
+	#publish(): void {
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		const sessions = new Map(this.sessions().map(session => [session.pid, JSON.stringify(session)]));
+		const changed = [...sessions].filter(([pid, json]) => this.#sent.get(pid) !== json);
+		const gone = [...this.#sent.keys()].filter(pid => !sessions.has(pid));
+		this.#sent = sessions;
+		if (changed.length === 0 && gone.length === 0) return;
+		const frame = {
+			t: "sessions",
+			...(changed.length > 0 ? { changed: changed.map(([, json]) => JSON.parse(json)) } : {}),
+			...(gone.length > 0 ? { gone } : {}),
+		};
+		for (const client of this.#clients) client.send(frame);
+	}
+
+	async answer(request: Record<string, unknown>, client: HubClient): Promise<void> {
+		const { id } = request;
 		try {
-			const request: unknown = JSON.parse(text);
-			if (!isRecord(request)) throw new Error("Bad request");
-			id = request.id;
-			send({ t: "result", id, data: await this.#run(request) });
+			client.send({ t: "result", id, data: await this.#run(request) });
 		} catch (error) {
-			send({ t: "result", id, error: toError(error).message });
+			client.send({ t: "result", id, error: toError(error).message });
 		}
 	}
 

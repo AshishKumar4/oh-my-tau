@@ -8,7 +8,8 @@
 - A terminal session serves the RPC protocol on a private local socket (`~/.omp/run/sessions/<pid>.sock`), so another client of the same user can follow and control it beside the terminal: prompts, questions, stop, model, subagents and session switches
 - RPC `get_status` answers like `get_state` without the system prompt and tool schemas, which were over 90% of it
 - Swift types for the RPC protocol (`sdk/swift/omp-rpc`)
-- RPC `get_history_page` reads a session from its newest entries back, also while a reply runs
+- RPC `get_history_page` reads a session from its newest entries back, also while a reply runs, and `get_entry` reads one whole entry
+- RPC `follow` keeps a client of a live terminal session current over a slow link: compact entries once, then only what changes, and after a lost connection only what is new ([docs](../../docs/rpc.md#following-a-session))
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls
 
 ### Fixed

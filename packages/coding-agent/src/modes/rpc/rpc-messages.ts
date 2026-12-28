@@ -149,6 +149,10 @@ const HISTORY_ENTRY_TYPES: Record<SessionEntry["type"], boolean> = {
 	credential_pin: false,
 };
 
+export function isHistoryEntry(entry: SessionEntry): boolean {
+	return HISTORY_ENTRY_TYPES[entry.type] && (entry.type !== "custom_message" || entry.display);
+}
+
 const DEFAULT_RPC_HISTORY_PAGE_LIMIT = 50;
 
 export interface RpcHistoryPage {
@@ -157,15 +161,17 @@ export interface RpcHistoryPage {
 	leafId: string | null;
 	/** Whether older entries precede `entries[0]`. */
 	hasMore: boolean;
+	/** The walk met `after`: the page is everything newer than it. */
+	metAfter?: boolean;
 }
 
 /**
- * The newest visible entries of the current branch, or those just before entry `before`. Entry ids never change, so
+ * The newest visible entries of the current branch, down to entry `after`, or those just before entry `before`. Entry ids never change, so
  * pages stay valid while a reply runs, and the walk from the leaf costs the page, not the session.
  */
 export function pageRpcHistory(
 	sessionManager: Pick<SessionManager, "getEntry" | "getLeafId">,
-	options: { before?: string; limit?: number } = {},
+	options: { before?: string; after?: string; limit?: number } = {},
 ): RpcHistoryPage {
 	const limit = options.limit ?? DEFAULT_RPC_HISTORY_PAGE_LIMIT;
 	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RPC_MESSAGE_PAGE_LIMIT)
@@ -177,10 +183,11 @@ export function pageRpcHistory(
 	const entries: SessionEntry[] = [];
 	let pageBytes = 0;
 	for (let id = before ? before.parentId : leafId; id !== null;) {
+		if (id === options.after) return { entries: entries.reverse(), leafId, hasMore: false, metAfter: true };
 		const entry = sessionManager.getEntry(id);
 		if (!entry) break;
 		id = entry.parentId;
-		if (!HISTORY_ENTRY_TYPES[entry.type] || (entry.type === "custom_message" && !entry.display)) continue;
+		if (!isHistoryEntry(entry)) continue;
 		const entryBytes = Buffer.byteLength(JSON.stringify(entry));
 		if (entries.length === limit || (entries.length > 0 && pageBytes + entryBytes > MAX_RPC_MESSAGE_PAGE_BYTES))
 			return { entries: entries.reverse(), leafId, hasMore: true };

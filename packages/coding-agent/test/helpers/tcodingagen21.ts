@@ -81,7 +81,7 @@ export function hostContext(
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
-			onEntryAppended: undefined,
+			onEntryAppended: () => () => {},
 		},
 		session: {
 			isStreaming: false,

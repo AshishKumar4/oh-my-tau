@@ -591,7 +591,7 @@ describe("SessionManager atomic entry batches", () => {
 	it("reparents and durably preserves a concurrent append when the staged batch rolls back", async () => {
 		const { storage, manager, ids, sessionFile } = await batchManager("root");
 		const notifiedIds: string[] = [];
-		manager.onEntryAppended = entry => notifiedIds.push(entry.id);
+		manager.onEntryAppended(entry => notifiedIds.push(entry.id));
 		const failure = storage.failNextGated(new Error("batch publish failed"));
 		let stagedId = "";
 		const commit = manager.appendEntriesAtomically(() => {

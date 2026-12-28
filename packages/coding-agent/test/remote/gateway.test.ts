@@ -108,7 +108,7 @@ describe.skipIf(process.platform === "win32")("remote gateway", () => {
 		const connection = new Connection(port);
 		const nonce = await connection.nonce();
 		const sig = await phone.sign(identity.fingerprint, signedNonce ?? nonce);
-		connection.send({ t: "auth", device, sig, open: "hub" });
+		connection.send({ t: "auth", device, sig });
 		return connection;
 	}
 
@@ -144,8 +144,11 @@ describe.skipIf(process.platform === "win32")("remote gateway", () => {
 		// The phone's own signature of this connection opens the hub; nothing else does.
 		const id = String(device);
 		const hub = await connect(phone, id);
+		// Sent ahead of the answer to its proof, as a phone does to save a round trip.
+		hub.send({ id: 1, op: "nothing" });
 		expect((await hub.next()).t).toBe("ready");
 		expect(await hub.next()).toEqual({ t: "sessions", sessions: [] });
+		expect(await hub.next()).toMatchObject({ t: "result", id: 1, error: expect.any(String) });
 		await expectRefused(await connect(stranger, id));
 		await expectRefused(await connect(phone, id, nonce));
 

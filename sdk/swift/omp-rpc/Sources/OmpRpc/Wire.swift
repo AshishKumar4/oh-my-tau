@@ -3374,6 +3374,341 @@ extension Wire {
 }
 
 extension Wire {
+	public struct FollowModel: Codable, Hashable, Sendable {
+		public var provider: String
+		public var id: String
+		public var name: String
+
+		public init(provider: String, id: String, name: String) {
+			self.provider = provider
+			self.id = id
+			self.name = name
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.provider = try object.decode(String.self, forKey: "provider")
+			self.id = try object.decode(String.self, forKey: "id")
+			self.name = try object.decode(String.self, forKey: "name")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(provider, forKey: "provider")
+			try object.encode(id, forKey: "id")
+			try object.encode(name, forKey: "name")
+		}
+	}
+}
+
+extension Wire {
+	public struct FollowGoal: Codable, Hashable, Sendable {
+		public var objective: String
+		public var status: Wire.GoalStatus
+
+		public init(objective: String, status: Wire.GoalStatus) {
+			self.objective = objective
+			self.status = status
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.objective = try object.decode(String.self, forKey: "objective")
+			self.status = try object.decode(Wire.GoalStatus.self, forKey: "status")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(objective, forKey: "objective")
+			try object.encode(status, forKey: "status")
+		}
+	}
+}
+
+extension Wire {
+	/// What a phone shows of a session around its transcript; a field without a value is absent.
+	public struct FollowStatus: Codable, Hashable, Sendable {
+		public var sessionId: String?
+		public var title: String?
+		public var model: Wire.FollowModel?
+		public var thinkingLevel: Wire.ConfiguredThinkingLevel?
+		public var thinkingLevels: [Wire.ConfiguredThinkingLevel]?
+		public var fastMode: Bool?
+		public var working: Bool?
+		public var compacting: Bool?
+		public var contextWindow: Double?
+		/// Rounded, so that it changes seldom.
+		public var contextPercent: Int?
+		public var steering: [String]?
+		public var followUp: [String]?
+		public var todos: [Wire.TodoPhase]?
+		public var goal: Wire.FollowGoal?
+		public var usageLimit: Wire.UsageLimitState?
+
+		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, usageLimit: Wire.UsageLimitState? = nil) {
+			self.sessionId = sessionId
+			self.title = title
+			self.model = model
+			self.thinkingLevel = thinkingLevel
+			self.thinkingLevels = thinkingLevels
+			self.fastMode = fastMode
+			self.working = working
+			self.compacting = compacting
+			self.contextWindow = contextWindow
+			self.contextPercent = contextPercent
+			self.steering = steering
+			self.followUp = followUp
+			self.todos = todos
+			self.goal = goal
+			self.usageLimit = usageLimit
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.sessionId = try object.decodeIfPresent(String.self, forKey: "sessionId")
+			self.title = try object.decodeIfPresent(String.self, forKey: "title")
+			self.model = try object.decodeIfPresent(Wire.FollowModel.self, forKey: "model")
+			self.thinkingLevel = try object.decodeIfPresent(Wire.ConfiguredThinkingLevel.self, forKey: "thinkingLevel")
+			self.thinkingLevels = try object.decodeIfPresent([Wire.ConfiguredThinkingLevel].self, forKey: "thinkingLevels")
+			self.fastMode = try object.decodeIfPresent(Bool.self, forKey: "fastMode")
+			self.working = try object.decodeIfPresent(Bool.self, forKey: "working")
+			self.compacting = try object.decodeIfPresent(Bool.self, forKey: "compacting")
+			self.contextWindow = try object.decodeIfPresent(Double.self, forKey: "contextWindow")
+			self.contextPercent = try object.decodeIfPresent(Int.self, forKey: "contextPercent")
+			self.steering = try object.decodeIfPresent([String].self, forKey: "steering")
+			self.followUp = try object.decodeIfPresent([String].self, forKey: "followUp")
+			self.todos = try object.decodeIfPresent([Wire.TodoPhase].self, forKey: "todos")
+			self.goal = try object.decodeIfPresent(Wire.FollowGoal.self, forKey: "goal")
+			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encodeIfPresent(sessionId, forKey: "sessionId")
+			try object.encodeIfPresent(title, forKey: "title")
+			try object.encodeIfPresent(model, forKey: "model")
+			try object.encodeIfPresent(thinkingLevel, forKey: "thinkingLevel")
+			try object.encodeIfPresent(thinkingLevels, forKey: "thinkingLevels")
+			try object.encodeIfPresent(fastMode, forKey: "fastMode")
+			try object.encodeIfPresent(working, forKey: "working")
+			try object.encodeIfPresent(compacting, forKey: "compacting")
+			try object.encodeIfPresent(contextWindow, forKey: "contextWindow")
+			try object.encodeIfPresent(contextPercent, forKey: "contextPercent")
+			try object.encodeIfPresent(steering, forKey: "steering")
+			try object.encodeIfPresent(followUp, forKey: "followUp")
+			try object.encodeIfPresent(todos, forKey: "todos")
+			try object.encodeIfPresent(goal, forKey: "goal")
+			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
+		}
+	}
+}
+
+extension Wire {
+	/// Where a followed session stands: all a client needs to draw it.
+	public struct FollowSnapshot: Codable, Hashable, Sendable {
+		/// Compact entries, oldest first: those after `after`, or the newest ones.
+		public var entries: [[String: JSONValue]]
+		/// The client's own entries are not part of this conversation: replace them.
+		public var reset: Bool
+		/// Older entries precede the first one.
+		public var hasMore: Bool
+		public var status: Wire.FollowStatus
+		/// The reply being written.
+		public var live: String?
+
+		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, live: String? = nil) {
+			self.entries = entries
+			self.reset = reset
+			self.hasMore = hasMore
+			self.status = status
+			self.live = live
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.entries = try object.decode([[String: JSONValue]].self, forKey: "entries")
+			self.reset = try object.decode(Bool.self, forKey: "reset")
+			self.hasMore = try object.decode(Bool.self, forKey: "hasMore")
+			self.status = try object.decode(Wire.FollowStatus.self, forKey: "status")
+			self.live = try object.decodeIfPresent(String.self, forKey: "live")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(entries, forKey: "entries")
+			try object.encode(reset, forKey: "reset")
+			try object.encode(hasMore, forKey: "hasMore")
+			try object.encode(status, forKey: "status")
+			try object.encodeIfPresent(live, forKey: "live")
+		}
+	}
+}
+
+extension Wire {
+	/// Another conversation is on screen now, or this one was rewound.
+	public struct SnapshotFrame: Codable, Hashable, Sendable {
+		public var snapshot: Wire.FollowSnapshot
+
+		public init(snapshot: Wire.FollowSnapshot) {
+			self.snapshot = snapshot
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.snapshot = try object.decode(Wire.FollowSnapshot.self, forKey: "snapshot")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode("snapshot", forKey: "type")
+			try object.encode(snapshot, forKey: "snapshot")
+		}
+	}
+}
+
+extension Wire {
+	/// A saved entry, compact. An assistant message replaces the live text.
+	public struct EntryFrame: Codable, Hashable, Sendable {
+		public var entry: [String: JSONValue]
+
+		public init(entry: [String: JSONValue]) {
+			self.entry = entry
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.entry = try object.decode([String: JSONValue].self, forKey: "entry")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode("entry", forKey: "type")
+			try object.encode(entry, forKey: "entry")
+		}
+	}
+}
+
+extension Wire {
+	/// What changed in the status.
+	public struct StatusFrame: Codable, Hashable, Sendable {
+		/// Fields of `FollowStatus`; null for one that is gone.
+		public var status: [String: JSONValue]
+
+		public init(status: [String: JSONValue]) {
+			self.status = status
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.status = try object.decode([String: JSONValue].self, forKey: "status")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode("status", forKey: "type")
+			try object.encode(status, forKey: "status")
+		}
+	}
+}
+
+extension Wire {
+	public struct LivePhase: RawRepresentable, Codable, Hashable, Sendable {
+		public var rawValue: String
+		public init(rawValue: String) { self.rawValue = rawValue }
+		public static let connecting = Self(rawValue: "connecting")
+		public static let listening = Self(rawValue: "listening")
+		public static let working = Self(rawValue: "working")
+		public static let speaking = Self(rawValue: "speaking")
+		public static let muted = Self(rawValue: "muted")
+		public static let error = Self(rawValue: "error")
+	}
+}
+
+extension Wire {
+	/// The reply being written: text to append, or what it does now (`start` clears the text).
+	public struct LiveFrame: Codable, Hashable, Sendable {
+		public var text: String?
+		public var phase: Wire.LivePhase?
+		public var tool: String?
+
+		public init(text: String? = nil, phase: Wire.LivePhase? = nil, tool: String? = nil) {
+			self.text = text
+			self.phase = phase
+			self.tool = tool
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.text = try object.decodeIfPresent(String.self, forKey: "text")
+			self.phase = try object.decodeIfPresent(Wire.LivePhase.self, forKey: "phase")
+			self.tool = try object.decodeIfPresent(String.self, forKey: "tool")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode("live", forKey: "type")
+			try object.encodeIfPresent(text, forKey: "text")
+			try object.encodeIfPresent(phase, forKey: "phase")
+			try object.encodeIfPresent(tool, forKey: "tool")
+		}
+	}
+}
+
+extension Wire {
+	/// A running tool call: the end of its output so far, or its end.
+	public struct ToolFrame: Codable, Hashable, Sendable {
+		public var toolCallId: String
+		public var output: String?
+		public var done: Bool?
+		public var isError: Bool?
+
+		public init(toolCallId: String, output: String? = nil, done: Bool? = nil, isError: Bool? = nil) {
+			self.toolCallId = toolCallId
+			self.output = output
+			self.done = done
+			self.isError = isError
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.toolCallId = try object.decode(String.self, forKey: "toolCallId")
+			self.output = try object.decodeIfPresent(String.self, forKey: "output")
+			self.done = try object.decodeIfPresent(Bool.self, forKey: "done")
+			self.isError = try object.decodeIfPresent(Bool.self, forKey: "isError")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode("tool", forKey: "type")
+			try object.encode(toolCallId, forKey: "toolCallId")
+			try object.encodeIfPresent(output, forKey: "output")
+			try object.encodeIfPresent(done, forKey: "done")
+			try object.encodeIfPresent(isError, forKey: "isError")
+		}
+	}
+}
+
+extension Wire {
+	public struct EntryResult: Codable, Hashable, Sendable {
+		public var entry: [String: JSONValue]
+
+		public init(entry: [String: JSONValue]) {
+			self.entry = entry
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.entry = try object.decode([String: JSONValue].self, forKey: "entry")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(entry, forKey: "entry")
+		}
+	}
+}
+
+extension Wire {
 	public struct HistoryPage: Codable, Hashable, Sendable {
 		public var entries: [[String: JSONValue]]
 		public var leafId: String?
@@ -5377,19 +5712,6 @@ extension Wire {
 }
 
 extension Wire {
-	public struct LivePhase: RawRepresentable, Codable, Hashable, Sendable {
-		public var rawValue: String
-		public init(rawValue: String) { self.rawValue = rawValue }
-		public static let connecting = Self(rawValue: "connecting")
-		public static let listening = Self(rawValue: "listening")
-		public static let working = Self(rawValue: "working")
-		public static let speaking = Self(rawValue: "speaking")
-		public static let muted = Self(rawValue: "muted")
-		public static let error = Self(rawValue: "error")
-	}
-}
-
-extension Wire {
 	public struct LiveRole: RawRepresentable, Codable, Hashable, Sendable {
 		public var rawValue: String
 		public init(rawValue: String) { self.rawValue = rawValue }
@@ -7207,6 +7529,11 @@ extension Wire {
 		case commandOutput(Wire.CommandOutputEvent)
 		case sessionInfoUpdate(Wire.SessionInfoUpdateEvent)
 		case configUpdate(Wire.ConfigUpdateEvent)
+		case snapshot(Wire.SnapshotFrame)
+		case entry(Wire.EntryFrame)
+		case status(Wire.StatusFrame)
+		case live(Wire.LiveFrame)
+		case tool(Wire.ToolFrame)
 		case rpcFrameError(Wire.RpcFrameErrorEvent)
 		case rpcAgentEvent(Wire.RpcAgentEvent)
 		/// From a newer omp; the raw JSON is kept.
@@ -7235,6 +7562,11 @@ extension Wire {
 			case "command_output": self = .commandOutput(try Wire.CommandOutputEvent(from: decoder))
 			case "session_info_update": self = .sessionInfoUpdate(try Wire.SessionInfoUpdateEvent(from: decoder))
 			case "config_update": self = .configUpdate(try Wire.ConfigUpdateEvent(from: decoder))
+			case "snapshot": self = .snapshot(try Wire.SnapshotFrame(from: decoder))
+			case "entry": self = .entry(try Wire.EntryFrame(from: decoder))
+			case "status": self = .status(try Wire.StatusFrame(from: decoder))
+			case "live": self = .live(try Wire.LiveFrame(from: decoder))
+			case "tool": self = .tool(try Wire.ToolFrame(from: decoder))
 			case "rpc_frame_error": self = .rpcFrameError(try Wire.RpcFrameErrorEvent(from: decoder))
 			case "agent_start", "agent_end", "turn_start", "turn_end", "message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_stream_update", "tool_execution_end", "auto_compaction_start", "auto_compaction_end", "manual_compaction_start", "manual_compaction_end", "auto_retry_start", "auto_retry_end", "cache_warming_start", "cache_warming_end", "retry_fallback_applied", "retry_fallback_succeeded", "model_changed", "config_warnings_changed", "advisor_cost_changed", "advisor_yielded", "ttsr_triggered", "todo_reminder", "todo_auto_clear", "irc_message", "notice", "thinking_level_changed", "goal_updated", "queue_update": self = .rpcAgentEvent(try Wire.RpcAgentEvent(from: decoder))
 			default: self = .unknown(try JSONValue(from: decoder))
@@ -7264,6 +7596,11 @@ extension Wire {
 			case .commandOutput(let value): try value.encode(to: encoder)
 			case .sessionInfoUpdate(let value): try value.encode(to: encoder)
 			case .configUpdate(let value): try value.encode(to: encoder)
+			case .snapshot(let value): try value.encode(to: encoder)
+			case .entry(let value): try value.encode(to: encoder)
+			case .status(let value): try value.encode(to: encoder)
+			case .live(let value): try value.encode(to: encoder)
+			case .tool(let value): try value.encode(to: encoder)
 			case .rpcFrameError(let value): try value.encode(to: encoder)
 			case .rpcAgentEvent(let value): try value.encode(to: encoder)
 			case .unknown(let value): try value.encode(to: encoder)
@@ -8396,16 +8733,57 @@ extension Wire {
 			public static let name = "get_history_page"
 			public var before: String?
 			public var limit: Int?
+			/// Entries as a phone draws them; `get_entry` has the whole one.
+			public var compact: Bool?
 
-			public init(before: String? = nil, limit: Int? = nil) {
+			public init(before: String? = nil, limit: Int? = nil, compact: Bool? = nil) {
 				self.before = before
 				self.limit = limit
+				self.compact = compact
 			}
 
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
 				try object.encodeIfPresent(before, forKey: "before")
+				try object.encodeIfPresent(limit, forKey: "limit")
+				try object.encodeIfPresent(compact, forKey: "compact")
+			}
+		}
+
+		/// One whole entry.
+		public struct GetEntry: WireCommand {
+			public typealias Response = Wire.EntryResult
+			public static let name = "get_entry"
+			public var entryId: String
+
+			public init(entryId: String) {
+				self.entryId = entryId
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(entryId, forKey: "entryId")
+			}
+		}
+
+		/// Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.
+		public struct Follow: WireCommand {
+			public typealias Response = Wire.FollowSnapshot
+			public static let name = "follow"
+			public var after: String?
+			public var limit: Int?
+
+			public init(after: String? = nil, limit: Int? = nil) {
+				self.after = after
+				self.limit = limit
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encodeIfPresent(after, forKey: "after")
 				try object.encodeIfPresent(limit, forKey: "limit")
 			}
 		}

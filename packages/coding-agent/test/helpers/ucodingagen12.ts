@@ -61,7 +61,14 @@ export function hostFixture(snapshot: Snapshot = emptySnapshot()) {
 	const emit = (event: AgentSessionEvent) => {
 		for (const listener of listeners.slice()) listener(event);
 	};
-	const append = (entry: SessionEntry) => ctx.sessionManager.onEntryAppended?.(entry);
+	const entryListeners: ((entry: SessionEntry) => void)[] = [];
+	ctx.sessionManager.onEntryAppended = listener => {
+		entryListeners.push(listener);
+		return () => {};
+	};
+	const append = (entry: SessionEntry) => {
+		for (const listener of entryListeners) listener(entry);
+	};
 	return { ctx, seen, emit, append };
 }
 

@@ -37,6 +37,10 @@ From the phone you can also:
 
 A paired phone can do what a terminal on this PC can do. With the default approval mode, a prompt from the phone runs tools without asking.
 
+## What goes over the network
+
+A phone has one connection for the session list and every session it opens. Each session is sent with [`follow`](./rpc.md#following-a-session): compact entries once, then only what changes. An idle session sends nothing. The connection is compressed as one stream.
+
 ## Sessions on this PC
 
 Each interactive session serves the [RPC protocol](./rpc.md) on `~/.omp/run/sessions/<pid>.sock`, which only the same user can open. The service carries a phone's connection to that socket. Prompts, session changes and dialogs go through the terminal's own code, so the terminal stays usable, and the first answer to a question closes it everywhere.

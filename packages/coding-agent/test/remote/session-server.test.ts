@@ -178,4 +178,55 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		await session.dispose();
 		expect(await fs.exists(sessionEndpoint(process.pid))).toBe(false);
 	}, 20_000);
+
+	it("follows a session in compact form: one answer to open it, then only what changes", async () => {
+		const { sessionManager } = session;
+		const details = { diff: "-old\n+new\n+more", files: "x".repeat(50_000) };
+		sessionManager.appendMessage({ role: "user", content: "Make the edit", timestamp: 1 });
+		const edit = sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "edit",
+			content: [{ type: "text", text: "y".repeat(10_000) }],
+			details,
+			isError: false,
+			timestamp: 2,
+		});
+		const entriesOf = (frame: Frame) => (frame.data as { entries: Frame[] }).entries;
+		const isFrame = (type: string) => (frame: Frame) => frame.type === type;
+
+		const client = new Client();
+		const opened = await client.call({ type: "follow" });
+		expect(opened).toMatchObject({ data: { reset: true, hasMore: false, status: { working: false } } });
+		expect(entriesOf(opened).at(-1)).toMatchObject({
+			id: edit,
+			message: { content: [{ text: "y".repeat(400), elided: 9_600 }], details: { added: 2, removed: 1 } },
+		});
+		expect(JSON.stringify(opened).length).toBeLessThan(3_000);
+		expect(await client.call({ type: "get_entry", entryId: edit })).toMatchObject({
+			data: { entry: { message: { details } } },
+		});
+
+		// The preview of the reply is the message that is then saved.
+		await client.call({ type: "prompt", message: "Go on" });
+		await client.next(frame => frame.type === "live" && frame.phase === "end");
+		const live = client.frames.flatMap(frame => (frame.type === "live" && frame.text ? [frame.text] : [])).join("");
+		expect(live).toBe("First answer");
+		const saved = client.frames.filter(isFrame("entry")).map(frame => frame.entry as Frame);
+		expect(saved.map(entry => (entry.message as Frame).role)).toEqual(["user", "assistant"]);
+		expect(JSON.stringify(saved[1])).toContain(live);
+		expect(client.frames.some(isFrame("message_update"))).toBe(false);
+		client.close();
+
+		// Back after a lost connection: only what it missed.
+		const back = new Client();
+		const missed = await back.call({ type: "follow", after: saved[0]!.id as string });
+		expect(missed).toMatchObject({ data: { reset: false } });
+		expect(entriesOf(missed).map(entry => entry.id)).toEqual([saved[1]!.id]);
+
+		// Another conversation in the terminal arrives unasked.
+		await mode.handleNewCommand();
+		expect(await back.next(isFrame("snapshot"))).toMatchObject({ snapshot: { reset: true, entries: [] } });
+		back.close();
+	}, 20_000);
 });

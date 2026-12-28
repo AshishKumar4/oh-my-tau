@@ -323,6 +323,7 @@ export class CollabHost implements GuestDialogHost {
 	#agentsDebounce: Timer | null = null;
 	#busUnsubscribers: (() => void)[] = [];
 	#registryUnsubscribe?: () => void;
+	#entryUnsubscribe: (() => void) | undefined;
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -633,7 +634,7 @@ export class CollabHost implements GuestDialogHost {
 			}
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
-		this.#ctx.sessionManager.onEntryAppended = entry => {
+		this.#entryUnsubscribe = this.#ctx.sessionManager.onEntryAppended(entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(
 					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
@@ -651,7 +652,7 @@ export class CollabHost implements GuestDialogHost {
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
 			this.#scheduleStateBroadcast();
-		};
+		});
 		this.#updateStatusSegment();
 
 		// Publish to the local host registry only after the relay connection
@@ -738,7 +739,8 @@ export class CollabHost implements GuestDialogHost {
 				.close()
 				.catch(err => logger.warn("Collab host registry withdrawal failed", { error: String(err) }));
 		}
-		this.#ctx.sessionManager.onEntryAppended = undefined;
+		this.#entryUnsubscribe?.();
+		this.#entryUnsubscribe = undefined;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 		for (const unsubscribe of this.#busUnsubscribers) unsubscribe();

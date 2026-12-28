@@ -152,8 +152,25 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_history_page",
 		doc: "The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.",
-		params: { "before?": "string", "limit?": "number.integer" },
+		params: {
+			"before?": "string",
+			"limit?": "number.integer",
+			"compact?": doc("boolean", "Entries as a phone draws them; `get_entry` has the whole one."),
+		},
 		result: "HistoryPage",
+	},
+	{
+		name: "get_entry",
+		doc: "One whole entry.",
+		params: { entryId: "string" },
+		result: "EntryResult",
+		unwrap: "entry",
+	},
+	{
+		name: "follow",
+		doc: "Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.",
+		params: { "after?": "string", "limit?": "number.integer" },
+		result: "FollowSnapshot",
 	},
 	{ name: "get_tree", doc: "Read the raw session tree.", result: "SessionTree" },
 	{

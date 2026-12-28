@@ -159,11 +159,11 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			}),
 		});
 		const persisted: string[] = [];
-		sessionManager.onEntryAppended = entry => {
+		sessionManager.onEntryAppended(entry => {
 			if (entry.type === "custom_message" && entry.customType === ADVISOR_TYPE) {
 				persisted.push(typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content));
 			}
-		};
+		});
 		return { session, sessionManager, mock, advisorMock, persisted };
 	}
 

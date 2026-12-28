@@ -161,7 +161,9 @@ Important edge behavior from runtime:
 - `{ id?, type: "set_form_dialog", format: "html" | "fields" }`
 - `{ id?, type: "get_available_commands" }`
 - `{ id?, type: "get_entries", since?: string }`
-- `{ id?, type: "get_history_page", before?: string, limit?: number }` → `data: { entries, leafId, hasMore }`: the newest entries of the current branch that a reader sees (messages, compactions, model changes; no bookkeeping), oldest first. Pass the first entry's `id` as `before` for the page above it. It works while a reply runs, and its cost does not grow with the session. `limit` is 1 to 256 (default 50), and a page stops early at 768 KiB
+- `{ id?, type: "get_history_page", before?: string, limit?: number, compact?: boolean }` → `data: { entries, leafId, hasMore }`: the newest entries of the current branch that a reader sees (messages, compactions, model changes; no bookkeeping), oldest first. Pass the first entry's `id` as `before` for the page above it. It works while a reply runs, and its cost does not grow with the session. `limit` is 1 to 256 (default 50), and a page stops early at 768 KiB. `compact` returns entries as `follow` sends them
+- `{ id?, type: "get_entry", entryId: string }` → `data: { entry }`: one whole entry, for what a compact one leaves out
+- `{ id?, type: "follow", after?: string, limit?: number }` → where the session stands, then only what changes. A session's own socket only; see [Following a session](#following-a-session)
 - `{ id?, type: "get_tree" }`
 - `{ id?, type: "set_todos", phases: TodoPhase[] }`
 - `{ id?, type: "set_host_tools", tools: RpcHostToolDefinition[] }`
@@ -1123,6 +1125,32 @@ Lifecycle stays OMP: `agent_end` carries `isTerminal`, `yielded`, and optional
 These, `agentInvoked`, `open_session`, `set_event_filter`, `messageId`, `ready`,
 negotiation, chunking, host tools, and subagents are OMP extensions a
 Pi-family adapter must dialect around.
+
+### Following a session
+
+`follow` keeps a client on a slow link current. It works on the socket of a live terminal session (see [Remote access](./remote.md)) and replaces the session events of that connection. Its response, and each later `snapshot` frame, holds all a client needs to draw the session:
+
+```json
+{
+  "entries": [],
+  "reset": true,
+  "hasMore": true,
+  "status": { "title": "Fix the parser", "working": true, "contextPercent": 41 },
+  "live": "The text of the running reply so far"
+}
+```
+
+After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 30). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
+
+| Frame | Meaning |
+| --- | --- |
+| `{ type: "entry", entry }` | A saved entry. An assistant message replaces the live text |
+| `{ type: "status", status }` | The status fields that changed; `null` for one that is gone |
+| `{ type: "live", phase?, text?, tool? }` | The running reply: text to append, or a new phase (`start`, `thinking`, `text`, `tool`, `end`). `start` clears the text, and can come twice in one reply |
+| `{ type: "tool", toolCallId, output?, done?, isError? }` | The end of a running tool's output so far, or its end |
+| `{ type: "snapshot", snapshot }` | Another conversation, or a rewound one, is on screen now |
+
+Entries are compact. They keep the text, the tool calls with short arguments, the first 400 characters of tool output and the first 2,000 of an edit's `diff`. Thinking and images are named but empty, and signatures, provider payloads and other tool details are left out. `elided` counts the characters missing from a block. `get_entry` returns the whole entry.
 
 ### Subagent subscriptions
 
