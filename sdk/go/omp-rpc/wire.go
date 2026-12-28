@@ -3591,10 +3591,8 @@ type FollowSnapshot struct {
 	Status  FollowStatus `json:"status"`
 	// What to name as `after` when that is not the last entry.
 	Leaf *string `json:"leaf,omitempty"`
-	// The reply being written.
-	Live *string `json:"live,omitempty"`
-	// What the model thinks for it.
-	Thinking *string `json:"thinking,omitempty"`
+	// The reply being written: the frames that told of it so far, or of its end.
+	Reply []LiveFrame `json:"reply,omitempty"`
 }
 
 func (v *FollowSnapshot) UnmarshalJSON(data []byte) error {
@@ -3609,8 +3607,7 @@ func (v *FollowSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("hasMore", &out.HasMore)
 	d.required("status", &out.Status)
 	d.optional("leaf", &out.Leaf)
-	d.optional("live", &out.Live)
-	d.optional("thinking", &out.Thinking)
+	d.optional("reply", &out.Reply)
 	if d.err != nil {
 		return d.err
 	}
@@ -3720,7 +3717,7 @@ func (v *ReplyPhase) UnmarshalJSON(data []byte) error {
 	return unknownValue("ReplyPhase", s)
 }
 
-// The reply being written: text or thinking to append, or what it does now (`start` clears both).
+// The reply being written: what it does now (`start` clears it), or text or thinking to append to that.
 type LiveFrame struct {
 	Text     *string     `json:"text,omitempty"`
 	Thinking *string     `json:"thinking,omitempty"`

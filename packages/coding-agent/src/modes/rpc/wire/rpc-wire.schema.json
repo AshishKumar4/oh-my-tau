@@ -3856,13 +3856,12 @@
 					"type": "string",
 					"description": "What to name as `after` when that is not the last entry."
 				},
-				"live": {
-					"type": "string",
-					"description": "The reply being written."
-				},
-				"thinking": {
-					"type": "string",
-					"description": "What the model thinks for it."
+				"reply": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/LiveFrame"
+					},
+					"description": "The reply being written: the frames that told of it so far, or of its end."
 				}
 			},
 			"required": [
@@ -3970,7 +3969,7 @@
 			"required": [
 				"type"
 			],
-			"description": "The reply being written: text or thinking to append, or what it does now (`start` clears both)."
+			"description": "The reply being written: what it does now (`start` clears it), or text or thinking to append to that."
 		},
 		"ToolFrame": {
 			"type": "object",

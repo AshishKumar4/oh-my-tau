@@ -1136,11 +1136,13 @@ Pi-family adapter must dialect around.
   "reset": true,
   "hasMore": true,
   "status": { "title": "Fix the parser", "working": true, "contextPercent": 41 },
-  "live": "The text of the running reply so far"
+  "reply": [{ "type": "live", "phase": "thinking", "thinking": "The test fails because" }]
 }
 ```
 
 `omp remote` adds `leaf`, the last line of the transcript that the client has. Pass that as `after` instead when it is there: not every line is an entry.
+
+`reply` is there while a reply is being written: the `live` frames that told of it so far. A long one has only its last 40 blocks.
 
 After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 16). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
 
@@ -1148,7 +1150,7 @@ After a lost connection, pass the `id` of the last entry the client has as `afte
 | --- | --- |
 | `{ type: "entry", entry }` | A saved entry. An assistant message replaces the live text |
 | `{ type: "status", status }` | The status fields that changed; `null` for one that is gone |
-| `{ type: "live", phase?, text?, thinking?, tool?, intent?, code?, lines? }` | The running reply: `text` or `thinking` to append, or a new phase (`start`, `thinking`, `text`, `tool`, `end`). `start` clears both, and can come twice in one reply. While a tool call is written, `intent` says what it is for, and `code` is the last 420 characters of its `lines` lines; each frame replaces the one before |
+| `{ type: "live", phase?, text?, thinking?, tool?, intent?, code?, lines? }` | The running reply: `text` or `thinking` to append, or a new phase (`start`, `thinking`, `text`, `tool`, `end`). The parts come in the order the model writes them. `start` clears the reply, and can come twice in one. While a tool call is written, `intent` says what it is for, and `code` is the last 420 characters of its `lines` lines; each frame replaces the one before |
 | `{ type: "notice", level, message }` | Something to know that no entry keeps |
 | `{ type: "tool", toolCallId, output?, done?, isError? }` | The end of a running tool's output so far, or its end |
 | `{ type: "snapshot", snapshot }` | Another conversation, or a rewound one, is on screen now |

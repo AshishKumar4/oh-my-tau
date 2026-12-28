@@ -1068,10 +1068,8 @@ class FollowSnapshot:
     status: FollowStatus
     leaf: str | None = None
     """What to name as `after` when that is not the last entry."""
-    live: str | None = None
-    """The reply being written."""
-    thinking: str | None = None
-    """What the model thinks for it."""
+    reply: tuple[LiveFrame, ...] | None = None
+    """The reply being written: the frames that told of it so far, or of its end."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1098,7 +1096,7 @@ class StatusFrame:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LiveFrame:
-    """The reply being written: text or thinking to append, or what it does now (`start` clears both)."""
+    """The reply being written: what it does now (`start` clears it), or text or thinking to append to that."""
     type: Literal["live"] = "live"
     text: str | None = None
     thinking: str | None = None
@@ -2887,8 +2885,7 @@ def parse_follow_snapshot(value: object, path: str = "FollowSnapshot") -> Follow
         has_more=required(payload, "hasMore", decode_bool, path),
         status=required(payload, "status", parse_follow_status, path),
         leaf=optional(payload, "leaf", decode_str, path),
-        live=optional(payload, "live", decode_str, path),
-        thinking=optional(payload, "thinking", decode_str, path),
+        reply=optional(payload, "reply", array(parse_live_frame), path),
     )
 
 
@@ -4861,7 +4858,7 @@ class WireClient:
         return self._listen("status", listener)
 
     def on_live(self, listener: Callable[[LiveFrame], None]) -> Callable[[], None]:
-        """Subscribe to `live`: The reply being written: text or thinking to append, or what it does now (`start` clears both)."""
+        """Subscribe to `live`: The reply being written: what it does now (`start` clears it), or text or thinking to append to that."""
         return self._listen("live", listener)
 
     def on_tool(self, listener: Callable[[ToolFrame], None]) -> Callable[[], None]:

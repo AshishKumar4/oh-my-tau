@@ -44,7 +44,7 @@ import {
 	unblockAccount,
 	usageSummary,
 } from "./pc";
-import { OpenSession } from "./open-session";
+import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
 import { Transcript } from "./transcript";
 
@@ -149,7 +149,10 @@ export class HubClient {
 	}
 
 	#openSession(pid: number): void {
-		this.#open.get(pid)?.close();
+		// Opened again, which is no end of it: the phone hears nothing of the first one.
+		const before = this.#open.get(pid);
+		this.#open.delete(pid);
+		before?.close();
 		if (!this.#hub.peer(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
 		const session = new OpenSession(
 			pid,
@@ -190,6 +193,7 @@ class SessionWatch {
 	#thought = "";
 	#phase: string | undefined;
 	#ready = false;
+	#isClosed = false;
 	#problem: string | undefined;
 	#asks: string | undefined;
 	#model: string | undefined;
@@ -227,7 +231,7 @@ class SessionWatch {
 
 	/** Reads the transcript in place of the socket. */
 	async read(file: string): Promise<void> {
-		if (this.#transcript?.file === file) return;
+		if (this.#isClosed || this.#transcript?.file === file) return;
 		this.#transcript?.close();
 		const transcript = new Transcript(file);
 		this.#transcript = transcript;
@@ -286,15 +290,25 @@ class SessionWatch {
 	}
 
 	close(): void {
+		this.#isClosed = true;
 		this.#transcript?.close();
 		this.#socket.destroy();
 	}
 
-	#show({ entries, status, live, thinking }: RpcFollowSnapshot): void {
-		this.#status = status;
-		for (const entry of entries) this.#entry(entry);
-		if (live) this.#said = live;
-		this.#thought = thinking ?? "";
+	#show(snapshot: RpcFollowSnapshot): void {
+		this.#status = snapshot.status;
+		for (const entry of snapshot.entries) this.#entry(entry);
+		const reply = runningReply(snapshot) ?? [];
+		if (reply.some(({ text }) => text)) this.#said = "";
+		this.#thought = "";
+		for (const frame of reply) this.#live(frame);
+	}
+
+	#live({ phase, text, thinking }: { phase?: string; text?: string; thinking?: string }): void {
+		if (phase === "start") [this.#said, this.#thought, this.#tool] = ["", "", undefined];
+		if (phase) this.#phase = phase;
+		this.#thought += thinking ?? "";
+		this.#said += text ?? "";
 	}
 
 	/** An assistant's entry has what it said and the tools it starts now; a result ends its tool. */
@@ -356,14 +370,9 @@ class SessionWatch {
 				this.#output = output.trimEnd().split("\n").slice(-OUTPUT_LINES).join("\n");
 				return this.#changed(LINE_DELAY_MS);
 			}
-			case "live": {
-				const { phase, text, thinking } = frame as { phase?: string; text?: string; thinking?: string };
-				if (phase === "start") [this.#said, this.#thought, this.#tool] = ["", "", undefined];
-				if (phase) this.#phase = phase;
-				this.#thought += thinking ?? "";
-				this.#said += text ?? "";
+			case "live":
+				this.#live(frame);
 				return this.#changed(LINE_DELAY_MS);
-			}
 			case "extension_ui_request": {
 				const request = frame as RpcExtensionUIRequest;
 				if (request.method === "cancel") this.#dialogs.delete(request.targetId);

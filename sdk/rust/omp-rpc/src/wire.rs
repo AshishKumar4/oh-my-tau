@@ -3671,12 +3671,9 @@ pub struct FollowSnapshot {
 	/// What to name as `after` when that is not the last entry.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub leaf: Option<String>,
-	/// The reply being written.
+	/// The reply being written: the frames that told of it so far, or of its end.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub live: Option<String>,
-	/// What the model thinks for it.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub thinking: Option<String>,
+	pub reply: Option<Vec<LiveFrame>>,
 }
 
 /// Another conversation is on screen now, or this one was rewound.
@@ -3725,9 +3722,10 @@ impl ReplyPhase {
 	}
 }
 
-/// The reply being written: text or thinking to append, or what it does now (`start` clears both).
+/// The reply being written: what it does now (`start` clears it), or text or thinking to append to that.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveFrame {
+	pub r#type: LitLive,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub text: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5759,7 +5757,7 @@ pub enum RpcNotification {
 	Entry(EntryFrame),
 	/// What changed in the status.
 	Status(StatusFrame),
-	/// The reply being written: text or thinking to append, or what it does now (`start` clears both).
+	/// The reply being written: what it does now (`start` clears it), or text or thinking to append to that.
 	Live(LiveFrame),
 	/// A running tool call: the end of its output so far, or its end.
 	Tool(ToolFrame),
@@ -6713,6 +6711,27 @@ impl<'de> Deserialize<'de> for LitCompleted {
 			Ok(Self)
 		} else {
 			Err(D::Error::custom(format!("expected \"completed\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"live"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitLive;
+
+impl Serialize for LitLive {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("live")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitLive {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("live") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"live\", got {value}")))
 		}
 	}
 }

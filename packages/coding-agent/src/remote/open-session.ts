@@ -18,6 +18,16 @@ const FILE_RETRY_MS = 30;
 const FOLLOW = "hub-follow";
 const READ_ONLY = "This session was started with an older omp. Restart it on your PC to write to it from here.";
 
+/** The running reply of a snapshot. A session started before it came as frames has its thoughts and its text apart. */
+export function runningReply(snapshot: Partial<RpcFollowSnapshot>): RpcFollowSnapshot["reply"] {
+	const { thinking, live } = snapshot as { thinking?: string; live?: string };
+	if (!thinking && !live) return snapshot.reply;
+	return [
+		...(thinking ? [{ type: "live" as const, phase: "thinking" as const, thinking }] : []),
+		...(live ? [{ type: "live" as const, phase: "text" as const, text: live }] : []),
+	];
+}
+
 export class OpenSession {
 	readonly #peer: () => MeshPeer | undefined;
 	/** Sends a frame of the session; false while more than the network takes is waiting. */
@@ -169,12 +179,11 @@ export class OpenSession {
 				hasMore: page.hasMore,
 				leaf: page.leaf ?? undefined,
 				status: live?.status ?? this.#peerStatus(),
-				live: live?.live,
-				thinking: live?.thinking,
+				reply: live && runningReply(live),
 			});
 		}
 		this.#isFollowed = true;
-		if (!live) this.#transcript?.watch(() => this.#later(() => this.#sendAdded()));
+		if (!live && !this.#isClosed) this.#transcript?.watch(() => this.#later(() => this.#sendAdded()));
 	}
 
 	/** Asks the session for what it does now; it goes on telling. */
@@ -210,8 +219,7 @@ export class OpenSession {
 				hasMore,
 				leaf: leaf ?? undefined,
 				status,
-				live: live?.live,
-				thinking: live?.thinking,
+				reply: live && runningReply(live),
 			},
 		});
 	}

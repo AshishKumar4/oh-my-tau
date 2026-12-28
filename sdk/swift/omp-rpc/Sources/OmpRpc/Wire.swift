@@ -3641,19 +3641,16 @@ extension Wire {
 		public var status: Wire.FollowStatus
 		/// What to name as `after` when that is not the last entry.
 		public var leaf: String?
-		/// The reply being written.
-		public var live: String?
-		/// What the model thinks for it.
-		public var thinking: String?
+		/// The reply being written: the frames that told of it so far, or of its end.
+		public var reply: [Wire.LiveFrame]?
 
-		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, leaf: String? = nil, live: String? = nil, thinking: String? = nil) {
+		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, leaf: String? = nil, reply: [Wire.LiveFrame]? = nil) {
 			self.entries = entries
 			self.reset = reset
 			self.hasMore = hasMore
 			self.status = status
 			self.leaf = leaf
-			self.live = live
-			self.thinking = thinking
+			self.reply = reply
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3663,8 +3660,7 @@ extension Wire {
 			self.hasMore = try object.decode(Bool.self, forKey: "hasMore")
 			self.status = try object.decode(Wire.FollowStatus.self, forKey: "status")
 			self.leaf = try object.decodeIfPresent(String.self, forKey: "leaf")
-			self.live = try object.decodeIfPresent(String.self, forKey: "live")
-			self.thinking = try object.decodeIfPresent(String.self, forKey: "thinking")
+			self.reply = try object.decodeIfPresent([Wire.LiveFrame].self, forKey: "reply")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3674,8 +3670,7 @@ extension Wire {
 			try object.encode(hasMore, forKey: "hasMore")
 			try object.encode(status, forKey: "status")
 			try object.encodeIfPresent(leaf, forKey: "leaf")
-			try object.encodeIfPresent(live, forKey: "live")
-			try object.encodeIfPresent(thinking, forKey: "thinking")
+			try object.encodeIfPresent(reply, forKey: "reply")
 		}
 	}
 }
@@ -3760,7 +3755,7 @@ extension Wire {
 }
 
 extension Wire {
-	/// The reply being written: text or thinking to append, or what it does now (`start` clears both).
+	/// The reply being written: what it does now (`start` clears it), or text or thinking to append to that.
 	public struct LiveFrame: Codable, Hashable, Sendable {
 		public var text: String?
 		public var thinking: String?

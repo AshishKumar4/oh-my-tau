@@ -272,10 +272,8 @@ export interface RpcFollowSnapshot {
 	/** What to name as `after` when that is not the last entry. */
 	leaf?: string;
 	status: RpcFollowStatus;
-	/** The reply being written. */
-	live?: string;
-	/** What the model thinks for it. */
-	thinking?: string;
+	/** The reply being written: the `live` frames that told of it so far, or of its end when it is long. */
+	reply?: Extract<RpcFollowFrame, { type: "live" }>[];
 }
 
 /** Unasked frames of a followed session. */
@@ -286,7 +284,7 @@ export type RpcFollowFrame =
 	| { type: "entry"; entry: object }
 	/** Fields of the status that changed; null for one that is gone. */
 	| { type: "status"; status: Record<string, unknown> }
-	/** The reply being written: text or thinking to append, or what it does now (`start` clears both). */
+	/** The reply being written: what it does now (`start` clears it), or text or thinking to append to that. */
 	| {
 			type: "live";
 			text?: string;

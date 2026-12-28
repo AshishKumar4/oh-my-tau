@@ -4,7 +4,7 @@
  * Saved entries are the truth; the text of a running reply is a preview that its saved entry replaces. So a phone
  * that was away names the last entry it has and receives what is newer.
  */
-import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
@@ -32,6 +32,8 @@ const CODE_CHARS = 420;
 /** Where a call keeps what it is for, and its code. */
 const INTENT_KEYS = [INTENT_FIELD, "description", "title", "path", "file_path"];
 const CODE_KEYS = ["command", "code", "content", "new_string", "input", "message", "prompt"];
+/** Blocks of a running reply for a phone that comes to it. */
+const REPLY_BLOCKS = 40;
 /** Two or three screens of a phone, and most often under 15 KB on the wire. */
 const DEFAULT_LIMIT = 16;
 
@@ -60,6 +62,8 @@ function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
 const oneLine = (text: string | undefined): string | undefined =>
 	text?.trim().split("\n", 1)[0]?.slice(0, 140).toWellFormed() || undefined;
 
+type LiveFrame = Extract<RpcFollowFrame, { type: "live" }>;
+
 export class Follower {
 	readonly #session: AgentSession;
 	readonly #readStatus: () => RpcSessionStatus;
@@ -72,17 +76,17 @@ export class Follower {
 	#sent = new Map<string, string>();
 	#limit = DEFAULT_LIMIT;
 	#navigation: number;
-	/** The reply being written, and how much of its text the phone has. Its deltas lag behind it, so they only wake us. */
+	/** The reply being written, the block of it the phone is at, and how much of that it has: less than 0 for nothing. */
 	#reply: AssistantMessage | undefined;
-	#sentChars = 0;
-	#sentThought = 0;
+	#block = 0;
+	#sentChars = -1;
+	/** What the last block told of is. */
+	#kind: "text" | "thinking" | "toolCall" | undefined;
 	#textTimer: NodeJS.Timeout | undefined;
 	#statusTimer: NodeJS.Timeout | undefined;
 	/** Latest unsent output of each running tool. */
 	readonly #toolOutput = new Map<string, string>();
 	#toolTimer: NodeJS.Timeout | undefined;
-	/** The call being written. */
-	#call: ToolCall | undefined;
 	#codeTimer: NodeJS.Timeout | undefined;
 	#cost: number | undefined;
 	#retry: RpcFollowStatus["retry"];
@@ -103,7 +107,7 @@ export class Follower {
 		this.#unsubscribe = [
 			session.subscribe(event => this.#onEvent(event)),
 			sessionManager.onEntryAppended(entry => {
-				this.#flushText();
+				this.#tellReply();
 				clearTimeout(this.#codeTimer);
 				this.#codeTimer = undefined;
 				if (isHistoryEntry(entry)) this.#output({ type: "entry", entry: compactEntry(entry) });
@@ -137,18 +141,18 @@ export class Follower {
 		this.#sent.clear();
 		this.#readCost();
 		const { streamMessage } = this.#session.agent.state;
-		this.#reply = streamMessage?.role === "assistant" ? streamMessage : undefined;
-		const live = messageText(this.#reply);
-		this.#sentChars = live.length;
-		const thinking = messageThought(this.#reply);
-		this.#sentThought = thinking.length;
+		const running = streamMessage?.role === "assistant" ? streamMessage : undefined;
+		// Some providers write an hour of work as one reply; the phone shows its end.
+		this.#goTo(running, Math.max(0, (running?.content.length ?? 0) - REPLY_BLOCKS));
+		const reply: LiveFrame[] = [];
+		this.#tellReply(frame => reply.push(frame));
+		this.#tellCode(frame => reply.push(frame));
 		return {
 			entries: entries.map(entry => compactEntry(entry)),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
-			...(live ? { live } : {}),
-			...(thinking ? { thinking } : {}),
+			reply: running && reply,
 		};
 	}
 
@@ -210,30 +214,45 @@ export class Follower {
 		}, delay);
 	}
 
-	#flushText(): void {
+	/**
+	 * Tells what the reply gained, block by block in its own order. The events of a reply lag behind it, so they only
+	 * wake us: where one block ends and the next begins is read from the reply itself.
+	 */
+	#tellReply(output: (frame: LiveFrame) => void = this.#output): void {
 		clearTimeout(this.#textTimer);
 		this.#textTimer = undefined;
-		const thinking = messageThought(this.#reply).slice(this.#sentThought);
-		const text = messageText(this.#reply).slice(this.#sentChars);
-		this.#sentThought += thinking.length;
-		this.#sentChars += text.length;
-		if (thinking) this.#output({ type: "live", thinking });
-		if (text) this.#output({ type: "live", text });
-	}
-
-	#live(frame: Omit<Extract<RpcFollowFrame, { type: "live" }>, "type">): void {
-		this.#flushText();
-		this.#output({ type: "live", ...frame });
+		const content = this.#reply?.content ?? [];
+		for (; this.#block < content.length; this.#block++, this.#sentChars = -1) {
+			const part = content[this.#block]!;
+			const isLast = this.#block === content.length - 1;
+			const isNew = this.#sentChars < 0;
+			if (part.type === "toolCall") {
+				if (isNew) output({ type: "live", phase: "tool", tool: part.name });
+				if (isNew) [this.#kind, this.#sentChars] = [part.type, 0];
+				// Its code comes at a pace of its own while it is being written.
+				if (!isLast) this.#tellCode(output);
+			} else if (part.type === "text" || part.type === "thinking") {
+				const text = part.type === "text" ? part.text : part.thinking;
+				const goesOn = isNew && this.#kind === part.type;
+				if (isNew && !goesOn) output({ type: "live", phase: part.type });
+				const more = (goesOn ? "\n\n" : "") + text.slice(Math.max(0, this.#sentChars));
+				if (more) output({ type: "live", [part.type]: more });
+				[this.#kind, this.#sentChars] = [part.type, text.length];
+			}
+			if (isLast) return;
+		}
 	}
 
 	/** A reply begins, or begins again: the loop guard drops what was written and restarts the same message. */
 	#startReply(reply: AssistantMessage): void {
-		this.#reply = reply;
 		this.#retry = undefined;
-		this.#sentChars = 0;
-		this.#sentThought = 0;
+		this.#goTo(reply, 0);
 		this.#output({ type: "live", phase: "start" });
-		this.#flushText();
+		this.#tellReply();
+	}
+
+	#goTo(reply: AssistantMessage | undefined, block: number): void {
+		[this.#reply, this.#block, this.#sentChars, this.#kind] = [reply, block, -1, undefined];
 	}
 
 	#onEvent(event: AgentSessionEvent): void {
@@ -246,17 +265,11 @@ export class Follower {
 				if (event.message.role !== "assistant") return;
 				if (update.type === "start") return this.#startReply(event.message);
 				this.#reply = event.message;
-				if (update.type === "text_delta" || update.type === "thinking_delta") {
-					this.#textTimer ??= setTimeout(() => this.#flushText(), TEXT_DELAY_MS);
-				} else if (update.type === "text_start") this.#live({ phase: "text" });
-				else if (update.type === "thinking_start") this.#live({ phase: "thinking" });
-				else if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
-					const call = update.partial.content[update.contentIndex];
-					if (call?.type !== "toolCall") return;
-					this.#call = call;
-					if (update.type === "toolcall_start") this.#live({ phase: "tool", tool: call.name });
-					else this.#codeTimer ??= setTimeout(() => this.#flushCode(), CODE_DELAY_MS);
-				}
+				if (update.type === "text_delta" || update.type === "thinking_delta")
+					this.#textTimer ??= setTimeout(() => this.#tellReply(), TEXT_DELAY_MS);
+				else if (update.type === "toolcall_delta")
+					this.#codeTimer ??= setTimeout(() => this.#tellCode(), CODE_DELAY_MS);
+				else this.#tellReply();
 				return;
 			}
 			case "notice":
@@ -290,25 +303,28 @@ export class Follower {
 				});
 				return;
 			case "agent_end":
-				this.#live({ phase: "end" });
+				this.#tellReply();
+				this.#output({ type: "live", phase: "end" });
 				break;
 		}
 		this.#statusLater();
 	}
 
 	/** What the call being written is for, and the end of its code. */
-	#flushCode(): void {
+	#tellCode(output: (frame: LiveFrame) => void = this.#output): void {
+		clearTimeout(this.#codeTimer);
 		this.#codeTimer = undefined;
-		const args = this.#call?.arguments;
-		if (!args) return;
+		const call = this.#reply?.content[this.#block];
+		if (call?.type !== "toolCall") return;
 		const first = (keys: readonly string[]) =>
-			keys.map(key => args[key]).find(value => typeof value === "string" && value);
+			keys.map(key => call.arguments[key]).find(value => typeof value === "string" && value);
 		const intent = first(INTENT_KEYS);
 		const code = first(CODE_KEYS);
-		if (typeof code !== "string") return;
-		this.#output({
+		if (typeof code !== "string" || code.length === this.#sentChars) return;
+		this.#sentChars = code.length;
+		output({
 			type: "live",
-			tool: this.#call?.name,
+			tool: call.name,
 			intent: typeof intent === "string" ? oneLine(intent) : undefined,
 			code: code.slice(-CODE_CHARS).toWellFormed(),
 			lines: code.split("\n").length,
@@ -320,15 +336,6 @@ export class Follower {
 		for (const [toolCallId, output] of this.#toolOutput) this.#output({ type: "tool", toolCallId, output });
 		this.#toolOutput.clear();
 	}
-}
-
-function messageText(message: AssistantMessage | undefined): string {
-	return message?.content.map(part => (part.type === "text" ? part.text : "")).join("") ?? "";
-}
-
-/** Blocks apart by an empty line: a new one is a new thought. */
-function messageThought(message: AssistantMessage | undefined): string {
-	return message?.content.flatMap(part => (part.type === "thinking" ? [part.thinking] : [])).join("\n\n") ?? "";
 }
 
 /** The text a running tool shows so far. */

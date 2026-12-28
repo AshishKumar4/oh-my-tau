@@ -871,10 +871,8 @@ export interface FollowSnapshot {
 	status: FollowStatus;
 	/** What to name as `after` when that is not the last entry. */
 	leaf?: string;
-	/** The reply being written. */
-	live?: string;
-	/** What the model thinks for it. */
-	thinking?: string;
+	/** The reply being written: the frames that told of it so far, or of its end. */
+	reply?: LiveFrame[];
 }
 
 /** Another conversation is on screen now, or this one was rewound. */
@@ -898,7 +896,7 @@ export interface StatusFrame {
 
 export type ReplyPhase = "start" | "thinking" | "text" | "tool" | "end";
 
-/** The reply being written: text or thinking to append, or what it does now (`start` clears both). */
+/** The reply being written: what it does now (`start` clears it), or text or thinking to append to that. */
 export interface LiveFrame {
 	type: "live";
 	text?: string;

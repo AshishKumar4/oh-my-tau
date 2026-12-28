@@ -84,7 +84,7 @@ export class Transcript {
 	/** Calls `changed` when the file grew. Its folder is watched, since the file can still be missing. */
 	watch(changed: () => void): void {
 		const name = path.basename(this.file);
-		this.#watcher ??= watch(path.dirname(this.file), (_event, written) => {
+		this.#watcher ??= watch(path.dirname(this.file), { persistent: false }, (_event, written) => {
 			if (written !== name) return;
 			this.#timer ??= setTimeout(() => {
 				this.#timer = undefined;

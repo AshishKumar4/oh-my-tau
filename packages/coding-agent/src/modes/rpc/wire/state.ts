@@ -426,8 +426,7 @@ export const stateDefs = {
 			hasMore: doc("boolean", "Older entries precede the first one."),
 			"leaf?": doc("string", "What to name as `after` when that is not the last entry."),
 			status: "FollowStatus",
-			"live?": doc("string", "The reply being written."),
-			"thinking?": doc("string", "What the model thinks for it."),
+			"reply?": doc("LiveFrame[]", "The reply being written: the frames that told of it so far, or of its end."),
 		},
 		"Where a followed session stands: all a client needs to draw it.",
 	),
@@ -455,7 +454,7 @@ export const stateDefs = {
 			"code?": doc("string", "The end of the code or text it has so far."),
 			"lines?": doc("number.integer", "How many lines that has."),
 		},
-		"The reply being written: text or thinking to append, or what it does now (`start` clears both).",
+		"The reply being written: what it does now (`start` clears it), or text or thinking to append to that.",
 	),
 	ToolFrame: doc(
 		{ type: "'tool'", toolCallId: "string", "output?": "string", "done?": "boolean", "isError?": "boolean" },
