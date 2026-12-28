@@ -8,16 +8,44 @@ import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@oh-
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { FileEntry, SessionEntry } from "../session/session-entries";
 
-const TEXT_CHARS = 20_000;
-/** Of an output, its start and its end: a command says how it went last. */
-const OUTPUT_CHARS = { head: 700, tail: 900 };
-/** What an agent wrote when it was done. */
-const REPORT_CHARS = 5_000;
-const DIFF_CHARS = 4_000;
-const THOUGHT_CHARS = 4_000;
+/** How many characters of each part are kept. */
+interface Limits {
+	text: number;
+	thought: number;
+	/** Of an output, its start and its end: a command says how it went last. */
+	outputHead: number;
+	outputTail: number;
+	diff: number;
+	/** Of what an agent wrote when it was done. */
+	report: number;
+	/** Of an argument that is the work itself: code, a command, a message. */
+	body: number;
+	images: boolean;
+}
+
+/** To read a conversation: its steps are closed until the reader opens one. */
+const PAGE: Limits = {
+	text: 20_000,
+	thought: 6_000,
+	outputHead: 0,
+	outputTail: 360,
+	diff: 1_600,
+	report: 5_000,
+	body: 700,
+	images: false,
+};
+/** One entry that the reader opened. */
+const WHOLE: Limits = {
+	text: 400_000,
+	thought: 400_000,
+	outputHead: 200_000,
+	outputTail: 200_000,
+	diff: 400_000,
+	report: 400_000,
+	body: 400_000,
+	images: true,
+};
 const ARGUMENT_CHARS = 240;
-/** Arguments that are the work itself: code, a command, a message. */
-const BODY_CHARS = 2_000;
 const BODY_KEYS: Readonly<Record<string, true>> = {
 	command: true,
 	code: true,
@@ -39,11 +67,11 @@ function cut(text: string, limit: number): { text: string; elided?: number } {
 }
 
 /** The start of an output, its end, and how many characters are left out between them. */
-function cutOutput(text: string): { text: string; tail?: string; elided?: number } {
-	const { head, tail } = OUTPUT_CHARS;
-	if (text.length <= head + tail) return { text };
-	const start = cut(text, head).text;
-	const end = text.slice(-tail).toWellFormed();
+function cutOutput(text: string, limits: Limits): { text: string; tail?: string; elided?: number } {
+	const { outputHead, outputTail } = limits;
+	if (text.length <= outputHead + outputTail) return { text };
+	const start = cut(text, outputHead).text;
+	const end = text.slice(-outputTail).toWellFormed();
 	return { text: start, tail: end, elided: text.length - start.length - end.length };
 }
 
@@ -59,39 +87,68 @@ function compactValue(value: unknown, limit = ARGUMENT_CHARS, depth = 0): unknow
 	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, compactValue(item, limit, depth + 1)]));
 }
 
-/** What a call was asked to do; an edit's own text is left to the change its result carries. */
-export function compactToolCall({ id, name, arguments: args }: Pick<ToolCall, "id" | "name" | "arguments">): Json {
+/** The lines that differ between two pieces of a file; where in the file they are is not known. */
+function replacement(before: string, after: string): string {
+	const [old, fresh] = [before.split("\n"), after.split("\n")];
+	const shorter = Math.min(old.length, fresh.length);
+	let start = 0;
+	while (start < shorter && old[start] === fresh[start]) start++;
+	let end = 0;
+	while (end < shorter - start && old.at(-1 - end) === fresh.at(-1 - end)) end++;
+	const marked = (lines: string[], mark: string) => lines.slice(start, lines.length - end).map(line => mark + line);
+	return [...marked(old, "-"), ...marked(fresh, "+")].join("\n");
+}
+
+/** What a call of agy's own edit tool changes: its result does not say. */
+function agyChanges(args: Json, limits: Limits): Json[] | undefined {
+	const edits = (Array.isArray(args.Edits) ? records(args.Edits) : [args]).flatMap(({ Target, Replacement }) =>
+		typeof Target === "string" && typeof Replacement === "string" ? [replacement(Target, Replacement)] : [],
+	);
+	return edits.length > 0 ? [change(args.Path, edits.join("\n\n"), limits)] : undefined;
+}
+
+/** What a call was asked to do; an edit's own text is left to the change it or its result carries. */
+function compactToolCall({ id, name, arguments: args }: ToolCall, limits: Limits): Json {
 	if (!isRecord(args)) return { type: "toolCall", id, name, arguments: {} };
 	let lines: number | undefined;
+	const changes = agyChanges(args, limits);
+	if (changes) return { type: "toolCall", id, name, arguments: pick(args, "Path"), changes };
 	const compact = Object.entries(args).map(([key, value]) => {
 		const isBody = BODY_KEYS[key] || (key === "input" && name === "eval");
-		if (isBody && typeof value === "string" && value.length > BODY_CHARS) lines = lineCount(value);
-		return [key, compactValue(value, isBody ? BODY_CHARS : ARGUMENT_CHARS)];
+		if (isBody && typeof value === "string" && value.length > limits.body) lines = lineCount(value);
+		return [key, compactValue(value, isBody ? limits.body : ARGUMENT_CHARS)];
 	});
 	return { type: "toolCall", id, name, arguments: Object.fromEntries(compact), lines };
 }
 
-function compactContent(content: string | readonly unknown[], isOutput = false): Json[] {
+function compactContent(content: string | readonly unknown[], limits: Limits, isOutput = false): Json[] {
 	const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
-	let left = TEXT_CHARS;
+	let left = limits.text;
 	return blocks.flatMap(block => {
 		if (!isRecord(block)) return [];
 		switch (block.type) {
 			case "text": {
 				const text = String((block as Partial<TextContent>).text ?? "");
-				const part = isOutput ? cutOutput(text) : cut(text, left);
+				const part = isOutput ? cutOutput(text, limits) : cut(text, left);
 				left = Math.max(0, left - part.text.length);
 				return text ? [{ type: "text", ...part }] : [];
 			}
 			case "thinking": {
-				const { text, elided } = cut(String(block.thinking ?? ""), THOUGHT_CHARS);
+				const { text, elided } = cut(String(block.thinking ?? ""), limits.thought);
 				return [{ type: "thinking", thinking: text, elided }];
 			}
 			case "toolCall":
-				return [compactToolCall(block as unknown as ToolCall)];
+				return [compactToolCall(block as unknown as ToolCall, limits)];
 			case "image": {
 				const { mimeType, data } = block as Partial<ImageContent>;
-				return [{ type: "image", mimeType, data: "", elided: data?.length ?? 0 }];
+				return [
+					{
+						type: "image",
+						mimeType,
+						data: limits.images ? data : undefined,
+						elided: limits.images ? undefined : data?.length,
+					},
+				];
 			}
 			default:
 				return [];
@@ -106,26 +163,26 @@ function pick(source: Json, ...keys: string[]): Json {
 	return Object.fromEntries(keys.flatMap(key => (source[key] == null ? [] : [[key, compactValue(source[key])]])));
 }
 
-function change(path: unknown, diff: string): Json {
+function change(path: unknown, diff: string, limits: Limits): Json {
 	const lines = diff.split("\n");
 	const count = (mark: string) =>
 		lines.filter(line => line.startsWith(mark) && !line.startsWith(mark.repeat(3))).length;
-	return { path, diff: cut(diff, DIFF_CHARS).text, added: count("+"), removed: count("-") };
+	return { path, diff: cut(diff, limits.diff).text, added: count("+"), removed: count("-") };
 }
 
 /** Files a call changed: its own diff, one for each file, or what a command or a cell wrote. */
-function changes(details: Json): Json[] {
+function changes(details: Json, limits: Limits): Json[] {
 	const files = records(details.perFileResults).filter(({ diff }) => typeof diff === "string" && diff);
-	if (files.length > 0) return files.map(file => change(file.path, String(file.diff)));
-	if (typeof details.diff === "string" && details.diff) return [change(details.path, details.diff)];
+	if (files.length > 0) return files.map(file => change(file.path, String(file.diff), limits));
+	if (typeof details.diff === "string" && details.diff) return [change(details.path, details.diff, limits)];
 	return records(details.changes).flatMap(({ args, inner }) => {
 		if (isRecord(inner) && typeof inner.diff === "string")
-			return [change(inner.path ?? (isRecord(args) && args.path), inner.diff)];
+			return [change(inner.path ?? (isRecord(args) && args.path), inner.diff, limits)];
 		if (!isRecord(args) || typeof args.content !== "string") return [];
-		const diff = cut(args.content, DIFF_CHARS)
+		const diff = cut(args.content, limits.diff)
 			.text.split("\n")
 			.map((line, index) => `+${index + 1}|${line}`);
-		return [{ ...change(args.path, diff.join("\n")), added: lineCount(args.content) }];
+		return [{ ...change(args.path, diff.join("\n"), limits), added: lineCount(args.content) }];
 	});
 }
 
@@ -135,17 +192,17 @@ const job = (source: Json): Json => ({
 	ms: source.durationMs,
 });
 
-const agent = (source: Json): Json => ({
+const agent = (source: Json, limits: Limits): Json => ({
 	...pick(source, "id", "agent", "description", "status", "tokens", "cost", "error"),
 	status: source.status ?? (source.aborted ? "aborted" : source.exitCode === 0 ? "completed" : "failed"),
 	task: cut(String(source.description ?? source.assignment ?? source.task ?? ""), ARGUMENT_CHARS).text,
 	tools: source.toolCount,
 	ms: source.durationMs,
-	output: typeof source.output === "string" ? cut(source.output, OUTPUT_CHARS.head).text : undefined,
+	output: typeof source.output === "string" ? cut(source.output, limits.outputTail).text : undefined,
 });
 
 /** The facts of a tool's result that a row shows, whichever tool it is; a list without items is left out. */
-function compactDetails(details: unknown): Json | undefined {
+function compactDetails(details: unknown, limits: Limits): Json | undefined {
 	if (!isRecord(details)) return undefined;
 	const { phases, async, response, message } = details;
 	const cells = records(details.cells);
@@ -157,14 +214,16 @@ function compactDetails(details: unknown): Json | undefined {
 		to: isRecord(message) ? message.to : undefined,
 	};
 	const lists: Json = {
-		changes: changes(details).slice(0, MAX_CHANGES),
+		changes: changes(details, limits).slice(0, MAX_CHANGES),
 		todos: records(phases).map(({ name, tasks }) => ({
 			name,
 			tasks: records(tasks)
 				.slice(0, MAX_ITEMS)
 				.map(task => pick(task, "content", "status")),
 		})),
-		agents: (records(details.results).length > 0 ? records(details.results) : records(details.progress)).map(agent),
+		agents: (records(details.results).length > 0 ? records(details.results) : records(details.progress)).map(source =>
+			agent(source, limits),
+		),
 		jobs: records(details.jobs).map(job),
 		sources: records(isRecord(response) ? response.sources : undefined)
 			.slice(0, 10)
@@ -177,7 +236,6 @@ function compactDetails(details: unknown): Json | undefined {
 	return kept.length > 0 ? Object.fromEntries(kept) : undefined;
 }
 
-/** What another agent, a job or the harness told the session. */
 /** What each job of a delivery put out, by its id; an agent's report comes without the tags around it. */
 function jobOutputs(content: string): Map<string, string> {
 	const body = content.replace(/^<system-notice>\n?|\n?<\/system-notice>\s*$/g, "");
@@ -193,7 +251,8 @@ function jobOutputs(content: string): Map<string, string> {
 	);
 }
 
-function compactNotice(customType: string, details: unknown, content: string): Json | undefined {
+/** What another agent, a job or the harness told the session. */
+function compactNotice(customType: string, details: unknown, content: string, limits: Limits): Json | undefined {
 	if (!isRecord(details)) return undefined;
 	switch (customType) {
 		case "async-result": {
@@ -205,8 +264,8 @@ function compactNotice(customType: string, details: unknown, content: string): J
 					// The start of a report says the most, the end of an output does.
 					const shown =
 						source.type === "task"
-							? cut(output, REPORT_CHARS).text
-							: output.slice(-OUTPUT_CHARS.tail).toWellFormed();
+							? cut(output, limits.report).text
+							: output.slice(-limits.outputTail).toWellFormed();
 					return { ...job(source), output: shown || undefined };
 				}),
 			};
@@ -229,7 +288,7 @@ function compactNotice(customType: string, details: unknown, content: string): J
 	}
 }
 
-export function compactMessage(message: object): Json {
+function compactMessage(message: object, limits: Limits): Json {
 	const source = message as Json;
 	const { role, timestamp, content } = source;
 	const body = typeof content === "string" || Array.isArray(content) ? content : [];
@@ -245,7 +304,7 @@ export function compactMessage(message: object): Json {
 				errorMessage,
 				cost,
 				tokens: usage?.output,
-				content: compactContent(body),
+				content: compactContent(body, limits),
 			};
 		}
 		case "toolResult": {
@@ -255,8 +314,8 @@ export function compactMessage(message: object): Json {
 				toolCallId,
 				toolName,
 				isError,
-				content: compactContent(body, true),
-				details: compactDetails(source.details),
+				content: compactContent(body, limits, true),
+				details: compactDetails(source.details, limits),
 			};
 		}
 		case "bashExecution":
@@ -268,7 +327,7 @@ export function compactMessage(message: object): Json {
 				code,
 				exitCode,
 				cancelled,
-				content: compactContent(String(source.output ?? ""), true),
+				content: compactContent(String(source.output ?? ""), limits, true),
 			};
 		}
 		case "fileMention": {
@@ -277,35 +336,36 @@ export function compactMessage(message: object): Json {
 		}
 		default: {
 			const { customType, display, summary, attribution } = source;
-			return { role, timestamp, customType, display, attribution, summary, content: compactContent(body) };
+			return { role, timestamp, customType, display, attribution, summary, content: compactContent(body, limits) };
 		}
 	}
 }
 
-export function compactEntry(entry: SessionEntry): Json {
+export function compactEntry(entry: SessionEntry, { isWhole = false } = {}): Json {
+	const limits = isWhole ? WHOLE : PAGE;
 	const { type, id, parentId, timestamp } = entry;
 	const head = { type, id, parentId, timestamp };
 	switch (entry.type) {
 		case "message":
-			return { ...head, message: compactMessage(entry.message) };
+			return { ...head, message: compactMessage(entry.message, limits) };
 		case "custom_message": {
 			const { customType, content } = entry;
 			const text =
 				typeof content === "string"
 					? content
 					: content.map(part => (part.type === "text" ? part.text : "")).join("");
-			const notice = compactNotice(customType, entry.details, text);
+			const notice = compactNotice(customType, entry.details, text, limits);
 			return {
 				...head,
 				customType,
 				// A notice says the same in parts.
-				content: notice ? undefined : compactContent(content),
+				content: notice ? undefined : compactContent(content, limits),
 				notice,
 			};
 		}
 		case "compaction":
 		case "branch_summary":
-			return { ...head, summary: cut(entry.summary, TEXT_CHARS).text };
+			return { ...head, summary: cut(entry.summary, limits.text).text };
 		case "model_change":
 			return { ...head, model: entry.model };
 		case "thinking_level_change":

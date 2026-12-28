@@ -869,6 +869,8 @@ export interface FollowSnapshot {
 	/** Older entries precede the first one. */
 	hasMore: boolean;
 	status: FollowStatus;
+	/** What to name as `after` when that is not the last entry. */
+	leaf?: string;
 	/** The reply being written. */
 	live?: string;
 	/** What the model thinks for it. */

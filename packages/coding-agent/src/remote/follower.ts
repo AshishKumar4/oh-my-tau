@@ -143,7 +143,7 @@ export class Follower {
 		const thinking = messageThought(this.#reply);
 		this.#sentThought = thinking.length;
 		return {
-			entries: entries.map(compactEntry),
+			entries: entries.map(entry => compactEntry(entry)),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),

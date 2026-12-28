@@ -3668,6 +3668,9 @@ pub struct FollowSnapshot {
 	#[serde(rename = "hasMore")]
 	pub has_more: bool,
 	pub status: FollowStatus,
+	/// What to name as `after` when that is not the last entry.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub leaf: Option<String>,
 	/// The reply being written.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub live: Option<String>,

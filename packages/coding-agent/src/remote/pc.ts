@@ -3,7 +3,13 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AggregatedStats, DashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import { CREDENTIAL_HOLD_SCOPE } from "@oh-my-pi/pi-ai/auth/types";
+import type { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { CREDENTIAL_HOLD_UNTIL_MS } from "@oh-my-pi/pi-ai/auth/blocks";
+import {
+	CREDENTIAL_FAMILY_HOLD_PREFIX,
+	CREDENTIAL_HOLD_SCOPE,
+	isManualCredentialHoldScope,
+} from "@oh-my-pi/pi-ai/auth/types";
 import { $which } from "@oh-my-pi/pi-utils";
 import "../config/all-settings";
 import { all, lookup } from "../config/registry";
@@ -40,17 +46,25 @@ function omp(...args: string[]): Promise<string> {
 	return run([...resolveRestartCmd(), ...args]);
 }
 
+export interface UsageAccount {
+	provider: string;
+	label: string;
+	credentialId?: number;
+	/** An API key rather than a sign-in. */
+	isKey?: boolean;
+	/** Set aside by hand: no session uses it, until then or until it is released. */
+	hold?: { until?: number };
+	/** Set aside for one family of models. */
+	familyHolds: { family: string; until?: number }[];
+	/** Rate limits that OMP waits out, of one kind of model or, without a scope, of all. */
+	blocks: { scope: string; until: number }[];
+	problem?: string;
+	limits: { label: string; left?: number; resetsAt?: number; family?: string }[];
+}
+
 export interface UsageSummary {
 	at: number;
-	accounts: {
-		provider: string;
-		label: string;
-		credentialId?: number;
-		held: boolean;
-		problem?: string;
-		/** `left` is a percentage. */
-		limits: { label: string; left?: number; resetsAt?: number }[];
-	}[];
+	accounts: UsageAccount[];
 }
 
 function percentLeft({ amount }: UsageLimit): number | undefined {
@@ -77,34 +91,50 @@ export async function usageSummary(): Promise<UsageSummary> {
 				label: limit.label,
 				left: percentLeft(limit),
 				resetsAt: limit.window?.resetsAt,
+				// Of one family of models only, such as the weekly limit of Fable.
+				family: limit.scope.shared ? undefined : limit.scope.tier,
 			})),
 		};
 	});
 	const auth = await discoverAuthStorage(undefined, { settings: await Settings.loadReadOnly() });
 	try {
-		const stored = auth.credentials.list().filter(({ credential }) => credential.type === "oauth");
-		const holds = new Set(
-			auth.blocks
-				.list(stored.map(({ id }) => id))
-				.flatMap(block => (block.blockScope === CREDENTIAL_HOLD_SCOPE ? [block.credentialId] : [])),
-		);
-		const accounts: UsageSummary["accounts"] = stored.map(({ id, provider, credential, disabledCause }) => {
+		const stored = auth.credentials.list();
+		const blocks = Map.groupBy(auth.blocks.list(stored.map(({ id }) => id)), block => block.credentialId);
+		const accounts = stored.map(({ id, provider, credential, disabledCause }): UsageAccount => {
 			const { email, accountId } = credential.type === "oauth" ? credential : {};
 			const same = rows.filter(
 				row => row.provider === provider && email && row.identity.email?.toLowerCase() === email.toLowerCase(),
 			);
 			const row = same.find(row => row.identity.accountId === accountId) ?? same[0];
 			if (row) rows.splice(rows.indexOf(row), 1);
+			const own = blocks.get(id) ?? [];
+			const until = (at: number) => (at >= CREDENTIAL_HOLD_UNTIL_MS ? undefined : at);
+			const hold = own.find(block => block.blockScope === CREDENTIAL_HOLD_SCOPE);
 			return {
 				provider,
-				label: email ?? row?.label ?? accountId ?? provider,
+				label: email ?? row?.label ?? accountId ?? (credential.type === "oauth" ? provider : `API key ${id}`),
 				credentialId: id,
-				held: holds.has(id),
+				isKey: credential.type !== "oauth",
+				hold: hold && { until: until(hold.blockedUntilMs) },
+				familyHolds: own.flatMap(({ blockScope, blockedUntilMs }) =>
+					blockScope.startsWith(CREDENTIAL_FAMILY_HOLD_PREFIX)
+						? [{ family: blockScope.slice(CREDENTIAL_FAMILY_HOLD_PREFIX.length), until: until(blockedUntilMs) }]
+						: [],
+				),
+				blocks: own.flatMap(({ blockScope, blockedUntilMs }) =>
+					isManualCredentialHoldScope(blockScope) ? [] : [{ scope: blockScope, until: blockedUntilMs }],
+				),
 				problem: disabledCause ?? undefined,
 				limits: row?.limits ?? [],
 			};
 		});
-		const others = rows.map(({ provider, label, limits }) => ({ provider, label, held: false, limits }));
+		const others = rows.map(({ provider, label, limits }) => ({
+			provider,
+			label,
+			familyHolds: [],
+			blocks: [],
+			limits,
+		}));
 		return { at: generatedAt, accounts: [...accounts, ...others] };
 	} finally {
 		auth.close();
@@ -242,15 +272,42 @@ export async function changeSetting(id: string, value: unknown): Promise<void> {
 	await settings.flush();
 }
 
-/** Set an account aside, or let sessions use it again. Its saved sign-in stays. */
-export async function holdAccount(provider: string, credentialId: number, held: boolean): Promise<void> {
+/** Changes what keeps sessions from an account. Its saved sign-in stays. */
+async function changeAccount(
+	provider: string,
+	credentialId: number,
+	change: (auth: AuthStorage, providerKey: string) => void,
+): Promise<void> {
 	const auth = await discoverAuthStorage(undefined, { settings: await Settings.loadReadOnly() });
 	try {
-		if (!auth.credentials.list(provider).some(entry => entry.id === credentialId))
-			throw new Error("This account is not stored any more");
-		if (held) auth.holdCredential(provider, credentialId);
-		else auth.releaseCredential(provider, credentialId);
+		const stored = auth.credentials.list(provider).find(entry => entry.id === credentialId);
+		if (!stored) throw new Error("This account is not stored any more");
+		change(auth, `${provider}:${stored.credential.type}`);
 	} finally {
 		auth.close();
 	}
+}
+
+/** Set an account aside, for good or until `until`; or let sessions use it again, for a family of models or for all. */
+export function holdAccount(
+	provider: string,
+	credentialId: number,
+	{ held, until, family }: { held: boolean; until?: number; family?: string },
+): Promise<void> {
+	return changeAccount(provider, credentialId, (auth, providerKey) => {
+		const blockScope = family ? CREDENTIAL_FAMILY_HOLD_PREFIX + family : CREDENTIAL_HOLD_SCOPE;
+		if (!held) auth.blocks.delete(credentialId, providerKey, blockScope);
+		else
+			auth.blocks.upsert({
+				credentialId,
+				providerKey,
+				blockScope,
+				blockedUntilMs: until ?? CREDENTIAL_HOLD_UNTIL_MS,
+			});
+	});
+}
+
+/** Forget the rate limits OMP waits out for an account, such as after its limits were reset. Holds stay. */
+export function unblockAccount(provider: string, credentialId: number): Promise<void> {
+	return changeAccount(provider, credentialId, auth => auth.blocks.deleteAll(credentialId));
 }

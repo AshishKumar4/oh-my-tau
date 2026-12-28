@@ -1140,6 +1140,8 @@ Pi-family adapter must dialect around.
 }
 ```
 
+`omp remote` adds `leaf`, the last line of the transcript that the client has. Pass that as `after` instead when it is there: not every line is an entry.
+
 After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 16). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
 
 | Frame | Meaning |
@@ -1158,9 +1160,9 @@ Entries are compact. `get_entry` returns the whole one, and `elided` counts the 
 | Part | What is kept |
 | --- | --- |
 | Text | The first 20,000 characters |
-| Thinking | The first 4,000 characters of a block |
-| Tool call | Its arguments, each cut at 240 characters; a command, code or message at 2,000. `lines` counts the lines of a longer one |
-| Output | The first 700 characters in `text` and the last 900 in `tail` |
+| Thinking | The first 6,000 characters of a block |
+| Tool call | Its arguments, each cut at 240 characters; a command, code or message at 700. `lines` counts the lines of a longer one. `changes` says what an edit of agy changes, since its result does not |
+| Output | The last 360 characters, in `tail` when more came before |
 | `details` | The same names for every tool, each only when it has a value: `ms`, `exitCode`, `timedOut`, `language`, `totalLines`, `matchCount`, `job`, `to`, `changes` (`path`, `diff`, `added`, `removed`), `todos`, `agents`, `jobs`, `sources`, `answers` |
 | `notice` of a `custom_message` | `jobs` with the output of each, or the first 5,000 characters of a subagent's report; `from` and `message` of another agent; `notes` of the advisor; `files` with late diagnostics |
 | Images | Their type, without the data |

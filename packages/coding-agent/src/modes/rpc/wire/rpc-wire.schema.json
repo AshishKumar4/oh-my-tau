@@ -3852,6 +3852,10 @@
 				"status": {
 					"$ref": "#/$defs/FollowStatus"
 				},
+				"leaf": {
+					"type": "string",
+					"description": "What to name as `after` when that is not the last entry."
+				},
 				"live": {
 					"type": "string",
 					"description": "The reply being written."

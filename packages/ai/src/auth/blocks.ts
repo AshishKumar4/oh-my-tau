@@ -30,7 +30,7 @@ export const DEFAULT_BLOCK_MS = 60_000;
 const BLOCK_RESET_MATCH_TOLERANCE_MS = 60_000;
 
 /** Deadline stored for a hold: far enough out that expiry pruning never removes it. */
-const CREDENTIAL_HOLD_UNTIL_MS = Date.UTC(2200, 0, 1);
+export const CREDENTIAL_HOLD_UNTIL_MS = Date.UTC(2200, 0, 1);
 
 /** Composite key for round-robin tracking: "<provider>:oauth" or "<provider>:api_key". */
 export function providerTypeKey(provider: string, type: AuthCredential["type"]): string {

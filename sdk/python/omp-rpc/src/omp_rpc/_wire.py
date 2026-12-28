@@ -1066,6 +1066,8 @@ class FollowSnapshot:
     has_more: bool
     """Older entries precede the first one."""
     status: FollowStatus
+    leaf: str | None = None
+    """What to name as `after` when that is not the last entry."""
     live: str | None = None
     """The reply being written."""
     thinking: str | None = None
@@ -2884,6 +2886,7 @@ def parse_follow_snapshot(value: object, path: str = "FollowSnapshot") -> Follow
         reset=required(payload, "reset", decode_bool, path),
         has_more=required(payload, "hasMore", decode_bool, path),
         status=required(payload, "status", parse_follow_status, path),
+        leaf=optional(payload, "leaf", decode_str, path),
         live=optional(payload, "live", decode_str, path),
         thinking=optional(payload, "thinking", decode_str, path),
     )

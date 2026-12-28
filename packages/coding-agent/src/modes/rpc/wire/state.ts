@@ -424,6 +424,7 @@ export const stateDefs = {
 			entries: doc(`${JSON_OBJECT}[]`, "Compact entries, oldest first: those after `after`, or the newest ones."),
 			reset: doc("boolean", "The client's own entries are not part of this conversation: replace them."),
 			hasMore: doc("boolean", "Older entries precede the first one."),
+			"leaf?": doc("string", "What to name as `after` when that is not the last entry."),
 			status: "FollowStatus",
 			"live?": doc("string", "The reply being written."),
 			"thinking?": doc("string", "What the model thinks for it."),

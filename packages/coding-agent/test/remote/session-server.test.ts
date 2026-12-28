@@ -201,11 +201,11 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(entriesOf(opened).at(-1)).toMatchObject({
 			id: edit,
 			message: {
-				content: [{ text: "y".repeat(700), tail: "y".repeat(900), elided: 8_400 }],
+				content: [{ text: "", tail: "y".repeat(360), elided: 9_640 }],
 				details: { changes: [{ added: 2, removed: 1 }] },
 			},
 		});
-		expect(JSON.stringify(opened).length).toBeLessThan(4_500);
+		expect(JSON.stringify(opened).length).toBeLessThan(2_500);
 		expect(await client.call({ type: "get_entry", entryId: edit })).toMatchObject({
 			data: { entry: { message: { details } } },
 		});

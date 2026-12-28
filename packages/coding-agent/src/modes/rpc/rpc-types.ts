@@ -269,6 +269,8 @@ export interface RpcFollowSnapshot {
 	reset: boolean;
 	/** Older entries precede the first one. */
 	hasMore: boolean;
+	/** What to name as `after` when that is not the last entry. */
+	leaf?: string;
 	status: RpcFollowStatus;
 	/** The reply being written. */
 	live?: string;

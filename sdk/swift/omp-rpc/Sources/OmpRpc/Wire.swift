@@ -3639,16 +3639,19 @@ extension Wire {
 		/// Older entries precede the first one.
 		public var hasMore: Bool
 		public var status: Wire.FollowStatus
+		/// What to name as `after` when that is not the last entry.
+		public var leaf: String?
 		/// The reply being written.
 		public var live: String?
 		/// What the model thinks for it.
 		public var thinking: String?
 
-		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, live: String? = nil, thinking: String? = nil) {
+		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, leaf: String? = nil, live: String? = nil, thinking: String? = nil) {
 			self.entries = entries
 			self.reset = reset
 			self.hasMore = hasMore
 			self.status = status
+			self.leaf = leaf
 			self.live = live
 			self.thinking = thinking
 		}
@@ -3659,6 +3662,7 @@ extension Wire {
 			self.reset = try object.decode(Bool.self, forKey: "reset")
 			self.hasMore = try object.decode(Bool.self, forKey: "hasMore")
 			self.status = try object.decode(Wire.FollowStatus.self, forKey: "status")
+			self.leaf = try object.decodeIfPresent(String.self, forKey: "leaf")
 			self.live = try object.decodeIfPresent(String.self, forKey: "live")
 			self.thinking = try object.decodeIfPresent(String.self, forKey: "thinking")
 		}
@@ -3669,6 +3673,7 @@ extension Wire {
 			try object.encode(reset, forKey: "reset")
 			try object.encode(hasMore, forKey: "hasMore")
 			try object.encode(status, forKey: "status")
+			try object.encodeIfPresent(leaf, forKey: "leaf")
 			try object.encodeIfPresent(live, forKey: "live")
 			try object.encodeIfPresent(thinking, forKey: "thinking")
 		}

@@ -6,10 +6,12 @@
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
  *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
- *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held}
+ *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held, until?, family?}
+ *                                                    {id, op:"unblock", provider, credentialId}
  *   hub    {t:"result", id, data} | {t:"result", id, error}
  *
- *   phone  {op:"open", pid} | {op:"close", pid}      open and close a session's RPC stream
+ *   phone  {op:"open", pid} | {op:"close", pid}      open and close a session; its conversation is read from its
+ *                                                    transcript, the rest goes over its socket
  *   both   {s: pid, f: frame}                        its frames
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
@@ -39,9 +41,12 @@ import {
 	startSession,
 	statsSummary,
 	themeNames,
+	unblockAccount,
 	usageSummary,
 } from "./pc";
+import { OpenSession } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
+import { Transcript } from "./transcript";
 
 const CHANGE_DELAY_MS = 150;
 /** A line changes with every word; a list is read more slowly than that. */
@@ -85,7 +90,11 @@ export interface HubSession {
 	/** Epoch ms of the last change of `status`. */
 	since: number;
 	runningAgents: number;
-	/** False for a session of an older build, which can be seen but not opened. */
+	/** Why its last turn failed. */
+	problem?: string;
+	/** The question it asks in its terminal only. */
+	asks?: string;
+	/** False for a session of an older build, which can be read but not written to. */
 	controllable: boolean;
 }
 
@@ -99,7 +108,7 @@ const MAX_OPEN = 8;
 export class HubClient {
 	readonly #hub: Hub;
 	readonly #send: Send;
-	readonly #open = new Map<number, Socket>();
+	readonly #open = new Map<number, OpenSession>();
 
 	constructor(hub: Hub, send: Send) {
 		this.#hub = hub;
@@ -119,9 +128,9 @@ export class HubClient {
 		}
 		if (!isRecord(request)) return;
 		const pid = Number(request.pid);
-		if (typeof request.s === "number") this.#open.get(request.s)?.write(`${JSON.stringify(request.f)}\n`);
+		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f);
 		else if (request.op === "open") this.#openSession(pid);
-		else if (request.op === "close") this.#open.get(pid)?.destroy();
+		else if (request.op === "close") this.#open.get(pid)?.close();
 		else void this.#hub.answer(request, this);
 	}
 
@@ -132,29 +141,27 @@ export class HubClient {
 
 	close(): void {
 		this.#hub.disconnect(this);
-		for (const session of this.#open.values()) session.destroy();
+		for (const session of [...this.#open.values()]) session.close();
 	}
 
-	/** Reading pauses while the phone lags; the session spools meanwhile. */
+	peersChanged(): void {
+		for (const session of [...this.#open.values()]) session.peerChanged();
+	}
+
 	#openSession(pid: number): void {
-		this.#open.get(pid)?.destroy();
-		if (!Number.isInteger(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
-		const session = createConnection(sessionEndpoint(pid));
+		this.#open.get(pid)?.close();
+		if (!this.#hub.peer(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
+		const session = new OpenSession(
+			pid,
+			() => this.#hub.peer(pid),
+			json => this.#send(`{"s":${pid},"f":${json}}`),
+			() => {
+				if (this.#open.get(pid) !== session) return;
+				this.#open.delete(pid);
+				this.send({ t: "closed", pid });
+			},
+		);
 		this.#open.set(pid, session);
-		const decoder = new TextDecoder();
-		let buffered = "";
-		session.on("data", chunk => {
-			buffered += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-			const lines = buffered.split("\n");
-			buffered = lines.pop() ?? "";
-			for (const line of lines) if (line && !this.#send(`{"s":${pid},"f":${line}}`)) session.pause();
-		});
-		session.on("error", () => {});
-		session.on("close", () => {
-			if (this.#open.get(pid) !== session) return;
-			this.#open.delete(pid);
-			this.send({ t: "closed", pid });
-		});
 	}
 }
 
@@ -166,7 +173,10 @@ function lastLine(text: string): string | undefined {
 	return (plain.length > LINE_CHARS ? `…${plain.slice(-LINE_CHARS)}` : plain).toWellFormed();
 }
 
-/** Follows one session over its own socket, as a client that never answers by itself. */
+/**
+ * What a list shows of one session: from its own socket, as a client that never answers by itself, or from its
+ * transcript when it serves none.
+ */
 class SessionWatch {
 	readonly #socket: Socket;
 	readonly #changed: (delay?: number) => void;
@@ -180,6 +190,11 @@ class SessionWatch {
 	#thought = "";
 	#phase: string | undefined;
 	#ready = false;
+	#problem: string | undefined;
+	#asks: string | undefined;
+	#model: string | undefined;
+	#transcript: Transcript | undefined;
+	#leaf: string | null = null;
 
 	constructor(pid: number, changed: (delay?: number) => void, closed: () => void) {
 		this.#changed = changed;
@@ -202,8 +217,29 @@ class SessionWatch {
 		this.#send({ type: "follow", limit: 12 });
 	}
 
+	get isConnecting(): boolean {
+		return this.#socket.connecting;
+	}
+
 	get ready(): boolean {
 		return this.#ready;
+	}
+
+	/** Reads the transcript in place of the socket. */
+	async read(file: string): Promise<void> {
+		if (this.#transcript?.file === file) return;
+		this.#transcript?.close();
+		const transcript = new Transcript(file);
+		this.#transcript = transcript;
+		const show = async (): Promise<void> => {
+			const added = await transcript.since(this.#leaf);
+			const entries = added ?? (await transcript.page()).entries;
+			this.#leaf = transcript.leaf;
+			for (const entry of entries) this.#entry(entry);
+			this.#changed(LINE_DELAY_MS);
+		};
+		transcript.watch(() => void show().catch(() => {}));
+		await show();
 	}
 
 	get dialog(): Dialog | undefined {
@@ -215,27 +251,29 @@ class SessionWatch {
 	}
 
 	/** What a row of the list shows beside the title. */
-	get facts(): Partial<HubSession> {
+	facts(isWorking: boolean): Partial<HubSession> {
 		const { model, contextPercent, cost, todos, agents } = this.#status;
 		const tasks = (todos ?? []).flatMap(phase => phase.tasks);
 		const isWriting = this.#phase === "text";
 		return {
-			line: this.line,
-			doing: this.streaming ? (this.#tool?.name ?? (isWriting ? "writing" : "thinking")) : undefined,
-			output: this.streaming && this.#tool ? this.#output : undefined,
-			model: model?.name,
+			line: this.#line(isWorking),
+			doing: isWorking ? (this.#tool?.name ?? (isWriting ? "writing" : "thinking")) : undefined,
+			output: isWorking && this.#tool ? this.#output : undefined,
+			model: model?.name ?? this.#model,
 			contextPercent,
 			cost,
 			todos: tasks.length > 0 ? [tasks.filter(isClosedTodo).length, tasks.length] : undefined,
 			todo: tasks.find(task => task.status === "in_progress")?.content,
 			agents: agents?.flatMap(({ id, name, status }) => (status === "running" ? [{ id, name }] : [])),
+			problem: isWorking ? undefined : this.#problem,
+			asks: isWorking ? this.#asks : undefined,
 		};
 	}
 
 	/** One line for a list: its running tool, its latest thought, or the end of what it said. */
-	get line(): string | undefined {
-		if (this.streaming && this.#tool) return this.#tool.line;
-		if (this.streaming && this.#phase === "thinking") return lastLine(this.#thought) ?? "Thinking";
+	#line(isWorking: boolean): string | undefined {
+		if (isWorking && this.#tool) return this.#tool.line;
+		if (isWorking && this.#phase === "thinking") return lastLine(this.#thought) ?? "Thinking";
 		return lastLine(this.#said);
 	}
 
@@ -248,6 +286,7 @@ class SessionWatch {
 	}
 
 	close(): void {
+		this.#transcript?.close();
 		this.#socket.destroy();
 	}
 
@@ -261,8 +300,13 @@ class SessionWatch {
 	/** An assistant's entry has what it said and the tools it starts now; a result ends its tool. */
 	#entry(entry: object): void {
 		const message = isRecord(entry) && "message" in entry && isRecord(entry.message) ? entry.message : undefined;
-		if (message?.role === "toolResult" && message.toolCallId === this.#tool?.id) this.#tool = undefined;
+		if (message?.role === "toolResult" && message.toolCallId === this.#tool?.id)
+			[this.#tool, this.#asks] = [undefined, undefined];
+		if (message?.role === "user") this.#problem = undefined;
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+		if (typeof message.model === "string") this.#model = message.model.split("/").at(-1);
+		const { stopReason, errorMessage } = message;
+		this.#problem = stopReason === "error" ? lastLine(String(errorMessage ?? "It stopped with an error")) : undefined;
 		const blocks = message.content.filter(isRecord);
 		const text = blocks.flatMap(block => (typeof block.text === "string" ? [block.text] : [])).join("\n");
 		if (text) this.#said = text;
@@ -274,6 +318,10 @@ class SessionWatch {
 			.map(key => args[key])
 			.find(value => typeof value === "string" && value);
 		const name = String(call.name);
+		// `ask_question` is agy's own.
+		const isAsking = name === "ask" || name === "ask_question";
+		const questions = isAsking && Array.isArray(args.questions) ? args.questions.filter(isRecord) : [];
+		this.#asks = questions.map(({ question }) => String(question ?? "")).find(Boolean);
 		this.#output = undefined;
 		this.#tool = { id: String(call.id), name, line: lastLine(String(subject ?? "").split("\n", 1)[0]!) ?? name };
 	}
@@ -367,7 +415,8 @@ export class Hub {
 			const live = watch?.ready ? watch : undefined;
 			const working = live ? live.streaming : peer.status === "running";
 			const dialog = live?.dialog;
-			const status = dialog ? "asking" : working ? "working" : "idle";
+			const facts = watch?.facts(working);
+			const status = dialog || (!live && facts?.asks) ? "asking" : working ? "working" : "idle";
 			let since = this.#since.get(peer.pid);
 			if (since?.status !== status) {
 				since = { status, at: (!since && peer.lastActivity) || Date.now() };
@@ -382,7 +431,8 @@ export class Hub {
 				cwd: peer.cwd,
 				status,
 				dialog,
-				...live?.facts,
+				...facts,
+				asks: live ? undefined : facts?.asks,
 				since: since.at,
 				runningAgents: peer.agents.filter(agent => agent.status === "running").length,
 				controllable: live !== undefined,
@@ -406,6 +456,10 @@ export class Hub {
 				clearTimeout(this.#windowTimer);
 				this.#windowTimer = setTimeout(() => this.#readWindows(), WINDOW_NAMES_MS);
 			});
+	}
+
+	peer(pid: number): MeshPeer | undefined {
+		return this.#peers.get(pid);
 	}
 
 	connect(send: Send): HubClient {
@@ -464,6 +518,8 @@ export class Hub {
 		const joined = [...this.#peers.keys()].filter(pid => !this.#watches.has(pid));
 		for (const pid of joined) this.#watch(pid);
 		if (joined.length > 0) this.#readWindows();
+		for (const client of this.#clients) client.peersChanged();
+		for (const peer of this.#peers.values()) this.#readIfSilent(peer);
 		this.#changed();
 	}
 
@@ -474,13 +530,24 @@ export class Hub {
 			pid,
 			delay => this.#changed(delay),
 			() => {
-				if (this.#watches.get(pid) !== watch || Date.now() - joinedAt > SOCKET_WAIT_MS) return;
+				if (this.#watches.get(pid) !== watch) return;
+				this.#readIfSilent(this.#peers.get(pid));
+				if (Date.now() - joinedAt > SOCKET_WAIT_MS) return;
 				setTimeout(() => {
 					if (this.#watches.get(pid) === watch && !this.#lifetime.signal.aborted) this.#watch(pid);
 				}, SOCKET_RETRY_MS).unref();
 			},
 		);
 		this.#watches.set(pid, watch);
+	}
+
+	/** A session that serves no socket shows what its transcript tells. */
+	#readIfSilent(peer: MeshPeer | undefined): void {
+		const watch = peer && this.#watches.get(peer.pid);
+		if (!peer?.sessionFile || !watch || watch.ready || watch.isConnecting) return;
+		watch.read(peer.sessionFile).catch(error => {
+			logger.debug("Could not read a transcript for the session list", { error: String(error) });
+		});
 	}
 
 	/** Tell every phone what differs, at most once per {@link CHANGE_DELAY_MS}. */
@@ -548,7 +615,15 @@ export class Hub {
 				return {};
 			case "hold":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
-				await holdAccount(request.provider, Number(request.credentialId), request.held === true);
+				await holdAccount(request.provider, Number(request.credentialId), {
+					held: request.held === true,
+					until: typeof request.until === "number" ? request.until : undefined,
+					family: typeof request.family === "string" ? request.family : undefined,
+				});
+				return {};
+			case "unblock":
+				if (typeof request.provider !== "string") throw new Error("Name an account");
+				await unblockAccount(request.provider, Number(request.credentialId));
 				return {};
 			case "answer": {
 				const watch = this.#watches.get(Number(request.pid));

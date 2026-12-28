@@ -6,18 +6,29 @@ const source = (file: string) => JSON.stringify(new URL(`../../src/${file}`, imp
 
 const RUNNER = `
 import { discoverAuthStorage } from ${source("sdk.ts")};
-import { changeSetting, holdAccount, listSettings } from ${source("remote/pc.ts")};
+import { changeSetting, holdAccount, listSettings, unblockAccount } from ${source("remote/pc.ts")};
 const row = async id => (await listSettings()).find(setting => setting.id === id);
 const refusal = work => work.then(() => "accepted", error => error.message);
 const auth = await discoverAuthStorage();
 const { id } = await auth.credentials.addApiKey("openai", "sk-kept-on-the-pc");
 const held = async () => (await auth.keys.get("openai", crypto.randomUUID())) === undefined;
 const seen = {};
-await holdAccount("openai", id, true);
+const scopes = () => auth.blocks.list([id]).map(block => block.blockScope).sort();
+await holdAccount("openai", id, { held: true });
 seen.held = await held();
-await holdAccount("openai", id, false);
+await holdAccount("openai", id, { held: false });
 seen.released = !(await held());
-seen.unknownAccount = await refusal(holdAccount("openai", id + 1, true));
+await holdAccount("openai", id, { held: true, until: Date.now() + 700 });
+seen.timed = await held();
+await holdAccount("openai", id, { held: true, family: "gpt" });
+auth.blocks.upsert({ credentialId: id, providerKey: "openai:api_key", blockScope: "", blockedUntilMs: Date.now() + 60_000 });
+seen.scopes = scopes();
+await unblockAccount("openai", id);
+seen.unblocked = scopes();
+await Bun.sleep(750);
+await holdAccount("openai", id, { held: false, family: "gpt" });
+seen.free = [scopes(), !(await held())];
+seen.unknownAccount = await refusal(holdAccount("openai", id + 1, { held: true }));
 auth.close();
 await changeSetting("tools.approvalMode", "write");
 await changeSetting("collab.displayName", "--help");
@@ -43,6 +54,10 @@ it("holds and releases a stored account, and saves settings without ever sending
 	expect(JSON.parse((await new Response(child.stdout).text()).trim().split("\n").at(-1)!)).toEqual({
 		held: true,
 		released: true,
+		timed: true,
+		scopes: ["", "hold", "hold:family:gpt"],
+		unblocked: ["hold", "hold:family:gpt"],
+		free: [[], true],
 		unknownAccount: "This account is not stored any more",
 		changed: ["write", "--help"],
 		reset: "yolo",

@@ -3589,6 +3589,8 @@ type FollowSnapshot struct {
 	// Older entries precede the first one.
 	HasMore bool         `json:"hasMore"`
 	Status  FollowStatus `json:"status"`
+	// What to name as `after` when that is not the last entry.
+	Leaf *string `json:"leaf,omitempty"`
 	// The reply being written.
 	Live *string `json:"live,omitempty"`
 	// What the model thinks for it.
@@ -3606,6 +3608,7 @@ func (v *FollowSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("reset", &out.Reset)
 	d.required("hasMore", &out.HasMore)
 	d.required("status", &out.Status)
+	d.optional("leaf", &out.Leaf)
 	d.optional("live", &out.Live)
 	d.optional("thinking", &out.Thinking)
 	if d.err != nil {

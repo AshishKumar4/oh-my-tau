@@ -18,13 +18,14 @@ omp remote pair                        # show a QR code for the app
 | `omp remote uninstall` | Stop the service. Paired phones are kept |
 | `omp remote serve` | Run the service in the foreground |
 
-Interactive sessions appear by themselves. A session of an older omp shows in the list but cannot be opened.
+Interactive sessions appear by themselves. A session of an older omp can be read, but not written to, until you restart it.
 
 From the phone you can also:
 
 - Start a session in a folder, or resume a saved one. It runs in `tmux`, so it needs no window and keeps running when the service stops. Open it on the PC with `tmux -L omp-remote attach`.
 - End a session. It saves first, as when its terminal closes.
-- Read usage and statistics, and hold or release an account.
+- Read usage and statistics.
+- Set an account aside, until a time you choose or until you release it, and clear the rate limits omp waits out.
 - Change settings. Credentials are never sent: the phone sees only whether one is set, and they can be changed only on the PC.
 
 ## Security
@@ -39,10 +40,12 @@ A paired phone can do what a terminal on this PC can do. With the default approv
 
 ## What goes over the network
 
-A phone has one connection for the session list and every session it opens. Each session is sent with [`follow`](./rpc.md#following-a-session): compact entries once, then only what changes. An idle session sends nothing. Usage and statistics arrive as short summaries, not as the full reports of `omp usage` and `omp stats`. The connection is compressed as one stream.
+A phone has one connection for the session list and every session it opens. Each session is sent as [`follow`](./rpc.md#following-a-session) frames: compact entries once, then only what changes. An idle session sends nothing.
+
+The service reads each conversation from its transcript, from the end backward, so a session of any size opens in the same time and looks the same whichever omp started it. A page is about 15 KB. A tool result follows its call, and a message with many steps comes in parts (`<entry id>#<n>`), so a long run is in order and can be read page by page. When the user opens a step, `get_entry` returns all of it. Usage and statistics arrive as short summaries, not as the full reports of `omp usage` and `omp stats`. The connection is compressed as one stream.
 
 ## Sessions on this PC
 
-Each interactive session serves the [RPC protocol](./rpc.md) on `~/.omp/run/sessions/<pid>.sock`, which only the same user can open. The service carries a phone's connection to that socket. Prompts, session changes and dialogs go through the terminal's own code, so the terminal stays usable, and the first answer to a question closes it everywhere.
+Each interactive session serves the [RPC protocol](./rpc.md) on `~/.omp/run/sessions/<pid>.sock`, which only the same user can open. The service carries a phone's commands, and what the session does right now, over that socket. Prompts, session changes and dialogs go through the terminal's own code, so the terminal stays usable, and the first answer to a question closes it everywhere.
 
 `/goal`, `/plan`, `/loop`, `/new` and `/clear` work as prompts there. Other commands that need the screen are refused by name. The RPC commands `goal`, `login`, `navigate_tree`, `btw`, live voice, dictation and host tools are not available on that socket.

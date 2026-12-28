@@ -467,7 +467,7 @@ export class RpcSessionCommands {
 					const page = pageRpcHistory(session.sessionManager, { before: command.before, limit: command.limit });
 					return rpcSuccess(id, command.type, {
 						...page,
-						entries: command.compact ? page.entries.map(compactEntry) : page.entries,
+						entries: command.compact ? page.entries.map(entry => compactEntry(entry)) : page.entries,
 					});
 				} catch (pageError) {
 					return pageErrorResponse(id, command.type, pageError);
@@ -553,7 +553,7 @@ export class RpcSessionCommands {
 						command.compact
 							? {
 									...transcript,
-									entries: transcript.entries.filter(isCompactable).map(compactEntry),
+									entries: transcript.entries.filter(isCompactable).map(entry => compactEntry(entry)),
 									messages: [],
 								}
 							: transcript,
