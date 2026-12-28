@@ -5,7 +5,9 @@
  * entry when the user opens it (`get_entry`).
  */
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
+import { latexToUnicode } from "@oh-my-pi/pi-tui/text/latex";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { mathSpanAt, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
 import type { FileEntry, SessionEntry } from "../session/session-entries";
 
 /** How many characters of each part are kept. */
@@ -75,6 +77,33 @@ function cutOutput(text: string, limits: Limits): { text: string; tail?: string;
 	return { text: start, tail: end, elided: text.length - start.length - end.length };
 }
 
+const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
+
+/** Formulas as the terminal writes them, since a phone draws no LaTeX. Code stays as it is. */
+function withPlainMath(text: string): string {
+	if (mathStartIndex(text) === undefined) return text;
+	const prose = (part: string): string => {
+		let out = "";
+		let from = 0;
+		for (let at = mathStartIndex(part); at !== undefined; at = mathStartIndex(part, at)) {
+			const span = mathSpanAt(part, at);
+			if (span) {
+				out += part.slice(from, at) + Bun.stripANSI(latexToUnicode(span.body));
+				from = span.end;
+			}
+			at = span?.end ?? at + 1;
+		}
+		return out + part.slice(from);
+	};
+	let out = "";
+	let from = 0;
+	for (const code of text.matchAll(CODE)) {
+		out += prose(text.slice(from, code.index)) + code[0];
+		from = code.index + code[0].length;
+	}
+	return out + prose(text.slice(from));
+}
+
 const lineCount = (text: string): number => text.split("\n").length;
 
 /** `value` with its strings and lists cut short. */
@@ -121,7 +150,9 @@ function compactToolCall({ id, name, arguments: args }: ToolCall, limits: Limits
 	return { type: "toolCall", id, name, arguments: Object.fromEntries(compact), lines };
 }
 
-function compactContent(content: string | readonly unknown[], limits: Limits, isOutput = false): Json[] {
+type Source = "user" | "model" | "tool";
+
+function compactContent(content: string | readonly unknown[], limits: Limits, source: Source = "user"): Json[] {
 	const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
 	let left = limits.text;
 	return blocks.flatMap(block => {
@@ -129,12 +160,13 @@ function compactContent(content: string | readonly unknown[], limits: Limits, is
 		switch (block.type) {
 			case "text": {
 				const text = String((block as Partial<TextContent>).text ?? "");
-				const part = isOutput ? cutOutput(text, limits) : cut(text, left);
+				const part =
+					source === "tool" ? cutOutput(text, limits) : cut(source === "model" ? withPlainMath(text) : text, left);
 				left = Math.max(0, left - part.text.length);
 				return text ? [{ type: "text", ...part }] : [];
 			}
 			case "thinking": {
-				const { text, elided } = cut(String(block.thinking ?? ""), limits.thought);
+				const { text, elided } = cut(withPlainMath(String(block.thinking ?? "")), limits.thought);
 				return [{ type: "thinking", thinking: text, elided }];
 			}
 			case "toolCall":
@@ -304,7 +336,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				errorMessage,
 				cost,
 				tokens: usage?.output,
-				content: compactContent(body, limits),
+				content: compactContent(body, limits, "model"),
 			};
 		}
 		case "toolResult": {
@@ -314,7 +346,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				toolCallId,
 				toolName,
 				isError,
-				content: compactContent(body, limits, true),
+				content: compactContent(body, limits, "tool"),
 				details: compactDetails(source.details, limits),
 			};
 		}
@@ -327,7 +359,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				code,
 				exitCode,
 				cancelled,
-				content: compactContent(String(source.output ?? ""), limits, true),
+				content: compactContent(String(source.output ?? ""), limits, "tool"),
 			};
 		}
 		case "fileMention": {

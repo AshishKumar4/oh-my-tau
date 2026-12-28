@@ -15,6 +15,7 @@ type Json = Record<string, unknown>;
 /** How long an entry the session told of may take to reach its file, or a session to name another file. */
 const FILE_WAIT_MS = 1_500;
 const FILE_RETRY_MS = 30;
+const ENDED_AGENTS = 10;
 const FOLLOW = "hub-follow";
 const READ_ONLY = "This session was started with an older omp. Restart it on your PC to write to it from here.";
 
@@ -26,6 +27,12 @@ export function runningReply(snapshot: Partial<RpcFollowSnapshot>): RpcFollowSna
 		...(thinking ? [{ type: "live" as const, phase: "thinking" as const, thinking }] : []),
 		...(live ? [{ type: "live" as const, phase: "text" as const, text: live }] : []),
 	];
+}
+
+/** The room keeps every agent there ever was: those that run, and the last that ended. */
+function recentAgents(agents: MeshPeer["agents"]): MeshPeer["agents"] {
+	const running = agents.filter(({ status }) => status === "running");
+	return [...running, ...agents.filter(({ status }) => status !== "running").slice(-ENDED_AGENTS)];
 }
 
 export class OpenSession {
@@ -270,7 +277,7 @@ export class OpenSession {
 			sessionId: peer.sessionId,
 			title: peer.title,
 			working: peer.status === "running",
-			agents: peer.agents.map(({ id, status }) => ({
+			agents: recentAgents(peer.agents).map(({ id, status }) => ({
 				id,
 				name: "agent",
 				status: status === "running" ? "running" : status === "aborted" ? "aborted" : "completed",

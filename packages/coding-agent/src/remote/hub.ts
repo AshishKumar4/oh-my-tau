@@ -49,6 +49,7 @@ import { sessionEndpoint } from "./session-endpoint";
 import { Transcript } from "./transcript";
 
 const CHANGE_DELAY_MS = 150;
+const PEER_CHECK_MS = 1_000;
 /** A line changes with every word; a list is read more slowly than that. */
 const LINE_DELAY_MS = 1500;
 const LINE_CHARS = 140;
@@ -130,7 +131,7 @@ export class HubClient {
 		const pid = Number(request.pid);
 		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f);
 		else if (request.op === "open") this.#openSession(pid);
-		else if (request.op === "close") this.#open.get(pid)?.close();
+		else if (request.op === "close") this.#closeSession(pid);
 		else void this.#hub.answer(request, this);
 	}
 
@@ -148,11 +149,15 @@ export class HubClient {
 		for (const session of [...this.#open.values()]) session.peerChanged();
 	}
 
-	#openSession(pid: number): void {
-		// Opened again, which is no end of it: the phone hears nothing of the first one.
-		const before = this.#open.get(pid);
+	/** The phone wants no more of it. It hears nothing back: `closed` is for a session that ended by itself. */
+	#closeSession(pid: number): void {
+		const session = this.#open.get(pid);
 		this.#open.delete(pid);
-		before?.close();
+		session?.close();
+	}
+
+	#openSession(pid: number): void {
+		this.#closeSession(pid);
 		if (!this.#hub.peer(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
 		const session = new OpenSession(
 			pid,
@@ -194,6 +199,9 @@ class SessionWatch {
 	#phase: string | undefined;
 	#ready = false;
 	#isClosed = false;
+	#isBusy = false;
+	#askedAt: number | undefined;
+	#lastAt: number | undefined;
 	#problem: string | undefined;
 	#asks: string | undefined;
 	#model: string | undefined;
@@ -219,6 +227,21 @@ class SessionWatch {
 		this.#send({ type: "negotiate_protocol", protocolVersion: 2 });
 		this.#send({ type: "set_form_dialog", format: "fields" });
 		this.#send({ type: "follow", limit: 12 });
+	}
+
+	/** Its transcript ends in the middle of a turn. */
+	get isBusy(): boolean {
+		return this.#isBusy;
+	}
+
+	/** Epoch ms of the last prompt that is known, or of the first thing that is. */
+	get askedAt(): number | undefined {
+		return this.#askedAt;
+	}
+
+	/** Epoch ms of the last thing it wrote. */
+	get lastAt(): number | undefined {
+		return this.#lastAt;
 	}
 
 	get isConnecting(): boolean {
@@ -313,7 +336,15 @@ class SessionWatch {
 
 	/** An assistant's entry has what it said and the tools it starts now; a result ends its tool. */
 	#entry(entry: object): void {
-		const message = isRecord(entry) && "message" in entry && isRecord(entry.message) ? entry.message : undefined;
+		if (!isRecord(entry)) return;
+		const at = Date.parse(String(entry.timestamp)) || undefined;
+		const message = isRecord(entry.message) ? entry.message : undefined;
+		if (message) {
+			this.#lastAt = at;
+			if (message.role === "user") this.#askedAt = at;
+			this.#askedAt ??= at;
+			this.#isBusy = message.role !== "assistant" || message.stopReason === "toolUse";
+		}
 		if (message?.role === "toolResult" && message.toolCallId === this.#tool?.id)
 			[this.#tool, this.#asks] = [undefined, undefined];
 		if (message?.role === "user") this.#problem = undefined;
@@ -388,6 +419,14 @@ class SessionWatch {
 	}
 }
 
+function isRunning(pid: number): boolean {
+	try {
+		return process.kill(pid, 0);
+	} catch {
+		return false;
+	}
+}
+
 export class Hub {
 	readonly #lifetime = new AbortController();
 	readonly #clients = new Set<HubClient>();
@@ -395,8 +434,7 @@ export class Hub {
 	readonly #joinedAt = new Map<number, number>();
 	#windows = new Map<number, string>();
 	#windowTimer: NodeJS.Timeout | undefined;
-	/** Status each session last had, and since when. */
-	readonly #since = new Map<number, { status: HubSession["status"]; at: number }>();
+	#peerTimer: NodeJS.Timeout | undefined;
 	#peers = new Map<number, MeshPeer>();
 	#timer: NodeJS.Timeout | undefined;
 	/** When {@link #timer} runs. */
@@ -415,6 +453,7 @@ export class Hub {
 		this.#lifetime.abort();
 		clearTimeout(this.#windowTimer);
 		clearTimeout(this.#timer);
+		clearInterval(this.#peerTimer);
 		for (const watch of this.#watches.values()) watch.close();
 	}
 
@@ -422,15 +461,11 @@ export class Hub {
 		return [...this.#peers.values()].map(peer => {
 			const watch = this.#watches.get(peer.pid);
 			const live = watch?.ready ? watch : undefined;
-			const working = live ? live.streaming : peer.status === "running";
+			// The room only tells that its process runs.
+			const working = live ? live.streaming : (watch?.isBusy ?? false);
 			const dialog = live?.dialog;
 			const facts = watch?.facts(working);
 			const status = dialog || (!live && facts?.asks) ? "asking" : working ? "working" : "idle";
-			let since = this.#since.get(peer.pid);
-			if (since?.status !== status) {
-				since = { status, at: (!since && peer.lastActivity) || Date.now() };
-				this.#since.set(peer.pid, since);
-			}
 			return {
 				pid: peer.pid,
 				sessionId: peer.sessionId,
@@ -442,7 +477,7 @@ export class Hub {
 				dialog,
 				...facts,
 				asks: live ? undefined : facts?.asks,
-				since: since.at,
+				since: (working && !dialog ? watch?.askedAt : watch?.lastAt) ?? peer.lastActivity ?? Date.now(),
 				runningAgents: peer.agents.filter(agent => agent.status === "running").length,
 				controllable: live !== undefined,
 			};
@@ -514,14 +549,31 @@ export class Hub {
 	}
 
 	#onRoom(message: MeshDown): void {
-		if (message.t === "roster") this.#peers = new Map(message.peers.map(peer => [peer.pid, peer]));
-		else if (message.t === "peer") this.#peers.set(message.peer.pid, message.peer);
+		if (message.t === "roster") {
+			const missing = [...this.#peers.values()].filter(({ pid }) => !message.peers.some(peer => peer.pid === pid));
+			// A daemon that starts anew has an empty room until its sessions have joined again.
+			const staying = missing.filter(({ pid }) => isRunning(pid));
+			this.#peers = new Map([...message.peers, ...staying].map(peer => [peer.pid, peer]));
+			if (staying.length > 0) this.#checkPeersLater();
+		} else if (message.t === "peer") this.#peers.set(message.peer.pid, message.peer);
 		else return;
+		this.#peersChanged();
+	}
+
+	/** Those that stayed without the room saying so leave with their process. */
+	#checkPeersLater(): void {
+		this.#peerTimer ??= setInterval(() => {
+			const ended = [...this.#peers.keys()].filter(pid => !isRunning(pid));
+			for (const pid of ended) this.#peers.delete(pid);
+			if (ended.length > 0) this.#peersChanged();
+		}, PEER_CHECK_MS).unref();
+	}
+
+	#peersChanged(): void {
 		for (const [pid, watch] of this.#watches) {
 			if (this.#peers.has(pid)) continue;
 			watch.close();
 			this.#watches.delete(pid);
-			this.#since.delete(pid);
 			this.#joinedAt.delete(pid);
 		}
 		const joined = [...this.#peers.keys()].filter(pid => !this.#watches.has(pid));
