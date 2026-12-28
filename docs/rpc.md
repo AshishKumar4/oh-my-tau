@@ -10,6 +10,7 @@ This is a custom JSONL protocol, not JSON-RPC 2.0.
 Primary implementation:
 
 - `packages/coding-agent/src/modes/rpc/rpc-mode.ts`
+- `packages/coding-agent/src/modes/rpc/rpc-session-commands.ts`
 - `packages/coding-agent/src/modes/rpc/rpc-types.ts`
 - `packages/coding-agent/src/session/agent-session.ts`
 - `packages/coding-agent/src/session/agent-session-events.ts`

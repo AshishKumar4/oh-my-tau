@@ -4,11 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import {
-	openRpcSession,
-	type RpcOpenSessionSession,
-	selectRpcModel,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { openRpcSession, type RpcOpenSessionSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { selectRpcModel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-commands";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 

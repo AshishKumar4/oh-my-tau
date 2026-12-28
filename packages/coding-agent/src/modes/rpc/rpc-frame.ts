@@ -390,3 +390,8 @@ export class RpcFrameEncoder {
 		return encoded;
 	}
 }
+
+/** UTF-8 JSON size of `value`, as compared against `RpcFrameEncoder.maxIntactFrameBytes`. */
+export function encodedBytes(value: unknown): number {
+	return Buffer.byteLength(JSON.stringify(value));
+}

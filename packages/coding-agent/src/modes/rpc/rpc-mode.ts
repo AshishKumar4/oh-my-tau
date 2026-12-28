@@ -13,11 +13,9 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
-import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
-import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
@@ -50,22 +48,11 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "../../tools/html-form/parse";
-import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
-import {
-	type WordCompletionEngine,
-	type WordCompletionMethod,
-	type WordCompletionQuery,
-	wordCompletionQuery,
-} from "../view-model/prompt/word-completion";
-import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
-import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { RestoredQueuedMessage } from "../../session/agent-session-types";
-import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
@@ -73,18 +60,13 @@ import {
 	findRecentSessionContinuation,
 	resolveResumeTarget,
 } from "../../session/session-listing";
-import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
-import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
-import { canTurnThinkingOff } from "../../thinking/levels";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
-import { selectRpcEntries } from "./rpc-compat";
-import { calculateTokensPerSecond } from "../../utils/token-rate";
 import {
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
@@ -92,15 +74,12 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
-import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
-import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
@@ -111,9 +90,8 @@ import {
 	watchAndReportPromptResult,
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
-import { isSessionSettled } from "../../session/session-settle";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
-import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
+import { RpcSubagentRegistry } from "./rpc-subagents";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -129,95 +107,23 @@ import type {
 	RpcHostUriRequest,
 	RpcHostUriResult,
 	RpcOpenSessionResult,
-	RpcRemoveQueuedMessageResult,
 	RpcResponse,
-	RpcSessionState,
-	RpcSubagentSubscriptionLevel,
 } from "./rpc-types";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ExtensionTheme } from "../../extensibility/extensions/render-types";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
-import { requireSwitched } from "../../session/model-switch";
-
-const INVALID_TEXT_CURSOR_ERROR = "cursor must be an integer UTF-16 offset within text";
-
-function isTextCursor(text: unknown, cursor: unknown): text is string {
-	return (
-		typeof text === "string" &&
-		typeof cursor === "number" &&
-		Number.isInteger(cursor) &&
-		cursor >= 0 &&
-		cursor <= text.length
-	);
-}
-
-/**
- * Composer ghost-text query at a UTF-16 cursor offset, gated like the TUI
- * editor's: only at the end of a line, and only for a prose word.
- */
-function wordQueryAt(text: string, cursor: number): WordCompletionQuery | undefined {
-	if (cursor < text.length && text[cursor] !== "\n") return undefined;
-	const lines = text.split("\n");
-	let cursorLine = 0;
-	let lineStart = 0;
-	while (lineStart + lines[cursorLine]!.length < cursor) lineStart += lines[cursorLine++]!.length + 1;
-	return wordCompletionQuery(lines, cursorLine, cursor - lineStart);
-}
-
-interface QueuedWordPrediction {
-	engine: WordCompletionEngine;
-	query: WordCompletionQuery;
-	resolve(suffix: string | null): void;
-	reject(error: unknown): void;
-}
-
-/**
- * `predict_word` answers for one RPC session, with the TUI provider's flow
- * control: one engine request in flight, and a newer request replaces the one
- * waiting behind it (the replaced request answers `null`), so a burst of
- * typing costs the shared daemon at most two inferences.
- */
-export class RpcWordPredictor {
-	#busy = false;
-	#queued: QueuedWordPrediction | undefined;
-	readonly #request: typeof requestTextPrediction;
-
-	/** `request` is a test seam. */
-	constructor(request: typeof requestTextPrediction = requestTextPrediction) {
-		this.#request = request;
-	}
-
-	/**
-	 * Ghost-text suffix for the word ending at `cursor`, or `null` when the
-	 * engine is off, nothing applies, or a newer request superseded this one.
-	 * Rejects when the prediction daemon cannot answer.
-	 */
-	predict(method: WordCompletionMethod, text: string, cursor: number): Promise<string | null> {
-		if (method === "off") return Promise.resolve(null);
-		const query = wordQueryAt(text, cursor);
-		if (!query) return Promise.resolve(null);
-		if (!this.#busy) return this.#run(method, query);
-		this.#queued?.resolve(null);
-		const { promise, resolve, reject } = Promise.withResolvers<string | null>();
-		this.#queued = { engine: method, query, resolve, reject };
-		return promise;
-	}
-
-	async #run(engine: WordCompletionEngine, query: WordCompletionQuery): Promise<string | null> {
-		this.#busy = true;
-		try {
-			const { suggestion } = await this.#request(engine, query.before, query.prefix);
-			return suggestion?.suffix || null;
-		} finally {
-			this.#busy = false;
-			const next = this.#queued;
-			this.#queued = undefined;
-			if (next) void this.#run(next.engine, next.query).then(next.resolve, next.reject);
-		}
-	}
-}
+import { encodedBytes } from "./rpc-frame";
+import {
+	findRpcModel,
+	isRpcSessionCommand,
+	rpcError,
+	rpcSuccess,
+	type RpcModelLookupSession,
+	RpcSessionCommands,
+	selectRpcModel,
+} from "./rpc-session-commands";
 
 // Re-export types for consumers
 export type * from "./rpc-types";
@@ -265,11 +171,6 @@ type RpcOutput = (
 export type RpcSessionChangeCommand =
 	| Extract<RpcCommand, { type: "new_session" } | { type: "branch" } | { type: "fork" }>
 	| (Extract<RpcCommand, { type: "switch_session" }> & { sessionPath: string });
-
-export type RpcQueueModeCommand = Extract<
-	RpcCommand,
-	{ type: "set_steering_mode" } | { type: "set_follow_up_mode" } | { type: "set_interrupt_mode" }
->;
 
 export type RpcSessionChangeResult =
 	| { type: "new_session"; data: { cancelled: boolean } }
@@ -737,33 +638,6 @@ export class RpcShutdownCoordinator {
 	}
 }
 
-/** UTF-8 JSON size of `value`, as compared against `RpcFrameEncoder.maxIntactFrameBytes`. */
-function encodedBytes(value: unknown): number {
-	return Buffer.byteLength(JSON.stringify(value));
-}
-
-/**
- * Build the `remove_queued_message` response within `maxBytes`. The message is already removed,
- * so an oversized response must not become a transport-limit error that loses it: its images are
- * omitted instead (`imagesDropped`).
- */
-export function fitRemoveQueuedMessageResponse(
-	id: string | undefined,
-	removed: RestoredQueuedMessage | undefined,
-	maxBytes: number,
-): RpcResponse {
-	const response = (data: RpcRemoveQueuedMessageResult): RpcResponse => ({
-		id,
-		type: "response",
-		command: "remove_queued_message",
-		success: true,
-		data,
-	});
-	if (!removed?.images) return response({ removed: removed !== undefined });
-	const full = response({ removed: true, images: removed.images });
-	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
-}
-
 /**
  * Build the `abort_and_restore_queue` response within `maxBytes`. The queue is already withdrawn,
  * so an oversized response must not become a transport-limit error that loses it: images go first
@@ -810,100 +684,6 @@ export function fitAbortAndRestoreQueueResponse(
 
 export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
 
-/**
- * Handle RPC `cancel_subagent`: hard-kill one of this session's running
- * subagents through the same path as the Agent Hub / collab `kill` command.
- * Aborting the live turn and releasing the registry ref as an `aborted`
- * tombstone settles the owning `task` call (foreground or background) with an
- * aborted result, and disposing the session cancels its nested children.
- *
- * Only ids this session reported as running are reachable (see
- * {@link resolveOwnedLiveSubagent}). Returns `false` (a no-op) for unknown,
- * finished, or already-cancelled subagents so hosts can treat cancelling a
- * vanished subagent as success. Rejects when the tombstone cannot be persisted
- * or the abort fails; the subagent is still detached and disposed.
- */
-export async function handleRpcCancelSubagent(
-	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
-	subagentId: string,
-): Promise<boolean> {
-	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
-	if (!owned) return false;
-	// Start the release first: it publishes the `aborted` tombstone synchronously,
-	// so the executor cannot accept the run's result (flipping the ref to idle)
-	// while the abort below is still settling. Settle both together so a failed
-	// tombstone write is reported here instead of escaping as an unhandled
-	// rejection while the abort is pending.
-	const [released, aborted] = await Promise.allSettled([
-		AgentLifecycleManager.global().release(subagentId, owned.ref, { tombstone: true }),
-		owned.session.abort({ reason: USER_INTERRUPT_LABEL }),
-	]);
-	if (released.status === "rejected") throw released.reason;
-	if (aborted.status === "rejected") throw aborted.reason;
-	return released.value;
-}
-
-/**
- * Handle RPC `steer_subagent`: send the host's message to a running subagent
- * as its user, the same way Agent Hub chat does: `AgentLifecycleManager.ensureLive`,
- * then `prompt(message, { streamingBehavior: "steer" })` on the subagent's own
- * session. A mid-turn subagent is steered at its next step boundary; one
- * between turns starts its next turn. Because this is `prompt()`, extension,
- * custom and file slash commands run and prompt templates expand as in Agent
- * Hub chat (unlike RPC `steer`, which rejects extension commands). The message
- * is recorded in the subagent's transcript, never attributed to the parent.
- *
- * Only running subagents this session lists in `get_subagents` are reachable
- * (see {@link resolveOwnedLiveSubagent}); one whose result the parent already
- * accepted is refused. A running ref always holds a live session, so
- * `ensureLive` never revives here; it only cancels an in-flight idle park.
- *
- * Resolves once the message is accepted: queued into a running turn, or the
- * subagent's new turn started (`agent_start`). A refusal before that —
- * including a prompt dropped by an abort, disposal or usage preflight — is
- * returned as the error; the rest of the turn is not awaited and later
- * failures are logged. Returns an error message, or `undefined` once accepted.
- */
-export async function handleRpcSteerSubagent(
-	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
-	subagentId: string,
-	message: string,
-): Promise<string | undefined> {
-	const notRunning = `Subagent not running: ${subagentId}`;
-	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
-	if (!owned) return notRunning;
-	let session: AgentSessionHandle;
-	try {
-		session = await AgentLifecycleManager.global().ensureLive(subagentId);
-	} catch {
-		return notRunning;
-	}
-	// ensureLive awaits; the id may now belong to a different (same-name) agent,
-	// or the subagent may have finished in the meantime.
-	const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
-	if (current?.ref !== owned.ref || current.session !== session) return notRunning;
-
-	const accepted = Promise.withResolvers<void>();
-	const unsubscribe = session.subscribe(event => {
-		if (event.type === "agent_start") accepted.resolve();
-	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
-		() => accepted.resolve(),
-		err => {
-			accepted.reject(err);
-			logger.warn("steer_subagent message failed", { subagentId, error: String(err) });
-		},
-	);
-	try {
-		await accepted.promise;
-		return undefined;
-	} catch (err) {
-		return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
-	} finally {
-		unsubscribe();
-	}
-}
-
 export async function handleRpcSessionChange(
 	session: RpcSessionChangeSession,
 	command: RpcSessionChangeCommand,
@@ -943,19 +723,6 @@ export async function handleRpcSessionChange(
 }
 
 type RpcSessionLookup = Pick<AgentSession["sessionManager"], "getCwd" | "getSessionDir">;
-
-/**
- * RPC's model selection (`set_model`, `open_session`/`switch_session` with a model): the session's
- * one switch, directly, with no compact-first pass; the target's own maintenance handles the
- * context. A switch the session keeps (a later selection superseded it) is an error to the client.
- */
-export async function selectRpcModel(
-	session: Pick<AgentSession, "selectModel">,
-	model: Model,
-	role?: string,
-): Promise<void> {
-	requireSwitched(await session.selectModel({ kind: "model", model, ...(role ? { role } : {}) }, false));
-}
 
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
@@ -1049,23 +816,6 @@ export async function openRpcSession(
 		sessionId: session.sessionManager.getSessionId(),
 		sessionFile: session.sessionFile,
 	};
-}
-
-type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry">;
-
-/**
- * The available model with exactly this provider and id. Models missing from
- * the current catalog wait for in-flight background discovery first: on cold
- * start, discovery-backed providers (proxy / ollama / etc.) populate seconds
- * after session ready. Catalog hits skip the wait, so the RPC queue is not
- * stalled behind unrelated discovery.
- */
-async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
-	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
-	const model = find();
-	if (model) return model;
-	await session.modelRegistry.awaitBackgroundRefresh();
-	return find();
 }
 
 /**
@@ -1163,10 +913,6 @@ function shouldEmitRpcTitles(): boolean {
 	if (!raw) return false;
 	const normalized = raw.trim().toLowerCase();
 	return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
-}
-
-function isSubagentSubscriptionLevel(value: unknown): value is RpcSubagentSubscriptionLevel {
-	return value === "off" || value === "progress" || value === "events";
 }
 
 /** Sends an RPC select request while retaining aligned option descriptions. */
@@ -1618,24 +1364,6 @@ export function requestRpcDialog<T>(
 	output({ type: "extension_ui_request", id, ...request } as RpcExtensionUIRequest);
 	return promise;
 }
-/**
- * Applies a queue-mode RPC command to the calling session only. Owns the
- * `persist: false` contract (#11555) in one place so no dispatcher arm can
- * silently restore machine-global writes.
- */
-export function applyRpcQueueModeCommand(session: AgentSession, command: RpcQueueModeCommand): void {
-	switch (command.type) {
-		case "set_steering_mode":
-			session.setSteeringMode(command.mode, false);
-			break;
-		case "set_follow_up_mode":
-			session.setFollowUpMode(command.mode, false);
-			break;
-		case "set_interrupt_mode":
-			session.setInterruptMode(command.mode, false);
-			break;
-	}
-}
 
 /**
  * Report a store failure as an error `notice` frame and a session move as a
@@ -1691,7 +1419,6 @@ export interface RpcModeOptions {
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
  */
 export async function runRpcMode(session: AgentSession, options: RpcModeOptions = {}): Promise<never> {
-	const modelPicker = new RpcModelPicker(session);
 	const {
 		setToolUIContext,
 		headless = false,
@@ -1743,23 +1470,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	const emitRpcTitles = shouldEmitRpcTitles();
 
-	const success = <T extends RpcCommand["type"]>(
-		id: string | undefined,
-		command: T,
-		data?: object | null,
-	): RpcResponse => {
-		if (data === undefined) {
-			return { id, type: "response", command, success: true } as RpcResponse;
-		}
-		return { id, type: "response", command, success: true, data } as RpcResponse;
-	};
-
-	const error = (id: string | undefined, command: string, message: string, code?: string): RpcResponse => {
-		return { id, type: "response", command, success: false, error: message, ...(code ? { code } : {}) };
-	};
-
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
-	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
@@ -1818,6 +1529,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
+	const sessionCommands = new RpcSessionCommands(session, {
+		subagents: subagentRegistry,
+		events: sessionEvents,
+		maxIntactFrameBytes: () => frameEncoder.maxIntactFrameBytes,
+		goal: { settled: () => goalController.settled(), turnScheduled: goalTurnScheduled },
+	});
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
@@ -2036,10 +1753,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	setToolUIContext?.(rpcUiContext, true);
 	const setAskDialog = (command: RpcCommand & { type: "set_ask_dialog" }): RpcResponse => {
 		rpcUiContext.askDialogEnabled = command.enabled === true;
-		return success(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
+		return rpcSuccess(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
 	};
 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
-		output(error(id, command, promptError.message));
+		output(rpcError(id, command, promptError.message));
 
 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Until the
 	// command loop below exists, a dialog answer and the ask-dialog opt-in are handled at once and every
@@ -2058,7 +1775,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
 	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
-	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
+	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(rpcError(undefined, "parse", message)));
 	const rejectStartupDialogs = (): void => {
 		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
 	};
@@ -2094,7 +1811,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}),
 		reportSendError: (action, err) => {
-			output(error(undefined, action, err.message));
+			output(rpcError(undefined, action, err.message));
 		},
 		reportRuntimeError: err => {
 			output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
@@ -2335,13 +2052,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// Handle a single command
 	const handleCommandImpl = async (command: RpcCommand): Promise<RpcResponse> => {
+		if (isRpcSessionCommand(command)) return sessionCommands.handle(command);
 		const id = command.id;
 
 		switch (command.type) {
 			case "negotiate_protocol": {
 				if (command.protocolVersion !== 2)
-					return error(id, "negotiate_protocol", `Unsupported RPC protocol version: ${command.protocolVersion}`);
-				return success(id, "negotiate_protocol", { protocolVersion: 2 });
+					return rpcError(
+						id,
+						"negotiate_protocol",
+						`Unsupported RPC protocol version: ${command.protocolVersion}`,
+					);
+				return rpcSuccess(id, "negotiate_protocol", { protocolVersion: 2 });
 			}
 
 			// =================================================================
@@ -2358,14 +2080,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const outcome = await dispatchOrderedUserInput(command, ticket);
 					if (outcome === "local") {
 						promptResults.discard(ticket);
-						return success(id, "prompt", { agentInvoked: false });
+						return rpcSuccess(id, "prompt", { agentInvoked: false });
 					}
-					if (outcome === "builtin-agent") return success(id, "prompt", { agentInvoked: true });
+					if (outcome === "builtin-agent") return rpcSuccess(id, "prompt", { agentInvoked: true });
 					if (outcome === "cancelled") {
 						promptResults.settle(ticket);
-						return success(id, "prompt");
+						return rpcSuccess(id, "prompt");
 					}
-					return success(id, "prompt");
+					return rpcSuccess(id, "prompt");
 				} catch (promptSetupError) {
 					promptResults.discard(ticket);
 					throw promptSetupError;
@@ -2375,35 +2097,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "steer":
 			case "follow_up": {
 				await dispatchOrderedUserInput(command, undefined);
-				return success(id, command.type);
-			}
-
-			case "remove_queued_message": {
-				if (typeof command.message !== "string") {
-					return error(id, "remove_queued_message", "message must be a string");
-				}
-				if (command.queue !== "steering" && command.queue !== "followUp") {
-					return error(id, "remove_queued_message", 'queue must be "steering" or "followUp"');
-				}
-				return fitRemoveQueuedMessageResponse(
-					id,
-					session.takeQueuedMessage(command.message, command.queue),
-					frameEncoder.maxIntactFrameBytes,
-				);
-			}
-
-			case "promote_queued_message": {
-				if (typeof command.message !== "string") {
-					return error(id, "promote_queued_message", "message must be a string");
-				}
-				return success(id, "promote_queued_message", { promoted: session.promoteQueuedMessage(command.message) });
+				return rpcSuccess(id, command.type);
 			}
 
 			case "abort": {
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
-				return success(id, "abort");
+				return rpcSuccess(id, "abort");
 			}
 
 			case "abort_and_restore_queue": {
@@ -2430,7 +2131,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
 					return true;
 				});
-				return success(id, "abort_and_deliver_queue", { aborted });
+				return rpcSuccess(id, "abort_and_deliver_queue", { aborted });
 			}
 
 			case "resume": {
@@ -2443,7 +2144,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await Promise.race([resuming, admitted.promise]);
 					resuming.catch(onPromptError(id, "resume"));
 				});
-				return success(id, "resume");
+				return rpcSuccess(id, "resume");
 			}
 
 			case "abort_and_prompt": {
@@ -2463,7 +2164,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						promptResults.fail(ticket, promptError.message);
 					},
 				);
-				return success(id, "abort_and_prompt");
+				return rpcSuccess(id, "abort_and_prompt");
 			}
 
 			case "clear_context": {
@@ -2476,13 +2177,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				try {
 					const result = await session.resetSessionContext();
 					if (!result) {
-						return error(id, "clear_context", new SessionBusyError("clear the context").message, "session_busy");
+						return rpcError(
+							id,
+							"clear_context",
+							new SessionBusyError("clear the context").message,
+							"session_busy",
+						);
 					}
 					inputGate.commitSessionChange(command);
 					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
 					promptResults.abortOpen();
 					void settleWatcher.check();
-					return success(id, "clear_context", { droppedCount: result.droppedCount });
+					return rpcSuccess(id, "clear_context", { droppedCount: result.droppedCount });
 				} finally {
 					clearingContext = undefined;
 					clear.resolve();
@@ -2496,7 +2202,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Fast refusal before the goal controller voids a waiting continuation;
 				// fork() repeats the check after each of its own awaits.
 				if (command.type === "fork" && session.isBusyForSnapshot) {
-					return error(id, "fork", new SessionBusyError("fork the session").message, "session_busy");
+					return rpcError(id, "fork", new SessionBusyError("fork the session").message, "session_busy");
 				}
 				const requestedModel =
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
@@ -2516,7 +2222,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel);
 				} catch (err) {
 					// fork() refuses when work started while its transition awaited.
-					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
+					if (err instanceof SessionBusyError) return rpcError(id, command.type, err.message, "session_busy");
 					throw err;
 				} finally {
 					// Branch and fork switch files in-process without detaching a run (fork requires idle).
@@ -2534,19 +2240,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
 				}
-				return success(id, result.type, result.data);
+				return rpcSuccess(id, result.type, result.data);
 			}
 
 			case "navigate_tree": {
-				if (typeof command.entryId !== "string") return error(id, "navigate_tree", "entryId must be a string");
+				if (typeof command.entryId !== "string") return rpcError(id, "navigate_tree", "entryId must be a string");
 				// Validation first: a refused navigation must not cancel the running side question or touch the goal.
 				if (!session.sessionManager.getEntry(command.entryId)) {
-					return error(id, "navigate_tree", `Entry ${command.entryId} not found`, "entry_not_found");
+					return rpcError(id, "navigate_tree", `Entry ${command.entryId} not found`, "entry_not_found");
 				}
 				// As `fork`: a run would keep writing into the branch the leaf just left.
 				if (session.isBusyForSnapshot) {
 					const busy = new SessionBusyError("navigate the session tree");
-					return error(id, "navigate_tree", busy.message, "session_busy");
+					return rpcError(id, "navigate_tree", busy.message, "session_busy");
 				}
 				await btw.close();
 				// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
@@ -2563,7 +2269,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						requireIdle: true,
 					});
 				} catch (err) {
-					if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
+					if (err instanceof SessionBusyError) return rpcError(id, "navigate_tree", err.message, "session_busy");
 					throw err;
 				} finally {
 					await goalController.endSessionChange();
@@ -2571,32 +2277,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await goalController.settled();
 				}
 				if (result.reopenAsk) {
-					return error(
+					return rpcError(
 						id,
 						"navigate_tree",
 						"Re-answering an ask is not available over RPC; select another entry",
 						"ask_reanswer_unsupported",
 					);
 				}
-				return success(id, "navigate_tree", {
+				return rpcSuccess(id, "navigate_tree", {
 					cancelled: result.cancelled,
 					aborted: result.aborted,
 					editorText: result.editorText,
 				});
-			}
-
-			case "abort_branch_summary": {
-				session.abortBranchSummary();
-				return success(id, "abort_branch_summary");
-			}
-
-			case "set_label": {
-				if (typeof command.entryId !== "string") return error(id, "set_label", "entryId must be a string");
-				if (command.label !== undefined && typeof command.label !== "string") {
-					return error(id, "set_label", "label must be a string");
-				}
-				session.sessionManager.appendLabelChange(command.entryId, command.label);
-				return success(id, "set_label");
 			}
 
 			case "open_session": {
@@ -2625,134 +2317,29 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
 				}
-				return success(id, "open_session", result);
+				return rpcSuccess(id, "open_session", result);
 			}
 
 			// =================================================================
 			// State
 			// =================================================================
 
-			case "get_state": {
-				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
-				await goalController.settled();
-				const queuedMessages = session.getQueuedMessages();
-				const state: RpcSessionState = {
-					model: session.model,
-					thinkingLevel: session.thinkingLevel,
-					configuredThinkingLevel: session.configuredThinkingLevel(),
-					thinkingLevels: session.getAvailableEffortSelectors(),
-					isStreaming: session.isStreaming,
-					isCompacting: session.isCompacting,
-					steeringMode: session.steeringMode,
-					followUpMode: session.followUpMode,
-					interruptMode: session.interruptMode,
-					sessionFile: session.sessionFile,
-					sessionId: session.sessionManager.getSessionId(),
-					sessionName: session.sessionName,
-					autoCompactionEnabled: session.autoCompactionEnabled,
-					queuedMessageCount: session.queuedMessageCount,
-					hasPendingAsyncWork: session.wakeSources !== undefined,
-					// A scheduled goal continuation will start a turn: not settled.
-					isSettled: isSessionSettled(session, goalTurnScheduled),
-					queuedMessages: {
-						steering: [...queuedMessages.steering],
-						followUp: [...queuedMessages.followUp],
-						liveSteered: queuedMessages.liveSteered,
-					},
-					todoPhases: session.getTodoPhases(),
-					fastModeEnabled: session.isFastModeEnabled(),
-					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
-					fastModeActive: session.isFastModeActive(),
-					slowModeSupported: session.isSlowModeSupported(),
-					slowModeEnabled: session.isSlowModeEnabled(),
-					slowModeScope: session.getSlowModeScope(),
-					usageLimit: session.getUsageLimitState(),
-					messageCount: session.messages.length,
-					systemPrompt: session.systemPrompt,
-					dumpTools: session.agent.state.tools.map(tool => ({
-						name: tool.name,
-						description: tool.description,
-						parameters: toolWireSchema(tool),
-						examples: tool.examples,
-					})),
-					contextUsage: session.getContextUsage(),
-					goal: session.getGoalModeState() ?? null,
-				};
-				return success(id, "get_state", state);
-			}
-
-			case "set_fast_mode": {
-				const supported = session.setFastMode(command.enabled);
-				if (command.enabled && !supported) {
-					return error(id, "set_fast_mode", "Fast mode is unavailable for the current model.");
-				}
-				return success(id, "set_fast_mode", {
-					enabled: session.isFastModeEnabled(),
-					active: session.isFastModeActive(),
-				});
-			}
-
-			case "set_slow_mode": {
-				// A truthy non-boolean must not flip a persisted global setting.
-				if (typeof command.enabled !== "boolean") {
-					return error(id, "set_slow_mode", "set_slow_mode requires boolean enabled");
-				}
-				const supported = session.setSlowMode(command.enabled);
-				if (command.enabled && !supported) {
-					return error(id, "set_slow_mode", "Slow mode is unavailable for the current model.");
-				}
-				return success(id, "set_slow_mode", { enabled: session.isSlowModeEnabled() });
-			}
-
 			case "goal": {
 				try {
-					return success(id, "goal", await goalController.handle(command));
+					return rpcSuccess(id, "goal", await goalController.handle(command));
 				} catch (goalError) {
-					return error(id, "goal", goalError instanceof Error ? goalError.message : String(goalError));
+					return rpcError(id, "goal", goalError instanceof Error ? goalError.message : String(goalError));
 				}
 			}
 
 			case "set_ask_dialog":
 				return setAskDialog(command);
 
-			case "get_available_commands": {
-				return success(id, "get_available_commands", { commands: await getAvailableCommands() });
-			}
-
-			case "get_entries": {
-				try {
-					return success(
-						id,
-						"get_entries",
-						selectRpcEntries(
-							session.sessionManager.getEntries(),
-							session.sessionManager.getLeafId(),
-							command.since,
-						),
-					);
-				} catch (err) {
-					return error(id, "get_entries", err instanceof Error ? err.message : String(err), "unknown_since");
-				}
-			}
-
-			case "get_tree": {
-				return success(id, "get_tree", {
-					tree: session.sessionManager.getTree(),
-					leafId: session.sessionManager.getLeafId(),
-				});
-			}
-
-			case "set_todos": {
-				session.commitTodoPhases(command.phases);
-				const phases = session.getTodoPhases();
-				return success(id, "set_todos", { todoPhases: phases });
-			}
-
 			case "set_host_tools": {
 				const tools = normalizeHostToolDefinitions(command.tools);
 				const rpcTools = hostToolBridge.setTools(tools);
 				await session.refreshRpcHostTools(rpcTools);
-				return success(id, "set_host_tools", { toolNames: tools.map(tool => tool.name) });
+				return rpcSuccess(id, "set_host_tools", { toolNames: tools.map(tool => tool.name) });
 			}
 
 			case "live_start":
@@ -2760,372 +2347,55 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const sdpOffer = command.type === "live_connect" ? command.sdpOffer : undefined;
 				// The frame is untyped input: without an offer, live_connect would open the host microphone.
 				if (command.type === "live_connect" && (typeof sdpOffer !== "string" || !sdpOffer.trim())) {
-					return error(id, command.type, "live_connect requires a non-empty sdpOffer");
+					return rpcError(id, command.type, "live_connect requires a non-empty sdpOffer");
 				}
-				if (dictationBridge.active) return error(id, command.type, "End dictation before starting live voice");
+				if (dictationBridge.active) return rpcError(id, command.type, "End dictation before starting live voice");
 				if (sessionChangesInProgress > 0 || shutdownState.requested)
-					return error(id, command.type, "Session is changing or shutting down");
+					return rpcError(id, command.type, "Session is changing or shutting down");
 				try {
-					return success(
+					return rpcSuccess(
 						id,
 						command.type,
 						await liveBridge.start({ voice: command.voice, instructions: command.instructions, sdpOffer }),
 					);
 				} catch (err) {
-					return error(id, command.type, err instanceof Error ? err.message : String(err));
+					return rpcError(id, command.type, err instanceof Error ? err.message : String(err));
 				}
 			}
 
 			case "live_stop": {
 				await liveBridge.stop();
-				return success(id, "live_stop");
+				return rpcSuccess(id, "live_stop");
 			}
 
 			case "live_mute": {
 				try {
-					return success(id, "live_mute", liveBridge.setMuted(command.muted));
+					return rpcSuccess(id, "live_mute", liveBridge.setMuted(command.muted));
 				} catch (err) {
-					return error(id, "live_mute", err instanceof Error ? err.message : String(err));
+					return rpcError(id, "live_mute", err instanceof Error ? err.message : String(err));
 				}
 			}
 
 			case "dictation_start": {
-				if (liveBridge.active) return error(id, "dictation_start", "End live voice before starting dictation");
+				if (liveBridge.active) return rpcError(id, "dictation_start", "End live voice before starting dictation");
 				if (sessionChangesInProgress > 0 || shutdownState.requested)
-					return error(id, "dictation_start", "Session is changing or shutting down");
+					return rpcError(id, "dictation_start", "Session is changing or shutting down");
 				if (!cfgSttEnabled.get(session.settings))
-					return error(id, "dictation_start", "Speech-to-text is disabled. Enable it in settings: stt.enabled");
+					return rpcError(id, "dictation_start", "Speech-to-text is disabled. Enable it in settings: stt.enabled");
 				await dictationBridge.start(command.captureId);
-				return success(id, "dictation_start");
+				return rpcSuccess(id, "dictation_start");
 			}
 
 			case "dictation_stop": {
-				return success(id, "dictation_stop", await dictationBridge.stop());
+				return rpcSuccess(id, "dictation_stop", await dictationBridge.stop());
 			}
 
 			case "set_host_uri_schemes": {
 				try {
 					const schemes = hostUriBridge.setSchemes(command.schemes);
-					return success(id, "set_host_uri_schemes", { schemes });
+					return rpcSuccess(id, "set_host_uri_schemes", { schemes });
 				} catch (err) {
-					return error(id, "set_host_uri_schemes", err instanceof Error ? err.message : String(err));
-				}
-			}
-
-			case "set_subagent_subscription": {
-				if (!subagentRegistry) {
-					return error(id, "set_subagent_subscription", "Subagent event bus is unavailable");
-				}
-				if (!isSubagentSubscriptionLevel(command.level)) {
-					return error(
-						id,
-						"set_subagent_subscription",
-						`Invalid subagent subscription level: ${String(command.level)}`,
-					);
-				}
-				subagentRegistry.setSubscriptionLevel(command.level);
-				return success(id, "set_subagent_subscription", { level: subagentRegistry.getSubscriptionLevel() });
-			}
-
-			case "set_event_filter": {
-				const events = command.events;
-				if (
-					events !== null &&
-					(!Array.isArray(events) || !events.every(event => typeof event === "string" && event.length > 0))
-				) {
-					return error(id, "set_event_filter", "events must be null or an array of non-empty event type strings");
-				}
-				const messageUpdates = command.messageUpdates === undefined ? "full" : command.messageUpdates;
-				if (messageUpdates !== "full" && messageUpdates !== "delta") {
-					return error(id, "set_event_filter", 'messageUpdates must be "full" or "delta"');
-				}
-				return success(id, "set_event_filter", {
-					events: sessionEvents.setFilter(events, messageUpdates),
-					messageUpdates,
-				});
-			}
-
-			case "get_subagents": {
-				if (!subagentRegistry) {
-					return error(id, "get_subagents", "Subagent event bus is unavailable");
-				}
-				return success(id, "get_subagents", { subagents: subagentRegistry.getSubagents() });
-			}
-
-			case "get_subagent_messages": {
-				if (!subagentRegistry) {
-					return error(id, "get_subagent_messages", "Subagent event bus is unavailable");
-				}
-				try {
-					if (command.fromByte !== undefined && !Number.isFinite(command.fromByte)) {
-						return error(id, "get_subagent_messages", "fromByte must be a finite number");
-					}
-					const sessionFile = subagentRegistry.resolveSessionFile(command);
-					const transcript = await readRpcSubagentTranscript(sessionFile, command.fromByte);
-					return success(id, "get_subagent_messages", transcript);
-				} catch (err) {
-					return error(id, "get_subagent_messages", err instanceof Error ? err.message : String(err));
-				}
-			}
-
-			case "cancel_subagent": {
-				if (!subagentRegistry) {
-					return error(id, "cancel_subagent", "Subagent event bus is unavailable");
-				}
-				if (typeof command.subagentId !== "string" || command.subagentId.length === 0) {
-					return error(id, "cancel_subagent", "`subagentId` must be a non-empty string.");
-				}
-				try {
-					const cancelled = await handleRpcCancelSubagent(subagentRegistry, command.subagentId);
-					return success(id, "cancel_subagent", { cancelled });
-				} catch (err) {
-					return error(id, "cancel_subagent", err instanceof Error ? err.message : String(err));
-				}
-			}
-
-			case "steer_subagent": {
-				if (!subagentRegistry) {
-					return error(id, "steer_subagent", "Subagent event bus is unavailable");
-				}
-				if (typeof command.subagentId !== "string" || command.subagentId.length === 0) {
-					return error(id, "steer_subagent", "`subagentId` must be a non-empty string.");
-				}
-				if (typeof command.message !== "string" || !command.message.trim()) {
-					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
-				}
-				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
-				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
-			}
-
-			// =================================================================
-			// Model
-			// =================================================================
-
-			case "set_model": {
-				const model = await findRpcModel(session, command.provider, command.modelId);
-				if (!model) {
-					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
-				}
-				await selectRpcModel(session, model, command.role);
-				if (command.thinkingLevel !== undefined) session.setThinkingLevel(command.thinkingLevel);
-				return success(id, "set_model", model);
-			}
-
-			case "cycle_model": {
-				const result = await session.cycleModel("forward", { compact: false });
-				if (!result) {
-					return success(id, "cycle_model", null);
-				}
-				return success(id, "cycle_model", result);
-			}
-
-			case "get_available_models": {
-				await session.modelRegistry.awaitBackgroundRefresh();
-				const models = session.getAvailableModels();
-				return success(id, "get_available_models", { models });
-			}
-
-			case "get_model_picker": {
-				const limit = command.limit ?? DEFAULT_MODEL_PICKER_LIMIT;
-				if (!Number.isInteger(limit) || limit < 1) {
-					return error(id, "get_model_picker", "`limit` must be a positive integer.");
-				}
-				await session.modelRegistry.awaitBackgroundRefresh();
-				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
-			}
-
-			// =================================================================
-			// Thinking
-			// =================================================================
-
-			case "set_thinking_level": {
-				session.setThinkingLevel(command.level);
-				return success(id, "set_thinking_level");
-			}
-
-			case "cycle_thinking_level": {
-				const level = session.cycleThinkingLevel();
-				if (!level) {
-					return success(id, "cycle_thinking_level", null);
-				}
-				return success(id, "cycle_thinking_level", { level });
-			}
-
-			case "get_available_thinking_levels": {
-				// Pi-compatible discovery: the selectable levels for the live model,
-				// including `off` where the model can stop thinking (the
-				// effort-only helper excludes it). OMP-only `auto`/`inherit` are
-				// intentionally omitted — that selector stays an OMP dialect.
-				return success(id, "get_available_thinking_levels", {
-					levels: canTurnThinkingOff(session.model)
-						? [ThinkingLevel.Off, ...session.getAvailableThinkingLevels()]
-						: [...session.getAvailableThinkingLevels()],
-				});
-			}
-
-			// =================================================================
-			// Queue Modes
-			// =================================================================
-
-			case "set_steering_mode": {
-				applyRpcQueueModeCommand(session, command);
-				return success(id, "set_steering_mode");
-			}
-
-			case "set_follow_up_mode": {
-				applyRpcQueueModeCommand(session, command);
-				return success(id, "set_follow_up_mode");
-			}
-
-			case "set_interrupt_mode": {
-				applyRpcQueueModeCommand(session, command);
-				return success(id, "set_interrupt_mode");
-			}
-
-			// =================================================================
-			// Compaction
-			// =================================================================
-
-			case "compact": {
-				const result = await session.compact(command.customInstructions);
-				return success(id, "compact", result ?? null);
-			}
-
-			case "set_auto_compaction": {
-				session.setAutoCompactionEnabled(command.enabled);
-				return success(id, "set_auto_compaction");
-			}
-
-			// =================================================================
-			// Cache warming
-			// =================================================================
-
-			case "set_cache_warming": {
-				if (!CACHE_WARMING_MODES.includes(command.mode)) {
-					return error(id, "set_cache_warming", `Invalid cache warming mode: ${String(command.mode)}`);
-				}
-				const mode = session.setCacheWarmingMode(command.mode);
-				return success(id, "set_cache_warming", { mode });
-			}
-
-			// =================================================================
-			// Retry
-			// =================================================================
-
-			case "set_auto_retry": {
-				session.setAutoRetryEnabled(command.enabled);
-				return success(id, "set_auto_retry");
-			}
-
-			case "abort_retry": {
-				session.abortRetry();
-				return success(id, "abort_retry");
-			}
-
-			// =================================================================
-			// Bash
-			// =================================================================
-
-			case "bash": {
-				// Reject rather than coerce: a falsy non-boolean such as `null` would silently share the output.
-				if (command.excludeFromContext !== undefined && typeof command.excludeFromContext !== "boolean") {
-					return error(id, "bash", "excludeFromContext must be a boolean");
-				}
-				const result = await session.executeBash(command.command, undefined, {
-					excludeFromContext: command.excludeFromContext,
-				});
-				return success(id, "bash", result);
-			}
-
-			case "abort_bash": {
-				session.abortBash();
-				return success(id, "abort_bash");
-			}
-
-			// =================================================================
-			// Session
-			// =================================================================
-
-			case "get_session_stats": {
-				// A resumed session's persisted subagents count toward its credits from the first call.
-				await session.hydratePersistedSubagents();
-				const stats = session.getSessionStats();
-				return success(id, "get_session_stats", stats);
-			}
-
-			case "get_session_lease": {
-				const { sessionIds } = command;
-				if (!Array.isArray(sessionIds) || !sessionIds.every(sessionId => typeof sessionId === "string")) {
-					return error(id, "get_session_lease", "sessionIds must be an array of strings");
-				}
-				return success(id, "get_session_lease", probeSessionLeases(sessionIds));
-			}
-
-			case "export_html": {
-				const path = await session.exportToHtml(command.outputPath);
-				return success(id, "export_html", { path });
-			}
-
-			case "get_branch_messages": {
-				const messages = session.getUserMessagesForBranching();
-				return success(id, "get_branch_messages", { messages });
-			}
-
-			case "get_last_assistant_text": {
-				const text = session.getLastAssistantText();
-				return success(id, "get_last_assistant_text", { text });
-			}
-
-			case "set_session_name": {
-				const name = command.name.trim();
-				if (!name) {
-					return error(id, "set_session_name", "Session name cannot be empty");
-				}
-				const applied = await session.setSessionName(name, "user");
-				if (!applied) {
-					return error(id, "set_session_name", "Session name cannot be empty");
-				}
-				return success(id, "set_session_name");
-			}
-
-			case "handoff": {
-				await session.compact(command.customInstructions, { mode: "handoff" });
-				return success(id, "handoff", {});
-			}
-
-			// =================================================================
-			// Messages
-			// =================================================================
-
-			case "get_messages": {
-				return success(id, "get_messages", { messages: session.messages });
-			}
-
-			case "get_messages_page": {
-				if (session.isStreaming || session.isCompacting)
-					return error(id, "get_messages_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
-				const messages = session.messages;
-				try {
-					return success(
-						id,
-						"get_messages_page",
-						pageRpcMessages(
-							messages,
-							{
-								sessionId: session.sessionManager.getSessionId(),
-								leafId: session.sessionManager.getLeafId(),
-								messageCount: messages.length,
-							},
-							{ cursor: command.cursor, limit: command.limit },
-						),
-					);
-				} catch (pageError) {
-					return error(
-						id,
-						"get_messages_page",
-						pageError instanceof Error ? pageError.message : String(pageError),
-						pageError instanceof RpcMessagesPageError ? pageError.code : undefined,
-					);
+					return rpcError(id, "set_host_uri_schemes", err instanceof Error ? err.message : String(err));
 				}
 			}
 
@@ -3133,24 +2403,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Login
 			// =================================================================
 
-			case "get_login_providers": {
-				const providers = getOAuthProviders()
-					.filter(provider => isLoginListed(provider, session.modelRegistry.authStorage.credentials))
-					.map(provider => ({
-						id: provider.id,
-						name: provider.name,
-						available: provider.available,
-						authenticated:
-							session.modelRegistry.authStorage.keys.source(provider.storeCredentialsAs ?? provider.id) !==
-							undefined,
-					}));
-				return success(id, "get_login_providers", { providers });
-			}
-
 			case "login": {
 				const knownProvider = getOAuthProviders().find(p => p.id === command.providerId);
 				if (!knownProvider) {
-					return error(id, "login", `Unknown OAuth provider: ${command.providerId}`);
+					return rpcError(id, "login", `Unknown OAuth provider: ${command.providerId}`);
 				}
 				const uiCtx = new RpcExtensionUIContext(pendingExtensionRequests, output);
 				// Track whether onAuth has fired. Providers that require interactive
@@ -3200,38 +2456,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						},
 					});
 					await session.refreshAfterLogin(command.providerId);
-					return success(id, "login", { providerId: command.providerId });
+					return rpcSuccess(id, "login", { providerId: command.providerId });
 				} catch (err: unknown) {
-					return error(id, "login", err instanceof Error ? err.message : String(err));
+					return rpcError(id, "login", err instanceof Error ? err.message : String(err));
 				}
-			}
-
-			case "get_logout_accounts": {
-				// An absent provider would list every provider's credentials.
-				if (typeof command.providerId !== "string") {
-					return error(id, "get_logout_accounts", "providerId must be a string");
-				}
-				const accounts = await listLogoutAccounts(
-					session.modelRegistry.authStorage,
-					command.providerId,
-					session.sessionId,
-				);
-				return success(id, "get_logout_accounts", { accounts });
-			}
-
-			case "logout": {
-				if (typeof command.providerId !== "string" || !Number.isInteger(command.credentialId)) {
-					return error(id, "logout", "providerId must be a string and credentialId an integer");
-				}
-				const { removed, remainingSource, signOutError } = await logoutCredential(
-					session,
-					command.providerId,
-					command.credentialId,
-				);
-				if (!removed) {
-					return error(id, "logout", `Credential ${command.credentialId} is not stored for ${command.providerId}`);
-				}
-				return success(id, "logout", { remainingSource, ...(signOutError === undefined ? {} : { signOutError }) });
 			}
 
 			// =================================================================
@@ -3240,57 +2468,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "btw": {
 				const record = await btw.ask(command.question, command.recordId, command.inject === true);
-				return success(id, "btw", { record });
+				return rpcSuccess(id, "btw", { record });
 			}
 
 			case "btw_cancel":
-				return success(id, "btw_cancel", { cancelled: btw.cancel(command.recordId) });
+				return rpcSuccess(id, "btw_cancel", { cancelled: btw.cancel(command.recordId) });
 
 			case "get_btw_history":
-				return success(id, "get_btw_history", { records: await btw.history() });
-
-			// =================================================================
-			// Word prediction
-			// =================================================================
-
-			case "predict_word": {
-				if (!isTextCursor(command.text, command.cursor)) {
-					return error(id, "predict_word", INVALID_TEXT_CURSOR_ERROR);
-				}
-				try {
-					const method = cfgSpellingAutocomplete.get(session.settings);
-					const suffix = await wordPredictor.predict(method, command.text, command.cursor);
-					return success(id, "predict_word", { suffix });
-				} catch (err: unknown) {
-					return error(id, "predict_word", err instanceof Error ? err.message : String(err));
-				}
-			}
-
-			case "predict_word_feedback": {
-				if (!isTextCursor(command.text, command.cursor)) {
-					return error(id, "predict_word_feedback", INVALID_TEXT_CURSOR_ERROR);
-				}
-				if (typeof command.suggestion !== "string" || typeof command.accepted !== "boolean") {
-					return error(id, "predict_word_feedback", "suggestion must be a string and accepted a boolean");
-				}
-				const method = cfgSpellingAutocomplete.get(session.settings);
-				if (method !== "off") {
-					const query = wordQueryAt(command.text, command.cursor);
-					if (query) {
-						textPredictionBackend(method).feedback(
-							query.before,
-							query.prefix,
-							command.suggestion,
-							command.accepted,
-						);
-					}
-				}
-				return success(id, "predict_word_feedback");
-			}
+				return rpcSuccess(id, "get_btw_history", { records: await btw.history() });
 
 			default: {
 				const unknownCommand = command as { type: string };
-				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
+				return rpcError(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
 			}
 		}
 	};
@@ -3319,7 +2508,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const dispatchFrameDeps: RpcInputFrameDeps = {
 		handleCommand,
 		output,
-		errorResponse: error,
+		errorResponse: rpcError,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
 		pendingExtensionRequests,
 		onHostToolResult: frame => hostToolBridge.handleResult(frame),

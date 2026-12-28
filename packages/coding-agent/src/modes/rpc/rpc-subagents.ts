@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
 import { type AgentProgress } from "../../task/task-details";
@@ -279,7 +281,7 @@ export class RpcSubagentRegistry {
 }
 
 /** A running subagent from this session's roster, bound to its live registry ref. */
-export interface RpcOwnedSubagent {
+interface RpcOwnedSubagent {
 	ref: AgentRef;
 	session: AgentSessionHandle;
 }
@@ -296,7 +298,7 @@ export interface RpcOwnedSubagent {
  * `idle` once the parent accepts its result, before the terminal lifecycle
  * frame prunes the roster, and a running ref always holds a live session.
  */
-export function resolveOwnedLiveSubagent(
+function resolveOwnedLiveSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 ): RpcOwnedSubagent | undefined {
@@ -309,4 +311,98 @@ export function resolveOwnedLiveSubagent(
 		return undefined;
 	}
 	return { ref, session: ref.session };
+}
+
+/**
+ * Handle RPC `cancel_subagent`: hard-kill one of this session's running
+ * subagents through the same path as the Agent Hub / collab `kill` command.
+ * Aborting the live turn and releasing the registry ref as an `aborted`
+ * tombstone settles the owning `task` call (foreground or background) with an
+ * aborted result, and disposing the session cancels its nested children.
+ *
+ * Only ids this session reported as running are reachable (see
+ * {@link resolveOwnedLiveSubagent}). Returns `false` (a no-op) for unknown,
+ * finished, or already-cancelled subagents so hosts can treat cancelling a
+ * vanished subagent as success. Rejects when the tombstone cannot be persisted
+ * or the abort fails; the subagent is still detached and disposed.
+ */
+export async function handleRpcCancelSubagent(
+	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
+	subagentId: string,
+): Promise<boolean> {
+	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
+	if (!owned) return false;
+	// Start the release first: it publishes the `aborted` tombstone synchronously,
+	// so the executor cannot accept the run's result (flipping the ref to idle)
+	// while the abort below is still settling. Settle both together so a failed
+	// tombstone write is reported here instead of escaping as an unhandled
+	// rejection while the abort is pending.
+	const [released, aborted] = await Promise.allSettled([
+		AgentLifecycleManager.global().release(subagentId, owned.ref, { tombstone: true }),
+		owned.session.abort({ reason: USER_INTERRUPT_LABEL }),
+	]);
+	if (released.status === "rejected") throw released.reason;
+	if (aborted.status === "rejected") throw aborted.reason;
+	return released.value;
+}
+
+/**
+ * Handle RPC `steer_subagent`: send the host's message to a running subagent
+ * as its user, the same way Agent Hub chat does: `AgentLifecycleManager.ensureLive`,
+ * then `prompt(message, { streamingBehavior: "steer" })` on the subagent's own
+ * session. A mid-turn subagent is steered at its next step boundary; one
+ * between turns starts its next turn. Because this is `prompt()`, extension,
+ * custom and file slash commands run and prompt templates expand as in Agent
+ * Hub chat (unlike RPC `steer`, which rejects extension commands). The message
+ * is recorded in the subagent's transcript, never attributed to the parent.
+ *
+ * Only running subagents this session lists in `get_subagents` are reachable
+ * (see {@link resolveOwnedLiveSubagent}); one whose result the parent already
+ * accepted is refused. A running ref always holds a live session, so
+ * `ensureLive` never revives here; it only cancels an in-flight idle park.
+ *
+ * Resolves once the message is accepted: queued into a running turn, or the
+ * subagent's new turn started (`agent_start`). A refusal before that —
+ * including a prompt dropped by an abort, disposal or usage preflight — is
+ * returned as the error; the rest of the turn is not awaited and later
+ * failures are logged. Returns an error message, or `undefined` once accepted.
+ */
+export async function handleRpcSteerSubagent(
+	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
+	subagentId: string,
+	message: string,
+): Promise<string | undefined> {
+	const notRunning = `Subagent not running: ${subagentId}`;
+	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
+	if (!owned) return notRunning;
+	let session: AgentSessionHandle;
+	try {
+		session = await AgentLifecycleManager.global().ensureLive(subagentId);
+	} catch {
+		return notRunning;
+	}
+	// ensureLive awaits; the id may now belong to a different (same-name) agent,
+	// or the subagent may have finished in the meantime.
+	const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
+	if (current?.ref !== owned.ref || current.session !== session) return notRunning;
+
+	const accepted = Promise.withResolvers<void>();
+	const unsubscribe = session.subscribe(event => {
+		if (event.type === "agent_start") accepted.resolve();
+	});
+	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
+		() => accepted.resolve(),
+		err => {
+			accepted.reject(err);
+			logger.warn("steer_subagent message failed", { subagentId, error: String(err) });
+		},
+	);
+	try {
+		await accepted.promise;
+		return undefined;
+	} catch (err) {
+		return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
+	} finally {
+		unsubscribe();
+	}
 }
