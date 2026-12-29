@@ -19,6 +19,7 @@
 - A session in a tmux window that you named carries that name in its title, in place of the generated code: `🦗 dew: Take over session work` ([docs](../../docs/config-usage.md#session-title-prompt-override))
 - RPC `follow` streams the thinking of a reply and the end of a tool call while it is written, and its compact entries keep thinking, durations, exit codes, changed files, todos, subagents, sources, answers and the output of background jobs
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls
+- RPC `prompt` takes a `sessionId` and is refused in any other session, for clients whose view can be older than the last session change
 
 ### Fixed
 
