@@ -55,8 +55,10 @@ export interface OpenPane {
 	paste(text: string): void;
 	/** A mouse event for the program at cell `x`, `y` of the pane, which it gets as it asked, or not if it did not. */
 	mouse(event: MouseEvent, x: number, y: number): void;
-	/** Whether `key` is a prefix key of its tmux server, such as `C-b`; none is known before it opened. */
+	/** Whether `key` is a prefix key of its tmux server, such as `C-b`. */
 	isPrefix(key: Pick<KeyEvent, "id" | "text">): boolean;
+	/** Whether it has read the prefix keys of its tmux: before, no key can be told one. */
+	knowsPrefix(): boolean;
 	/** The room Home has for it changed. */
 	resize(columns: number, rows: number): void;
 	/**

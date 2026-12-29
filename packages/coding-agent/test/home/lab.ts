@@ -177,11 +177,13 @@ export class Pty implements AsyncDisposable {
 export class Home implements AsyncDisposable {
 	readonly child: Bun.Subprocess;
 
+	/** Home of this checkout, or of the program `omp` names, such as an older one installed. */
 	constructor(
 		lab: Lab,
 		readonly pty: Pty,
+		omp: readonly string[] = [process.execPath, CLI],
 	) {
-		this.child = Bun.spawn([process.execPath, CLI, "home"], { env: lab.env, terminal: pty.terminal });
+		this.child = Bun.spawn([...omp, "home"], { env: lab.env, terminal: pty.terminal });
 	}
 
 	/** Whether the sidebar has the focus: its selected row is marked at its left edge, or it lists nothing. */
@@ -251,14 +253,17 @@ export async function showing(lab: Lab, target: string, text: string, label = "d
 	return (await lab.tmux(["capture-pane", "-p", "-t", target], label)).includes(text);
 }
 
-/** The size of a window, whether Home marked it, and its `window-size`, or `own` for none of its own. */
+/**
+ * The size of a window, whether a Home marked it or left its name there, and its `window-size`, or `own` for none of
+ * its own.
+ */
 export async function windowState(lab: Lab, window: string): Promise<string> {
 	const shown = await lab.tmux([
 		"display-message",
 		"-p",
 		"-t",
 		window,
-		"#{window_width}x#{window_height} #{?@omoi-home,marked,unmarked}",
+		"#{window_width}x#{window_height} #{?#{||:#{@omoi-home},#{@omoi-sizer}},marked,unmarked}",
 	]);
 	const size = await lab.tmux(["show-options", "-wqv", "-t", window, "window-size"]);
 	return `${shown.trim()} ${size.trim() || "own"}`;

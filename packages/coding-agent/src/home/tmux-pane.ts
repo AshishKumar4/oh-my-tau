@@ -28,7 +28,12 @@ import {
 import type { OpenPane, PassCopy, TerminalPane } from "./workspace";
 
 /** Marks a window whose size a Home set, with the pid of that Home. */
+/**
+ * The size mark of a window, `<pid> <size before> <its size>`, as every Home writes it, an older one too; and which
+ * sizer of that process wrote it, `<pid>.<n>`: the phone's, for one, sizes from Home's process.
+ */
 export const SIZED_BY = "@omoi-home";
+export const SIZER = "@omoi-sizer";
 /** At most how often Home draws the pane anew, as its renderer draws frames: what the pane writes faster comes together. */
 const FRAME_MS = 16;
 /** How many seconds Home may fall behind the pane before tmux pauses it and Home takes a new picture. */
@@ -359,8 +364,18 @@ export function keyName(id: string): string | undefined {
 	return prefix + name;
 }
 
-/** A mouse event in the bytes the program asked for, at `x`, `y` of the pane; none when it did not ask for it. */
-export function mouseReport(event: MouseEvent, x: number, y: number, modes: Terminal["modes"]): Buffer | undefined {
+/**
+ * A mouse event in the bytes the program asked for, at `x`, `y` of the pane, which a drag past its edges stays on;
+ * none when it did not ask for it.
+ */
+export function mouseReport(
+	event: MouseEvent,
+	at: { x: number; y: number },
+	terminal: Pick<Terminal, "modes" | "cols" | "rows">,
+): Buffer | undefined {
+	const { modes } = terminal;
+	const x = Math.min(Math.max(at.x, 0), terminal.cols - 1);
+	const y = Math.min(Math.max(at.y, 0), terminal.rows - 1);
 	const tracking = modes.mouseTrackingMode;
 	if (tracking === "none") return undefined;
 	const motion = event.action === "move" || event.action === "drag";
@@ -434,7 +449,7 @@ async function runOn(control: TmuxControl, pane: Ids, { words }: Command): Promi
 /** What one command line passes on, in order: keys by name, together; bytes, together; each paste on its own. */
 type Piece = { readonly kind: "keys"; names: string[] } | { readonly kind: "bytes" | "paste"; data: Buffer };
 
-function piecesOf(inputs: readonly Exclude<Input, Command>[], modes: Terminal["modes"]): Piece[] {
+function piecesOf(inputs: readonly Exclude<Input, Command>[], terminal: Terminal): Piece[] {
 	const pieces: Piece[] = [];
 	for (const input of inputs) {
 		const last = pieces.at(-1);
@@ -443,7 +458,7 @@ function piecesOf(inputs: readonly Exclude<Input, Command>[], modes: Terminal["m
 			else pieces.push({ kind: "keys", names: [input.name] });
 			continue;
 		}
-		const data = input.kind === "mouse" ? mouseReport(input.event, input.x, input.y, modes) : Buffer.from(input.text);
+		const data = input.kind === "mouse" ? mouseReport(input.event, input, terminal) : Buffer.from(input.text);
 		// A click of a program that did not ask for the mouse.
 		if (!data) continue;
 		if (input.kind !== "paste" && last?.kind === "bytes") last.data = Buffer.concat([last.data, data]);
@@ -566,35 +581,36 @@ async function deliver(
 }
 
 /**
- * The commands that give a window a sizer sized, by the mark `mark` (`<owner> <size before> <its size>`), its own size
- * back: when the mark, the manual size and the dimensions are still that sizer's, the size before and the window's own
- * policy come back; when anything of it changed since under its mark, only that mark goes; another's stays.
+ * The commands that give a window the sizer `sizer` sized, by its mark `mark`, its own size back: when the mark, the
+ * sizer, the manual size and the dimensions are still that sizer's, the size before and the window's own policy come
+ * back; when anything of it changed since under its mark, only the mark goes; another's stays, but for a name of
+ * `sizer` an older Home left beside its own mark.
  */
-export function unsizing(window: string, serverPid: string, mark: string): string[] {
-	const [owner = "", before = "", ours = ""] = mark.split(" ");
+export function unsizing(window: string, serverPid: string, mark: string, sizer: string): string[] {
+	const [pid = "", before = "", ours = ""] = mark.split(" ");
 	const [width = "", height = ""] = before.split("x");
 	const [columns = "", rows = ""] = ours.split("x");
+	const bySizer = `#{==:#{${SIZER}},${sizer}}`;
 	const same = all(
 		`#{==:#{pid},${serverPid}}`,
 		`#{==:#{${SIZED_BY}},${mark}}`,
+		bySizer,
 		"#{==:#{window-size},manual}",
 		`#{==:#{window_width},${columns}}`,
 		`#{==:#{window_height},${rows}}`,
 	);
 	const unmark = ["set-option", "-wu", "-t", window, SIZED_BY];
+	const unname = ["set-option", "-wu", "-t", window, SIZER];
 	const back = commandText(
 		["resize-window", "-t", window, "-x", width, "-y", height],
 		["set-option", "-wu", "-t", window, "window-size"],
 		unmark,
+		unname,
 	);
-	const onlyMark = commandText([
-		"if-shell",
-		"-F",
-		"-t",
-		window,
-		`#{m:${owner} *,#{${SIZED_BY}}}`,
-		commandText(unmark),
-	]);
+	const onlyMark = commandText(
+		["if-shell", "-F", "-t", window, all(`#{m:${pid} *,#{${SIZED_BY}}}`, bySizer), commandText(unmark)],
+		["if-shell", "-F", "-t", window, bySizer, commandText(unname)],
+	);
 	return ["if-shell", "-F", "-t", window, same, back, onlyMark];
 }
 
@@ -603,12 +619,12 @@ const MARKED_SIZE = `#{&&:#{==:#{window-size},manual},#{==:#{window_width}x#{win
 /** The size the window had before the first sizer, as the second part of its mark names it. */
 const MARKED_BEFORE = `#{s/^[^ ]+ ([^ ]+).*/\\1/:${SIZED_BY}}`;
 
-/** Names each sizer of this process apart, in the marks it writes: `<pid>.<n>`. */
+/** Names each sizer of this process apart: `<pid>.<n>`. */
 let sizers = 0;
 
 /**
- * A sizer's hold on the size of a window of one pane, which it marks `<owner> <size before> <its size>`, `<owner>`
- * being `<pid>.<n>`. In with `take`: the latest to take the room sizes the window. On with `fit`, while it holds it.
+ * A sizer's hold on the size of a window of one pane, which it marks `<pid> <size before> <its size>` and names itself
+ * in, `<pid>.<n>`. In with `take`: the latest to take the room sizes the window. On with `fit`, while it holds it.
  * Out with `release`, which gives the size back while the mark is still its own. A window no sizer marked is taken as
  * long as its owner gave it no policy of its own; one another sizer marked is taken over, its size before kept. A sizer
  * whose mark is gone only looks from then on, until it takes the room again.
@@ -644,16 +660,19 @@ class WindowSize {
 		return this.#then(() => this.#fitNow());
 	}
 
-	/** The window's mark is now `mark`: one of another owner, or none, means the window is not this sizer's any more. */
-	marked(mark: string): void {
-		if (!mark.startsWith(`${this.owner} `)) this.#holding.set(false);
+	/**
+	 * The window is now named `sizer` and marked `mark`: by another sizer, by another Home, or by none, it is not this
+	 * sizer's any more.
+	 */
+	marked(sizer: string, mark: string): void {
+		if (sizer !== this.owner || !mark.startsWith(`${process.pid} `)) this.#holding.set(false);
 	}
 
 	/** Gives the window its size back, if this sizer set it and nobody changed it since. */
 	async release(): Promise<void> {
 		await this.#work;
 		if (!this.#mark) return;
-		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, this.#mark)).catch(error =>
+		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, this.#mark, this.owner)).catch(error =>
 			logger.debug("Could not give a tmux window its size back", { error: String(error) }),
 		);
 	}
@@ -684,7 +703,9 @@ class WindowSize {
 
 	async #fitNow(): Promise<void> {
 		if (!this.#holding.peek() || !this.#mark) return;
-		this.#holding.set(await this.#resize(all(`#{==:#{${SIZED_BY}},${this.#mark}}`, MARKED_SIZE)));
+		this.#holding.set(
+			await this.#resize(all(`#{==:#{${SIZED_BY}},${this.#mark}}`, `#{==:#{${SIZER}},${this.owner}}`, MARKED_SIZE)),
+		);
 	}
 
 	/**
@@ -697,7 +718,8 @@ class WindowSize {
 		const before = `#{?#{${SIZED_BY}},${MARKED_BEFORE},#{window_width}x#{window_height}}`;
 		const ours = all(`#{==:#{pid},${this.#target.pid}}`, "#{==:#{window_panes},1}", condition);
 		const line = guardedLine(window, ours, [
-			["set-option", "-w", "-F", "-t", window, SIZED_BY, `${this.owner} ${before} ${columns}x${rows}`],
+			["set-option", "-w", "-F", "-t", window, SIZED_BY, `${process.pid} ${before} ${columns}x${rows}`],
+			["set-option", "-w", "-t", window, SIZER, this.owner],
 			["resize-window", "-t", window, "-x", String(columns), "-y", String(rows)],
 			["display-message", "-p", "-t", window, `#{${SIZED_BY}}`],
 		]);
@@ -751,7 +773,8 @@ export class TmuxPane implements OpenPane {
 	#inside = false;
 	readonly #sizing = signal(false);
 	readonly #title = signal("");
-	#prefixes: readonly string[] = [];
+	/** The prefix keys of its tmux, once read. */
+	#prefixes: readonly string[] | undefined;
 
 	constructor(listed: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy) {
 		this.#target = targetOf(listed.id);
@@ -823,7 +846,11 @@ export class TmuxPane implements OpenPane {
 
 	isPrefix(key: Pick<KeyEvent, "id" | "text">): boolean {
 		const name = key.text === undefined ? keyName(key.id) : undefined;
-		return name !== undefined && this.#prefixes.includes(name);
+		return name !== undefined && this.#prefixes?.includes(name) === true;
+	}
+
+	knowsPrefix(): boolean {
+		return this.#prefixes !== undefined;
 	}
 
 	takeRoom(): void {
@@ -942,7 +969,7 @@ export class TmuxPane implements OpenPane {
 			for (const pane of others) this.#paused.add(pane);
 			this.#setup = [
 				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:${SUBSCRIBED}`)}`,
-				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${ids.window}:#{${SIZED_BY}}`)}`,
+				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${ids.window}:#{${SIZER}} #{${SIZED_BY}}`)}`,
 				...others.map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
 			];
 			if (known.window_panes === "1") {
@@ -1087,9 +1114,11 @@ export class TmuxPane implements OpenPane {
 			this.#leave.resolve();
 		// detach-on-destroy off moves a client whose session ended to another session.
 		else if (kind === "%session-changed" && first !== ids.session) this.#leave.resolve();
-		else if (kind === "%subscription-changed" && first === MARK_SUBSCRIPTION)
-			this.#size?.marked(line.slice(line.indexOf(" : ") + 3));
-		else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
+		else if (kind === "%subscription-changed" && first === MARK_SUBSCRIPTION) {
+			const value = line.slice(line.indexOf(" : ") + 3);
+			const space = value.indexOf(" ");
+			this.#size?.marked(value.slice(0, space), value.slice(space + 1));
+		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
 			const [dead = "", pid = "", clipboard, passthrough, ...title] = line.slice(line.indexOf(" : ") + 3).split(" ");
 			this.#title.set(title.join(" "));
 			if (dead === "1" || pid !== ids.pid) this.#leave.resolve();
@@ -1140,7 +1169,7 @@ export class TmuxPane implements OpenPane {
 		const batch = this.#queue.splice(0, until < 0 ? this.#queue.length : until);
 		const pieces = piecesOf(
 			batch.filter((input): input is Exclude<Input, Command> => input.kind !== "command"),
-			terminal.modes,
+			terminal,
 		);
 		if (pieces.length === 0) return this.#pump();
 		this.#sending = true;

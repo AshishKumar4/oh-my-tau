@@ -24,6 +24,8 @@ const RESET = "\x1b[0m";
 export interface PaneView {
 	rows: string[];
 	cursor?: { row: number; col: number };
+	/** Whether it shows the pane's screen as it is now: a picture of it, not its history. */
+	isLive: boolean;
 }
 
 /** What all panes of one Home share: one selection at a time, and where a copy of it goes. */
@@ -127,7 +129,7 @@ export class PaneScreen {
 		this.#version();
 		this.pane.version();
 		const terminal = this.#follow();
-		if (!terminal) return { rows: [] };
+		if (!terminal) return { rows: [], isLive: false };
 		const buffer = terminal.buffer.active;
 		const cursorX = Math.min(terminal.cols - 1, buffer.cursorX);
 		const cursorY = buffer.cursorY;
@@ -160,9 +162,12 @@ export class PaneScreen {
 			drawn.push(text.includes("\x1b[") ? `${text}${RESET}` : text);
 		}
 		this.#shown = shown;
-		const seen = this.#scroll === 0 && terminal.modes.cursorVisible;
+		const isLive = this.#scroll === 0;
+		const seen = isLive && terminal.modes.cursorVisible;
 		const cursor = seen ? { row: cursorY - this.#top, col: cursorX - this.#left } : undefined;
-		return cursor && cursor.row < rows && cursor.col < columns ? { rows: drawn, cursor } : { rows: drawn };
+		return cursor && cursor.row < rows && cursor.col < columns
+			? { rows: drawn, cursor, isLive }
+			: { rows: drawn, isLive };
 	}
 
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
