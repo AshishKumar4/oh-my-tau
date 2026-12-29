@@ -3,7 +3,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { Transcript } from "@oh-my-pi/pi-coding-agent/remote/transcript";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { bytesRead, longConversation } from "./conversations";
+import { bytesRead, heldBytes, longConversation } from "./conversations";
 
 type Entry = Record<string, any>;
 
@@ -95,42 +95,130 @@ it("reads back from the end, with long messages in parts and each result after i
 	transcript.close();
 });
 
+const text = (words: string) => ({ type: "text", text: words });
+const write = (file: string, lines: { json: string }[]) => fs.writeFile(file, lines.map(({ json }) => json).join(""));
+/** What a cold reader keeps of a long file is where each line is: some 40 bytes a line, a few MB here. */
+const INDEX_BYTES = 24 << 20;
+
+it("is on the branch the file selects, or the one the session names, wherever that is", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("branched.jsonl");
+	const start = user(null, "Start");
+	const asked = reply(start.id, text("Which way?"));
+	const left = user(asked.id, "Left");
+	const wentLeft = reply(left.id, text("Gone left"));
+	const right = user(asked.id, "Right");
+	const wentRight = reply(right.id, text("Gone right"));
+	// What a late reply on the left cost, written once the session had gone right: it keeps the leaf there.
+	const late = line(wentLeft.id, { activeLeafId: wentRight.id, purpose: "late" }, "model_usage");
+	await write(file, [start, asked, left, wentLeft, right, wentRight, late]);
+	const transcript = new Transcript(file);
+	expect(words((await transcript.page()).entries)).toEqual(["Start", "Which way?", "Right", "Gone right"]);
+	expect(transcript.leaf).toBe(wentRight.id);
+	transcript.close();
+
+	// The session stepped back to the left, which no line of the file tells: a reader opened anew goes there.
+	const cold = new Transcript(file);
+	expect(await cold.goTo(wentLeft.id)).toBe(true);
+	expect(words((await cold.page()).entries)).toEqual(["Start", "Which way?", "Left", "Gone left"]);
+	// A line after the entry that shows nothing keeps its place: it is the leaf a phone names.
+	const cost = line(wentLeft.id, { purpose: "reply" }, "model_usage");
+	await fs.appendFile(file, cost.json);
+	expect(await cold.goTo(wentLeft.id)).toBe(true);
+	expect(cold.leaf).toBe(cost.id);
+	expect(await cold.goTo("nowhere")).toBe(false);
+	cold.close();
+});
+
+it("shows each call with the result of the branch walked, also when a page starts inside its message", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("answered.jsonl");
+	const start = user(null, "Ask me");
+	const asked = reply(start.id, call("q"));
+	const first = result(asked.id, "q", "Postgres");
+	const usedFirst = reply(first.id, text("Using it"));
+	await write(file, [start, asked, first, usedFirst]);
+	const transcript = new Transcript(file);
+	expect(JSON.stringify((await transcript.page()).entries)).toContain("Postgres");
+	// Answered again from the tree: a result beside the first, and the conversation goes on from it.
+	const second = result(asked.id, "q", "SQLite");
+	const usedSecond = reply(second.id, text("Using it"));
+	await fs.appendFile(file, second.json + usedSecond.json);
+	const again = JSON.stringify((await transcript.page()).entries);
+	expect(again).toContain("SQLite");
+	expect(again).not.toContain("Postgres");
+	transcript.close();
+
+	// A message in parts, its results after it: a reader opened anew, asked for what is before its third part, as
+	// a phone that kept that page asks after the service started again.
+	const go = user(null, "Go");
+	const calls = Array.from({ length: 20 }, (_, index) => `p${index}`);
+	const long = reply(go.id, ...calls.flatMap(id => [{ type: "thinking", thinking: `about ${id}` }, call(id)]));
+	const lines = [go, long];
+	for (const id of calls) lines.push(result(lines.at(-1)!.id, id));
+	await write(file, [...lines, reply(lines.at(-1)!.id, text("Done"))]);
+	const cold = new Transcript(file);
+	const before = await cold.older(`${long.id}#2`);
+	expect(words(before!.entries)).toEqual([
+		"Go",
+		"about p0+p0+about p1+p1+about p2+p2+about p3+p3",
+		"=p0",
+		"=p1",
+		"=p2",
+		"=p3",
+		"about p4+p4+about p5+p5+about p6+p6+about p7+p7",
+		"=p4",
+		"=p5",
+		"=p6",
+		"=p7",
+	]);
+	cold.close();
+});
+
 it.skipIf(process.platform !== "linux")(
-	"finds an entry it never met in a bounded part of a long file, and forgets that part when it is not there",
+	"finds any entry of a long file by its id after a restart, and keeps only where each line is",
 	async () => {
 		using dir = TempDir.createSync("@pi-remote-transcript-");
 		const file = dir.join("long.jsonl");
 		const ids = await longConversation(file, 200);
+		const held = heldBytes();
+		// A phone kept these from before the service started again: the first entry, a page far back.
 		const transcript = new Transcript(file);
-		const newest = await transcript.page();
-		expect(newest.entries.length).toBeGreaterThan(0);
+		expect(await transcript.whole(ids[0]!)).toMatchObject({ id: ids[0] });
+		const page = await transcript.older(ids[1_000]!);
+		expect(page?.entries.map(entry => entry.id)).toEqual(ids.slice(1_000 - 16, 1_000));
+		expect(page?.hasMore).toBe(true);
+		expect(heldBytes() - held).toBeLessThan(INDEX_BYTES);
 
-		// What a client was sent, it may ask again for: read, and nothing more.
-		let before = bytesRead();
-		expect(await transcript.whole(String(newest.entries[0]!.id))).toBeDefined();
-		expect(await transcript.goTo(String(newest.entries.at(-1)!.id))).toBe(true);
-		expect(bytesRead() - before).toBeLessThan(1 << 20);
-
-		// An entry it never met, as one a client kept from before the service started again: no reading at all for
-		// an entry or a step back, and a bounded search for an older page.
-		before = bytesRead();
+		// One that is nowhere is told, and costs nothing more once the file was read.
+		const before = bytesRead();
 		expect(await transcript.whole("nowhere")).toBeUndefined();
+		expect(await transcript.older("nowhere")).toBeUndefined();
 		expect(await transcript.goTo("nowhere")).toBe(false);
 		expect(bytesRead() - before).toBeLessThan(1 << 20);
-		before = bytesRead();
-		expect(await transcript.older("nowhere")).toBeUndefined();
-		const searched = bytesRead() - before;
-		expect(searched).toBeGreaterThan(32 << 20);
-		expect(searched).toBeLessThan(80 << 20);
-		// What it read for it is forgotten: asked again, it reads the same again, no more.
-		before = bytesRead();
-		expect(await transcript.older("nowhere")).toBeUndefined();
-		expect(Math.abs(bytesRead() - before - searched)).toBeLessThan(2 << 20);
+		transcript.close();
+	},
+	60_000,
+);
 
-		// One that is there, within the search, gives its page, and what is before it is read as the user goes on.
-		const target = ids[ids.length - 30_000]!;
-		const page = await transcript.older(target);
-		expect(page?.entries.at(-1)?.id).toBe(ids[ids.length - 30_001]);
+it.skipIf(process.platform !== "linux")(
+	"goes on from a parent a long way back in one jump, keeping only where each line is",
+	async () => {
+		using dir = TempDir.createSync("@pi-remote-transcript-");
+		const file = dir.join("far.jsonl");
+		const start = user(null, "Start");
+		const answered = reply(start.id, text("First answer"));
+		await write(file, [start, answered]);
+		// A long way down one branch, then back to the first answer and on from there.
+		await longConversation(file, 200, { parent: answered.id, append: true });
+		const again = user(answered.id, "Again");
+		await fs.appendFile(file, again.json + reply(again.id, text("Done again")).json);
+		const held = heldBytes();
+		const transcript = new Transcript(file);
+		const page = await transcript.page();
+		expect(words(page.entries)).toEqual(["Start", "First answer", "Again", "Done again"]);
+		expect(page.hasMore).toBe(false);
+		expect(heldBytes() - held).toBeLessThan(INDEX_BYTES);
 		transcript.close();
 	},
 	60_000,

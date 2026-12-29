@@ -9,7 +9,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { lineReader, type MeshPeer } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import { sessionEndpoint } from "./session-endpoint";
-import { Transcript } from "./transcript";
+import { Transcript, type TranscriptPage } from "./transcript";
 
 type Json = Record<string, unknown>;
 
@@ -28,6 +28,12 @@ export function runningReply(snapshot: Partial<RpcFollowSnapshot>): RpcFollowSna
 		...(thinking ? [{ type: "live" as const, phase: "thinking" as const, thinking }] : []),
 		...(live ? [{ type: "live" as const, phase: "text" as const, text: live }] : []),
 	];
+}
+
+/** The entry a snapshot of the session ends with: its branch, as far as anything on it shows; null for none. */
+function leafOf(snapshot: RpcFollowSnapshot): string | null {
+	const last = snapshot.entries.at(-1);
+	return isRecord(last) && typeof last.id === "string" ? last.id : null;
 }
 
 /** The room keeps every agent there ever was: those that run, and the last that ended. */
@@ -60,7 +66,8 @@ export class OpenSession {
 	#isFollowed = false;
 	/** JSON of the status a session without a socket has, as the phone has it. */
 	#status = "";
-	readonly #agents = new Map<string, { transcript: Transcript; leaf: string | null }>();
+	/** The transcript of each agent read, and the last line of it the phone has, once it read a page. */
+	readonly #agents = new Map<string, { transcript: Transcript; leaf?: string | null }>();
 	/** Frames leave in the order their causes came. */
 	#turn: Promise<void> = Promise.resolve();
 	#isClosed = false;
@@ -152,10 +159,11 @@ export class OpenSession {
 	 * another conversation, the phone gets that one whole, and its transcript is the one watched from now on.
 	 */
 	peerChanged(): void {
-		const peer = this.#peer();
-		if (!peer) return this.close();
-		if (!this.#isFollowed || this.#socket) return;
+		if (!this.#peer()) return this.close();
 		this.#later(async () => {
+			// As it is by its turn: the socket may have come up meanwhile, and the room have changed again.
+			const peer = this.#peer();
+			if (!peer || !this.#isFollowed || this.#socket || this.#isClosed) return;
 			if (peer.sessionId === this.#conversation && (peer.sessionFile ?? undefined) === this.#watched)
 				return this.#sendPeerStatus();
 			this.#leaf = null;
@@ -240,16 +248,6 @@ export class OpenSession {
 		return same() ? { found, peer } : undefined;
 	}
 
-	/**
-	 * What the reader has not met, as an entry a phone kept from before the service started again: a session with a
-	 * socket answers it itself (false); one without one cannot, and the phone hears so.
-	 */
-	#notAtHand(frame: Json): boolean {
-		if (this.#socket) return false;
-		this.#respond(frame, undefined, "This part of the conversation is not at hand any more: open it again");
-		return true;
-	}
-
 	/** Answers what the transcript knows; false for what only the session itself can do. */
 	async #answer(frame: Json): Promise<boolean> {
 		switch (frame.type) {
@@ -263,19 +261,25 @@ export class OpenSession {
 					before === undefined ? transcript.page() : transcript.older(before),
 				);
 				if (!read) return false;
-				if (!read.found) return this.#notAtHand(frame);
 				const page = read.found;
-				this.#respond(frame, { entries: page.entries, hasMore: page.hasMore, leafId: page.leaf });
+				if (!page) this.#respond(frame, undefined, `No entry ${before} in this conversation`);
+				else this.#respond(frame, { entries: page.entries, hasMore: page.hasMore, leafId: page.leaf });
 				return true;
 			}
 			case "get_entry": {
-				// Of the lines read, in every transcript: a phone names only entries it was sent.
+				// What was read already first; then the agents' files the room names; the conversation's own last, the
+				// longest of them. A session writes each entry before it tells of it: one in no file is in none.
 				const id = String(frame.entryId);
-				for (const transcript of [this.#current(), ...[...this.#agents.values()].map(agent => agent.transcript)]) {
-					const entry = await transcript?.whole(id);
-					if (entry) return (this.#respond(frame, { entry }), true);
+				const agents = this.#agentTranscripts();
+				for (const transcript of [this.#current(), ...agents])
+					if (transcript && (await transcript.knows(id)))
+						return this.#respondWhole(frame, id, await transcript.whole(id));
+				for (const transcript of agents) {
+					const entry = await transcript.whole(id);
+					if (entry) return this.#respondWhole(frame, id, entry);
 				}
-				return this.#notAtHand(frame);
+				const read = await this.#read(this.#conversation, transcript => transcript.whole(id));
+				return read ? this.#respondWhole(frame, id, read.found) : false;
 			}
 			case "get_subagent_messages":
 				return this.#readAgent(frame);
@@ -284,9 +288,18 @@ export class OpenSession {
 		}
 	}
 
+	#respondWhole(frame: Json, id: string, entry: Json | undefined): true {
+		if (entry) this.#respond(frame, { entry });
+		else this.#respond(frame, undefined, `No entry ${id} in this conversation`);
+		return true;
+	}
+
 	async #follow(frame: Json, after: string | undefined): Promise<void> {
 		const live = await this.#followSocket();
-		const read = await this.#read(live?.status.sessionId, transcript => transcript.page({ after }));
+		// On the branch the session is on: a step back writes no line.
+		const read = await this.#read(live?.status.sessionId, async transcript =>
+			!live || (await transcript.goTo(leafOf(live))) ? transcript.page({ after }) : undefined,
+		);
 		const page = read?.found;
 		// Of the very room that named the transcript, or of the room now when none told.
 		const status = live?.status ?? this.#peerStatus(read?.peer);
@@ -334,16 +347,33 @@ export class OpenSession {
 		for (const entry of added) this.#emit({ type: "entry", entry });
 	}
 
-	/** All of the conversation again: from the transcript once it tells it, else as the session itself has it. */
-	/** Sends the conversation whole; false when neither the transcript nor the session itself could tell it. */
+	/**
+	 * Sends the conversation whole: from the transcript once it tells it, on the branch the session is on; else as the
+	 * session itself has it. False when neither could tell it.
+	 */
 	async #sendAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<boolean> {
-		const page = (await this.#read(status.sessionId, transcript => transcript.page()))?.found;
-		if (!page) {
-			if (!live) return false;
-			this.#conversation = live.status.sessionId;
-			this.#emit({ type: "snapshot", snapshot: live });
-			return true;
-		}
+		const page = await this.#pageAll(status, live);
+		if (page) this.#emitAll(page, status, live);
+		else if (live) this.#forward(live);
+		return page !== undefined || live !== undefined;
+	}
+
+	/** The newest page of conversation `status.sessionId` from its transcript; on the branch `live` is on, if given. */
+	async #pageAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<TranscriptPage | undefined> {
+		const read = await this.#read(status.sessionId, async transcript =>
+			!live || (await transcript.goTo(leafOf(live))) ? transcript.page() : undefined,
+		);
+		return read?.found;
+	}
+
+	/** The session's own snapshot: its newest entries. */
+	#forward(live: RpcFollowSnapshot): void {
+		this.#conversation = live.status.sessionId;
+		this.#leaf = leafOf(live);
+		this.#emit({ type: "snapshot", snapshot: live });
+	}
+
+	#emitAll(page: TranscriptPage, status: RpcFollowStatus, live?: RpcFollowSnapshot): void {
 		this.#conversation = status.sessionId;
 		this.#leaf = page.leaf;
 		const { entries, hasMore, leaf } = page;
@@ -358,7 +388,6 @@ export class OpenSession {
 				reply: live && runningReply(live),
 			},
 		});
-		return true;
 	}
 
 	async #onFrame(frame: Json): Promise<void> {
@@ -378,17 +407,16 @@ export class OpenSession {
 				return;
 			}
 			case "snapshot": {
-				// Another conversation in this terminal, or a step back in this one.
+				// Another conversation in this terminal, or a step back in this one, to an entry anywhere in its file.
 				const { snapshot } = frame as unknown as { snapshot: RpcFollowSnapshot };
-				const last = snapshot.entries.at(-1);
-				const id = isRecord(last) ? String(last.id) : undefined;
-				// In the transcript the room names for that very conversation: the one before may still be named a moment.
-				const told = async () =>
-					(await this.#read(snapshot.status.sessionId, transcript => transcript.goTo(id!)))?.found || undefined;
-				if (id && (await this.#waitFor(told))) return void (await this.#sendAll(snapshot.status, snapshot));
-				// As the session has it: its own entries.
-				this.#conversation = snapshot.status.sessionId;
-				break;
+				// From the transcript the room names for that very conversation: the one before may still be named a moment.
+				const page =
+					leafOf(snapshot) === null
+						? undefined
+						: await this.#waitFor(() => this.#pageAll(snapshot.status, snapshot));
+				if (page) this.#emitAll(page, snapshot.status, snapshot);
+				else this.#forward(snapshot);
+				return;
 			}
 			case "status":
 				if (isRecord(frame.status) && typeof frame.status.sessionId === "string")
@@ -441,13 +469,9 @@ export class OpenSession {
 			peer?.agents.find(agent => agent.id === id)?.sessionFile ??
 			(root && /^[\w.-]+$/.test(id) ? path.join(root, `${id}.jsonl`) : undefined);
 		if (!file) return false;
-		let agent = this.#agents.get(id);
-		if (!agent || agent.transcript.file !== file) {
-			agent = { transcript: new Transcript(file), leaf: null };
-			this.#agents.set(id, agent);
-		}
+		const agent = this.#agent(id, file);
 		const { transcript } = agent;
-		const added = frame.fromByte ? await transcript.since(agent.leaf) : undefined;
+		const added = frame.fromByte && agent.leaf !== undefined ? await transcript.since(agent.leaf) : undefined;
 		const entries = added ?? (await transcript.page()).entries;
 		agent.leaf = transcript.leaf;
 		this.#respond(frame, {
@@ -459,5 +483,22 @@ export class OpenSession {
 			messages: [],
 		});
 		return true;
+	}
+
+	/** Agent `id` as it writes to `file`. */
+	#agent(id: string, file: string): { transcript: Transcript; leaf?: string | null } {
+		let agent = this.#agents.get(id);
+		if (agent?.transcript.file !== file) {
+			agent?.transcript.close();
+			agent = { transcript: new Transcript(file) };
+			this.#agents.set(id, agent);
+		}
+		return agent;
+	}
+
+	/** The transcripts of every agent the room names, and of those read before. */
+	#agentTranscripts(): Transcript[] {
+		for (const { id, sessionFile } of this.#peer()?.agents ?? []) this.#agent(id, sessionFile);
+		return [...this.#agents.values()].map(agent => agent.transcript);
 	}
 }

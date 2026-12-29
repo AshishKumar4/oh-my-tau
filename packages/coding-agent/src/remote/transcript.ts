@@ -2,17 +2,21 @@
  * The conversation of a session as a phone gets it, read from the end of its file.
  *
  * The session itself takes no part: how a conversation looks on the phone does not depend on the build its session
- * was started with, and a session that serves no socket can be read all the same. Files reach over a gigabyte, so
- * only as much is read as a page needs.
+ * was started with, and a session that serves no socket can be read all the same. Files reach over a gigabyte: what
+ * is read is indexed, each line's id, parent and place and nothing it shows, and only as far back as a question
+ * needs. What a page shows is made from its own lines when it is asked for.
  */
 import { unwatchFile, watchFile } from "node:fs";
 import * as fs from "node:fs/promises";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { isHistoryEntry } from "../modes/rpc/rpc-messages";
-import type { SessionEntry } from "../session/session-entries";
+import { lastSelfSelectedLeafId, type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { compactEntry } from "./compact";
+import { keyOf, LineIndex, type LineKeys, readKeys } from "./line-index";
 
 const CHUNK_BYTES = 1 << 20;
+/** A long way back is read in pieces growing to this size: few reads, and no more than this in memory at once. */
+const LONG_CHUNK_BYTES = 16 << 20;
 /** A page holds this many messages, or parts of long ones; the results of their tool calls come with them. */
 const PAGE_MESSAGES = 16;
 /** And no more than about this much JSON, a fifth of it on the wire. */
@@ -21,27 +25,21 @@ const PAGE_CHARS = 48_000;
 const PART_BLOCKS = 8;
 const PART_CHARS = 6_000;
 const WATCH_MS = 250;
-/**
- * How far before what it read the reader looks for an entry it never met, as one a client kept from before the
- * service started again: a fraction of a second. One that is not there costs no more than that, and what was read
- * for it is forgotten.
- */
-const SEARCH_BYTES = 64 << 20;
+/** The slot of no line. */
+const NONE = -1;
 
 type Json = Record<string, unknown>;
 
-/** A line of the file: where it is, what it follows, and what a reader sees of it. */
-interface Line {
-	parentId: string | null;
-	at: number;
-	bytes: number;
+/** What a reader sees of a line, made when a page shows it. */
+interface View {
+	/** Part of the conversation, as the session itself counts it. */
+	isHistory: boolean;
 	/** JSON of the compact entry; of each part of a long message. */
 	shown: string[];
 	/** The call this is the result of. */
 	resultOf?: string;
-	/** The calls of each part, and where their results are. */
+	/** The calls of each part. */
 	calls?: string[][];
-	results?: Map<string, string>;
 }
 
 export interface TranscriptPage {
@@ -51,28 +49,31 @@ export interface TranscriptPage {
 	hasMore: boolean;
 	/** Everything newer than `after` is here. */
 	metAfter: boolean;
-	/** The last line of the file: what a client names as `after` when it comes back. */
+	/** Where the conversation is: what a client names as `after` when it comes back. */
 	leaf: string | null;
 }
 
 export class Transcript {
 	readonly file: string;
-	readonly #lines = new Map<string, Line>();
-	/** The part of the file that was read. */
+	/** Every line from `#start` to `#end`: where it is and what it follows, nothing it shows. */
+	#index = new LineIndex();
 	#start = 0;
 	#end = 0;
-	#leaf: string | null = null;
+	/** The file read: another one under the same name is read anew. */
+	#ino = 0;
+	#leaf = NONE;
 	#isOpen = false;
 	#listener: (() => void) | undefined;
 	/** One reader at a time. */
 	#turn: Promise<unknown> = Promise.resolve();
+	readonly #keys: LineKeys = { idStart: 0, idEnd: 0, parentStart: 0, parentEnd: 0 };
 
 	constructor(file: string) {
 		this.file = file;
 	}
 
 	get leaf(): string | null {
-		return this.#leaf;
+		return this.#leaf === NONE ? null : this.#index.idOf(this.#leaf);
 	}
 
 	/** Bytes of the file that were read, counted from its start. */
@@ -80,8 +81,11 @@ export class Transcript {
 		return this.#end;
 	}
 
+	/** Stops watching, and forgets what was read: a closed session keeps none of it, and one used again reads anew. */
 	close(): void {
 		if (this.#listener) unwatchFile(this.file, this.#listener);
+		this.#listener = undefined;
+		void this.#exclusive(async () => this.#forget());
 	}
 
 	/**
@@ -94,120 +98,160 @@ export class Transcript {
 		watchFile(this.file, { persistent: false, interval: WATCH_MS }, changed);
 	}
 
-	/** The newest page, down to line `after`. */
+	/** The newest page of the branch the conversation is on, down to line `after`. */
 	page(options: { after?: string } = {}): Promise<TranscriptPage> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			return this.#pageFrom(this.#leaf, undefined, options.after);
+			const after = options.after === undefined ? undefined : keyOf(options.after);
+			return this.#pageFrom(this.#leaf, undefined, after);
 		});
 	}
 
 	/**
-	 * The page that ends just before entry `before`; none when the reader never met it, nor finds it in
-	 * {@link SEARCH_BYTES} before what it read.
+	 * The page that ends just before entry `before`, or before part `n` of it for `entry#n`, wherever it is in the
+	 * file; none when the file does not have it.
 	 */
 	older(before: string): Promise<TranscriptPage | undefined> {
 		return this.#exclusive(async () => {
 			await this.#update();
 			const [id, parts] = partOf(before);
-			const line = await this.#search(id);
-			if (!line) return undefined;
-			return parts === undefined
-				? this.#pageFrom(line.parentId, undefined, undefined)
-				: this.#pageFrom(id, parts, undefined);
+			const slot = await this.#lookup(id);
+			if (slot === NONE) return undefined;
+			if (parts === undefined) return this.#pageFrom(await this.#parentOf(slot), undefined, undefined);
+			return this.#pageFrom(slot, parts, undefined, await this.#resultsAfter(slot));
 		});
 	}
 
-	/** A page from line `id`, of its first `parts` parts when given, back to line `after` or until it is full. */
+	/**
+	 * A page from line `from`, of its first `fromParts` parts when given, back to line `after` or until it is full.
+	 * Results belong to the branch walked: they are met on the way back; `carried` are those of the parts after
+	 * `fromParts`.
+	 */
 	async #pageFrom(
-		from: string | null,
+		from: number,
 		fromParts: number | undefined,
-		after: string | undefined,
+		after: Buffer | undefined,
+		carried = new Map<string, string>(),
 	): Promise<TranscriptPage> {
-		const leaf = this.#leaf;
+		const leaf = this.leaf;
 		const page = new Page();
 		/** Results met on the way back, until the message that called for them. */
-		let results = new Map<string, string>();
-		let [id, parts] = [from, fromParts];
-		while (id !== null) {
-			if (id === after) {
+		let results = carried;
+		let parts = fromParts;
+		for (let slot = from; slot !== NONE; slot = await this.#parentOf(slot)) {
+			if (after && this.#index.is(slot, after)) {
 				// The messages that called for these are on the phone already.
-				for (const result of results.values()) page.add(this.#lines.get(result)!.shown[0]!, []);
+				for (const result of results.values()) page.add(result, []);
 				return { entries: page.entries(), hasMore: false, metAfter: true, leaf };
 			}
-			const line = await this.#find(id);
-			if (!line) break;
+			const line = await this.#view(slot);
 			if (line.resultOf !== undefined) {
-				results.set(line.resultOf, id);
+				results.set(line.resultOf, line.shown[0]!);
 			} else if (line.shown.length > 0) {
-				if (line.calls && !line.results) line.results = results;
-				results = new Map();
 				for (let part = (parts ?? line.shown.length) - 1; part >= 0; part--) {
-					const isFull = page.add(line.shown[part]!, this.#resultsOf(line, part));
-					if (isFull && (part > 0 || line.parentId !== null))
+					const isFull = page.add(line.shown[part]!, resultsOf(line.calls?.[part], results));
+					if (isFull && (part > 0 || this.#index.parent(slot) !== NONE))
 						return { entries: page.entries(), hasMore: true, metAfter: false, leaf };
 				}
+				results = new Map();
 			}
 			parts = undefined;
-			id = line.parentId;
 		}
 		return { entries: page.entries(), hasMore: false, metAfter: false, leaf };
 	}
 
-	#resultsOf(line: Line, part: number): string[] {
-		return (line.calls?.[part] ?? []).flatMap(call => {
-			const result = line.results?.get(call);
-			return result === undefined ? [] : [this.#lines.get(result)!.shown[0]!];
-		});
+	/**
+	 * The results of the calls of line `slot` on the branch the conversation is on: those between it and the next
+	 * message. None when it is not on that branch.
+	 */
+	async #resultsAfter(slot: number): Promise<Map<string, string>> {
+		const results = new Map<string, string>();
+		const at = this.#index.at(slot);
+		const later: number[] = [];
+		for (let on = this.#leaf; on !== slot; on = this.#index.parent(on)) {
+			// What follows it on a branch was written after it, and is read already.
+			if (on === NONE || !this.#index.isMet(on) || this.#index.at(on) < at) return results;
+			later.push(on);
+		}
+		for (const next of later.toReversed()) {
+			const line = await this.#view(next);
+			if (line.resultOf !== undefined) results.set(line.resultOf, line.shown[0]!);
+			else if (line.shown.length > 0) break;
+		}
+		return results;
 	}
 
 	/**
-	 * What was added after line `after`, up to line `until` or the last one, in order. Undefined when the conversation
-	 * went on from another line, or `until` is not in the file.
+	 * What was added after line `after`, up to line `until` or the leaf, in order. Undefined when the conversation
+	 * went on from another line, or `until` is not in the part read: a page tells it then.
 	 */
 	since(after: string | null, until?: string): Promise<Json[] | undefined> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			const added: string[] = [];
-			for (let id: string | null = until ?? this.#leaf; id !== after;) {
-				const line: Line | undefined = id === null ? undefined : this.#lines.get(id);
-				if (!line) return undefined;
-				added.push(...line.shown.toReversed());
-				id = line.parentId;
+			const index = this.#index;
+			const from = after === null ? NONE : index.slotOf(after);
+			const to = until === undefined ? this.#leaf : index.slotOf(until);
+			if ((after !== null && (from === NONE || !index.isMet(from))) || (to !== NONE && !index.isMet(to)))
+				return undefined;
+			const floor = from === NONE ? 0 : index.at(from);
+			const added: number[] = [];
+			for (let slot = to; slot !== from; slot = index.parent(slot)) {
+				// A line before `after` is on another branch; one not read is far back, beyond what a client missed.
+				if (slot === NONE || !index.isMet(slot) || index.at(slot) < floor) return undefined;
+				added.push(slot);
 			}
-			return added.toReversed().map(json => JSON.parse(json));
+			const entries: Json[] = [];
+			for (const slot of added.toReversed())
+				for (const json of (await this.#view(slot)).shown) entries.push(JSON.parse(json));
+			return entries;
 		});
 	}
 
-	/** What a reader sees of one entry; undefined when it is not in the file. */
+	/** What a reader sees of one entry the file just gained; undefined when it is not in the part read. */
 	entry(id: string): Promise<Json[] | undefined> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			return this.#lines.get(id)?.shown.map(json => JSON.parse(json));
+			const slot = this.#index.slotOf(id);
+			if (slot === NONE || !this.#index.isMet(slot)) return undefined;
+			return (await this.#view(slot)).shown.map(json => JSON.parse(json));
+		});
+	}
+
+	/** Whether entry `id`, or a part of it, is among the lines read: nothing more is read for it. */
+	knows(id: string): Promise<boolean> {
+		return this.#exclusive(async () => {
+			await this.#update();
+			const slot = this.#index.slotOf(partOf(id)[0]);
+			return slot !== NONE && this.#index.isMet(slot);
 		});
 	}
 
 	/**
-	 * The conversation goes on from another entry than the last one written; false when the reader has not met that
-	 * one: a client only names an entry it was sent, which was read for it.
+	 * The conversation is on the branch of entry `entry` (of none for null), as the session selected it; false when
+	 * the file does not have that one. A line after it that is no part of the conversation, as what a reply cost,
+	 * keeps its place: the session shows that branch the same.
 	 */
-	goTo(leaf: string): Promise<boolean> {
+	goTo(entry: string | null): Promise<boolean> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			const isKnown = this.#lines.has(leaf);
-			if (isKnown) this.#leaf = leaf;
-			return isKnown;
+			if (entry === null) {
+				this.#leaf = NONE;
+				return true;
+			}
+			const slot = await this.#lookup(entry);
+			if (slot === NONE) return false;
+			if ((await this.#historyFrom(this.#leaf)) !== slot) this.#leaf = slot;
+			return true;
 		});
 	}
 
-	/** One entry with everything the compact form leaves out; none when the reader has not met it. */
+	/** One entry with everything the compact form leaves out, wherever it is in the file; none when it has none. */
 	whole(id: string): Promise<Json | undefined> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			const line = this.#lines.get(partOf(id)[0]);
-			if (!line) return undefined;
-			const text = await this.#read(line.at, line.bytes);
-			return compactEntry(JSON.parse(text.toString()), { isWhole: true });
+			const slot = await this.#lookup(partOf(id)[0]);
+			if (slot === NONE) return undefined;
+			return compactEntry(await this.#entryAt(slot), { isWhole: true });
 		});
 	}
 
@@ -230,107 +274,189 @@ export class Transcript {
 
 	/** False until the first reply: a session writes nothing before that. */
 	async isWritten(): Promise<boolean> {
-		return (await this.#size()) > 0;
+		return (await this.#stat()).size > 0;
 	}
 
-	async #size(): Promise<number> {
+	async #stat(): Promise<{ size: number; ino: number }> {
 		try {
-			return (await fs.stat(this.file)).size;
+			return await fs.stat(this.file);
 		} catch (error) {
-			if (isEnoent(error)) return 0;
+			if (isEnoent(error)) return { size: 0, ino: 0 };
 			throw error;
 		}
 	}
 
-	/** Reads what was added since the last time. A file that shrank was written anew: start over. */
+	#forget(): void {
+		this.#index = new LineIndex();
+		this.#isOpen = false;
+		this.#leaf = NONE;
+		this.#start = this.#end = 0;
+	}
+
+	/** Reads what was added since the last time. A file that shrank, or another under its name, is read anew. */
 	async #update(): Promise<void> {
-		const size = await this.#size();
-		if (size < this.#end) {
-			this.#lines.clear();
-			this.#isOpen = false;
-			this.#leaf = null;
-			this.#start = this.#end = 0;
-		}
+		const { size, ino } = await this.#stat();
+		if (size < this.#end || ino !== this.#ino) this.#forget();
+		this.#ino = ino;
 		if (size === 0) return;
-		if (!this.#isOpen) {
+		let newest: number;
+		if (this.#isOpen) {
+			newest = await this.#forward(size);
+		} else {
 			this.#isOpen = true;
-			this.#start = this.#end = size;
-			// The last line can still be on its way: what is after the last line break is read again later.
-			const tail = await this.#read(Math.max(0, size - CHUNK_BYTES), Math.min(size, CHUNK_BYTES));
-			const last = tail.lastIndexOf(10);
-			if (last !== -1) this.#start = this.#end = size - tail.length + last + 1;
-			while (this.#leaf === null && (await this.#older())) {}
-			return;
+			newest = await this.#open(size);
+			for (
+				let bytes = CHUNK_BYTES;
+				newest === NONE && this.#start > 0;
+				bytes = Math.min(bytes * 2, LONG_CHUNK_BYTES)
+			)
+				newest = await this.#older(bytes);
 		}
-		while (this.#end < size) {
-			const added = await this.#read(this.#end, size - this.#end);
-			const last = added.lastIndexOf(10);
-			if (last === -1) return;
-			const newest = this.#take(added.subarray(0, last + 1), this.#end);
-			this.#end += last + 1;
-			if (newest !== undefined) this.#leaf = newest;
+		if (newest !== NONE) this.#leaf = await this.#leafAfter(newest);
+	}
+
+	/**
+	 * Indexes the end of the file; returns its newest entry, if the end has one. The last line can still be on its
+	 * way: what is after the last line break is read again later.
+	 */
+	async #open(size: number): Promise<number> {
+		for (let bytes = CHUNK_BYTES; ; bytes *= 2) {
+			const at = Math.max(0, size - bytes);
+			const piece = await this.#read(at, size - at);
+			const last = piece.lastIndexOf(10);
+			if (last === -1 && at > 0) continue;
+			const first = at === 0 ? 0 : piece.indexOf(10) + 1;
+			this.#end = last === -1 ? 0 : at + last + 1;
+			this.#start = Math.min(at + first, this.#end);
+			return first <= last ? this.#take(piece, first, last + 1, at) : NONE;
 		}
 	}
 
-	/** Reads another piece before the part that is known; false at the start of the file. */
-	async #older(): Promise<boolean> {
-		if (this.#start === 0) return false;
-		for (let bytes = CHUNK_BYTES; ; bytes *= 4) {
+	/** Indexes what the file gained; returns its newest entry. */
+	async #forward(size: number): Promise<number> {
+		let newest = NONE;
+		for (let bytes = LONG_CHUNK_BYTES; this.#end < size;) {
+			const piece = await this.#read(this.#end, Math.min(size - this.#end, bytes));
+			const last = piece.lastIndexOf(10);
+			if (last === -1) {
+				// The last line is on its way, or longer than the piece.
+				if (this.#end + piece.length >= size) break;
+				bytes *= 2;
+				continue;
+			}
+			const met = this.#take(piece, 0, last + 1, this.#end);
+			if (met !== NONE) newest = met;
+			this.#end += last + 1;
+		}
+		return newest;
+	}
+
+	/** Indexes another piece before the part that is known; returns the newest entry in it. */
+	async #older(bytes: number): Promise<number> {
+		for (; ; bytes *= 2) {
 			const at = Math.max(0, this.#start - bytes);
 			const piece = await this.#read(at, this.#start - at);
 			// The first line is cut unless the file starts here; one longer than the piece needs a larger piece.
 			const first = at === 0 ? 0 : piece.indexOf(10) + 1;
-			if (first >= piece.length || (at > 0 && first === 0)) {
-				if (at === 0) return false;
+			if (at > 0 && (first === 0 || first === piece.length)) continue;
+			const newest = this.#take(piece, first, piece.length, at);
+			this.#start = at + first;
+			return newest;
+		}
+	}
+
+	/** Indexes further back until `isDone` holds or the file starts; whether it holds. */
+	async #back(isDone: () => boolean): Promise<boolean> {
+		for (let bytes = CHUNK_BYTES; !isDone(); bytes = Math.min(bytes * 2, LONG_CHUNK_BYTES)) {
+			if (this.#start === 0) return false;
+			await this.#older(bytes);
+		}
+		return true;
+	}
+
+	/** The slot of entry `id` anywhere in the file, indexing as far back as it takes; -1 when the file has none. */
+	async #lookup(id: string): Promise<number> {
+		const key = keyOf(id);
+		const slot = () => this.#index.find(key, 0, key.length);
+		return (await this.#back(() => slot() !== NONE && this.#index.isMet(slot()))) ? slot() : NONE;
+	}
+
+	/** The line `slot` follows, however far back; -1 for none, and for one the file does not have. */
+	async #parentOf(slot: number): Promise<number> {
+		const parent = this.#index.parent(slot);
+		if (parent === NONE) return NONE;
+		return (await this.#back(() => this.#index.isMet(parent))) ? parent : NONE;
+	}
+
+	/** The newest line of the conversation at line `slot` or before it, past the session's own bookkeeping. */
+	async #historyFrom(slot: number): Promise<number> {
+		while (slot !== NONE && !(await this.#view(slot)).isHistory) slot = await this.#parentOf(slot);
+		return slot;
+	}
+
+	/** The leaf the file selects once its newest entry is `newest`: `sessionEntryLeafId`, as the session loads it. */
+	async #leafAfter(newest: number): Promise<number> {
+		const entry = await this.#entryAt(newest);
+		const leaf = sessionEntryLeafId(entry);
+		if (leaf === null) return NONE;
+		if (leaf === entry.id) return newest;
+		const slot = await this.#lookup(leaf);
+		// The leaf it kept is gone, rolled back or written anew: the newest entry that selects itself.
+		return slot !== NONE ? slot : this.#newestSelfSelected();
+	}
+
+	async #newestSelfSelected(): Promise<number> {
+		for (let end = this.#end, bytes = CHUNK_BYTES; end > 0;) {
+			const at = Math.max(0, end - bytes);
+			const piece = await this.#read(at, end - at);
+			const first = at === 0 ? 0 : piece.indexOf(10) + 1;
+			if (at > 0 && (first === 0 || first === piece.length)) {
+				bytes *= 2;
 				continue;
 			}
-			const newest = this.#take(piece.subarray(first), at + first);
-			this.#start = at + first;
-			this.#leaf ??= newest ?? null;
-			return true;
+			for (const line of piece.toString("utf8", first).split("\n").toReversed()) {
+				const entry: unknown = line === "" ? undefined : JSON.parse(line);
+				if (isEntry(entry) && lastSelfSelectedLeafId([entry]) !== null) return this.#lookup(entry.id);
+			}
+			end = at + first;
 		}
+		return NONE;
 	}
 
-	/** The line `id`, reading back as far as it takes: a parent of a line read, which the file has before it. */
-	async #find(id: string): Promise<Line | undefined> {
-		for (;;) {
-			const line = this.#lines.get(id);
-			if (line || !(await this.#older())) return line;
-		}
+	async #entryAt(slot: number): Promise<SessionEntry> {
+		const line = await this.#read(this.#index.at(slot), this.#index.bytes(slot));
+		return JSON.parse(line.toString()) as SessionEntry;
 	}
 
-	/**
-	 * The line `id` among those read, or in at most {@link SEARCH_BYTES} before them. A search that finds nothing
-	 * forgets what it read, so that an entry nobody has costs neither the whole file nor memory after.
-	 */
-	async #search(id: string): Promise<Line | undefined> {
-		const known = this.#lines.get(id);
-		if (known) return known;
-		const start = this.#start;
-		while (start - this.#start < SEARCH_BYTES && (await this.#older())) {
-			const line = this.#lines.get(id);
-			if (line) return line;
-		}
-		for (const [key, line] of this.#lines) if (line.at < start) this.#lines.delete(key);
-		this.#start = start;
-		return undefined;
+	async #view(slot: number): Promise<View> {
+		return view(await this.#entryAt(slot));
 	}
 
-	/** Keeps the whole lines in `piece`, which starts at byte `at`; returns the id of the last one. */
-	#take(piece: Buffer, at: number): string | undefined {
-		let newest: string | undefined;
-		for (let start = 0; start < piece.length;) {
+	/** Indexes the whole lines in `piece[from, to)`, which starts at byte `at` of the file; returns the newest entry. */
+	#take(piece: Buffer, from: number, to: number, at: number): number {
+		const index = this.#index;
+		const keys = this.#keys;
+		let newest = NONE;
+		for (let start = from; start < to;) {
 			const found = piece.indexOf(10, start);
-			const end = found === -1 ? piece.length : found;
-			const entry = parse(piece.toString("utf8", start, end));
-			if (entry) {
-				this.#lines.set(entry.id, { parentId: entry.parentId, at: at + start, bytes: end - start, ...show(entry) });
-				newest = entry.id;
+			const end = found === -1 || found > to ? to : found;
+			if (readKeys(piece, start, end, keys)) {
+				const slot = index.intern(piece, keys.idStart, keys.idEnd);
+				const parent = keys.parentStart === NONE ? NONE : index.intern(piece, keys.parentStart, keys.parentEnd);
+				index.met(slot, parent, at + start, end - start);
+				newest = slot;
 			}
 			start = end + 1;
 		}
 		return newest;
 	}
+}
+
+function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<string, string>): string[] {
+	return (calls ?? []).flatMap(call => {
+		const result = results.get(call);
+		return result === undefined ? [] : [result];
+	});
 }
 
 /** Collects a page from its newest entry back. */
@@ -361,16 +487,17 @@ function partOf(id: string): [id: string, part: number | undefined] {
 }
 
 /** What a reader sees of an entry: nothing of the session's own bookkeeping, and a long message in parts. */
-function show(entry: SessionEntry): Pick<Line, "shown" | "resultOf" | "calls"> {
-	if (!isHistoryEntry(entry)) return { shown: [] };
+function view(entry: SessionEntry): View {
+	if (!isHistoryEntry(entry)) return { isHistory: false, shown: [] };
 	const compact = compactEntry(entry);
-	if (entry.type !== "message") return { shown: [JSON.stringify(compact)] };
+	if (entry.type !== "message") return { isHistory: true, shown: [JSON.stringify(compact)] };
 	if (entry.message.role === "toolResult")
-		return { shown: [JSON.stringify(compact)], resultOf: entry.message.toolCallId };
-	if (entry.message.role !== "assistant") return { shown: [JSON.stringify(compact)] };
+		return { isHistory: true, shown: [JSON.stringify(compact)], resultOf: entry.message.toolCallId };
+	if (entry.message.role !== "assistant") return { isHistory: true, shown: [JSON.stringify(compact)] };
 	const message = compact.message as Json & { content: Json[] };
 	// Some models answer a notice with nothing.
-	if (message.content.length === 0 && !message.errorMessage && message.stopReason !== "aborted") return { shown: [] };
+	if (message.content.length === 0 && !message.errorMessage && message.stopReason !== "aborted")
+		return { isHistory: true, shown: [] };
 	const parts: Json[][] = [];
 	let chars = 0;
 	for (const block of message.content) {
@@ -381,10 +508,11 @@ function show(entry: SessionEntry): Pick<Line, "shown" | "resultOf" | "calls"> {
 		chars += size;
 	}
 	const calls = (blocks: Json[]) => blocks.flatMap(block => (block.type === "toolCall" ? [String(block.id)] : []));
-	if (parts.length < 2) return { shown: [JSON.stringify(compact)], calls: [calls(message.content)] };
+	if (parts.length < 2) return { isHistory: true, shown: [JSON.stringify(compact)], calls: [calls(message.content)] };
 	// How it ended and what it cost belongs to the last part.
 	const { stopReason, errorMessage, cost, tokens, ...rest } = message;
 	return {
+		isHistory: true,
 		shown: parts.map((content, part) =>
 			JSON.stringify({
 				...compact,
@@ -401,13 +529,6 @@ function show(entry: SessionEntry): Pick<Line, "shown" | "resultOf" | "calls"> {
 }
 
 /** An entry of the conversation tree; the title and the header of a file are none. */
-function parse(line: string): SessionEntry | undefined {
-	try {
-		const entry: unknown = JSON.parse(line);
-		return isRecord(entry) && typeof entry.id === "string" && "parentId" in entry
-			? (entry as unknown as SessionEntry)
-			: undefined;
-	} catch {
-		return undefined;
-	}
+function isEntry(line: unknown): line is SessionEntry {
+	return isRecord(line) && typeof line.id === "string" && "parentId" in line;
 }

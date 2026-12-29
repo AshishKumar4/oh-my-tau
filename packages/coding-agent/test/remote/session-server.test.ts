@@ -24,7 +24,7 @@ import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { until } from "../home/lab";
 import { bytesRead, longConversation } from "./conversations";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
 
@@ -500,7 +500,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 	}, 20_000);
 
 	it.skipIf(process.platform !== "linux")(
-		"answers an entry of a subagent's page without reading the long main transcript",
+		"answers an entry of a subagent's page after a restart without reading the long main transcript",
 		async () => {
 			const main = home.join("main.jsonl");
 			await longConversation(main, 100);
@@ -531,28 +531,131 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			);
 			open.receive({ type: "follow", id: "follow" });
 			await until(() => frames.find(frame => frame.id === "follow"), "the follow");
-			open.receive({ type: "get_subagent_messages", id: "agent", subagentId: "agent-1" });
-			await until(() => frames.find(frame => frame.id === "agent"), "the agent's page");
 
-			// The characters the page left out, of the agent's entry.
+			// The characters the page left out, of an agent's entry the phone kept from before the service started
+			// again: the agents' files come before the conversation's own.
 			const before = bytesRead();
 			open.receive({ type: "get_entry", id: "whole", entryId: "a1" });
 			const answer = await until(() => frames.find(frame => frame.id === "whole"), "the whole entry");
 			expect(JSON.stringify(answer)).toContain("the agent's task");
 			expect(bytesRead() - before).toBeLessThan(1 << 20);
 
-			// One nobody was sent: no reading, and the phone hears it is not at hand.
+			// One that is in no file is told so, as an older page before one.
 			open.receive({ type: "get_entry", id: "none", entryId: "nowhere" });
-			const none = await until(() => frames.find(frame => frame.id === "none"), "the answer for none");
-			expect(none).toMatchObject({
-				success: false,
-				error: "This part of the conversation is not at hand any more: open it again",
-			});
-			expect(bytesRead() - before).toBeLessThan(2 << 20);
+			open.receive({ type: "get_history_page", id: "older", before: "nowhere#2" });
+			for (const [id, entry] of [
+				["none", "nowhere"],
+				["older", "nowhere#2"],
+			])
+				expect(await until(() => frames.find(frame => frame.id === id), `the answer for ${id}`)).toMatchObject({
+					success: false,
+					error: `No entry ${entry} in this conversation`,
+				});
 			open.close();
 		},
 		30_000,
 	);
+
+	it("pages the branch the session is on after a step back, also when opened anew", async () => {
+		const { sessionManager } = session;
+		const start = sessionManager.appendMessage({ role: "user", content: "Start", timestamp: 1 });
+		const asked = sessionManager.appendMessage(createAssistantMessage("Which way?"));
+		sessionManager.appendMessage({ role: "user", content: "Left", timestamp: 3 });
+		sessionManager.appendMessage(createAssistantMessage("Gone left"));
+		expect(sessionManager.isSessionOnDisk()).toBe(true);
+		const room = (): MeshPeer => ({
+			pid: process.pid,
+			project: home.path(),
+			sessionFile: sessionManager.getSessionFile()!,
+			sessionId: sessionManager.getSessionId(),
+			status: "idle",
+			agents: [],
+		});
+		const opened = (frames: Frame[]) =>
+			new OpenSession(
+				process.pid,
+				room,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+		const ids = (entries: Frame[]) => entries.map(entry => entry.id);
+		const frames: Frame[] = [];
+		const open = opened(frames);
+		open.receive({ type: "follow", id: "follow" });
+		expect(JSON.stringify(await until(() => frames.find(frame => frame.id === "follow"), "the follow"))).toContain(
+			"Gone left",
+		);
+
+		// The terminal steps back to the first answer: its file gains nothing.
+		await session.navigateTree(asked);
+		expect((await Bun.file(sessionManager.getSessionFile()!).text()).trim().split("\n").at(-1)).toContain(
+			"Gone left",
+		);
+		// Opened anew, as after the service started again: the branch the session is on, not the file's last line.
+		const again: Frame[] = [];
+		const reopened = opened(again);
+		reopened.receive({ type: "follow", id: "follow" });
+		const { data } = (await until(() => again.find(frame => frame.id === "follow"), "the follow anew")) as {
+			data: { entries: Frame[] };
+		};
+		expect(ids(data.entries)).toEqual([start, asked]);
+
+		// Who had it open hears of the step back with what the session does next.
+		await sessionManager.setSessionName("Stepped back");
+		const { snapshot } = (await until(() => frames.find(frame => frame.type === "snapshot"), "the step back")) as {
+			snapshot: { entries: Frame[] };
+		};
+		expect(ids(snapshot.entries)).toEqual([start, asked]);
+		open.close();
+		reopened.close();
+	}, 20_000);
+
+	it("going live, keeps the session's own snapshot over a room change that waited behind it", async () => {
+		mode.sessionServer?.stop();
+		while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
+		const { sessionManager } = session;
+		sessionManager.appendMessage({ role: "user", content: "Live question", timestamp: 1 });
+		sessionManager.appendMessage(createAssistantMessage("Live answer"));
+		const other = home.join("other.jsonl");
+		const message = { role: "user", content: "Other question" };
+		await Bun.write(
+			other,
+			`${JSON.stringify({ type: "message", id: "o1", parentId: null, timestamp: "x", message })}\n`,
+		);
+		const room: MeshPeer = {
+			pid: process.pid,
+			project: home.path(),
+			sessionFile: sessionManager.getSessionFile()!,
+			sessionId: sessionManager.getSessionId(),
+			status: "idle",
+			agents: [],
+		};
+		const frames: Frame[] = [];
+		const open = new OpenSession(
+			process.pid,
+			() => room,
+			json => (frames.push(JSON.parse(json)), true),
+			() => {},
+		);
+		open.receive({ type: "follow", id: "follow" });
+		await until(() => frames.find(frame => frame.id === "follow"), "the follow");
+
+		// The socket comes up, and the room tells of another conversation before the promotion had its turn.
+		frames.length = 0;
+		const server = new SessionServer(mode);
+		mode.sessionServer = server;
+		await server.start();
+		open.socketUp();
+		Object.assign(room, { sessionFile: other, sessionId: "other-conversation" });
+		open.peerChanged();
+		// Answered after both turns.
+		open.receive({ type: "get_history_page", id: "after" });
+		await until(() => frames.find(frame => frame.id === "after"), "the answer after both");
+		expect(JSON.stringify(frames.filter(frame => frame.type === "snapshot").at(-1))).toContain("Live answer");
+		expect(JSON.stringify(frames)).not.toContain("Other question");
+		open.close();
+		server.stop();
+	}, 20_000);
 
 	it("leaves no connection behind when closed while connecting", async () => {
 		const pid = 2 ** 22 + 4321;
