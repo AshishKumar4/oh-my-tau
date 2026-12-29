@@ -181,6 +181,11 @@ export class BufferCell {
 export class BufferLine {
 	cells: CellData[];
 	isWrapped = false;
+	/**
+	 * How many columns from the left were ever written, as tmux counts them (`cellused`): erasing a whole line resets
+	 * it, erasing part of one does not. tmux moves only lines written so into history as it clears the screen.
+	 */
+	used = 0;
 
 	constructor(columns: number, attrs: Readonly<CellAttributes> = DEFAULT_CELL_ATTRIBUTES) {
 		const blank = sharedBlankCell(attrs);
@@ -192,6 +197,7 @@ export class BufferLine {
 		const line = new BufferLine(0);
 		line.cells = this.cells.slice();
 		line.isWrapped = this.isWrapped;
+		line.used = this.used;
 		return line;
 	}
 
@@ -225,6 +231,8 @@ export class BufferLine {
 /** Storage backing one terminal screen and its history. */
 export interface BufferState {
 	lines: BufferLine[];
+	/** Lines dropped from the top since the buffer began: `lines[i]` is the `trimmed + i`th line it held. */
+	trimmed: number;
 	baseY: number;
 	viewportY: number;
 	cursorX: number;
@@ -238,6 +246,14 @@ export class BufferView {
 	/** Number of physical lines, including scrollback. */
 	get length(): number {
 		return this.state().lines.length;
+	}
+
+	/**
+	 * Lines dropped from the top since the buffer began, as history ran over or was cleared: line `getLine(i)` is the
+	 * `trimmed + i`th the buffer ever held. Not in xterm: a reader that numbers lines keeps them apart by it.
+	 */
+	get trimmed(): number {
+		return this.state().trimmed;
 	}
 
 	/** First row of the live screen in the full buffer. */
