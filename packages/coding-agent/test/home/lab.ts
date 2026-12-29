@@ -184,28 +184,33 @@ export class Home implements AsyncDisposable {
 		this.child = Bun.spawn([process.execPath, CLI, "home"], { env: lab.env, terminal: pty.terminal });
 	}
 
-	/** Until Home lists the terminal named `name`, selected. */
+	/** Whether the sidebar has the focus: its selected row is marked at its left edge, or it lists nothing. */
+	inSidebar(): boolean {
+		return this.pty.rows().some(row => row.slice(0, 2).includes("▎")) || this.pty.sees("Nothing runs yet");
+	}
+
+	/** Until Home lists the terminal named `name`, selected, in its sidebar. */
 	async listing(name: string): Promise<void> {
 		await until(
-			() => this.pty.rows().some(row => row.startsWith("▌") && row.includes(name)),
+			() => this.pty.rows().some(row => row.slice(0, 2).includes("▎") && row.includes(name)),
 			`Home to list ${name}`,
 			20_000,
 		);
 	}
 
-	/** Moves down the list until the selected row names `name`. */
+	/** Selects the row that names `name` with a click on it in the sidebar, as a person would. */
 	async select(name: string): Promise<void> {
-		await until(() => {
-			if (this.pty.rows().some(row => row.startsWith("▌") && row.includes(name))) return true;
-			this.pty.type("\x1b[B");
-			return false;
-		}, `Home to select ${name}`);
+		const selected = () => this.pty.rows().some(row => row.slice(0, 2).includes("▎") && row.includes(name));
+		if (selected()) return;
+		const row = await until(() => this.pty.rows().findIndex(line => line.slice(0, 36).includes(name)) + 1, name);
+		this.pty.type(`\x1b[<0;5;${row}M\x1b[<0;5;${row}m`);
+		await until(selected, `Home to select ${name}`);
 	}
 
-	/** Opens the selected terminal, until its line shows above it. */
+	/** Goes into the selected terminal's window, until the sidebar has let go of the focus. */
 	async open(): Promise<void> {
 		this.pty.type("\r");
-		await until(() => this.pty.rows()[0]?.includes("← omoi"), "the pane within Home");
+		await until(() => !this.inSidebar(), "the window within Home");
 	}
 
 	/**
@@ -220,10 +225,17 @@ export class Home implements AsyncDisposable {
 		}
 	}
 
-	/** Back to the list, with the key. */
+	/** Back to the sidebar, with the key. */
 	async back(): Promise<void> {
 		this.pty.type(BACK);
-		await until(() => !this.pty.rows()[0]?.includes("← omoi"), "Home's list again");
+		await until(() => this.inSidebar(), "Home's sidebar again");
+	}
+
+	/** Quits from the sidebar, as `q` does, and waits for Home to end. */
+	async quit(): Promise<void> {
+		if (!this.inSidebar()) await this.back();
+		this.pty.type("q");
+		await this.child.exited;
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {
@@ -237,4 +249,17 @@ export const tmuxId = (window: TerminalWindow) => window.id.slice(window.id.inde
 
 export async function showing(lab: Lab, target: string, text: string, label = "default"): Promise<boolean> {
 	return (await lab.tmux(["capture-pane", "-p", "-t", target], label)).includes(text);
+}
+
+/** The size of a window, whether Home marked it, and its `window-size`, or `own` for none of its own. */
+export async function windowState(lab: Lab, window: string): Promise<string> {
+	const shown = await lab.tmux([
+		"display-message",
+		"-p",
+		"-t",
+		window,
+		"#{window_width}x#{window_height} #{?@omoi-home,marked,unmarked}",
+	]);
+	const size = await lab.tmux(["show-options", "-wqv", "-t", window, "window-size"]);
+	return `${shown.trim()} ${size.trim() || "own"}`;
 }

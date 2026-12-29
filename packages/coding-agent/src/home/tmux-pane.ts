@@ -4,7 +4,7 @@
  * and tmux encodes it the way the program there asked. Home changes nothing on the server but the size of a window
  * of one pane, which it marks with its pid and puts back.
  */
-import { type Accessor, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { type Accessor, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -34,7 +34,13 @@ const FRAME_MS = 16;
 const PAUSE_AFTER = 1;
 /** What tmux says in place of running the commands of a guarded line, whose condition it found false. */
 const REFUSED = "omoi-refused";
+/**
+ * Subscriptions of the client: of each pane, whether it still runs its program, what tmux passes on of what it writes
+ * for the terminal outside, and its title, last as it may hold spaces; of the window, its mark.
+ */
 const SUBSCRIPTION = "omoi-pane";
+const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{pane_title}";
+const MARK_SUBSCRIPTION = "omoi-mark";
 const RESET = "\x1b[0m";
 /** Shift out to the line drawing of G1, and in again. */
 const SO = "\x0e";
@@ -52,6 +58,8 @@ const FACTS = [
 	"set-clipboard",
 	"allow-passthrough",
 	"input-buffer-size",
+	"prefix",
+	"prefix2",
 ] as const;
 
 /** What a picture of the pane holds besides its rows, in this order. */
@@ -84,6 +92,7 @@ const PICTURE = [
 	"mouse_sgr_flag",
 	"mouse_utf8_flag",
 	"pane_dead",
+	"pane_title",
 ] as const;
 
 export type Picture = Record<(typeof PICTURE)[number], string>;
@@ -324,7 +333,7 @@ export function isTmuxKey(name: string): boolean {
  * A key without text as `send-keys` names it: by tmux's names with `C-`, `M-` and `S-`, which tmux encodes the way
  * the program asked. None for what tmux has no name for.
  */
-function keyName(id: string): string | undefined {
+export function keyName(id: string): string | undefined {
 	let rest = id;
 	const modifiers = new Set<string>();
 	for (const modifier of ["ctrl", "alt", "shift", "super"]) {
@@ -464,8 +473,11 @@ function inputFile(name: string): string {
 	return path.join(folder, name);
 }
 
+/** How a batch went: it reached the pane, the guard refused it, or tmux ended the client first, saying why itself. */
+type Delivery = "delivered" | "refused" | "ended";
+
 /**
- * Passes on one batch, as one command line, and says whether it reached the pane. Bytes and pastes go through files,
+ * Passes on one batch, as one command line, and says how it went. Bytes and pastes go through files,
  * named by `nameOf`, which tmux reads into buffers of the same names first. Then, as one step no other client comes
  * between, while the pane still runs the program Home opened, is not dead, and sends no keys to other panes: once each
  * buffer is there, out of copy mode, as typing `q` would take it, the keys by name, for tmux to encode as the program
@@ -477,7 +489,7 @@ async function deliver(
 	pane: Ids,
 	pieces: readonly Piece[],
 	nameOf: () => string,
-): Promise<boolean> {
+): Promise<Delivery> {
 	const loads: string[][] = [];
 	const sends: string[][] = [];
 	const buffers: string[] = [];
@@ -510,29 +522,28 @@ async function deliver(
 		const guard = all(`#{==:#{pane_pid},${pane.pid}}`, "#{==:#{pane_dead},0}", "#{==:#{pane_synchronized},0}");
 		const then = [...there, ["copy-mode", "-q", "-t", pane.target], ...sends];
 		const line = guardedLine(pane.target, guard, then, loads);
-		// Unanswered, tmux ended the client, and Home goes back.
 		const replies = await control.send(line.line, line.expecting).catch(() => undefined);
-		if (!replies) return false;
-		if (line.ran(replies)) return true;
+		if (!replies) return "ended";
+		if (line.ran(replies)) return "delivered";
 		// Each on its own: one that is not there would end a line of them.
 		for (const buffer of buffers)
 			void control.send(commandText(["delete-buffer", "-b", buffer]), commands(1)).catch(() => undefined);
 		const missing = replies.findIndex(reply => !reply.ok) - loads.length - 1;
 		if (!line.refused(replies) && missing >= 0 && missing < buffers.length)
 			throw new Error(`tmux could not read ${files[missing]}`);
-		return false;
+		return "refused";
 	} finally {
 		for (const file of files) fs.rmSync(file, { force: true });
 	}
 }
 
 /**
- * The commands that give a window a Home sized, by the mark `mark` (`<pid> <size before> <size of Home's>`), its own
- * size back: when the mark, the manual size and the dimensions are still Home's, the size before and the window's own
- * policy come back; when anything of it changed since, only the mark of that Home goes.
+ * The commands that give a window a sizer sized, by the mark `mark` (`<owner> <size before> <its size>`), its own size
+ * back: when the mark, the manual size and the dimensions are still that sizer's, the size before and the window's own
+ * policy come back; when anything of it changed since under its mark, only that mark goes; another's stays.
  */
 export function unsizing(window: string, serverPid: string, mark: string): string[] {
-	const [pid = "", before = "", ours = ""] = mark.split(" ");
+	const [owner = "", before = "", ours = ""] = mark.split(" ");
 	const [width = "", height = ""] = before.split("x");
 	const [columns = "", rows = ""] = ours.split("x");
 	const same = all(
@@ -548,57 +559,85 @@ export function unsizing(window: string, serverPid: string, mark: string): strin
 		["set-option", "-wu", "-t", window, "window-size"],
 		unmark,
 	);
-	const onlyMark = commandText(["if-shell", "-F", "-t", window, `#{m:${pid} *,#{${SIZED_BY}}}`, commandText(unmark)]);
+	const onlyMark = commandText([
+		"if-shell",
+		"-F",
+		"-t",
+		window,
+		`#{m:${owner} *,#{${SIZED_BY}}}`,
+		commandText(unmark),
+	]);
 	return ["if-shell", "-F", "-t", window, same, back, onlyMark];
 }
 
-/** The window's size of Home's, as its mark names it last. */
-const MARKED_SIZE = `#{&&:#{==:#{window-size},manual},#{==:#{window_width}x#{window_height},#{s/^.* //:${SIZED_BY}}}}`;
+/** The window's size of a sizer's, as the third part of its mark names it. */
+const MARKED_SIZE = `#{&&:#{==:#{window-size},manual},#{==:#{window_width}x#{window_height},#{s/^[^ ]+ [^ ]+ ([^ ]+).*/\\1/:${SIZED_BY}}}}`;
+/** The size the window had before the first sizer, as the second part of its mark names it. */
+const MARKED_BEFORE = `#{s/^[^ ]+ ([^ ]+).*/\\1/:${SIZED_BY}}`;
+
+/** Names each sizer of this process apart, in the marks it writes: `<pid>.<n>`. */
+let sizers = 0;
 
 /**
- * Home's hold on the size of a window of one pane, which it marks `<pid> <size before> <Home's size>`: one way in,
- * `fit`, and one way out, `release`. Each fit is one guarded command, while the window is of the pane alone and of the
- * size the mark names. A window no Home marked is taken as long as its owner gave it no policy of its own; once the
- * mark is not this Home's any more, the next fit begins again so. Refused once, the window is not Home's to size.
+ * A sizer's hold on the size of a window of one pane, which it marks `<owner> <size before> <its size>`, `<owner>`
+ * being `<pid>.<n>`. In with `take`: the latest to take the room sizes the window. On with `fit`, while it holds it.
+ * Out with `release`, which gives the size back while the mark is still its own. A window no sizer marked is taken as
+ * long as its owner gave it no policy of its own; one another sizer marked is taken over, its size before kept. A sizer
+ * whose mark is gone only looks from then on, until it takes the room again.
  */
 class WindowSize {
+	readonly owner = `${process.pid}.${++sizers}`;
 	readonly #control: TmuxControl;
 	readonly #window: string;
 	readonly #target: Target;
+	readonly #holding: Signal<boolean>;
 	#room: { columns: number; rows: number };
-	/** What this Home wrote last into the window's mark. */
+	/** What this sizer wrote last into the window's mark. */
 	#mark: string | undefined;
-	#refused = false;
-	#fitting: Promise<void> = Promise.resolve();
+	#work: Promise<void> = Promise.resolve();
 
-	constructor(control: TmuxControl, window: string, target: Target, room: { columns: number; rows: number }) {
+	constructor(control: TmuxControl, window: string, target: Target, holding: Signal<boolean>) {
 		this.#control = control;
 		this.#window = window;
 		this.#target = target;
-		this.#room = room;
+		this.#holding = holding;
+		this.#room = { columns: 0, rows: 0 };
 	}
 
-	/** The window at the size of the room, after the fits asked for before. */
+	/** The window at the size of `room`, taken from whoever held it, after what was asked before. */
+	take(room: { columns: number; rows: number }): Promise<void> {
+		this.#room = room;
+		return this.#then(() => this.#takeNow());
+	}
+
+	/** The window at the size of `room`, while this sizer holds it. */
 	fit(room: { columns: number; rows: number }): Promise<void> {
 		this.#room = room;
-		const fitting = this.#fitting.then(() => this.#fitNow());
-		// A fit that fails ended the client, which ends the pane.
-		this.#fitting = fitting.catch(() => undefined);
-		return fitting;
+		return this.#then(() => this.#fitNow());
 	}
 
-	/** Gives the window its size back, if this Home set it and nobody changed it since. */
+	/** The window's mark is now `mark`: one of another owner, or none, means the window is not this sizer's any more. */
+	marked(mark: string): void {
+		if (!mark.startsWith(`${this.owner} `)) this.#holding.set(false);
+	}
+
+	/** Gives the window its size back, if this sizer set it and nobody changed it since. */
 	async release(): Promise<void> {
-		await this.#fitting;
+		await this.#work;
 		if (!this.#mark) return;
 		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, this.#mark)).catch(error =>
 			logger.debug("Could not give a tmux window its size back", { error: String(error) }),
 		);
 	}
 
-	async #fitNow(): Promise<void> {
-		if (this.#refused) return;
-		if (this.#mark && (await this.#resize(all(`#{==:#{${SIZED_BY}},${this.#mark}}`, MARKED_SIZE)))) return;
+	#then(work: () => Promise<void>): Promise<void> {
+		const next = this.#work.then(work);
+		// A command that fails ended the client, which ends the pane.
+		this.#work = next.catch(() => undefined);
+		return next;
+	}
+
+	async #takeNow(): Promise<void> {
 		const window = this.#window;
 		const [own, inherited, mark] = await this.#control.send(
 			commandText(
@@ -609,10 +648,15 @@ class WindowSize {
 			commands(3),
 		);
 		const policy = inherited?.lines[0] ?? "";
-		// A policy its owner gave this very window would be lost when Home takes back its own; a manual size, too.
-		if ((own?.lines[0] && !mark?.lines[0]) || policy === "manual") this.#refused = true;
-		// Marked meanwhile, the size the mark names; else still the policy every window has.
-		else this.#refused = !(await this.#resize(`#{?#{${SIZED_BY}},${MARKED_SIZE},#{==:#{window-size},${policy}}}`));
+		// A policy its owner gave this very window would be lost when the size goes back; a manual size, too.
+		if ((own?.lines[0] && !mark?.lines[0]) || policy === "manual") return this.#holding.set(false);
+		// Marked by a sizer, the size its mark names; else still the policy every window has.
+		this.#holding.set(await this.#resize(`#{?#{${SIZED_BY}},${MARKED_SIZE},#{==:#{window-size},${policy}}}`));
+	}
+
+	async #fitNow(): Promise<void> {
+		if (!this.#holding.peek() || !this.#mark) return;
+		this.#holding.set(await this.#resize(all(`#{==:#{${SIZED_BY}},${this.#mark}}`, MARKED_SIZE)));
 	}
 
 	/**
@@ -622,10 +666,10 @@ class WindowSize {
 	async #resize(condition: string): Promise<boolean> {
 		const window = this.#window;
 		const { columns, rows } = this.#room;
-		const before = `#{?#{${SIZED_BY}},#{s/^[0-9]+ ([0-9]+x[0-9]+) .*/\\1/:${SIZED_BY}},#{window_width}x#{window_height}}`;
+		const before = `#{?#{${SIZED_BY}},${MARKED_BEFORE},#{window_width}x#{window_height}}`;
 		const ours = all(`#{==:#{pid},${this.#target.pid}}`, "#{==:#{window_panes},1}", condition);
 		const line = guardedLine(window, ours, [
-			["set-option", "-w", "-F", "-t", window, SIZED_BY, `${process.pid} ${before} ${columns}x${rows}`],
+			["set-option", "-w", "-F", "-t", window, SIZED_BY, `${this.owner} ${before} ${columns}x${rows}`],
 			["resize-window", "-t", window, "-x", String(columns), "-y", String(rows)],
 			["display-message", "-p", "-t", window, `#{${SIZED_BY}}`],
 		]);
@@ -675,6 +719,11 @@ export class TmuxPane implements OpenPane {
 	/** What tmux passes on of what the program writes for the terminal outside it. */
 	#passing = { clipboard: false, passthrough: false };
 	#limit = 0;
+	/** Whether the user went in: from then on a window of this pane alone takes the room's size. */
+	#inside = false;
+	readonly #sizing = signal(false);
+	readonly #title = signal("");
+	#prefixes: readonly string[] = [];
 
 	constructor(listed: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy) {
 		this.#target = targetOf(listed.id);
@@ -684,6 +733,16 @@ export class TmuxPane implements OpenPane {
 		// Settled by whichever comes first: the user, the pane's end, a failure; awaited only while open.
 		this.#leave.promise.catch(() => undefined);
 		this.closed = this.#run();
+	}
+
+	/** Whether this pane holds the size of its window, as the latest to take the room. */
+	get sizing(): Accessor<boolean> {
+		return this.#sizing;
+	}
+
+	/** The pane's title, as tmux keeps it: as its program set it, where allow-set-title lets it. */
+	get title(): Accessor<string> {
+		return this.#title;
 	}
 
 	get version(): Accessor<number> {
@@ -717,10 +776,20 @@ export class TmuxPane implements OpenPane {
 		this.#take({ kind: "mouse", event, x, y });
 	}
 
+	isPrefix(key: Pick<KeyEvent, "id" | "text">): boolean {
+		const name = key.text === undefined ? keyName(key.id) : undefined;
+		return name !== undefined && this.#prefixes.includes(name);
+	}
+
+	takeRoom(): void {
+		this.#inside = true;
+		// A command that fails ended the client, which ends the pane.
+		if (this.#taking) void this.#size?.take(this.#room).catch(() => undefined);
+	}
+
 	resize(columns: number, rows: number): void {
 		if (columns === this.#room.columns && rows === this.#room.rows) return;
 		this.#room = { columns, rows };
-		// A fit that fails ended the client, which ends the pane.
 		if (this.#taking) void this.#size?.fit(this.#room).catch(() => undefined);
 	}
 
@@ -793,10 +862,13 @@ export class TmuxPane implements OpenPane {
 		this.#ids = ids;
 		this.#passes(known["set-clipboard"], known["allow-passthrough"]);
 		this.#limit = Number(known["input-buffer-size"]);
+		this.#prefixes = [known.prefix, known.prefix2].filter(key => key && key !== "None");
 		const control = new TmuxControl(
 			[
 				binary,
 				"-u",
+				// A server that ended since the pane was listed is not started again, with the user's configuration.
+				"-N",
 				...target.server.flags,
 				"-C",
 				"attach-session",
@@ -810,11 +882,13 @@ export class TmuxPane implements OpenPane {
 			{ output: (pane, data) => this.#output(pane, data), notice: line => this.#notice(line) },
 		);
 		this.#control = control;
-		// Once the pane showed, its end is no failure: Home goes back.
+		// Once the pane showed, its end is no failure, but for tmux not answering: Home goes back, saying so.
 		const ended = control.ended.then(why => {
 			if (this.#terminal) return true;
 			throw new Error(why);
 		});
+		// Awaited while open; one that fails after the user went back has nobody to tell.
+		ended.catch(() => undefined);
 		const step = (work: Promise<void>) => Promise.race([work.then(() => false), left, ended]);
 		try {
 			// The session's other panes pause: tmux would keep their output for Home; paused, they run on unhindered. A
@@ -822,12 +896,13 @@ export class TmuxPane implements OpenPane {
 			const others = panes.split("\n").filter(pane => pane && pane !== ids.pane);
 			for (const pane of others) this.#paused.add(pane);
 			this.#setup = [
-				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough}`)}`,
+				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:${SUBSCRIBED}`)}`,
+				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${ids.window}:#{${SIZED_BY}}`)}`,
 				...others.map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
 			];
 			if (known.window_panes === "1") {
-				this.#size = new WindowSize(control, ids.window, target, this.#room);
-				if (await step(this.#size.fit(this.#room))) return;
+				this.#size = new WindowSize(control, ids.window, target, this.#sizing);
+				if (this.#inside && (await step(this.#size.take(this.#room)))) return;
 			}
 			if (await step(this.#picture())) return;
 			await Promise.race([left, ended]);
@@ -902,6 +977,7 @@ export class TmuxPane implements OpenPane {
 		// but for what tmux dropped while the pane was paused.
 		if (this.#terminal) next.continueFrom(this.#terminal, asked.resumes);
 		this.#terminal = next;
+		this.#title.set(picture.pane_title);
 		this.#changed();
 		if (this.#again) {
 			this.#again = false;
@@ -966,8 +1042,11 @@ export class TmuxPane implements OpenPane {
 			this.#leave.resolve();
 		// detach-on-destroy off moves a client whose session ended to another session.
 		else if (kind === "%session-changed" && first !== ids.session) this.#leave.resolve();
+		else if (kind === "%subscription-changed" && first === MARK_SUBSCRIPTION)
+			this.#size?.marked(line.slice(line.indexOf(" : ") + 3));
 		else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
-			const [dead = "", pid = "", clipboard, passthrough] = line.slice(line.indexOf(" : ") + 3).split(" ");
+			const [dead = "", pid = "", clipboard, passthrough, ...title] = line.slice(line.indexOf(" : ") + 3).split(" ");
+			this.#title.set(title.join(" "));
 			if (dead === "1" || pid !== ids.pid) this.#leave.resolve();
 			this.#passes(clipboard, passthrough);
 		} else if (kind === "%exit") this.#leave.resolve();
@@ -1003,14 +1082,14 @@ export class TmuxPane implements OpenPane {
 		if (pieces.length === 0) return this.#pump();
 		this.#sending = true;
 		deliver(control, ids, pieces, () => `${this.#name}-${this.#named++}`)
-			.then(delivered => {
-				if (delivered) {
+			.then(delivery => {
+				if (delivery === "delivered") {
 					this.#sending = false;
 					return this.#pump();
 				}
-				// The pane changed or tmux ended: Home goes back.
 				this.#drop();
-				this.#leave.resolve();
+				// The pane changed: Home goes back. Where the client ended, its end tells why.
+				if (delivery === "refused") this.#leave.resolve();
 			})
 			.catch((error: unknown) => {
 				this.#drop();

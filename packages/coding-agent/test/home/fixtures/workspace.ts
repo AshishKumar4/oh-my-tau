@@ -21,6 +21,8 @@ if (op === "open") {
 	const pane = workspace.open(JSON.parse(listed!), { columns: Number(columns), rows: Number(rows) }, text =>
 		fs.appendFileSync(events!, `copied ${JSON.stringify(text)}\n`),
 	);
+	// As the user goes in: a window of the pane alone takes the room's size.
+	pane.takeRoom();
 	process.on("SIGUSR2", () => pane.close());
 	const shown = setInterval(() => {
 		if (pane.version() === 0) return;

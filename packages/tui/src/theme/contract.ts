@@ -85,6 +85,10 @@ export interface Theme {
 	fgSgr(color: string): string;
 	/** Hex a color key stands for (gradients, accent blends); throws for unknown keys. */
 	hex(color: string): string;
+	/** Hex of `terminal.ansi` slot `slot`, when the theme declares it. */
+	paletteHex(slot: number): string | undefined;
+	/** Hex of the background or foreground of the terminal the theme was made for, when it says. */
+	terminalHex(part: "background" | "foreground"): string | undefined;
 	readonly symbols: SymbolSet;
 }
 

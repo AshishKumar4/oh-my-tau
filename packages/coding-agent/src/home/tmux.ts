@@ -299,7 +299,8 @@ class TmuxWorkspace implements Workspace {
 			]).catch(() => "");
 			for (const line of listed.split("\n")) {
 				const [serverPid = "", window = "", mark = ""] = line.split(FIELD);
-				const pid = Number(mark.split(" ")[0]);
+				// Its owner is `<pid>.<n>`, or the pid alone in a mark of an older Home.
+				const pid = Number(mark.split(/[ .]/)[0]);
 				if (!mark || running(pid)) continue;
 				// A Home that ended without giving the size back: the same checks as it would have made on leaving.
 				await tmux(server, unsizing(window, serverPid, mark)).catch(error =>

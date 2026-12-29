@@ -263,6 +263,12 @@ export class ResolvedTheme implements Theme {
 		return this.#paletteHex[slot];
 	}
 
+	terminalHex(part: "background" | "foreground"): string | undefined {
+		const value = this.json.terminal?.[part];
+		const resolved = value === undefined ? undefined : resolveColorValue(value, this.json.vars ?? {});
+		return typeof resolved === "string" && resolved.startsWith("#") ? normalizeHex(resolved) : undefined;
+	}
+
 	fg(color: string, text: string): string {
 		return wrapForeground(this.fgSgr(color), text);
 	}

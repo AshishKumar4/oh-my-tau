@@ -55,8 +55,17 @@ export interface OpenPane {
 	paste(text: string): void;
 	/** A mouse event for the program at cell `x`, `y` of the pane, which it gets as it asked, or not if it did not. */
 	mouse(event: MouseEvent, x: number, y: number): void;
+	/** Whether `key` is a prefix key of its tmux server, such as `C-b`; none is known before it opened. */
+	isPrefix(key: Pick<KeyEvent, "id" | "text">): boolean;
 	/** The room Home has for it changed. */
 	resize(columns: number, rows: number): void;
+	/**
+	 * The user went in: a window of this pane alone takes the room's size, from whoever held it, and follows the room
+	 * while it holds it; until then it is as it is.
+	 */
+	takeRoom(): void;
+	/** Whether it holds the size of its window; another that took the room since holds it now. */
+	readonly sizing: Accessor<boolean>;
 	/** Back to Home: it closes, and what is typed goes nowhere any more. */
 	close(): void;
 }

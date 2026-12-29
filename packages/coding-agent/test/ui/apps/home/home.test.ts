@@ -1,13 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
+import { signal } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { HubLink } from "../../../../src/home/hub-link";
 import type { OpenPane, TerminalWindow, Workspace } from "../../../../src/home/workspace";
 import type { HubSession } from "../../../../src/remote/hub";
 import { Home } from "../../../../src/ui/apps/home/home";
-import { HomeModel, type HomeRow } from "../../../../src/ui/apps/home/model";
-import { PaneScreen } from "../../../../src/ui/apps/home/pane-screen";
+import { HomeModel } from "../../../../src/ui/apps/home/model";
 import { paintAppRows, paintStyledRows } from "../harness";
 
 const env = staticEnvironment(loadThemeSync("dark"));
@@ -51,14 +52,45 @@ const windowOf = (pid: number, more: Partial<TerminalWindow> = {}): TerminalWind
 	...more,
 });
 
+/** A pane that shows `on <its id>`, ends when told to, and notes what is done with it. */
+function fakePane(id: string, room: { columns: number; rows: number }, noted: Noted): OpenPane & { end(): void } {
+	const terminal = new Terminal({ cols: room.columns, rows: room.rows, scrollback: 0 });
+	terminal.write(`on ${id}`);
+	const ended = Promise.withResolvers<void>();
+	const end = () => {
+		noted.closedPanes.push(id);
+		ended.resolve();
+	};
+	return {
+		closed: ended.promise,
+		version: signal(1),
+		terminal,
+		key: event => void noted.typed.push(`${id} ${event.id}`),
+		paste() {},
+		mouse() {},
+		resize() {},
+		close: end,
+		end,
+		isPrefix: key => key.id === "ctrl+b",
+		takeRoom: () => void noted.entered.push(id),
+		sizing: () => false,
+	};
+}
+
+interface Noted {
+	/** The panes the user went into, and the keys they typed in them. */
+	entered: string[];
+	typed: string[];
+	closedPanes: string[];
+	panes: Map<string, ReturnType<typeof fakePane>>;
+}
+
 /** Home over a hub and terminals that only note what is asked of them. */
-async function open(
-	sessions: HubSession[],
-	windows: TerminalWindow[],
-	within?: (row: HomeRow, model: HomeModel) => Promise<void>,
-) {
+async function open(sessions: HubSession[], windows: TerminalWindow[], width = 120) {
+	// The size of the screen last painted, as Home's terminal tells it.
+	const size = { columns: width, rows: 30 };
 	const asked: Record<string, unknown>[] = [];
-	const opened: string[] = [];
+	const noted: Noted = { entered: [], typed: [], closedPanes: [], panes: new Map() };
 	const closed: string[] = [];
 	let isOver = false;
 	let send = (_frame: object): void => {};
@@ -87,8 +119,10 @@ async function open(
 	const workspace: Workspace = {
 		windows: async () => [...windows],
 		picture: async id => [`\x1b[32mon ${id}\x1b[0m`, ""],
-		open: () => {
-			throw new Error("Home opens a pane through its own open");
+		open: (pane, room) => {
+			const fake = fakePane(pane.id, room, noted);
+			noted.panes.set(pane.id, fake);
+			return fake;
 		},
 		start: async () => ({ id: "@9", pid: 9 }),
 		rename: async () => {},
@@ -99,11 +133,9 @@ async function open(
 		hub,
 		workspace,
 		cwd: "/work/here",
+		size: { columns: () => size.columns, rows: () => size.rows },
 		copy: () => {},
-		open: async (row: HomeRow) => {
-			opened.push(row.name);
-			await within?.(row, model);
-		},
+		pass: () => {},
 		quit: () => void (isOver = true),
 	});
 	model.run();
@@ -113,7 +145,8 @@ async function open(
 	return {
 		send,
 		asked: (op: string) => asked.filter(request => request.op === op),
-		opened,
+		model,
+		...noted,
 		closed,
 		isOver: () => isOver,
 		async press(...ids: string[]) {
@@ -134,10 +167,13 @@ async function open(
 		},
 		hold: (id: string) => model.key({ id, text: id, kind: "repeat" }),
 		rows: () => paintStyledRows(() => Home({ model, rows: () => 30 }), env, 120),
-		screen: (width = 120, height = 30) =>
-			paintAppRows(() => Home({ model, rows: () => height }), env, width)
+		screen(columns = width, rows = 30) {
+			size.columns = columns;
+			size.rows = rows;
+			return paintAppRows(() => Home({ model, rows: () => rows }), env, columns)
 				.map(stripEscapes)
-				.join("\n"),
+				.join("\n");
+		},
 	};
 }
 
@@ -146,7 +182,7 @@ afterEach(() => {
 	for (const model of running.splice(0)) model.dispose();
 });
 
-test("lists sessions by what they need, with the terminals they run in and those they do not", async () => {
+test("lists sessions by what they need in a sidebar, with the window of the selected one beside it", async () => {
 	const home = await open(
 		[
 			session(1, "docs", "idle"),
@@ -155,19 +191,109 @@ test("lists sessions by what they need, with the terminals they run in and those
 		],
 		[windowOf(1), windowOf(2), windowOf(3), windowOf(7, { name: "logs", command: "journalctl" })],
 	);
-	// What is on the selected one comes a moment later.
-	await Bun.sleep(450);
 	const wide = home.screen();
-	const places = ["Needs you 1", "shop", "Working 1", "api", "bun test", "Ready 1", "docs", "Terminals 1", "logs"];
+	const places = [
+		"Needs you 1",
+		"shop",
+		"Ship it?",
+		"Working 1",
+		"api",
+		"bun test",
+		"Ready 1",
+		"docs",
+		"Terminals 1",
+		"logs",
+	];
 	const found = places.map(text => wide.indexOf(text));
 	expect(found).toEqual(found.toSorted((a, b) => a - b));
 	expect(found).not.toContain(-1);
+	// Beside it, the window of the selected one, as it is: looking does not go in.
 	expect(wide).toContain("on %3");
+	expect(home.entered).toEqual([]);
 	// What a session says cannot reach the terminal as anything but text.
 	expect(home.rows().join("\n")).not.toMatch(/\x1b\](?!8;)|\x1b\[2J/);
-	expect(home.screen(70)).toContain("1  Yes");
 	await home.press("/", "j", "o", "u", "r", "enter");
-	expect(home.opened).toEqual(["logs"]);
+	expect(home.entered).toEqual(["%7"]);
+});
+
+test("moving in the sidebar shows each window beside it, and closes the one before; going in and back is Ctrl+\\", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1), windowOf(2)]);
+	expect(home.screen()).toContain("on %1");
+	await home.press("down");
+	expect(home.screen()).toContain("on %2");
+	expect(home.closedPanes).toEqual(["%1"]);
+	// In, typing for the window, and back to the sidebar with the same key; what is typed there is the sidebar's.
+	await home.press("ctrl+\\", "a", "ctrl+\\");
+	expect(home.entered).toEqual(["%2"]);
+	expect(home.typed).toEqual(["%2 a"]);
+	await home.press("up");
+	expect(home.screen()).toContain("on %1");
+	expect(home.closedPanes).toEqual(["%1", "%2"]);
+});
+
+test("the prefix and z show the window alone and bring the sidebar back; the prefix twice sends it", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	await home.press("enter");
+	expect(home.model.layout().side).toBeGreaterThan(0);
+	await home.press("ctrl+b", "z");
+	expect(home.model.layout()).toMatchObject({ side: 0, window: { left: 0, columns: 120 } });
+	expect(home.screen()).not.toContain("Ready 1");
+	await home.press("ctrl+b", "z", "ctrl+b", "ctrl+b", "ctrl+b", "x");
+	expect(home.model.layout().side).toBeGreaterThan(0);
+	expect(home.typed).toEqual(["%1 ctrl+b", "%1 ctrl+b", "%1 x"]);
+	// Back to the sidebar brings it back too.
+	await home.press("ctrl+b", "z", "ctrl+\\");
+	expect(home.model.layout().side).toBeGreaterThan(0);
+	expect(home.model.focus()).toBe("sidebar");
+});
+
+test("a narrow screen has a slim sidebar of tiles, and under 70 columns the sidebar covers the window while it has the focus", async () => {
+	const slim = await open([session(1, "docs", "idle")], [windowOf(1)], 100);
+	expect(slim.model.layout()).toMatchObject({ side: 7, slim: true, window: { left: 7, columns: 93 } });
+	expect(slim.screen()).toContain(" D ");
+	const narrow = await open([session(1, "docs", "idle")], [windowOf(1)], 64);
+	expect(narrow.model.layout()).toMatchObject({ side: 36, window: { left: 0, columns: 64 } });
+	expect(narrow.screen()).toContain("docs");
+	await narrow.press("enter");
+	expect(narrow.model.layout()).toMatchObject({ side: 0, window: { left: 0, columns: 64 } });
+	expect(narrow.screen()).not.toContain("docs");
+});
+
+test("? lists the keys over the window, and the next key puts them away and does what it does", async () => {
+	const home = await open([session(1, "shop", "idle"), session(2, "docs", "idle")], []);
+	expect(home.screen(120, 30)).toContain("? keys");
+	await home.press("?");
+	const keys = home.screen(120, 30);
+	expect(keys).toContain("After your tmux prefix");
+	expect(keys).toContain("only the window");
+	await home.press("down");
+	const after = home.screen(120, 30);
+	expect(after).not.toContain("After your tmux prefix");
+	expect(after).toMatch(/▎.*docs/);
+});
+
+test("what needs the user is never out of view: the edge of the list says so", async () => {
+	const ready = Array.from({ length: 8 }, (_, at) => session(10 + at, `ready${at}`, "idle"));
+	const home = await open([asks(1, "shop", "Ship it?", ["Yes"]), ...ready], []);
+	expect(home.screen(120, 16)).not.toContain("1 needs you");
+	await home.press("end");
+	const screen = home.screen(120, 16);
+	expect(screen).toContain("ready7");
+	expect(screen).toContain("↑ 1 needs you");
+	expect(screen).not.toContain("Ship it?");
+});
+
+test("a click in the window goes in, and the click does nothing more", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	home.screen();
+	const press = { row: 5, col: 60, button: "left", action: "press", mods: [] } as const;
+	expect(home.model.mouse(press)).toBe(true);
+	expect(home.model.mouse({ ...press, action: "release" })).toBe(true);
+	expect(home.entered).toEqual(["%1"]);
+	expect(home.model.focus()).toBe("window");
+	// A click on a row of the sidebar is the sidebar's again.
+	home.click("row:@1");
+	expect(home.model.focus()).toBe("sidebar");
 });
 
 test("a digit answers the question on screen, also when another one has moved above it", async () => {
@@ -178,7 +304,7 @@ test("a digit answers the question on screen, also when another one has moved ab
 		t: "sessions",
 		changed: [{ ...asks(2, "api", "Drop the table?", ["Yes", "No"]), since: Date.now() + 1e3 }],
 	});
-	expect(home.screen(70).indexOf("api")).toBeLessThan(home.screen(70).indexOf("shop"));
+	expect(home.screen().indexOf("api")).toBeLessThan(home.screen().indexOf("shop"));
 	await home.press("2");
 	expect(home.asked("answer")).toMatchObject([{ pid: 1, response: { id: "q-1", value: "New ones" } }]);
 });
@@ -192,7 +318,6 @@ test("a digit meant for one question never answers the one that took its place",
 	home.pressUnseen("1");
 	expect(home.screen()).toContain("Delete the rest?");
 	await home.press("1");
-	home.click("answer:0");
 	expect(home.asked("answer")).toEqual([]);
 	await home.read();
 	home.hold("1");
@@ -201,29 +326,38 @@ test("a digit meant for one question never answers the one that took its place",
 	expect(home.asked("answer")).toMatchObject([{ response: { id: "q-next", value: "Yes" } }]);
 });
 
-test("only answers in sight can be given, and none of a question that takes several", async () => {
+test("a session outside tmux has its question drawn by Home, and only answers in sight can be given", async () => {
 	const many = asks(1, "shop", "Which one?", ["a", "b", "c", "d", "e", "f"]);
-	const home = await open([many], [windowOf(1)]);
-	expect(home.screen(120, 12)).toContain("see all 6 answers");
+	const home = await open([many], []);
+	expect(home.screen(120, 10)).toContain("and 4 more");
 	await Bun.sleep(320);
 	home.pressUnseen("6");
-	home.pressUnseen("4");
 	expect(home.asked("answer")).toEqual([]);
-	home.send({ t: "sessions", changed: [{ ...many, dialog: { ...many.dialog!, selectionMarker: "checkbox" } }] });
-	expect(home.screen()).toContain("answer it there");
+	home.screen();
+	await Bun.sleep(320);
+	await home.press("6");
+	expect(home.asked("answer")).toMatchObject([{ response: { value: "f" } }]);
+	// One that takes several answers is answered there, not by a digit.
+	home.send({
+		t: "sessions",
+		changed: [{ ...many, dialog: { ...many.dialog!, id: "q-2", selectionMarker: "checkbox" } }],
+	});
+	await home.read();
+	await home.press("1");
+	expect(home.asked("answer")).toHaveLength(1);
 });
 
 test("starts and resumes sessions, and goes to them", async () => {
 	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
 	await home.press("n", "s", "h", "o", "p", "enter");
 	expect(home.asked("start")).toMatchObject([{ cwd: "/work/shop" }]);
-	expect(home.opened).toEqual(["fresh"]);
-	await home.press("r", "l", "o", "g", "i", "n");
+	expect(home.entered).toEqual(["%9"]);
+	await home.press("ctrl+\\", "r", "l", "o", "g", "i", "n");
 	expect(home.screen()).toContain("Fix the login");
 	await home.press("enter");
 	expect(home.asked("start")[1]).toMatchObject({ cwd: "/work/shop", sessionId: "old" });
 	// A path pasted and confirmed at once starts there, not in the folder that stood first until then.
-	await home.press("n");
+	await home.press("ctrl+\\", "n");
 	home.paste(`${import.meta.dir}/`);
 	await home.press("enter");
 	await Bun.sleep(30);
@@ -239,7 +373,7 @@ test("ends only what was asked about, and only after a yes", async () => {
 	await home.press("x");
 	home.click("open");
 	expect(home.asked("end")).toEqual([]);
-	expect(home.opened).toEqual([]);
+	expect(home.entered).toEqual([]);
 	await home.press("x");
 	home.hold("x");
 	expect(home.screen()).toContain("End api?");
@@ -268,7 +402,7 @@ test("a key never reaches a row that took the place of the one on screen", async
 	// `api` runs no more; its window is a plain terminal now, and `docs` stands first.
 	for (const id of ["enter", "e", "x"]) home.pressUnseen(id);
 	home.click("open");
-	expect(home.opened).toEqual([]);
+	expect(home.entered).toEqual([]);
 	expect(home.screen()).not.toContain("End ");
 	expect(home.screen()).not.toContain("Close ");
 	// A session that starts in a terminal while Home asks whether to close it keeps it open.
@@ -287,48 +421,33 @@ test("a key never reaches a row that took the place of the one on screen", async
 	expect(other.screen()).not.toContain("End ");
 });
 
-test("Enter opens the pane whose picture is on screen, not the one that became the active one of its window", async () => {
+test("Enter goes into the pane shown, not the one that became the active one of its window", async () => {
 	const pane = (id: number, active: boolean) => ({ id: `%${id}`, tty: `/dev/pts/${id}`, pid: id, active });
 	const windows = [windowOf(1), windowOf(5, { panes: [pane(5, true), pane(6, false)] })];
-	const panes: (string | undefined)[] = [];
-	const home = await open([session(1, "docs", "idle")], windows, async row => void panes.push(row.pane?.id));
+	const home = await open([session(1, "docs", "idle")], windows);
 	await home.press("down");
-	await Bun.sleep(450);
 	expect(home.screen()).toContain("on %5");
-	// The other pane becomes the active one, and the list has not heard of it: picture and Enter are of the first.
+	// The other pane becomes the active one, and the list has not heard of it: what is shown and Enter are of the first.
 	windows[1] = windowOf(5, { panes: [pane(5, false), pane(6, true)] });
 	await home.press("enter");
-	expect(panes).toEqual(["%5"]);
-	// Coming back read the list. The row is of the other pane now, which nobody has seen: Enter does nothing yet.
-	await Bun.sleep(600);
+	expect(home.entered).toEqual(["%5"]);
+	// Back in the sidebar, the list reads the other pane, which nobody has seen: Enter does nothing yet.
+	await home.press("ctrl+\\");
+	await Bun.sleep(1_100);
 	home.click("row:@5");
 	home.pressUnseen("enter");
-	expect(panes).toEqual(["%5"]);
-	await Bun.sleep(600);
+	expect(home.entered).toEqual(["%5"]);
 	expect(home.screen()).toContain("on %6");
+	// What follows a key that did nothing was typed for it too, for a moment.
+	await Bun.sleep(600);
 	await home.press("enter");
-	expect(panes).toEqual(["%5", "%6"]);
+	expect(home.entered).toEqual(["%5", "%6"]);
 });
 
 test("what is typed as a pane ends by itself closes nothing in the list", async () => {
-	const ended = Promise.withResolvers<void>();
-	const pane: OpenPane = {
-		closed: ended.promise,
-		version: () => 0,
-		terminal: undefined,
-		key() {},
-		paste() {},
-		mouse() {},
-		resize() {},
-		close() {},
-	};
-	const home = await open([session(1, "docs", "idle")], [windowOf(1), windowOf(2)], async (row, model) => {
-		model.opened.set({ screen: new PaneScreen(pane, model.selections), row });
-		await pane.closed;
-		model.opened.set(undefined);
-	});
+	const home = await open([session(1, "docs", "idle")], [windowOf(1), windowOf(2)]);
 	await home.press("down", "enter");
-	ended.resolve();
+	home.panes.get("%2")!.end();
 	await Bun.sleep(5);
 	await home.press("x");
 	expect(home.screen()).not.toContain("Close ");
@@ -356,5 +475,5 @@ test("Tab goes on in the folder that was pasted, and a folder that is not there 
 	await Bun.sleep(30);
 	expect(home.screen()).toContain("Nothing by that name");
 	await home.press("enter");
-	expect(home.opened).toEqual([]);
+	expect(home.entered).toEqual([]);
 });

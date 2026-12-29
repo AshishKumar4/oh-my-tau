@@ -360,7 +360,7 @@ export class PaneScreen {
 		this.#changed();
 	}
 
-	/** The selection goes on to `row`, `col`; past the top or bottom edge, the view scrolls on while it stays there. */
+	/** The selection goes on to `row`, `col`; at the top or bottom edge, the view scrolls on while it stays there. */
 	#extend(row: number, col: number): void {
 		const selection = this.#selection;
 		const shown = this.#lineAt(row);
@@ -368,13 +368,14 @@ export class PaneScreen {
 		selection.focus = this.#spanAt(shown.line, col, selection.unit);
 		selection.at.focus = shown.at;
 		this.#changed();
-		const up = row < 0;
+		// Its first row or past it: nothing may be above the pane on the screen.
+		const up = row <= 0;
 		const down = row >= this.#shown.length - 1 && this.#scroll > 0;
 		if (!up && !down) return this.#stopEdge();
 		this.#edge = { row, col };
 		this.#edgeTimer ??= setInterval(() => {
 			const edge = this.#edge;
-			if (!edge || this.#gesture?.kind !== "select" || !this.#scrollBy(edge.row < 0 ? 1 : -1)) this.#stopEdge();
+			if (!edge || this.#gesture?.kind !== "select" || !this.#scrollBy(edge.row <= 0 ? 1 : -1)) this.#stopEdge();
 			else this.#extend(edge.row, edge.col);
 		}, EDGE_MS);
 	}

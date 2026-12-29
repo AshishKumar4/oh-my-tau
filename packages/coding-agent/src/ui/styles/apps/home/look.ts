@@ -1,41 +1,42 @@
 /**
- * `omp.app.home`: Home in the terminal, filling the screen. The sessions and terminals stand at the left, those that
- * need the user first; what is on the selected one stands at the right while there is room for both. A folder or a
- * saved session is chosen in place of the two. The last line has the keys, each of them a button too.
+ * `omp.app.home`: Home in the terminal, as a desktop app of it would look. The sidebar at the left, on a ground of its
+ * own, lists the sessions and terminals, those that need the user first; the window of the selected one fills every
+ * row and column left, as it is while the user looks, and theirs to type in once they go in. No lines and no bars:
+ * grounds and space part one thing from the next.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import * as os from "node:os";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
-import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
-import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { padTo, sliceColumns, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { formatCompactAge } from "@oh-my-pi/pi-utils";
+import { formatCompactAge, mixHex } from "@oh-my-pi/pi-utils";
 import type { Question } from "../../../../home/question";
-import { BACK_KEY } from "../../../../home/workspace";
 import {
-	BACK_COLUMNS,
 	type HomeModel,
 	type HomeRow,
+	type Layout,
 	type Mode,
+	paneKey,
 	plain,
 	type Section,
 	SECTIONS,
 } from "../../../apps/home/model";
-import type { PaneScreen } from "../../../apps/home/pane-screen";
+import type { PaneView } from "../../../apps/home/pane-screen";
 import { keyLabel } from "../../../keys/hints";
 import { shortenPath } from "../../../../utils/render-utils";
+import { ownHue, type Palette, paletteOf } from "./palette";
 
 export const HOME_ROLE = "omp.app.home";
 
-/** Narrower than this, the list stands alone. */
-const WIDE = 96;
-const LIST_MIN = 38;
-const LIST_MAX = 58;
 const CHOOSER_WIDTH = 88;
 /** Lines of a question that stand above its options. */
 const CONTEXT_LINES = 6;
 const TITLE_LINES = 4;
+/** Rows above the list: a blank one, the name and the PC, a blank one, the button for a new session, a blank one. */
+const HEAD_ROWS = 5;
+/** Lines of a notice at the foot of the sidebar, at most. */
+const NOTICE_LINES = 4;
+const RESET = "\x1b[0m";
 
 /** The mark and the name in the colors of the logo. */
 const BRAND: readonly (readonly [string, string])[] = [
@@ -84,95 +85,211 @@ function scrollTo(top: number, first: number, last: number, total: number, heigh
 	return Math.max(0, Math.min(seen, total - height));
 }
 
-function sign(row: HomeRow, model: HomeModel, cx: PaintContext): string {
-	const { theme } = cx;
+/** `text` on the ground `ground`, `width` wide: the ground holds through what resets inside it. */
+function onGround(text: string, ground: string, width: number): string {
+	const fitted = padTo(truncate(text, width), width);
+	return `${ground}${fitted.replaceAll(RESET, `${RESET}${ground}`).replaceAll("\x1b[49m", ground)}`;
+}
+
+/** The color of `row`: its name's, as on the phone; a terminal has none. */
+function hueOf(row: HomeRow, palette: Palette): string | undefined {
+	return row.section === "terminals" ? undefined : ownHue(palette, row.name);
+}
+
+/** What stands after a session's name: what it asks, that it works, that it finished unseen, or that it failed. */
+function sign(row: HomeRow, model: HomeModel, cx: PaintContext, palette: Palette): string {
 	const { session } = row;
-	if (row.section === "terminals") return theme.fg("dim", "›");
-	if (session?.problem) return theme.fg("error", "!");
-	if (row.section === "asks") return theme.fg("warning", "?");
-	if (row.section === "working") return theme.fg("accent", spinnerFrame(cx));
-	return model.isNew(row) ? theme.fg("success", "●") : theme.fg("dim", "○");
+	const hue = hueOf(row, palette) ?? palette.quiet;
+	if (session?.problem) return `${palette.fg(palette.bad)}!`;
+	if (row.section === "asks") return `${palette.fg(palette.attention)}?`;
+	if (row.section === "working") return `${palette.fg(hue)}${spinnerFrame(cx)}`;
+	return model.isNew(row) ? `${palette.fg(palette.accent)}●` : "";
 }
 
-function selectable(line: string, isSelected: boolean, width: number, theme: Theme): string {
-	const text = padTo(truncate(`${isSelected ? theme.fg("accent", "▌") : " "}${line}`, width - 1), width);
-	if (!isSelected) return text;
-	// A cut line ends its own styles, and the ground with them.
-	const [ground] = sgrPair(part => theme.bg("selectedBg", part));
-	return theme.bg("selectedBg", text.replaceAll("\x1b[0m", `\x1b[0m${ground}`));
+/** The quiet line under a session: what it asks, what it does now, or what it is about. */
+function below(row: HomeRow, model: HomeModel): string | undefined {
+	const { session } = row;
+	if (row.section === "asks") return session?.problem ?? model.questionOf(row)?.title ?? session?.asks;
+	if (row.section === "working") return session?.line ?? session?.todo ?? row.topic;
+	return row.topic;
 }
 
-function listLines(model: HomeModel, cx: PaintContext, width: number, height: number): Line[] {
-	const { theme } = cx;
+/** The sidebar's rows of the list: a tile of each session, of two lines, and a line of each terminal. */
+function listLines(model: HomeModel, cx: PaintContext, palette: Palette, width: number, height: number): Line[] {
 	const rows = model.rows();
 	const selected = model.current()?.key;
+	const isFocused = model.focus() === "sidebar";
+	const side = palette.bg(palette.side);
 	const lines: Line[] = [];
+	/** The lines of each row that needs the user, to tell of one out of view. */
+	const asking: { row: HomeRow; first: number }[] = [];
 	let marked: [first: number, last: number] = [0, 0];
+	const inner = width - 10;
 	for (const section of SECTIONS) {
 		const inside = rows.filter(row => row.section === section);
 		if (inside.length === 0) continue;
 		if (lines.length > 0) lines.push(blank);
-		lines.push({ text: ` ${theme.fg("muted", SECTION_NAMES[section])} ${theme.fg("dim", String(inside.length))}` });
+		lines.push({
+			text: `${side}  ${palette.fg(palette.quiet)}${SECTION_NAMES[section]} ${palette.fg(palette.faint)}${inside.length}`,
+		});
 		for (const row of inside) {
 			const isSelected = row.key === selected;
 			const act = `row:${row.key}`;
-			const { session } = row;
-			const name = isSelected || row.section !== "ready" ? theme.style("strong", row.name) : row.name;
+			const hue = hueOf(row, palette);
+			const ground = isSelected ? (hue ? mixHex(palette.side, hue, 0.16) : palette.raised) : palette.side;
+			const bar = isSelected && isFocused ? `${palette.fg(hue ?? palette.quiet)}▎` : " ";
+			const line = (body: string) => `${side} ${onGround(`${bar} ${body}`, palette.bg(ground), width - 2)}${side} `;
+			const when = `${palette.fg(palette.faint)}${age(model.now() - row.since)}`;
 			const first = lines.length;
-			lines.push({
-				act,
-				text: selectable(
-					spread(
-						`${sign(row, model, cx)} ${name}  ${theme.fg("muted", row.topic)}`,
-						theme.fg("dim", age(model.now() - row.since)),
-						width - 2,
-					),
-					isSelected,
-					width,
-					theme,
-				),
-			});
-			const below =
-				row.section === "asks"
-					? (session?.problem ?? model.questionOf(row)?.title)
-					: row.section === "working"
-						? (session?.line ?? session?.todo)
-						: undefined;
-			if (below) {
-				const text = `  ${theme.fg(row.section === "asks" ? "warning" : "dim", plain(below))}`;
-				lines.push({ act, text: selectable(text, isSelected, width, theme) });
+			if (row.section === "asks") asking.push({ row, first });
+			if (!hue) {
+				const named = `${palette.fg(palette.ink)}${row.name} ${palette.fg(palette.faint)}${row.topic}`;
+				lines.push({ act, text: line(`${palette.fg(palette.faint)} ›  ${spread(named, when, inner)}`) });
+			} else {
+				const tile = `${palette.bg(mixHex(ground, hue, 0.28))}${palette.fg(hue)}\x1b[1m ${row.name.slice(0, 1).toUpperCase()} \x1b[22m${palette.bg(ground)}`;
+				const name = `\x1b[1m${palette.fg(isSelected ? hue : palette.ink)}${row.name}\x1b[22m`;
+				const quiet = plain(below(row, model) ?? "");
+				const tone = row.section === "asks" ? palette.attention : palette.quiet;
+				lines.push({
+					act,
+					text: line(`${tile} ${spread(`${name} ${sign(row, model, cx, palette)}`, when, inner)}`),
+				});
+				lines.push({ act, text: line(`    ${palette.fg(tone)}${truncate(quiet, inner)}`) });
 			}
 			// The first of a section brings its heading into view.
 			if (isSelected) marked = [row === inside[0] ? first - 1 : first, lines.length - 1];
 		}
 	}
+	if (lines.length === 0) {
+		const empty = model.isLoading()
+			? `${palette.fg(palette.accent)}${spinnerFrame(cx)} ${palette.fg(palette.quiet)}Looking`
+			: `${palette.fg(palette.quiet)}${model.mode() === "find" ? "Nothing by that name" : "Nothing runs yet"}`;
+		return [{ text: `${side}  ${empty}` }];
+	}
 	model.top = scrollTo(model.top, marked[0], marked[1], lines.length, height);
-	return lines.slice(model.top, model.top + height);
+	const shown = lines.slice(model.top, model.top + height);
+	// What needs the user is never out of sight: the edge of the list tells of it.
+	const above = asking.filter(({ first }) => first < model.top);
+	const under = asking.filter(({ first }) => first >= model.top + height);
+	const edge = (rows: { row: HomeRow }[], arrow: string): Line => ({
+		act: `row:${rows[0]!.row.key}`,
+		text: `${side}  ${palette.fg(palette.attention)}${arrow} ${rows.length} need${rows.length === 1 ? "s" : ""} you`,
+	});
+	if (above.length > 0 && shown.length > 0) shown[0] = edge(above.toReversed(), "↑");
+	if (under.length > 0 && shown.length >= height) shown[shown.length - 1] = edge(under, "↓");
+	return shown;
+}
+
+/** The slim sidebar: a tile of each row, the selected one marked at the edge. */
+function slimLines(model: HomeModel, palette: Palette, height: number): Line[] {
+	const side = palette.bg(palette.side);
+	const selected = model.current()?.key;
+	const isFocused = model.focus() === "sidebar";
+	const lines: Line[] = [];
+	let marked = 0;
+	for (const row of model.rows()) {
+		const hue = hueOf(row, palette);
+		const mark =
+			row.section === "asks"
+				? `${palette.fg(palette.attention)}?`
+				: model.isNew(row)
+					? `${palette.fg(palette.accent)}●`
+					: " ";
+		const tile = `${palette.bg(hue ? mixHex(palette.side, hue, 0.3) : palette.raised)}${palette.fg(hue ?? palette.quiet)}\x1b[1m ${row.name.slice(0, 1).toUpperCase()} \x1b[22m${side}`;
+		// The selected tile has an edge: in its hue while the sidebar has the focus, else a faint one.
+		const edge =
+			row.key !== selected
+				? " "
+				: isFocused
+					? `${palette.fg(hue ?? palette.quiet)}▎`
+					: `${palette.fg(palette.faint)}▏`;
+		if (row.key === selected) marked = lines.length;
+		lines.push({ act: `row:${row.key}`, text: `${side}${edge} ${tile}${mark} ` }, { text: side });
+	}
+	const top = scrollTo(model.top, marked, marked, lines.length, height);
+	model.top = top;
+	return lines.slice(top, top + height);
+}
+
+/** What the foot of the sidebar says: what is typed or asked, else a notice. */
+function footLines(model: HomeModel, theme: Theme, palette: Palette, width: number): string[] {
+	const mode = model.mode();
+	const row = model.subject();
+	const notice = model.notice();
+	const quiet = palette.fg(palette.quiet);
+	if (mode === "find") return [`${palette.fg(palette.accent)}/ ${palette.fg(palette.ink)}${model.input()}`];
+	if (mode === "rename")
+		return [`${quiet}Name ${palette.fg(palette.accent)}❯ ${palette.fg(palette.ink)}${model.input()}`];
+	if (mode === "end" && row)
+		return [
+			`${palette.fg(palette.ink)}\x1b[1m${row.session ? "End" : "Close"} ${row.name}?\x1b[22m`,
+			`${quiet}${row.session ? "It saves first, to resume." : "What runs in it ends."} ${palette.fg(palette.accent)}y ${quiet}yes ${palette.fg(palette.accent)}${keyLabel(theme, "escape")} ${quiet}no`,
+		];
+	if (!notice) return [];
+	const tone = palette.fg(notice.isProblem ? palette.bad : palette.quiet);
+	return wrap(notice.text, width)
+		.slice(0, NOTICE_LINES)
+		.map(text => `${tone}${text}`);
+}
+
+/** The sidebar, `width` wide and `height` high: its head, the list, and its foot. */
+function sidebar(model: HomeModel, cx: PaintContext, palette: Palette, layout: Layout, height: number): Line[] {
+	const width = layout.side;
+	const side = palette.bg(palette.side);
+	const fill = (text = "") => onGround(text, side, width);
+	if (layout.slim) {
+		const head = [blank, { text: `${side}   ${palette.fg("#ff9564")}◉` }, blank];
+		const list = slimLines(model, palette, Math.max(0, height - head.length));
+		return [...head, ...list].map(line => ({ ...line, text: fill(line.text) }));
+	}
+	const brand = BRAND.map(([text, color]) => `\x1b[1m${palette.fg(color)}${text}`).join("");
+	const named = spread(`${brand}\x1b[22m`, `${palette.fg(palette.faint)}${plain(os.hostname())}`, width - 4);
+	const button = onGround(
+		spread(
+			`${palette.fg(palette.accent)}\x1b[1m+\x1b[22m ${palette.fg(palette.ink)}New session`,
+			`${palette.fg(palette.faint)}n`,
+			width - 6,
+		),
+		palette.bg(palette.raised),
+		width - 6,
+	);
+	const head: Line[] = [
+		blank,
+		{ text: `${side}  ${named}` },
+		blank,
+		{ act: "key:n", text: `${side}  ${palette.bg(palette.raised)} ${button} ${side}` },
+		blank,
+	];
+	// The foot: what is asked or told, a blank row above it and one below.
+	const told = footLines(model, cx.theme, palette, width - 4).map((text): Line => ({ text: `${side}  ${text}` }));
+	// With nothing to ask or tell, where the keys are.
+	const foot = told.length > 0 ? told : [{ text: `${side}  ${palette.fg(palette.faint)}? keys`, act: "key:?" }];
+	const room = Math.max(0, height - HEAD_ROWS - foot.length - 2);
+	const list = listLines(model, cx, palette, width, room);
+	const lines = [...head, ...list, ...Array.from({ length: room - list.length + 1 }, () => blank), ...foot, blank];
+	return lines.slice(0, height).map(line => ({ ...line, text: fill(line.text) }));
 }
 
 /** At most `height` lines: what can be answered counts more than what explains it. */
-function questionLines(question: Question, theme: Theme, width: number, height: number): Line[] {
+function questionLines(question: Question, palette: Palette, width: number, height: number): Line[] {
 	const title = wrap(question.title, width - 1).slice(0, Math.max(1, Math.min(TITLE_LINES, height - 1)));
 	const all = question.options.length;
 	const room = Math.max(1, height - title.length);
 	const options = all <= room ? all : room - 1;
 	const answers = question.options.slice(0, options).map((option, at): Line => {
-		const detail = option.detail ? `  ${theme.fg("muted", option.detail)}` : "";
-		return { act: `answer:${at}`, text: ` ${theme.fg("accent", String(at + 1))}  ${option.label}${detail}` };
+		const detail = option.detail ? `  ${palette.fg(palette.quiet)}${option.detail}` : "";
+		return {
+			act: `answer:${at}`,
+			text: ` ${palette.fg(palette.accent)}${at + 1}  ${palette.fg(palette.ink)}${option.label}${detail}`,
+		};
 	});
-	if (options < all || all === 0) {
-		const says = all === 0 ? "answer it there" : `see all ${all} answers`;
-		answers.push({
-			act: "open",
-			text: ` ${theme.fg("accent", keyLabel(theme, "enter"))}  ${theme.fg("muted", says)}`,
-		});
-	}
+	if (options < all) answers.push({ text: ` ${palette.fg(palette.quiet)}and ${all - options} more` });
 	const context = question.context.flatMap(text => wrap(text, width - 1));
 	const left = Math.max(0, Math.min(CONTEXT_LINES, height - title.length - answers.length - 1));
-	const shown = context.length > left ? [...context.slice(0, Math.max(0, left - 1)), theme.symbols.ellipsis] : context;
+	const shown = context.length > left ? [...context.slice(0, Math.max(0, left - 1)), "…"] : context;
 	const lines: Line[] = [
-		...title.map(text => ({ text: ` ${theme.style("strong", theme.fg("warning", text))}` })),
-		...shown.slice(0, left).map(text => ({ text: ` ${theme.fg("muted", text)}` })),
+		...title.map(text => ({ text: ` \x1b[1m${palette.fg(palette.attention)}${text}\x1b[22m` })),
+		...shown.slice(0, left).map(text => ({ text: ` ${palette.fg(palette.quiet)}${text}` })),
 	];
 	if (height > lines.length + answers.length) lines.push(blank);
 	return [...lines, ...answers].slice(0, height);
@@ -194,146 +311,66 @@ function facts(row: HomeRow): string {
 		.join(" · ");
 }
 
-/** The selected row: what it is, what it asks, and the end of what is on its screen. */
-function sideLines(row: HomeRow, model: HomeModel, cx: PaintContext, width: number, height: number): Line[] {
-	const { theme } = cx;
-	const question = model.question();
-	const rule: Line = {
-		text: ` ${theme.fg("borderMuted", theme.symbols.box.horizontal.repeat(Math.max(0, width - 1)))}`,
-	};
+/** A row whose window Home cannot show: what it is, what it asks, and why its screen is not here. */
+function rowLines(row: HomeRow, model: HomeModel, palette: Palette, width: number, height: number): Line[] {
 	const head: Line[] = [
-		{ text: ` ${theme.style("strong", row.name)}  ${row.section === "terminals" ? "" : row.topic}` },
-		{ text: ` ${theme.fg("muted", facts(row))}` },
-		rule,
+		blank,
+		{ text: ` \x1b[1m${palette.fg(palette.ink)}${row.name}\x1b[22m  ${palette.fg(palette.quiet)}${row.topic}` },
+		{ text: ` ${palette.fg(palette.quiet)}${facts(row)}` },
+		blank,
 	];
-	if (row.session?.problem)
-		head.push(
-			...wrap(plain(row.session.problem), width - 1)
-				.slice(0, CONTEXT_LINES)
-				.map(text => ({ text: ` ${theme.fg("error", text)}` })),
-			blank,
-		);
-	const asked = question && questionLines(question, theme, width, Math.max(1, height - head.length));
-	if (asked) head.push(...asked, rule);
-	const room = Math.max(0, height - head.length);
-	const picture = [...model.picture()];
-	while (picture.length > 0 && !picture.at(-1)?.trim()) picture.pop();
-	if (!row.window)
-		return [
-			...head,
-			{ text: ` ${theme.fg("dim", "It runs in a terminal outside tmux, so its screen is not here.")}` },
-		];
-	const shown = room > 0 ? picture.slice(-room) : [];
-	return [...head, ...shown.map(text => ({ act: "open", text: ` ${truncate(text, width - 1)}\x1b[0m` }))];
+	const question = model.questionOf(row);
+	const asked = question ? questionLines(question, palette, width, Math.max(1, height - head.length - 2)) : [];
+	const why =
+		model.failure() ?? (row.window ? undefined : "It runs in a terminal outside tmux, so its screen is not here.");
+	return [...head, ...asked, ...(why ? [blank, { text: ` ${palette.fg(palette.faint)}${why}` }] : [])];
 }
 
-function chooserLines(model: HomeModel, cx: PaintContext, width: number, height: number): Line[] {
-	const { theme } = cx;
+function chooserLines(model: HomeModel, cx: PaintContext, palette: Palette, width: number, height: number): Line[] {
 	const choices = model.choices();
 	const title = CHOOSER_TITLES[model.mode()] ?? "";
 	const typed =
 		model.input() ||
-		theme.fg("dim", model.mode() === "resume" ? "Part of its title" : "A name, or a path such as ~/work");
+		`${palette.fg(palette.faint)}${model.mode() === "resume" ? "Part of its title" : "A name, or a path such as ~/work"}`;
 	const lines: Line[] = [
-		{ text: ` ${theme.style("strong", title)}` },
-		{ text: ` ${theme.fg("accent", "❯")} ${typed}` },
+		blank,
+		{ text: ` \x1b[1m${palette.fg(palette.ink)}${title}\x1b[22m` },
+		{ text: ` ${palette.fg(palette.accent)}❯ ${palette.fg(palette.ink)}${typed}` },
 		blank,
 	];
 	if (!choices)
-		return [...lines, { text: ` ${theme.fg("accent", spinnerFrame(cx))} ${theme.fg("muted", "Looking")}` }];
-	if (choices.length === 0) return [...lines, { text: ` ${theme.fg("muted", "Nothing by that name.")}` }];
+		return [
+			...lines,
+			{ text: ` ${palette.fg(palette.accent)}${spinnerFrame(cx)} ${palette.fg(palette.quiet)}Looking` },
+		];
+	if (choices.length === 0) return [...lines, { text: ` ${palette.fg(palette.quiet)}Nothing by that name.` }];
 	const room = Math.max(1, height - lines.length);
 	const chosen = model.choice();
 	const top = scrollTo(0, chosen, chosen, choices.length, room);
 	return [
 		...lines,
 		...choices.slice(top, top + room).map((choice, offset) => {
-			const detail = choice.detail ? `  ${theme.fg("muted", choice.detail)}` : "";
-			const when = choice.at === undefined ? "" : theme.fg("dim", age(model.now() - choice.at));
-			const text = spread(` ${choice.label}${detail}`, when, width - 2);
-			return { act: `choice:${choice.key}`, text: selectable(text, top + offset === chosen, width, theme) };
+			const detail = choice.detail ? `  ${palette.fg(palette.quiet)}${choice.detail}` : "";
+			const when = choice.at === undefined ? "" : `${palette.fg(palette.faint)}${age(model.now() - choice.at)}`;
+			const isChosen = top + offset === chosen;
+			const text = spread(` ${palette.fg(palette.ink)}${choice.label}${detail}`, when, width - 2);
+			return {
+				act: `choice:${choice.key}`,
+				text: isChosen ? onGround(text, palette.bg(palette.raised), width) : text,
+			};
 		}),
 	];
 }
 
-type Hint = readonly [key: string, does: string];
-
-function hintsOf(model: HomeModel): Hint[] {
-	const mode = model.mode();
-	if (mode === "end")
-		return [
-			["y", "yes"],
-			["escape", "no"],
-		];
-	if (mode === "rename")
-		return [
-			["enter", "rename"],
-			["escape", "back"],
-		];
-	if (mode === "find")
-		return [
-			["enter", "open"],
-			["escape", "back"],
-		];
-	if (mode === "resume")
-		return [
-			["enter", "resume"],
-			["escape", "back"],
-		];
-	if (model.isChoosing())
-		return [
-			["enter", "start"],
-			["tab", "look inside"],
-			["escape", "back"],
-		];
-	const row = model.current();
-	const start: Hint[] = [
-		["n", "new session"],
-		["t", "terminal"],
-		["r", "resume"],
-	];
-	const selected: Hint[] = row
-		? [...(row.window ? [["e", "rename"] as const] : []), ["x", row.session ? "end" : "close"], ["/", "find"]]
-		: [];
-	return [...(row?.window ? [["enter", "open"] as const] : []), ...start, ...selected, ["q", "quit"]];
-}
-
-/** What the last line says before its keys. */
-function footLead(model: HomeModel, theme: Theme): string {
-	const mode = model.mode();
-	const row = model.subject();
-	const notice = model.notice();
-	if (mode === "find") return `${theme.fg("accent", "/")} ${model.input()}`;
-	if (mode === "rename") return `${theme.fg("muted", "Name")} ${theme.fg("accent", "❯")} ${model.input()}`;
-	if (mode === "end" && row)
-		return row.session
-			? `${theme.style("strong", `End ${row.name}?`)} ${theme.fg("muted", "It saves first and can be resumed.")}`
-			: `${theme.style("strong", `Close ${row.name}?`)} ${theme.fg("muted", "What runs in it ends.")}`;
-	return notice ? theme.fg(notice.isProblem ? "error" : "muted", notice.text) : "";
-}
-
-function headLine(model: HomeModel, theme: Theme, width: number): string {
-	const brand = BRAND.map(([text, color]) => `${fgSgr(color, theme.depth)}${text}`).join("");
-	const { count } = model;
-	const asks = count("asks");
-	const parts = [
-		asks > 0 ? theme.fg("warning", `${asks} need${asks === 1 ? "s" : ""} you`) : "",
-		count("working") > 0 ? theme.fg("muted", `${count("working")} working`) : "",
-		count("ready") > 0 ? theme.fg("muted", `${count("ready")} ready`) : "",
-	].filter(Boolean);
-	return spread(` ${brand}\x1b[39m`, `${parts.join(theme.fg("dim", " · "))} `, width);
-}
-
-function emptyLines(model: HomeModel, cx: PaintContext, width: number, height: number): Line[] {
-	const { theme } = cx;
+function emptyLines(model: HomeModel, cx: PaintContext, palette: Palette, width: number, height: number): Line[] {
 	const text = model.isLoading()
-		? [`${theme.fg("accent", spinnerFrame(cx))} ${theme.fg("muted", "Looking for your sessions")}`]
+		? [`${palette.fg(palette.accent)}${spinnerFrame(cx)} ${palette.fg(palette.quiet)}Looking for your sessions`]
 		: model.mode() === "find"
-			? [theme.fg("muted", "Nothing by that name.")]
+			? [`${palette.fg(palette.quiet)}Nothing by that name.`]
 			: [
-					theme.style("strong", "Nothing runs yet"),
+					`\x1b[1m${palette.fg(palette.ink)}Nothing runs yet\x1b[22m`,
 					"",
-					`${theme.fg("accent", "n")} ${theme.fg("muted", "starts a session,")} ${theme.fg("accent", "t")} ${theme.fg("muted", "a terminal. Both stay when you leave.")}`,
+					`${palette.fg(palette.accent)}n ${palette.fg(palette.quiet)}starts a session, ${palette.fg(palette.accent)}t ${palette.fg(palette.quiet)}a terminal. Both stay when you leave.`,
 				];
 	const above = Math.max(0, Math.floor((height - text.length) / 2) - 1);
 	const centered = text.map(line => ({
@@ -342,108 +379,126 @@ function emptyLines(model: HomeModel, cx: PaintContext, width: number, height: n
 	return [...Array.from({ length: above }, () => blank), ...centered];
 }
 
-/**
- * The line above an open pane: the way back, what the pane is, a notice such as of a copy, news from elsewhere, and
- * the key that comes back.
- */
-function paneHeader(model: HomeModel, row: HomeRow, theme: Theme, width: number): string {
-	const back = theme.style("strong", theme.fg("accent", " ← omoi ".padEnd(BACK_COLUMNS)));
-	const named = `${theme.style("strong", row.name)}${row.topic ? `  ${theme.fg("muted", plain(row.topic))}` : ""}`;
-	const notice = model.notice();
-	const news = model.newsBeside(row);
-	const right = [
-		notice && theme.fg(notice.isProblem ? "error" : "muted", notice.text),
-		news && theme.fg("accent", plain(news)),
-		`${theme.fg("muted", keyLabel(theme, BACK_KEY))} `,
-	]
-		.filter(Boolean)
-		.join("  ");
-	const line = padTo(spread(`${back}${named}`, right, width), width);
-	// A cut line ends its own styles, and the ground with them.
-	const [ground] = sgrPair(part => theme.bg("selectedBg", part));
-	return theme.bg("selectedBg", line.replaceAll("\x1b[0m", `\x1b[0m${ground}`));
+/** The keys of Home, in groups: those of the sidebar, and those of the window. */
+const KEYS: readonly { readonly title: string; readonly keys: readonly (readonly [string, string])[] }[] = [
+	{
+		title: "In the sidebar",
+		keys: [
+			["↑↓", "select"],
+			["enter", "go in"],
+			["n", "new session"],
+			["t", "new terminal"],
+			["r", "resume"],
+			["e", "rename"],
+			["x", "end, close"],
+			["/", "find"],
+			["1…9", "answer"],
+			["q", "leave Home"],
+		],
+	},
+	{ title: "Without the prefix", keys: [["ctrl+\\", "to the window and back"]] },
+	{ title: "After your tmux prefix", keys: [["z", "only the window"]] },
+];
+
+/** The keys, as a panel `width` wide: two columns of the sidebar's, then those of the window. */
+function keyLines(theme: Theme, palette: Palette, width: number): string[] {
+	const key = (id: string) => `\x1b[1m${palette.fg(palette.ink)}${id.length > 3 ? keyLabel(theme, id) : id}\x1b[22m`;
+	const lines: string[] = [""];
+	for (const { title, keys } of KEYS) {
+		lines.push(` \x1b[1m${palette.fg(palette.accent)}${title}\x1b[22m`);
+		const half = Math.ceil(keys.length / 2);
+		const column = Math.floor((width - 2) / 2);
+		for (let at = 0; at < half; at++) {
+			const pair = (entry: readonly [string, string] | undefined) =>
+				entry ? padTo(`  ${padTo(key(entry[0]), 7)} ${palette.fg(palette.quiet)}${entry[1]}`, column) : "";
+			lines.push(` ${pair(keys[at])}${keys.length > 1 ? pair(keys[at + half]) : ""}`);
+		}
+		lines.push("");
+	}
+	return lines;
 }
 
-/** An open pane under its line, filling the screen; the whole screen is one target, the model tells its parts apart. */
-function paneBlock(
-	node: UiNode,
-	model: HomeModel,
-	screen: PaneScreen,
-	row: HomeRow,
-	cx: PaintContext,
-	height: number,
-): Block {
-	const { width, theme } = cx;
-	const view = screen.view(width, height - 1, theme);
-	const rows = [paneHeader(model, model.latest(row) ?? row, theme, width)];
-	for (let at = 0; at < height - 1; at++) rows.push(view.rows[at] ?? "");
-	const hits: Hit[] = [{ node, row: 0, col: 0, width, height }];
-	return view.cursor ? { rows, hits, cursor: { row: view.cursor.row + 1, col: view.cursor.col } } : { rows, hits };
+/** What fills the window: what is to be chosen, the window beside the selected row, or why there is none. */
+function windowLines(model: HomeModel, cx: PaintContext, palette: Palette, layout: Layout): Line[] | PaneView {
+	const { columns, rows } = layout.window;
+	if (model.isChoosing()) {
+		const span = Math.min(CHOOSER_WIDTH, columns);
+		const left = " ".repeat(Math.floor((columns - span) / 2));
+		return chooserLines(model, cx, palette, span, rows).map(line => ({ ...line, text: `${left}${line.text}` }));
+	}
+	const shown = model.shown();
+	if (shown) return shown.screen.view(columns, rows, cx.theme);
+	const row = model.current();
+	if (!row || model.isLoading()) return emptyLines(model, cx, palette, columns, rows);
+	return rowLines(row, model, palette, columns, rows);
 }
 
 defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
-	const { home: model, rows: screenRows } = (node.props() as { term: { home: HomeModel; rows: () => number } }).term;
-	const { theme, width } = cx;
-	const opened = model.opened();
-	if (opened) return paneBlock(node, model, opened.screen, opened.row, cx, Math.max(2, screenRows()));
-	const height = Math.max(8, screenRows());
-	const bodyHeight = height - 4;
-	const rows: string[] = [headLine(model, theme, width), ""];
+	// What `Home` in home.tsx gives the painter; the framework keeps props untyped.
+	const props = node.props() as { term: { home: HomeModel; rows: () => number } };
+	const { home: model, rows: screenRows } = props.term;
+	const { width } = cx;
+	const height = Math.max(4, screenRows());
+	const palette = paletteOf(cx.theme);
+	const layout = model.layout();
 	const hits: Hit[] = [{ node, row: 0, col: 0, width, height }];
-	let cursor: Block["cursor"];
-
-	const put = (lines: readonly Line[], col: number, span: number) => {
-		for (const [at, { act }] of lines.slice(0, bodyHeight).entries())
-			if (act) hits.push({ node, act, row: 2 + at, col, width: span, height: 1 });
-	};
+	const window = windowLines(model, cx, palette, layout);
+	const isView = !Array.isArray(window);
+	const drawn = isView ? window.rows : window.map(line => line.text);
+	const side = layout.side > 0 ? sidebar(model, cx, palette, layout, height) : [];
+	// Without the whole sidebar, what it would ask or tell stands over the foot of the window.
+	const isWhole = layout.side > 0 && !layout.slim;
+	const over = isWhole ? [] : footLines(model, cx.theme, palette, layout.window.columns - 2);
+	const firstOver = height - over.length;
+	const rows: string[] = [];
+	for (let at = 0; at < height; at++) {
+		const drawnRow = drawn[at] ?? "";
+		const pane =
+			at >= firstOver
+				? onGround(` ${over[at - firstOver]}`, palette.bg(palette.raised), layout.window.columns)
+				: drawnRow;
+		const beside = layout.window.left > 0 ? pane : sliceColumns(pane, layout.side, layout.window.columns);
+		const left = side[at]?.text ?? "";
+		rows.push(left ? `${left}${RESET}${beside}${beside ? RESET : ""}` : `${pane}${pane ? RESET : ""}`);
+		const act = side[at]?.act;
+		if (act) hits.push({ node, act, row: at, col: 0, width: layout.side, height: 1 });
+		const chosen = !isView ? window[at]?.act : undefined;
+		if (chosen && at < height)
+			hits.push({ node, act: chosen, row: at, col: layout.window.left, width: layout.window.columns, height: 1 });
+	}
+	// The user sees the selected row, and what it asks: all its options in its window, or as far as Home draws them.
 	const row = model.current();
-	const see = (lines: readonly Line[]) =>
-		model.shows(row, lines.slice(0, bodyHeight).filter(({ act }) => act?.startsWith("answer:")).length);
-	if (model.isChoosing()) {
-		model.shows(undefined, 0);
-		const span = Math.min(CHOOSER_WIDTH, width);
-		const left = Math.floor((width - span) / 2);
-		const lines = chooserLines(model, cx, span, bodyHeight);
-		put(lines, left, span);
-		for (let at = 0; at < bodyHeight; at++) rows.push(`${" ".repeat(left)}${truncate(lines[at]?.text ?? "", span)}`);
-		cursor = { row: 3, col: Math.min(width - 1, left + 3 + visibleWidth(model.input())) };
-	} else if (!row || model.isLoading()) {
-		model.shows(undefined, 0);
-		const lines = emptyLines(model, cx, width, bodyHeight);
-		for (let at = 0; at < bodyHeight; at++) rows.push(truncate(lines[at]?.text ?? "", width));
-	} else if (width >= WIDE) {
-		const span = Math.max(LIST_MIN, Math.min(LIST_MAX, Math.floor(width * 0.36)));
-		const side = width - span - 1;
-		const list = listLines(model, cx, span, bodyHeight);
-		const lines = sideLines(row, model, cx, side, bodyHeight);
-		put(list, 0, span);
-		put(lines, span + 1, side);
-		see(lines);
-		const line = theme.fg("borderMuted", theme.symbols.box.vertical);
-		for (let at = 0; at < bodyHeight; at++)
-			rows.push(`${padTo(list[at]?.text ?? "", span)}${line}${truncate(lines[at]?.text ?? "", side)}`);
-	} else {
-		const question = model.question();
-		const asked = question && questionLines(question, theme, width, Math.floor(bodyHeight * 0.6));
-		const list = listLines(model, cx, width, bodyHeight - (asked ? asked.length + 1 : 0));
-		const lines = asked ? [...list, blank, ...asked] : list;
-		put(lines, 0, width);
-		see(lines);
-		for (let at = 0; at < bodyHeight; at++) rows.push(truncate(lines[at]?.text ?? "", width));
+	const question = row && model.questionOf(row);
+	const drawnAnswers = isView ? 0 : window.filter(line => line.act?.startsWith("answer:")).length;
+	const shown = model.shown();
+	const inWindow = row !== undefined && shown !== undefined && shown.key === paneKey(row);
+	model.shows(row, question && inWindow ? question.options.length : drawnAnswers);
+	// The keys, over the middle of the window.
+	if (model.keysShown()) {
+		const span = Math.min(66, layout.window.columns - 2);
+		const left = layout.window.left + Math.max(0, Math.floor((layout.window.columns - span) / 2));
+		const panel = keyLines(cx.theme, palette, span);
+		const top = Math.max(0, Math.floor((height - panel.length) / 2));
+		for (const [at, line] of panel.entries()) {
+			const row = rows[top + at];
+			if (row === undefined) break;
+			const panelRow = onGround(line, palette.bg(palette.raised), span);
+			rows[top + at] =
+				`${sliceColumns(row, 0, left)}${RESET}${panelRow}${RESET}${sliceColumns(row, left + span, width)}`;
+		}
 	}
-
-	const lead = footLead(model, theme);
 	const mode = model.mode();
-	if (mode === "find" || mode === "rename")
-		cursor = { row: height - 1, col: Math.min(width - 1, 1 + visibleWidth(lead)) };
-	let foot = lead ? ` ${lead}  ` : " ";
-	for (const [key, does] of hintsOf(model)) {
-		const hint = `${theme.fg("accent", keyLabel(theme, key))} ${theme.fg("muted", does)}`;
-		const col = visibleWidth(foot);
-		if (col + visibleWidth(hint) > width) break;
-		hits.push({ node, act: `key:${key}`, row: height - 1, col, width: visibleWidth(hint), height: 1 });
-		foot += `${hint}   `;
+	if (mode === "find" || mode === "rename") {
+		// At the foot of the sidebar, or over that of the window.
+		const typed = (mode === "find" ? 2 : 7) + visibleWidth(model.input());
+		const col = isWhole ? Math.min(layout.side - 1, 2 + typed) : layout.window.left + Math.min(1 + typed, width - 1);
+		return { rows, hits, cursor: { row: isWhole ? height - 2 : height - 1, col } };
 	}
-	rows.push("", truncate(foot.trimEnd(), width));
-	return cursor ? { rows, hits, cursor } : { rows, hits };
+	if (model.isChoosing()) {
+		const span = Math.min(CHOOSER_WIDTH, layout.window.columns);
+		const col = layout.window.left + Math.floor((layout.window.columns - span) / 2) + 3 + visibleWidth(model.input());
+		return { rows, hits, cursor: { row: 2, col: Math.min(width - 1, col) } };
+	}
+	const cursor = isView && model.focus() === "window" ? window.cursor : undefined;
+	return cursor ? { rows, hits, cursor: { row: cursor.row, col: layout.window.left + cursor.col } } : { rows, hits };
 });
