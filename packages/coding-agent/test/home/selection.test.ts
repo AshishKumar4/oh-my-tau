@@ -291,7 +291,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			paste: text => void got.push(`paste ${text}`),
 			mouse: event => void got.push(event.action),
 			resize: () => {},
-			close: () => {},
+			close: () => void got.push("closed"),
 			isPrefix: () => false,
 			knowsPrefix: () => true,
 			takeRoom: () => {},
@@ -314,6 +314,15 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		expect(got).toEqual([]);
 		screen.commit();
 		expect(got).toEqual(["move", "press", "key a", "paste text", "release"]);
+		// The user leaves before a frame of the next picture went out: all of it still reaches the pane, before it closes.
+		got.length = 0;
+		terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+		terminal.write("a command that runs\x1b[?1000h\x1b[?1006h");
+		screen.mouse({ ...left, action: "press", row: 0, col: 5 }, 0, 5);
+		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
+		screen.key({ id: "ctrl+c", kind: "press" });
+		screen.close();
+		expect(got).toEqual(["press", "release", "key ctrl+c", "closed"]);
 	});
 
 	it("copies the text the user saw, or nothing, when the program changes it just before the release", () => {

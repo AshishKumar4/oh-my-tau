@@ -63,8 +63,9 @@ function fakePane(
 	room: { columns: number; rows: number },
 	noted: Noted,
 	copy: PassCopy,
-): OpenPane & { end(): void; picture(): void; copies(text: string): void; tells(): void } {
-	const terminal = new Terminal({ cols: room.columns, rows: room.rows, scrollback: 0 });
+): OpenPane & { end(): void; picture(): void; replaces(): void; copies(text: string): void; tells(): void } {
+	const newTerminal = () => new Terminal({ cols: room.columns, rows: room.rows, scrollback: 0 });
+	let terminal = newTerminal();
 	terminal.write(`on ${id}`);
 	// A picture of it comes at once, or when the test says so.
 	const version = signal(noted.late ? 0 : 1);
@@ -81,6 +82,11 @@ function fakePane(
 			return version.peek() > 0 ? terminal : undefined;
 		},
 		picture: () => version.set(version.peek() + 1),
+		// Another picture takes the place of the one shown.
+		replaces: () => {
+			terminal = newTerminal();
+			version.set(version.peek() + 1);
+		},
 		copies: text => copy(text, "c"),
 		tells: () => {
 			knows = true;
@@ -433,6 +439,25 @@ test("the card shows what a question says around it and what each option means, 
 	narrow.pressUnseen("1");
 	await Bun.sleep(5);
 	expect(narrow.asked("answer")).toEqual([]);
+});
+
+test("what is typed behind a click on a replaced picture still reaches the pane when the user leaves at once", async () => {
+	const home = await open([], [windowOf(1)]);
+	await home.press("enter");
+	home.screen();
+	home.noted.order.length = 0;
+	const pane = home.noted.panes.get("%1")!;
+	pane.replaces();
+	pane.terminal!.write("\x1b[?1000h\x1b[?1006h");
+	const at = { row: 5, col: 60, button: "left", mods: [] } as const;
+	home.model.mouse({ ...at, action: "press" });
+	home.model.mouse({ ...at, action: "release" });
+	home.pressUnseen("ctrl+c");
+	home.pressUnseen("ctrl+\\");
+	expect(home.noted.order).toEqual([]);
+	await home.model.close();
+	expect(home.noted.order.map(each => each.split(" ")[1])).toEqual(["press", "release", "ctrl+c"]);
+	expect(home.noted.closedPanes).toEqual(["%1"]);
 });
 
 test("a card too narrow for its options takes no digit", async () => {

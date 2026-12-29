@@ -200,6 +200,13 @@ export class PaneScreen {
 		for (const { pass } of this.#queued.splice(0)) pass();
 	}
 
+	/** The user leaves the pane: what still waits for a frame reaches it first, in its order. */
+	close(): void {
+		this.#seen = { ...this.#composed, terminal: this.pane.terminal };
+		for (const { pass } of this.#queued.splice(0)) pass();
+		this.pane.close();
+	}
+
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
 		if (event.kind === "release") return;
 		if (this.#queued.length > 0) return void this.#queued.push({ pass: () => this.key(event) });
