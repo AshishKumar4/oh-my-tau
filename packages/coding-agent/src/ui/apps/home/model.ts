@@ -570,10 +570,11 @@ export class HomeModel {
 		}
 	}
 
-	/** Leaves the open pane at the user's wish: what is typed from now on is for Home. */
+	/** Leaves the open pane at the user's wish: what is typed from now on is for Home, also the rest of one read. */
 	#comeBack(): void {
 		this.#typedAt = -Infinity;
 		this.opened.peek()?.pane.close();
+		this.opened.set(undefined);
 	}
 
 	/** Whether the pane ended while the user was typing for it, and still is. */

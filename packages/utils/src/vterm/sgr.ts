@@ -28,8 +28,8 @@ export function cellSgr(cell: BufferCell, options: SgrOptions = {}): string {
 	if (cell.isOverline()) codes.push("53");
 	colorCodes(codes, 38, cell.isFgRGB() ? 2 : cell.isFgPalette() ? 1 : 0, cell.getFgColor());
 	colorCodes(codes, 48, cell.isBgRGB() ? 2 : cell.isBgPalette() ? 1 : 0, cell.getBgColor());
-	if (underline && options.styledUnderlines)
-		colorCodes(codes, 58, cell.getUnderlineColorMode(), cell.getUnderlineColor());
+	// The underline color is the rendition's also while no underline shows it.
+	if (options.styledUnderlines) colorCodes(codes, 58, cell.getUnderlineColorMode(), cell.getUnderlineColor());
 	return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
 }
 

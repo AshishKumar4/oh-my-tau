@@ -95,7 +95,105 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 				"the window at Home's size",
 			);
 			await home.back();
-			await until(async () => (await windowState(lab, "=work:")).endsWith("unmarked own"), "the window's own size");
+			await until(async () => (await windowState(lab, "=work:")) === "120x40 unmarked own", "the window's own size");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"takes text, a paste and Enter in the order typed, also with the key that opens it, and leaves none of it in tmux's message log",
+		async () => {
+			await using lab = new Lab();
+			const program = "printf '\\033[?2004h'; exec cat -v";
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "ordered", "--", "sh", "-c", program]);
+			await using pty = new Pty(90, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("ordered");
+			// One read of the terminal: the key that opens the pane, then what is typed while it opens.
+			pty.type("\recho \x1b[200~first secret\x1b[201~\r");
+			await until(() => showing(lab, "=work:", "echo ^[[200~first secret^[[201~"), "the first line, in order");
+			pty.type("echo \x1b[200~second secret\x1b[201~\r");
+			await until(() => showing(lab, "=work:", "echo ^[[200~second secret^[[201~"), "the second line, in order");
+			const log = await lab.tmux(["show-messages"]);
+			// tmux logs the commands of Home's client: the typing went by them, and none of it stands there.
+			expect(log).toContain("paste-buffer");
+			expect(log).not.toContain("secret");
+			expect(log).not.toContain("echo");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"comes back at once while it opens, and gives Home what follows the back key in the same read, none of it to the pane",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"leaving",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				"cat",
+				"-v",
+			]);
+			await using pty = new Pty(90, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("leaving");
+			// Opened and left in one read: the list stays, and the window as it was.
+			pty.type(`\r${BACK}`);
+			await Bun.sleep(500);
+			expect(pty.rows()[0]).not.toContain("← omoi");
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
+			await home.open();
+			pty.type("before\r");
+			await until(() => showing(lab, "=work:", "before"), "the typing before");
+			// Back, then a search of Home's for what follows it.
+			pty.type(`${BACK}/xyzzy`);
+			await until(() => !pty.rows()[0]?.includes("← omoi") && pty.sees("xyzzy"), "Home's search for what followed");
+			await Bun.sleep(300);
+			expect(await showing(lab, "=work:", "xyzzy")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives a window its size back only as Home left it: the owner's own size stays, and a window split meanwhile is sized no more",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "owned", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["new-window", "-d", "-n", "split", "-t", "=work:", "--", "cat"]);
+			expect(await windowState(lab, "=work:1")).toBe("120x40 unmarked own");
+			await using pty = new Pty(90, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("owned");
+			await home.open();
+			expect(await windowState(lab, "=work:0")).toBe("90x24 marked manual");
+			// The owner gives the window a size of their own: Home sizes it no more, and leaves that size.
+			await lab.tmux(["resize-window", "-t", "=work:0", "-x", "100", "-y", "30"]);
+			await home.resize(70, 20);
+			await Bun.sleep(200);
+			expect(await windowState(lab, "=work:0")).toBe("100x30 marked manual");
+			await home.back();
+			await until(
+				async () => (await windowState(lab, "=work:0")) === "100x30 unmarked manual",
+				"only the mark gone",
+			);
+
+			await home.select("split");
+			await home.open();
+			expect(await windowState(lab, "=work:1")).toBe("70x19 marked manual");
+			await lab.tmux(["split-window", "-d", "-t", "=work:1", "--", "cat"]);
+			await home.resize(80, 22);
+			await Bun.sleep(200);
+			expect(await windowState(lab, "=work:1")).toBe("70x19 marked manual");
+			await home.back();
+			await until(async () => (await windowState(lab, "=work:1")) === "120x40 unmarked own", "the size before Home");
 		},
 		TEST_MS,
 	);
@@ -187,6 +285,23 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	it(
+		"comes back when the program ends in a pane that remain-on-exit keeps",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "kept", "--", "sh", "-c", "read line"]);
+			await lab.tmux(["set-option", "-w", "-t", "=work:", "remain-on-exit", "on"]);
+			await using pty = new Pty(80, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("kept");
+			await home.open();
+			pty.type("end\r");
+			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list after the program ended");
+			expect((await lab.tmux(["display-message", "-p", "-t", "=work:", "#{pane_dead}"])).trim()).toBe("1");
+		},
+		TEST_MS,
+	);
+
+	it(
 		"comes back when the server is killed",
 		async () => {
 			await using lab = new Lab();
@@ -235,7 +350,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			second.type("still open\r");
 			await until(() => showing(lab, "=work:", "still open"), "the second still open");
 			await two.back();
-			await until(async () => (await windowState(lab, "=work:")).endsWith("unmarked own"), "the window's own size");
+			await until(async () => (await windowState(lab, "=work:")) === "120x40 unmarked own", "the window's own size");
 		},
 		TEST_MS,
 	);
@@ -343,7 +458,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	it(
-		"gives a window a Home sized its own size back once that Home is gone, and leaves one of a running Home",
+		"gives a window a Home sized its size before back once that Home is gone, and leaves one of a running Home",
 		async () => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "-x", "120", "-y", "40", "--", "cat"]);
@@ -356,12 +471,12 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await killed.child.exited;
 			expect(await windowState(lab, "=work:")).toBe("80x20 marked manual");
 			expect(await lab.call("tidy")).toEqual({});
-			expect(await windowState(lab, "=work:")).toBe("80x20 unmarked own");
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
 			expect(await windowState(lab, "=other:")).toBe("70x20 marked manual");
 			running.child.kill("SIGUSR2");
 			await running.child.exited;
 			expect(running.events()).toBe("open\nclosed\n");
-			expect(await windowState(lab, "=other:")).toBe("70x20 unmarked own");
+			expect(await windowState(lab, "=other:")).toBe("120x40 unmarked own");
 		},
 		TEST_MS,
 	);

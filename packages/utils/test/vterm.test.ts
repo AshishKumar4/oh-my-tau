@@ -75,6 +75,44 @@ describe("vterm xterm-compatible golden streams", () => {
 		expect(snapshot(terminal)).toEqual(screen(["shell", "", ""], 0, 1));
 	});
 
+	test("the alternate screen drops the margins, but keeps them as tmux does", async () => {
+		const lines = "\x1b[2;3r\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4\r\n5";
+		const xterm = new Terminal({ cols: 4, rows: 4, scrollback: 0 });
+		await write(xterm, lines);
+		expect(snapshot(xterm).lines).toEqual(["2", "3", "4", "5"]);
+		const tmux = new Terminal({ cols: 4, rows: 4, scrollback: 0, emulate: "tmux" });
+		await write(tmux, lines);
+		expect(snapshot(tmux).lines).toEqual(["1", "4", "5", ""]);
+	});
+
+	test("a terminal of a picture goes on from the one it takes the place of", async () => {
+		const size = { cols: 6, rows: 2, scrollback: 0 };
+		const first = new Terminal(size);
+		// A rendition saved with the cursor, then half a character.
+		await write(first, "\x1b[2;3H\x1b[48;5;17m\x1b7\x1b[0m\x1b[H");
+		await write(first, new Uint8Array([0xe7]));
+		const second = new Terminal(size);
+		second.continueFrom(first);
+		await write(second, new Uint8Array([0x95, 0x8c]));
+		expect(second.buffer.active.getLine(0)!.translateToString(true)).toBe("界");
+		// Half a sequence.
+		await write(second, "\x1b[3");
+		const third = new Terminal(size);
+		third.continueFrom(second);
+		await write(third, "1mX\x1b8Y");
+		const top = third.buffer.active.getLine(0)!.getCell(0)!;
+		expect([top.getChars(), top.getFgColor()]).toEqual(["X", 1]);
+		const saved = third.buffer.active.getLine(1)!.getCell(2)!;
+		expect([saved.getChars(), saved.getBgColor()]).toEqual(["Y", 17]);
+		// After a gap, what only half came is gone: the rest is text.
+		const resumed = new Terminal(size);
+		const paused = new Terminal(size);
+		await write(paused, "\x1b[3");
+		resumed.continueFrom(paused, true);
+		await write(resumed, "1mX");
+		expect(resumed.buffer.active.getLine(0)!.translateToString(true)).toBe("1mX");
+	});
+
 	test("evicts scrollback at the configured line limit", async () => {
 		const terminal = new Terminal({ cols: 6, rows: 3, scrollback: 2 });
 		await write(terminal, "1\r\n2\r\n3\r\n4\r\n5\r\n6");

@@ -13,11 +13,10 @@ import * as path from "node:path";
 import type { SgrOptions } from "@oh-my-pi/pi-utils/vterm";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { SIZED_BY, TmuxPane } from "./tmux-pane";
+import { SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
 import {
 	CHANGED,
 	commandLine,
-	commandText,
 	FIELD,
 	ownServer,
 	quote,
@@ -241,20 +240,18 @@ class TmuxWorkspace implements Workspace {
 		if (!$which("tmux")) return;
 		for (const server of this.#servers) {
 			if (!fs.existsSync(server.socket)) continue;
-			const listed = await tmux(server, ["list-windows", "-a", "-F", `#{window_id}${FIELD}#{${SIZED_BY}}`]).catch(
-				() => "",
-			);
-			const left = listed.split("\n").flatMap(line => {
-				const [window = "", pid = ""] = line.split(FIELD);
-				return pid && !running(Number(pid)) ? [{ window, pid }] : [];
-			});
-			for (const { window, pid } of left) {
-				const unsize = commandText(
-					["set-option", "-wu", "-t", window, "window-size"],
-					["set-option", "-wu", "-t", window, SIZED_BY],
-				);
-				// Only if the same Home still holds it: tmux checks and acts as one.
-				await tmux(server, ["if-shell", "-F", "-t", window, `#{==:#{${SIZED_BY}},${pid}}`, unsize]).catch(error =>
+			const listed = await tmux(server, [
+				"list-windows",
+				"-a",
+				"-F",
+				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}`,
+			]).catch(() => "");
+			for (const line of listed.split("\n")) {
+				const [serverPid = "", window = "", mark = ""] = line.split(FIELD);
+				const pid = Number(mark.split(" ")[0]);
+				if (!mark || running(pid)) continue;
+				// A Home that ended without giving the size back: the same checks as it would have made on leaving.
+				await tmux(server, unsizing(window, serverPid, mark)).catch(error =>
 					logger.debug("Could not put back the size of a tmux window", { window, error: String(error) }),
 				);
 			}

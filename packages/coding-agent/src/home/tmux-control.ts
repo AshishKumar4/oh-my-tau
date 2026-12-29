@@ -5,6 +5,8 @@
  * notifications.
  */
 
+import { TIMEOUT_MS } from "./tmux-server";
+
 /** tmux's answer to one command. */
 export interface Reply {
 	ok: boolean;
@@ -57,6 +59,7 @@ function startsWith(line: Uint8Array, prefix: string): boolean {
 interface Pending {
 	expecting: Expecting;
 	replies: Reply[];
+	settled?: (replies: Reply[]) => void;
 	done: PromiseWithResolvers<Reply[]>;
 }
 
@@ -68,6 +71,7 @@ export class TmuxControl {
 	readonly #pending: Pending[] = [];
 	#block: { number: string; reply: Reply; ours: boolean } | undefined;
 	#exit = "";
+	#waiting: Timer | undefined;
 	#rest = new Uint8Array(0);
 
 	/** Starts `command`, a `tmux … -C attach-session …` with `env`. */
@@ -77,13 +81,28 @@ export class TmuxControl {
 		this.ended = this.#run();
 	}
 
-	/** Sends one line of commands; settles with the replies `expecting` takes as its own. */
-	send(line: string, expecting: Expecting): Promise<Reply[]> {
+	/**
+	 * Sends one line of commands; settles with the replies `expecting` takes as its own. `settled` gets them at once,
+	 * before the parser reads on: what comes after the last reply comes after it.
+	 */
+	send(line: string, expecting: Expecting, settled?: (replies: Reply[]) => void): Promise<Reply[]> {
 		const done = Promise.withResolvers<Reply[]>();
-		this.#pending.push({ expecting, replies: [], done });
+		this.#pending.push({ expecting, replies: [], settled, done });
+		this.#waiting ??= this.#wait();
 		this.#child.stdin.write(encoder.encode(`${line}\n`));
 		this.#child.stdin.flush();
 		return done.promise;
+	}
+
+	/**
+	 * A while for tmux to answer, from the last reply on: a client whose commands tmux leaves unanswered ends, for
+	 * the replies after them could not be told apart any more.
+	 */
+	#wait(): Timer {
+		return setTimeout(() => {
+			this.#exit = "tmux did not answer";
+			this.#child.kill("SIGKILL");
+		}, TIMEOUT_MS);
 	}
 
 	/** Ends the client: tmux detaches it when its input ends; a client that does not go is killed. */
@@ -120,6 +139,7 @@ export class TmuxControl {
 		}
 		const [stderr] = await Promise.all([new Response(this.#child.stderr).text(), this.#child.exited]);
 		const why = this.#exit || stderr.trim() || "tmux ended";
+		clearTimeout(this.#waiting);
 		for (const pending of this.#pending.splice(0)) pending.done.reject(new Error(why));
 		return why;
 	}
@@ -173,8 +193,14 @@ export class TmuxControl {
 		const pending = this.#pending[0];
 		if (!pending) return;
 		pending.replies.push(reply);
-		if (pending.expecting(pending.replies)) return;
-		this.#pending.shift();
-		pending.done.resolve(pending.replies);
+		clearTimeout(this.#waiting);
+		this.#waiting = undefined;
+		if (pending.expecting(pending.replies)) this.#waiting = this.#wait();
+		else {
+			this.#pending.shift();
+			if (this.#pending.length > 0) this.#waiting = this.#wait();
+			pending.settled?.(pending.replies);
+			pending.done.resolve(pending.replies);
+		}
 	}
 }
