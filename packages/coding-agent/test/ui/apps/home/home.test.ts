@@ -7,7 +7,7 @@ import type { TerminalWindow, Workspace } from "../../../../src/home/workspace";
 import type { HubSession } from "../../../../src/remote/hub";
 import { Home } from "../../../../src/ui/apps/home/home";
 import { HomeModel, type HomeRow } from "../../../../src/ui/apps/home/model";
-import { paintAppRows } from "../harness";
+import { paintAppRows, paintStyledRows } from "../harness";
 
 const env = staticEnvironment(loadThemeSync("dark"));
 
@@ -44,7 +44,7 @@ const windowOf = (pid: number, more: Partial<TerminalWindow> = {}): TerminalWind
 	group: "main",
 	index: pid,
 	cwd: "/work",
-	ttys: [`/dev/pts/${pid}`],
+	panes: [{ id: `%${pid}`, tty: `/dev/pts/${pid}` }],
 	activeAt: Date.now(),
 	...more,
 });
@@ -109,9 +109,17 @@ async function open(sessions: HubSession[], windows: TerminalWindow[]) {
 				await Bun.sleep(5);
 			}
 		},
+		click: (act: string) => model.click(act),
+		paste: (text: string) => model.paste(text),
+		/** Painted, and looked at long enough to be read. */
+		async read() {
+			this.screen();
+			await Bun.sleep(320);
+		},
 		hold: (id: string) => model.key({ id, text: id, kind: "repeat" }),
-		screen: (width = 120) =>
-			paintAppRows(() => Home({ model, rows: () => 30 }), env, width)
+		rows: () => paintStyledRows(() => Home({ model, rows: () => 30 }), env, 120),
+		screen: (width = 120, height = 30) =>
+			paintAppRows(() => Home({ model, rows: () => height }), env, width)
 				.map(stripEscapes)
 				.join("\n"),
 	};
@@ -126,7 +134,7 @@ test("lists sessions by what they need, with the terminals they run in and those
 	const home = await open(
 		[
 			session(1, "docs", "idle"),
-			session(2, "api", "working", { line: "bun test" }),
+			session(2, "api", "working", { line: "\x1b]0;x\x07bun test\x1b[2J" }),
 			asks(3, "shop", "Ship it?", ["Yes"]),
 		],
 		[windowOf(1), windowOf(2), windowOf(3), windowOf(7, { name: "logs", command: "journalctl" })],
@@ -139,6 +147,8 @@ test("lists sessions by what they need, with the terminals they run in and those
 	expect(found).toEqual(found.toSorted((a, b) => a - b));
 	expect(found).not.toContain(-1);
 	expect(wide).toContain("on @3");
+	// What a session says cannot reach the terminal as anything but text.
+	expect(home.rows().join("\n")).not.toMatch(/\x1b\](?!8;)|\x1b\[2J/);
 	expect(home.screen(70)).toContain("1  Yes");
 	await home.press("/", "j", "o", "u", "r", "enter");
 	expect(home.opened).toEqual(["logs"]);
@@ -147,6 +157,7 @@ test("lists sessions by what they need, with the terminals they run in and those
 test("a digit answers the question on screen, also when another one has moved above it", async () => {
 	const home = await open([asks(1, "shop", "Which payments?", ["All", "New ones"])], [windowOf(1), windowOf(2)]);
 	await home.press("up");
+	await home.read();
 	home.send({
 		t: "sessions",
 		changed: [{ ...asks(2, "api", "Drop the table?", ["Yes", "No"]), since: Date.now() + 1e3 }],
@@ -154,6 +165,35 @@ test("a digit answers the question on screen, also when another one has moved ab
 	expect(home.screen(70).indexOf("api")).toBeLessThan(home.screen(70).indexOf("shop"));
 	await home.press("2");
 	expect(home.asked("answer")).toMatchObject([{ pid: 1, response: { id: "q-1", value: "New ones" } }]);
+});
+
+test("a digit meant for one question never answers the one that took its place", async () => {
+	const home = await open([asks(1, "shop", "Which payments?", ["All", "New ones"])], [windowOf(1), windowOf(2)]);
+	await home.read();
+	// Someone answered it on the phone; the next one is not painted yet, and then only just.
+	const next = asks(1, "shop", "Delete the rest?", ["Yes", "No"]);
+	home.send({ t: "sessions", changed: [{ ...next, dialog: { ...next.dialog!, id: "q-next" } }] });
+	await home.press("1");
+	expect(home.screen()).toContain("Delete the rest?");
+	await home.press("1");
+	home.click("answer:0");
+	expect(home.asked("answer")).toEqual([]);
+	await home.read();
+	home.hold("1");
+	expect(home.asked("answer")).toEqual([]);
+	await home.press("1");
+	expect(home.asked("answer")).toMatchObject([{ response: { id: "q-next", value: "Yes" } }]);
+});
+
+test("only answers in sight can be given, and none of a question that takes several", async () => {
+	const many = asks(1, "shop", "Which one?", ["a", "b", "c", "d", "e", "f"]);
+	const home = await open([many], [windowOf(1)]);
+	expect(home.screen(120, 12)).toContain("see all 6 answers");
+	await Bun.sleep(320);
+	await home.press("6");
+	expect(home.asked("answer")).toEqual([]);
+	home.send({ t: "sessions", changed: [{ ...many, dialog: { ...many.dialog!, selectionMarker: "checkbox" } }] });
+	expect(home.screen()).toContain("answer it there");
 });
 
 test("starts and resumes sessions, and goes to them", async () => {
@@ -165,6 +205,12 @@ test("starts and resumes sessions, and goes to them", async () => {
 	expect(home.screen()).toContain("Fix the login");
 	await home.press("enter");
 	expect(home.asked("start")[1]).toMatchObject({ cwd: "/work/shop", sessionId: "old" });
+	// A path pasted and confirmed at once starts there, not in the folder that stood first until then.
+	await home.press("n");
+	home.paste(`${import.meta.dir}/`);
+	await home.press("enter");
+	await Bun.sleep(30);
+	expect(home.asked("start")[2]).toMatchObject({ cwd: import.meta.dir });
 });
 
 test("ends only what was asked about, and only after a yes", async () => {
@@ -172,6 +218,11 @@ test("ends only what was asked about, and only after a yes", async () => {
 		[session(1, "docs", "idle"), session(2, "api", "working")],
 		[windowOf(1), windowOf(2), windowOf(7)],
 	);
+	// While it asks about one, nothing else happens: a click beside it takes the question back.
+	await home.press("x");
+	home.click("open");
+	expect(home.asked("end")).toEqual([]);
+	expect(home.opened).toEqual([]);
 	await home.press("x");
 	home.hold("x");
 	expect(home.screen()).toContain("End api?");
@@ -179,7 +230,7 @@ test("ends only what was asked about, and only after a yes", async () => {
 	home.send({ t: "sessions", gone: [2] });
 	expect(home.screen()).toContain("End api?");
 	await home.press("y");
-	expect(home.asked("end").map(({ pid }) => pid)).toEqual([2]);
+	expect(home.asked("end")).toMatchObject([{ pid: 2, sessionId: "id-2" }]);
 	await home.press("end", "x", "n", "x", "y");
 	expect(home.closed).toEqual(["@7"]);
 	expect(home.isOver()).toBe(false);

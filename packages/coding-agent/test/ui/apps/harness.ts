@@ -81,9 +81,14 @@ export interface AppScreen {
 
 /** Paint an app once and return only the visible row text. */
 export function paintAppRows(view: () => JSXNode, env: StaticEnvironment, width: number): string[] {
+	return paintStyledRows(view, env, width).map(stripEscapes);
+}
+
+/** As {@link paintAppRows}, with the escape sequences the terminal would get. */
+export function paintStyledRows(view: () => JSXNode, env: StaticEnvironment, width: number): string[] {
 	return createRoot(dispose => {
 		try {
-			return resolveChildren(view)().flatMap(node => paintNode(env, node, width).rows.map(stripEscapes));
+			return resolveChildren(view)().flatMap(node => paintNode(env, node, width).rows);
 		} finally {
 			dispose();
 		}
