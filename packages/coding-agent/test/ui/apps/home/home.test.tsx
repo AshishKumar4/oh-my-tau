@@ -435,6 +435,37 @@ test("the card shows what a question says around it and what each option means, 
 	expect(narrow.asked("answer")).toEqual([]);
 });
 
+test("a card too narrow for its options takes no digit", async () => {
+	const home = await open([asks(1, "shop", "Proceed?", ["Yes", "No"])], [windowOf(1)], 43);
+	home.screen(43, 30);
+	await Bun.sleep(320);
+	home.screen(43, 30);
+	home.pressUnseen("1");
+	await Bun.sleep(5);
+	expect(home.asked("answer")).toEqual([]);
+});
+
+test("the question whether to end a row names it whole, and how many panes end with it", async () => {
+	const name = "deploy-production-europe-west-cluster-7";
+	const panes = [
+		{ id: "%1", tty: "/dev/pts/1", pid: 1, active: true },
+		{ id: "%7", tty: "/dev/pts/7", pid: 7, active: false },
+	];
+	const home = await open([], [windowOf(1, { name, panes })], 150);
+	await home.pressAt(150, 30, "x");
+	const foot = home
+		.screen(150, 30)
+		.split("\n")
+		.slice(-8)
+		.map(row => row.slice(0, 36).trim());
+	expect(foot.join("")).toContain(`${name}?`);
+	expect(foot.join(" ")).toContain("Its 2 panes end.");
+	expect(foot.join(" ")).toContain("yes");
+	await Bun.sleep(320);
+	await home.pressAt(150, 30, "y");
+	expect(home.noted.closedWith).toEqual(["@1 %1=1,%7=7"]);
+});
+
 test("a click on the pane goes in only while it shows the conversation the frame showed", async () => {
 	const home = await open([session(1, "docs", "idle", { tty: "/dev/pts/1" })], [windowOf(1)]);
 	home.screen();

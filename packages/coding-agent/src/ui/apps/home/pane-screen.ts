@@ -101,8 +101,11 @@ export class PaneScreen {
 	/** What the last view drew, and what the user sees: the view of the last frame that went to the terminal. */
 	#composed = NO_GEOMETRY;
 	#seen = NO_GEOMETRY;
-	/** The mouse on a picture the pane has replaced since: it waits for a frame of the new one, at the same cells. */
-	#queued: [event: MouseEvent, row: number, col: number][] = [];
+	/**
+	 * The mouse on a picture the pane has replaced since, and all that came after it: they wait for a frame of the new
+	 * picture, in their order, the mouse for the same cells.
+	 */
+	#queued: { readonly mouse?: MouseEvent; readonly pass: () => void }[] = [];
 	/** How many rows above the live screen the view shows; 0 follows the pane. Above, it stays on the same line. */
 	#scroll = 0;
 	#viewLine: { line: BufferLine; at: number } | undefined;
@@ -125,8 +128,11 @@ export class PaneScreen {
 
 	/** Whether a press of the mouse is still going on: what follows it is the pane's wherever it is. */
 	get isHolding(): boolean {
-		const last = this.#queued.at(-1)?.[0];
-		return last ? last.action !== "release" : this.#gesture !== undefined;
+		const last = this.#queued.findLast(
+			({ mouse }) =>
+				mouse && (mouse.action === "press" || mouse.action === "release") && !mouse.button.startsWith("wheel"),
+		);
+		return last ? last.mouse?.action === "press" : this.#gesture !== undefined;
 	}
 
 	/** The mouse reports Home needs of the terminal: drags always, to select; all motion when the program asked for it. */
@@ -191,17 +197,19 @@ export class PaneScreen {
 	commit(): void {
 		this.#seen = this.#composed;
 		if (this.#seen.terminal !== this.pane.terminal) return;
-		for (const [event, row, col] of this.#queued.splice(0)) this.mouse(event, row, col);
+		for (const { pass } of this.#queued.splice(0)) pass();
 	}
 
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
 		if (event.kind === "release") return;
+		if (this.#queued.length > 0) return void this.#queued.push({ pass: () => this.key(event) });
 		this.#passHeld();
 		this.#typed();
 		this.pane.key(event);
 	}
 
 	paste(text: string): void {
+		if (this.#queued.length > 0) return void this.#queued.push({ pass: () => this.paste(text) });
 		this.#passHeld();
 		this.#typed();
 		this.pane.paste(text);
@@ -212,7 +220,7 @@ export class PaneScreen {
 		// What the user saw is of a picture the pane has replaced: its lines are gone, the cells are where they were.
 		const replaced = this.pane.terminal !== undefined && this.#seen.terminal !== this.pane.terminal;
 		if (replaced || this.#queued.length > 0) {
-			this.#queued.push([event, row, col]);
+			this.#queued.push({ mouse: event, pass: () => this.mouse(event, row, col) });
 			return;
 		}
 		const terminal = this.#follow();
