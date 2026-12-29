@@ -68,6 +68,8 @@ export class Wire implements AsyncDisposable {
 	readonly #frames: Frame[] = [];
 	/** Answers someone waits for, by request id: they never stand in the line of frames. */
 	readonly #answers = new Map<string, PromiseWithResolvers<Frame>>();
+	/** Who takes frames of their own as they come, such as the steps of a view: those never stand in line either. */
+	readonly #takers: { take: (frame: Frame) => boolean; handle: (frame: Frame) => void }[] = [];
 	#wake = Promise.withResolvers<void>();
 	#ended = false;
 	bytesIn = 0;
@@ -90,7 +92,9 @@ export class Wire implements AsyncDisposable {
 				if (!line) continue;
 				const frame: Frame = JSON.parse(line);
 				const answer = frame.t === "result" ? this.#answers.get(String(frame.id)) : undefined;
+				const taker = this.#takers.find(({ take }) => take(frame));
 				if (answer) answer.resolve(frame);
+				else if (taker) taker.handle(frame);
 				else this.#frames.push(frame);
 			}
 			this.#wake.resolve();
@@ -105,6 +109,11 @@ export class Wire implements AsyncDisposable {
 		this.bytesOut += Buffer.byteLength(text);
 		this.child.stdin.write(text);
 		this.child.stdin.flush();
+	}
+
+	/** Frames that `take` takes go to `handle`, as they come. */
+	on(take: (frame: Frame) => boolean, handle: (frame: Frame) => void): void {
+		this.#takers.push({ take, handle });
 	}
 
 	/** The next frame that `match` takes, dropping those before it. */

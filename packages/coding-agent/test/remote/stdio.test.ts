@@ -4,7 +4,13 @@ import { CLI, Home, Sshd, Wire } from "./wire";
 
 /** What every transport holds: `ready` first, requests answered, and the end of stdin ending it without a word. */
 async function speaksTheHub(wire: Wire): Promise<void> {
-	expect(await wire.next()).toEqual({ t: "ready", name: expect.any(String), v: 1, features: expect.any(Array) });
+	expect(await wire.next()).toEqual({
+		t: "ready",
+		name: expect.any(String),
+		v: 1,
+		features: ["terminals"],
+		home: expect.stringMatching(/^\//),
+	});
 	expect(await wire.next()).toEqual({ t: "sessions", sessions: [] });
 	expect((await wire.ask("recent")).data).toEqual({ projects: [], sessions: [] });
 	expect((await wire.ask("nonsense")).error).toBe("Unknown request: nonsense");

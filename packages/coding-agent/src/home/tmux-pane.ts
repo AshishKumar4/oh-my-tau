@@ -302,6 +302,24 @@ const KEY_NAMES: Readonly<Record<string, string>> = {
 	right: "Right",
 };
 
+/** tmux's names of keys that are no one character, as `send-keys` takes them. */
+const TMUX_KEYS: ReadonlySet<string> = new Set([
+	...Object.values(KEY_NAMES),
+	"BTab",
+	...Array.from({ length: 12 }, (_, at) => `F${at + 1}`),
+]);
+
+/**
+ * Whether `name` names a key as `send-keys` takes it, such as `S-Enter`, `C-M-x` or `F5`: `C-`, `M-` and `S-` before a
+ * name of tmux's or one printable character. Nothing else, so that no name is read as an option, a command or text.
+ */
+export function isTmuxKey(name: string): boolean {
+	const base = name.replace(/^(?:[CMS]-)+(?=.)/, "");
+	if (TMUX_KEYS.has(base)) return true;
+	const [char, ...more] = base;
+	return char !== undefined && more.length === 0 && /^[^\p{C}]$/u.test(char);
+}
+
 /**
  * A key without text as `send-keys` names it: by tmux's names with `C-`, `M-` and `S-`, which tmux encodes the way
  * the program asked. None for what tmux has no name for.
@@ -628,7 +646,7 @@ export class TmuxPane implements OpenPane {
 	readonly closed: Promise<void>;
 	readonly #version = signal(0);
 	readonly #target: Target;
-	readonly #listed: TerminalPane;
+	readonly #listed: Pick<TerminalPane, "id" | "pid">;
 	readonly #copy: PassCopy;
 	readonly #leave = Promise.withResolvers<void>();
 	#room: { columns: number; rows: number };
@@ -658,7 +676,7 @@ export class TmuxPane implements OpenPane {
 	#passing = { clipboard: false, passthrough: false };
 	#limit = 0;
 
-	constructor(listed: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy) {
+	constructor(listed: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy) {
 		this.#target = targetOf(listed.id);
 		this.#listed = listed;
 		this.#room = room;
@@ -683,6 +701,11 @@ export class TmuxPane implements OpenPane {
 		if (event.text !== undefined) return this.#take({ kind: "text", text: event.text });
 		const name = keyName(event.id);
 		if (name) this.#take({ kind: "key", name });
+	}
+
+	/** A key by tmux's name for it, as a client elsewhere sends it; none that {@link isTmuxKey} refuses. */
+	tmuxKey(name: string): void {
+		if (isTmuxKey(name)) this.#take({ kind: "key", name });
 	}
 
 	paste(text: string): void {

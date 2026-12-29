@@ -1,7 +1,8 @@
 /**
  * `omp remote stdio`: a hub of its own on stdin and stdout, one JSON a line, as `hub.ts` speaks it. It serves a client
  * on this computer, or one that starts it through the user's own `ssh -T <host> omp remote stdio`. There is no
- * pairing: whoever can start it is the user. The end of stdin ends it, leaving nothing behind.
+ * pairing: whoever can start it is the user. The end of stdin ends it at once: the panes it showed give back what
+ * they changed, and nothing is left behind.
  */
 import { readLines } from "@oh-my-pi/pi-utils";
 import { Hub, readyFrame } from "./hub";
@@ -25,7 +26,8 @@ export async function serveStdio(): Promise<void> {
 			if (text.trim()) client.receive(text);
 		}
 	} finally {
-		client.close();
+		// What its views changed, the size of a window, goes back first.
+		await client.close();
 		hub.stop();
 	}
 }

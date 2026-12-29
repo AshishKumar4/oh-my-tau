@@ -111,7 +111,7 @@ export class Gateway {
 				close: phone => {
 					this.#phones.delete(phone);
 					clearTimeout(phone.data.timer);
-					phone.data.hub?.close();
+					void phone.data.hub?.close();
 				},
 			},
 		});

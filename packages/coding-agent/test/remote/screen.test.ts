@@ -1,0 +1,327 @@
+/**
+ * A screen over the wire against tmux. A client that knows no terminal rebuilds each pane from the steps of a real
+ * `omp remote stdio` alone. After each step of a program, its screen, cursor and history lines equal what
+ * `capture-pane -e` writes, cell by cell: for real programs and generated output, and while it acknowledges late.
+ */
+import { afterAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { type CellAttributes, type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
+import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-pane";
+import { type Cell, type Line, ScreenClient } from "./screen-client";
+import { CLI, type Frame, Home, Wire } from "./wire";
+
+const COLUMNS = 100;
+const ROWS = 30;
+const TEST_MS = 180_000;
+const SEQUENCES = path.join(import.meta.dir, "..", "home", "fixtures", "sequences.ts");
+
+/** The same cell to the eye and to a program reading it back: a blank is a blank, written or not. */
+function described(chars: string, width: number, attrs: Readonly<CellAttributes>): string {
+	const shown = Object.entries(attrs)
+		.filter(([key, value]) => value && !(key.endsWith("Mode") && value === 0))
+		.map(([key, value]) => (value === true ? key : `${key}=${value}`))
+		.join(",");
+	return `${JSON.stringify(chars || " ")}/${width}${shown ? ` ${shown}` : ""}`;
+}
+
+/**
+ * The rows `capture-pane` cannot write as tmux holds them: one with a tab tmux keeps as one cell, written as `\t`
+ * without its width, and one with half a wide character left over, which it leaves out.
+ */
+function unwritable(rows: readonly string[], width: number): Set<number> {
+	return new Set(rows.flatMap((row, at) => (row.includes("\t") || (row && columnsOf(row) !== width) ? [at] : [])));
+}
+
+interface Found {
+	program: string;
+	step: string;
+	cells: number;
+	differing: number;
+	unknown: number;
+	history: number;
+	cursor: boolean;
+	sample: string;
+}
+
+const found: Found[] = [];
+
+afterAll(() => {
+	const lines = found.map(
+		one =>
+			`${one.program.padEnd(10)} ${one.step.padEnd(26)} ${String(one.differing).padStart(5)} of ${one.cells} cells, ${one.history} history lines${one.unknown ? ` (+${one.unknown} in rows capture-pane cannot write)` : ""}${one.cursor ? "" : "  cursor differs"}${one.sample ? `\n    ${one.sample}` : ""}`,
+	);
+	const total = found.reduce((sum, one) => sum + one.differing, 0);
+	console.log(`\n${lines.join("\n")}\n${total} cells differ in ${found.length} comparisons`);
+});
+
+/** A capture of tmux as a terminal of the tests: rows one under another, in a terminal as wide as the pane. */
+function captured(rows: readonly string[], width: number, tabs: readonly number[]): Terminal {
+	const terminal = new Terminal({ cols: width, rows: Math.max(1, rows.length), scrollback: 0, emulate: "tmux" });
+	writeCapture(terminal, rows, tabs);
+	return terminal;
+}
+
+/** Differences between the client's lines and tmux's rows, cell by cell. */
+function differences(
+	client: ScreenClient,
+	ours: readonly (Line | undefined)[],
+	theirs: Terminal,
+	rows: readonly string[],
+	width: number,
+): { differing: string[]; unknown: number } {
+	const unsure = unwritable(rows, width);
+	const differing: string[] = [];
+	let unknown = 0;
+	for (let row = 0; row < rows.length; row++) {
+		const line = ours[row];
+		const real = theirs.buffer.active.getLine(row);
+		for (let col = 0; col < width; col++) {
+			const mine: Cell | undefined = line?.cells[col];
+			const tmux: CellData | undefined = real?.cells[col];
+			const a = mine ? described(mine.chars, mine.width, client.attrsOf(mine.style)) : "none";
+			const b = tmux ? described(tmux.chars, tmux.width, tmux.attrs) : "none";
+			if (a === b) continue;
+			if (unsure.has(row)) unknown++;
+			else differing.push(`${row},${col}: ours ${a} | tmux ${b}`);
+		}
+	}
+	return { differing, unknown };
+}
+
+async function compare(home: Home, client: ScreenClient, target: string, program: string, step: string) {
+	let result: Found | undefined;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		await client.quiet();
+		const format = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_tabs} #{history_size}";
+		const [facts = "", screen = ""] = (
+			await home.tmux(["display-message", "-p", "-t", target, format, ";", "capture-pane", "-p", "-e", "-N", "-t", target])
+		).split(/\n(.*)/s);
+		const [width = 0, height = 0, x, y, visible, , history = 0] = facts.split(" ").map(Number);
+		const tabs = tabsOf(facts.split(" ")[5] ?? "");
+		const rows = screen.replace(/\n$/, "").split("\n");
+		const shown = differences(client, client.screen, captured(rows, width, tabs), rows, width);
+		// History: as many lines as tmux keeps, the newest last.
+		const kept = history
+			? (await home.tmux(["capture-pane", "-p", "-e", "-N", "-S", "-", "-E", "-1", "-t", target]))
+					.replace(/\n$/, "")
+					.split("\n")
+			: [];
+		const [first, top] = client.lines;
+		await client.fetch(Math.max(first, top - kept.length), top);
+		const ours = kept.map((_, at) => client.history.get(top - kept.length + at));
+		const past = differences(client, ours, captured(kept, width, tabs), kept, width);
+		const cursor = client.cursor[0] === y && client.cursor[1] === x && client.cursor[3] === (visible === 1);
+		result = {
+			program,
+			step,
+			cells: width * height,
+			differing: shown.differing.length + past.differing.length + (top - first === kept.length ? 0 : 1),
+			unknown: shown.unknown + past.unknown,
+			history: kept.length,
+			cursor,
+			sample: [
+				...shown.differing.slice(0, 3),
+				...past.differing.slice(0, 3).map(line => `history ${line}`),
+				...(top - first === kept.length ? [] : [`ours keeps ${top - first} history lines, tmux ${kept.length}`]),
+				...(cursor ? [] : [`cursor ours ${client.cursor.join(",")} | tmux ${x},${y},${visible}`]),
+			].join("\n    "),
+		};
+		if (result.differing === 0 && cursor) break;
+	}
+	found.push(result!);
+	return result!;
+}
+
+type Act = (client: ScreenClient, home: Home, target: string) => Promise<void> | void;
+
+const text = (value: string): Frame => ({ t: value });
+const key = (name: string): Frame => ({ k: name });
+
+/**
+ * `command` in a window of its own on the home's server, seen through a view of a real stdio hub, compared with tmux
+ * at the start and after each step. The client acknowledges each step `ackMs` late.
+ */
+async function program(
+	name: string,
+	command: readonly string[],
+	steps: readonly [string, Act][],
+	options: { settle?: number; ackMs?: number; check?: (client: ScreenClient) => void } = {},
+): Promise<void> {
+	await using home = new Home();
+	fs.writeFileSync(home.path(".tmux.conf"), "set -g default-terminal tmux-256color\nset -g history-limit 5000\n");
+	const shown = await home.tmux([
+		"new-session",
+		"-d",
+		"-x",
+		String(COLUMNS),
+		"-y",
+		String(ROWS),
+		"-P",
+		"-F",
+		"#{pid} #{window_id} #{pane_id} #{pane_pid}",
+		"--",
+		...command,
+	]);
+	const [server, window, pane, pid] = shown.trim().split(" ");
+	await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+	const client = new ScreenClient(wire, "view", options.ackMs);
+	client.open({ id: `default.${server}${window}${pane}`, pid: Number(pid) }, COLUMNS, ROWS);
+	await client.until(() => client.rows > 0);
+	await Bun.sleep(options.settle ?? 500);
+	const label = options.ackMs ? `${name} (ack +${options.ackMs} ms)` : name;
+	await compare(home, client, pane!, label, "start");
+	for (const [step, act] of steps) {
+		await act(client, home, pane!);
+		await Bun.sleep(150);
+		await compare(home, client, pane!, label, step);
+	}
+	options.check?.(client);
+	wire.send({ v: "view", close: true });
+}
+
+const typed = (value: string): Act => client => client.send([text(value)]);
+const entered = (value: string): Act => client => client.send([text(value), key("Enter")]);
+
+describe("a screen over the wire is what tmux shows", () => {
+	it(
+		"for generated output, also with acknowledgements that come late",
+		async () => {
+			for (const [seed, ackMs] of [
+				[1, 0],
+				[2, 0],
+				[3, 250],
+				[4, 250],
+			] as const) {
+				const steps = Array.from({ length: 9 }, (_, at): [string, Act] => [
+					`seed ${seed} batch ${at + 1}`,
+					client => client.send([key("Enter")]),
+				]);
+				await program("sequences", [process.execPath, SEQUENCES, String(seed), "40"], steps, { ackMs });
+			}
+		},
+		TEST_MS,
+	);
+
+	it(
+		"for a shell whose long prompt is edited, ls, wide characters and emoji",
+		async () => {
+			const prompt = `\\[\\e[1;32m\\]${"long-prompt-".repeat(4)}\\[\\e[0m\\] \\w \\$ `;
+			await program(
+				"bash",
+				["env", `PS1=${prompt}`, "bash", "--norc", "--noprofile", "-i"],
+				[
+					["type a long line", typed(`echo ${"wrapping text ".repeat(9)}end`)],
+					[
+						"move and insert",
+						client => client.send([...Array.from({ length: 20 }, () => key("Left")), text("INSERTED")]),
+					],
+					["delete", client => client.send([...Array.from({ length: 5 }, () => key("BSpace")), key("C-a")])],
+					["run it", client => client.send([key("Enter")])],
+					["ls --color", entered("ls --color=always -la / /usr/bin | head -60")],
+					["wide and emoji", entered("printf '日本語のテキスト 🙂👍🏽 e\\xcc\\x81 ﬁ\\n%.0s' 1 2 3")],
+					["a bell", entered("printf 'ring\\a\\n'")],
+				],
+				{ check: client => expect(client.bells).toBe(1) },
+			);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"for yes, also past the end of history, ended with ctrl+c",
+		async () => {
+			for (const ackMs of [0, 250])
+				await program(
+					"yes",
+					["sh", "-i"],
+					[
+						[
+							"yes for 3 s",
+							async client => {
+								client.send([text("yes 'a line of yes'"), key("Enter")]);
+								await Bun.sleep(3_000);
+								client.send([key("C-c")]);
+							},
+						],
+					],
+					{ ackMs },
+				);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"for less, vi, nano, whiptail and watch",
+		async () => {
+			const lines = Array.from(
+				{ length: 200 },
+				(_, at) => `line ${at} ${"word ".repeat(at % 30)}needle${at % 7 === 0 ? " 日本" : ""}`,
+			);
+			const file = path.join(fs.mkdtempSync(path.join(process.env.TMPDIR ?? "", "omoi-text-")), "text.txt");
+			fs.writeFileSync(file, lines.join("\n"));
+			await program(
+				"less",
+				["less", "-R", file],
+				[
+					["page", client => client.send([key("Space")])],
+					["a line down", client => client.send([key("Down")])],
+					["search", entered("/needle")],
+					["end", typed("G")],
+				],
+			);
+			await program(
+				"vi",
+				["vi", "-u", "NONE", file],
+				[
+					["down", client => client.send(Array.from({ length: 40 }, () => key("Down")))],
+					["insert", client => client.send([text("Otyped in vi"), key("Escape")])],
+					["number", entered(":set nu")],
+				],
+			);
+			await program(
+				"nano",
+				["nano", file],
+				[
+					["type", typed("typed in nano ")],
+					["cut", client => client.send([key("C-k")])],
+					["down", client => client.send(Array.from({ length: 35 }, () => key("Down")))],
+				],
+			);
+			await program(
+				"whiptail",
+				["whiptail", "--menu", "Pick one", "20", "60", "10", "a", "one", "b", "two", "c", "three"],
+				[
+					["down", client => client.send([key("Down")])],
+					["tab", client => client.send([key("Tab")])],
+				],
+			);
+			await program("watch", ["watch", "-n", "0.5", "-d", "ls -la /"], [["wait", () => Bun.sleep(1_200)]], {
+				settle: 1_500,
+			});
+			fs.rmSync(path.dirname(file), { recursive: true, force: true });
+		},
+		TEST_MS,
+	);
+
+	it(
+		"for htop",
+		async () => {
+			await program(
+				"htop",
+				["htop", "-d", "100"],
+				[
+					["down", client => client.send([key("Down")])],
+					["tree", client => client.send([key("F5")])],
+				],
+				{ settle: 1_500 },
+			);
+		},
+		TEST_MS,
+	);
+
+	it("adds up", () => {
+		expect(found.length).toBeGreaterThan(0);
+		expect(found.filter(one => one.differing > 0 || !one.cursor).map(one => `${one.program} ${one.step}`)).toEqual([]);
+	});
+});
