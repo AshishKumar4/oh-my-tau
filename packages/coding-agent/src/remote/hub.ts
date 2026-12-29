@@ -167,7 +167,8 @@ export class HubClient {
 	}
 
 	#openSession(pid: number): void {
-		this.#closeSession(pid);
+		// Open already: what the phone asked of it is still to be answered.
+		if (this.#open.has(pid)) return;
 		if (!this.#hub.peer(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
 		const session = new OpenSession(
 			pid,
