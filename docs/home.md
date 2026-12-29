@@ -22,19 +22,20 @@ A wide terminal also shows the screen of the selected entry. A session that you 
 
 ## Keys
 
-| Key          | What it does                                             |
-| ------------ | -------------------------------------------------------- |
-| `↑` `↓`      | Select. `j` and `k` work too                             |
-| `Enter`      | Open the selected entry                                  |
-| `Ctrl+\`     | Come back from an open entry. It goes on without you     |
-| `1` … `9`    | Give that answer to the question of the selected session |
-| `n`          | Start a session: choose a recent folder, or type a path  |
-| `t`          | Start a terminal                                         |
-| `r`          | Resume a saved session                                   |
-| `e`          | Rename the window                                        |
-| `x`          | End the session, or close the terminal. Home asks first  |
-| `/`          | Find by name, topic or folder                            |
-| `q` or `Esc` | Leave Home. Everything goes on                           |
+| Key       | What it does                                             |
+| --------- | -------------------------------------------------------- |
+| `↑` `↓`   | Select. `j` and `k` work too                             |
+| `Enter`   | Open the selected entry                                  |
+| `Ctrl+\`  | Come back from an open entry. It goes on without you     |
+| `1` … `9` | Give that answer to the question of the selected session |
+| `n`       | Start a session: choose a recent folder, or type a path  |
+| `t`       | Start a terminal                                         |
+| `r`       | Resume a saved session                                   |
+| `e`       | Rename the window                                        |
+| `x`       | End the session, or close the terminal. Home asks first  |
+| `/`       | Find by name, topic or folder                            |
+| `Esc`     | Go one step back                                         |
+| `q`       | Leave Home. Everything goes on                           |
 
 The mouse works too: click an entry to select it, click it again to open it, and click a key hint to use it.
 

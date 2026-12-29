@@ -247,8 +247,8 @@ export class HomeModel {
 		clearTimeout(this.#noticeTimer);
 	}
 
+	/** Goes on while a window is open: the line above it names what runs there now. */
 	async #readWindows(): Promise<void> {
-		if (this.#isAway) return;
 		try {
 			this.#windows.set(await this.#options.workspace.windows());
 		} catch (error) {
@@ -455,8 +455,8 @@ export class HomeModel {
 	}
 
 	cancel(): void {
-		if (this.mode.peek() === "list") this.#options.quit();
-		else this.#show("list");
+		// Only `q` leaves: one step back too many must not.
+		if (this.mode.peek() !== "list") this.#show("list");
 	}
 
 	#type(text: string): void {
