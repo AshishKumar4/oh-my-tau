@@ -7,7 +7,7 @@ omoi                     # on this PC
 ssh yourpc -t omoi       # from anywhere else
 ```
 
-Home needs [tmux](https://github.com/tmux/tmux). What you open in Home runs there, so it goes on when you close the terminal or lose the connection. Your own tmux sessions and settings stay as they are, and their windows are in the list too.
+Home needs [tmux](https://github.com/tmux/tmux) 3.2 or newer. What you start in Home runs there, so it goes on when you close the terminal or lose the connection. Your own tmux windows are in the list too.
 
 ## The list
 
@@ -39,4 +39,15 @@ A wide terminal also shows the screen of the selected entry. A session that you 
 
 The mouse works too: click an entry to select it, click it again to open it, and click a key hint to use it.
 
-While you are in an open entry, the line above it tells you when another session needs you.
+## An open entry
+
+Home shows one pane of tmux, below a line of its own. This line tells you when another session needs you.
+
+- Every key goes to the program, also `Ctrl+C` and the prefix key of tmux. Only `Ctrl+\` is for Home. A click on `← omoi` comes back too.
+- The mouse wheel scrolls through what the pane showed before. If the program uses the mouse, it gets the wheel and the clicks.
+- When the program ends, Home comes back by itself.
+- Images do not show here. To see them, attach with tmux.
+
+Home changes one thing in your tmux: a window with one pane takes the size of Home while it is open. Your sessions, your other windows, keys and settings stay as they are, and so do windows that you split or gave a size yourself. Home cannot open a window with `synchronize-panes`.
+
+Each session or terminal that you start in Home has a tmux session of its own, such as `omoi-website-3f2a1c`. To open one without Home, use `tmux attach -t omoi-website-3f2a1c`.
