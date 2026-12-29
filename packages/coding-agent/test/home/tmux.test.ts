@@ -205,13 +205,16 @@ async function userState(lab: Lab, session: string): Promise<string> {
 	return shown.join("\n----\n");
 }
 
-/** Until a view and its key table are gone. */
-async function viewGone(lab: Lab): Promise<void> {
-	await until(async () => {
-		const sessions = await lab.sessions();
-		const keys = await lab.tmux(["list-keys"]);
-		return !sessions.some(name => name.startsWith("omoi-view-")) && !keys.includes("omoi-view-");
-	}, "the view and its keys to go");
+/** Until no view is left. */
+async function viewGone(lab: Lab, label = "default"): Promise<void> {
+	await until(async () => !(await lab.sessions(label)).some(name => name.startsWith("omoi-view-")), "the view to go");
+}
+
+/** Home opening `window` in `pty`, until its line shows. */
+async function opened(lab: Lab, pty: Pty, id: string, title?: string) {
+	const home = lab.open(pty, id, title);
+	await until(() => pty.rows()[0]?.includes("← omoi"), "the view");
+	return home;
 }
 
 describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
@@ -387,7 +390,7 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
-		"opens a pane of a split window without changing the active pane or the zoom of the user's client",
+		"opens a pane of a split window without changing the active pane of the user's client, and zooms it again after",
 		async () => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
@@ -416,11 +419,11 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			again.type("to that pane\r");
 			await until(() => showing(lab, tmuxPane(others[0]!), "to that pane"), "the typing in that pane");
 			expect(await showing(lab, tmuxPane(active), "to that pane")).toBe(false);
-			// It could not be seen zoomed out of the way.
+			// It could not be seen zoomed out of the way; the zoom comes back with the user.
 			expect(await facts()).toBe(`${tmuxPane(active)} 0\n`);
 			again.type(BACK);
 			await until(() => opened.events() === "closed\n", "coming back");
-			expect(await facts()).toBe(`${tmuxPane(active)} 0\n`);
+			await until(async () => (await facts()) === `${tmuxPane(active)} 1\n`, "the zoom again");
 		},
 		TEST_MS,
 	);
@@ -534,137 +537,6 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
-		"makes a key table for each view and removes it, and those of views that ended without Home",
-		async () => {
-			await using lab = new Lab();
-			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
-			// Left by a Home that was killed while its view was open.
-			await lab.tmux(["bind-key", "-T", "omoi-view-dead", "x", "detach-client"]);
-			const [window] = await lab.windows();
-			const tables = async () => {
-				const keys = await lab.tmux(["list-keys"]);
-				return [...new Set(keys.split("\n").flatMap(line => /-T +(\S+)/.exec(line)?.[1] ?? []))].sort();
-			};
-			// Each binding as its key and command, whatever its table and padding.
-			const bindings = (listed: string) =>
-				listed
-					.trim()
-					.split("\n")
-					.map(line => line.replace(/^bind-key\s+(-r\s+)?-T\s+\S+\s+/, "$1").replace(/\s+/g, " "));
-			const before = await tables();
-			expect(before).toContain("omoi-view-dead");
-
-			await using pty = new Pty(80, 20);
-			const { events } = lab.open(pty, window!.id);
-			await until(() => pty.rows()[0]?.includes("← omoi"), "the view");
-			const [view] = (await lab.sessions()).filter(name => name.startsWith("omoi-view-"));
-			const during = await tables();
-			expect(during).toContain(view);
-			expect(during).not.toContain("omoi-view-dead");
-			// The view's table is the user's root table and the way back.
-			const [root, own] = await Promise.all([
-				lab.tmux(["list-keys", "-T", "root"]),
-				lab.tmux(["list-keys", "-T", view!]),
-			]);
-			expect(bindings(own)).toEqual(expect.arrayContaining(bindings(root)));
-			expect(bindings(own).some(binding => binding.startsWith("C-\\\\ "))).toBe(true);
-			pty.type(BACK);
-			await until(() => events() === "closed\n", "coming back");
-			await viewGone(lab);
-			expect(await tables()).toEqual(before.filter(table => table !== "omoi-view-dead"));
-		},
-		TEST_MS,
-	);
-
-	it(
-		"inside the same tmux switches the user's client to the window and back to Home's own, and never nests",
-		async () => {
-			await using lab = new Lab();
-			// A session with one window only: when it ends, so does its session.
-			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
-			await lab.tmux(["new-session", "-d", "-s", "more", "--", "cat", "-"]);
-			await lab.tmux(["new-window", "-d", "-t", "=more:", "--", "cat", "-"]);
-			await lab.tmux(["new-session", "-d", "-s", "home", "--", "sleep", "1000"]);
-			await lab.tmux(["set-option", "-w", "-t", "=home:", "remain-on-exit", "on"]);
-			await using screen = new Pty(80, 20);
-			const client = lab.attach(screen, "home");
-			await until(async () => (await lab.clients()).length === 1, "the user's client");
-			// Another terminal of the user's, used last.
-			await using elsewhere = new Pty(80, 20);
-			lab.attach(elsewhere, "more");
-			await until(async () => (await lab.clients()).length === 2, "the other client");
-			elsewhere.type("busy\r");
-			const windows = await lab.windows();
-			const [only] = windows.filter(window => window.group === "work");
-			const [other] = windows.filter(window => window.group === "more");
-			const homeIs = async () =>
-				(await lab.tmux(["list-clients", "-F", "#{client_tty} #{session_name}"])).includes(" home");
-
-			/** Home in its pane opens `id`, as the user just asked it to. */
-			const open = async (id: string) => {
-				const events = lab.events();
-				await lab.tmux([
-					"respawn-pane",
-					"-k",
-					"-t",
-					"=home:",
-					"--",
-					process.execPath,
-					FIXTURE,
-					"open",
-					id,
-					events.file,
-				]);
-				await until(
-					async () => (await lab.clients()).some(c => !c.control && c.session.startsWith("omoi-view-")),
-					"the view",
-				);
-				return events.read;
-			};
-			const settled = async (events: () => string) => {
-				await until(() => events() === "closed\n", "Home to know");
-				await viewGone(lab);
-				await until(async () => (await lab.clients()).every(c => !c.control), "the control client to go");
-			};
-
-			let events = await open(other!.id);
-			expect((await lab.clients()).filter(c => !c.control && c.session.startsWith("omoi-view-"))).toHaveLength(1);
-			screen.type("in the same server\r");
-			await until(() => showing(lab, tmuxId(other!), "in the same server"), "the typing in the window");
-			screen.type(BACK);
-			await until(homeIs, "the client back at Home");
-			await settled(events);
-
-			// A pane that is not the active one of its window: the user's client shows it on its own while in the view.
-			await lab.tmux(["split-window", "-d", "-t", tmuxId(other!), "--", "cat", "-"]);
-			const { active, others } = await panesOf(lab, other!);
-			events = await open(others[0]!);
-			screen.type("to the other pane\r");
-			await until(() => showing(lab, tmuxPane(others[0]!), "to the other pane"), "the typing in that pane");
-			const activeNow = () => lab.tmux(["display-message", "-p", "-t", tmuxId(other!), "#{pane_id}"]);
-			expect(await activeNow()).toBe(`${tmuxPane(active)}\n`);
-			screen.type(BACK);
-			await until(homeIs, "the client back at Home");
-			await settled(events);
-			expect(await lab.tmux(["list-clients", "-F", "#{client_flags}"])).not.toContain("active-pane");
-
-			// The only window of a session ends while the user is in it: back to Home, not to the session used last.
-			events = await open(only!.id);
-			await lab.tmux(["kill-window", "-t", tmuxId(only!)]);
-			await until(homeIs, "the client back at Home");
-			await settled(events);
-			expect(await lab.sessions()).toEqual(["home", "more"]);
-
-			// The user's terminal goes away.
-			events = await open(other!.id);
-			client.kill("SIGKILL");
-			await until(() => events() === "closed\n", "Home to know");
-			await viewGone(lab);
-		},
-		TEST_MS,
-	);
-
-	it(
 		"inside another tmux server attaches in Home's pane and comes back",
 		async () => {
 			await using lab = new Lab();
@@ -686,31 +558,6 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			await until(() => events.read() === "closed\n", "coming back");
 			await viewGone(lab);
 			expect((await lab.clients("outer")).map(c => c.session)).toEqual(["home"]);
-		},
-		TEST_MS,
-	);
-
-	it(
-		"leaves the programs running and no view when Home is killed and its terminal goes away",
-		async () => {
-			await using lab = new Lab();
-			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
-			const [window] = await lab.windows();
-			const pty = new Pty(80, 20);
-			const { home } = lab.open(pty, window!.id);
-			await until(() => pty.rows()[0]?.includes("← omoi"), "the view");
-			home.kill("SIGKILL");
-			await home.exited;
-			await pty[Symbol.asyncDispose]();
-			await until(async () => (await lab.sessions()).join() === "work", "the view to go");
-			const pane = await lab.tmux([
-				"display-message",
-				"-p",
-				"-t",
-				tmuxId(window!),
-				"#{pane_dead} #{pane_current_command}",
-			]);
-			expect(pane).toBe("0 cat\n");
 		},
 		TEST_MS,
 	);
@@ -845,6 +692,272 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			const shown = await lab.tmux(["display-message", "-p", "-t", "=work:", "#{pane_pid} #{pane_tty}"]);
 			const [pid, tty] = shown.trim().split(" ");
 			expect((await lab.call("terminals", [pid!])).value).toEqual({ [pid!]: { tty, name: "named by me" } });
+		},
+		TEST_MS,
+	);
+
+	it(
+		"lets two Homes open one window and come back in either order",
+		async () => {
+			await using lab = new Lab();
+			// Of the size the view gives it, as a window keeps the size of its last viewer.
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "main", "-x", "80", "-y", "19", "--", "cat", "-"]);
+			const [window] = await lab.windows();
+			for (const order of [
+				[0, 1],
+				[1, 0],
+			]) {
+				const before = await userState(lab, "work");
+				await using first = new Pty(80, 20);
+				await using second = new Pty(80, 20);
+				const ptys = [first, second];
+				const homes = [await opened(lab, first, window!.id), await opened(lab, second, window!.id)];
+				first.type("from both\r");
+				await until(() => second.sees("from both"), "the typing in the other view");
+				for (const at of order) {
+					ptys[at]!.type(BACK);
+					await until(() => homes[at]!.events() === "closed\n", "coming back");
+				}
+				await viewGone(lab);
+				expect(await userState(lab, "work")).toBe(before);
+			}
+		},
+		TEST_MS,
+	);
+
+	it(
+		"keeps a window made in the view, and a pane broken out of it, when the user leaves at once",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
+			await lab.tmux(["split-window", "-d", "-t", "=work:", "--", "cat", "-"]);
+			const [window] = await lab.windows();
+			const work = async () =>
+				(await lab.tmux(["list-windows", "-t", "=work:", "-F", "#{window_panes} #{pane_dead}"])).trim().split("\n");
+
+			await using pty = new Pty(80, 20);
+			const { events } = await opened(lab, pty, window!.id);
+			// A new window, then the pane the view shows broken out into a window of its own: both only in the view.
+			pty.type(`${PREFIX}c`);
+			await until(async () => (await lab.tmux(["list-windows", "-a"])).split("\n").length > 3, "the new window");
+			const [view] = (await lab.sessions()).filter(name => name.startsWith("omoi-view-"));
+			const shows = () => lab.tmux(["display-message", "-p", "-t", `=${view}:`, "#{window_id}"]);
+			pty.type(`${PREFIX}p`);
+			await until(async () => (await shows()) === `${tmuxId(window!)}\n`, "the opened window again");
+			pty.type(`${PREFIX}!`);
+			const panes = () => lab.tmux(["display-message", "-p", "-t", tmuxId(window!), "#{window_panes}"]);
+			await until(async () => (await panes()) === "1\n", "the broken out pane");
+			pty.type(BACK);
+			await until(() => events() === "closed\n", "coming back");
+			await viewGone(lab);
+			expect((await work()).sort()).toEqual(["1 0", "1 0", "1 0"]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"comes back with its key after the user went to another session from the view",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "main", "-x", "80", "-y", "19", "--", "cat", "-"]);
+			const other = ["new-session", "-d", "-s", "other", "-n", "main", "-x", "80", "-y", "19"];
+			await lab.tmux([...other, "--", ...printing("OTHER SESSION")]);
+			const before = await userState(lab, "work");
+			const [window] = (await lab.windows()).filter(window => window.group === "work");
+			await using pty = new Pty(80, 20);
+			const { events } = await opened(lab, pty, window!.id);
+			pty.type(`${PREFIX})`);
+			await until(() => pty.sees("OTHER SESSION"), "the other session");
+			pty.type(BACK);
+			await until(() => events() === "closed\n", "coming back");
+			await viewGone(lab);
+			expect(await userState(lab, "work")).toBe(before);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"lets a paste hold the back key, and takes the back key split over two reads",
+		async () => {
+			await using lab = new Lab();
+			const pasted = lab.path("pasted");
+			const record = ["sh", "-c", `stty raw -echo; dd bs=1 count=11 of='${pasted}' 2>/dev/null; exec sleep 1000`];
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "main", "-x", "80", "-y", "19", "--", ...record]);
+			const before = await userState(lab, "work");
+			const [window] = await lab.windows();
+			await using pty = new Pty(80, 20);
+			const { events } = await opened(lab, pty, window!.id);
+			pty.type("\x1b[200~hello\x1cworld\x1b[201~");
+			await until(() => fs.existsSync(pasted) && fs.readFileSync(pasted, "latin1").length === 11, "the paste");
+			expect(fs.readFileSync(pasted, "latin1")).toBe("hello\x1cworld");
+			expect(events()).toBe("");
+			// As the kitty keyboard protocol sends it, in two reads.
+			pty.type("\x1b[92;");
+			// A read that ends before the key does: the rest comes in the next one.
+			await Bun.sleep(50);
+			pty.type("5u");
+			await until(() => events() === "closed\n", "coming back");
+			await viewGone(lab);
+			expect(await userState(lab, "work")).toBe(before);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"opens from Home in a pane of the same tmux, under the user's prefix and mouse",
+		async () => {
+			await using lab = new Lab();
+			// The size the view in Home's pane gives it.
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "main", "-x", "80", "-y", "22", "--", "cat", "-"]);
+			await lab.tmux(["new-session", "-d", "-s", "home", "-n", "home", "--", "sleep", "1000"]);
+			await lab.tmux(["set-option", "-g", "mouse", "on"]);
+			await lab.tmux(["set-option", "-w", "-t", "=home:", "remain-on-exit", "on"]);
+			await using screen = new Pty(80, 24);
+			lab.attach(screen, "home");
+			await until(async () => (await lab.clients()).length === 1, "the user's client");
+			const before = await userState(lab, "work");
+			const [window] = (await lab.windows()).filter(window => window.group === "work");
+
+			const open = async () => {
+				const events = lab.events();
+				const home = ["--", process.execPath, FIXTURE, "open", window!.id, events.file];
+				await lab.tmux(["respawn-pane", "-k", "-t", "=home:", ...home]);
+				await until(() => screen.rows()[0]?.includes("← omoi"), "the view in Home's pane");
+				return events.read;
+			};
+			let events = await open();
+			screen.type("nested in the same tmux\r");
+			await until(() => showing(lab, tmuxId(window!), "nested in the same tmux"), "the typing in the window");
+			// The prefix is the user's own tmux's.
+			screen.type(`${PREFIX}:`);
+			await until(() => screen.rows().at(-1)?.startsWith(":"), "the user's command prompt");
+			screen.type("display-message 'the outer tmux'\r");
+			await until(() => screen.sees("the outer tmux"), "the user's tmux to answer");
+			screen.type(BACK);
+			await until(() => events() === "closed\n", "coming back");
+			await viewGone(lab);
+
+			// A click on the arrow, through the user's tmux, which has the mouse on.
+			events = await open();
+			screen.type("\x1b[<0;3;1M\x1b[<0;3;1m");
+			await until(() => events() === "closed\n", "coming back by a click");
+			await viewGone(lab);
+			expect(await userState(lab, "work")).toBe(before);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"after Home was killed, tidy keeps every window and ends only the views it marked",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
+			await lab.tmux(["new-session", "-d", "-s", "gone", "--", "cat", "-"]);
+			// Named like a view, but no view: a session of the user's, or what tmux-resurrect brought back of one.
+			await lab.tmux(["new-session", "-d", "-s", "omoi-view-mine", "--", "cat", "-"]);
+			const windows = await lab.windows();
+			const [work] = windows.filter(window => window.group === "work");
+			const [gone] = windows.filter(window => window.group === "gone");
+			const killed = async (window: TerminalWindow, then: (pty: Pty) => Promise<void>) => {
+				const pty = new Pty(80, 20);
+				const { home } = await opened(lab, pty, window.id);
+				await then(pty);
+				home.kill("SIGKILL");
+				await home.exited;
+				await pty[Symbol.asyncDispose]();
+			};
+			// Killed while the view shows the window.
+			await killed(work!, async () => {});
+			// Killed with a window made in the view that nothing else holds yet.
+			await killed(work!, async pty => {
+				pty.type(`${PREFIX}c`);
+				await until(async () => (await lab.tmux(["list-windows", "-a"])).split("\n").length > 5, "the new window");
+			});
+			// Killed after the session the window came from ended: only the view holds it.
+			await killed(gone!, async () => {
+				await lab.tmux(["kill-session", "-t", "=gone"]);
+			});
+			// A view another Home still shows.
+			await using live = new Pty(80, 20);
+			const { events } = await opened(lab, live, work!.id);
+
+			const views = async () => (await lab.sessions()).filter(name => /^omoi-view-.{8}$/.test(name));
+			expect(await views()).toHaveLength(4);
+			expect(await lab.call("tidy")).toEqual({});
+			// Only the view another Home shows is left; the window made in a view went to its session, the one whose
+			// session had ended to omoi.
+			expect(await views()).toHaveLength(1);
+			const alive = (session: string) =>
+				lab.tmux(["list-windows", "-t", `=${session}:`, "-F", "#{pane_dead} #{pane_current_command}"]);
+			expect(await alive("work")).toBe("0 cat\n0 sh\n");
+			expect(await alive("omoi")).toBe("0 cat\n");
+			expect(await alive("omoi-view-mine")).toBe("0 cat\n");
+			live.type(BACK);
+			await until(() => events() === "closed\n", "coming back");
+			await until(async () => (await views()).length === 0, "the last view to go");
+			expect(await lab.sessions()).toEqual(["omoi", "omoi-view-mine", "work"]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"starts the first terminal after tmux-continuum has restored the saved sessions",
+		async () => {
+			const plugins = ["tmux-resurrect", "tmux-continuum"].map(name => path.join(os.homedir(), name));
+			if (!plugins.every(dir => fs.existsSync(dir))) return;
+			await using lab = new Lab();
+			for (const plugin of plugins) fs.cpSync(plugin, lab.path(path.basename(plugin)), { recursive: true });
+			const saved = lab.path("resurrect");
+			// tmux-continuum restores only on the only tmux server of the user: it counts them with ps.
+			fs.mkdirSync(lab.path("bin"));
+			fs.writeFileSync(
+				lab.path("bin/ps"),
+				`#!/bin/sh\ncase "$*" in *"command pid"*) exit 0 ;; esac\nexec ${Bun.which("ps")} "$@"\n`,
+				{
+					mode: 0o755,
+				},
+			);
+			const env = { ...lab.env, PATH: `${lab.path("bin")}:${lab.env.PATH}` };
+			// What a save of the session omoi looked like.
+			const saving = { ...env, TMUX_TMPDIR: lab.path("saving") };
+			fs.mkdirSync(saving.TMUX_TMPDIR);
+			const old = (...args: string[]) => Bun.spawn(["tmux", "-f", "/dev/null", ...args], { env: saving }).exited;
+			await old("new-session", "-d", "-s", "omoi", "-n", "saved", "-c", lab.path("."), "--", "sh");
+			await old("set-option", "-g", "@resurrect-dir", saved);
+			await Bun.spawn(["bash", lab.path("tmux-resurrect/scripts/save.sh"), "quiet"], { env: saving }).exited;
+			await old("kill-server");
+			expect(fs.existsSync(path.join(saved, "last"))).toBe(true);
+			fs.writeFileSync(
+				lab.path(".tmux.conf"),
+				[
+					`set -g @resurrect-dir '${saved}'`,
+					"set -g @continuum-restore 'on'",
+					`run-shell ${lab.path("tmux-resurrect/resurrect.tmux")}`,
+					`run-shell ${lab.path("tmux-continuum/continuum.tmux")}`,
+					"",
+				].join("\n"),
+			);
+
+			const child = Bun.spawn([process.execPath, FIXTURE, "start", lab.path("."), "sleep", "1000"], {
+				env,
+				stdout: "pipe",
+			});
+			const { value }: Called = JSON.parse((await new Response(child.stdout).text()).trim());
+			if (!isRecord(value)) throw new Error("start answered nothing");
+			const id = String(value.id);
+			const windows = await lab.tmux([
+				"list-windows",
+				"-t",
+				"=omoi:",
+				"-F",
+				"#{window_index} #{window_name} #{window_id}",
+			]);
+			const [restored, mine] = windows.trim().split("\n");
+			expect(restored).toStartWith("0 saved ");
+			expect(mine).toEndWith(` ${id.slice(id.indexOf("@"))}`);
+			const command = () => fs.readFileSync(`/proc/${value.pid}/cmdline`, "utf8").split("\0")[0];
+			await until(() => command() === "sleep", "the login shell to give way to the command");
+			expect(await lab.sessions()).toEqual(["omoi"]);
 		},
 		TEST_MS,
 	);

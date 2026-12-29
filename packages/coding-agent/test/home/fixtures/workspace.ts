@@ -2,10 +2,11 @@
  * Runs one call of the tmux workspace as Home would, in a process whose environment the test chose.
  *
  *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> [pane…] | terminals <pid>…
- *     | session <cwd> [session id]
+ *     | session <cwd> [session id] | tidy
  *     prints `{"value": result}` as one line of JSON, or `{"error": message}`; `session` is the phone's start
  *   workspace.ts open <id> <events> [title]
- *     appends `closed` or `error <message>` to the file <events>; SIGUSR2 changes the title to `again`
+ *     appends `closed` or `error <message>` to the file <events>, and lists the windows once a second meanwhile, as
+ *     Home does; SIGUSR2 changes the title to `again`
  */
 import * as fs from "node:fs";
 import { tmuxWorkspace } from "../../../src/home/tmux";
@@ -28,10 +29,12 @@ if (op === "open") {
 	const [id, events, title = "the title"] = args;
 	const open = workspace.open(id!, header(title));
 	process.on("SIGUSR2", () => open.show(header("again")));
+	const beat = setInterval(() => void workspace.windows(), 1_000);
 	await open.closed.then(
 		() => fs.appendFileSync(events!, "closed\n"),
 		error => fs.appendFileSync(events!, `error ${error instanceof Error ? error.message : String(error)}\n`),
 	);
+	clearInterval(beat);
 	process.exit(0);
 }
 
@@ -47,6 +50,8 @@ async function call(): Promise<unknown> {
 			return workspace.rename(args[0]!, args[1]!);
 		case "close":
 			return workspace.close(args[0]!, args.length > 1 ? args.slice(1) : undefined);
+		case "tidy":
+			return workspace.tidy();
 		case "terminals":
 			return Object.fromEntries(await processTerminals(args.map(Number)));
 		case "session": {

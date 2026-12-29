@@ -2,39 +2,44 @@
  * The terminals of this user in tmux. New windows go to the default server, as windows of the session `omoi`; Home
  * lists those of every server it knows.
  *
- * Opening a window makes a view: a session of its own, marked by the option `@omoi-view`, into which the window is
- * linked, with a line of Home's own at the top and a key table of its own. Nothing of the user's sessions changes, and
- * tmux ends the view once no client is attached to it; the window lives on in the user's session. A window the user
- * makes in a view is linked into that session at once, so that none lives in a view alone.
+ * Opening a window makes a view: a session of its own, marked by the option `@omoi-view`, into which only that window
+ * is linked, with a line of Home's own at the top. Home attaches to it on a PTY of its own and keeps the way back to
+ * itself (see `pty-client.ts`), so nothing of the user's sessions, keys or hooks changes. A window the user makes in a
+ * view is linked into the session the opened window came from before the view goes; a view is killed only when every
+ * window in it lives on elsewhere.
  *
- * Listing, pictures and starting need tmux 3.1; opening needs 3.4, for `send-keys -K`, and says so.
+ * Listing, pictures and starting need tmux 3.1; opening needs 3.2, for the client flag `active-pane`, and says so.
  */
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 // tmux reads single-quoted words as a POSIX shell does.
 import { quotePosixArgument as quote } from "../utils/shell-quote";
+import { PtyClient } from "./pty-client";
 import { BACK_KEY, type OpenWindow, type TerminalWindow, type WindowHeader, type Workspace } from "./workspace";
 
 const TIMEOUT_MS = 5_000;
 const MISSING =
 	"Terminals here need tmux, which is not installed: install the tmux package, such as with `apt install tmux` or `brew install tmux`";
 const CHANGED = "This window has closed or changed since Home showed it";
-const OPENS_FROM = [3, 4] as const;
-/** The session that holds the windows Home and the phone start. */
+const OPENS_FROM = [3, 2] as const;
+/** The session that holds the windows Home and the phone start, and those views alone held. */
 const START_SESSION = "omoi";
 /** Where phones started sessions before they went to {@link START_SESSION}; listed while it runs. */
 const OLD_SERVER = "omp-remote";
 /** For a session nobody looks at yet: what runs in it lays out for a screen, not for 80x24. */
 const START_SIZE = "-x 140 -y 45";
-/** Marks a view; its name and its key table start with {@link VIEW_PREFIX}. */
+/** How long the panes of a server tmux-continuum restores must stay as they are before a new window goes in. */
+const STILL_MS = 2_000;
+const RESTORE_CAP_MS = 20_000;
+/** Marks a view; its options hold the sessions its window came from, and the pane its window had zoomed. */
 const VIEW_MARK = "@omoi-view";
+const ORIGIN = "@omoi-origin";
+const ZOOMED = "@omoi-zoomed";
 const VIEW_PREFIX = "omoi-view-";
-const BACK = BACK_KEY.replace("ctrl+", "C-");
-/** The key a view binds to show its pane to a client that switched to it, which only the client itself can do. */
-const SELECT_KEY = "User0";
+/** What tmux prints, in place of making a view, when the window is not the one Home listed. */
+const REFUSED = "omoi-refused";
 /** Separate the fields and rows tmux lists: a path may hold a newline, and nothing holds these. */
 const FIELD = "\x1f";
 const ROW = "\x1e\n";
@@ -92,6 +97,13 @@ function tmuxTarget({ window, pane }: Target): string {
 	return pane ? `${window}.${pane}` : window;
 }
 
+/** Whether tmux, given `target`, finds the very window or pane of `target` on the server it was listed on. */
+function sameFormat(target: Target): string {
+	const same = [`#{==:#{pid},${target.pid}}`, `#{==:#{window_id},${target.window}}`];
+	if (target.pane) same.push(`#{==:#{pane_id},${target.pane}}`);
+	return same.reduce((all, one) => `#{&&:${all},${one}}`);
+}
+
 /** `value` as one argument on tmux's command line, which reads a trailing `;` as the end of a command. */
 export function tmuxArgument(value: string): string {
 	const trailingSemicolon = /(\\*);$/u.exec(value);
@@ -108,6 +120,11 @@ export function tmuxLiteral(text: string): string {
 /** Several tmux commands as one command line, which tmux runs as one. */
 function commandLine(...commands: readonly (readonly string[])[]): string[] {
 	return commands.flatMap((command, at) => (at === 0 ? command : [";", ...command]));
+}
+
+/** Commands as one string, as `if-shell` takes them. */
+function commandText(...commands: readonly (readonly string[])[]): string {
+	return commands.map(command => command.map(quote).join(" ")).join(" ; ");
 }
 
 /** Run one tmux command line on `server`, after `wrap` such as `systemd-run`, and return what it prints. */
@@ -131,18 +148,17 @@ async function tmux(server: Server, args: readonly string[], wrap: readonly stri
 }
 
 /**
- * Runs `act` on the window of `target` if it still is that window, with exactly `panes` when they are given. tmux
- * checks and acts as one, and says `done` when it did.
+ * Runs `act` if `target` still is what Home listed, with exactly `panes` when they are given. tmux checks and acts
+ * as one, and says `done` when it did.
  */
 async function onlyIfSame(target: Target, act: string, panes?: readonly string[]): Promise<void> {
-	const same = [`#{==:#{pid},${target.pid}}`, `#{==:#{window_id},${target.window}}`];
-	if (panes) same.push(`#{==:#{P:#{pane_id} },${panes.map(pane => `${pane} `).join("")}}`);
-	const condition = same.reduce((all, one) => `#{&&:${all},${one}}`);
+	const same = sameFormat(target);
+	const condition = panes ? `#{&&:${same},#{==:#{P:#{pane_id} },${panes.map(pane => `${pane} `).join("")}}}` : same;
 	const said = await tmux(target.server, [
 		"if-shell",
 		"-F",
 		"-t",
-		target.window,
+		tmuxTarget(target),
 		condition,
 		`${act} ; display-message -p done`,
 	]);
@@ -270,6 +286,98 @@ function rowsOf(captured: string): string[] {
 	});
 }
 
+/** A window linked into a session, and whether that session is a view. */
+interface Link {
+	window: string;
+	session: string;
+	view: boolean;
+}
+
+/** The windows of the view `view` that no session but views holds. */
+function orphansOf(links: readonly Link[], view: string): string[] {
+	const shown = new Set(links.filter(link => link.session === view).map(link => link.window));
+	return [...shown].filter(window => !links.some(link => link.window === window && !link.view));
+}
+
+/** Every link of every window of `server`, read as one with `more`. */
+async function linksOf(server: Server, ...more: string[][]): Promise<{ links: Link[]; more: string[] }> {
+	const listed = await tmux(
+		server,
+		commandLine(
+			["list-windows", "-a", "-F", ["link", "#{window_id}", "#{session_name}", `#{${VIEW_MARK}}`].join(FIELD)],
+			...more,
+		),
+	);
+	const lines = listed.split("\n").filter(Boolean);
+	const links = lines
+		.filter(line => line.startsWith(`link${FIELD}`))
+		.map(line => {
+			const [, window = "", session = "", view = ""] = line.split(FIELD);
+			return { window, session, view: view !== "" };
+		});
+	return { links, more: lines.filter(line => !line.startsWith(`link${FIELD}`)) };
+}
+
+/**
+ * Links every window that only views hold, of the view `view`, into the first session of the user's its window came
+ * from, or into {@link START_SESSION} once none is left; and says whether every window in the view now lives on
+ * elsewhere.
+ */
+async function preserve(server: Server, view: string): Promise<boolean> {
+	return keep(server, view).catch(error => {
+		logger.debug("Could not keep the windows of a view", { view, error: String(error) });
+		return false;
+	});
+}
+
+async function keep(server: Server, view: string): Promise<boolean> {
+	const sessions = [
+		"list-sessions",
+		"-F",
+		["session", "#{session_id}", "#{session_name}", `#{${VIEW_MARK}}`].join(FIELD),
+	];
+	const origins = ["display-message", "-p", "-t", `=${view}:`, `#{?#{==:#{session_name},${view}},#{${ORIGIN}},}`];
+	const { links, more } = await linksOf(server, sessions, origins);
+	const orphans = orphansOf(links, view);
+	if (orphans.length === 0) return true;
+	const users = new Map(
+		more
+			.filter(line => line.startsWith(`session${FIELD}`))
+			.map(line => line.split(FIELD))
+			.filter(([, , , view]) => !view)
+			.map(([, id = "", name = ""]) => [id, name]),
+	);
+	const came = more.find(line => !line.startsWith(`session${FIELD}`)) ?? "";
+	const into = came.split(" ").find(id => users.has(id)) ?? [...users].find(([, name]) => name === START_SESSION)?.[0];
+	const link = (window: string, session: string) => ["link-window", "-d", "-s", window, "-t", `${session}:`];
+	const linking = into
+		? commandLine(...orphans.map(window => link(window, into)))
+		: // No session of the user's is left: one is made for them, in place of the window new-session must make.
+			commandLine(
+				["new-session", "-d", "-s", START_SESSION, ...START_SIZE.split(" "), "--", "cat", "-"],
+				["link-window", "-k", "-s", orphans[0]!, "-t", `=${START_SESSION}:{start}`],
+				...orphans.slice(1).map(window => link(window, `=${START_SESSION}`)),
+			);
+	await tmux(server, linking);
+	return orphansOf((await linksOf(server)).links, view).length === 0;
+}
+
+/** Kills the view if no client is in it, and zooms its window's pane again if the view had to unzoom it. */
+async function endView(server: Server, view: string, zoomed: string): Promise<void> {
+	const kill = [
+		"if-shell",
+		"-F",
+		"-t",
+		`=${view}:`,
+		"#{==:#{session_attached},0}",
+		`kill-session -t ${quote(`=${view}`)}`,
+	];
+	const rezoom = ["if-shell", "-F", "-t", zoomed, "#{==:#{window_zoomed_flag},0}", `resize-pane -Z -t ${zoomed}`];
+	await tmux(server, zoomed ? commandLine(kill, rezoom) : kill).catch(error =>
+		logger.debug("Could not end a view", { error: String(error) }),
+	);
+}
+
 /** Whether this process runs in a systemd service, whose stop would end a tmux server it starts. */
 function inService(): boolean {
 	try {
@@ -309,7 +417,7 @@ function headerFormat(window: string): string {
 
 /** The commands that put `header` in the options the line of the view `session` shows. */
 function headerCommands(session: string, { title, detail = "", news = "", colors }: WindowHeader): string[][] {
-	const set = (option: string, value: string) => ["set-option", "-t", session, "--", option, tmuxArgument(value)];
+	const set = (option: string, value: string) => ["set-option", "-t", session, "--", option, value];
 	// A control character would break the line.
 	const line = (text: string) => text.replace(/[\x00-\x1f\x7f]+/g, " ");
 	return [
@@ -323,48 +431,26 @@ function headerCommands(session: string, { title, detail = "", news = "", colors
 	];
 }
 
-function versionAtLeast(version: string, [major, minor]: readonly [number, number]): boolean {
-	const [, a, b] = /(\d+)\.(\d+)/.exec(version) ?? [];
-	return Number(a) > major || (Number(a) === major && Number(b) >= minor);
-}
+let version: Promise<string> | undefined;
 
-/** What tmux tells of the window to open, read as one before the view is made. */
-interface Facts {
-	window: string;
-	pane: string;
-	/** Whether {@link pane} is the active pane of the window: no client needs one of its own to show it. */
-	active: boolean;
-	cwd: string;
-	/** The user's session the window is in, by id; none when it is only in views. */
-	origin?: string;
-	/** Key tables of views that have ended. */
-	stale: string[];
-	/** The user's key bindings of the root table. */
-	root: string[];
-	/** The client that shows Home, with the session and window it shows, when Home runs in this server. */
-	home?: { client: string; session: string; window: string };
-}
-
-/** How a view gets its client, and how that client comes back. */
-interface Seat {
-	/** Flags of the client that makes the view. */
-	flags: string;
-	/** Takes the client back when the user asks to. */
-	back: string;
-	/** Takes the client back once the opened window has ended. */
-	end: string;
-	/** Commands that fill the view before its hooks are set. */
-	first: readonly string[][];
-	/** Commands that end making the view. */
-	last: readonly string[][];
+/** Opening needs flags of tmux 3.2: older ones would fail with messages of their own. */
+async function checkVersion(binary: string): Promise<void> {
+	version ??= new Response(Bun.spawn([binary, "-V"], { stdout: "pipe", stderr: "ignore" }).stdout).text();
+	const running = (await version).trim();
+	const [, major = "", minor = ""] = /(\d+)\.(\d+)/.exec(running) ?? [];
+	const [wantMajor, wantMinor] = OPENS_FROM;
+	if (Number(major) > wantMajor || (Number(major) === wantMajor && Number(minor) >= wantMinor)) return;
+	throw new Error(
+		`Opening a window needs tmux ${OPENS_FROM.join(".")} or newer; this PC has ${running || "an unknown tmux"}`,
+	);
 }
 
 class View implements OpenWindow {
 	readonly closed: Promise<void>;
 	readonly #target: Target;
-	readonly #name = `${VIEW_PREFIX}${crypto.randomUUID().slice(0, 8)}`;
+	readonly name = `${VIEW_PREFIX}${crypto.randomUUID().slice(0, 8)}`;
 	/** The view, as tmux commands name it. */
-	readonly #session = `=${this.#name}:`;
+	readonly #session = `=${this.name}:`;
 	#header: WindowHeader;
 	#done = false;
 
@@ -376,296 +462,117 @@ class View implements OpenWindow {
 		});
 	}
 
+	get server(): Server {
+		return this.#target.server;
+	}
+
 	show(header: WindowHeader): void {
 		this.#header = header;
 		if (this.#done) return;
-		tmux(this.#target.server, commandLine(...headerCommands(this.#session, header))).catch(error =>
+		const commands = headerCommands(this.#session, header).map(command => command.map(tmuxArgument));
+		tmux(this.server, commandLine(...commands)).catch(error =>
 			logger.debug("Could not change the line above a tmux window", { error: String(error) }),
 		);
 	}
 
 	async #run(): Promise<void> {
-		const facts = await this.#facts();
-		const server = this.#target.server;
-		// Left by a Home that could not remove them. A view and its table are made in one command line, so a table
-		// without its session belongs to no view.
-		if (facts.stale.length > 0)
-			await tmux(server, commandLine(...facts.stale.map(table => ["unbind-key", "-a", "-T", table]))).catch(error =>
-				logger.debug("Could not remove the key tables of ended views", { error: String(error) }),
-			);
-		const file = path.join(os.tmpdir(), `${this.#name}.tmux.conf`);
-		const seat = facts.home ? this.#switchSeat(facts, facts.home) : this.#attachSeat();
-		fs.writeFileSync(file, this.#keyTable(facts, seat), { mode: 0o600 });
-		try {
-			const commands = this.#commands(facts, seat, file);
-			if (facts.home) await this.#switch(commands, facts.home.client);
-			else await this.#attach(commands);
-		} finally {
-			fs.rmSync(file, { force: true });
-			// The table goes with the view; while a client is still in the view, the next open removes it.
-			const gone = `#{?#{S:#{?#{==:#{session_name},${this.#name}},1,}},,1}`;
-			const cleanup = commandLine(
-				["if-shell", "-F", gone, `unbind-key -a -T ${this.#name}`],
-				...(facts.home && !facts.active ? [["refresh-client", "-t", facts.home.client, "-f", "!active-pane"]] : []),
-			);
-			await tmux(server, cleanup).catch(error =>
-				logger.debug("Could not clean up after a view", { error: String(error) }),
-			);
-		}
-	}
-
-	/** Reads, as one, the window and pane to open, the user's root key table, and the client that shows Home. */
-	async #facts(): Promise<Facts> {
-		const { server, pid, window, pane } = this.#target;
-		const homePane = Bun.env.TMUX_PANE;
-		const here = homePane !== undefined && ownServer()?.socket === server.socket;
-		const fields = (...values: string[]) => values.join(FIELD);
-		const shown = await tmux(
-			server,
-			commandLine(
-				[
-					"display-message",
-					"-p",
-					"-t",
-					tmuxTarget(this.#target),
-					fields("#{pid}", "#{version}", "#{window_id}", "#{pane_id}", "#{pane_active}", "#{pane_current_path}"),
-				],
-				[
-					"list-windows",
-					"-a",
-					"-f",
-					`#{==:#{window_id},${window}}`,
-					"-F",
-					fields("origin", "#{session_id}", `#{${VIEW_MARK}}`),
-				],
-				["list-sessions", "-F", fields("session", "#{session_name}")],
-				...(here
-					? [
-							[
-								"list-clients",
-								"-F",
-								fields(
-									"client",
-									"#{client_name}",
-									"#{pane_id}",
-									"#{client_activity}",
-									"#{session_id}",
-									"#{window_id}",
-								),
-							],
-						]
-					: []),
-				["list-keys"],
-			),
+		const binary = $which("tmux");
+		if (!binary) throw new Error(MISSING);
+		await checkVersion(binary);
+		const client = new PtyClient([binary, "-u", ...this.server.flags, ...this.#making()], Bun.env, () =>
+			this.#shows(client.pid),
 		);
-		const [first = "", ...rest] = shown.split("\n");
-		const [running = "", version = "", shownWindow = "", shownPane = "", active = "", cwd = ""] = first.split(FIELD);
-		if (running !== pid || shownWindow !== window || (pane !== undefined && shownPane !== pane))
-			throw new Error(CHANGED);
-		if (!versionAtLeast(version, OPENS_FROM))
-			throw new Error(`Opening a window needs tmux ${OPENS_FROM.join(".")} or newer; this PC has tmux ${version}`);
-		const tagged = (tag: string) =>
-			rest.filter(line => line.startsWith(`${tag}${FIELD}`)).map(line => line.split(FIELD).slice(1));
-		const sessions = new Set(tagged("session").map(([name]) => name));
-		const bindings = rest.filter(line => line.startsWith("bind-key"));
-		const tables = new Set(bindings.map(line => /^bind-key\s+(?:-r\s+)?-T\s+(\S+)/.exec(line)?.[1] ?? ""));
-		// The client that shows Home, which the user has just used.
-		const [home] = tagged("client")
-			.filter(([, shows]) => shows === homePane)
-			.sort((a, b) => Number(b[2]) - Number(a[2]));
-		if (here && !home) throw new Error("No tmux client shows Home");
-		return {
-			window,
-			pane: shownPane,
-			active: active === "1",
-			cwd,
-			origin: tagged("origin").find(([, view]) => !view)?.[0],
-			stale: [...tables].filter(table => table.startsWith(VIEW_PREFIX) && !sessions.has(table)),
-			root: bindings.filter(line => /^bind-key\s+(?:-r\s+)?-T\s+root\s/.test(line)),
-			home: home && { client: home[0]!, session: home[3]!, window: home[4]! },
-		};
+		const left = await Promise.race([client.back.then(() => true), client.exited.then(() => false)]).catch(error => {
+			throw error instanceof Error && error.message === REFUSED ? new Error(CHANGED) : error;
+		});
+		const [kept, leaving] = await Promise.all([preserve(this.server, this.name), this.#leaving(client.pid)]);
+		if (left && leaving.client) {
+			// Not `[detached]` or `[exited]` on the terminal: the client gives way to `true`.
+			await tmux(this.server, ["detach-client", "-E", "true", "-t", leaving.client]);
+			await client.exited;
+		}
+		// Nothing that lives only here ends: what could not be kept stays for tidy().
+		if (kept) await endView(this.server, this.name, leaving.zoomed);
 	}
 
-	/** The key table of the view: the user's root table, so a view keeps their mouse and keys, and the way back. */
-	#keyTable({ root, window, pane }: Facts, { back }: Seat): string {
-		const table = `-T ${this.#name} `;
-		return [
-			...root.map(line => line.replace(/-T +root +/, table)),
-			`bind-key ${table}${quote(BACK)} { ${back} }`,
-			`bind-key ${table}MouseDown1StatusLeft { ${back} }`,
-			`bind-key ${table}${SELECT_KEY} select-pane -t ${quote(`${this.#session}${window}.${pane}`)}`,
-			"",
-		].join("\n");
-	}
-
-	/** Home has the terminal: tmux attaches in it, nested when Home runs in another server. */
-	#attachSeat(): Seat {
-		// Killing the view ends nothing of the user's, and it is gone before tmux leaves the terminal to Home.
-		const end = `kill-session -t ${quote(`=${this.#name}`)}`;
-		return {
-			// Its own active pane: what it shows of the window, the user's other terminals do not.
-			flags: "active-pane",
-			back: end,
-			end,
-			first: [],
-			last: [["set-option", "-t", this.#session, "detach-on-destroy", "on"]],
-		};
-	}
-
-	/** Home runs in this server: the client that shows it switches to the view and back. */
-	#switchSeat({ active }: Facts, home: NonNullable<Facts["home"]>): Seat {
-		const client = quote(home.client);
-		const there = quote(`${home.session}:${home.window}`);
-		const unflag = active ? "" : `refresh-client -t ${client} -f '!active-pane' ; `;
-		return {
-			flags: "active-pane,ignore-size,no-output",
-			back: `${unflag}switch-client -c ${client} -t ${there}`,
-			// tmux tells no client what a hook does, so the control client learns of it by being let go.
-			end: `${unflag}switch-client -c ${client} -t ${there} ; detach-client -s ${quote(this.#session)}`,
-			first: [
-				// Home's own window too: when the opened one ends, the view shows Home until the client is back there.
-				["link-window", "-d", "-s", home.window, "-t", this.#session],
-			],
-			// Only the client itself can choose its own pane, as it does with a key.
-			last: active
-				? [["switch-client", "-c", home.client, "-t", this.#session]]
-				: [
-						["refresh-client", "-t", home.client, "-f", "active-pane"],
-						["switch-client", "-c", home.client, "-t", this.#session],
-						["send-keys", "-K", "-c", home.client, SELECT_KEY],
-					],
-		};
-	}
-
-	/** Makes the view and puts a client in it, as one command line. */
-	#commands({ window, pane, cwd, origin }: Facts, { flags, end, first, last }: Seat, keys: string): string[] {
-		const session = this.#session;
-		const set = (option: string, value: string) => ["set-option", "-t", session, option, value];
-		const shown = `${session}${window}.${pane}`;
-		const ended = quote(`#{&&:#{==:#{hook_window},${window}},#{!=:#{session_attached},0}}`);
-		const made = quote("#{==:#{window_linked_sessions},1}");
-		const linkMade = `link-window -d -s #{hook_window} -t ${quote(`${origin}:`)}`;
-		return commandLine(
-			// Fails, before anything is made, once the pane has left the window or the window has ended.
-			["capture-pane", "-p", "-S", "0", "-E", "0", "-t", `${window}.${pane}`],
-			["new-session", "-f", flags, "-s", this.#name, ...(cwd ? ["-c", tmuxLiteral(cwd)] : []), "--", "cat", "-"],
-			set("destroy-unattached", "on"),
+	/** What tmux runs on Home's PTY: the view is made, if the window is still the one Home listed, and the client attaches to it at once. */
+	#making(): string[] {
+		const { window, pane } = this.#target;
+		const view = this.#session;
+		const set = (option: string, value: string) => ["set-option", "-t", view, option, value];
+		const setFrom = (option: string, format: string) => ["set-option", "-F", "-t", view, option, format];
+		// The sessions of the user's that hold the window, before the view does.
+		const origins = `#{S:#{?#{${VIEW_MARK}},,#{?#{W:#{?#{==:#{window_id},${window}},1,}},#{session_id} ,}}}`;
+		const making = commandText(
+			// Its client's active pane is its own: what it shows of the window, the user's other terminals do not.
+			["new-session", "-f", "active-pane", "-s", this.name, "--", "cat", "-"],
+			setFrom(ORIGIN, origins),
 			set(VIEW_MARK, "1"),
+			set("detach-on-destroy", "on"),
 			// In place of the window new-session had to make.
-			["link-window", "-k", "-s", window, "-t", `${session}{start}`],
-			// For the client making the view, whose active pane is its own.
-			["select-pane", "-t", shown],
-			...first,
-			["source-file", keys],
-			["set-option", "-F", "-t", session, "@omoi-status", "#{?#{==:#{status},off},,#{status-format}}"],
+			["link-window", "-k", "-s", window, "-t", `${view}{start}`],
+			// A window the user makes in the view starts in the folder of this one.
+			["attach-session", "-t", `=${this.name}`, "-c", "#{pane_current_path}"],
+			setFrom(ZOOMED, "#{?window_zoomed_flag,#{pane_id},}"),
+			...(pane ? [["select-pane", "-t", `${view}${window}.${pane}`]] : []),
+			setFrom("@omoi-status", "#{?#{==:#{status},off},,#{status-format}}"),
 			set("status", "on"),
 			set("status-position", "top"),
 			set("status-format[0]", headerFormat(window)),
-			...headerCommands(session, this.#header),
-			set("key-table", this.#name),
-			// A window the user makes in the view goes to the user's session.
-			...(origin
-				? [["set-hook", "-t", session, "window-linked", `if-shell -F ${made} { run-shell -C ${quote(linkMade)} }`]]
-				: []),
-			// The view ends with the window it opened, which tmux removes from it.
-			["set-hook", "-t", session, "window-unlinked", `if-shell -F ${ended} { ${end} }`],
-			...last,
+			...headerCommands(view, this.#header),
 		);
+		return [
+			"if-shell",
+			"-F",
+			"-t",
+			tmuxTarget(this.#target),
+			sameFormat(this.#target),
+			making,
+			`display-message -p ${REFUSED}`,
+		];
 	}
 
-	/** Attaches in this terminal until the user is back. */
-	async #attach(commands: readonly string[]): Promise<void> {
-		const binary = $which("tmux");
-		if (!binary) throw new Error(MISSING);
-		// -u: an SSH connection often names no locale, and Home itself draws Unicode as well.
-		const child = Bun.spawn([binary, "-u", ...this.#target.server.flags, ...commands], {
-			stdin: "inherit",
-			// tmux draws on the terminal of its stdin; what it says as it leaves stays off the screen.
-			stdout: "pipe",
-			stderr: "pipe",
-			env: { ...Bun.env, TMUX: undefined, TMUX_PANE: undefined },
-		});
-		const [, stderr] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
-		// tmux reports on stderr only what failed before it attached.
-		if (stderr.trim()) throw new Error(stderr.trim());
+	/** The name tmux has for Home's client, and the pane the view had to unzoom. */
+	async #leaving(pid: number): Promise<{ client?: string; zoomed: string }> {
+		const own = (format: string) => `#{?#{==:#{session_name},${this.name}},${format},}`;
+		const shown = await tmux(
+			this.server,
+			commandLine(
+				["list-clients", "-F", ["#{client_pid}", "#{client_name}"].join(FIELD)],
+				["display-message", "-p", "-t", this.#session, own(`#{${ZOOMED}}`)],
+			),
+		).catch(() => "");
+		const lines = shown.trimEnd().split("\n");
+		const zoomed = lines.at(-1) ?? "";
+		const client = lines.map(line => line.split(FIELD)).find(([owner]) => Number(owner) === pid)?.[1];
+		return { client, zoomed: zoomed.includes(FIELD) ? "" : zoomed };
 	}
 
-	/** A control client makes the view and tells when the user's client leaves it. */
-	async #switch(commands: readonly string[], client: string): Promise<void> {
-		const binary = $which("tmux");
-		if (!binary) throw new Error(MISSING);
-		const server = this.#target.server;
-		const child = Bun.spawn([binary, "-u", ...server.flags, "-C", ...commands], {
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		try {
-			await untilLeft(child.stdout, client, this.#name);
-			// The user is elsewhere now, by their own choice: the end of the window must not take them back. The view
-			// goes at once, which ends nothing of the user's.
-			const unhooked = commandLine(
-				["set-hook", "-u", "-t", this.#session, "window-unlinked"],
-				["kill-session", "-t", `=${this.#name}`],
-			);
-			await tmux(server, unhooked).catch(error => logger.debug("Could not end a view", { error: String(error) }));
-		} finally {
-			// The control client goes, and with it the last client of the view.
-			child.stdin.end();
-			await child.exited;
-		}
+	/** Whether Home's client still shows the view. */
+	async #shows(pid: number): Promise<boolean> {
+		const clients = await tmux(this.server, ["list-clients", "-F", ["#{client_pid}", "#{session_name}"].join(FIELD)]);
+		return clients.split("\n").some(line => line === `${pid}${FIELD}${this.name}`);
 	}
 }
 
-/** Whether a line from a control client says that `client` left `view`, or that the view ended. */
-function left(line: string, client: string, view: string): boolean {
-	const [kind, ...words] = line.split(" ");
-	switch (kind) {
-		case "%exit":
-			return true;
-		case "%client-detached":
-			return words[0] === client;
-		case "%client-session-changed":
-			return words[0] === client && words.slice(2).join(" ") !== view;
-		case "%session-changed":
-			// The view has ended, and tmux has put the control client in another session.
-			return words.slice(1).join(" ") !== view;
-	}
-	return false;
-}
-
-/** Reads a control client until `client` leaves `view`, or the view or the server ends. */
-async function untilLeft(stdout: ReadableStream<Uint8Array>, client: string, view: string): Promise<void> {
-	// Released, not cancelled: a subprocess whose output was cancelled never tells that it exited.
-	const reader = stdout.getReader();
-	const decoder = new TextDecoder();
-	let block: string[] = [];
-	let buffered = "";
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) return;
-			buffered += decoder.decode(value, { stream: true });
-			const lines = buffered.split("\n");
-			buffered = lines.pop()!;
-			for (const line of lines) {
-				if (line.startsWith("%begin")) block = [];
-				else if (line.startsWith("%error")) throw new Error(block.join("\n") || "tmux could not open the window");
-				else if (!line.startsWith("%")) block.push(line);
-				else if (left(line, client, view)) return;
-			}
-		}
-	} finally {
-		reader.releaseLock();
+/** Until tmux-continuum is done restoring: the panes of the server stay as they are for {@link STILL_MS}. */
+async function restored(server: Server): Promise<void> {
+	const until = Date.now() + RESTORE_CAP_MS;
+	let panes = "";
+	let since = Date.now();
+	while (Date.now() < until && Date.now() - since < STILL_MS) {
+		await Bun.sleep(250);
+		const now = await tmux(server, ["list-panes", "-a", "-F", "#{pane_id}"]);
+		if (now === panes) continue;
+		panes = now;
+		since = Date.now();
 	}
 }
 
 class TmuxWorkspace implements Workspace {
 	readonly #servers: readonly Server[];
+	/** The views this Home has open: while one is, each listing links what the user made in it into its session. */
+	readonly #views = new Set<View>();
 
 	constructor(servers: readonly string[]) {
 		const own = ownServer();
@@ -686,6 +593,10 @@ class TmuxWorkspace implements Workspace {
 			return "";
 		});
 		const panes = listed.split(ROW).filter(Boolean).map(paneOf);
+		const links = panes.map(pane => ({ window: pane.window, session: pane.session, view: pane.view !== "" }));
+		for (const view of this.#views)
+			if (view.server.socket === server.socket && orphansOf(links, view.name).length > 0)
+				await preserve(server, view.name);
 		// Not the window Home runs in: opened, it would show Home inside Home.
 		const own = ownServer()?.socket === server.socket ? Bun.env.TMUX_PANE : undefined;
 		const homes = new Set(panes.filter(pane => pane.id === own).map(pane => pane.window));
@@ -697,12 +608,43 @@ class TmuxWorkspace implements Workspace {
 
 	async picture(id: string): Promise<string[]> {
 		const target = targetOf(id);
-		// -N keeps the colored spaces at the end of a row, such as of a full-width bar.
-		return rowsOf(await tmux(target.server, ["capture-pane", "-p", "-e", "-N", "-t", tmuxTarget(target)]));
+		const capture = `capture-pane -p -e -N -t ${tmuxTarget(target)}`;
+		const captured = await tmux(target.server, [
+			"if-shell",
+			"-F",
+			"-t",
+			tmuxTarget(target),
+			sameFormat(target),
+			capture,
+		]);
+		if (!captured) throw new Error(CHANGED);
+		return rowsOf(captured);
 	}
 
 	open(id: string, header: WindowHeader): OpenWindow {
-		return new View(targetOf(id), header);
+		const view = new View(targetOf(id), header);
+		this.#views.add(view);
+		view.closed.finally(() => this.#views.delete(view)).catch(() => undefined);
+		return view;
+	}
+
+	/** Keeps what views left behind by a Home that ended without coming back, and ends those views. */
+	async tidy(): Promise<void> {
+		if (!$which("tmux")) return;
+		for (const server of this.#servers) {
+			if (!fs.existsSync(server.socket)) continue;
+			const listed = await tmux(server, [
+				"list-sessions",
+				"-F",
+				["#{session_name}", `#{${VIEW_MARK}}`, "#{session_attached}"].join(FIELD),
+			]).catch(() => "");
+			const idle = listed
+				.split("\n")
+				.map(line => line.split(FIELD))
+				.filter(([, view, attached]) => view && attached === "0")
+				.map(([name]) => name!);
+			for (const view of idle) if (await preserve(server, view)) await endView(server, view, "");
+		}
 	}
 
 	async start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }> {
@@ -710,27 +652,42 @@ class TmuxWorkspace implements Workspace {
 		if (!path.isAbsolute(cwd) || !(await fs.promises.stat(cwd).catch(() => undefined))?.isDirectory())
 			throw new Error(`${cwd} is not a folder on this PC`);
 		const server = this.#servers[0]!;
-		const argv = command?.length ? ["--", ...loginShell(command)] : [];
-		const format = "#{pid} #{window_id} #{pane_pid}";
-		const options = ["-d", "-c", tmuxLiteral(cwd), "-P", "-F", format, ...argv].map(quote).join(" ");
 		const scope = inService() ? $which("systemd-run") : null;
-		const exists = `#{S:#{?#{==:#{session_name},${START_SESSION}},1,}}`;
-		const started = await tmux(
-			server,
-			commandLine(
-				// Starts the server, with the user's configuration, when it does not run; tmux runs the rest as one.
-				["start-server"],
-				[
-					"if-shell",
-					"-F",
-					exists,
-					`new-window -t ${quote(`=${START_SESSION}:`)} ${options}`,
-					`new-session -s ${START_SESSION} ${START_SIZE} ${options}`,
-				],
-			),
-			// Outside the service's control group, or stopping the service would end the server it started.
-			scope ? [scope, "--user", "--scope", "--quiet", "--collect", "--"] : [],
+		// Outside the service's control group, or stopping the service would end the server it started.
+		const wrap = scope ? [scope, "--user", "--scope", "--quiet", "--collect", "--"] : [];
+		const running = await tmux(server, ["display-message", "-p", "#{pid}"]).then(
+			() => true,
+			() => false,
 		);
+		// A server that starts now loads the user's configuration; tmux-continuum restores a second later, and would
+		// take a window of the same session name and index for its own.
+		const placeholder = `${START_SESSION}-start-${crypto.randomUUID().slice(0, 8)}`;
+		if (!running) {
+			const make = ["new-session", "-d", "-s", placeholder, "--", "cat", "-"];
+			const restores = await tmux(server, commandLine(make, ["show-options", "-gqv", "@continuum-restore"]), wrap);
+			if (restores.trim() === "on") await restored(server);
+		}
+		try {
+			return await this.#startWindow(server, cwd, command);
+		} finally {
+			if (!running)
+				await tmux(server, ["kill-session", "-t", `=${placeholder}`]).catch(error =>
+					logger.debug("Could not remove the session that started tmux", { error: String(error) }),
+				);
+		}
+	}
+
+	async #startWindow(server: Server, cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }> {
+		const argv = command?.length ? ["--", ...loginShell(command)] : [];
+		const options = ["-d", "-c", tmuxLiteral(cwd), "-P", "-F", "#{pid} #{window_id} #{pane_pid}", ...argv];
+		const exists = `#{S:#{?#{==:#{session_name},${START_SESSION}},1,}}`;
+		const started = await tmux(server, [
+			"if-shell",
+			"-F",
+			exists,
+			commandText(["new-window", "-t", `=${START_SESSION}:`, ...options]),
+			commandText(["new-session", "-s", START_SESSION, ...START_SIZE.split(" "), ...options]),
+		]);
 		const [pid = "", window = "", panePid] = started.trim().split(" ");
 		if (!window.startsWith("@") || !(Number(panePid) > 0)) throw new Error("tmux did not start the terminal");
 		return { id: `${server.name}.${pid}${window}`, pid: Number(panePid) };
@@ -754,7 +711,7 @@ class TmuxWorkspace implements Workspace {
 				throw new Error(`${pane} is no pane of ${id}`);
 			return of.pane;
 		});
-		await onlyIfSame(target, `kill-window -t ${target.window}`, own);
+		await onlyIfSame({ ...target, pane: undefined }, `kill-window -t ${target.window}`, own);
 	}
 }
 

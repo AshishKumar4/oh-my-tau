@@ -61,6 +61,11 @@ export interface Workspace {
 	rename(id: string, name: string): Promise<void>;
 	/** End everything in a window; refuses one that is not the window Home listed, or holds other panes than `panes`. */
 	close(id: string, panes?: readonly string[]): Promise<void>;
+	/**
+	 * Once, as Home starts: the windows a Home that ended without coming back left in its views go to the user's
+	 * sessions, and those views end.
+	 */
+	tidy(): Promise<void>;
 }
 
 /** Comes back from an open window. Neither tmux nor omp uses it by default. */
