@@ -354,6 +354,82 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		}
 	}, 20_000);
 
+	it("makes one connection to a session at a time, and leaves none behind", async () => {
+		const pid = 2 ** 22 + 4322;
+		const connections = new Set<Socket>();
+		const fake = net.createServer(socket => {
+			connections.add(socket);
+			socket.on("close", () => connections.delete(socket));
+		});
+		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
+		try {
+			const open = new OpenSession(
+				pid,
+				() => undefined,
+				() => true,
+				() => {},
+			);
+			// The room tells of the socket while the first attempt is on its way.
+			open.socketUp();
+			open.socketUp();
+			await Bun.sleep(200);
+			expect(connections.size).toBe(1);
+			open.close();
+			await Bun.sleep(200);
+			expect(connections.size).toBe(0);
+		} finally {
+			fake.close();
+		}
+	}, 20_000);
+
+	it("never shows one conversation's transcript with another's status, wherever the room changes", async () => {
+		let count = 0;
+		const line = (parentId: string | null, role: string, text: string) =>
+			JSON.stringify({
+				type: "message",
+				id: `old${count++}`,
+				parentId,
+				timestamp: "2026-12-28T00:00:00.000Z",
+				message: { role, content: role === "user" ? text : [{ type: "text", text }] },
+			});
+		const old = home.join("old.jsonl");
+		await Bun.write(old, `${line(null, "user", "Old question")}\n${line("old0", "assistant", "Old answer")}\n`);
+		// No session serves a socket for this pid: what it shows comes from the room and the transcript.
+		const pid = 2 ** 22 + 4323;
+		const before: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: old,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		const after: MeshPeer = { ...before, sessionFile: null, sessionId: "conversation-b" };
+		// The room changes at the room's first reading, its second, and so on: somewhere amid the transcript's.
+		for (let changesAt = 1; changesAt <= 6; changesAt++) {
+			let readings = 0;
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				pid,
+				() => (++readings < changesAt ? before : after),
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			open.receive({ type: "follow", id: "follow" });
+			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
+				data: { entries: Frame[]; status: { sessionId?: string } };
+			};
+			const told = JSON.stringify(data.entries).includes("Old answer");
+			expect({ changesAt, conversation: data.status.sessionId, told }).toEqual({
+				changesAt,
+				conversation: told ? "conversation-a" : data.status.sessionId,
+				told,
+			});
+			if (told) expect(data.status.sessionId).toBe("conversation-a");
+			open.close();
+		}
+	}, 20_000);
+
 	it("leaves no connection behind when closed while connecting", async () => {
 		const pid = 2 ** 22 + 4321;
 		const connections = new Set<Socket>();

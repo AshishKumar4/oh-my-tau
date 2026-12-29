@@ -421,6 +421,21 @@ type Input =
 	| { readonly kind: "mouse"; readonly event: MouseEvent; readonly x: number; readonly y: number }
 	| Command;
 
+/** What an input takes while it waits, in bytes. */
+function bytesOf(input: Input): number {
+	switch (input.kind) {
+		case "text":
+		case "paste":
+			return Buffer.byteLength(input.text);
+		case "key":
+			return input.name.length;
+		case "command":
+			return input.words.reduce((bytes, word) => bytes + Buffer.byteLength(word) + 1, 0);
+		case "mouse":
+			return 16;
+	}
+}
+
 /** A command bound to a key, as its words, and the one who waits to hear whether it ran. */
 interface Command {
 	readonly kind: "command";
@@ -525,10 +540,12 @@ export function inputFolder(): string {
 
 /** Names the tmux buffer that passes on input `name`, which begins with the pid of the process that loads it. */
 const BUFFER = "omoi-";
+/** The whole name of such a buffer: `omoi-<pid>-<8 hex digits of the pane>-<count>`, and no other's. */
+const BUFFER_NAME = /^omoi-(\d+)-[0-9a-f]{8}-\d+$/;
 
 /** The pid of the process that loaded the tmux buffer `name` to pass on input; none for a buffer of anyone else's. */
 export function bufferOwner(name: string): number | undefined {
-	const pid = name.startsWith(BUFFER) ? /^\d+(?=-)/.exec(name.slice(BUFFER.length))?.[0] : undefined;
+	const pid = BUFFER_NAME.exec(name)?.[1];
 	return pid === undefined ? undefined : Number(pid);
 }
 
@@ -663,6 +680,8 @@ class WindowSize {
 	#room: { columns: number; rows: number };
 	/** What this sizer wrote last into the window's mark. */
 	#mark: string | undefined;
+	/** A sizing went to tmux and its answer did not come whole: the marks may be this sizer's all the same. */
+	#unsure = false;
 	#work: Promise<void> = Promise.resolve();
 
 	constructor(control: TmuxControl, window: string, target: Target, holding: Signal<boolean>) {
@@ -696,10 +715,27 @@ class WindowSize {
 	/** Gives the window its size back, if this sizer set it and nobody changed it since. */
 	async release(): Promise<void> {
 		await this.#work;
-		if (!this.#mark) return;
-		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, this.#mark, this.owner)).catch(error =>
+		const mark = this.#mark ?? (this.#unsure ? await this.#markOfOwn() : undefined);
+		if (!mark) return;
+		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, mark, this.owner)).catch(error =>
 			logger.debug("Could not give a tmux window its size back", { error: String(error) }),
 		);
+	}
+
+	/**
+	 * The mark on the window while it names this sizer: what a sizing whose answer was lost left, read by a client of
+	 * its own, since the one of the pane may be gone. The sizer's name is this process's and this sizer's alone.
+	 */
+	async #markOfOwn(): Promise<string | undefined> {
+		const format = `#{pid}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_BY}}`;
+		const shown = await tmux(this.#target.server, ["display-message", "-p", "-t", this.#window, format]).catch(
+			error => {
+				logger.debug("Could not read the marks of a tmux window", { error: String(error) });
+				return "";
+			},
+		);
+		const [pid, sizer, mark] = shown.trimEnd().split(FIELD);
+		return pid === this.#target.pid && sizer === this.owner && mark ? mark : undefined;
 	}
 
 	#then(work: () => Promise<void>): Promise<void> {
@@ -748,10 +784,20 @@ class WindowSize {
 			["resize-window", "-t", window, "-x", String(columns), "-y", String(rows)],
 			["display-message", "-p", "-t", window, `#{${SIZED_BY}}`],
 		]);
-		const replies = await this.#control.send(line.line, line.expecting);
-		if (!line.ran(replies)) return false;
-		this.#mark = replies.at(-1)!.lines[0];
-		return true;
+		let replies: readonly Reply[];
+		try {
+			replies = await this.#control.send(line.line, line.expecting);
+		} catch (error) {
+			this.#unsure = true;
+			throw error;
+		}
+		if (line.ran(replies)) {
+			this.#mark = replies.at(-1)!.lines[0];
+			return true;
+		}
+		// Refused by its guard, nothing changed; failed past it, the marks may be this sizer's.
+		if (!line.refused(replies)) this.#unsure = true;
+		return false;
 	}
 }
 
@@ -784,6 +830,8 @@ export class TmuxPane implements OpenPane {
 	/** Until the user goes back, what they do for the pane is taken; what was taken before still reaches it. */
 	#taking = true;
 	readonly #queue: Input[] = [];
+	/** Bytes of {@link #queue}. */
+	#waiting = 0;
 	#queued = false;
 	#sending = false;
 	/** Names this pane's files of input and tmux buffers apart from those of any other, and how many it named. */
@@ -893,12 +941,9 @@ export class TmuxPane implements OpenPane {
 		return this.#size.take(this.#room).catch(() => undefined);
 	}
 
-	/** Characters typed and pasted that wait to go to the pane. */
+	/** Bytes of what was taken and waits to go to the pane: text as UTF-8, a key by its name, a command as written. */
 	get waiting(): number {
-		let waiting = 0;
-		for (const input of this.#queue)
-			if (input.kind === "text" || input.kind === "paste") waiting += input.text.length;
-		return waiting;
+		return this.#waiting;
 	}
 
 	resize(columns: number, rows: number): void {
@@ -1176,6 +1221,7 @@ export class TmuxPane implements OpenPane {
 	#take(input: Input): void {
 		if (!this.#taking) return;
 		this.#queue.push(input);
+		this.#waiting += bytesOf(input);
 		if (this.#queued) return;
 		this.#queued = true;
 		queueMicrotask(() => {
@@ -1201,6 +1247,7 @@ export class TmuxPane implements OpenPane {
 		const head = this.#queue[0];
 		if (head?.kind === "command") {
 			this.#queue.shift();
+			this.#waiting -= bytesOf(head);
 			this.#sending = true;
 			// A command tmux refuses is no reason to leave; the pane's end is found as it is for typing.
 			runOn(control, ids, head)
@@ -1213,6 +1260,7 @@ export class TmuxPane implements OpenPane {
 		}
 		const until = this.#queue.findIndex(input => input.kind === "command");
 		const batch = this.#queue.splice(0, until < 0 ? this.#queue.length : until);
+		for (const input of batch) this.#waiting -= bytesOf(input);
 		const pieces = piecesOf(
 			batch.filter((input): input is Exclude<Input, Command> => input.kind !== "command"),
 			terminal,
@@ -1238,6 +1286,7 @@ export class TmuxPane implements OpenPane {
 	/** Nothing more is taken, and nothing that waits goes out: without what came before it, it would mean something else. */
 	#drop(): void {
 		this.#taking = false;
+		this.#waiting = 0;
 		for (const input of this.#queue.splice(0)) if (input.kind === "command") input.ran.resolve(undefined);
 	}
 }

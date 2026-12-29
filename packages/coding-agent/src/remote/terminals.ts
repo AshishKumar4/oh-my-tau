@@ -110,9 +110,7 @@ export class Terminals {
 				return this.#done();
 			}
 			case "bindings": {
-				const { prefix, prefix2, repeatTime, keys } = await readBindings(
-					this.#workspace.target(text("terminal")).server,
-				);
+				const { prefix, prefix2, repeatTime, keys } = await readBindings(this.#workspace.target(text("terminal")));
 				return {
 					prefix,
 					...(prefix2 ? { prefix2 } : {}),

@@ -335,6 +335,23 @@ describe("a screen over the wire is what tmux shows", () => {
 		for (const [number, runs] of rows) expect(runs).toEqual(told.get(number)!);
 	});
 
+	it("starts its styles anew on a blank screen, so a row cleared then is blank for the client too", () => {
+		const terminal = new Terminal({ cols: 80, rows: 10, scrollback: 100, emulate: "tmux" });
+		const encoder = new ScreenEncoder();
+		const client = new ScreenClient(new Silent(), "cleared");
+		terminal.write("\x1b[6;1Ha row that goes\x1b[H");
+		// 80 new colors a frame: the styles start anew in the first frame that begins past the bound.
+		const anew = Math.ceil(STYLES_AT_MOST / 80);
+		for (let frame = 0; frame <= anew; frame++) {
+			const row = Array.from({ length: 80 }, (_, x) => `\x1b[38;2;${frame};${x};7mx`).join("");
+			if (frame === anew) terminal.write("\x1b[6;1H\x1b[2K");
+			terminal.write(`\x1b[H${row}\x1b[0m`);
+			client.apply(encoder.step(terminal, undefined));
+		}
+		expect(client.text()[5]).toBe("");
+		expect(client.text()[0]).toBe("x".repeat(80));
+	});
+
 	it("starts its styles anew past their bound, and a client still has every color right", () => {
 		const terminal = new Terminal({ cols: 80, rows: 10, scrollback: 100, emulate: "tmux" });
 		const encoder = new ScreenEncoder();

@@ -28,17 +28,23 @@ import { paneNamed } from "./terminals";
 const STEP_MS = 1000 / 60;
 /** Steps that may always be on the way to the client at once. */
 const ON_THE_WAY = 2;
-/** For how long the shortest round trip measured stands for the network: a phone moves from one to another. */
+/** The round trips the acks measured in this long stand for the network: a phone moves from one to another. */
 const ROUND_TRIP_MS = 10_000;
 /**
  * No ack for this long, with steps on the way: the client is gone without a word, as a phone whose app iOS suspended.
  * By then TCP itself has sent again four times (after 1, 2, 4 and 8 s).
  */
 export const STALL_MS = 15_000;
-/** What was typed and waits for the pane: a paste of this much goes through, and more ends the view. */
-const WAITING_INPUT = 16 * 1024 * 1024;
+/**
+ * Bytes of input that may wait to reach the panes of one client's views. A paste of this much reaches its pane over
+ * every transport: the paired one carries frames of 16 MiB of JSON, and text this long fits in one even where each of
+ * its bytes takes two in JSON, as line ends and quotes do.
+ */
+export const WAITING_INPUT = 8 * 1024 * 1024;
 /** tmux's own bound of a window's side (`WINDOW_MAXIMUM`, tmux.h): `resize-window` refuses more. */
 const WINDOW_MAXIMUM = 10_000;
+/** The fewest columns: the screen kept of a pane has two at least. */
+const COLUMNS_FEWEST = 2;
 
 /** The client's name of a view. */
 export type ViewName = string | number;
@@ -68,22 +74,100 @@ function isCount(value: unknown): value is number {
 	return Number.isInteger(value) && Number(value) > 0;
 }
 
-/** A side of a room, as tmux can give a window. */
-function isSide(value: unknown): value is number {
-	return isCount(value) && value <= WINDOW_MAXIMUM;
+/** The room `columns` x `rows`, when tmux can give a window that size and a screen of it can be kept. */
+function roomOf(columns: unknown, rows: unknown): { columns: number; rows: number } | undefined {
+	if (!isCount(columns) || !isCount(rows)) return undefined;
+	if (columns < COLUMNS_FEWEST || columns > WINDOW_MAXIMUM || rows > WINDOW_MAXIMUM) return undefined;
+	return { columns, rows };
 }
 
-const ROOM = `Give the room as columns and rows, each 1 to ${WINDOW_MAXIMUM}`;
+const ROOM = `Give the room as ${COLUMNS_FEWEST} to ${WINDOW_MAXIMUM} columns and 1 to ${WINDOW_MAXIMUM} rows`;
+const TOO_MUCH = `More was typed than waits at once: ${WAITING_INPUT} bytes`;
 
 /** How a view reaches its client. */
 export interface ViewLink {
 	send(frame: object): void;
 	/** Whether the client's transport takes more now; once it does again, {@link PaneView.drained} is called. */
 	readonly flowing: boolean;
+	/** Bytes of input that wait to reach the panes of all the client's views. */
+	readonly waiting: number;
+}
+
+/** What an input item takes while it waits, in bytes: its text, or the few of a key or a click. */
+function bytesOf(input: Record<string, unknown>): number {
+	const text = typeof input.t === "string" ? input.t : typeof input.p === "string" ? input.p : undefined;
+	if (text !== undefined) return Buffer.byteLength(text);
+	return typeof input.k === "string" ? input.k.length : 16;
 }
 
 function isCell(value: unknown): value is number {
 	return Number.isInteger(value) && Number(value) >= 0;
+}
+
+/**
+ * The steps of a view on their way, and when the next may go, from the acks alone: two always; more while the oldest
+ * on the way left less than a round trip ago, and a quarter more; the round trip is the shortest of the last
+ * {@link ROUND_TRIP_MS}. Times are `performance.now()`.
+ */
+export class StepWindow {
+	/** Steps on the way, oldest first: their numbers, and when they left. */
+	readonly #unacked: { n: number; at: number }[] = [];
+	/** A rolling minimum: each round trip is shorter than those after it, so the first is the shortest of all. */
+	readonly #roundTrips: { ms: number; at: number }[] = [];
+	/** When the client acknowledged a step last, or the window began. */
+	#ackedAt: number;
+
+	constructor(now: number) {
+		this.#ackedAt = now;
+	}
+
+	/** Step `n` left at `now`. */
+	sent(n: number, now: number): void {
+		this.#unacked.push({ n, at: now });
+	}
+
+	/** The client has every step up to `n`, at `now`. */
+	ack(n: number, now: number): void {
+		let acked = false;
+		while (this.#unacked.length > 0 && this.#unacked[0]!.n <= n) {
+			const step = this.#unacked.shift()!;
+			acked = true;
+			// The client acknowledges each step on its arrival: the last one acknowledged measures the round trip.
+			if (step.n === n) this.#measured(now - step.at, now);
+		}
+		if (acked) this.#ackedAt = now;
+	}
+
+	/** Whether one more step may go at `now`: the network takes it without a queue, as far as the acks tell. */
+	mayGo(now: number): boolean {
+		const oldest = this.#unacked[0];
+		if (!oldest || this.#unacked.length < ON_THE_WAY) return true;
+		const roundTrip = this.roundTrip(now);
+		return roundTrip !== undefined && now - oldest.at < roundTrip + Math.max(STEP_MS, roundTrip / 4);
+	}
+
+	/** The shortest round trip of the last {@link ROUND_TRIP_MS}; none when none came in that time. */
+	roundTrip(now: number): number | undefined {
+		const trips = this.#roundTrips;
+		while (trips.length > 0 && now - trips[0]!.at > ROUND_TRIP_MS) trips.shift();
+		return trips[0]?.ms;
+	}
+
+	/**
+	 * When the client is gone unless an ack comes: {@link STALL_MS} after its last ack, or after the oldest step on
+	 * the way when that left later; none while nothing is on the way.
+	 */
+	stallAt(): number | undefined {
+		const oldest = this.#unacked[0];
+		return oldest && Math.max(this.#ackedAt, oldest.at) + STALL_MS;
+	}
+
+	/** One more round trip: those it is shorter than will never be the shortest again. */
+	#measured(ms: number, now: number): void {
+		const trips = this.#roundTrips;
+		while (trips.length > 0 && trips.at(-1)!.ms >= ms) trips.pop();
+		trips.push({ ms, at: now });
+	}
 }
 
 export class PaneView {
@@ -97,10 +181,7 @@ export class PaneView {
 	/** Settles once the pane closed and gave back what it changed. */
 	readonly closed: Promise<void>;
 	#n = 0;
-	/** Steps on the way, oldest first: their numbers, and when they left. */
-	readonly #unacked: { n: number; at: number }[] = [];
-	/** The shortest round trip the acks measured lately, and when. */
-	#roundTrip: { ms: number; at: number } | undefined;
+	readonly #window = new StepWindow(performance.now());
 	#stall: NodeJS.Timeout | undefined;
 	/** The screen changed since the last step. */
 	#changed = true;
@@ -165,12 +246,12 @@ export class PaneView {
 		link: ViewLink,
 		gone: () => void,
 	): PaneView | string {
-		const { columns, rows } = request;
 		const pane = paneNamed(request.pane);
 		if (!pane) return "Name the pane and its pid";
-		if (!isSide(columns) || !isSide(rows)) return ROOM;
+		const room = roomOf(request.columns, request.rows);
+		if (!room) return ROOM;
 		try {
-			return new PaneView(workspace, v, pane, { columns, rows }, request.sizes === true, link, gone);
+			return new PaneView(workspace, v, pane, room, request.sizes === true, link, gone);
 		} catch (error) {
 			return toError(error).message;
 		}
@@ -182,9 +263,9 @@ export class PaneView {
 		if (typeof frame.ack === "number") this.#ack(frame.ack);
 		if (Array.isArray(frame.input)) for (const input of frame.input) if (isRecord(input)) this.#input(input);
 		if (Array.isArray(frame.size)) {
-			const [columns, rows] = frame.size;
-			if (!isSide(columns) || !isSide(rows)) return this.#stop(ROOM);
-			pane.resize(columns, rows);
+			const room = roomOf(frame.size[0], frame.size[1]);
+			if (!room) return this.#stop(ROOM);
+			pane.resize(room.columns, room.rows);
 		}
 		if (frame.sizes === true) void pane.takeRoom().then(() => this.#heardSizing());
 		if (frame.close === true) this.close();
@@ -207,7 +288,21 @@ export class PaneView {
 	 * pane is not the one opened any more.
 	 */
 	run(command: string): ReturnType<TmuxPane["run"]> {
+		if (this.#link.waiting + Buffer.byteLength(command) > WAITING_INPUT) {
+			this.#stop(TOO_MUCH);
+			return Promise.resolve(undefined);
+		}
 		return this.#pane.run(command);
+	}
+
+	/** Whether it is open and runs what the client sends: not closing, not ended. */
+	get open(): boolean {
+		return !this.#closing && !this.#ended && this.#why === undefined;
+	}
+
+	/** Bytes of input that wait to reach the pane. */
+	get waiting(): number {
+		return this.#pane.waiting;
 	}
 
 	/** History lines `[from, to)` as the client numbers them. */
@@ -228,41 +323,22 @@ export class PaneView {
 	}
 
 	#ack(n: number): void {
-		const now = performance.now();
-		while (this.#unacked.length > 0 && this.#unacked[0]!.n <= n) {
-			const step = this.#unacked.shift()!;
-			// A round trip as the client acknowledges each step on its arrival; the last one acknowledged measures it.
-			if (step.n !== n) continue;
-			const ms = now - step.at;
-			const known = this.#roundTrip;
-			if (!known || ms <= known.ms || now - known.at > ROUND_TRIP_MS) this.#roundTrip = { ms, at: now };
-		}
+		this.#window.ack(n, performance.now());
 		this.#watchStall();
 		this.#next();
 	}
 
-	/** Whether one more step may go: the network takes it without a queue, as far as the acks tell. */
-	#mayGo(now: number): boolean {
-		if (!this.#link.flowing) return false;
-		const oldest = this.#unacked[0];
-		if (!oldest || this.#unacked.length < ON_THE_WAY) return true;
-		const roundTrip = this.#roundTrip?.ms;
-		return roundTrip !== undefined && now - oldest.at < roundTrip + Math.max(STEP_MS, roundTrip / 4);
-	}
-
-	/** The client is gone once the oldest step waits for its ack longer than {@link STALL_MS}. */
+	/** The client is gone once it acknowledged nothing for {@link STALL_MS} while steps are on the way. */
 	#watchStall(): void {
 		clearTimeout(this.#stall);
-		const oldest = this.#unacked[0];
-		if (!oldest || this.#ended) return;
-		this.#stall = setTimeout(() => this.#stop("stalled"), oldest.at + STALL_MS - performance.now());
+		const at = this.#window.stallAt();
+		if (at === undefined || this.#ended) return;
+		this.#stall = setTimeout(() => this.#stop("stalled"), at - performance.now());
 	}
 
 	#input(input: Record<string, unknown>): void {
 		const pane = this.#pane;
-		const text = typeof input.t === "string" ? input.t : typeof input.p === "string" ? input.p : "";
-		if (pane.waiting + text.length > WAITING_INPUT)
-			return this.#stop(`More was typed than the pane takes at once: ${WAITING_INPUT} characters`);
+		if (this.#link.waiting + bytesOf(input) > WAITING_INPUT) return this.#stop(TOO_MUCH);
 		if (typeof input.t === "string") pane.key({ id: "", kind: "press", text: input.t });
 		else if (typeof input.k === "string") pane.tmuxKey(input.k);
 		else if (typeof input.p === "string") pane.paste(input.p);
@@ -283,7 +359,7 @@ export class PaneView {
 	#next(): void {
 		if (!this.#changed || this.#timer || this.#ended) return;
 		const now = performance.now();
-		if (!this.#mayGo(now)) return;
+		if (!this.#link.flowing || !this.#window.mayGo(now)) return;
 		const wait = this.#sentAt + STEP_MS - now;
 		if (wait > 0) {
 			this.#timer = setTimeout(() => {
@@ -305,8 +381,8 @@ export class PaneView {
 		if (Object.keys(step).length === 0) return;
 		this.#sentAt = now;
 		const n = ++this.#n;
-		this.#unacked.push({ n, at: now });
-		if (this.#unacked.length === 1) this.#watchStall();
+		this.#window.sent(n, now);
+		this.#watchStall();
 		this.#link.send({ v: this.#v, n, ...step });
 	}
 

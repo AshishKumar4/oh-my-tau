@@ -175,6 +175,11 @@ describe("terminals over the wire", () => {
 		expect((await wire.ask("terminal", { do: "bindings" })).error).toBe("Name the terminal");
 		const theirs = (await wire.ask("terminal", { do: "bindings", terminal: old!.id })).data as { prefix: string };
 		expect(theirs.prefix).toBe("C-x");
+		// A terminal of that server as it ran before it started again names its keys no more.
+		const before = old!.id.replace(/\.(\d+)@/, (_, pid) => `.${Number(pid) + 1}@`);
+		expect((await wire.ask("terminal", { do: "bindings", terminal: before })).error).toBe(
+			"This window has closed or changed since Home showed it",
+		);
 		const { data } = await wire.ask("terminal", { do: "bindings", terminal: mine!.id });
 		const { prefix, prefix2, repeatTime, keys } = data as {
 			prefix: string;
