@@ -25,6 +25,8 @@ const NOTICE_MS = 5_000;
 const NEW_QUESTION_MS = 300;
 /** Until then the list fills up, and its first row is the selected one. */
 const FILL_MS = 3_000;
+/** What comes this soon after a key typed for a pane that has ended was typed for it as well. */
+const TYPING_MS = 500;
 
 export type Section = "asks" | "working" | "ready" | "terminals";
 export const SECTIONS: readonly Section[] = ["asks", "working", "ready", "terminals"];
@@ -183,6 +185,8 @@ export class HomeModel {
 	/** What `rename` and `end` were asked for. */
 	#subject: HomeRow | undefined;
 	#isAway = false;
+	/** When the user last typed for an open pane. */
+	#typedAt = -Infinity;
 	#isReading = false;
 	/** First list line on the screen (kept by the painter). */
 	top = 0;
@@ -566,9 +570,26 @@ export class HomeModel {
 		}
 	}
 
+	/** Leaves the open pane at the user's wish: what is typed from now on is for Home. */
+	#comeBack(): void {
+		this.#typedAt = -Infinity;
+		this.opened.peek()?.pane.close();
+	}
+
+	/** Whether the pane ended while the user was typing for it, and still is. */
+	#isStray(): boolean {
+		const now = performance.now();
+		if (now - this.#typedAt > TYPING_MS) return false;
+		this.#typedAt = now;
+		return true;
+	}
+
 	paste(text: string): boolean {
 		const opened = this.opened.peek();
-		if (opened) opened.pane.paste(text);
+		if (opened) {
+			this.#typedAt = performance.now();
+			opened.pane.paste(text);
+		} else if (this.#isStray()) return true;
 		else if (this.isTyping()) this.#type(this.input.peek() + stripControl(text).replace(/\s+/g, " "));
 		return true;
 	}
@@ -577,11 +598,15 @@ export class HomeModel {
 		const opened = this.opened.peek();
 		if (opened) {
 			// Every key but Home's own goes to the pane, C-b and ctrl+c too.
-			if (key.id === BACK_KEY) opened.pane.close();
-			else opened.pane.key(key);
+			if (key.id === BACK_KEY) this.#comeBack();
+			else {
+				this.#typedAt = performance.now();
+				opened.pane.key(key);
+			}
 			return true;
 		}
 		if (key.kind === "release") return false;
+		if (this.#isStray()) return true;
 		const { id, text } = key;
 		if (key.kind === "repeat" && !REPEATS.test(id) && !(this.isTyping() && text)) return true;
 		if (this.mode.peek() === "list") this.#pin();
@@ -640,7 +665,7 @@ export class HomeModel {
 			return true;
 		}
 		if (event.row > 0) opened.pane.mouse(event, event.row - 1, event.col);
-		else if (event.col < BACK_COLUMNS && event.button === "left" && event.action === "press") opened.pane.close();
+		else if (event.col < BACK_COLUMNS && event.button === "left" && event.action === "press") this.#comeBack();
 		return true;
 	}
 
@@ -650,7 +675,7 @@ export class HomeModel {
 	 */
 	click(act: string): void {
 		const [kind, ...rest] = act.split(":");
-		if (kind === "back") return this.opened.peek()?.pane.close();
+		if (kind === "back") return this.#comeBack();
 		const value = rest.join(":");
 		if (this.#isConfirming() && kind !== "key") this.cancel();
 		else if (kind === "open") void this.open();

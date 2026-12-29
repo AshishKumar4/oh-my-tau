@@ -142,7 +142,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	it(
-		"comes back when the program ends while the user types, and what is typed reaches no other pane",
+		"comes back when the program ends while the user types, and what is typed reaches no other pane and does nothing in Home",
 		async () => {
 			await using lab = new Lab();
 			await lab.tmux([
@@ -168,13 +168,20 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await home.open();
 			pty.type("end\r");
 			for (let at = 0; at < 20; at++) {
-				pty.type("zz");
+				// Each of these does something in Home: a new terminal, opening a row, searching.
+				pty.type("zt\r/");
 				await Bun.sleep(20);
 			}
 			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list after the pane ended");
 			const other = await lab.tmux(["capture-pane", "-p", "-t", "=work:"]);
 			expect(other).not.toContain("z");
+			await home.listing("other");
+			await Bun.sleep(1_000);
 			expect(await lab.sessions()).toEqual(["work"]);
+			expect(pty.rows()[0]).not.toContain("← omoi");
+			// Once the typing has stopped, keys are Home's again.
+			await home.open();
+			await home.back();
 		},
 		TEST_MS,
 	);
