@@ -52,7 +52,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			pty.type(press(start.x, start.y) + drag(start.x + 4, start.y) + drag(11, wide.y) + release(11, wide.y));
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual([`${long}\nwide 日本語`]);
-			expect(pty.sees("Copied 2 lines")).toBe(true);
+			await until(() => pty.sees("Copied 2 lines"), "what was copied told");
 			// It stays shown until a key.
 			expect(pty.marked(start.y - 1).length).toBeGreaterThan(0);
 			pty.type("x");
@@ -275,6 +275,54 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		screen.commit();
 		expect(copies).toEqual(["second"]);
 		expect(screen.isHolding).toBe(false);
+	});
+
+	it("keeps what is typed and pasted behind a press that waits for the new picture", () => {
+		const theme = loadThemeSync("dark");
+		let terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+		const got: string[] = [];
+		const pane: OpenPane = {
+			closed: Promise.withResolvers<void>().promise,
+			version: signal(0),
+			get terminal() {
+				return terminal;
+			},
+			key: event => void got.push(`key ${event.id}`),
+			paste: text => void got.push(`paste ${text}`),
+			mouse: event => void got.push(event.action),
+			resize: () => {},
+			close: () => void got.push("closed"),
+			isPrefix: () => false,
+			knowsPrefix: () => true,
+			takeRoom: () => {},
+			sizing: () => false,
+		};
+		const screen = new PaneScreen(pane, new Selections(() => {}));
+		const left = { button: "left", mods: [] } as const;
+		screen.view(40, 5, theme);
+		screen.commit();
+		terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+		terminal.write("two fields\x1b[?1000h\x1b[?1006h");
+		screen.view(40, 5, theme);
+		screen.mouse({ button: "none", mods: [], action: "move", row: 0, col: 1 }, 0, 1);
+		// Motion holds nothing: the next click may be the sidebar's.
+		expect(screen.isHolding).toBe(false);
+		screen.mouse({ ...left, action: "press", row: 0, col: 5 }, 0, 5);
+		screen.key({ id: "a", text: "a", kind: "press" });
+		screen.paste("text");
+		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
+		expect(got).toEqual([]);
+		screen.commit();
+		expect(got).toEqual(["move", "press", "key a", "paste text", "release"]);
+		// The user leaves before a frame of the next picture went out: all of it still reaches the pane, before it closes.
+		got.length = 0;
+		terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+		terminal.write("a command that runs\x1b[?1000h\x1b[?1006h");
+		screen.mouse({ ...left, action: "press", row: 0, col: 5 }, 0, 5);
+		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
+		screen.key({ id: "ctrl+c", kind: "press" });
+		screen.close();
+		expect(got).toEqual(["press", "release", "key ctrl+c", "closed"]);
 	});
 
 	it("copies the text the user saw, or nothing, when the program changes it just before the release", () => {

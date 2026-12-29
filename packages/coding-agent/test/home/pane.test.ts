@@ -161,7 +161,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
 			pty.type(`\r${BACK}`);
 			await until(async () => (await windowState(lab, "=work:")) === "66x25 marked manual", "Home's size");
-			expect(home.inSidebar()).toBe(true);
+			await until(() => home.inSidebar(), "the sidebar with the focus");
 			await home.open();
 			pty.type("before\r");
 			await until(() => showing(lab, "=work:", "before"), "the typing before");

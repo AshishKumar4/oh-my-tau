@@ -219,11 +219,23 @@ function footLines(model: HomeModel, theme: Theme, palette: Palette, width: numb
 	if (mode === "find") return [`${palette.fg(palette.accent)}/ ${palette.fg(palette.ink)}${model.input()}`];
 	if (mode === "rename")
 		return [`${quiet}Name ${palette.fg(palette.accent)}❯ ${palette.fg(palette.ink)}${model.input()}`];
-	if (mode === "end" && row)
+	if (mode === "end" && row) {
+		// All of it shows, or `y` does nothing: names can differ in their last letters only.
+		const panes = row.window?.panes.length ?? 1;
+		const what = row.session
+			? "It saves first, to resume."
+			: panes > 1
+				? `Its ${panes} panes end.`
+				: "What runs in it ends.";
+		const keys = `${palette.fg(palette.accent)}y ${quiet}yes ${palette.fg(palette.accent)}${keyLabel(theme, "escape")} ${quiet}no`;
+		const name = wrap(`${row.session ? "End" : "Close"} ${row.name}?`, width);
+		const told = wrap(what, width).map(text => `${quiet}${text}`);
+		const isBeside = told.length === 1 && visibleWidth(what) + 1 + visibleWidth(keys) <= width;
 		return [
-			`${palette.fg(palette.ink)}\x1b[1m${row.session ? "End" : "Close"} ${row.name}?\x1b[22m`,
-			`${quiet}${row.session ? "It saves first, to resume." : "What runs in it ends."} ${palette.fg(palette.accent)}y ${quiet}yes ${palette.fg(palette.accent)}${keyLabel(theme, "escape")} ${quiet}no`,
+			...name.map(text => `${palette.fg(palette.ink)}\x1b[1m${text}\x1b[22m`),
+			...(isBeside ? [`${told[0]} ${keys}`] : [...told, keys]),
 		];
+	}
 	if (!notice) return [];
 	const tone = palette.fg(notice.isProblem ? palette.bad : palette.quiet);
 	return wrap(notice.text, width)
@@ -276,6 +288,9 @@ function overlaps(a: Rect, b: Rect): boolean {
 	return a.row < b.row + b.rows && b.row < a.row + a.rows && a.col < b.col + b.columns && b.col < a.col + a.columns;
 }
 
+/** The narrowest card and question that can be read. */
+const READABLE_COLUMNS = 16;
+
 /** Home's card of a question: its lines, which option each line answers, and whether all of it shows. */
 interface Card {
 	readonly lines: readonly Line[];
@@ -312,7 +327,11 @@ function questionCard(row: HomeRow, question: Question, palette: Palette, width:
 		return [...label, ...detail];
 	});
 	const lines = [...title, ...context, ...(context.length > 0 ? [{ text: bar }] : []), ...options];
-	const isWhole = question.options.length > 0 && inner > 0 && lines.length + 2 <= height;
+	const isWhole =
+		question.options.length > 0 &&
+		question.options.every(option => option.label.trim() !== "") &&
+		inner >= READABLE_COLUMNS &&
+		lines.length + 2 <= height;
 	if (isWhole) return { lines: [blank, ...lines, blank], isWhole };
 	const how = row.window ? "Enter goes in to answer it there." : "Too little room here to answer it.";
 	return {
@@ -567,9 +586,8 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 	const shown = isView && shownColumns > 0 && window.hasPicture ? model.shown() : undefined;
 	// Whether to end a row is asked at the foot of the sidebar or over that of the window: all of it, or not at all.
 	const subject = model.mode() === "end" ? model.subject() : undefined;
-	const asked = subject
-		? footLines(model, cx.theme, palette, isWhole ? layout.side - 4 : layout.window.columns - 2)
-		: [];
+	const askedColumns = isWhole ? layout.side - 4 : layout.window.columns - 2;
+	const asked = subject && askedColumns >= READABLE_COLUMNS ? footLines(model, cx.theme, palette, askedColumns) : [];
 	const askedRect: Rect = { row: firstOver, col: layout.side, rows: over.length, columns: width - layout.side };
 	const asksWhole = isWhole
 		? height >= HEAD_ROWS + asked.length + 2

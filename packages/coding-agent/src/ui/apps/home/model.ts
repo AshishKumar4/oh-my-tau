@@ -522,10 +522,10 @@ export class HomeModel {
 	/** Closes the windows Home holds, which gives a window it sized its own size back; one still starting, too. */
 	async close(): Promise<void> {
 		this.#closing = true;
-		const panes = [this.#shown.peek(), this.#pending.peek()].flatMap(held => (held ? [held.screen.pane] : []));
-		for (const pane of panes) pane.close();
+		const screens = [this.#shown.peek(), this.#pending.peek()].flatMap(held => (held ? [held.screen] : []));
+		for (const screen of screens) screen.close();
 		// A start on its way opens nothing any more; it is waited for, beside the panes giving their size back.
-		await Promise.allSettled([...this.#starting, ...panes.map(pane => pane.closed)]);
+		await Promise.allSettled([...this.#starting, ...screens.map(screen => screen.pane.closed)]);
 	}
 
 	/**
@@ -539,7 +539,7 @@ export class HomeModel {
 		if (pending ? key === pending.key : key === shown?.key) return;
 		if (shown && this.focus.peek() === "window") return;
 		// What opened for a row the user moved on from goes again.
-		pending?.screen.pane.close();
+		pending?.screen.close();
 		this.#pending.set(undefined);
 		if (key === shown?.key) return;
 		if (!row?.pane || !key || this.#failure.peek()?.key === key || this.#closing) return this.#replace(undefined);
@@ -569,7 +569,7 @@ export class HomeModel {
 		const before = this.#shown.peek();
 		if (before === next) return;
 		this.#shown.set(next);
-		before?.screen.pane.close();
+		before?.screen.close();
 		const visits = new Map(this.#visits.peek());
 		for (const seen of [before, next]) if (seen?.row.session) visits.set(seen.row.session.pid, Date.now());
 		this.#visits.set(visits);
