@@ -49,7 +49,7 @@ export const homeHelp = {
 } satisfies CommandMetadata;
 
 export const remoteHelp = {
-	description: "Let a paired phone follow and control this PC's sessions",
+	description: "Let a paired phone, or a client on this computer or over SSH, follow and control this PC's sessions",
 } satisfies CommandMetadata;
 
 export const clipHelp = {

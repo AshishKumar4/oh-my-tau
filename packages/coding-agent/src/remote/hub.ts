@@ -1,7 +1,10 @@
 /**
- * What a phone reaches after the gateway let it in, all on one connection: every live session of this user with the
- * question it waits on, the sessions it opens, and the usage, settings and work of this PC.
+ * What a client reaches, all on one connection: every live session of this user with the question it waits on, the
+ * sessions it opens, and the usage, settings and work of this PC. A phone comes through the gateway; a client on this
+ * computer, or through SSH, through `omp remote stdio`. `docs/remote-protocol.md` is the reference.
  *
+ *   hub    {t:"ready", name, v, features}            first, after the gateway's handshake; a client uses only the
+ *                                                    features named there
  *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs,
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
@@ -52,9 +55,18 @@ import {
 	useOnly,
 } from "./pc";
 import { AgyAccounts } from "./agy";
+import { pcName } from "./identity";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
 import { Transcript } from "./transcript";
+
+/** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
+const FEATURES: readonly string[] = [];
+
+/** The first frame on every transport. */
+export function readyFrame(): { t: "ready"; name: string; v: 1; features: readonly string[] } {
+	return { t: "ready", name: pcName(), v: 1, features: FEATURES };
+}
 
 const CHANGE_DELAY_MS = 150;
 const PEER_CHECK_MS = 1_000;

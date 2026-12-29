@@ -1,0 +1,204 @@
+/**
+ * What the tests of the remote hub share: a client of `omp remote stdio` that reads its frames as they come, and a
+ * throwaway sshd on this computer's loopback, of its own keys, that logs in as this user only.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { quotePosixArgument } from "../../src/utils/shell-quote";
+
+export const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
+
+export type Frame = Record<string, unknown>;
+
+/** A home of its own for one test: no daemon, session, tmux server or setting of the user's is reached. */
+export class Home implements AsyncDisposable {
+	readonly #dir = TempDir.createSync("@omoi-remote-");
+	readonly env: Record<string, string>;
+
+	constructor() {
+		const home = this.#dir.path();
+		this.env = {
+			PATH: Bun.env.PATH ?? "",
+			HOME: home,
+			XDG_CONFIG_HOME: home,
+			TMUX_TMPDIR: home,
+			TMPDIR: home,
+			TERM: "xterm-256color",
+			LANG: "C.UTF-8",
+			SHELL: "/bin/sh",
+		};
+		fs.writeFileSync(this.path(".tmux.conf"), "");
+	}
+
+	path(name: string): string {
+		return path.join(this.#dir.path(), name);
+	}
+
+	/** `omp remote stdio` in this home, as a shell command line. */
+	stdioCommand(): string {
+		const env = Object.entries(this.env).map(([key, value]) => `${key}=${value}`);
+		return ["env", "-i", ...env, process.execPath, CLI, "remote", "stdio"].map(quotePosixArgument).join(" ");
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		// The daemon the hub started ends once nothing holds it.
+		await this.#dir.remove();
+	}
+}
+
+/** One connection to a hub over a child's stdin and stdout, and the bytes that went each way. */
+export class Wire implements AsyncDisposable {
+	readonly child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+	readonly #frames: Frame[] = [];
+	#wake = Promise.withResolvers<void>();
+	#ended = false;
+	bytesIn = 0;
+	bytesOut = 0;
+
+	constructor(command: readonly string[], env?: Record<string, string>) {
+		this.child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		void this.#read();
+	}
+
+	async #read(): Promise<void> {
+		const decoder = new TextDecoder();
+		let rest = "";
+		for await (const chunk of this.child.stdout) {
+			this.bytesIn += chunk.length;
+			rest += decoder.decode(chunk, { stream: true });
+			const lines = rest.split("\n");
+			rest = lines.pop() ?? "";
+			for (const line of lines) if (line) this.#frames.push(JSON.parse(line));
+			this.#wake.resolve();
+			this.#wake = Promise.withResolvers<void>();
+		}
+		this.#ended = true;
+		this.#wake.resolve();
+	}
+
+	send(frame: Frame): void {
+		const text = `${JSON.stringify(frame)}\n`;
+		this.bytesOut += Buffer.byteLength(text);
+		this.child.stdin.write(text);
+		this.child.stdin.flush();
+	}
+
+	/** The next frame that `match` takes, dropping those before it. */
+	async next(match: (frame: Frame) => boolean = () => true, ms = 15_000): Promise<Frame> {
+		const deadline = Date.now() + ms;
+		for (;;) {
+			const at = this.#frames.findIndex(match);
+			if (at >= 0) return this.#frames.splice(0, at + 1).at(-1)!;
+			this.#frames.length = 0;
+			if (this.#ended) throw new Error(`The hub ended: ${await new Response(this.child.stderr).text()}`);
+			const left = deadline - Date.now();
+			if (left <= 0) throw new Error("Gave up waiting for a frame");
+			await Promise.race([this.#wake.promise, Bun.sleep(left)]);
+		}
+	}
+
+	/** The answer to a request. */
+	async ask(op: string, fields: Frame = {}): Promise<Frame> {
+		const id = crypto.randomUUID();
+		this.send({ ...fields, id, op });
+		return this.next(frame => frame.t === "result" && frame.id === id);
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		this.child.stdin.end();
+		await this.child.exited;
+	}
+}
+
+/** An sshd of its own on the loopback: it lets in one key, that of the test, and runs commands as this user. */
+export class Sshd implements AsyncDisposable {
+	readonly #dir = TempDir.createSync("@omoi-sshd-");
+	readonly #daemon: Bun.Subprocess;
+	readonly port: number;
+
+	private constructor(port: number) {
+		this.port = port;
+		const dir = this.#dir.path();
+		for (const key of ["host", "client"])
+			Bun.spawnSync(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path.join(dir, key)]);
+		fs.copyFileSync(path.join(dir, "client.pub"), path.join(dir, "authorized_keys"));
+		const config = [
+			`Port ${port}`,
+			"ListenAddress 127.0.0.1",
+			`HostKey ${path.join(dir, "host")}`,
+			`PidFile ${path.join(dir, "sshd.pid")}`,
+			`AuthorizedKeysFile ${path.join(dir, "authorized_keys")}`,
+			"StrictModes no",
+			"UsePAM no",
+			"PasswordAuthentication no",
+			"KbdInteractiveAuthentication no",
+			"LogLevel ERROR",
+		];
+		fs.writeFileSync(path.join(dir, "sshd_config"), `${config.join("\n")}\n`);
+		this.#daemon = Bun.spawn([Sshd.binary, "-D", "-e", "-f", path.join(dir, "sshd_config")], {
+			stdout: "ignore",
+			stderr: "inherit",
+		});
+	}
+
+	/** sshd wants to be started by its full path. */
+	static readonly binary = "/usr/sbin/sshd";
+
+	static get available(): boolean {
+		return fs.existsSync(Sshd.binary) && Bun.which("ssh") !== null && Bun.which("ssh-keygen") !== null;
+	}
+
+	static async start(): Promise<Sshd> {
+		const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+		const port = probe.port;
+		probe.stop(true);
+		const sshd = new Sshd(port);
+		const deadline = Date.now() + 5_000;
+		for (;;) {
+			const reached = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } }).then(
+				socket => (socket.end(), true),
+				() => false,
+			);
+			if (reached) return sshd;
+			if (Date.now() > deadline) throw new Error("sshd did not start");
+			await Bun.sleep(25);
+		}
+	}
+
+	/** `ssh -T` to this sshd running `command`, with none of the user's own configuration, keys or agent. */
+	ssh(command: string, options: readonly string[] = []): string[] {
+		const dir = this.#dir.path();
+		return [
+			"ssh",
+			"-F",
+			"/dev/null",
+			"-T",
+			"-p",
+			String(this.port),
+			"-i",
+			path.join(dir, "client"),
+			"-o",
+			"IdentitiesOnly=yes",
+			"-o",
+			"IdentityAgent=none",
+			"-o",
+			`UserKnownHostsFile=${path.join(dir, "known_hosts")}`,
+			"-o",
+			"StrictHostKeyChecking=accept-new",
+			"-o",
+			"BatchMode=yes",
+			"-o",
+			"LogLevel=ERROR",
+			...options,
+			"127.0.0.1",
+			command,
+		];
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		this.#daemon.kill();
+		await this.#daemon.exited;
+		await this.#dir.remove();
+	}
+}
