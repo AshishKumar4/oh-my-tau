@@ -21,6 +21,12 @@ const PAGE_CHARS = 48_000;
 const PART_BLOCKS = 8;
 const PART_CHARS = 6_000;
 const WATCH_MS = 250;
+/**
+ * How far before what it read the reader looks for an entry it never met, as one a client kept from before the
+ * service started again: a fraction of a second. One that is not there costs no more than that, and what was read
+ * for it is forgotten.
+ */
+const SEARCH_BYTES = 64 << 20;
 
 type Json = Record<string, unknown>;
 
@@ -88,41 +94,64 @@ export class Transcript {
 		watchFile(this.file, { persistent: false, interval: WATCH_MS }, changed);
 	}
 
-	/** The newest page, down to line `after`; or the one that ends just before entry `before`. */
-	page(options: { after?: string; before?: string } = {}): Promise<TranscriptPage> {
+	/** The newest page, down to line `after`. */
+	page(options: { after?: string } = {}): Promise<TranscriptPage> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			const { after, before } = options;
-			const leaf = this.#leaf;
-			const page = new Page();
-			/** Results met on the way back, until the message that called for them. */
-			let results = new Map<string, string>();
-			let [id, parts] = before === undefined ? [leaf, undefined] : partOf(before);
-			if (before !== undefined && parts === undefined) id = (await this.#find(id!))?.parentId ?? null;
-			while (id !== null) {
-				if (id === after) {
-					// The messages that called for these are on the phone already.
-					for (const result of results.values()) page.add(this.#lines.get(result)!.shown[0]!, []);
-					return { entries: page.entries(), hasMore: false, metAfter: true, leaf };
-				}
-				const line = await this.#find(id);
-				if (!line) break;
-				if (line.resultOf !== undefined) {
-					results.set(line.resultOf, id);
-				} else if (line.shown.length > 0) {
-					if (line.calls && !line.results) line.results = results;
-					results = new Map();
-					for (let part = (parts ?? line.shown.length) - 1; part >= 0; part--) {
-						const isFull = page.add(line.shown[part]!, this.#resultsOf(line, part));
-						if (isFull && (part > 0 || line.parentId !== null))
-							return { entries: page.entries(), hasMore: true, metAfter: false, leaf };
-					}
-				}
-				parts = undefined;
-				id = line.parentId;
-			}
-			return { entries: page.entries(), hasMore: false, metAfter: false, leaf };
+			return this.#pageFrom(this.#leaf, undefined, options.after);
 		});
+	}
+
+	/**
+	 * The page that ends just before entry `before`; none when the reader never met it, nor finds it in
+	 * {@link SEARCH_BYTES} before what it read.
+	 */
+	older(before: string): Promise<TranscriptPage | undefined> {
+		return this.#exclusive(async () => {
+			await this.#update();
+			const [id, parts] = partOf(before);
+			const line = await this.#search(id);
+			if (!line) return undefined;
+			return parts === undefined
+				? this.#pageFrom(line.parentId, undefined, undefined)
+				: this.#pageFrom(id, parts, undefined);
+		});
+	}
+
+	/** A page from line `id`, of its first `parts` parts when given, back to line `after` or until it is full. */
+	async #pageFrom(
+		from: string | null,
+		fromParts: number | undefined,
+		after: string | undefined,
+	): Promise<TranscriptPage> {
+		const leaf = this.#leaf;
+		const page = new Page();
+		/** Results met on the way back, until the message that called for them. */
+		let results = new Map<string, string>();
+		let [id, parts] = [from, fromParts];
+		while (id !== null) {
+			if (id === after) {
+				// The messages that called for these are on the phone already.
+				for (const result of results.values()) page.add(this.#lines.get(result)!.shown[0]!, []);
+				return { entries: page.entries(), hasMore: false, metAfter: true, leaf };
+			}
+			const line = await this.#find(id);
+			if (!line) break;
+			if (line.resultOf !== undefined) {
+				results.set(line.resultOf, id);
+			} else if (line.shown.length > 0) {
+				if (line.calls && !line.results) line.results = results;
+				results = new Map();
+				for (let part = (parts ?? line.shown.length) - 1; part >= 0; part--) {
+					const isFull = page.add(line.shown[part]!, this.#resultsOf(line, part));
+					if (isFull && (part > 0 || line.parentId !== null))
+						return { entries: page.entries(), hasMore: true, metAfter: false, leaf };
+				}
+			}
+			parts = undefined;
+			id = line.parentId;
+		}
+		return { entries: page.entries(), hasMore: false, metAfter: false, leaf };
 	}
 
 	#resultsOf(line: Line, part: number): string[] {
@@ -158,21 +187,24 @@ export class Transcript {
 		});
 	}
 
-	/** The conversation goes on from another entry than the last one written; false when that is not in the file. */
+	/**
+	 * The conversation goes on from another entry than the last one written; false when the reader has not met that
+	 * one: a client only names an entry it was sent, which was read for it.
+	 */
 	goTo(leaf: string): Promise<boolean> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			const isKnown = (await this.#find(leaf)) !== undefined;
+			const isKnown = this.#lines.has(leaf);
 			if (isKnown) this.#leaf = leaf;
 			return isKnown;
 		});
 	}
 
-	/** One entry with everything the compact form leaves out. */
+	/** One entry with everything the compact form leaves out; none when the reader has not met it. */
 	whole(id: string): Promise<Json | undefined> {
 		return this.#exclusive(async () => {
 			await this.#update();
-			const line = await this.#find(partOf(id)[0]);
+			const line = this.#lines.get(partOf(id)[0]);
 			if (!line) return undefined;
 			const text = await this.#read(line.at, line.bytes);
 			return compactEntry(JSON.parse(text.toString()), { isWhole: true });
@@ -259,11 +291,29 @@ export class Transcript {
 		}
 	}
 
+	/** The line `id`, reading back as far as it takes: a parent of a line read, which the file has before it. */
 	async #find(id: string): Promise<Line | undefined> {
 		for (;;) {
 			const line = this.#lines.get(id);
 			if (line || !(await this.#older())) return line;
 		}
+	}
+
+	/**
+	 * The line `id` among those read, or in at most {@link SEARCH_BYTES} before them. A search that finds nothing
+	 * forgets what it read, so that an entry nobody has costs neither the whole file nor memory after.
+	 */
+	async #search(id: string): Promise<Line | undefined> {
+		const known = this.#lines.get(id);
+		if (known) return known;
+		const start = this.#start;
+		while (start - this.#start < SEARCH_BYTES && (await this.#older())) {
+			const line = this.#lines.get(id);
+			if (line) return line;
+		}
+		for (const [key, line] of this.#lines) if (line.at < start) this.#lines.delete(key);
+		this.#start = start;
+		return undefined;
 	}
 
 	/** Keeps the whole lines in `piece`, which starts at byte `at`; returns the id of the last one. */

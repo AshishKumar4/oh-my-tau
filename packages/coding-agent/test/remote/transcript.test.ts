@@ -3,6 +3,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { Transcript } from "@oh-my-pi/pi-coding-agent/remote/transcript";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { bytesRead, longConversation } from "./conversations";
 
 type Entry = Record<string, any>;
 
@@ -57,7 +58,7 @@ it("reads back from the end, with long messages in parts and each result after i
 
 	const transcript = new Transcript(file);
 	const pages = [await transcript.page()];
-	while (pages[0]!.hasMore) pages.unshift(await transcript.page({ before: String(pages[0]!.entries[0]!.id) }));
+	while (pages[0]!.hasMore) pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id)))!);
 	expect(pages.length).toBeGreaterThan(2);
 	for (const { entries } of pages) expect(words(entries)[0]).not.toStartWith("=");
 	const whole = pages.flatMap(page => page.entries);
@@ -93,3 +94,44 @@ it("reads back from the end, with long messages in parts and each result after i
 	expect(words((await transcript.page()).entries).slice(-2)).toEqual(["Done", "Another way"]);
 	transcript.close();
 });
+
+it.skipIf(process.platform !== "linux")(
+	"finds an entry it never met in a bounded part of a long file, and forgets that part when it is not there",
+	async () => {
+		using dir = TempDir.createSync("@pi-remote-transcript-");
+		const file = dir.join("long.jsonl");
+		const ids = await longConversation(file, 200);
+		const transcript = new Transcript(file);
+		const newest = await transcript.page();
+		expect(newest.entries.length).toBeGreaterThan(0);
+
+		// What a client was sent, it may ask again for: read, and nothing more.
+		let before = bytesRead();
+		expect(await transcript.whole(String(newest.entries[0]!.id))).toBeDefined();
+		expect(await transcript.goTo(String(newest.entries.at(-1)!.id))).toBe(true);
+		expect(bytesRead() - before).toBeLessThan(1 << 20);
+
+		// An entry it never met, as one a client kept from before the service started again: no reading at all for
+		// an entry or a step back, and a bounded search for an older page.
+		before = bytesRead();
+		expect(await transcript.whole("nowhere")).toBeUndefined();
+		expect(await transcript.goTo("nowhere")).toBe(false);
+		expect(bytesRead() - before).toBeLessThan(1 << 20);
+		before = bytesRead();
+		expect(await transcript.older("nowhere")).toBeUndefined();
+		const searched = bytesRead() - before;
+		expect(searched).toBeGreaterThan(32 << 20);
+		expect(searched).toBeLessThan(80 << 20);
+		// What it read for it is forgotten: asked again, it reads the same again, no more.
+		before = bytesRead();
+		expect(await transcript.older("nowhere")).toBeUndefined();
+		expect(Math.abs(bytesRead() - before - searched)).toBeLessThan(2 << 20);
+
+		// One that is there, within the search, gives its page, and what is before it is read as the user goes on.
+		const target = ids[ids.length - 30_000]!;
+		const page = await transcript.older(target);
+		expect(page?.entries.at(-1)?.id).toBe(ids[ids.length - 30_001]);
+		transcript.close();
+	},
+	60_000,
+);

@@ -240,6 +240,16 @@ export class OpenSession {
 		return same() ? { found, peer } : undefined;
 	}
 
+	/**
+	 * What the reader has not met, as an entry a phone kept from before the service started again: a session with a
+	 * socket answers it itself (false); one without one cannot, and the phone hears so.
+	 */
+	#notAtHand(frame: Json): boolean {
+		if (this.#socket) return false;
+		this.#respond(frame, undefined, "This part of the conversation is not at hand any more: open it again");
+		return true;
+	}
+
 	/** Answers what the transcript knows; false for what only the session itself can do. */
 	async #answer(frame: Json): Promise<boolean> {
 		switch (frame.type) {
@@ -249,18 +259,23 @@ export class OpenSession {
 			case "get_history_page": {
 				const before = typeof frame.before === "string" ? frame.before : undefined;
 				// Of the conversation the phone shows; else, or not written yet, the session answers itself.
-				const page = (await this.#read(this.#conversation, transcript => transcript.page({ before })))?.found;
-				if (!page) return false;
+				const read = await this.#read(this.#conversation, transcript =>
+					before === undefined ? transcript.page() : transcript.older(before),
+				);
+				if (!read) return false;
+				if (!read.found) return this.#notAtHand(frame);
+				const page = read.found;
 				this.#respond(frame, { entries: page.entries, hasMore: page.hasMore, leafId: page.leaf });
 				return true;
 			}
 			case "get_entry": {
+				// Of the lines read, in every transcript: a phone names only entries it was sent.
 				const id = String(frame.entryId);
 				for (const transcript of [this.#current(), ...[...this.#agents.values()].map(agent => agent.transcript)]) {
 					const entry = await transcript?.whole(id);
 					if (entry) return (this.#respond(frame, { entry }), true);
 				}
-				return false;
+				return this.#notAtHand(frame);
 			}
 			case "get_subagent_messages":
 				return this.#readAgent(frame);
@@ -367,8 +382,10 @@ export class OpenSession {
 				const { snapshot } = frame as unknown as { snapshot: RpcFollowSnapshot };
 				const last = snapshot.entries.at(-1);
 				const id = isRecord(last) ? String(last.id) : undefined;
-				if (id && (await this.#waitFor(async () => (await this.#current()?.goTo(id)) || undefined)))
-					return void (await this.#sendAll(snapshot.status, snapshot));
+				// In the transcript the room names for that very conversation: the one before may still be named a moment.
+				const told = async () =>
+					(await this.#read(snapshot.status.sessionId, transcript => transcript.goTo(id!)))?.found || undefined;
+				if (id && (await this.#waitFor(told))) return void (await this.#sendAll(snapshot.status, snapshot));
 				// As the session has it: its own entries.
 				this.#conversation = snapshot.status.sessionId;
 				break;

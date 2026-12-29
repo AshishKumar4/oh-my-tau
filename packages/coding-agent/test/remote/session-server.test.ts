@@ -23,6 +23,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { until } from "../home/lab";
+import { bytesRead, longConversation } from "./conversations";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
@@ -497,6 +498,61 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(empty.snapshot).toMatchObject({ entries: [], reset: true, status: { sessionId: "conversation-c" } });
 		open.close();
 	}, 20_000);
+
+	it.skipIf(process.platform !== "linux")(
+		"answers an entry of a subagent's page without reading the long main transcript",
+		async () => {
+			const main = home.join("main.jsonl");
+			await longConversation(main, 100);
+			const agentFile = home.join("agent.jsonl");
+			const asked = JSON.stringify({
+				type: "message",
+				id: "a1",
+				parentId: null,
+				timestamp: "2026-12-28T00:00:00.000Z",
+				message: { role: "user", content: `the agent's task ${"long ".repeat(2_000)}` },
+			});
+			await Bun.write(agentFile, `${asked}\n`);
+			const pid = 2 ** 22 + 4325;
+			const room: MeshPeer = {
+				pid,
+				project: home.path(),
+				sessionFile: main,
+				sessionId: "conversation-a",
+				status: "running",
+				agents: [{ id: "agent-1", status: "running", sessionFile: agentFile }],
+			};
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				pid,
+				() => room,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			open.receive({ type: "follow", id: "follow" });
+			await until(() => frames.find(frame => frame.id === "follow"), "the follow");
+			open.receive({ type: "get_subagent_messages", id: "agent", subagentId: "agent-1" });
+			await until(() => frames.find(frame => frame.id === "agent"), "the agent's page");
+
+			// The characters the page left out, of the agent's entry.
+			const before = bytesRead();
+			open.receive({ type: "get_entry", id: "whole", entryId: "a1" });
+			const answer = await until(() => frames.find(frame => frame.id === "whole"), "the whole entry");
+			expect(JSON.stringify(answer)).toContain("the agent's task");
+			expect(bytesRead() - before).toBeLessThan(1 << 20);
+
+			// One nobody was sent: no reading, and the phone hears it is not at hand.
+			open.receive({ type: "get_entry", id: "none", entryId: "nowhere" });
+			const none = await until(() => frames.find(frame => frame.id === "none"), "the answer for none");
+			expect(none).toMatchObject({
+				success: false,
+				error: "This part of the conversation is not at hand any more: open it again",
+			});
+			expect(bytesRead() - before).toBeLessThan(2 << 20);
+			open.close();
+		},
+		30_000,
+	);
 
 	it("leaves no connection behind when closed while connecting", async () => {
 		const pid = 2 ** 22 + 4321;
