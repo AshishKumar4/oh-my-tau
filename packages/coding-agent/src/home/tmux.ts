@@ -418,7 +418,8 @@ class View implements OpenWindow {
 			back: `if-shell -F ${quote("#{>:#{session_group_size},1}")} { kill-session -t ${quote(`=${this.#name}`)} } { detach-client -s ${quote(this.#target)} }`,
 			last: [["set-option", "-t", this.#target, "detach-on-destroy", "on"]],
 		});
-		const child = Bun.spawn([binary, ...this.#server.flags, ...commands], {
+		// -u: an SSH connection often names no locale, and Home itself draws Unicode as well.
+		const child = Bun.spawn([binary, "-u", ...this.#server.flags, ...commands], {
 			stdin: "inherit",
 			// tmux draws on the terminal of its stdin; what it says as it leaves stays off the screen.
 			stdout: "pipe",
