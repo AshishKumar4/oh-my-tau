@@ -69,10 +69,12 @@ describe("a view of a pane over the wire", () => {
 		first.child.stdin.end();
 		expect(await first.child.exited).toBe(0);
 		expect(await windowSize(home, pane.window)).toBe("100x30");
-		second.send({ v: "b", close: true });
-		await b.quiet();
+		// The other takes it again, and its connection ends by a hangup: the size goes back all the same.
+		second.send({ v: "b", sizes: true });
+		await until(async () => (await windowSize(home, pane.window)) === "90x25", "the size taken again");
+		second.child.kill("SIGHUP");
+		await second.child.exited;
 		expect(await windowSize(home, pane.window)).toBe("100x30");
-		expect(b.ended).toBeUndefined();
 	}, 60_000);
 
 	it("runs the commands of the user's keys on the pane, with its target put in", async () => {

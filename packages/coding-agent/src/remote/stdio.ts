@@ -4,29 +4,28 @@
  * pairing: whoever can start it is the user. The end of stdin ends it at once: the panes it showed give back what
  * they changed, and nothing is left behind.
  */
-import { readLines } from "@oh-my-pi/pi-utils";
+import { postmortem, readLines } from "@oh-my-pi/pi-utils";
 import { Hub, readyFrame } from "./hub";
 
-/** Serves until stdin ends, or stdout can no longer be written. */
+/** Serves until stdin ends. */
 export async function serveStdio(): Promise<void> {
 	const hub = new Hub();
 	hub.start();
 	const out = process.stdout;
-	const gone = new AbortController();
-	// The other end went away: what is still to be written goes nowhere.
-	out.on("error", () => gone.abort());
-	const write = (text: string): boolean => !gone.signal.aborted && out.write(`${text}\n`);
-	write(JSON.stringify(readyFrame()));
-	const client = hub.connect(write);
+	out.write(`${JSON.stringify(readyFrame())}\n`);
+	const client = hub.connect(text => out.write(`${text}\n`));
 	out.on("drain", () => client.drained());
+	// A stop, a hangup or a stdout that went away ends it as the end of stdin does: what its views changed goes back.
+	postmortem.exitCleanlyOnStopSignals();
+	const stopCleanup = postmortem.register("remote-stdio", () => client.close());
 	const decoder = new TextDecoder();
 	try {
-		for await (const line of readLines(Bun.stdin.stream(), gone.signal)) {
+		for await (const line of readLines(Bun.stdin.stream())) {
 			const text = decoder.decode(line);
 			if (text.trim()) client.receive(text);
 		}
 	} finally {
-		// What its views changed, the size of a window, goes back first.
+		stopCleanup();
 		await client.close();
 		hub.stop();
 	}
