@@ -192,7 +192,8 @@ export class HubClient {
 	close(): Promise<void> {
 		this.#closed ??= (async () => {
 			this.#hub.disconnect(this);
-			for (const session of [...this.#open.values()]) session.close();
+			// A Map goes on past the entries deleted as it is walked: each session closes once.
+			for (const session of this.#open.values()) session.close();
 			const views = [...this.#views.values()];
 			for (const view of views) view.close();
 			await Promise.all(views.map(view => view.closed));
@@ -201,7 +202,7 @@ export class HubClient {
 	}
 
 	peersChanged(): void {
-		for (const session of [...this.#open.values()]) session.peerChanged();
+		for (const session of this.#open.values()) session.peerChanged();
 	}
 
 	/** The session `pid` serves its socket now. */
