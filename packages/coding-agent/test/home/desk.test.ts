@@ -174,11 +174,18 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 				await home.listing("shared");
 				await until(() => olderPty.sees("shared"), "the older Home's list");
 				const mark = async () => (await lab.tmux(["show-options", "-wqv", "-t", "=work:", "@omoi-home"])).trim();
-				// The older Home opens the window under a line of its own.
+				// The older Home opens the window at a size of its own, however the Home installed lays itself out: the
+				// size the mark names as its, the size before both kept.
+				let olderSize = "";
 				const olderIn = async () => {
 					olderPty.type("\r");
-					await until(async () => (await windowState(lab, "=work:")) === "140x29 marked manual", "the older size");
-					expect(await mark()).toMatch(/^\d+ 120x40 140x29$/);
+					await until(async () => {
+						const ours = /^\d+ 120x40 (\d+x\d+)$/.exec(await mark())?.[1];
+						if (!ours || ours === "113x35" || (await windowState(lab, "=work:")) !== `${ours} marked manual`)
+							return false;
+						olderSize = ours;
+						return true;
+					}, "the older size");
 				};
 				const newIn = async () => {
 					await home.open();
@@ -204,7 +211,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 					// This Home only looks now, and its terminal's size changes nothing.
 					await home.resize(148, 34);
 					await Bun.sleep(400);
-					expect(await windowState(lab, "=work:")).toBe("140x29 marked manual");
+					expect(await windowState(lab, "=work:")).toBe(`${olderSize} marked manual`);
 					await olderOut();
 					await home.quit();
 				}
