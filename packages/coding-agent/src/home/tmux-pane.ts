@@ -24,7 +24,7 @@ import {
 	tmux,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, TerminalPane } from "./workspace";
+import type { OpenPane, PassCopy, TerminalPane } from "./workspace";
 
 /** Marks a window whose size a Home set, with the pid of that Home. */
 export const SIZED_BY = "@omoi-home";
@@ -629,7 +629,7 @@ export class TmuxPane implements OpenPane {
 	readonly #version = signal(0);
 	readonly #target: Target;
 	readonly #listed: TerminalPane;
-	readonly #copy: (text: string) => void;
+	readonly #copy: PassCopy;
 	readonly #leave = Promise.withResolvers<void>();
 	#room: { columns: number; rows: number };
 	#ids: Ids | undefined;
@@ -655,9 +655,10 @@ export class TmuxPane implements OpenPane {
 	#redraw: Timer | undefined;
 	#drawn = 0;
 	/** What tmux passes on of what the program writes for the terminal outside it. */
-	#passing = { clipboard: false, passthrough: false, limit: 0 };
+	#passing = { clipboard: false, passthrough: false };
+	#limit = 0;
 
-	constructor(listed: TerminalPane, room: { columns: number; rows: number }, copy: (text: string) => void) {
+	constructor(listed: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy) {
 		this.#target = targetOf(listed.id);
 		this.#listed = listed;
 		this.#room = room;
@@ -767,11 +768,8 @@ export class TmuxPane implements OpenPane {
 			target: `${known.session_id}:${known.window_id}.${known.pane_id}`,
 		};
 		this.#ids = ids;
-		this.#passing = {
-			clipboard: known["set-clipboard"] === "on",
-			passthrough: known["allow-passthrough"] !== "off",
-			limit: Number(known["input-buffer-size"]),
-		};
+		this.#passes(known["set-clipboard"], known["allow-passthrough"]);
+		this.#limit = Number(known["input-buffer-size"]);
 		const control = new TmuxControl(
 			[
 				binary,
@@ -797,11 +795,11 @@ export class TmuxPane implements OpenPane {
 		const step = (work: Promise<void>) => Promise.race([work.then(() => false), left, ended]);
 		try {
 			// The session's other panes pause: tmux would keep their output for Home; paused, they run on unhindered. A
-			// subscription of all panes tells of one held by remain-on-exit, dead, too.
+			// subscription of all panes tells of one held by remain-on-exit, dead, too, and of what tmux passes on.
 			const others = panes.split("\n").filter(pane => pane && pane !== ids.pane);
 			for (const pane of others) this.#paused.add(pane);
 			this.#setup = [
-				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:#{pane_dead} #{pane_pid}`)}`,
+				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough}`)}`,
 				...others.map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
 			];
 			if (known.window_panes === "1") {
@@ -876,7 +874,7 @@ export class TmuxPane implements OpenPane {
 		}
 		if (asked.resumes && !this.#pausedLately) this.#paused.delete(ids.pane);
 		const next = screenOf(picture, main!.lines, saved!.lines, joined!.lines);
-		next.onString((kind, body) => this.#passOn(kind, body), this.#passing.limit);
+		next.onString((kind, body) => this.#passOn(kind, body), this.#limit);
 		// The screen it takes the place of read the pane up to the picture: what no picture shows comes from there,
 		// but for what tmux dropped while the pane was paused.
 		if (this.#terminal) next.continueFrom(this.#terminal, asked.resumes);
@@ -894,11 +892,18 @@ export class TmuxPane implements OpenPane {
 	 * an image, has its place in Home; a question for the clipboard is never passed on.
 	 */
 	#passOn(kind: "osc" | "dcs", body: string): void {
+		// On the way back the pane is no longer what the user looks at.
+		if (!this.#taking) return;
 		const passthrough = /^tmux;\x1b\x1b\](.*?)(?:\x07|\x1b\x1b\\)$/s.exec(body);
 		const osc = kind === "osc" ? this.#passing.clipboard && body : this.#passing.passthrough && passthrough?.[1];
-		const [, data] = /^52;[^;]*;([A-Za-z0-9+/=]+)$/.exec(osc || "") ?? [];
+		const [, selections = "", data] = /^52;([cpqs0-7]*);([A-Za-z0-9+/=]+)$/.exec(osc || "") ?? [];
 		const text = data && Buffer.from(data, "base64").toString("utf8");
-		if (text) this.#copy(text);
+		if (text) this.#copy(text, selections);
+	}
+
+	/** What the options of the server and the pane say now: tmux reads them at each write. */
+	#passes(clipboard: string | undefined, passthrough: string | undefined): void {
+		this.#passing = { clipboard: clipboard === "on", passthrough: passthrough === "on" || passthrough === "all" };
 	}
 
 	#output(pane: string, data: Uint8Array): void {
@@ -939,8 +944,9 @@ export class TmuxPane implements OpenPane {
 		// detach-on-destroy off moves a client whose session ended to another session.
 		else if (kind === "%session-changed" && first !== ids.session) this.#leave.resolve();
 		else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
-			const [dead = "", pid = ""] = line.slice(line.indexOf(" : ") + 3).split(" ");
+			const [dead = "", pid = "", clipboard, passthrough] = line.slice(line.indexOf(" : ") + 3).split(" ");
 			if (dead === "1" || pid !== ids.pid) this.#leave.resolve();
+			this.#passes(clipboard, passthrough);
 		} else if (kind === "%exit") this.#leave.resolve();
 	}
 

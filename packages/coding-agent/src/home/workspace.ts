@@ -38,6 +38,9 @@ export interface TerminalWindow {
 	activeAt: number;
 }
 
+/** Takes what a program copies, for the selections of the terminal it named, as OSC 52 letters them; none is its own. */
+export type PassCopy = (text: string, selections: string) => void;
+
 /**
  * A pane open in Home, which draws its screen under a line of its own and passes on what the user types; what the
  * program there writes to the clipboard, as tmux would pass it on, goes to the `copy` it was opened with.
@@ -77,7 +80,7 @@ export interface Workspace {
 	 * can type for it before they see it. What their other terminals show stays as it is, but a window of that pane
 	 * alone takes the size of the room while it is open.
 	 */
-	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: (text: string) => void): OpenPane;
+	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy): OpenPane;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
 	/** Of a window; refuses one that is not the window Home listed. */

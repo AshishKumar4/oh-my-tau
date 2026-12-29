@@ -31,7 +31,7 @@ import {
 	tmuxLiteral,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, TerminalPane, TerminalWindow, Workspace } from "./workspace";
+import type { OpenPane, PassCopy, TerminalPane, TerminalWindow, Workspace } from "./workspace";
 
 /** Begins the name of each session Home and the phone start. */
 const START_SESSION = "omoi";
@@ -290,7 +290,7 @@ class TmuxWorkspace implements Workspace {
 		return rowsOf(captured);
 	}
 
-	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: (text: string) => void): OpenPane {
+	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy): OpenPane {
 		return new TmuxPane(pane, room, copy);
 	}
 

@@ -4,6 +4,11 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import { signal } from "@oh-my-pi/pi-tui";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { Terminal } from "@oh-my-pi/pi-utils/vterm";
+import type { OpenPane } from "../../src/home/workspace";
+import { PaneScreen, Selections } from "../../src/ui/apps/home/pane-screen";
 import { BACK, Home, Lab, Pty, showing, until } from "./lab";
 
 const TEST_MS = 60_000;
@@ -141,6 +146,13 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			const words = await where(pty, "clickable");
 			pty.type(click(5, 6));
 			await until(() => showing(lab, "=work:", "^[[<0;5;5M^[[<0;5;5m"), "the click in the program");
+			// A key, and another button, while the first is still down: the program gets all of it in the order it came.
+			pty.type(`${press(5, 6)}k${release(5, 6)}`);
+			await until(() => showing(lab, "=work:", "^[[<0;5;5Mk^[[<0;5;5m"), "the key after the press");
+			pty.type(`\r${press(7, 6)}\x1b[<2;9;6M\x1b[<2;9;6m`);
+			await until(() => showing(lab, "=work:", "^[[<0;7;5M^[[<2;9;5M^[[<2;9;5m"), "both buttons");
+			pty.type(`\r${press(7, 6)}\x1b[<64;9;6M${release(7, 6)}`);
+			await until(() => showing(lab, "=work:", "^[[<0;7;5M^[[<64;9;5M^[[<0;7;5m"), "the wheel after the press");
 			pty.type(press(words.x, words.y) + drag(words.x + 4, words.y) + release(words.x + 8, words.y));
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual(["clickable"]);
@@ -211,10 +223,14 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			pty.type("\r");
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual(["from the program"]);
+			// Turned off while the pane is open, tmux passes nothing on from then, and Home neither once tmux told it.
+			await lab.tmux(["set-option", "-g", "allow-passthrough", "off"]);
+			await Bun.sleep(2_500);
+			pty.type("\r");
+			await Bun.sleep(500);
+			expect(pty.copies).toEqual(["from the program"]);
 			pty.type(BACK);
 			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list");
-			// Without it, tmux passes nothing on, and Home neither.
-			await lab.tmux(["set-option", "-g", "allow-passthrough", "off"]);
 			await home.open();
 			pty.type("\r");
 			await Bun.sleep(500);
@@ -222,6 +238,43 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		},
 		TEST_MS,
 	);
+
+	it("copies the text the user saw, or nothing, when the program changes it just before the release", () => {
+		const theme = loadThemeSync("dark");
+		const terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+		terminal.write("rm one.txt\r\n");
+		const pane: OpenPane = {
+			closed: Promise.withResolvers<void>().promise,
+			version: signal(0),
+			terminal,
+			key: () => {},
+			paste: () => {},
+			mouse: () => {},
+			resize: () => {},
+			close: () => {},
+		};
+		const copies: string[] = [];
+		const screen = new PaneScreen(pane, new Selections(text => copies.push(text)));
+		const left = { button: "left", mods: [] } as const;
+		screen.view(40, 5, theme);
+		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0);
+		screen.mouse({ ...left, action: "drag", row: 0, col: 9 }, 0, 9);
+		screen.view(40, 5, theme);
+		terminal.write("\x1b[Hrm all.txt");
+		screen.mouse({ ...left, action: "release", row: 0, col: 9 }, 0, 9);
+		expect(copies).toEqual(["rm one.txt"]);
+		// What is there now is not what was copied, so nothing stays marked.
+		expect(screen.view(40, 5, theme).rows[0]).toBe("\x1b[0mrm all.txt\x1b[0m");
+		// A line that came in between was never seen.
+		terminal.write("\x1b[2J\x1b[Hone\r\ntwo\r\nthree");
+		screen.view(40, 5, theme);
+		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0);
+		screen.mouse({ ...left, action: "drag", row: 1, col: 2 }, 1, 2);
+		screen.view(40, 5, theme);
+		terminal.write("\x1b[2;1H\x1b[Lrm all.txt");
+		screen.mouse({ ...left, action: "release", row: 2, col: 2 }, 2, 2);
+		expect(copies).toEqual(["rm one.txt"]);
+	});
 
 	it(
 		"draws a drag smoothly on a terminal that takes 100 KB a second",

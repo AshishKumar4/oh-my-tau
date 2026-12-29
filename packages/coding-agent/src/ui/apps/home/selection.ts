@@ -97,13 +97,13 @@ export function markOf(range: Range, index: number, line: BufferLine): [number, 
  * The text `range` covers, as tmux copies it: the blanks at the end of each line go, a line the program wrote wider
  * than the pane is one line again, and a wide character is one character.
  */
-export function textOf(buffer: BufferView, range: Range): string {
+export function textOf(lineAt: (index: number) => BufferLine | undefined, range: Range): string {
 	let text = "";
 	for (let index = range.first; index <= range.last; index++) {
-		const line = buffer.getLine(index);
+		const line = lineAt(index);
 		const columns = line && markOf(range, index, line);
 		const piece = columns ? line.translateToString(false, columns[0], columns[1]) : "";
-		const next = buffer.getLine(index + 1);
+		const next = lineAt(index + 1);
 		const wraps = !range.block && index < range.last && next?.isWrapped === true && columns?.[1] === line?.length;
 		if (wraps) text += piece;
 		else text += `${piece.replace(/ +$/, "")}${index < range.last ? "\n" : ""}`;
