@@ -22,6 +22,8 @@ export interface TerminalPane {
 export interface TerminalWindow {
 	/** Names it on this PC for as long as it and its tmux server live. */
 	id: string;
+	/** Names its tmux server, while that lives: two servers can both have a session `0`. */
+	server: string;
 	/** The tmux session it is in, and its place there. */
 	group: string;
 	index: number;
@@ -88,8 +90,11 @@ export interface Workspace {
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
 	/** Of a window; refuses one that is not the window Home listed. */
 	rename(id: string, name: string): Promise<void>;
-	/** End everything in a window; refuses one that is not the window Home listed, or holds other panes than `panes`. */
-	close(id: string, panes?: readonly string[]): Promise<void>;
+	/**
+	 * End everything in a window; refuses one that is not the window Home listed, or holds other panes than `panes`, or
+	 * one of them with another process: tmux keeps a pane's id when another program takes it over.
+	 */
+	close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[]): Promise<void>;
 	/** Once, as Home starts: windows that a Home which has ended gave its size get their own size back. */
 	tidy(): Promise<void>;
 }

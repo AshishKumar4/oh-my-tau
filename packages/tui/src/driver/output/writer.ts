@@ -145,6 +145,8 @@ export interface FrameWriterOptions {
 	readonly canReplay?: () => boolean;
 	/** Ask the frame source for a new frame. */
 	readonly onInvalidate?: (request: Invalidation, cause?: "resize-rebuild") => void;
+	/** The frame given to {@link FrameWriter.present} is on the screen now: one it held back or borrowed is not. */
+	readonly onPresented?: () => void;
 }
 
 function schedule(callback: () => void, ms: number): () => void {
@@ -373,7 +375,9 @@ export class FrameWriter {
 		if (!this.#started) return undefined;
 		if (frame.fullscreen) {
 			this.#deferred = undefined;
-			if (!this.#anchoring) this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
+			if (this.#anchoring) return undefined;
+			this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
+			this.#options.onPresented?.();
 			return undefined;
 		}
 		this.#deferred = frame;
@@ -398,7 +402,9 @@ export class FrameWriter {
 			return undefined;
 		}
 		this.#deferred = undefined;
-		return this.#paintInline(frame, prefix);
+		const written = this.#paintInline(frame, prefix);
+		this.#options.onPresented?.();
+		return written;
 	}
 
 	/**

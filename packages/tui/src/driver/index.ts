@@ -262,6 +262,9 @@ export function createTerminalDriver(
 	};
 	const writer = new FrameWriter({
 		sink,
+		onPresented: () => {
+			for (const listener of presentedListeners) listener();
+		},
 		columns: terminal.columns,
 		rows: terminal.rows,
 		synchronizedOutput: () => terminal.capabilities.synchronizedOutput,
@@ -456,11 +459,7 @@ export function createTerminalDriver(
 			}
 		},
 		present: (frame: FramePlan) => {
-			if (!backlogged()) {
-				const written = writer.present(frame);
-				for (const listener of presentedListeners) listener();
-				return written;
-			}
+			if (!backlogged()) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;

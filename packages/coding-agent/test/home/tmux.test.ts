@@ -17,12 +17,24 @@ const printing = (text: string) => ["sh", "-c", `printf '%s %s\\n' ${text.split(
 
 /** The workspace ids of the panes of `window`: its active one, and the others. */
 async function panesOf(lab: Lab, window: TerminalWindow): Promise<{ active: string; others: string[] }> {
-	const listed = await lab.tmux(["list-panes", "-t", tmuxId(window), "-F", "#{pane_active} #{pane_id}"]);
+	const { active, others } = await namedPanesOf(lab, window);
+	return { active: active.id, others: others.map(pane => pane.id) };
+}
+
+/** The panes of `window` now, each named with its process as a client names it. */
+async function namedPanesOf(
+	lab: Lab,
+	window: TerminalWindow,
+): Promise<{ active: { id: string; pid: number }; others: { id: string; pid: number }[] }> {
+	const listed = await lab.tmux(["list-panes", "-t", tmuxId(window), "-F", "#{pane_active} #{pane_id} #{pane_pid}"]);
 	const rows = listed.trim().split("\n");
-	const id = (row: string) => `${window.id}${row.slice(2)}`;
+	const named = (row: string) => {
+		const [, pane, pid] = row.split(" ");
+		return { id: `${window.id}${pane}`, pid: Number(pid) };
+	};
 	return {
-		active: id(rows.find(row => row.startsWith("1 "))!),
-		others: rows.filter(row => row.startsWith("0 ")).map(id),
+		active: named(rows.find(row => row.startsWith("1 "))!),
+		others: rows.filter(row => row.startsWith("0 ")).map(named),
 	};
 }
 
@@ -56,6 +68,7 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			const pid = (await lab.tmux(["display-message", "-p", "#{pid}"])).trim();
 			expect(windows[0]!.id).toBe(split!.id);
 			expect(windows[0]!.id).toBe(`default.${pid}${tmuxId(windows[0]!)}`);
+			expect(new Set(windows.map(window => window.server))).toEqual(new Set([`default.${pid}`]));
 			expect(windows[0]!.panes.map(pane => pane.id)).toEqual([
 				expect.stringMatching(new RegExp(`^default\\.${pid}@\\d+%\\d+$`)),
 				expect.stringMatching(new RegExp(`^default\\.${pid}@\\d+%\\d+$`)),
@@ -80,6 +93,8 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			await lab.tmux(["new-session", "-d", "-s", "0", "--", "sleep", "1002"], "omp-remote");
 			const old = (await lab.windows()).filter(window => window.id.startsWith("omp-remote."));
 			expect(old.map(({ group, command }) => ({ group, command }))).toEqual([{ group: "0", command: "sleep" }]);
+			// Its session `0` is not one of the default server's.
+			expect(old[0]!.server).toMatch(/^omp-remote\.\d+$/);
 			expect(await lab.sessions()).toEqual([session, "other", "twin"].sort());
 		},
 		TEST_MS,
@@ -140,7 +155,7 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 
 			// A pane the user added since Home listed the window.
 			await lab.tmux(["split-window", "-d", "-t", tmuxId(window!), "--", "cat", "-"]);
-			expect((await lab.call("close", [window!.id, active])).error).toBe(refused);
+			expect((await lab.call("close", [window!.id, JSON.stringify(window!.panes)])).error).toBe(refused);
 			// The same numbers on a server that started again, and another process in the same pane.
 			const [listed] = window!.panes;
 			const elsewhere = lab.openPane({ ...listed!, id: `${restarted}${tmuxPane(active)}` });
@@ -152,8 +167,12 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			expect(respawned.events()).toBe(`error ${refused}\n`);
 			expect(await lab.sessions()).toEqual(["work"]);
 
-			const { others } = await panesOf(lab, window!);
-			expect(await lab.call("close", [window!.id, active, ...others])).toEqual({});
+			// All of its panes, but one with the program it ran before: tmux kept the pane's id.
+			const now = await namedPanesOf(lab, window!);
+			const before = [{ ...now.active, pid: listed!.pid }, ...now.others];
+			expect((await lab.call("close", [window!.id, JSON.stringify(before)])).error).toBe(refused);
+			expect(await lab.sessions()).toEqual(["work"]);
+			expect(await lab.call("close", [window!.id, JSON.stringify([now.active, ...now.others])])).toEqual({});
 			expect(await lab.sessions()).toEqual([]);
 		},
 		TEST_MS,

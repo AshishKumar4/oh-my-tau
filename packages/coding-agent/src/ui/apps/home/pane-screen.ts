@@ -26,7 +26,25 @@ export interface PaneView {
 	cursor?: { row: number; col: number };
 	/** Whether it shows the pane's screen as it is now: a picture of it, not its history. */
 	isLive: boolean;
+	/** Whether a picture of the pane is there at all. */
+	hasPicture: boolean;
 }
+
+/**
+ * Where a view stands in the pane, and what it showed: the picture it is of, the lines, a row each, the buffer line of
+ * its first, how far it is moved right and down, and those of the live screen as they were drawn, as output may change
+ * them later.
+ */
+interface Geometry {
+	readonly terminal: Terminal | undefined;
+	readonly shown: readonly BufferLine[];
+	readonly drawn: ReadonlyMap<BufferLine, BufferLine>;
+	readonly first: number;
+	readonly left: number;
+	readonly top: number;
+}
+
+const NO_GEOMETRY: Geometry = { terminal: undefined, shown: [], drawn: new Map(), first: 0, left: 0, top: 0 };
 
 /** What all panes of one Home share: one selection at a time, and where a copy of it goes. */
 export class Selections {
@@ -80,13 +98,11 @@ export class PaneScreen {
 	readonly #sgr: SgrOptions;
 	readonly #version = signal(0);
 	#terminal: Terminal | undefined;
-	/** The lines the last view showed, a row each, the buffer line of its first, and how far it is moved right and down. */
-	#shown: BufferLine[] = [];
-	/** Those of the live screen as they were drawn: output may change them before the user's next move is read. */
-	#drawn = new Map<BufferLine, BufferLine>();
-	#first = 0;
-	#left = 0;
-	#top = 0;
+	/** What the last view drew, and what the user sees: the view of the last frame that went to the terminal. */
+	#composed = NO_GEOMETRY;
+	#seen = NO_GEOMETRY;
+	/** The mouse on a picture the pane has replaced since: it waits for a frame of the new one, at the same cells. */
+	#queued: [event: MouseEvent, row: number, col: number][] = [];
 	/** How many rows above the live screen the view shows; 0 follows the pane. Above, it stays on the same line. */
 	#scroll = 0;
 	#viewLine: { line: BufferLine; at: number } | undefined;
@@ -109,7 +125,8 @@ export class PaneScreen {
 
 	/** Whether a press of the mouse is still going on: what follows it is the pane's wherever it is. */
 	get isHolding(): boolean {
-		return this.#gesture !== undefined;
+		const last = this.#queued.at(-1)?.[0];
+		return last ? last.action !== "release" : this.#gesture !== undefined;
 	}
 
 	/** The mouse reports Home needs of the terminal: drags always, to select; all motion when the program asked for it. */
@@ -129,45 +146,52 @@ export class PaneScreen {
 		this.#version();
 		this.pane.version();
 		const terminal = this.#follow();
-		if (!terminal) return { rows: [], isLive: false };
+		if (!terminal) return { rows: [], isLive: false, hasPicture: false };
 		const buffer = terminal.buffer.active;
 		const cursorX = Math.min(terminal.cols - 1, buffer.cursorX);
 		const cursorY = buffer.cursorY;
 		// A pane wider or taller than the room shows from its top left, moved along so that the cursor stays in view.
 		const fit = (offset: number, at: number, room: number, size: number) =>
 			Math.max(0, Math.min(size - room, at < offset ? at : at >= offset + room ? at - room + 1 : offset));
-		this.#left = fit(this.#left, cursorX, columns, terminal.cols);
-		this.#top = fit(this.#top, cursorY, rows, terminal.rows);
-		this.#first = this.#firstLine(buffer);
+		const left = fit(this.#composed.left, cursorX, columns, terminal.cols);
+		const top = fit(this.#composed.top, cursorY, rows, terminal.rows);
+		const first = this.#firstLine(buffer, top);
 		const range = this.#range(buffer);
 		const [mark] = sgrPair(text => theme.bg("selectedBg", theme.fgResolved("text", text)));
 		const shown: BufferLine[] = [];
-		const drawn: string[] = [];
-		this.#drawn.clear();
+		const texts: string[] = [];
+		const drawn = new Map<BufferLine, BufferLine>();
 		for (let row = 0; row < Math.min(rows, terminal.rows); row++) {
-			const index = this.#first + row;
+			const index = first + row;
 			const line = buffer.getLine(index);
 			if (!line) break;
 			shown.push(line);
-			if (index >= buffer.baseY) this.#drawn.set(line, line.snapshot());
+			if (index >= buffer.baseY) drawn.set(line, line.snapshot());
 			const marked = range && markOf(range, index, line);
 			const text = styledRow(
 				line,
 				this.#sgr,
-				this.#left,
-				this.#left + columns,
+				left,
+				left + columns,
 				undefined,
 				marked && { start: marked[0], end: marked[1], sgr: mark },
 			);
-			drawn.push(text.includes("\x1b[") ? `${text}${RESET}` : text);
+			texts.push(text.includes("\x1b[") ? `${text}${RESET}` : text);
 		}
-		this.#shown = shown;
+		this.#composed = { terminal, shown, drawn, first, left, top };
 		const isLive = this.#scroll === 0;
 		const seen = isLive && terminal.modes.cursorVisible;
-		const cursor = seen ? { row: cursorY - this.#top, col: cursorX - this.#left } : undefined;
+		const cursor = seen ? { row: cursorY - top, col: cursorX - left } : undefined;
 		return cursor && cursor.row < rows && cursor.col < columns
-			? { rows: drawn, cursor, isLive }
-			: { rows: drawn, isLive };
+			? { rows: texts, cursor, isLive, hasPicture: true }
+			: { rows: texts, isLive, hasPicture: true };
+	}
+
+	/** The last view went to the terminal: what the mouse points at and what is copied are of it from now on. */
+	commit(): void {
+		this.#seen = this.#composed;
+		if (this.#seen.terminal !== this.pane.terminal) return;
+		for (const [event, row, col] of this.#queued.splice(0)) this.mouse(event, row, col);
 	}
 
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
@@ -185,9 +209,15 @@ export class PaneScreen {
 
 	/** A mouse event at `row`, `col` of what {@link view} drew, which may be past its edges while a press goes on. */
 	mouse(event: MouseEvent, row: number, col: number): void {
+		// What the user saw is of a picture the pane has replaced: its lines are gone, the cells are where they were.
+		const replaced = this.pane.terminal !== undefined && this.#seen.terminal !== this.pane.terminal;
+		if (replaced || this.#queued.length > 0) {
+			this.#queued.push([event, row, col]);
+			return;
+		}
 		const terminal = this.#follow();
-		const x = col + this.#left;
-		const y = row + this.#top;
+		const x = col + this.#seen.left;
+		const y = row + this.#seen.top;
 		// Before the pane first showed, what its program asks for is not known: the event waits in line for it.
 		if (!terminal) return this.pane.mouse(event, x, y);
 		const asked = terminal.modes.mouseTrackingMode !== "none";
@@ -236,9 +266,9 @@ export class PaneScreen {
 		return terminal;
 	}
 
-	/** The buffer line the view begins with: the same one as before while it is above the live screen. */
-	#firstLine(buffer: BufferView): number {
-		const most = buffer.baseY + this.#top;
+	/** The buffer line a view `top` rows down begins with: the same one as before while it is above the live screen. */
+	#firstLine(buffer: BufferView, top: number): number {
+		const most = buffer.baseY + top;
 		const held = this.#viewLine;
 		if (held) {
 			held.at = locate(buffer, held.line, held.at);
@@ -253,27 +283,29 @@ export class PaneScreen {
 	#scrollBy(lines: number): boolean {
 		const buffer = this.#terminal?.buffer.active;
 		if (!buffer) return false;
-		const most = buffer.baseY + this.#top;
+		const most = buffer.baseY + this.#composed.top;
 		const scroll = Math.max(0, Math.min(most, this.#scroll + lines));
 		if (scroll === this.#scroll) return false;
 		this.#scroll = scroll;
-		this.#first = most - scroll;
-		this.#shown = this.#shown.map((_, row) => buffer.getLine(this.#first + row)!);
-		this.#viewLine = scroll > 0 ? { line: this.#shown[0]!, at: this.#first } : undefined;
+		// The next view shows it; until a frame of it goes out, the mouse goes by what the user sees.
+		const first = most - scroll;
+		const line = buffer.getLine(first);
+		this.#viewLine = scroll > 0 && line ? { line, at: first } : undefined;
 		this.#changed();
 		return true;
 	}
 
 	/** The line shown at `row`, the nearest edge one past the view. */
 	#lineAt(row: number): { line: BufferLine; at: number } | undefined {
-		const at = Math.max(0, Math.min(this.#shown.length - 1, row));
-		const line = this.#shown[at];
-		return line && { line, at: this.#first + at };
+		const { shown, first } = this.#seen;
+		const at = Math.max(0, Math.min(shown.length - 1, row));
+		const line = shown[at];
+		return line && { line, at: first + at };
 	}
 
 	/** The span of `unit` at column `col` of the view, in `line` as the user sees it. */
 	#spanAt(line: BufferLine, col: number, unit: Unit): Span {
-		return { ...spanAt(this.#drawn.get(line) ?? line, col + this.#left, unit), line };
+		return { ...spanAt(this.#seen.drawn.get(line) ?? line, col + this.#seen.left, unit), line };
 	}
 
 	/** What is typed lets go of the selection, and brings the view back to the live screen. */
@@ -375,7 +407,7 @@ export class PaneScreen {
 		this.#changed();
 		// Its first row or past it: nothing may be above the pane on the screen.
 		const up = row <= 0;
-		const down = row >= this.#shown.length - 1 && this.#scroll > 0;
+		const down = row >= this.#seen.shown.length - 1 && this.#scroll > 0;
 		if (!up && !down) return this.#stopEdge();
 		this.#edge = { row, col };
 		this.#edgeTimer ??= setInterval(() => {
@@ -393,11 +425,12 @@ export class PaneScreen {
 
 	/** Whether the lines of `range` that were in view when last drawn still follow one another as they did. */
 	#isAsDrawn(buffer: BufferView, range: Range): boolean {
-		const first = this.#shown.findIndex(line => line === buffer.getLine(range.first));
-		const last = this.#shown.findIndex(line => line === buffer.getLine(range.last));
+		const { shown } = this.#seen;
+		const first = shown.findIndex(line => line === buffer.getLine(range.first));
+		const last = shown.findIndex(line => line === buffer.getLine(range.last));
 		if (first < 0 && last < 0) return true;
 		const top = first < 0 ? range.last - last : range.first - first;
-		return this.#shown.every(
+		return shown.every(
 			(line, row) => top + row < range.first || top + row > range.last || line === buffer.getLine(top + row),
 		);
 	}
@@ -413,7 +446,7 @@ export class PaneScreen {
 		const { buffer } = selection;
 		const seen = (index: number) => {
 			const line = buffer.getLine(index);
-			return line && (this.#drawn.get(line) ?? line);
+			return line && (this.#seen.drawn.get(line) ?? line);
 		};
 		selection.kept = new Map();
 		for (let index = Math.max(range.first, buffer.baseY); index <= range.last; index++) {
