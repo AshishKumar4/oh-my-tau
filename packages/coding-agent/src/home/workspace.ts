@@ -43,6 +43,50 @@ export interface TerminalWindow {
 /** Takes what a program copies, for the selections of the terminal it named, as OSC 52 letters them; none is its own. */
 export type PassCopy = (text: string, selections: string) => void;
 
+/** A pane as the workspace and the wire name it: its id, such as `default.4242@3%7`, and its process. */
+export interface PaneRef {
+	readonly id: string;
+	readonly pid: number;
+}
+
+/** Whether two refs name the same pane running the same process: another process in it is another terminal. */
+export function isSamePane(a: PaneRef | undefined, b: PaneRef | undefined): boolean {
+	return a !== undefined && b !== undefined && a.id === b.id && a.pid === b.pid;
+}
+
+/**
+ * What a client does for a pane, in its order: a key by tmux's name, as `send-keys` takes it, text, a paste, or a mouse
+ * event at a cell of the pane, which goes as its program asked for the mouse, if it did.
+ */
+export type Typed =
+	| { readonly kind: "key"; readonly name: string }
+	| { readonly kind: "text" | "paste"; readonly text: string }
+	| { readonly kind: "mouse"; readonly event: MouseEvent; readonly x: number; readonly y: number };
+
+/** Where tmux has the keys after a command: the window, its active pane, and whether tmux zooms that pane. */
+export interface Answer {
+	readonly terminal: string;
+	readonly pane: PaneRef;
+	readonly zoomed: boolean;
+}
+
+/** The delivering side of an open tmux window: it reaches any pane of its server, as tmux's targets name them whole. */
+export interface WindowPort {
+	/**
+	 * Passes `typed` to `pane` as one batch, in one guarded step of tmux: true once tmux took it; false when the pane
+	 * is not that one any more, gone, running another process, dead or synchronized, and nothing of it reached the pane.
+	 * Rejects when the window's client ended, or tmux could not read what was written for it.
+	 */
+	deliver(pane: PaneRef, typed: readonly Typed[]): Promise<boolean>;
+	/**
+	 * Runs `written`, commands of a key as `list-keys` writes them, for the user at `pane`, as tmux runs them for a client
+	 * with that pane before it, other clients of the session left where they are: resolves with where tmux has the keys
+	 * after them. Rejects with a {@link ChangedError} when the pane is not that one any more, and with tmux's own words
+	 * when it refused one of them. tmux may take its time, as for a script.
+	 */
+	run(written: string, pane: PaneRef): Promise<Answer>;
+}
+
 /**
  * A pane open in Home, which draws its screen under a line of its own and passes on what the user types; what the
  * program there writes to the clipboard, as tmux would pass it on, goes to the `copy` it was opened with.
