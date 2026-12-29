@@ -152,9 +152,22 @@ describe.skipIf(process.platform === "win32")("remote gateway", () => {
 		await expectRefused(await connect(stranger, id));
 		await expectRefused(await connect(phone, id, nonce));
 
+		// The connection the phone opened last is its only one, in whatever order the network lets them through.
+		const late = new Connection(port);
+		const lateNonce = await late.nonce();
+		const newest = await connect(phone, id);
+		expect((await newest.next()).t).toBe("ready");
+		await hub.closed.promise;
+		late.send({ t: "auth", device: id, sig: await phone.sign(identity.fingerprint, lateNonce) });
+		await late.closed.promise;
+		newest.send({ id: 2, op: "nothing" });
+		let answer = await newest.next();
+		while (answer.t !== "result") answer = await newest.next();
+		expect(answer).toMatchObject({ id: 2, error: expect.any(String) });
+
 		// Removal reaches the open connection and the next one.
 		expect(await gateway.removeDevice(id)).toBe(true);
-		await hub.closed.promise;
+		await newest.closed.promise;
 		await expectRefused(await connect(phone, id));
 	}, 20_000);
 });

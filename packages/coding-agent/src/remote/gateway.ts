@@ -186,6 +186,11 @@ export class Gateway {
 		phone.data.device = device;
 		// Removed while it was connecting.
 		if (!(await this.#devices.seen(device.id))) return phone.close();
+		// A phone has one connection, the one it opened last. What still arrives over the others was held up by the
+		// network, and the phone has sent it again.
+		const own = [...this.#phones].filter(other => other.data.device?.id === device.id);
+		for (const older of own.slice(0, own.indexOf(phone))) older.terminate();
+		if (own.at(-1) !== phone) return phone.close();
 		send(phone, { t: "ready", name: pcName() });
 		phone.data.hub = this.#hub.connect(text => phone.send(text, true) !== -1);
 		for (const text of phone.data.early ?? []) phone.data.hub.receive(text);
