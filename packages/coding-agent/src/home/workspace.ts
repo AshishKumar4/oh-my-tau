@@ -5,7 +5,6 @@
 import type { Accessor, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Terminal } from "@oh-my-pi/pi-utils/vterm";
-import type { WindowsChange } from "./tmux-watch";
 
 /** One pane of a window. */
 export interface TerminalPane {
@@ -65,11 +64,6 @@ export interface OpenPane {
 export interface Workspace {
 	/** Every window of the user; none when tmux does not run. */
 	windows(): Promise<TerminalWindow[]>;
-	/**
-	 * Tells `changed` what may have changed of the windows, as tmux reports it, until the function it resolves with is
-	 * called. Nothing is read while nothing changes. Needs tmux 3.2.
-	 */
-	watch(changed: (change: WindowsChange) => void): Promise<() => Promise<void>>;
 	/**
 	 * What is on a pane now, the one `id` names or the active one of the window it names: one string a row, colored
 	 * with SGR sequences only. Rejects once it has closed.

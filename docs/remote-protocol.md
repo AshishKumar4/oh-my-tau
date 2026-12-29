@@ -77,7 +77,9 @@ Terminal = { id, group, index, name?, command?, cwd, activeAt, layout, panes: [{
 
 A terminal is a tmux window. `group` is its tmux session and `index` its number there. `name` is there only when a person named the window. `command` is what runs in its active pane; it is absent while the shell waits. `layout` is tmux's `#{window_layout}`. A session belongs to the pane with the same `tty`.
 
-What changes reaches the client within about a second, also when the user works in tmux itself. tmux checks for changes once a second and tells the service only when something changed, so nothing is read while nothing changes. A new terminal, a rename, a split or a closed window goes out within 150 ms of the service hearing of it. A change of `activeAt` alone goes out every 5 seconds at most.
+While a client follows the terminals, the service reads them once a second, and only then. A change reaches the client within about a second, also when the user works in tmux itself. A new terminal, a rename, a split or a closed window goes out within 150 ms of the reading that found it. A change of `activeAt` alone goes out every 5 seconds at most.
+
+The service does not attach to tmux to hear of changes: tmux would show an attached client as `(attached)` and count it in `#{session_attached}`, and its leaving could end a session that has `destroy-unattached` on.
 
 `bindings` answers:
 

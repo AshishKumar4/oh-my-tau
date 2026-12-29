@@ -13,10 +13,8 @@ import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { inputFolder, SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
-import { ServerWatch, type WindowsChange } from "./tmux-watch";
 import {
 	CHANGED,
-	checkVersion,
 	commandLine,
 	FIELD,
 	ownServer,
@@ -88,7 +86,7 @@ interface Pane {
 }
 
 /** What {@link paneOf} reads, in its order. */
-const PANE_FIELDS = [
+const PANE_FORMAT = [
 	"#{session_name}",
 	"#{session_group}",
 	"#{pid}",
@@ -105,10 +103,7 @@ const PANE_FIELDS = [
 	"#{pane_tty}",
 	"#{pane_id}",
 	"#{pane_pid}",
-];
-const PANE_FORMAT = PANE_FIELDS.join(FIELD);
-/** What the list shows of a pane but its window's activity, which tmux reports apart (`tmux-watch.ts`). */
-const LISTED_FORMAT = PANE_FIELDS.filter(field => field !== "#{window_activity}").join("|");
+].join(FIELD);
 
 function paneOf(row: string): Pane {
 	const [
@@ -246,16 +241,6 @@ class TmuxWorkspace implements Workspace {
 	async windows(): Promise<TerminalWindow[]> {
 		if (!$which("tmux")) return [];
 		return (await Promise.all(this.#servers.map(server => this.#windowsOf(server)))).flat();
-	}
-
-	async watch(changed: (change: WindowsChange) => void): Promise<() => Promise<void>> {
-		const binary = $which("tmux");
-		if (!binary) return async () => {};
-		await checkVersion(binary);
-		const watches = this.#servers.map(server => new ServerWatch(binary, server, LISTED_FORMAT, changed));
-		return async () => {
-			await Promise.all(watches.map(watch => watch.close()));
-		};
 	}
 
 	async #windowsOf(server: Server): Promise<TerminalWindow[]> {

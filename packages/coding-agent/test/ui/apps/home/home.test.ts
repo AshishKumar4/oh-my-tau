@@ -86,7 +86,6 @@ async function open(
 	});
 	const workspace: Workspace = {
 		windows: async () => [...windows],
-		watch: async () => async () => {},
 		picture: async id => [`\x1b[32mon ${id}\x1b[0m`, ""],
 		open: () => {
 			throw new Error("Home opens a pane through its own open");

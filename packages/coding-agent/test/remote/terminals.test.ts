@@ -113,6 +113,33 @@ describe("terminals over the wire", () => {
 		});
 	}, 60_000);
 
+	it("leaves no trace: nothing attached, and a session of destroy-unattached ends as its user leaves", async () => {
+		await using home = new Home();
+		await home.tmux(["new-session", "-d", "-s", "kept"]);
+		await home.tmux(["new-session", "-d", "-s", "leaving"]);
+		const terminal = new Bun.Terminal({ cols: 80, rows: 24, data() {} });
+		const user = Bun.spawn(["tmux", "-L", "default", "attach", "-t", "leaving"], { env: home.env, terminal });
+		const attached = () => home.tmux(["list-sessions", "-F", "#{session_name} #{session_attached}"]);
+		const deadline = Date.now() + 10_000;
+		while (!(await attached()).includes("leaving 1") && Date.now() < deadline) await Bun.sleep(25);
+		await home.tmux(["set-option", "-t", "leaving", "destroy-unattached", "on"]);
+
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const listed = (await wire.ask("terminals")).data as Terminal[];
+		const leaving = listed.find(terminal => terminal.group === "leaving")!;
+		// A change the client hears of: the windows were read meanwhile.
+		await home.tmux(["rename-window", "-t", "kept:0", "seen"]);
+		await wire.next(frame => frame.t === "terminals");
+		expect((await attached()).split("\n").filter(Boolean).sort()).toEqual(["kept 0", "leaving 1"]);
+		expect((await home.tmux(["list-clients", "-F", "#{client_pid}"])).trim()).toBe(String(user.pid));
+
+		await home.tmux(["detach-client", "-s", "leaving"]);
+		expect((await wire.next(about(leaving.id))).gone).toEqual([leaving.id]);
+		expect(await attached()).toBe("kept 0\n");
+		await user.exited;
+		terminal.close();
+	}, 30_000);
+
 	it("gives the user's own prefix and key table", async () => {
 		await using home = new Home();
 		fs.writeFileSync(

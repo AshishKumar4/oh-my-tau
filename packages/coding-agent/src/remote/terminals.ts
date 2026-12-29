@@ -1,6 +1,8 @@
 /**
- * The terminals of this computer, for the clients that asked for them: all at once, then what differs, as tmux reports
- * it. Nothing is watched while no client follows them.
+ * The terminals of this computer, for the clients that asked for them: all at once, then what differs. While a client
+ * follows them, the windows are read once a second. tmux tells only an attached client what changes, and an attached
+ * client is one the user sees (`(attached)`, `#{session_attached}`), and one whose leaving can end a session of
+ * `destroy-unattached`. Nothing is read while no client follows them.
  *
  *   client {id, op:"terminals"}                            answers Terminal[], then {t:"terminals", changed?, gone?}
  *          {id, op:"terminal", do:"start", cwd}            answers {terminal}
@@ -11,9 +13,10 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { readBindings } from "../home/tmux-keys";
 import { serverOf, targetOf } from "../home/tmux-server";
-import type { WindowsChange } from "../home/tmux-watch";
 import type { TerminalWindow, Workspace } from "../home/workspace";
 
+/** How often the windows are read while a client follows them. */
+const LOOK_MS = 1_000;
 /** A window came, went or changed: soon, and what comes with it in one frame. */
 const CHANGE_DELAY_MS = 150;
 /** A window that writes has a new activity every second; a list shows its age in minutes. */
@@ -29,7 +32,7 @@ export class Terminals {
 	#windows = new Map<string, TerminalWindow>();
 	/** JSON of each terminal as the clients have it. */
 	#sent = new Map<string, string>();
-	#unwatch: Promise<() => Promise<void>> | undefined;
+	#look: NodeJS.Timeout | undefined;
 	#reading: Promise<void> | undefined;
 	#unread = false;
 	#timer: NodeJS.Timeout | undefined;
@@ -41,30 +44,21 @@ export class Terminals {
 
 	/** Every terminal, and what differs from now on, for `client`. */
 	async follow(client: TerminalsClient): Promise<TerminalWindow[]> {
-		if (!this.#unwatch) {
-			const unwatch = this.#workspace.watch(change => this.#changed(change));
-			this.#unwatch = unwatch;
-			// tmux too old to watch: the next one who asks hears why, too.
-			unwatch.catch(() => {
-				if (this.#unwatch === unwatch) this.#unwatch = undefined;
-			});
-		}
-		await this.#unwatch;
 		await this.#read();
 		// The others first: from here on all have the same.
 		this.#publish();
 		this.#clients.add(client);
+		this.#look ??= setTimeout(() => this.#lookAgain(), LOOK_MS);
 		return [...this.#sent.values()].map(json => JSON.parse(json));
 	}
 
 	leave(client: TerminalsClient): void {
 		if (!this.#clients.delete(client) || this.#clients.size > 0) return;
+		clearTimeout(this.#look);
 		clearTimeout(this.#timer);
+		this.#look = undefined;
 		this.#timer = undefined;
 		this.#sent.clear();
-		const unwatch = this.#unwatch;
-		this.#unwatch = undefined;
-		void unwatch?.then(stop => stop()).catch(() => undefined);
 	}
 
 	async act(request: Record<string, unknown>): Promise<object> {
@@ -115,17 +109,24 @@ export class Terminals {
 		return {};
 	}
 
-	#changed(change: WindowsChange): void {
-		if ("windows" in change) {
-			void this.#read().then(() => this.#later(CHANGE_DELAY_MS));
-			return;
-		}
-		for (const [id, activeAt] of change.activeAt) {
-			const window = this.#windows.get(id);
-			if (!window || window.activeAt === activeAt) continue;
-			this.#windows.set(id, { ...window, activeAt });
+	/** Reads the windows, and tells the clients soon of what came, went or changed, of activity alone later. */
+	async #lookAgain(): Promise<void> {
+		this.#look = undefined;
+		const before = this.#windows;
+		await this.#read();
+		if (this.#clients.size === 0) return;
+		const shape = ({ activeAt: _, ...rest }: TerminalWindow) => JSON.stringify(rest);
+		const after = [...this.#windows.values()];
+		const moved =
+			after.length !== before.size ||
+			after.some(window => {
+				const was = before.get(window.id);
+				return !was || shape(was) !== shape(window);
+			});
+		if (moved) this.#later(CHANGE_DELAY_MS);
+		else if (after.some(window => before.get(window.id)?.activeAt !== window.activeAt))
 			this.#later(ACTIVITY_DELAY_MS);
-		}
+		this.#look ??= setTimeout(() => this.#lookAgain(), LOOK_MS);
 	}
 
 	/** Reads the windows anew, after a reading on its way: what changed meanwhile is in the next one. */
