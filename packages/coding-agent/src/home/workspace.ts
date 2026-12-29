@@ -2,10 +2,10 @@
  * The terminals of this user that outlive the window they were opened in. Home lists them, shows what is on them, and
  * opens one within itself; tmux keeps them running.
  */
-import type { Accessor, KeyEvent } from "@oh-my-pi/pi-tui";
+import type { Accessor } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Terminal } from "@oh-my-pi/pi-utils/vterm";
-import type { Bindings } from "./tmux-keys";
+import type { Binding } from "./tmux-keys";
 
 /** One pane of a window. */
 export interface TerminalPane {
@@ -25,7 +25,9 @@ export interface TerminalWindow {
 	id: string;
 	/** Names its tmux server, while that lives: two servers can both have a session `0`. */
 	server: string;
-	/** The tmux session it is in, and its place there. */
+	/** The tmux session it is in, as tmux names it (`$3`), which no rename changes; of those it is in, the first. */
+	session: string;
+	/** The name of that session, or of its group, and its place there. */
 	group: string;
 	index: number;
 	/** The name a person gave it. */
@@ -87,40 +89,74 @@ export interface WindowPort {
 	run(written: string, pane: PaneRef): Promise<Answer>;
 }
 
-/**
- * A pane open in Home, which draws its screen under a line of its own and passes on what the user types; what the
- * program there writes to the clipboard, as tmux would pass it on, goes to the `copy` it was opened with.
- */
-export interface OpenPane {
-	/** Settles once Home closed it, or the pane, its window or tmux ended; rejects, saying why, when it could not open. */
-	readonly closed: Promise<void>;
+/** How tmux lays out an open window now. */
+export interface WindowLayout {
+	/** As `#{window_layout}`: all its panes. */
+	readonly layout: string;
+	/** As `#{window_visible_layout}`: the zoomed pane alone while tmux zooms it. */
+	readonly visible: string;
+	readonly zoomed: boolean;
+	/** Its panes, in tmux's order, each with its process. */
+	readonly panes: readonly PaneRef[];
+	/** The pane tmux has the keys in, as soon as tmux says so. */
+	readonly active: PaneRef | undefined;
+}
+
+/** A pane of an open window, as a view shows it. */
+export interface ShownPane {
+	readonly ref: PaneRef;
 	/** Changes whenever what it shows does. */
 	readonly version: Accessor<number>;
 	/** Its screen and history as Home holds them, with the modes its program asked for; none until it first showed. */
 	readonly terminal: Terminal | undefined;
-	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void;
-	paste(text: string): void;
-	/** A mouse event for the program at cell `x`, `y` of the pane, which it gets as it asked, or not if it did not. */
-	mouse(event: MouseEvent, x: number, y: number): void;
-	/** How tmux shows the panes of its window, as `#{window_visible_layout}`; "" before it opened. */
-	readonly layout: Accessor<string>;
-	/** Whether it is the active pane of its window, as tmux says as soon as that changes. */
-	readonly active: Accessor<boolean>;
-	/**
-	 * Runs one command of tmux on the pane, its target put in, after what was typed before it, while the pane runs
-	 * what it ran: false when it did not; fails, saying why, for what tmux refused.
-	 */
-	run(command: string): Promise<boolean>;
+	/** As its program set it, where allow-set-title lets it. */
+	readonly title: Accessor<string>;
+}
+
+/** The user's own keys of a window's session as tmux has them now: the prefixes, and how long a key with `-r` repeats. */
+export interface KeyFacts {
+	/** As tmux names keys, such as `C-b`. */
+	readonly prefix: string;
+	readonly prefix2?: string;
+	/** In ms. */
+	readonly repeatTime: number;
+}
+
+/**
+ * A window of tmux open in Home: all that tmux shows of its panes, where tmux lays them out, under a line of its own;
+ * what its programs copy goes to the `copy` it was opened with while they are in view. Typing goes through a stream of
+ * its client to the panes, which it delivers.
+ */
+export interface OpenWindow extends WindowPort {
+	/** Settles once Home closed it, or the window, its session or tmux ended; rejects, saying why, when it could not open. */
+	readonly closed: Promise<void>;
+	readonly layout: Accessor<WindowLayout>;
+	/** The panes it shows, by id: those tmux shows of the window, once Home has a picture of each. */
+	readonly panes: Accessor<ReadonlyMap<string, ShownPane>>;
+	/** The keys of its session; none until it opened. */
+	readonly keys: Accessor<KeyFacts | undefined>;
+	/** What the keys after the prefix run, as the session's server has them now. */
+	keyTable(): Promise<ReadonlyMap<string, Binding>>;
+	/** The windows of its session, in tmux's order, with their numbers there. */
+	sessionWindows(): Promise<readonly { readonly id: string; readonly index: number }[]>;
+	/** Makes `pane` the active one, as a click there does. */
+	select(pane: PaneRef): Promise<Answer>;
+	/** Sizes `pane` along `axis` to `size` cells, as dragging the edge after it does. */
+	resizePane(pane: PaneRef, axis: "x" | "y", size: number): Promise<Answer>;
+	/** Zooms `pane`, or lets go of the zoom. */
+	zoom(pane: PaneRef): Promise<Answer>;
+	/** Ends `pane` alone; fails with an {@link EndedError} when its window ended with it. */
+	killPane(pane: PaneRef): Promise<Answer>;
 	/** The room Home has for it changed. */
 	resize(columns: number, rows: number): void;
 	/**
-	 * The user went in: its window takes the room's size, from whoever held it, and follows the room while it holds
-	 * it; until then it is as it is.
+	 * The user went in: the window takes the room's size, from whoever held it, and follows the room while it holds it;
+	 * until then it is as it is. Settles once it was taken, or could not be.
 	 */
-	takeRoom(): void;
+	takeRoom(): Promise<void>;
 	/** Whether it holds the size of its window; another that took the room since holds it now. */
 	readonly sizing: Accessor<boolean>;
-	/** Back to Home: it closes, and what is typed goes nowhere any more. */
+	/** Back to Home: it closes, and gives back the size it held. */
 	close(): void;
 }
 
@@ -137,9 +173,9 @@ export interface Workspace {
 	 * can type for it before they see it. What their other terminals show stays as it is, but a window of that pane
 	 * alone takes the size of the room while it is open.
 	 */
-	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy): OpenPane;
-	/** The user's own keys of the tmux server of the window `id`: its prefix, and what the keys after it run. */
-	bindings(id: string): Promise<Bindings>;
+	openWindow(window: TerminalWindow, room: { columns: number; rows: number }, copy: PassCopy): OpenWindow;
+	/** What delivers to `pane`: an open window of its server. */
+	port(pane: PaneRef): WindowPort;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
 	/** Of a window; refuses one that is not the window Home listed. */

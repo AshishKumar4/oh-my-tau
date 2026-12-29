@@ -19,6 +19,13 @@ export class ChangedError extends Error {
 		super(CHANGED);
 	}
 }
+/** The window ended, by what was done in it or otherwise: there is nothing more to it. */
+export class EndedError extends Error {
+	constructor() {
+		super("This window has ended");
+	}
+}
+
 /** Opening a pane needs control mode as tmux 3.2 has it: pausing output, subscriptions. */
 const OPENS_FROM = [3, 2] as const;
 /** Separates the fields tmux lists: a path may hold a newline, and nothing holds this. */

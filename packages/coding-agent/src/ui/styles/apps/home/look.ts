@@ -25,7 +25,7 @@ import {
 } from "../../../apps/home/model";
 import type { PaneView } from "../../../apps/home/pane-screen";
 import { describe } from "../../../apps/home/tmux-actions";
-import type { Bindings } from "../../../../home/tmux-keys";
+import type { Binding } from "../../../../home/tmux-keys";
 import { keyLabel } from "../../../keys/hints";
 import { shortenPath } from "../../../../utils/render-utils";
 import { ownHue, type Palette, paletteOf } from "./palette";
@@ -223,18 +223,23 @@ function footLines(model: HomeModel, theme: Theme, palette: Palette, width: numb
 		return [`${quiet}Name ${palette.fg(palette.accent)}❯ ${palette.fg(palette.ink)}${model.input()}`];
 	if (mode === "end" && row) {
 		// All of it shows, or `y` does nothing: names can differ in their last letters only.
-		const panes = row.window?.panes.length ?? 1;
-		const what = model.endsPane()
-			? "What runs in it ends."
-			: row.session
-				? "It saves first, to resume."
-				: panes > 1
-					? `Its ${panes} panes end.`
-					: "What runs in it ends.";
+		const ends = model.endsWhat();
+		const panes = ends === "window" ? model.endsPanes() : (row.window?.panes.length ?? 1);
+		const what =
+			ends === "pane"
+				? "What runs in it ends."
+				: ends === "row" && row.session
+					? "It saves first, to resume."
+					: panes > 1
+						? `Its ${panes} panes end.`
+						: "What runs in it ends.";
 		const keys = `${palette.fg(palette.accent)}y ${quiet}yes ${palette.fg(palette.accent)}${keyLabel(theme, "escape")} ${quiet}no`;
-		const asked = model.endsPane()
-			? `Close this pane of ${row.name}?`
-			: `${row.session ? "End" : "Close"} ${row.name}?`;
+		const asked =
+			ends === "pane"
+				? `Close this pane of ${row.name}?`
+				: ends === "window"
+					? `Close the window of ${row.name}?`
+					: `${row.session ? "End" : "Close"} ${row.name}?`;
 		const name = wrap(asked, width);
 		const told = wrap(what, width).map(text => `${quiet}${text}`);
 		const isBeside = told.length === 1 && visibleWidth(what) + 1 + visibleWidth(keys) <= width;
@@ -462,9 +467,9 @@ const KEYS: readonly KeyGroup[] = [
  * The user's keys of tmux after the prefix, as the panel lists them: those of commands it knows words for, keys of the
  * same words together, such as `n p`, digits as `0…9`; with `all`, every key, its command's words or its first word.
  */
-function tmuxKeys(bindings: Bindings, all: boolean): KeyGroup {
+function tmuxKeys(prefix: string, table: ReadonlyMap<string, Binding>, all: boolean): KeyGroup {
 	const byWords = new Map<string, string[]>();
-	for (const [key, { command }] of bindings.keys) {
+	for (const [key, { command }] of table) {
 		const words = describe(command) ?? (all ? command.split(/\s/, 1)[0]! : undefined);
 		if (words) byWords.set(words, [...(byWords.get(words) ?? []), key]);
 	}
@@ -474,7 +479,7 @@ function tmuxKeys(bindings: Bindings, all: boolean): KeyGroup {
 		const shown = [...(digits.length > 2 ? [`${digits[0]}…${digits.at(-1)}`] : digits), ...rest];
 		return [shown.join(" "), words];
 	});
-	return { title: `After ${bindings.prefix}, your tmux keys${all ? "" : "   ? all of them"}`, keys };
+	return { title: `After ${prefix}, your tmux keys${all ? "" : "   ? all of them"}`, keys };
 }
 
 /**
@@ -604,12 +609,19 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 		covers.push({ row: firstOver, col: layout.side, rows: over.length, columns: width - layout.side });
 	if (card) covers.push({ row: cardTop, col: shownFrom, rows: card.lines.length, columns: shownColumns });
 	const keysCover: Rect[] = [];
-	const tmux = model.shown()?.bindings();
+	// The keys as read when the prefix came last; before that, those of tmux as it comes.
+	const prefix = model.shown()?.screen.window.keys()?.prefix;
+	const table = model.keyTable();
 	const prefixPanel = model.prefixPanel();
 	const groups: readonly KeyGroup[] | undefined = model.keysShown()
-		? [...KEYS, tmux ? tmuxKeys(tmux, false) : { title: "After your tmux prefix", keys: [["z", "only the window"]] }]
-		: prefixPanel && tmux
-			? [tmuxKeys(tmux, prefixPanel === "all"), KEYS[1]!]
+		? [
+				...KEYS,
+				prefix && table
+					? tmuxKeys(prefix, table, false)
+					: { title: "After your tmux prefix", keys: [["z", "only the window"]] },
+			]
+		: prefixPanel && prefix && table
+			? [tmuxKeys(prefix, table, prefixPanel === "all"), KEYS[1]!]
 			: undefined;
 	if (groups) {
 		const { lines: panel, width: span } = keyPanel(cx.theme, palette, layout.window.columns - 2, groups);

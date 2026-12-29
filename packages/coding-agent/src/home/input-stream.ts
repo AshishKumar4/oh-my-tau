@@ -4,7 +4,7 @@
  * is. One entry at a time, across panes and windows: what comes after a command waits for its answer. What cannot reach
  * where it was meant to go is dropped, and the one it came from hears of it; nothing goes anywhere else in its place.
  */
-import type { Answer, PaneRef, Typed, WindowPort } from "./workspace";
+import { type Answer, isSamePane, type PaneRef, type Typed, type WindowPort } from "./workspace";
 
 /** A command in the stream, as what comes behind it names it: its outcome, where tmux has the keys after it. */
 export interface Ticket {
@@ -39,7 +39,11 @@ type Entry<Origin> =
 	  });
 
 function bytesOf(typed: Typed): number {
-	return typed.kind === "key" ? typed.name.length : typed.kind === "mouse" ? MOUSE_BYTES : typed.text.length;
+	return typed.kind === "key"
+		? typed.name.length
+		: typed.kind === "mouse"
+			? MOUSE_BYTES
+			: Buffer.byteLength(typed.text);
 }
 
 export class InputStream<Origin> {
@@ -49,6 +53,7 @@ export class InputStream<Origin> {
 	readonly #drained = Promise.withResolvers<void>();
 	#waiting = 0;
 	#running = false;
+	#idle: PromiseWithResolvers<void> | undefined;
 	#closing = false;
 
 	/** Delivers through `port`, a window of the pane's server; tells `dropped` of each entry that went nowhere. */
@@ -57,7 +62,7 @@ export class InputStream<Origin> {
 		this.#dropped = dropped;
 	}
 
-	/** How much waits to go out, in characters of text, names of keys, reports of the mouse and commands. */
+	/** How much waits to go out, in bytes: of text, pastes and commands, names of keys, reports of the mouse. */
 	get waiting(): number {
 		return this.#waiting;
 	}
@@ -68,12 +73,24 @@ export class InputStream<Origin> {
 
 	/** Runs `written`, commands of a key as `list-keys` writes them, on the pane `on` resolves to. */
 	command(written: string, on: Recipient, origin: Origin): Ticket {
-		return this.#command(pane => this.#port(pane).run(written, pane), written.length, on, origin);
+		return this.#command(pane => this.#port(pane).run(written, pane), Buffer.byteLength(written), on, origin);
 	}
 
 	/** Runs a step of Home's own, `run`, on the pane `on` resolves to, in its place in the stream. */
 	act(run: (pane: PaneRef) => Promise<Answer>, on: Recipient, origin: Origin): Ticket {
 		return this.#command(run, 0, on, origin);
+	}
+
+	/** Whether nothing it took waits or is on its way. */
+	get isIdle(): boolean {
+		return !this.#running && this.#queue.length === 0;
+	}
+
+	/** Settles once all it took so far, and what it takes meanwhile, went out, was answered or was dropped. */
+	idle(): Promise<void> {
+		if (this.isIdle) return Promise.resolve();
+		this.#idle ??= Promise.withResolvers<void>();
+		return this.#idle.promise;
 	}
 
 	/** Takes nothing more; settles once all it took went out, was answered or was dropped. */
@@ -115,7 +132,7 @@ export class InputStream<Origin> {
 				const pane = await this.#paneOf(head.to);
 				if (head.kind === "command") {
 					this.#take(1);
-					await this.#runCommand(head, pane);
+					await this.#runCommand(head, pane).finally(() => this.#went([head]));
 					continue;
 				}
 				// What follows it and goes to the same pane goes with it.
@@ -134,11 +151,19 @@ export class InputStream<Origin> {
 							batch.map(entry => entry.typed),
 						)
 						.catch(() => false));
-				if (!delivered) for (const entry of batch) this.#dropped(entry.origin);
+				this.#went(batch);
+				if (delivered) continue;
+				for (const entry of batch) this.#dropped(entry.origin);
+				// Without what came before it, what waits for the same pane would mean something else: half a line.
+				if (pane) this.#dropFor(pane);
 			}
 		} finally {
 			this.#running = false;
-			if (this.#closing && this.#queue.length === 0) this.#drained.resolve();
+			if (this.#queue.length === 0) {
+				this.#idle?.resolve();
+				this.#idle = undefined;
+				if (this.#closing) this.#drained.resolve();
+			}
 		}
 	}
 
@@ -149,11 +174,29 @@ export class InputStream<Origin> {
 		return pane !== undefined && other !== undefined && other.id === pane.id && other.pid === pane.pid;
 	}
 
-	/** Takes `count` entries off the front, which no longer wait. */
+	/** What waits for `pane`, named so, goes nowhere. */
+	#dropFor(pane: PaneRef): void {
+		const kept: Entry<Origin>[] = [];
+		for (const entry of this.#queue) {
+			const isFor = entry.kind === "typed" && "pane" in entry.to && isSamePane(entry.to.pane, pane);
+			if (!isFor) {
+				kept.push(entry);
+				continue;
+			}
+			this.#waiting -= entry.bytes;
+			this.#dropped(entry.origin);
+		}
+		this.#queue.splice(0, this.#queue.length, ...kept);
+	}
+
+	/** Takes `count` entries off the front, to go out now: they wait until they went. */
 	#take(count: number): Entry<Origin>[] {
-		const taken = this.#queue.splice(0, count);
-		for (const entry of taken) this.#waiting -= entry.bytes;
-		return taken;
+		return this.#queue.splice(0, count);
+	}
+
+	/** `entries` went out, or nowhere: they wait no more. */
+	#went(entries: readonly Entry<Origin>[]): void {
+		for (const entry of entries) this.#waiting -= entry.bytes;
 	}
 
 	/**

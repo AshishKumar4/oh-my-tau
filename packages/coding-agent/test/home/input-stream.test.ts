@@ -132,10 +132,11 @@ describe("the stream of what one client does", () => {
 		hold();
 		stream.input(text("abc"), { pane: A }, "v");
 		stream.input({ kind: "key", name: "Enter" }, { pane: B }, "v");
+		stream.input(text("é漢"), { pane: B }, "v");
 		stream.command("next-layout", { pane: B }, "v");
-		// The first batch is out; the key and the command wait.
+		// The first batch is on its way, held by the port; it waits until it went, as the rest does.
 		await Bun.sleep(1);
-		expect(stream.waiting).toBe("Enter".length + "next-layout".length);
+		expect(stream.waiting).toBe("abc".length + "Enter".length + Buffer.byteLength("é漢") + "next-layout".length);
 		let closed = false;
 		const closing = stream.close().then(() => {
 			closed = true;
