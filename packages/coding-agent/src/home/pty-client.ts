@@ -121,6 +121,76 @@ export class Input {
 	}
 }
 
+/** Ends an escape sequence a terminal is in the middle of. */
+const CANCEL = "\x18";
+/**
+ * How much goes to the terminal in one write. A write waits until the terminal takes it, as in Node on POSIX, and
+ * Home reads no input meanwhile: on a terminal that takes 30 KB a second, a slice waits about 30 ms.
+ */
+const SLICE = 1_024;
+/** How long Home writes to a terminal that keeps up before it reads input again. */
+const TURN_MS = 8;
+
+function columns(): number {
+	return process.stdout.columns || 80;
+}
+
+function rows(): number {
+	return process.stdout.rows || 24;
+}
+
+/**
+ * What tmux draws, on its way to a terminal that may be slow, as over SSH. It goes in slices, between which Home reads
+ * what the user types. At most a screen's worth waits, as tmux allows itself: what comes beyond that is dropped until
+ * the terminal has caught up, and then tmux draws everything anew.
+ */
+class Output {
+	#queue: Uint8Array[] = [];
+	#queued = 0;
+	#dropping = false;
+	#pumping = false;
+
+	constructor(readonly redraw: () => void) {}
+
+	/** Whether everything taken has gone to the terminal. */
+	get idle(): boolean {
+		return !this.#pumping;
+	}
+
+	write(data: Uint8Array): void {
+		// Eight bytes a cell, as tmux before it stops drawing for a terminal that does not keep up.
+		if (!this.#dropping && this.#queued + data.length <= columns() * rows() * 8) {
+			this.#queue.push(data);
+			this.#queued += data.length;
+		} else this.#dropping = true;
+		if (this.#pumping) return;
+		this.#pumping = true;
+		setTimeout(this.#pump, 0);
+	}
+
+	#pump = (): void => {
+		const started = performance.now();
+		for (let next = this.#queue[0]; next; next = this.#queue[0]) {
+			const slice = next.subarray(0, SLICE);
+			if (slice.length === next.length) this.#queue.shift();
+			else this.#queue[0] = next.subarray(SLICE);
+			this.#queued -= slice.length;
+			const before = performance.now();
+			process.stdout.write(slice);
+			const after = performance.now();
+			// A write that waited is a slow terminal: Home reads input before the next. By a timer: with an immediate, Home
+			// answered ctrl+c on a slow terminal several times later.
+			if (after - before > 1 || after - started > TURN_MS) return void setTimeout(this.#pump, 0);
+		}
+		this.#pumping = false;
+		if (!this.#dropping) return;
+		// Caught up: what the drop cut short ends, and tmux draws it all again, with every mode.
+		this.#dropping = false;
+		process.stdout.write(CANCEL);
+		this.redraw();
+	};
+}
+
 /** A client of tmux on a PTY of Home's own. */
 export class PtyClient {
 	/** Settles once the client has exited and what it drew has reached the terminal; rejects with what it said when it never drew. */
@@ -133,6 +203,9 @@ export class PtyClient {
 	readonly #stdin = process.stdin;
 	readonly #wasRaw = process.stdin.isRaw;
 	readonly #comeBack = Promise.withResolvers<void>();
+	// tmux takes a SIGWINCH of the same size as a terminal to draw anew, without resizing the window.
+	readonly #output = new Output(() => this.#running && process.kill(this.pid, "SIGWINCH"));
+	#running = true;
 	/** Before the client attaches, all it says is text: no escape sequence, which the terminal would get. */
 	#said = "";
 	#drawn = false;
@@ -149,18 +222,15 @@ export class PtyClient {
 	) {
 		const decoder = new TextDecoder();
 		this.#terminal = new Bun.Terminal({
-			cols: process.stdout.columns || 80,
-			rows: process.stdout.rows || 24,
+			cols: columns(),
+			rows: rows(),
 			data: (_terminal, data) => {
 				this.#received++;
-				if (this.#drawn) {
-					process.stdout.write(data);
-					return;
-				}
+				if (this.#drawn) return this.#output.write(data);
 				this.#said += decoder.decode(data, { stream: true });
 				if (!this.#said.includes("\x1b")) return;
 				this.#drawn = true;
-				process.stdout.write(this.#said);
+				this.#output.write(Buffer.from(this.#said));
 			},
 		});
 		const child = Bun.spawn([...command], {
@@ -179,6 +249,7 @@ export class PtyClient {
 	async #end(child: Bun.Subprocess): Promise<void> {
 		try {
 			await child.exited;
+			this.#running = false;
 			await this.#drained();
 		} finally {
 			this.#stopReading();
@@ -188,9 +259,12 @@ export class PtyClient {
 		if (!this.#drawn) throw new Error(this.#said.trim() || "tmux ended before it showed the window");
 	}
 
-	/** The PTY ends only when Home closes it: what the client wrote before it exited arrives in the turns after. */
+	/**
+	 * The PTY ends only when Home closes it: what the client wrote before it exited arrives in the turns after, and
+	 * goes to the terminal before Home has it back.
+	 */
 	async #drained(): Promise<void> {
-		for (let quiet = 0; quiet < 2;) {
+		for (let quiet = 0; quiet < 2 || !this.#output.idle;) {
 			const received = this.#received;
 			await Bun.sleep(0);
 			quiet = this.#received === received ? quiet + 1 : 0;
@@ -240,6 +314,6 @@ export class PtyClient {
 	}
 
 	#onResize = (): void => {
-		this.#terminal.resize(process.stdout.columns || 80, process.stdout.rows || 24);
+		this.#terminal.resize(columns(), rows());
 	};
 }
