@@ -185,8 +185,6 @@ export class HomeModel {
 	/** What `rename` and `end` were asked for. */
 	#subject: HomeRow | undefined;
 	#isAway = false;
-	/** What the user opened while the pane they came back from was still being put away, to open once it is. */
-	#next: HomeRow | undefined;
 	/** When the user last typed for an open pane. */
 	#typedAt = -Infinity;
 	#isReading = false;
@@ -368,11 +366,7 @@ export class HomeModel {
 	}
 
 	async open(row = this.#seen()): Promise<void> {
-		if (!row) return;
-		if (this.#isAway) {
-			if (!this.opened.peek()) this.#next = row;
-			return;
-		}
+		if (!row || this.#isAway) return;
 		if (!row.window) {
 			this.say(`${row.name} runs in a terminal outside tmux, so it cannot be opened here.`, true);
 			return;
@@ -389,9 +383,6 @@ export class HomeModel {
 			if (row.session) this.#visits.set(new Map(this.#visits.peek()).set(row.session.pid, Date.now()));
 			void this.#readWindows();
 			void this.#readPicture();
-			const next = this.#next;
-			this.#next = undefined;
-			if (next) void this.open(next);
 		}
 	}
 

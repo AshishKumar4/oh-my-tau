@@ -378,6 +378,10 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			}, "the pane opened again");
 			pty.type("again\r");
 			await until(() => showing(lab, "=work:", "got:halfagain"), "the line of the text before and after");
+			// In the list, x and Enter close the window: after the Enter that opens it again, they are for the pane.
+			pty.type(`${BACK}\rx\r`);
+			await until(() => showing(lab, "=work:", "got:x"), "what was typed right after opening it again");
+			expect((await lab.windows()).map(window => window.name)).toEqual(["lines"]);
 		},
 		TEST_MS,
 	);
@@ -454,6 +458,38 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			expect(await showing(lab, "=work:", "third")).toBe(false);
 			expect(fs.existsSync(runtime)).toBe(false);
 			expect(home.child.exitCode).toBeNull();
+		},
+		TEST_MS,
+	);
+
+	it(
+		"passes on nothing after typing that tmux could not read, which could run half a line",
+		async () => {
+			await using lab = new Lab();
+			// Home finds this folder from where it runs, tmux looks for it from where the session began.
+			fs.mkdirSync(lab.path("run"));
+			lab.env.XDG_RUNTIME_DIR = path.relative(process.cwd(), lab.path("run"));
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "unread", "-c", lab.path(""), "--", ...LINES]);
+			const server = Number((await lab.tmux(["display-message", "-p", "#{pid}"])).trim());
+			await using pty = new Pty(90, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("unread");
+			await home.open();
+			await lab.tmux(["send-keys", "-t", "=work:", "half"]);
+			process.kill(server, "SIGSTOP");
+			try {
+				pty.type("of it");
+				await Bun.sleep(300);
+				pty.type("\r");
+				await Bun.sleep(300);
+			} finally {
+				process.kill(server, "SIGCONT");
+			}
+			await until(() => pty.sees("tmux could not read"), "Home saying why it came back");
+			await Bun.sleep(300);
+			expect(await lab.tmux(["capture-pane", "-p", "-t", "=work:"])).not.toContain("got:");
+			expect(await lab.tmux(["list-buffers"])).toBe("");
+			expect(fs.readdirSync(lab.path("run/omp/home"))).toEqual([]);
 		},
 		TEST_MS,
 	);
