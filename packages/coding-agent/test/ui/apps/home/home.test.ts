@@ -3,7 +3,7 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { HubLink } from "../../../../src/home/hub-link";
-import type { TerminalWindow, Workspace } from "../../../../src/home/workspace";
+import type { OpenPane, TerminalWindow, Workspace } from "../../../../src/home/workspace";
 import type { HubSession } from "../../../../src/remote/hub";
 import { Home } from "../../../../src/ui/apps/home/home";
 import { HomeModel, type HomeRow } from "../../../../src/ui/apps/home/model";
@@ -50,7 +50,11 @@ const windowOf = (pid: number, more: Partial<TerminalWindow> = {}): TerminalWind
 });
 
 /** Home over a hub and terminals that only note what is asked of them. */
-async function open(sessions: HubSession[], windows: TerminalWindow[]) {
+async function open(
+	sessions: HubSession[],
+	windows: TerminalWindow[],
+	within?: (row: HomeRow, model: HomeModel) => Promise<void>,
+) {
 	const asked: Record<string, unknown>[] = [];
 	const opened: string[] = [];
 	const closed: string[] = [];
@@ -89,11 +93,14 @@ async function open(sessions: HubSession[], windows: TerminalWindow[]) {
 		close: async id => void closed.push(id),
 		tidy: async () => {},
 	};
-	const model = new HomeModel({
+	const model: HomeModel = new HomeModel({
 		hub,
 		workspace,
 		cwd: "/work/here",
-		open: async (row: HomeRow) => void opened.push(row.name),
+		open: async (row: HomeRow) => {
+			opened.push(row.name);
+			await within?.(row, model);
+		},
 		quit: () => void (isOver = true),
 	});
 	model.run();
@@ -268,6 +275,58 @@ test("a key never reaches a row that took the place of the one on screen", async
 	other.send({ t: "sessions", changed: [{ ...session(5, "fresh", "working"), sessionId: "id-next" }] });
 	other.pressUnseen("x");
 	expect(other.screen()).not.toContain("End ");
+});
+
+test("Enter opens the pane whose picture is on screen, not the one that became the active one of its window", async () => {
+	const pane = (id: number, active: boolean) => ({ id: `%${id}`, tty: `/dev/pts/${id}`, pid: id, active });
+	const windows = [windowOf(1), windowOf(5, { panes: [pane(5, true), pane(6, false)] })];
+	const panes: (string | undefined)[] = [];
+	const home = await open([session(1, "docs", "idle")], windows, async row => void panes.push(row.pane?.id));
+	await home.press("down");
+	await Bun.sleep(450);
+	expect(home.screen()).toContain("on %5");
+	// The other pane becomes the active one, and the list has not heard of it: picture and Enter are of the first.
+	windows[1] = windowOf(5, { panes: [pane(5, false), pane(6, true)] });
+	await home.press("enter");
+	expect(panes).toEqual(["%5"]);
+	// Coming back read the list. The row is of the other pane now, which nobody has seen: Enter does nothing yet.
+	await Bun.sleep(600);
+	home.pressUnseen("enter");
+	expect(panes).toEqual(["%5"]);
+	await Bun.sleep(600);
+	expect(home.screen()).toContain("on %6");
+	await home.press("enter");
+	expect(panes).toEqual(["%5", "%6"]);
+});
+
+test("what is typed as a pane ends by itself closes nothing in the list", async () => {
+	const ended = Promise.withResolvers<void>();
+	const pane: OpenPane = {
+		closed: ended.promise,
+		version: () => 0,
+		view: () => ({ rows: [] }),
+		cursorStyle: () => 0,
+		mouseTracking: () => "click",
+		key() {},
+		paste() {},
+		mouse() {},
+		resize() {},
+		close() {},
+	};
+	const home = await open([session(1, "docs", "idle")], [windowOf(1), windowOf(2)], async (row, model) => {
+		model.opened.set({ pane, row });
+		await pane.closed;
+		model.opened.set(undefined);
+	});
+	await home.press("down", "enter");
+	ended.resolve();
+	await Bun.sleep(5);
+	await home.press("x", "enter");
+	expect(home.closed).toEqual([]);
+	// Once the typing has stopped, keys are Home's again.
+	await Bun.sleep(600);
+	await home.press("x", "enter");
+	expect(home.closed).toHaveLength(1);
 });
 
 test("Tab goes on in the folder that was pasted, and a folder that is not there cannot be chosen", async () => {

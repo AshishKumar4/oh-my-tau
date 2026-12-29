@@ -25,10 +25,8 @@ async function openWithin(
 	row: HomeRow,
 	size: { columns: () => number; rows: () => number },
 ): Promise<void> {
-	// The pane of its session, or the one that is active in its window.
-	const listed = row.window?.panes.find(pane => (row.session ? pane.id === row.screen : pane.active));
-	if (!listed) return;
-	const pane = workspace.open(listed, { columns: size.columns(), rows: size.rows() - 1 });
+	if (!row.pane) return;
+	const pane = workspace.open(row.pane, { columns: size.columns(), rows: size.rows() - 1 });
 	model.opened.set({ pane, row });
 	const host = shell.host;
 	const stop = createRoot(dispose => {

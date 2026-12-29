@@ -12,7 +12,13 @@ import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
-import { BACK_KEY, type OpenPane, type TerminalWindow, type Workspace } from "../../../home/workspace";
+import {
+	BACK_KEY,
+	type OpenPane,
+	type TerminalPane,
+	type TerminalWindow,
+	type Workspace,
+} from "../../../home/workspace";
 import type { HubSession } from "../../../remote/hub";
 import type { RecentWork } from "../../../remote/pc";
 import { splitCardTitle } from "../../../utils/title-card";
@@ -42,8 +48,8 @@ export interface HomeRow {
 	since: number;
 	session?: HubSession;
 	window?: TerminalWindow;
-	/** What Home shows and opens of it: the pane of the session, or the window. */
-	screen?: string;
+	/** What Home shows and opens of it: the pane of the session, or the one that was active in the window. */
+	pane?: TerminalPane;
 }
 
 /** The selected row, and what stands in for it once it is gone: what is in its window now, or its neighbor. */
@@ -103,7 +109,7 @@ function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow
 			since: session.since,
 			session,
 			window,
-			screen: window?.panes.find(pane => pane.tty === tty)?.id,
+			pane: window?.panes.find(pane => pane.tty === tty),
 		});
 	}
 	for (const window of windows) {
@@ -115,7 +121,7 @@ function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow
 			topic: plain([window.name ? window.command : undefined, shown(window.cwd)].filter(Boolean).join("  ")),
 			since: window.activeAt,
 			window,
-			screen: window.id,
+			pane: window.panes.find(pane => pane.active),
 		});
 	}
 	const place = (row: HomeRow) => SECTIONS.indexOf(row.section);
@@ -145,10 +151,19 @@ async function foldersAt(typed: string): Promise<string[]> {
 	return [...(isWhole ? [full] : []), ...below.map(entry => path.join(parent, entry.name)).sort()];
 }
 
+/** A pane and what it runs: another process in it is another terminal. */
+function paneKey({ pane }: HomeRow): string | undefined {
+	return pane && `${pane.id} ${pane.pid}`;
+}
+
 /** The same conversation in the same panes. A terminal can open another one under the same pid. */
 function isSame(a: HomeRow, b: HomeRow): boolean {
-	const panes = (row: HomeRow) => row.window?.panes.map(({ id }) => id).join();
-	return a.key === b.key && a.session?.sessionId === b.session?.sessionId && panes(a) === panes(b);
+	const key = (row: HomeRow) => [row.key, row.session?.sessionId, paneKey(row), ...panesOf(row)].join();
+	return key(a) === key(b);
+}
+
+function panesOf({ window }: HomeRow): string[] {
+	return window?.panes.map(({ id }) => id) ?? [];
 }
 
 export class HomeModel {
@@ -190,8 +205,10 @@ export class HomeModel {
 	 * typed since, which is for it: in the list, the same keys close windows. Only the back key takes it back.
 	 */
 	#next: { readonly row: HomeRow; readonly held: (() => void)[] } | undefined;
-	/** When the user last typed for an open pane. */
+	/** When the user last typed for an open pane, or could have. */
 	#typedAt = -Infinity;
+	/** Whether the user came back from the open pane by themselves. */
+	#hasLeft = false;
 	#isReading = false;
 	/** First list line on the screen (kept by the painter). */
 	top = 0;
@@ -240,7 +257,8 @@ export class HomeModel {
 	/** What is on the screen of the selected row, once it was read. */
 	readonly picture: Accessor<readonly string[]> = () => {
 		const picture = this.#picture();
-		return picture && picture.of === this.current()?.screen ? picture.rows : [];
+		const row = this.current();
+		return picture && row && picture.of === paneKey(row) ? picture.rows : [];
 	};
 
 	/** What the selected session asks. */
@@ -330,11 +348,12 @@ export class HomeModel {
 	}
 
 	async #readPicture(): Promise<void> {
-		const screen = this.current()?.screen;
-		if (!screen || this.#isAway || this.#isReading || this.isChoosing()) return;
+		const row = this.current();
+		const of = row && paneKey(row);
+		if (!row?.pane || !of || this.#isAway || this.#isReading || this.isChoosing()) return;
 		this.#isReading = true;
 		try {
-			this.#picture.set({ of: screen, rows: await this.#options.workspace.picture(screen) });
+			this.#picture.set({ of, rows: await this.#options.workspace.picture(row.pane.id) });
 		} catch {
 			// It closed just now; the list says so in a moment.
 			this.#picture.set(undefined);
@@ -371,7 +390,11 @@ export class HomeModel {
 	}
 
 	async open(row = this.#seen(), held: readonly (() => void)[] = []): Promise<void> {
-		if (!row) return;
+		if (!row) {
+			// What follows was typed for what the user thought they opened.
+			this.#typedAt = performance.now();
+			return;
+		}
 		if (this.#isAway) {
 			if (!this.opened.peek()) this.#next = { row, held: [] };
 			return;
@@ -383,14 +406,19 @@ export class HomeModel {
 		this.#isAway = true;
 		this.#pin(row);
 		this.#show("list");
+		this.#hasLeft = false;
+		let isOpen = false;
 		try {
 			const open = this.#options.open(row);
+			isOpen = this.opened.peek() !== undefined;
 			// The pane takes what was typed for it while the last one was put away.
-			if (this.opened.peek()) for (const give of held) give();
+			if (isOpen) for (const give of held) give();
 			await open;
 		} catch (error) {
 			this.say(toError(error).message, true);
 		} finally {
+			// It ended by itself, or did not open: the user can be typing for it now.
+			if (isOpen && !this.#hasLeft) this.#typedAt = performance.now();
 			this.#isAway = false;
 			if (row.session) this.#visits.set(new Map(this.#visits.peek()).set(row.session.pid, Date.now()));
 			void this.#readWindows();
@@ -587,6 +615,7 @@ export class HomeModel {
 
 	/** Leaves the open pane at the user's wish: what is typed from now on is for Home, also the rest of one read. */
 	#comeBack(): void {
+		this.#hasLeft = true;
 		this.#typedAt = -Infinity;
 		this.opened.peek()?.pane.close();
 		this.opened.set(undefined);
