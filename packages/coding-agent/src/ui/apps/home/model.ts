@@ -185,6 +185,11 @@ export class HomeModel {
 	/** What `rename` and `end` were asked for. */
 	#subject: HomeRow | undefined;
 	#isAway = false;
+	/**
+	 * What the user opened while the pane they came back from was still being put away, to open once it is; and what they
+	 * typed since, which is for it: in the list, the same keys close windows. Only the back key takes it back.
+	 */
+	#next: { readonly row: HomeRow; readonly held: (() => void)[] } | undefined;
 	/** When the user last typed for an open pane. */
 	#typedAt = -Infinity;
 	#isReading = false;
@@ -365,8 +370,12 @@ export class HomeModel {
 		if (next) this.select(next);
 	}
 
-	async open(row = this.#seen()): Promise<void> {
-		if (!row || this.#isAway) return;
+	async open(row = this.#seen(), held: readonly (() => void)[] = []): Promise<void> {
+		if (!row) return;
+		if (this.#isAway) {
+			if (!this.opened.peek()) this.#next = { row, held: [] };
+			return;
+		}
 		if (!row.window) {
 			this.say(`${row.name} runs in a terminal outside tmux, so it cannot be opened here.`, true);
 			return;
@@ -375,7 +384,10 @@ export class HomeModel {
 		this.#pin(row);
 		this.#show("list");
 		try {
-			await this.#options.open(row);
+			const open = this.#options.open(row);
+			// The pane takes what was typed for it while the last one was put away.
+			if (this.opened.peek()) for (const give of held) give();
+			await open;
 		} catch (error) {
 			this.say(toError(error).message, true);
 		} finally {
@@ -383,6 +395,9 @@ export class HomeModel {
 			if (row.session) this.#visits.set(new Map(this.#visits.peek()).set(row.session.pid, Date.now()));
 			void this.#readWindows();
 			void this.#readPicture();
+			const next = this.#next;
+			this.#next = undefined;
+			if (next) void this.open(next.row, next.held);
 		}
 	}
 
@@ -586,6 +601,10 @@ export class HomeModel {
 	}
 
 	paste(text: string): boolean {
+		if (this.#next) {
+			this.#next.held.push(() => this.paste(text));
+			return true;
+		}
 		const opened = this.opened.peek();
 		if (opened) {
 			this.#typedAt = performance.now();
@@ -596,6 +615,11 @@ export class HomeModel {
 	}
 
 	key(key: Pick<KeyEvent, "id" | "text" | "kind">): boolean {
+		if (this.#next) {
+			if (key.id === BACK_KEY) this.#next = undefined;
+			else this.#next.held.push(() => this.key(key));
+			return true;
+		}
 		const opened = this.opened.peek();
 		if (opened) {
 			// Every key but Home's own goes to the pane, C-b and ctrl+c too.
@@ -675,6 +699,7 @@ export class HomeModel {
 	 * hint. While one row is asked about, a click beside the hints only takes the question back.
 	 */
 	click(act: string): void {
+		if (this.#next) return;
 		const [kind, ...rest] = act.split(":");
 		if (kind === "back") return this.#comeBack();
 		const value = rest.join(":");
