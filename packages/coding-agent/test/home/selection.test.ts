@@ -151,6 +151,8 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			await until(() => showing(lab, "=work:", "^[[<0;5;5Mk^[[<0;5;5m"), "the key after the press");
 			pty.type(`\r${press(7, 6)}\x1b[<2;9;6M\x1b[<2;9;6m`);
 			await until(() => showing(lab, "=work:", "^[[<0;7;5M^[[<2;9;5M^[[<2;9;5m"), "both buttons");
+			pty.type(`\r${press(7, 6)}\x1b[<64;9;6M${release(7, 6)}`);
+			await until(() => showing(lab, "=work:", "^[[<0;7;5M^[[<64;9;5M^[[<0;7;5m"), "the wheel after the press");
 			pty.type(press(words.x, words.y) + drag(words.x + 4, words.y) + release(words.x + 8, words.y));
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual(["clickable"]);
@@ -237,7 +239,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it("copies the text the user saw when the program writes over it just before the release", () => {
+	it("copies the text the user saw, or nothing, when the program changes it just before the release", () => {
 		const theme = loadThemeSync("dark");
 		const terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
 		terminal.write("rm one.txt\r\n");
@@ -263,6 +265,15 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		expect(copies).toEqual(["rm one.txt"]);
 		// What is there now is not what was copied, so nothing stays marked.
 		expect(screen.view(40, 5, theme).rows[0]).toBe("\x1b[0mrm all.txt\x1b[0m");
+		// A line that came in between was never seen.
+		terminal.write("\x1b[2J\x1b[Hone\r\ntwo\r\nthree");
+		screen.view(40, 5, theme);
+		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0);
+		screen.mouse({ ...left, action: "drag", row: 1, col: 2 }, 1, 2);
+		screen.view(40, 5, theme);
+		terminal.write("\x1b[2;1H\x1b[Lrm all.txt");
+		screen.mouse({ ...left, action: "release", row: 2, col: 2 }, 2, 2);
+		expect(copies).toEqual(["rm one.txt"]);
 	});
 
 	it(

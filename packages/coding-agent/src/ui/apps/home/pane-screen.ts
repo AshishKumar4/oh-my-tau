@@ -196,7 +196,10 @@ export class PaneScreen {
 				if (lines) this.#scrollBy(lines);
 				return this.#extend(row, col);
 			}
-			if (asked) return this.pane.mouse(event, x, y);
+			if (asked) {
+				this.#passHeld();
+				return this.pane.mouse(event, x, y);
+			}
 			if (lines) this.#scrollBy(lines);
 			return;
 		}
@@ -382,11 +385,22 @@ export class PaneScreen {
 		this.#edge = undefined;
 	}
 
+	/** Whether the lines from the first to the last of `range` are those the user saw between them. */
+	#isAsDrawn(buffer: BufferView, range: Range): boolean {
+		const from = this.#shown.findIndex(line => line === buffer.getLine(range.first));
+		const to = this.#shown.findIndex(line => line === buffer.getLine(range.last));
+		if (from < 0 || to < 0) return true;
+		return (
+			to - from === range.last - range.first &&
+			this.#shown.slice(from, to).every((line, row) => line === buffer.getLine(range.first + row))
+		);
+	}
+
 	/** Copies what the selection covers as the user saw it, and keeps what output could change to tell when it does. */
 	#copy(): void {
 		const selection = this.#selection;
 		const range = selection && this.#range(selection.buffer);
-		if (!selection || !range) {
+		if (!selection || !range || !this.#isAsDrawn(selection.buffer, range)) {
 			this.unselect();
 			return;
 		}
