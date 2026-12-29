@@ -192,8 +192,10 @@ function lastLine(text: string): string | undefined {
  * transcript when it serves none.
  */
 class SessionWatch {
-	readonly #socket: Socket;
+	readonly #pid: number;
 	readonly #changed: (delay?: number) => void;
+	readonly #closed: () => void;
+	#socket: Socket;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
 	#tool: { id: string; name: string; line: string } | undefined;
@@ -215,24 +217,39 @@ class SessionWatch {
 	#leaf: string | null = null;
 
 	constructor(pid: number, changed: (delay?: number) => void, closed: () => void) {
+		this.#pid = pid;
 		this.#changed = changed;
-		this.#socket = createConnection(sessionEndpoint(pid));
+		this.#closed = closed;
+		this.#socket = this.#connect();
+	}
+
+	/** Tries the socket again. What the transcript told until now stays. */
+	retry(): void {
+		if (!this.#isClosed) this.#socket = this.#connect();
+	}
+
+	#connect(): Socket {
+		const socket = createConnection(sessionEndpoint(this.#pid));
 		const decoder = new RpcFrameDecoder();
 		const read = lineReader(line => {
 			const frame = decoder.push(line);
 			if (isRecord(frame)) this.#onFrame(frame);
 		});
-		this.#socket.on("data", read);
-		this.#socket.on("error", () => {});
-		this.#socket.on("close", () => {
+		socket.on("data", read);
+		socket.on("error", () => {});
+		socket.on("close", () => {
 			this.#ready = false;
 			this.#dialogs.clear();
-			changed();
-			closed();
+			this.#changed();
+			this.#closed();
 		});
-		this.#send({ type: "negotiate_protocol", protocolVersion: 2 });
-		this.#send({ type: "set_form_dialog", format: "fields" });
-		this.#send({ type: "follow", limit: 12 });
+		const requests = [
+			{ type: "negotiate_protocol", protocolVersion: 2 },
+			{ type: "set_form_dialog", format: "fields" },
+			{ type: "follow", limit: 12 },
+		];
+		for (const request of requests) socket.write(`${JSON.stringify(request)}\n`);
+		return socket;
 	}
 
 	/** Its transcript ends in the middle of a turn. */
@@ -386,6 +403,8 @@ class SessionWatch {
 			case "response":
 				if (frame.command !== "follow" || !isRecord(frame.data)) return;
 				this.#ready = true;
+				this.#transcript?.close();
+				this.#transcript = undefined;
 				this.#show(frame.data as unknown as RpcFollowSnapshot);
 				break;
 			case "snapshot":
@@ -438,7 +457,6 @@ export class Hub {
 	readonly #agy = new AgyAccounts();
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
-	readonly #joinedAt = new Map<number, number>();
 	#windows = new Map<number, string>();
 	#windowTimer: NodeJS.Timeout | undefined;
 	#peerTimer: NodeJS.Timeout | undefined;
@@ -581,7 +599,6 @@ export class Hub {
 			if (this.#peers.has(pid)) continue;
 			watch.close();
 			this.#watches.delete(pid);
-			this.#joinedAt.delete(pid);
 		}
 		const joined = [...this.#peers.keys()].filter(pid => !this.#watches.has(pid));
 		for (const pid of joined) this.#watch(pid);
@@ -592,8 +609,7 @@ export class Hub {
 	}
 
 	#watch(pid: number): void {
-		const joinedAt = this.#joinedAt.get(pid) ?? Date.now();
-		this.#joinedAt.set(pid, joinedAt);
+		const joinedAt = Date.now();
 		const watch = new SessionWatch(
 			pid,
 			delay => this.#changed(delay),
@@ -601,9 +617,7 @@ export class Hub {
 				if (this.#watches.get(pid) !== watch) return;
 				this.#readIfSilent(this.#peers.get(pid));
 				if (Date.now() - joinedAt > SOCKET_WAIT_MS) return;
-				setTimeout(() => {
-					if (this.#watches.get(pid) === watch && !this.#lifetime.signal.aborted) this.#watch(pid);
-				}, SOCKET_RETRY_MS).unref();
+				setTimeout(() => watch.retry(), SOCKET_RETRY_MS).unref();
 			},
 		);
 		this.#watches.set(pid, watch);
