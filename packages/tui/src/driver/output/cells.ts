@@ -2,6 +2,7 @@
  * A normalized row as the cells it puts on screen, and the bytes that turn one such row into another by drawing only
  * the columns between the first and the last that differ.
  */
+import { tmuxWidth } from "@oh-my-pi/pi-utils/vterm/tmux-text";
 import { SgrState, sgrParams } from "../../text/ansi";
 import { pieces } from "../../text/width";
 import { ERASE_LINE_RIGHT, position, SGR_RESET } from "./ansi";
@@ -27,9 +28,29 @@ export interface RowCells {
 	readonly looks: readonly string[];
 	/** The escapes in effect at each column, which draw the text from there on as the whole row would. */
 	readonly opens: readonly string[];
+	/** The link open where each column's grapheme ends in `text`, escapes within it counted; "" for none. */
+	readonly links: readonly string[];
 	/** Where each column's grapheme starts in `text`, and where it ends. */
 	readonly starts: readonly number[];
 	readonly ends: readonly number[];
+	/** Whether some terminal draws the grapheme of each column wider or narrower than it is counted here. */
+	readonly unsure: readonly boolean[];
+}
+
+/** Marks that every terminal puts on the character before them: those that space nothing, but variation selectors. */
+const MARKS = /^(?:(?![\u{fe00}-\u{fe0f}\u{e0100}-\u{e01ef}])\p{Mn})*$/u;
+
+/**
+ * Whether every terminal draws `glyph` `width` columns wide: one codepoint, with marks on it at most, of a width the
+ * tables of terminals and tmux agree on (not one tmux widens, nor a soft hyphen). Joined emoji and skin tones are not.
+ * Characters of ambiguous width count narrow, as all widths here do: a terminal that draws them wide moves every row
+ * that holds one, drawn whole too.
+ */
+function isSure(glyph: string, width: number): boolean {
+	if (glyph.length === 1 && glyph < "\u00a0") return true;
+	const codepoint = glyph.codePointAt(0)!;
+	const base = String.fromCodePoint(codepoint);
+	return MARKS.test(glyph.slice(base.length)) && tmuxWidth(codepoint) === width;
 }
 
 /** The link an OSC 8 sequence opens, as the sequence itself, or "" for one that closes it. */
@@ -47,6 +68,7 @@ export function rowCells(text: string, width: number): RowCells | undefined {
 	const glyphs: string[] = [];
 	const looks: string[] = [];
 	const opens: string[] = [];
+	const links: string[] = [];
 	const starts: number[] = [];
 	const ends: number[] = [];
 	const state = new SgrState();
@@ -59,8 +81,10 @@ export function rowCells(text: string, width: number): RowCells | undefined {
 		at += piece.text.length;
 		if (piece.escape) {
 			const params = sgrParams(piece.text);
-			if (params !== undefined) state.apply(params);
-			else if (piece.text.startsWith(HYPERLINK_OPEN)) link = linkOf(piece.text);
+			// What the state cannot tell, only the whole row draws as it was.
+			if (params !== undefined) {
+				if (!state.apply(params)) return undefined;
+			} else if (piece.text.startsWith(HYPERLINK_OPEN)) link = linkOf(piece.text);
 			else return undefined;
 			open = `${state.open()}${link}`;
 			blank = state.marksBlank || link ? open : "";
@@ -70,7 +94,11 @@ export function rowCells(text: string, width: number): RowCells | undefined {
 			// A mark that joins the grapheme before it; one with none before, or sized text, is drawn whole.
 			const last = glyphs.length - 1;
 			if (last < 0 || piece.text.startsWith("\x1b") || glyphs[last] === TAIL) return undefined;
+			// Escapes between the two are within the grapheme's text now: so is a link they open. A blank with a mark on
+			// it is a blank no more: its colors show.
 			glyphs[last] += piece.text;
+			looks[last] = opens[last]!;
+			links[last] = link;
 			ends[last] = at;
 			continue;
 		}
@@ -78,26 +106,30 @@ export function rowCells(text: string, width: number): RowCells | undefined {
 		glyphs.push(piece.text);
 		looks.push(piece.text === " " ? blank : open);
 		opens.push(open);
+		links.push(link);
 		starts.push(start);
 		ends.push(at);
 		if (piece.width === 2) {
 			glyphs.push(TAIL);
 			looks.push(open);
 			opens.push(open);
+			links.push(link);
 			starts.push(start);
 			ends.push(at);
 		}
 	}
+	const unsure = glyphs.map((glyph, column) => glyph !== TAIL && !isSure(glyph, glyphs[column + 1] === TAIL ? 2 : 1));
 	// As the whole row is drawn: the blanks it ends in that show nothing are erased, with what is past its text.
 	let end = glyphs.length;
 	while (end > 0 && glyphs[end - 1] === " " && looks[end - 1] === "") end--;
 	for (let column = end; column < width; column++) {
 		glyphs[column] = ERASED;
 		looks[column] = "";
-		opens[column] = "";
+		opens[column] = links[column] = "";
+		unsure[column] = false;
 		starts[column] = ends[column] = text.length;
 	}
-	return { text, glyphs, looks, opens, starts, ends };
+	return { text, glyphs, looks, opens, links, starts, ends, unsure };
 }
 
 const same = (before: RowCells, after: RowCells, column: number) =>
@@ -112,12 +144,20 @@ export function changedColumns(before: RowCells, after: RowCells, row: number): 
 	let first = 0;
 	while (first < width && same(before, after, first)) first++;
 	if (first === width) return "";
-	// A flag joins into one grapheme only after a cell drawn just before it (kitty leaves it two after an erased
-	// cell): it is drawn after the column before it, as in the whole row.
-	if (first > 0 && REGIONAL.test(after.glyphs[first]!)) first -= after.glyphs[first - 1] === TAIL ? 2 : 1;
 	// Both columns of a wide grapheme look alike, so neither end parts one: what is drawn holds it whole.
 	let last = width - 1;
 	while (same(before, after, last)) last--;
+	// A terminal may draw a grapheme wider or narrower than counted, which moves all after it, past the screen's edge
+	// too, where the last column holds what came last: from before the first such, where columns are sure, what
+	// changed is drawn on to the end of the row, as the whole row would.
+	const unsure = after.unsure.findIndex((isUnsure, column) => isUnsure || before.unsure[column] === true);
+	if (unsure >= 0 && unsure <= last) {
+		first = Math.min(first, unsure);
+		last = width - 1;
+	}
+	// A flag joins into one grapheme only after a cell drawn just before it (kitty leaves it two after an erased
+	// cell): it is drawn after the column before it, as in the whole row.
+	if (first > 0 && REGIONAL.test(after.glyphs[first]!)) first -= after.glyphs[first - 1] === TAIL ? 2 : 1;
 	// The columns the row leaves erased are erased all, as the whole row would, when what changed reaches them.
 	let blanks = width;
 	while (blanks > 0 && after.glyphs[blanks - 1] === ERASED) blanks--;
@@ -125,12 +165,10 @@ export function changedColumns(before: RowCells, after: RowCells, row: number): 
 	const end = erases ? blanks - 1 : last;
 	let out = position(row, erases ? Math.min(first, blanks) : first);
 	if (end >= first) {
-		const open = after.opens[first]!;
-		const close = after.opens[end]!;
-		const drawn = `${open}${after.text.slice(after.starts[first], after.ends[end])}`;
+		const drawn = `${after.opens[first]}${after.text.slice(after.starts[first], after.ends[end])}`;
 		out += drawn;
 		if (drawn.includes("\x1b[")) out += SGR_RESET;
-		if (close.includes(HYPERLINK_OPEN)) out += HYPERLINK_CLOSE;
+		if (after.links[end]) out += HYPERLINK_CLOSE;
 	}
 	return erases ? `${out}${ERASE_LINE_RIGHT}` : out;
 }

@@ -58,7 +58,28 @@ function random(seed: number): (below: number) => number {
 	};
 }
 
-const TEXTS = ["a", "b", "xyz", " ", "   ", "漢", "字", "👩‍💻", "👨‍💻", "e\u0301", "e\u0300", "🇯🇵", "─", "é", "1"];
+/** Text, some of it of a width terminals and tmux draw otherwise than counted: a skin tone, ☝, a soft hyphen. */
+const TEXTS = [
+	"a",
+	"b",
+	"xyz",
+	" ",
+	"   ",
+	"漢",
+	"字",
+	"👩‍💻",
+	"👨‍💻",
+	"e\u0301",
+	"e\u0300",
+	"🇯🇵",
+	"─",
+	"é",
+	"1",
+	"👍🏽",
+	"☝",
+	"\u00ad",
+	"\u200b",
+];
 const STYLES = [
 	"\x1b[0m",
 	"\x1b[m",
@@ -81,6 +102,10 @@ const STYLES = [
 	"\x1b[7m",
 	"\x1b[27m",
 	"\x1b[9m",
+	"\x1b[21m",
+	"\x1b[6m",
+	"\x1b[5m",
+	"\x1b[25m",
 	"\x1b]8;;https://a.example\x1b\\",
 	"\x1b]8;;https://b.example\x07",
 	"\x1b]8;;\x1b\\",
@@ -214,6 +239,54 @@ describe("the alternate screen drawn by changed columns", () => {
 		);
 	});
 
+	it("closes a link opened within a grapheme, before a mark that joins it, where what is drawn ends", () => {
+		const link = "\x1b]8;;https://a.example\x1b\\";
+		const vt = new Vt({ columns: 20, rows: 2 });
+		show(vt, [`ab ${link}\u200btext\x1b]8;;\x1b\\`, "dock"]);
+		// The blank before the opener takes a color: what is drawn ends with the opener; the next row is drawn after it.
+		const after = [`ab\x1b[41m \x1b[49m${link}\u200btext\x1b]8;;\x1b\\`, "dick"];
+		show(vt, after);
+		expect(looks(vt.term)).toEqual(looks(wholeOn(20, 2, after).term));
+	});
+
+	it("draws from before a grapheme whose width a terminal may draw otherwise: joined, or tmux's own", () => {
+		for (const unsure of ["👍🏽", "☝", "a\u200d"]) {
+			const vt = new Vt({ columns: 20, rows: 1 });
+			show(vt, [`ab${unsure} v1`]);
+			const mark = vt.writes.length;
+			show(vt, [`ab${unsure} v2`]);
+			expect(vt.since(mark)).toContain(`${unsure} v2`);
+			expect(vt.since(mark)).not.toContain("ab");
+		}
+	});
+
+	it("draws a row whole whose style the state cannot tell, such as a font", () => {
+		const vt = new Vt({ columns: 20, rows: 1 });
+		show(vt, ["\x1b[11mfancy\x1b[10m text 1"]);
+		const mark = vt.writes.length;
+		show(vt, ["\x1b[11mfancy\x1b[10m text 2"]);
+		expect(vt.since(mark)).toContain("\x1b[11mfancy");
+	});
+
+	it("keeps a double underline, as SGR 21 makes it, and a rapid blink", () => {
+		for (const [style, off] of [
+			["\x1b[21m", "\x1b[24m"],
+			["\x1b[6m", "\x1b[25m"],
+		]) {
+			const vt = new Vt({ columns: 20, rows: 1 });
+			const before = `${style}marked${off} plain`;
+			show(vt, [before]);
+			const after = `${style}marked${off} plain!`;
+			show(vt, [after]);
+			// Only what was added is drawn, and the row looks as drawn whole.
+			expect(looks(vt.term)).toEqual(looks(wholeOn(20, 1, [after]).term));
+			const mark = vt.writes.length;
+			show(vt, [`${style}marked plain!`]);
+			expect(vt.since(mark)).toContain(style);
+			expect(looks(vt.term)).toEqual(looks(wholeOn(20, 1, [`${style}marked plain!`]).term));
+		}
+	});
+
 	it("sends nothing for a row that looks the same, written another way", () => {
 		const vt = new Vt({ columns: 20, rows: 2 });
 		show(vt, ["\x1b[31mred\x1b[0m text  ", "ab"]);
@@ -258,6 +331,19 @@ describe.skipIf(!Bun.which("tmux"))("the alternate screen drawn by changed colum
 					shown(`whole${seed}`, whole.writes.join(""), columns, rows),
 				]);
 				expect({ seed, screen: changed }).toEqual({ seed, screen: drawn });
+			}
+			// tmux 3.6 draws a skin tone after its emoji in a cell of its own, ☝ wide, a soft hyphen narrow: a digit
+			// changed after them goes where tmux has it.
+			for (const [at, unsure] of ["👍🏽", "☝", "a\u00adb"].entries()) {
+				const vt = new Vt({ columns: 20, rows: 1 });
+				show(vt, [`prefix${unsure} v1`]);
+				show(vt, [`prefix${unsure} v2`]);
+				const whole = wholeOn(20, 1, [`prefix${unsure} v2`]);
+				const [changed, drawn] = await Promise.all([
+					shown(`unsure${at}`, vt.writes.join(""), 20, 1),
+					shown(`unsureWhole${at}`, whole.writes.join(""), 20, 1),
+				]);
+				expect({ unsure, screen: changed }).toEqual({ unsure, screen: drawn });
 			}
 		} finally {
 			await tmux("kill-server");
