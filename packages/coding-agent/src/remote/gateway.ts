@@ -117,8 +117,11 @@ export class Gateway {
 		});
 	}
 
-	stop(): void {
-		void this.#server?.stop(true);
+	/** Settles once every phone's connection closed and the panes they looked at gave back what they changed. */
+	async stop(): Promise<void> {
+		const closing = [...this.#phones].map(phone => phone.data.hub?.close());
+		await this.#server?.stop(true);
+		await Promise.all(closing);
 	}
 
 	/** Offer pairing to one phone; resolves with it, or undefined when nobody paired in time. */

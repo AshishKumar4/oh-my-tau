@@ -8,7 +8,7 @@
  */
 import * as path from "node:path";
 import { type IpcConnection, IpcConnection as Ipc, ipcEndpoint, IpcServer } from "@oh-my-pi/pi-natives";
-import { getBaseConfigRoot, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { getBaseConfigRoot, isRecord, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { Gateway, type PairingOffer } from "./gateway";
 import { Hub } from "./hub";
 import { DeviceStore, loadIdentity, type RemoteDevice } from "./identity";
@@ -28,8 +28,11 @@ function controlEndpoint(): string {
 	return ipcEndpoint(path.join(getBaseConfigRoot(), "run"), "remote");
 }
 
-/** Serve until `signal` aborts. */
-export async function serveRemote(signal: AbortSignal, port = REMOTE_PORT): Promise<void> {
+/**
+ * Starts serving, for as long as the process runs: a stop signal or a hangup closes the phones' connections first,
+ * and the windows their views sized get their size back, before it ends.
+ */
+export async function serveRemote(port = REMOTE_PORT): Promise<void> {
 	const identity = await loadIdentity();
 	const devices = new DeviceStore();
 	const hub = new Hub();
@@ -81,13 +84,17 @@ export async function serveRemote(signal: AbortSignal, port = REMOTE_PORT): Prom
 
 	try {
 		gateway.start(port);
-		hub.start();
-		await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
-	} finally {
-		gateway.stop();
+	} catch (error) {
+		await control.close();
+		throw error;
+	}
+	hub.start();
+	postmortem.exitCleanlyOnStopSignals();
+	postmortem.register("remote-serve", async () => {
+		await gateway.stop();
 		hub.stop();
 		await control.close();
-	}
+	});
 }
 
 /** Talk to the running service; rejects when none runs. */

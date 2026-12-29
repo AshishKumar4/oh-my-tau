@@ -65,6 +65,12 @@ const BLANK: Shown = { cells: [], wrapped: false, runs: [], key: "[]" };
 /** At most how many history lines one answer holds. */
 export const LINES_AT_ONCE = 500;
 
+/**
+ * Styles a view's dictionary holds before it starts anew, about a megabyte: a program that keeps changing true
+ * colors, such as a gradient, would grow it for as long as the view is open.
+ */
+export const STYLES_AT_MOST = 4096;
+
 function colorOf(mode: number, value: number): Color | undefined {
 	if (mode === 1) return value;
 	if (mode === 2) return `#${value.toString(16).padStart(6, "0")}`;
@@ -112,7 +118,7 @@ export class ScreenEncoder {
 	readonly #styles: Style[] = [{}];
 	readonly #byKey = new Map<string, number>([["{}", 0]]);
 	/** The ids of each rendition, narrow and wide: renditions are shared by the cells that have them. */
-	readonly #ids = new WeakMap<Readonly<CellAttributes>, number[]>();
+	#ids = new WeakMap<Readonly<CellAttributes>, number[]>();
 	/** Styles the client has not heard of yet. */
 	#fresh: number[] = [];
 	/** The terminal the client's line numbers are of, and what is added to its own to get them. */
@@ -132,7 +138,11 @@ export class ScreenEncoder {
 		const { active, normal } = terminal.buffer;
 		const alternate = active === terminal.buffer.alternate;
 		const { cols: columns, rows } = terminal;
-		const renewed = terminal !== this.#terminal;
+		// Styles start anew as a new picture does: the rows the client has are sent again, and the history lines it
+		// has, of the old styles, are no longer the ones of their numbers.
+		const forgets = this.#styles.length > STYLES_AT_MOST;
+		if (forgets) this.#forget();
+		const renewed = terminal !== this.#terminal || forgets;
 		if (renewed) {
 			// A new picture, of a history tmux may have wrapped anew: its numbers go on past all the old ones.
 			if (this.#terminal) this.#base = this.#lines[1] - normal.trimmed;
@@ -196,21 +206,35 @@ export class ScreenEncoder {
 		return step;
 	}
 
-	/** History lines `[from, to)` as the client numbers them, of the terminal it has: at most {@link LINES_AT_ONCE}. */
+	/**
+	 * History lines `[from, to)` as the client numbers them, of the terminal it has: at most {@link LINES_AT_ONCE}, of
+	 * those its last step told of and the terminal still keeps. The terminal may have dropped its oldest lines since,
+	 * which moves where each number is, never what it names.
+	 */
 	lines(from: number, to: number): Pick<Step, "rows" | "styles"> {
 		const normal = this.#terminal?.buffer.normal;
 		if (!normal) return { rows: [] };
-		const [first, top] = this.#lines;
-		const start = Math.max(from, first);
-		const end = Math.min(to, top, start + LINES_AT_ONCE);
+		const kept = this.#base + normal.trimmed;
+		const start = Math.max(from, this.#lines[0], kept);
+		const end = Math.min(to, this.#lines[1], kept + normal.baseY, start + LINES_AT_ONCE);
 		const rows: Row[] = [];
 		for (let number = start; number < end; number++) {
-			const row = this.#row(normal.getLine(number - first), BLANK);
+			const row = this.#row(normal.getLine(number - kept), BLANK);
 			rows.push(row.wrapped ? [number, row.runs, true] : [number, row.runs]);
 		}
 		const answer: Pick<Step, "rows" | "styles"> = { rows };
 		this.#tell(answer);
 		return answer;
+	}
+
+	/** Forgets every style but the plain one, and that the client has any row: ids are given anew from 1. */
+	#forget(): void {
+		this.#styles.length = 1;
+		this.#byKey.clear();
+		this.#byKey.set("{}", 0);
+		this.#ids = new WeakMap();
+		this.#fresh = [];
+		this.#shown = this.#shown.map(() => BLANK);
 	}
 
 	/** Styles that came since: before the rows that use them, in the same frame. */
@@ -238,15 +262,25 @@ export class ScreenEncoder {
 		return scroll;
 	}
 
-	/** How far the rows moved up, as a program on the alternate screen scrolls: the move most rows agree on. */
+	/**
+	 * How far the rows moved up, as a program on the alternate screen scrolls: the move most rows agree on, of the rows
+	 * that the client has once. A row it has many times, as a line of a frame, tells nothing of a move, and it is
+	 * where it was already: so each row votes once at most.
+	 */
 	#moved(now: readonly Shown[], shown: readonly Shown[]): number {
-		const at = new Map<string, number[]>();
-		for (const [y, row] of shown.entries()) if (row.runs.length > 0) at.set(row.key, [...(at.get(row.key) ?? []), y]);
+		const at = new Map<string, number>();
+		for (const [y, row] of shown.entries()) {
+			if (row.runs.length === 0) continue;
+			// -1: more than once.
+			at.set(row.key, at.has(row.key) ? -1 : y);
+		}
 		const votes = new Map<number, number>();
-		for (const [y, row] of now.entries())
-			for (const was of at.get(row.key) ?? []) votes.set(was - y, (votes.get(was - y) ?? 0) + 1);
+		for (const [y, row] of now.entries()) {
+			const was = at.get(row.key) ?? -1;
+			if (was > y) votes.set(was - y, (votes.get(was - y) ?? 0) + 1);
+		}
 		let best = 0;
-		for (const [move, count] of votes) if (move > 0 && count > (votes.get(best) ?? 0)) best = move;
+		for (const [move, count] of votes) if (count > (votes.get(best) ?? 0)) best = move;
 		return best;
 	}
 

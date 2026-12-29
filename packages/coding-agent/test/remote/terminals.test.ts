@@ -4,6 +4,9 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import { type TerminalsWorkspace, Terminals } from "../../src/remote/terminals";
+import { until } from "../home/lab";
+import { ScreenClient } from "./screen-client";
 import { CLI, type Frame, Home, Wire } from "./wire";
 
 interface Pane {
@@ -186,5 +189,83 @@ describe("terminals over the wire", () => {
 		expect(byKey.get("#")).toEqual({ command: "list-buffers", repeat: false });
 		expect(byKey.get("$")?.command).toBe('command-prompt -I "#S" { rename-session "%%" }');
 		expect(byKey.get("%")).toEqual({ command: "split-window -h", repeat: false });
+	}, 30_000);
+
+	it("keeps the windows of a tmux server that does not answer for a while, and drops them once it ended", async () => {
+		await using home = new Home();
+		await home.tmux(["new-session", "-d", "-s", "work"]);
+		const server = Number((await home.tmux(["display-message", "-p", "#{pid}"])).trim());
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const frames: Frame[] = [];
+		wire.on(
+			frame => frame.t === "terminals",
+			frame => void frames.push(frame),
+		);
+		const [work] = (await wire.ask("terminals")).data as Terminal[];
+		expect(work).toMatchObject({ group: "work" });
+		// Stopped longer than a reading waits for tmux (5 s).
+		process.kill(server, "SIGSTOP");
+		try {
+			await Bun.sleep(7_000);
+		} finally {
+			process.kill(server, "SIGCONT");
+		}
+		expect(frames.filter(frame => Array.isArray(frame.gone))).toEqual([]);
+		await home.tmux(["kill-server"]);
+		await until(() => frames.some(frame => (frame.gone as string[] | undefined)?.includes(work!.id)), "gone");
+	}, 30_000);
+
+	it("stops reading the windows when the only client leaves while its first list is read", async () => {
+		const reading = Promise.withResolvers<void>();
+		let reads = 0;
+		const workspace: TerminalsWorkspace = {
+			windows: async () => {
+				reads++;
+				await reading.promise;
+				return [];
+			},
+			start: async () => ({ id: "", pid: 0 }),
+			rename: async () => {},
+			close: async () => {},
+			target: () => {
+				throw new Error("No terminal here");
+			},
+		};
+		const terminals = new Terminals(workspace);
+		const sent: object[] = [];
+		const client = { send: (frame: object) => void sent.push(frame) };
+		const listed = terminals.follow(client);
+		terminals.leave(client);
+		reading.resolve();
+		await listed;
+		await Bun.sleep(2_500);
+		expect(reads).toBe(1);
+		expect(sent).toEqual([]);
+	}, 30_000);
+
+	it("names nothing on a tmux server it does not list, by label or by socket", async () => {
+		await using home = new Home();
+		await home.tmux(["new-session", "-d", "--", "sleep", "1000"], "other");
+		const [server, window, pane, pid] = (
+			await home.tmux(["display-message", "-p", "#{pid} #{window_id} #{pane_id} #{pane_pid}"], "other")
+		)
+			.trim()
+			.split(" ");
+		const socket = (await home.tmux(["display-message", "-p", "#{socket_path}"], "other")).trim();
+		const names = () => home.tmux(["list-windows", "-F", "#{window_name}"], "other");
+		const before = await names();
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		expect((await wire.ask("terminals")).data).toEqual([]);
+		for (const name of ["other", socket]) {
+			const terminal = `${name}.${server}${window}`;
+			const refused = `${terminal} names no tmux window or pane of this computer`;
+			expect((await wire.ask("terminal", { do: "bindings", terminal })).error).toBe(refused);
+			expect((await wire.ask("terminal", { do: "rename", terminal, name: "x" })).error).toBe(refused);
+			const view = new ScreenClient(wire, name);
+			view.open({ id: `${terminal}${pane}`, pid: Number(pid) }, 60, 20, false);
+			await view.until(() => view.ended !== undefined);
+			expect(view.ended).toBe(`${terminal}${pane} names no tmux window or pane of this computer`);
+		}
+		expect(await names()).toBe(before);
 	}, 30_000);
 });

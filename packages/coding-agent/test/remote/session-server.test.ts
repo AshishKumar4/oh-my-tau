@@ -22,6 +22,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
+import { until } from "../home/lab";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
@@ -329,7 +330,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 				() => {},
 			);
 			open.receive({ type: "follow", id: "follow" });
-			await until(() => frames.find(frame => frame.id === "follow"));
+			await until(() => frames.find(frame => frame.id === "follow"), "the follow");
 			expect(JSON.stringify(frames)).toContain("Old answer");
 
 			frames.length = 0;
@@ -338,7 +339,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			mode.sessionServer = server;
 			await server.start();
 			open.socketUp();
-			const { snapshot } = (await until(() => frames.find(frame => frame.type === "snapshot"))) as {
+			const { snapshot } = (await until(
+				() => frames.find(frame => frame.type === "snapshot"),
+				"the live snapshot",
+			)) as {
 				snapshot: { entries: Frame[]; status: Frame };
 			};
 			expect(snapshot.status.sessionId).toBe(session.sessionManager.getSessionId());
@@ -375,14 +379,3 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		}
 	}, 20_000);
 });
-
-/** What `look` finds, once it finds something. */
-async function until<T>(look: () => T | Promise<T>, ms = 10_000): Promise<NonNullable<T>> {
-	const end = Date.now() + ms;
-	for (;;) {
-		const found = await look();
-		if (found) return found;
-		if (Date.now() > end) throw new Error("Gave up waiting");
-		await Bun.sleep(10);
-	}
-}

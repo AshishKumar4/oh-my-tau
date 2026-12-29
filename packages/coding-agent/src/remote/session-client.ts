@@ -21,12 +21,7 @@ import {
 } from "../modes/rpc/rpc-mode";
 import { RpcOutputWriter, streamDeltaOf } from "../modes/rpc/rpc-output";
 import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
-import {
-	isRpcSessionCommand,
-	rpcError,
-	RpcSessionCommands,
-	rpcSuccess,
-} from "../modes/rpc/rpc-session-commands";
+import { isRpcSessionCommand, rpcError, RpcSessionCommands, rpcSuccess } from "../modes/rpc/rpc-session-commands";
 import { RpcSessionEventForwarder } from "../modes/rpc/rpc-session-events";
 import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type { RpcCommand, RpcFormFormat, RpcResponse } from "../modes/rpc/rpc-types";

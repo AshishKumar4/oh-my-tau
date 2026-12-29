@@ -124,6 +124,12 @@ type Send = (text: string) => boolean;
 
 /** Sessions one phone may have open at a time. */
 const MAX_OPEN = 8;
+/**
+ * Views one client may have open at a time. Each is a tmux control client, about 2 MB of its own, and holds the
+ * pane's screen and history here, about 3 MB at 100 columns with a full history: enough for every pane of a few
+ * split windows at once.
+ */
+const MAX_VIEWS = 32;
 
 /** One connected client. */
 export class HubClient {
@@ -131,6 +137,10 @@ export class HubClient {
 	readonly #send: Send;
 	readonly #open = new Map<number, OpenSession>();
 	readonly #views = new Map<ViewName, PaneView>();
+	/** Answers of history lines that wait for the transport to take more, as the steps of views do. */
+	readonly #lines: (() => void)[] = [];
+	#closed: Promise<void> | undefined;
+	#flowing = true;
 
 	constructor(hub: Hub, send: Send) {
 		this.#hub = hub;
@@ -138,7 +148,17 @@ export class HubClient {
 	}
 
 	send(frame: object): void {
-		this.#send(JSON.stringify(frame));
+		this.#sendText(JSON.stringify(frame));
+	}
+
+	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
+	get flowing(): boolean {
+		return this.#flowing;
+	}
+
+	#sendText(text: string): boolean {
+		this.#flowing = this.#send(text);
+		return this.#flowing;
 	}
 
 	receive(text: string): void {
@@ -160,18 +180,24 @@ export class HubClient {
 		else void this.#hub.answer(request, this);
 	}
 
-	/** The network caught up: read on from the sessions. */
+	/** The network caught up: read on from the sessions, answer what waits, and step on. */
 	drained(): void {
+		this.#flowing = true;
 		for (const session of this.#open.values()) session.resume();
+		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
+		for (const view of this.#views.values()) view.drained();
 	}
 
 	/** The client is gone; settles once the panes it looked at gave back what they changed. */
-	async close(): Promise<void> {
-		this.#hub.disconnect(this);
-		for (const session of [...this.#open.values()]) session.close();
-		const views = [...this.#views.values()];
-		for (const view of views) view.close();
-		await Promise.all(views.map(view => view.closed));
+	close(): Promise<void> {
+		this.#closed ??= (async () => {
+			this.#hub.disconnect(this);
+			for (const session of [...this.#open.values()]) session.close();
+			const views = [...this.#views.values()];
+			for (const view of views) view.close();
+			await Promise.all(views.map(view => view.closed));
+		})();
+		return this.#closed;
 	}
 
 	peersChanged(): void {
@@ -188,14 +214,12 @@ export class HubClient {
 		const { v } = request;
 		if (!isViewName(v)) return;
 		this.#views.get(v)?.close();
-		const view = PaneView.open(
-			v,
-			request,
-			frame => this.send(frame),
-			() => {
-				if (this.#views.get(v) === view) this.#views.delete(v);
-			},
-		);
+		this.#views.delete(v);
+		if (this.#views.size >= MAX_VIEWS)
+			return this.send({ v, n: 1, end: `At most ${MAX_VIEWS} views are open at once` });
+		const view = PaneView.open(this.#hub.workspace, v, request, this, () => {
+			if (this.#views.get(v) === view) this.#views.delete(v);
+		});
 		if (typeof view === "string") return this.send({ v, n: 1, end: view });
 		this.#views.set(v, view);
 	}
@@ -222,7 +246,10 @@ export class HubClient {
 		if (!view) return this.send({ t: "result", id, error: "This view is closed" });
 		if (!Number.isInteger(from) || !Number.isInteger(to))
 			return this.send({ t: "result", id, error: "Name the lines" });
-		this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
+		// Read when the answer goes: what the client numbers so is what the view's steps told it.
+		const answer = () => this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
+		if (this.#flowing && this.#lines.length === 0) answer();
+		else this.#lines.push(answer);
 	}
 
 	/** The phone wants no more of it. It hears nothing back: `closed` is for a session that ended by itself. */
@@ -239,7 +266,7 @@ export class HubClient {
 		const session = new OpenSession(
 			pid,
 			() => this.#hub.peer(pid),
-			json => this.#send(`{"s":${pid},"f":${json}}`),
+			json => this.#sendText(`{"s":${pid},"f":${json}}`),
 			() => {
 				if (this.#open.get(pid) !== session) return;
 				this.#open.delete(pid);
@@ -571,8 +598,10 @@ export class Hub {
 	 * the first request for them, a third of a second that a client which starts with its sessions does not wait for.
 	 */
 	#pc: Promise<{ pc: typeof Pc; agy: AgyAccounts }> | undefined;
+	/** The tmux servers of this computer: what a client names in them is found there, and nowhere else. */
+	readonly workspace = tmuxWorkspace();
 	/** The tmux windows of this computer, for the clients that follow them. */
-	readonly #windows = new Terminals(tmuxWorkspace());
+	readonly #windows = new Terminals(this.workspace);
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	#terminals = new Map<number, ProcessTerminal>();
@@ -591,6 +620,12 @@ export class Hub {
 			logger.warn("Remote hub could not join the session room", { error: String(error) });
 			this.#rejoinLater();
 		});
+		// What a Home or a service that ended without tidying up left on the user's windows goes back.
+		this.workspace
+			.tidy()
+			.catch(error =>
+				logger.warn("Could not give back what an earlier Home or service changed", { error: String(error) }),
+			);
 	}
 
 	stop(): void {

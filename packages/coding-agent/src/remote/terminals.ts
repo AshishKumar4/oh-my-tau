@@ -14,9 +14,12 @@
  * A pane is always named with its process, `{id, pid}`: tmux keeps the id when another program takes the pane over.
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import type { TmuxWorkspace } from "../home/tmux";
 import { readBindings } from "../home/tmux-keys";
-import { targetOf } from "../home/tmux-server";
-import type { TerminalPane, TerminalWindow, Workspace } from "../home/workspace";
+import type { TerminalPane, TerminalWindow } from "../home/workspace";
+
+/** What the terminals ask of the user's tmux servers. */
+export type TerminalsWorkspace = Pick<TmuxWorkspace, "windows" | "start" | "rename" | "close" | "target">;
 
 /** A pane as a client names it, `{id, pid}`; undefined for anything else. */
 export function paneNamed(value: unknown): Pick<TerminalPane, "id" | "pid"> | undefined {
@@ -37,8 +40,10 @@ export interface TerminalsClient {
 }
 
 export class Terminals {
-	readonly #workspace: Workspace;
+	readonly #workspace: TerminalsWorkspace;
 	readonly #clients = new Set<TerminalsClient>();
+	/** Clients whose first list is being read: one that leaves meanwhile does not follow. */
+	readonly #joining = new Set<TerminalsClient>();
 	#windows = new Map<string, TerminalWindow>();
 	/** JSON of each terminal as the clients have it. */
 	#sent = new Map<string, string>();
@@ -48,13 +53,20 @@ export class Terminals {
 	#timer: NodeJS.Timeout | undefined;
 	#due = 0;
 
-	constructor(workspace: Workspace) {
+	constructor(workspace: TerminalsWorkspace) {
 		this.#workspace = workspace;
 	}
 
 	/** Every terminal, and what differs from now on, for `client`. */
 	async follow(client: TerminalsClient): Promise<TerminalWindow[]> {
-		await this.#read();
+		this.#joining.add(client);
+		try {
+			await this.#read();
+		} catch (error) {
+			this.#joining.delete(client);
+			throw error;
+		}
+		if (!this.#joining.delete(client)) return [];
 		// The others first: from here on all have the same.
 		this.#publish();
 		this.#clients.add(client);
@@ -63,6 +75,7 @@ export class Terminals {
 	}
 
 	leave(client: TerminalsClient): void {
+		this.#joining.delete(client);
 		if (!this.#clients.delete(client) || this.#clients.size > 0) return;
 		clearTimeout(this.#look);
 		clearTimeout(this.#timer);
@@ -97,7 +110,9 @@ export class Terminals {
 				return this.#done();
 			}
 			case "bindings": {
-				const { prefix, prefix2, repeatTime, keys } = await readBindings(targetOf(text("terminal")).server);
+				const { prefix, prefix2, repeatTime, keys } = await readBindings(
+					this.#workspace.target(text("terminal")).server,
+				);
 				return {
 					prefix,
 					...(prefix2 ? { prefix2 } : {}),
