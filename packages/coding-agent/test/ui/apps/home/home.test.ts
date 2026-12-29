@@ -243,9 +243,15 @@ test("ends only what was asked about, and only after a yes", async () => {
 	// It ended by itself meanwhile, and another session stands in its place.
 	home.send({ t: "sessions", gone: [2] });
 	expect(home.screen()).toContain("End api?");
+	// An answer before anybody can have read the question is none, and the question stays.
+	await home.press("y", "enter");
+	expect(home.asked("end")).toEqual([]);
+	await home.read();
 	await home.press("y");
 	expect(home.asked("end")).toMatchObject([{ pid: 2, sessionId: "id-2" }]);
-	await home.press("end", "x", "n", "x", "y");
+	await home.press("end", "x", "n", "x");
+	await home.read();
+	await home.press("y");
 	expect(home.closed).toEqual(["@7"]);
 	expect(home.isOver()).toBe(false);
 	await home.press("q");
@@ -266,6 +272,7 @@ test("a key never reaches a row that took the place of the one on screen", async
 	const other = await open([session(1, "docs", "idle")], [windowOf(1), windowOf(5)]);
 	await other.press("down", "x");
 	expect(other.screen()).toContain("Close shell?");
+	await other.read();
 	other.send({ t: "sessions", changed: [session(5, "fresh", "working")] });
 	await other.press("y");
 	expect(other.closed).toEqual([]);
@@ -291,6 +298,7 @@ test("Enter opens the pane whose picture is on screen, not the one that became t
 	expect(panes).toEqual(["%5"]);
 	// Coming back read the list. The row is of the other pane now, which nobody has seen: Enter does nothing yet.
 	await Bun.sleep(600);
+	home.click("row:@5");
 	home.pressUnseen("enter");
 	expect(panes).toEqual(["%5"]);
 	await Bun.sleep(600);
@@ -321,12 +329,18 @@ test("what is typed as a pane ends by itself closes nothing in the list", async 
 	await home.press("down", "enter");
 	ended.resolve();
 	await Bun.sleep(5);
-	await home.press("x", "enter");
-	expect(home.closed).toEqual([]);
+	await home.press("x");
+	expect(home.screen()).not.toContain("Close ");
 	// Once the typing has stopped, keys are Home's again.
 	await Bun.sleep(600);
-	await home.press("x", "enter");
-	expect(home.closed).toHaveLength(1);
+	await home.press("x");
+	expect(home.screen()).toContain("Close ");
+	// A session outside tmux does not open, and what is typed for it does nothing either.
+	const outside = await open([session(1, "docs", "working")], []);
+	await outside.press("enter", "x", "enter");
+	expect(outside.screen()).toContain("runs in a terminal outside tmux");
+	expect(outside.screen()).not.toContain("End ");
+	expect(outside.asked("end")).toEqual([]);
 });
 
 test("Tab goes on in the folder that was pasted, and a folder that is not there cannot be chosen", async () => {

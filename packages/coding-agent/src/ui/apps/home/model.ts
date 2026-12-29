@@ -199,6 +199,8 @@ export class HomeModel {
 	#isOver = false;
 	/** What `rename` and `end` were asked for. */
 	#subject: HomeRow | undefined;
+	/** Since when the question whether to end it is on screen. */
+	#askedAt = Infinity;
 	#isAway = false;
 	/**
 	 * What the user opened while the pane they came back from was still being put away, to open once it is; and what they
@@ -283,6 +285,7 @@ export class HomeModel {
 
 	/** The painter tells which row the user sees as the selected one, with how many options of its question. */
 	shows(row: HomeRow | undefined, options: number): void {
+		if (this.mode.peek() === "end") this.#askedAt = Math.min(this.#askedAt, Date.now());
 		const question = row && this.questionOf(row)?.id;
 		const { question: before, at } = this.#onScreen;
 		this.#onScreen = { row, question, options, at: question === before ? at : Date.now() };
@@ -390,17 +393,14 @@ export class HomeModel {
 	}
 
 	async open(row = this.#seen(), held: readonly (() => void)[] = []): Promise<void> {
-		if (!row) {
-			// What follows was typed for what the user thought they opened.
-			this.#typedAt = performance.now();
-			return;
-		}
-		if (this.#isAway) {
+		if (row && this.#isAway) {
 			if (!this.opened.peek()) this.#next = { row, held: [] };
 			return;
 		}
-		if (!row.window) {
-			this.say(`${row.name} runs in a terminal outside tmux, so it cannot be opened here.`, true);
+		if (!row?.window) {
+			// What follows was typed for what the user thought they opened.
+			this.#typedAt = performance.now();
+			if (row) this.say(`${row.name} runs in a terminal outside tmux, so it cannot be opened here.`, true);
 			return;
 		}
 		this.#isAway = true;
@@ -476,7 +476,10 @@ export class HomeModel {
 			if (!row?.window) return this.say("Only a window has a name to change.", true);
 			return this.#show(mode, row.window.name ?? "");
 		}
-		if (mode === "end" && !row) return;
+		if (mode === "end") {
+			if (!row) return;
+			this.#askedAt = Infinity;
+		}
 		if (CHOOSING.has(mode)) {
 			this.#recent = this.#options.hub.ask("recent");
 			// Whoever needs it hears of it; for a typed path nobody does.
@@ -575,6 +578,8 @@ export class HomeModel {
 	}
 
 	async #end(): Promise<void> {
+		// Nothing ends by an answer to a question that nobody can have read.
+		if (Date.now() - this.#askedAt < NEW_QUESTION_MS) return;
 		const row = this.#subject;
 		this.#show("list");
 		await this.#do(async () => {
@@ -737,7 +742,7 @@ export class HomeModel {
 		else if (kind === "open") void this.open();
 		else if (kind === "row") {
 			const row = this.rows().find(other => other.key === value);
-			if (row && this.current()?.key === value) void this.open(row);
+			if (row && this.current()?.key === value) void this.open();
 			else if (row) this.select(row);
 		} else if (kind === "choice") void this.choose(value);
 		else if (kind === "answer") void this.answer(Number(value));
