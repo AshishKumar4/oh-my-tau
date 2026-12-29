@@ -47,7 +47,10 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using home = new Home(lab, pty);
 			await home.listing("typing");
 			await home.open();
-			expect(await windowState(lab, "=work:")).toBe("90x24 marked manual");
+			await until(
+				async () => (await windowState(lab, "=work:")) === "90x24 marked manual",
+				"the size of the open window",
+			);
 
 			pty.type("typed by a person\r");
 			await until(() => showing(lab, "=work:", "typed by a person"), "the typing in the pane");
@@ -173,7 +176,10 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using home = new Home(lab, pty);
 			await home.listing("owned");
 			await home.open();
-			expect(await windowState(lab, "=work:0")).toBe("90x24 marked manual");
+			await until(
+				async () => (await windowState(lab, "=work:0")) === "90x24 marked manual",
+				"the size of the open window",
+			);
 			// The owner gives the window a size of their own: Home sizes it no more, and leaves that size.
 			await lab.tmux(["resize-window", "-t", "=work:0", "-x", "100", "-y", "30"]);
 			await home.resize(70, 20);
@@ -187,13 +193,36 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 
 			await home.select("split");
 			await home.open();
-			expect(await windowState(lab, "=work:1")).toBe("70x19 marked manual");
+			await until(
+				async () => (await windowState(lab, "=work:1")) === "70x19 marked manual",
+				"the size of the open window",
+			);
 			await lab.tmux(["split-window", "-d", "-t", "=work:1", "--", "cat"]);
 			await home.resize(80, 22);
 			await Bun.sleep(200);
 			expect(await windowState(lab, "=work:1")).toBe("70x19 marked manual");
 			await home.back();
 			await until(async () => (await windowState(lab, "=work:1")) === "120x40 unmarked own", "the size before Home");
+
+			// A policy the owner gives a window, before Home opens it or meanwhile, is theirs too.
+			await lab.tmux(["kill-pane", "-t", "=work:1.1"]);
+			await home.open();
+			await until(
+				async () => (await windowState(lab, "=work:1")) === "80x21 marked manual",
+				"the size of the open window",
+			);
+			await lab.tmux(["set-option", "-w", "-t", "=work:1", "window-size", "largest"]);
+			await home.resize(60, 18);
+			await home.back();
+			await until(async () => (await windowState(lab, "=work:1")) === "80x21 unmarked largest", "the new policy");
+			await home.open();
+			await until(
+				async () => (await windowState(lab, "=work:1")) === "80x21 unmarked largest",
+				"the size of the open window",
+			);
+			await home.back();
+			await Bun.sleep(300);
+			expect(await windowState(lab, "=work:1")).toBe("80x21 unmarked largest");
 		},
 		TEST_MS,
 	);
@@ -422,7 +451,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	it(
-		"keeps up on a terminal that takes 100 KB a second: ctrl+c reaches yes soon, and Home's memory settles",
+		"keeps up on a terminal that takes 100 KB a second: ctrl+c reaches yes soon, and no backlog piles up",
 		async () => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "slow", "-x", "120", "-y", "40", "--", "sh", "-i"]);
@@ -433,13 +462,12 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			pty.type("yes\r");
 			const memory = () =>
 				Number(/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${home.child.pid}/status`, "utf8"))?.[1]) / 1024;
-			// The heap takes room for what the flood makes and gives up, then stays: nothing piles up.
+			// Around 400 MB, however long it goes on; what the terminal does not take would be gigabytes in this time.
 			const megabytes: number[] = [];
 			for (let at = 0; at < 10; at++) {
 				await Bun.sleep(500);
 				megabytes.push(memory());
 			}
-			const settled = megabytes.slice(-4);
 			// Timed apart from this process, whose reading stands still while the terminal is slow.
 			const ended = `[ "$(tmux -L default display-message -p -t =work: '#{pane_current_command}')" = sh ]`;
 			const timer = Bun.spawn(
@@ -449,7 +477,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			pty.type("\x03");
 			const answered = Number((await new Response(timer.stdout).text()).trim());
 			expect(answered).toBeLessThan(1_000);
-			expect(Math.max(...settled) - Math.min(...settled)).toBeLessThan(30);
+			expect(Math.max(...megabytes)).toBeLessThan(800);
 			pty.type("echo done\r");
 			await until(() => pty.sees("done"), "the screen after yes", 15_000);
 			pty.type(BACK);

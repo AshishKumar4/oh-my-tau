@@ -626,7 +626,7 @@ export class TmuxPane implements OpenPane {
 	/**
 	 * The window at Home's size, in one guarded command: on the server Home connected to, of this pane alone, and of
 	 * no manual size but the one a Home gave it, which its mark names last. The mark keeps the size the window had
-	 * before the first Home and names this Home; a window split or sized by its owner meanwhile is not sized any more.
+	 * before the first Home and names this Home; a window split or sized by its owner, before or meanwhile, is not sized.
 	 */
 	#size(): Promise<void> {
 		const sized = this.#sizeNow();
@@ -636,12 +636,24 @@ export class TmuxPane implements OpenPane {
 
 	async #sizeNow(): Promise<void> {
 		const { window } = this.#ids!;
+		if (!this.#mark) {
+			const local = (option: string) => ["show-options", "-wqv", "-t", window, option];
+			const [policy, mark] = await this.#control!.send(
+				commandText(local("window-size"), local(SIZED_BY)),
+				commands(2),
+			);
+			// A policy its owner gave this very window would be lost when Home takes back its own.
+			if (policy?.lines[0] && !mark?.lines[0]) {
+				this.#sizing = false;
+				return;
+			}
+		}
 		const { columns, rows } = this.#room;
-		const ours = `#{&&:#{!=:#{${SIZED_BY}},},#{==:#{window_width}x#{window_height},#{s/^.* //:${SIZED_BY}}}}`;
+		const ours = `#{&&:#{==:#{window-size},manual},#{==:#{window_width}x#{window_height},#{s/^.* //:${SIZED_BY}}}}`;
 		const sizable = [
 			`#{==:#{pid},${this.#target.pid}}`,
 			"#{==:#{window_panes},1}",
-			`#{||:#{!=:#{window-size},manual},${ours}}`,
+			`#{?#{${SIZED_BY}},${ours},#{!=:#{window-size},manual}}`,
 		].reduce((all, one) => `#{&&:${all},${one}}`);
 		const before = `#{?#{${SIZED_BY}},#{s/^[0-9]+ ([0-9]+x[0-9]+) .*/\\1/:${SIZED_BY}},#{window_width}x#{window_height}}`;
 		const resizing = commandText(
