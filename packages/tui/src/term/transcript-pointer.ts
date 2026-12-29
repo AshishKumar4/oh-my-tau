@@ -5,6 +5,7 @@ import { coveredCells } from "../driver/output/ansi";
 import type { UiNode } from "../node";
 import type { Theme } from "../theme/contract";
 import type { SelectionMotion } from "./backend";
+import { MULTI_CLICK_MS, wordAt } from "../text/words";
 import { plainTranscriptText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
 import type { TranscriptDocument } from "./transcript-document";
 import { TranscriptWheel } from "./transcript-wheel";
@@ -44,30 +45,6 @@ interface Pointer {
 	row: number;
 	col: number;
 }
-let words: Intl.Segmenter | undefined;
-// pi follows iTerm's path-like word joiners. Keep Intl word boundaries between adjacent scripts.
-const JOINERS = "/-+\\~_.";
-
-function wordAt(text: string, offset: number): [number, number] {
-	let start = 0;
-	let end = 0;
-	let previousWord = false;
-	let previousJoiner = false;
-	words ??= new Intl.Segmenter(undefined, { granularity: "word" });
-	for (const part of words.segment(text)) {
-		const joiner = part.segment.length === 1 && JOINERS.includes(part.segment);
-		const word = !!part.isWordLike || joiner;
-		if (!(previousWord && word && (previousJoiner || joiner))) {
-			if (end > offset) break;
-			start = part.index;
-		}
-		end = part.index + part.segment.length;
-		previousWord = word;
-		previousJoiner = joiner;
-	}
-	return [start, end];
-}
-
 function spanAt(view: PointerWindow, pointer: Pointer, unit: Unit): Span | undefined {
 	if (view.content === 0) return undefined;
 	const row = view.top + Math.max(0, Math.min(view.content - 1, pointer.row));
@@ -401,7 +378,9 @@ export class TranscriptPointer {
 		const previous = this.#lastClick;
 		const time = this.host.now();
 		const count =
-			previous && time - previous.time <= 500 && sameSpan(previous.word, word) ? (previous.count % 3) + 1 : 1;
+			previous && time - previous.time <= MULTI_CLICK_MS && sameSpan(previous.word, word)
+				? (previous.count % 3) + 1
+				: 1;
 		this.#lastClick = { word, time, count };
 		this.#unit = count === 2 ? "word" : count === 3 ? "row" : "cell";
 		this.#origin = this.#focus = this.#unit === "word" ? word : spanAt(view, pointer, this.#unit);

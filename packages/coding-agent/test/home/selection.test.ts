@@ -1,0 +1,255 @@
+/**
+ * Selecting and copying in a pane open within the real Home (`omp home` on a PTY), against a real tmux: what the
+ * terminal's clipboard gets through OSC 52, what the program gets of the mouse, and how smooth it is on a slow terminal.
+ */
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import { BACK, Home, Lab, Pty, showing, until } from "./lab";
+
+const TEST_MS = 60_000;
+
+/** SGR mouse reports as a terminal sends them, at column `x`, row `y` of the screen, from 1; `mods` 8 for Alt. */
+const press = (x: number, y: number, mods = 0) => `\x1b[<${mods};${x};${y}M`;
+const drag = (x: number, y: number, mods = 0) => `\x1b[<${32 + mods};${x};${y}M`;
+const release = (x: number, y: number, mods = 0) => `\x1b[<${mods};${x};${y}m`;
+const click = (x: number, y: number) => press(x, y) + release(x, y);
+
+/** Where `text` stands on the screen, as the mouse names it: column and row from 1; on a row of no wide characters. */
+async function where(pty: Pty, text: string): Promise<{ x: number; y: number }> {
+	const row = await until(() => pty.rows().findIndex(line => line.includes(text)) + 1, `${text} on the screen`);
+	return { x: pty.rows()[row - 1]!.indexOf(text) + 1, y: row };
+}
+
+/** Home with a window running `program` from the size Home gives it, open on a terminal of `cols` x `rows`. */
+async function opened(lab: Lab, program: string, cols = 60, rows = 20, rate?: number) {
+	const size = ["-x", String(cols), "-y", String(rows - 1)];
+	await lab.tmux(["new-session", "-d", "-s", "work", "-n", "shown", ...size, "--", "sh", "-c", program]);
+	const pty = new Pty(cols, rows, rate);
+	const home = new Home(lab, pty);
+	await home.listing("shown");
+	await home.open();
+	return { pty, home };
+}
+
+describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () => {
+	it(
+		"copies a drag over a line wider than the pane as one line, and a wide character whole",
+		async () => {
+			await using lab = new Lab();
+			// Written before Home opens: it comes with the first picture.
+			const long = `start-${"x".repeat(100)}-end`;
+			const { pty, home } = await opened(lab, `printf '%s\\nwide 日本語 here\\n' ${long}; read line`);
+			await using _pty = pty;
+			await using _home = home;
+			const start = await where(pty, "start-");
+			const wide = await where(pty, "wide ");
+			// From the first character to the right half of 語, its columns 10 and 11.
+			pty.type(press(start.x, start.y) + drag(start.x + 4, start.y) + drag(11, wide.y) + release(11, wide.y));
+			await until(() => pty.copies.length > 0, "the copy");
+			expect(pty.copies).toEqual([`${long}\nwide 日本語`]);
+			expect(pty.rows()[0]).toContain("Copied 2 lines");
+			// It stays shown until a key.
+			expect(pty.marked(start.y - 1).length).toBeGreaterThan(0);
+			pty.type("x");
+			await until(() => pty.marked(start.y - 1).length === 0, "the selection let go of");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"selects a word with two clicks and its line with three, without the blanks after it",
+		async () => {
+			await using lab = new Lab();
+			const { pty, home } = await opened(lab, "printf 'alpha beta-gamma delta   \\n'; read line");
+			await using _pty = pty;
+			await using _home = home;
+			const word = await where(pty, "beta");
+			pty.type(click(word.x + 1, word.y) + click(word.x + 1, word.y));
+			await until(() => pty.copies.length === 1, "the word");
+			// Apart from those two: a word with the second click, its line with the third.
+			await Bun.sleep(600);
+			pty.type(click(word.x + 1, word.y) + click(word.x + 1, word.y) + click(word.x + 1, word.y));
+			await until(() => pty.copies.length === 3, "the line");
+			expect(pty.copies).toEqual(["beta-gamma", "beta-gamma", "alpha beta-gamma delta"]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"goes on into the history while the drag stays past the top edge",
+		async () => {
+			await using lab = new Lab();
+			const { pty, home } = await opened(lab, "seq 1 200; read line");
+			await using _pty = pty;
+			await using _home = home;
+			const last = await where(pty, "200");
+			const top = Number(pty.rows()[1]);
+			// From the end of the number five rows up, to the line above the pane, held there a while.
+			const from = { x: 4, y: last.y - 5 };
+			const pressed = Number(pty.rows()[from.y - 1]);
+			pty.type(press(from.x, from.y) + drag(1, from.y - 1) + drag(1, 1));
+			await Bun.sleep(600);
+			pty.type(release(1, 1));
+			await until(() => pty.copies.length > 0, "the copy");
+			const numbers = pty.copies[0]!.split("\n").map(Number);
+			expect(numbers.at(-1)).toBe(pressed);
+			expect(numbers[0]).toBeLessThan(top - 3);
+			expect(numbers).toEqual(numbers.map((_, at) => numbers[0]! + at));
+		},
+		TEST_MS,
+	);
+
+	it(
+		"stays on its text while output moves it up the screen, and goes once its text changes",
+		async () => {
+			await using lab = new Lab();
+			// A full screen; after the first Enter, lines of output; after the second, the line kept is erased: it is nine
+			// lines up by then, as each Enter echoes one.
+			const program =
+				"seq 1 20; echo keep this line; read go; for i in 1 2 3 4 5 6; do echo out $i; sleep 0.1; done; read go; printf '\\033[9A\\033[2K'; read line";
+			const { pty, home } = await opened(lab, program);
+			await using _pty = pty;
+			await using _home = home;
+			const kept = await where(pty, "keep this line");
+			pty.type(click(kept.x, kept.y) + click(kept.x, kept.y) + click(kept.x, kept.y));
+			await until(() => pty.copies.length === 2, "the copies of the word and the line");
+			expect(pty.copies).toEqual(["keep", "keep this line"]);
+			// Typing in Home would let go of it: the Enter comes from another client of the user's.
+			await lab.tmux(["send-keys", "-t", "=work:", "Enter"]);
+			await until(() => pty.sees("out 6"), "the output");
+			const moved = await where(pty, "keep this line");
+			expect(moved.y).toBeLessThan(kept.y);
+			await until(() => pty.marked(moved.y - 1).length > 0, "the selection on its line");
+			expect(pty.marked(moved.y).length).toBe(0);
+			await lab.tmux(["send-keys", "-t", "=work:", "Enter"]);
+			await until(() => !pty.sees("keep this line"), "the line erased");
+			await until(() => pty.marked(moved.y - 1).length === 0, "the selection gone with it");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives a program that asked for clicks its clicks, and selects with a drag, which it cannot use",
+		async () => {
+			await using lab = new Lab();
+			const { pty, home } = await opened(
+				lab,
+				"printf 'clickable words here\\n\\033[?1000h\\033[?1006h'; exec cat -v",
+			);
+			await using _pty = pty;
+			await using _home = home;
+			const words = await where(pty, "clickable");
+			pty.type(click(5, 6));
+			await until(() => showing(lab, "=work:", "^[[<0;5;5M^[[<0;5;5m"), "the click in the program");
+			pty.type(press(words.x, words.y) + drag(words.x + 4, words.y) + release(words.x + 8, words.y));
+			await until(() => pty.copies.length > 0, "the copy");
+			expect(pty.copies).toEqual(["clickable"]);
+			await Bun.sleep(200);
+			expect(await showing(lab, "=work:", `;${words.y - 1}M`)).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives a program that asked for drags the drag, and selects a block with Alt",
+		async () => {
+			await using lab = new Lab();
+			const { pty, home } = await opened(
+				lab,
+				"printf 'one two three\\nfour five six\\n\\033[?1002h\\033[?1006h'; exec cat -v",
+			);
+			await using _pty = pty;
+			await using _home = home;
+			const one = await where(pty, "one");
+			pty.type(press(one.x, one.y) + drag(one.x + 4, one.y) + release(one.x + 4, one.y));
+			const y = one.y - 1;
+			await until(
+				() => showing(lab, "=work:", `^[[<0;1;${y}M^[[<32;5;${y}M^[[<0;5;${y}m`),
+				"the drag in the program",
+			);
+			// Alt: the block of columns 5 to 7 of both lines, the program none of it.
+			pty.type(press(5, one.y, 8) + drag(7, one.y + 1, 8) + release(7, one.y + 1, 8));
+			await until(() => pty.copies.length > 0, "the copy");
+			expect(pty.copies).toEqual(["two\n fi"]);
+			await Bun.sleep(200);
+			expect(await showing(lab, "=work:", "<8;")).toBe(false);
+			expect(await showing(lab, "=work:", "<40;")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives a program that did not ask for the mouse nothing of it, and what is typed lets go of the selection",
+		async () => {
+			await using lab = new Lab();
+			const { pty, home } = await opened(lab, "printf 'plain words here\\n'; exec cat -v");
+			await using _pty = pty;
+			await using _home = home;
+			const words = await where(pty, "plain");
+			pty.type(click(words.x, words.y) + click(8, 8) + `\x1b[<64;5;5M\x1b[<65;5;5M`);
+			pty.type(press(words.x, words.y) + drag(words.x + 6, words.y) + release(words.x + 9, words.y));
+			await until(() => pty.copies.length > 0, "the copy");
+			expect(pty.copies).toEqual(["plain word"]);
+			pty.type("typed\r");
+			await until(() => showing(lab, "=work:", "typed"), "the typing");
+			expect(await showing(lab, "=work:", "^[")).toBe(false);
+			expect(pty.marked(words.y - 1)).toEqual([]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"passes on what a program puts on the clipboard as tmux does: in its passthrough with allow-passthrough on",
+		async () => {
+			await using lab = new Lab();
+			const write = (text: string) =>
+				`printf '\\033Ptmux;\\033\\033]52;c;%s\\a\\033\\\\' $(printf '${text}' | base64)`;
+			fs.writeFileSync(lab.path("tmux.conf"), "set -g allow-passthrough on\n");
+			const { pty, home } = await opened(lab, `while read go; do ${write("from the program")}; done`);
+			await using _pty = pty;
+			await using _home = home;
+			pty.type("\r");
+			await until(() => pty.copies.length > 0, "the copy");
+			expect(pty.copies).toEqual(["from the program"]);
+			pty.type(BACK);
+			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list");
+			// Without it, tmux passes nothing on, and Home neither.
+			await lab.tmux(["set-option", "-g", "allow-passthrough", "off"]);
+			await home.open();
+			pty.type("\r");
+			await Bun.sleep(500);
+			expect(pty.copies).toEqual(["from the program"]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"draws a drag smoothly on a terminal that takes 100 KB a second",
+		async () => {
+			await using lab = new Lab();
+			const { pty, home } = await opened(lab, "seq -f 'line %g of the history' 1 300; read line", 120, 41, 100_000);
+			await using _pty = pty;
+			await using _home = home;
+			await where(pty, "line 300 of");
+			const steps: number[] = [];
+			const before = pty.received;
+			pty.type(press(1, 5));
+			for (let y = 6; y < 36; y++) {
+				const started = performance.now();
+				pty.type(drag(20, y));
+				// Looked for each millisecond: the time it takes, not the time between looks.
+				while (!pty.marked(y - 1).includes(18) && performance.now() - started < 5_000) await Bun.sleep(1);
+				steps.push(performance.now() - started);
+			}
+			pty.type(release(20, 35));
+			await until(() => pty.copies.length > 0, "the copy");
+			const sorted = [...steps].sort((a, b) => a - b);
+			const bytes = (pty.received - before) / steps.length;
+			console.log(
+				`drag at 100 KB/s: median ${sorted[sorted.length >> 1]!.toFixed(1)} ms, slowest ${sorted.at(-1)!.toFixed(1)} ms, ${bytes.toFixed(0)} bytes a step`,
+			);
+			expect(sorted.at(-1)!).toBeLessThan(250);
+		},
+		TEST_MS,
+	);
+});

@@ -10,7 +10,6 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { SgrOptions } from "@oh-my-pi/pi-utils/vterm";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { inputFolder, SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
@@ -224,13 +223,11 @@ function running(pid: number): boolean {
 
 class TmuxWorkspace implements Workspace {
 	readonly #servers: readonly Server[];
-	readonly #sgr: SgrOptions;
 
-	constructor(servers: readonly string[], sgr: SgrOptions) {
+	constructor(servers: readonly string[]) {
 		const own = ownServer();
 		const all = [...servers.map(serverOf), ...(own ? [own] : [])];
 		this.#servers = all.filter((server, at) => all.findIndex(other => other.socket === server.socket) === at);
-		this.#sgr = sgr;
 	}
 
 	async windows(): Promise<TerminalWindow[]> {
@@ -270,8 +267,8 @@ class TmuxWorkspace implements Workspace {
 		return rowsOf(captured);
 	}
 
-	open(pane: TerminalPane, room: { columns: number; rows: number }): OpenPane {
-		return new TmuxPane(pane, room, this.#sgr);
+	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: (text: string) => void): OpenPane {
+		return new TmuxPane(pane, room, copy);
 	}
 
 	async tidy(): Promise<void> {
@@ -365,11 +362,10 @@ class TmuxWorkspace implements Workspace {
 
 /**
  * The windows of the default tmux server, of the one this process runs in, and of the old server of the phone's
- * sessions; or of `servers`, by label as with `tmux -L` or by socket path. New windows go to the first. Open panes draw
- * styled underlines as `sgr` says the terminal does.
+ * sessions; or of `servers`, by label as with `tmux -L` or by socket path. New windows go to the first.
  */
-export function tmuxWorkspace(options: { servers?: readonly string[]; sgr?: SgrOptions } = {}): Workspace {
-	return new TmuxWorkspace(options.servers ?? ["default", OLD_SERVER], options.sgr ?? {});
+export function tmuxWorkspace(options: { servers?: readonly string[] } = {}): Workspace {
+	return new TmuxWorkspace(options.servers ?? ["default", OLD_SERVER]);
 }
 
 /** The name a person gave the tmux window this process runs in. */

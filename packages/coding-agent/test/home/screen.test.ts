@@ -69,7 +69,7 @@ class Lab implements AsyncDisposable {
 		]);
 		const [server, window, id, pid, tty = ""] = shown.trim().split(" ");
 		const listed = { id: `${this.socket}.${server}${window}${id}`, tty, pid: Number(pid), active: true };
-		const pane = new TmuxPane(listed, { columns: COLUMNS, rows: ROWS });
+		const pane = new TmuxPane(listed, { columns: COLUMNS, rows: ROWS }, () => {});
 		pane.closed.catch(() => undefined);
 		await until(() => pane.terminal, "the first picture");
 		return { pane, id: id! };

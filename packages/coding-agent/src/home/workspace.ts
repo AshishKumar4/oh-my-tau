@@ -4,7 +4,7 @@
  */
 import type { Accessor, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
-import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import type { Terminal } from "@oh-my-pi/pi-utils/vterm";
 
 /** One pane of a window. */
 export interface TerminalPane {
@@ -35,27 +35,21 @@ export interface TerminalWindow {
 	activeAt: number;
 }
 
-/** What an open pane shows in the room it has: styled rows, and the cursor where it is in view. */
-export interface PaneView {
-	rows: string[];
-	cursor?: { row: number; col: number };
-}
-
-/** A pane open in Home, which draws it under a line of its own and passes on what the user types. */
+/**
+ * A pane open in Home, which draws its screen under a line of its own and passes on what the user types; what the
+ * program there writes to the clipboard, as tmux would pass it on, goes to the `copy` it was opened with.
+ */
 export interface OpenPane {
 	/** Settles once Home closed it, or the pane, its window or tmux ended; rejects, saying why, when it could not open. */
 	readonly closed: Promise<void>;
 	/** Changes whenever what it shows does. */
 	readonly version: Accessor<number>;
-	view(columns: number, rows: number): PaneView;
-	/** DECSCUSR of the cursor the program asked for: 0 the terminal's own. */
-	cursorStyle(): number;
-	/** The mouse reports it needs of the terminal: motion only when the program asked for it. */
-	mouseTracking(): MouseTracking;
+	/** Its screen and history as Home holds them, with the modes its program asked for; none until it first showed. */
+	readonly terminal: Terminal | undefined;
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void;
 	paste(text: string): void;
-	/** A mouse event at `row`, `col` of what {@link view} drew. */
-	mouse(event: MouseEvent, row: number, col: number): void;
+	/** A mouse event for the program at cell `x`, `y` of the pane, which it gets as it asked, or not if it did not. */
+	mouse(event: MouseEvent, x: number, y: number): void;
 	/** The room Home has for it changed. */
 	resize(columns: number, rows: number): void;
 	/** Back to Home: it closes, and what is typed goes nowhere any more. */
@@ -75,7 +69,7 @@ export interface Workspace {
 	 * can type for it before they see it. What their other terminals show stays as it is, but a window of that pane
 	 * alone takes the size of the room while it is open.
 	 */
-	open(pane: TerminalPane, room: { columns: number; rows: number }): OpenPane;
+	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: (text: string) => void): OpenPane;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
 	/** Of a window; refuses one that is not the window Home listed. */
