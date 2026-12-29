@@ -4,7 +4,7 @@
 
 ### Changed
 
-- This fork is now called Omoi, at github.com/AshishKumar4/omoi. The command `omp` and `~/.omp` keep their names
+- This fork is now called Omoi, at github.com/AshishKumar4/omoi. The installer adds the command `omoi`; `omp` and `~/.omp` keep their names
 
 ### Added
 

@@ -5,7 +5,7 @@
   <img alt="Omoi: familiar tools, shared context" src="assets/omoi-banner-dark.svg">
 </picture>
 
-Omoi (思い, Japanese for a thought or a feeling) builds on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps OMP's tools and integrations while changing how supported models receive instructions and delegate work. The command is still `omp`, and there is [an iPhone app](https://github.com/AshishKumar4/omoi-ios) for it.
+Omoi (思い, Japanese for a thought or a feeling) builds on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps OMP's tools and integrations while changing how supported models receive instructions and delegate work. The command is `omoi`, or `omp` as before, and there is [an iPhone app](https://github.com/AshishKumar4/omoi-ios) for it.
 
 ## What is different, and why?
 
@@ -19,7 +19,7 @@ The goal is to reduce interface differences, not to reproduce the original clien
 curl -fsSL https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh | bash
 ```
 
-The installer builds OMP from source and puts `omp` on your PATH. It:
+The installer builds OMP from source and puts `omoi` and `omp` on your PATH. They are the same program. It:
 
 1. Checks for Bun and Rust and offers to install the ones you lack.
 2. Keeps the source in `~/.omp/src/oh-my-pi`.
@@ -29,11 +29,11 @@ The installer builds OMP from source and puts `omp` on your PATH. It:
 
 You need git. The first build takes a few minutes. On Windows, run the installer in WSL.
 
-Then start OMP in your project:
+Then start it in your project:
 
 ```sh
 cd /path/to/your/project
-omp
+omoi
 ```
 
 Inside OMP, use `/login` to connect a provider and `/model` to choose a model. Or choose the model when you start:

@@ -160,6 +160,10 @@ build_and_install() {
 		info "${DIM}previous omp kept at $backup${RESET}"
 	fi
 	install -m 755 "$built" "$TARGET"
+	# Both names start the same program. Another program that is called omoi keeps its name.
+	local name
+	name="$(dirname "$TARGET")/omoi"
+	if [ -L "$name" ] || ! [ -e "$name" ]; then ln -sfn omp "$name"; else warn "$name is another program, so only 'omp' starts Omoi."; fi
 	hash -r 2>/dev/null || true
 	ok "$("$TARGET" --version) installed to $TARGET"
 	path_hint "$(dirname "$TARGET")"
@@ -538,7 +542,7 @@ summary() {
 
 ${BOLD}Start${RESET}
     cd your-project
-    omp                        # then /login to connect a provider and /model to pick a model
+    omoi                       # or omp. Then /login to connect a provider and /model to pick a model
 
 EOF
 	if agy_enabled "$omp"; then
