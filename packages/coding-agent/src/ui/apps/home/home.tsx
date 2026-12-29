@@ -13,11 +13,7 @@ export function Home(props: { readonly model: HomeModel; readonly rows: Accessor
 			onKey={key => model.key(key)}
 			onPaste={paste => model.paste(paste.text)}
 			onAction={act => model.click(act)}
-			onMouse={mouse => {
-				if (mouse.button !== "wheel-up" && mouse.button !== "wheel-down") return false;
-				model.move(mouse.button === "wheel-up" ? -1 : 1);
-				return true;
-			}}
+			onMouse={mouse => model.mouse(mouse)}
 		/>
 	);
 }

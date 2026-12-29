@@ -1,5 +1,5 @@
 import { hasMultiplexerSession } from "@oh-my-pi/pi-tui/driver/mux/detect";
-import { tmuxArgument, tmuxLiteral } from "../../home/tmux";
+import { tmuxArgument, tmuxLiteral } from "../../home/tmux-server";
 import { quotePosixArgv } from "../../utils/shell-quote";
 import { launchError, oneLineId, runStep } from "./shared";
 import type { SupportedMultiplexerCapabilities, TerminalLaunchBackend, TerminalLaunchProvider } from "./types";

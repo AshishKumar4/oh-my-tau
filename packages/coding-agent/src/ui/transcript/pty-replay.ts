@@ -5,7 +5,7 @@
  * drew them.
  */
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import type { BufferCell, Terminal } from "@oh-my-pi/pi-utils/vterm";
+import { styledRow, type Terminal } from "@oh-my-pi/pi-utils/vterm";
 
 const RESET = "\x1b[0m";
 const SGR = /\x1b\[([0-9;]*)m/g;
@@ -22,37 +22,12 @@ function loadTerminal(): Promise<typeof Terminal> {
 	return vterm;
 }
 
-function colorCodes(codes: number[], cell: BufferCell, foreground: boolean): void {
-	const rgb = foreground ? cell.isFgRGB() : cell.isBgRGB();
-	const palette = foreground ? cell.isFgPalette() : cell.isBgPalette();
-	if (!rgb && !palette) return;
-	const color = foreground ? cell.getFgColor() : cell.getBgColor();
-	codes.push(foreground ? 38 : 48);
-	if (rgb) codes.push(2, (color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
-	else codes.push(5, color);
-}
-
-/** The SGR re-establishing a cell's style ("" when plain). */
-function cellSgr(cell: BufferCell): string {
-	const codes: number[] = [];
-	if (cell.isBold() !== 0) codes.push(1);
-	if (cell.isDim() !== 0) codes.push(2);
-	if (cell.isItalic() !== 0) codes.push(3);
-	if (cell.isUnderline() !== 0) codes.push(4);
-	if (cell.isInverse() !== 0) codes.push(7);
-	if (cell.isStrikethrough() !== 0) codes.push(9);
-	if (cell.isOverline() !== 0) codes.push(53);
-	colorCodes(codes, cell, true);
-	colorCodes(codes, cell, false);
-	return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
-}
-
 /** Whether SGR parameters only set attributes and colors (nothing a row could misuse). */
 function safeSgr(codes: readonly number[]): boolean {
 	let i = 0;
 	while (i < codes.length) {
 		const code = codes[i++];
-		if (code === 1 || code === 2 || code === 3 || code === 4 || code === 7 || code === 9 || code === 53) continue;
+		if ([1, 2, 3, 4, 5, 7, 8, 9, 53].includes(code ?? -1)) continue;
 		if (code !== 38 && code !== 48) return false;
 		const mode = codes[i++];
 		if (mode === 5) {
@@ -97,31 +72,7 @@ function readRows(terminal: Terminal, start: number, end: number): string[] {
 	const rows: string[] = [];
 	for (let index = start; index < end; index++) {
 		const line = buffer.getLine(index);
-		if (!line) {
-			rows.push("");
-			continue;
-		}
-		const cells: { chars: string; sgr: string }[] = [];
-		let last = -1;
-		for (let column = 0; column < line.length;) {
-			const at = line.getCell(column, cell);
-			if (!at) break;
-			const chars = at.getChars();
-			cells.push({ chars: chars || " ", sgr: cellSgr(at) });
-			if (chars && chars !== " ") last = cells.length - 1;
-			column += Math.max(1, at.getWidth());
-		}
-		let rendered = "";
-		let style: string | undefined;
-		for (let i = 0; i <= last; i++) {
-			const entry = cells[i]!;
-			if (entry.sgr !== style) {
-				rendered += `${RESET}${entry.sgr}`;
-				style = entry.sgr;
-			}
-			rendered += entry.chars;
-		}
-		rows.push(rendered);
+		rows.push(line ? styledRow(line, {}, 0, line.length, cell) : "");
 	}
 	return rows;
 }

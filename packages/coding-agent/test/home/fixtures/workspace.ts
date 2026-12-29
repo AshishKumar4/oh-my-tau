@@ -4,37 +4,31 @@
  *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> [pane…] | terminals <pid>…
  *     | session <cwd> [session id] | tidy
  *     prints `{"value": result}` as one line of JSON, or `{"error": message}`; `session` is the phone's start
- *   workspace.ts open <id> <events> [title]
- *     appends `closed` or `error <message>` to the file <events>, and lists the windows once a second meanwhile, as
- *     Home does; SIGUSR2 changes the title to `again`
+ *   workspace.ts open <id> <events> [columns rows]
+ *     opens the pane in a room of `columns` x `rows` (100 x 30), appends `open` to the file <events> once it shows,
+ *     and `closed` or `error <message>` when it ends; SIGUSR2 closes it, as the back key would
  */
 import * as fs from "node:fs";
 import { tmuxWorkspace } from "../../../src/home/tmux";
-import type { WindowHeader } from "../../../src/home/workspace";
 import { processTerminals } from "../../../src/utils/process-terminals";
 
 const [op, ...args] = process.argv.slice(2);
 const workspace = tmuxWorkspace(Bun.env.OMOI_SERVERS ? { servers: Bun.env.OMOI_SERVERS.split(",") } : {});
 
-function header(title: string): WindowHeader {
-	return {
-		title,
-		detail: "the detail",
-		news: "the news",
-		colors: { ground: "#202020", ink: "#eeeeee", soft: "#888888", accent: "#ff8800" },
-	};
-}
-
 if (op === "open") {
-	const [id, events, title = "the title"] = args;
-	const open = workspace.open(id!, header(title));
-	process.on("SIGUSR2", () => open.show(header("again")));
-	const beat = setInterval(() => void workspace.windows(), 1_000);
-	await open.closed.then(
+	const [id, events, columns = "100", rows = "30"] = args;
+	const pane = workspace.open(id!, { columns: Number(columns), rows: Number(rows) });
+	process.on("SIGUSR2", () => pane.close());
+	const shown = setInterval(() => {
+		if (pane.version() === 0) return;
+		clearInterval(shown);
+		fs.appendFileSync(events!, "open\n");
+	}, 20);
+	await pane.closed.then(
 		() => fs.appendFileSync(events!, "closed\n"),
 		error => fs.appendFileSync(events!, `error ${error instanceof Error ? error.message : String(error)}\n`),
 	);
-	clearInterval(beat);
+	clearInterval(shown);
 	process.exit(0);
 }
 

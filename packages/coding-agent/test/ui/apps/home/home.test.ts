@@ -81,7 +81,9 @@ async function open(sessions: HubSession[], windows: TerminalWindow[]) {
 	const workspace: Workspace = {
 		windows: async () => [...windows],
 		picture: async id => [`\x1b[32mon ${id}\x1b[0m`, ""],
-		open: () => ({ closed: Promise.resolve(), show() {} }),
+		open: () => {
+			throw new Error("Home opens a pane through its own open");
+		},
 		start: async () => ({ id: "@9", pid: 9 }),
 		rename: async () => {},
 		close: async id => void closed.push(id),

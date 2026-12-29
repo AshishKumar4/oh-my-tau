@@ -1,0 +1,376 @@
+/**
+ * A terminal opened within the real Home (`omp home` on a PTY), against a real tmux: what a person does with it, and
+ * what stays as it was on the server and in the person's other clients.
+ */
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import { BACK, Home, Lab, Pty, showing, until } from "./lab";
+
+const TEST_MS = 60_000;
+
+/** The size of a window, and the options of Home's it holds. */
+async function windowState(lab: Lab, window: string): Promise<string> {
+	const shown = await lab.tmux([
+		"display-message",
+		"-p",
+		"-t",
+		window,
+		"#{window_width}x#{window_height} #{?@omoi-home,marked,unmarked}",
+	]);
+	const size = await lab.tmux(["show-options", "-wqv", "-t", window, "window-size"]);
+	return `${shown.trim()} ${size.trim() || "own"}`;
+}
+
+describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
+	it(
+		"takes what is typed, ctrl+c and C-b too, marks a paste as its program asked, takes Home's size and gives it back",
+		async () => {
+			await using lab = new Lab();
+			const program = "printf '\\033[?2004h'; exec cat -v";
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"typing",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				"sh",
+				"-c",
+				program,
+			]);
+			await using pty = new Pty(90, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("typing");
+			await home.open();
+			expect(await windowState(lab, "=work:")).toBe("90x24 marked manual");
+
+			pty.type("typed by a person\r");
+			await until(() => showing(lab, "=work:", "typed by a person"), "the typing in the pane");
+			pty.type("\x02x");
+			await until(() => showing(lab, "=work:", "^Bx"), "C-b in the pane");
+			pty.type("\x03");
+			// cat -v stops at ctrl+c: the window ends, and Home comes back.
+			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list after the pane ended");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"marks a paste as its program asked, follows Home's size, and gives the window its size back",
+		async () => {
+			await using lab = new Lab();
+			const program = "printf '\\033[?2004h'; exec cat -v";
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"pasting",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				"sh",
+				"-c",
+				program,
+			]);
+			await using pty = new Pty(90, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("pasting");
+			await home.open();
+			pty.type("\x1b[200~pasted\nlines\x1b[201~");
+			await until(() => showing(lab, "=work:", "^[[200~pasted"), "the marked paste in the pane");
+			expect(await showing(lab, "=work:", "lines^[[201~")).toBe(true);
+
+			await home.resize(70, 20);
+			await until(
+				async () => (await windowState(lab, "=work:")) === "70x19 marked manual",
+				"the window at Home's size",
+			);
+			await home.back();
+			await until(async () => (await windowState(lab, "=work:")).endsWith("unmarked own"), "the window's own size");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"scrolls through the pane's history with the wheel, and gives the wheel to a program that asked for the mouse",
+		async () => {
+			await using lab = new Lab();
+			const program = "seq 1 200; read line; printf '\\033[?1000h\\033[?1006h'; exec cat -v";
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"scrolling",
+				"-x",
+				"80",
+				"-y",
+				"24",
+				"--",
+				"sh",
+				"-c",
+				program,
+			]);
+			await using pty = new Pty(80, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("scrolling");
+			await home.open();
+			await until(() => pty.sees("200"), "the end of the output");
+			// Wheel up, at the middle of the pane, as SGR mouse reports.
+			for (let at = 0; at < 10; at++) pty.type("\x1b[<64;20;10M");
+			await until(() => pty.sees("170") && !pty.sees("200"), "earlier rows");
+			pty.type("x\r");
+			await until(() => pty.sees("200"), "the live screen again, after typing");
+			await until(
+				async () => (await lab.tmux(["display-message", "-p", "-t", "=work:", "#{mouse_sgr_flag}"])).trim() === "1",
+				"the program to ask for the mouse",
+			);
+			pty.type("\x1b[<64;20;10M");
+			await until(() => showing(lab, "=work:", "^[[<64;20;9M"), "the wheel in the program");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"comes back when the program ends while the user types, and what is typed reaches no other pane",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"ending",
+				"-x",
+				"80",
+				"-y",
+				"24",
+				"--",
+				"sh",
+				"-c",
+				"read line",
+			]);
+			await lab.tmux(["new-window", "-d", "-n", "other", "-t", "=work:", "--", "cat", "-v"]);
+			await using pty = new Pty(80, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("ending");
+			await home.open();
+			pty.type("end\r");
+			for (let at = 0; at < 20; at++) {
+				pty.type("zz");
+				await Bun.sleep(20);
+			}
+			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list after the pane ended");
+			const other = await lab.tmux(["capture-pane", "-p", "-t", "=work:"]);
+			expect(other).not.toContain("z");
+			expect(await lab.sessions()).toEqual(["work"]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"comes back when the server is killed",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "killed", "--", "cat"]);
+			await using pty = new Pty(80, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("killed");
+			await home.open();
+			await lab.tmux(["kill-server"]);
+			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list after the server ended");
+			expect(home.child.exitCode).toBeNull();
+		},
+		TEST_MS,
+	);
+
+	it(
+		"lets two Homes show one window, each come back on its own, and gives the window its size back after both",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"shared",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				"cat",
+				"-v",
+			]);
+			await using first = new Pty(90, 25);
+			await using second = new Pty(70, 20);
+			await using one = new Home(lab, first);
+			await using two = new Home(lab, second);
+			await one.listing("shared");
+			await two.listing("shared");
+			await one.open();
+			await two.open();
+			second.type("from the second\r");
+			await until(() => first.sees("from the second"), "the second's typing in the first");
+			await one.back();
+			second.type("still open\r");
+			await until(() => showing(lab, "=work:", "still open"), "the second still open");
+			await two.back();
+			await until(async () => (await windowState(lab, "=work:")).endsWith("unmarked own"), "the window's own size");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"leaves the window, size and focus of the user's own client as they were, and resizes no split window",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "mine", "-x", "100", "-y", "30", "--", "cat"]);
+			await lab.tmux([
+				"new-window",
+				"-d",
+				"-n",
+				"split",
+				"-t",
+				"=work:",
+				"--",
+				"sh",
+				"-c",
+				"printf 'the left\\n'; exec cat",
+			]);
+			await lab.tmux([
+				"split-window",
+				"-d",
+				"-h",
+				"-t",
+				"=work:1",
+				"--",
+				"sh",
+				"-c",
+				"printf 'the right\\n'; exec cat",
+			]);
+			await using user = new Pty(100, 31);
+			const client = lab.attach(user, "work");
+			await until(() => user.sees("[work]"), "the user's client");
+			const state = async () =>
+				(await lab.tmux([
+					"list-windows",
+					"-t",
+					"=work",
+					"-F",
+					"#{window_index} #{window_active} #{window_width}x#{window_height} #{pane_active}",
+				])) +
+				(await lab.tmux([
+					"list-panes",
+					"-t",
+					"=work:1",
+					"-F",
+					"#{pane_id} #{pane_active} #{pane_width}x#{pane_height}",
+				]));
+			const before = await state();
+			await using pty = new Pty(60, 20);
+			await using home = new Home(lab, pty);
+			await home.listing("mine");
+			// The split window: shown from its top left, not resized.
+			await home.select("split");
+			await home.open();
+			await until(() => pty.sees("the left"), "the pane within Home");
+			expect(await state()).toBe(before);
+			pty.type("typed\r");
+			await until(() => showing(lab, "=work:1.0", "typed"), "the typing in the active pane");
+			await home.back();
+			expect(await state()).toBe(before);
+			expect(user.sees("[work]")).toBe(true);
+			client.kill();
+			await client.exited;
+		},
+		TEST_MS,
+	);
+
+	it(
+		"keeps up on a terminal that takes 100 KB a second: ctrl+c reaches yes soon, and Home's memory settles",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "slow", "-x", "120", "-y", "40", "--", "sh", "-i"]);
+			await using pty = new Pty(120, 41, 100_000);
+			await using home = new Home(lab, pty);
+			await home.listing("slow");
+			await home.open();
+			pty.type("yes\r");
+			const memory = () =>
+				Number(/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${home.child.pid}/status`, "utf8"))?.[1]) / 1024;
+			// The heap takes room for what the flood makes and gives up, then stays: nothing piles up.
+			const megabytes: number[] = [];
+			for (let at = 0; at < 10; at++) {
+				await Bun.sleep(500);
+				megabytes.push(memory());
+			}
+			const settled = megabytes.slice(-4);
+			// Timed apart from this process, whose reading stands still while the terminal is slow.
+			const ended = `[ "$(tmux -L default display-message -p -t =work: '#{pane_current_command}')" = sh ]`;
+			const timer = Bun.spawn(
+				["sh", "-c", `s=$(date +%s%N); until ${ended}; do :; done; echo $(( ($(date +%s%N) - s) / 1000000 ))`],
+				{ env: lab.env, stdout: "pipe" },
+			);
+			pty.type("\x03");
+			const answered = Number((await new Response(timer.stdout).text()).trim());
+			expect(answered).toBeLessThan(1_000);
+			expect(Math.max(...settled) - Math.min(...settled)).toBeLessThan(30);
+			pty.type("echo done\r");
+			await until(() => pty.sees("done"), "the screen after yes", 15_000);
+			pty.type(BACK);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives a window a Home sized its own size back once that Home is gone, and leaves one of a running Home",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["new-session", "-d", "-s", "other", "-x", "120", "-y", "40", "--", "cat"]);
+			const [first, second] = (await lab.windows()).sort((a, b) => a.group.localeCompare(b.group));
+			const killed = lab.openPane(second!.id, { columns: 80, rows: 20 });
+			const running = lab.openPane(first!.id, { columns: 70, rows: 20 });
+			await until(() => killed.events().includes("open") && running.events().includes("open"), "both open");
+			killed.child.kill("SIGKILL");
+			await killed.child.exited;
+			expect(await windowState(lab, "=work:")).toBe("80x20 marked manual");
+			expect(await lab.call("tidy")).toEqual({});
+			expect(await windowState(lab, "=work:")).toBe("80x20 unmarked own");
+			expect(await windowState(lab, "=other:")).toBe("70x20 marked manual");
+			running.child.kill("SIGUSR2");
+			await running.child.exited;
+			expect(running.events()).toBe("open\nclosed\n");
+			expect(await windowState(lab, "=other:")).toBe("70x20 unmarked own");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"does not open a window that sends what is typed to all its panes, and says why",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat"]);
+			await lab.tmux(["split-window", "-t", "=work:", "--", "cat"]);
+			await lab.tmux(["set-option", "-w", "-t", "=work:", "synchronize-panes", "on"]);
+			const [window] = await lab.windows();
+			const open = lab.openPane(window!.id);
+			await open.child.exited;
+			expect(open.events()).toContain("synchronize-panes");
+		},
+		TEST_MS,
+	);
+});

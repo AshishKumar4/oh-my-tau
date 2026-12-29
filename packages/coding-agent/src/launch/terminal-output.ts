@@ -12,7 +12,7 @@
  * replay.read().lines; // ["build done"]
  * ```
  */
-import { type BufferCell, type BufferLine, Terminal } from "@oh-my-pi/pi-utils/vterm";
+import { type BufferLine, styledRow, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { DAEMON_PTY_COLUMNS, DAEMON_PTY_ROWS } from "../daemon/protocol";
 
 /**
@@ -40,53 +40,6 @@ export interface TerminalReplayRead {
 	lines: string[];
 	/** Terminal rows with their styles (attributes and colors as SGR), trailing blank rows dropped. */
 	rows: string[];
-}
-
-/** SGR of a cell's foreground or background: 24-bit, palette, or none (the default color). */
-function colorCodes(cell: BufferCell, foreground: boolean): number[] {
-	const rgb = foreground ? cell.isFgRGB() : cell.isBgRGB();
-	const palette = foreground ? cell.isFgPalette() : cell.isBgPalette();
-	if (!rgb && !palette) return [];
-	const color = foreground ? cell.getFgColor() : cell.getBgColor();
-	const base = foreground ? 38 : 48;
-	return rgb ? [base, 2, (color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff] : [base, 5, color];
-}
-
-/** The SGR sequence that draws `cell`'s attributes and colors ("" for a plain cell). */
-function cellStyle(cell: BufferCell): string {
-	const codes: number[] = [];
-	if (cell.isBold()) codes.push(1);
-	if (cell.isDim()) codes.push(2);
-	if (cell.isItalic()) codes.push(3);
-	if (cell.isUnderline()) codes.push(4);
-	if (cell.isInverse()) codes.push(7);
-	if (cell.isStrikethrough()) codes.push(9);
-	if (cell.isOverline()) codes.push(53);
-	codes.push(...colorCodes(cell, true), ...colorCodes(cell, false));
-	return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
-}
-
-/** One row as styled text, trailing blank cells dropped. */
-function styledRow(line: BufferLine, cell: BufferCell): string {
-	let rendered = "";
-	let pending = "";
-	let style: string | undefined;
-	for (let column = 0; column < line.length;) {
-		if (!line.getCell(column, cell)) break;
-		const chars = cell.getChars() || " ";
-		const next = cellStyle(cell);
-		if (next !== style) {
-			pending += `\x1b[0m${next}`;
-			style = next;
-		}
-		pending += chars;
-		if (chars !== " ") {
-			rendered += pending;
-			pending = "";
-		}
-		column += Math.max(1, cell.getWidth());
-	}
-	return rendered;
 }
 
 /** End of the chunk starting at `start`: after its last newline when it has one, never inside a surrogate pair. */
@@ -214,7 +167,7 @@ export class TerminalReplay {
 		const rows = rowLimit === 0 ? [] : head ? styled.slice(0, rowLimit) : styled.slice(-rowLimit);
 		return {
 			lines: lineLimit === 0 ? [] : head ? lines.slice(0, lineLimit) : lines.slice(-lineLimit),
-			rows: rows.map(row => (row ? styledRow(row, cell) : "")),
+			rows: rows.map(row => (row ? styledRow(row, {}, 0, row.length, cell) : "")),
 		};
 	}
 }

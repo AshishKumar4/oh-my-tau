@@ -3,14 +3,21 @@ export interface CellAttributes {
 	bold: boolean;
 	dim: boolean;
 	italic: boolean;
-	underline: boolean;
+	/** 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed. */
+	underline: number;
+	blink: boolean;
 	inverse: boolean;
+	invisible: boolean;
 	strikethrough: boolean;
 	overline: boolean;
+	/** Colors: mode 0 the default, 1 a palette index, 2 packed RGB. */
 	fgMode: 0 | 1 | 2;
 	fg: number;
 	bgMode: 0 | 1 | 2;
 	bg: number;
+	/** The underline's own color; mode 0 draws it in the text's. */
+	ulMode: 0 | 1 | 2;
+	ul: number;
 }
 
 /**
@@ -30,14 +37,18 @@ export function defaultAttributes(): CellAttributes {
 		bold: false,
 		dim: false,
 		italic: false,
-		underline: false,
+		underline: 0,
+		blink: false,
 		inverse: false,
+		invisible: false,
 		strikethrough: false,
 		overline: false,
 		fgMode: 0,
 		fg: 0,
 		bgMode: 0,
 		bg: 0,
+		ulMode: 0,
+		ul: 0,
 	};
 }
 
@@ -105,9 +116,29 @@ export class BufferCell {
 		return Number(this.#cell.attrs.italic);
 	}
 
-	/** Reports underline rendition. */
+	/** Reports underline rendition: 0 none, else its style (1 single, 2 double, 3 curly, 4 dotted, 5 dashed). */
 	isUnderline(): number {
-		return Number(this.#cell.attrs.underline);
+		return this.#cell.attrs.underline;
+	}
+
+	/** Reports blink rendition. */
+	isBlink(): number {
+		return Number(this.#cell.attrs.blink);
+	}
+
+	/** Reports concealed (invisible) rendition. */
+	isInvisible(): number {
+		return Number(this.#cell.attrs.invisible);
+	}
+
+	/** Returns the packed underline palette index or RGB value. */
+	getUnderlineColor(): number {
+		return this.#cell.attrs.ul;
+	}
+
+	/** Reports an underline color of its own: 0 none, 1 palette, 2 RGB. */
+	getUnderlineColorMode(): number {
+		return this.#cell.attrs.ulMode;
 	}
 
 	/** Reports inverse rendition. */

@@ -6,12 +6,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type Accessor, batch, computed, signal } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { KeyEvent } from "@oh-my-pi/pi-tui/events";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
-import type { TerminalWindow, Workspace } from "../../../home/workspace";
+import { BACK_KEY, type OpenPane, type TerminalWindow, type Workspace } from "../../../home/workspace";
 import type { HubSession } from "../../../remote/hub";
 import type { RecentWork } from "../../../remote/pc";
 import { splitCardTitle } from "../../../utils/title-card";
@@ -65,12 +66,15 @@ export type Mode = "list" | "find" | "session" | "terminal" | "resume" | "rename
 const CHOOSING: ReadonlySet<Mode> = new Set<Mode>(["session", "terminal", "resume"]);
 const TYPING: ReadonlySet<Mode> = new Set<Mode>(["find", "session", "terminal", "resume", "rename"]);
 
+/** The columns of ` ← omoi ` at the left end of the line above an open pane, which comes back. */
+export const BACK_COLUMNS = 8;
+
 export interface HomeOptions {
 	hub: HubLink;
 	workspace: Workspace;
 	/** The folder Home was started in. */
 	cwd: string;
-	/** Give the terminal to a window; settles once the user is back. */
+	/** Opens the window of `row` within Home, as {@link HomeModel.opened}; settles once the user is back. */
 	open(row: HomeRow): Promise<void>;
 	quit(): void;
 }
@@ -151,6 +155,8 @@ export class HomeModel {
 	readonly input = signal("");
 	readonly #picture = signal<{ of: string; rows: readonly string[] } | undefined>(undefined);
 	readonly notice = signal<{ text: string; isProblem: boolean } | undefined>(undefined);
+	/** The pane open within Home, under a line naming its row: what the user types goes to it. */
+	readonly opened = signal<{ readonly pane: OpenPane; readonly row: HomeRow } | undefined>(undefined);
 	/** Ticks once a second, for the times in the list. */
 	readonly now = signal(Date.now());
 	readonly choices = signal<readonly Choice[] | undefined>(undefined);
@@ -561,11 +567,20 @@ export class HomeModel {
 	}
 
 	paste(text: string): boolean {
-		if (this.isTyping()) this.#type(this.input.peek() + stripControl(text).replace(/\s+/g, " "));
+		const opened = this.opened.peek();
+		if (opened) opened.pane.paste(text);
+		else if (this.isTyping()) this.#type(this.input.peek() + stripControl(text).replace(/\s+/g, " "));
 		return true;
 	}
 
 	key(key: Pick<KeyEvent, "id" | "text" | "kind">): boolean {
+		const opened = this.opened.peek();
+		if (opened) {
+			// Every key but Home's own goes to the pane, C-b and ctrl+c too.
+			if (key.id === BACK_KEY) opened.pane.close();
+			else opened.pane.key(key);
+			return true;
+		}
 		if (key.kind === "release") return false;
 		const { id, text } = key;
 		if (key.kind === "repeat" && !REPEATS.test(id) && !(this.isTyping() && text)) return true;
@@ -614,11 +629,28 @@ export class HomeModel {
 	}
 
 	/**
+	 * A mouse event at a cell of the screen. While a pane is open, a click on the left end of the line above it comes
+	 * back, and the rest is the pane's; else the wheel moves through the list.
+	 */
+	mouse(event: MouseEvent): boolean {
+		const opened = this.opened.peek();
+		if (!opened) {
+			if (event.button !== "wheel-up" && event.button !== "wheel-down") return false;
+			this.move(event.button === "wheel-up" ? -1 : 1);
+			return true;
+		}
+		if (event.row > 0) opened.pane.mouse(event, event.row - 1, event.col);
+		else if (event.col < BACK_COLUMNS && event.button === "left" && event.action === "press") opened.pane.close();
+		return true;
+	}
+
+	/**
 	 * A click on something the painter named: `row:<key>`, `choice:<key>`, `answer:<n>`, `open`, or `key:<id>` for a key
 	 * hint. While one row is asked about, a click beside the hints only takes the question back.
 	 */
 	click(act: string): void {
 		const [kind, ...rest] = act.split(":");
+		if (kind === "back") return this.opened.peek()?.pane.close();
 		const value = rest.join(":");
 		if (this.#isConfirming() && kind !== "key") this.cancel();
 		else if (kind === "open") void this.open();

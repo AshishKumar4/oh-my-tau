@@ -1,0 +1,223 @@
+/**
+ * What the tests of Home and tmux share: tmux servers in a directory of their own, terminals as a person sees them,
+ * and the real Home on such a terminal.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
+import type { TerminalWindow } from "../../src/home/workspace";
+
+export const FIXTURE = path.join(import.meta.dir, "fixtures", "workspace.ts");
+const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
+export const BACK = "\x1c";
+
+export async function until<T>(check: () => T | Promise<T>, what: string, ms = 10_000): Promise<NonNullable<T>> {
+	const deadline = Date.now() + ms;
+	for (;;) {
+		const value = await check();
+		if (value) return value;
+		if (Date.now() > deadline) throw new Error(`Gave up waiting for ${what}`);
+		await Bun.sleep(25);
+	}
+}
+
+export interface Called {
+	value?: unknown;
+	error?: string;
+}
+
+/** Servers of one test. Their environment has no `TMUX`, so no command reaches a server outside the directory. */
+export class Lab implements AsyncDisposable {
+	readonly #dir = TempDir.createSync("@omoi-tmux-");
+	readonly #labels = new Set(["default"]);
+	readonly env: Record<string, string>;
+	#events = 0;
+
+	constructor() {
+		const home = this.#dir.path();
+		this.env = {
+			PATH: Bun.env.PATH ?? "",
+			HOME: home,
+			XDG_CONFIG_HOME: home,
+			TMUX_TMPDIR: home,
+			TERM: "xterm-256color",
+			LANG: "C.UTF-8",
+			SHELL: "/bin/sh",
+		};
+		fs.writeFileSync(this.path("tmux.conf"), "");
+	}
+
+	path(name: string): string {
+		return path.join(this.#dir.path(), name);
+	}
+
+	/** tmux on the server `label` of this test, which starts with only the configuration of the test. */
+	async tmux(args: string[], label = "default"): Promise<string> {
+		this.#labels.add(label);
+		const child = Bun.spawn(["tmux", "-f", this.path("tmux.conf"), "-L", label, ...args], {
+			env: this.env,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		if (code !== 0) throw new Error(`tmux ${args.join(" ")}: ${stderr.trim()}`);
+		return stdout;
+	}
+
+	async sessions(label = "default"): Promise<string[]> {
+		const listed = await this.tmux(["list-sessions", "-F", "#{session_name}"], label).catch(() => "");
+		return listed.split("\n").filter(Boolean).sort();
+	}
+
+	/** One call of the workspace in a process of its own, as Home makes it. */
+	async call(op: string, args: string[] = [], env: Record<string, string> = this.env): Promise<Called> {
+		const child = Bun.spawn([process.execPath, FIXTURE, op, ...args], { env, stdout: "pipe", stderr: "inherit" });
+		return JSON.parse((await new Response(child.stdout).text()).trim());
+	}
+
+	async windows(): Promise<TerminalWindow[]> {
+		const { value, error } = await this.call("windows");
+		if (error) throw new Error(error);
+		return Array.isArray(value) ? value : [];
+	}
+
+	/** The workspace opening the pane `id` in a process of its own, which tells how it went in `events`. */
+	openPane(id: string, size = { columns: 100, rows: 30 }) {
+		const file = this.path(`events-${this.#events++}`);
+		fs.writeFileSync(file, "");
+		const child = Bun.spawn([process.execPath, FIXTURE, "open", id, file, String(size.columns), String(size.rows)], {
+			env: this.env,
+			stdout: "ignore",
+			stderr: "inherit",
+		});
+		return { child, events: () => fs.readFileSync(file, "utf8") };
+	}
+
+	/** A client of the user's, in the terminal `pty`. */
+	attach(pty: Pty, session: string, label = "default") {
+		return Bun.spawn(["tmux", "-L", label, "attach", "-t", session], { env: this.env, terminal: pty.terminal });
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
+		await this.#dir.remove();
+	}
+}
+
+/** A terminal, and what a person sees on it. A `rate` in bytes a second makes it as slow to take output as SSH. */
+export class Pty implements AsyncDisposable {
+	readonly terminal: Bun.Terminal;
+	readonly #screen: VirtualTerminal;
+
+	constructor(cols = 80, rows = 20, rate?: number) {
+		this.#screen = new VirtualTerminal({ cols, rows, scrollback: 0 });
+		this.terminal = new Bun.Terminal({
+			cols,
+			rows,
+			data: (_terminal, data) => {
+				this.#screen.write(data);
+				// Nothing more is read meanwhile: the PTY fills up, and the writer waits, as for a slow terminal.
+				if (rate) Bun.sleepSync((data.length / rate) * 1000);
+			},
+		});
+	}
+
+	rows(): string[] {
+		const buffer = this.#screen.buffer.active;
+		return Array.from({ length: this.#screen.rows }, (_, row) => buffer.getLine(row)?.translateToString(true) ?? "");
+	}
+
+	sees(text: string): boolean {
+		return this.rows().some(row => row.includes(text));
+	}
+
+	/** Where the cursor stands, and whether it shows. */
+	cursor(): { x: number; y: number } {
+		return { x: this.#screen.buffer.active.cursorX, y: this.#screen.buffer.active.cursorY };
+	}
+
+	type(text: string): void {
+		this.terminal.write(text);
+	}
+
+	resize(cols: number, rows: number): void {
+		this.#screen.resize(cols, rows);
+		this.terminal.resize(cols, rows);
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		this.terminal.close();
+		this.#screen.dispose();
+	}
+}
+
+/** The real Home, `omp home`, on the terminal `pty`, with the servers of `lab`. */
+export class Home implements AsyncDisposable {
+	readonly child: Bun.Subprocess;
+
+	constructor(
+		lab: Lab,
+		readonly pty: Pty,
+	) {
+		this.child = Bun.spawn([process.execPath, CLI, "home"], { env: lab.env, terminal: pty.terminal });
+	}
+
+	/** Until Home lists the terminal named `name`, selected. */
+	async listing(name: string): Promise<void> {
+		await until(
+			() => this.pty.rows().some(row => row.startsWith("▌") && row.includes(name)),
+			`Home to list ${name}`,
+			20_000,
+		);
+	}
+
+	/** Moves down the list until the selected row names `name`. */
+	async select(name: string): Promise<void> {
+		await until(() => {
+			if (this.pty.rows().some(row => row.startsWith("▌") && row.includes(name))) return true;
+			this.pty.type("\x1b[B");
+			return false;
+		}, `Home to select ${name}`);
+	}
+
+	/** Opens the selected terminal, until its line shows above it. */
+	async open(): Promise<void> {
+		this.pty.type("\r");
+		await until(() => this.pty.rows()[0]?.includes("← omoi"), "the pane within Home");
+	}
+
+	/**
+	 * The terminal takes another size. A PTY of Bun tells no process of it: Home hears of it as from a terminal being
+	 * dragged to a size, more than once.
+	 */
+	async resize(cols: number, rows: number): Promise<void> {
+		this.pty.resize(cols, rows);
+		for (let at = 0; at < 3; at++) {
+			this.child.kill("SIGWINCH");
+			await Bun.sleep(50);
+		}
+	}
+
+	/** Back to the list, with the key. */
+	async back(): Promise<void> {
+		this.pty.type(BACK);
+		await until(() => !this.pty.rows()[0]?.includes("← omoi"), "Home's list again");
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		this.child.kill("SIGTERM");
+		await this.child.exited;
+	}
+}
+
+/** The window id of tmux in a workspace id, such as `@3` of `default.4242@3`. */
+export const tmuxId = (window: TerminalWindow) => window.id.slice(window.id.indexOf("@"));
+
+export async function showing(lab: Lab, target: string, text: string, label = "default"): Promise<boolean> {
+	return (await lab.tmux(["capture-pane", "-p", "-t", target], label)).includes(text);
+}

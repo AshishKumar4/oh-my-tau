@@ -1,7 +1,10 @@
 /**
  * The terminals of this user that outlive the window they were opened in. Home lists them, shows what is on them, and
- * opens one in place of itself; tmux keeps them running.
+ * opens one within itself; tmux keeps them running.
  */
+import type { Accessor, KeyEvent } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 
 /** One window of tmux. */
 export interface TerminalWindow {
@@ -24,22 +27,31 @@ export interface TerminalWindow {
 	activeAt: number;
 }
 
-/** The line above an open window. */
-export interface WindowHeader {
-	title: string;
-	/** What it is about, quieter than the title. */
-	detail?: string;
-	/** News from elsewhere, such as another session that asks something. */
-	news?: string;
-	/** As `#rrggbb`. */
-	colors: { ground: string; ink: string; soft: string; accent: string };
+/** What an open pane shows in the room it has: styled rows, and the cursor where it is in view. */
+export interface PaneView {
+	rows: string[];
+	cursor?: { row: number; col: number };
 }
 
-export interface OpenWindow {
-	/** Settles once the user came back, or the window or its tmux ended; rejects, saying why, when it could not open. */
+/** A pane open in Home, which draws it under a line of its own and passes on what the user types. */
+export interface OpenPane {
+	/** Settles once Home closed it, or the pane, its window or tmux ended; rejects, saying why, when it could not open. */
 	readonly closed: Promise<void>;
-	/** Changes the line above it. */
-	show(header: WindowHeader): void;
+	/** Changes whenever what it shows does. */
+	readonly version: Accessor<number>;
+	view(columns: number, rows: number): PaneView;
+	/** DECSCUSR of the cursor the program asked for: 0 the terminal's own. */
+	cursorStyle(): number;
+	/** The mouse reports it needs of the terminal: motion only when the program asked for it. */
+	mouseTracking(): MouseTracking;
+	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void;
+	paste(text: string): void;
+	/** A mouse event at `row`, `col` of what {@link view} drew. */
+	mouse(event: MouseEvent, row: number, col: number): void;
+	/** The room Home has for it changed. */
+	resize(columns: number, rows: number): void;
+	/** Back to Home: it closes, and what is typed goes nowhere any more. */
+	close(): void;
 }
 
 export interface Workspace {
@@ -51,20 +63,17 @@ export interface Workspace {
 	 */
 	picture(id: string): Promise<string[]>;
 	/**
-	 * Give this terminal to a window until the user comes back, showing the pane `id` names, or the window's active one.
-	 * What the user's other terminals show of it stays as it is. The caller has let go of the terminal.
+	 * Opens the pane `id` names, or the window's active one, in `room`. What the user's other terminals show stays as
+	 * it is, but a window of that pane alone takes the size of the room while it is open.
 	 */
-	open(id: string, header: WindowHeader): OpenWindow;
+	open(id: string, room: { columns: number; rows: number }): OpenPane;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
 	/** Of a window; refuses one that is not the window Home listed. */
 	rename(id: string, name: string): Promise<void>;
 	/** End everything in a window; refuses one that is not the window Home listed, or holds other panes than `panes`. */
 	close(id: string, panes?: readonly string[]): Promise<void>;
-	/**
-	 * Once, as Home starts: the windows a Home that ended without coming back left in its views go to the user's
-	 * sessions, and those views end.
-	 */
+	/** Once, as Home starts: windows that a Home which has ended gave its size get their own size back. */
 	tidy(): Promise<void>;
 }
 
