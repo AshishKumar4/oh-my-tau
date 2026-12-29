@@ -7,14 +7,23 @@
  *   client {id, op:"terminals"}                            answers Terminal[], then {t:"terminals", changed?, gone?}
  *          {id, op:"terminal", do:"start", cwd}            answers {terminal}
  *          {id, op:"terminal", do:"rename", terminal, name}
- *          {id, op:"terminal", do:"close", terminal, panes} only while it has exactly those panes
- *          {id, op:"terminal", do:"bindings", terminal?}   the prefix and key table of the terminal's tmux server
+ *          {id, op:"terminal", do:"close", terminal, panes} only while it has exactly those panes, with their pids
+ *          {id, op:"terminal", do:"bindings", terminal}    the prefix and key table of the terminal's tmux server
  *          {id, op:"terminal", do:"command", pane, command} goes to the client's view of the pane (hub.ts, view.ts)
+ *
+ * A pane is always named with its process, `{id, pid}`: tmux keeps the id when another program takes the pane over.
  */
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { readBindings } from "../home/tmux-keys";
-import { serverOf, targetOf } from "../home/tmux-server";
-import type { TerminalWindow, Workspace } from "../home/workspace";
+import { targetOf } from "../home/tmux-server";
+import type { TerminalPane, TerminalWindow, Workspace } from "../home/workspace";
+
+/** A pane as a client names it, `{id, pid}`; undefined for anything else. */
+export function paneNamed(value: unknown): Pick<TerminalPane, "id" | "pid"> | undefined {
+	if (!isRecord(value) || typeof value.id !== "string" || !Number.isInteger(value.pid) || Number(value.pid) <= 0)
+		return undefined;
+	return { id: value.id, pid: Number(value.pid) };
+}
 
 /** How often the windows are read while a client follows them. */
 const LOOK_MS = 1_000;
@@ -81,16 +90,14 @@ export class Terminals {
 				await this.#workspace.rename(text("terminal"), text("name"));
 				return this.#done();
 			case "close": {
-				const { panes } = request;
-				if (!Array.isArray(panes) || !panes.every(pane => typeof pane === "string"))
-					throw new Error("Name the panes the terminal has");
+				const panes = Array.isArray(request.panes) ? request.panes.map(paneNamed) : [];
+				if (panes.length === 0 || !panes.every(pane => pane !== undefined))
+					throw new Error("Name the panes the terminal has, each with its pid");
 				await this.#workspace.close(text("terminal"), panes);
 				return this.#done();
 			}
 			case "bindings": {
-				const server =
-					typeof request.terminal === "string" ? targetOf(request.terminal).server : serverOf("default");
-				const { prefix, prefix2, repeatTime, keys } = await readBindings(server);
+				const { prefix, prefix2, repeatTime, keys } = await readBindings(targetOf(text("terminal")).server);
 				return {
 					prefix,
 					...(prefix2 ? { prefix2 } : {}),

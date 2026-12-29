@@ -44,6 +44,7 @@ function asks(pid: number, name: string, question: string, options: string[]): H
 
 const windowOf = (pid: number, more: Partial<TerminalWindow> = {}): TerminalWindow => ({
 	id: `@${pid}`,
+	server: "default.1",
 	group: "main",
 	index: pid,
 	cwd: "/work",

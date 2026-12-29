@@ -73,14 +73,14 @@ await home.tmux([
 ]);
 await wire.next(frame => frame.t === "terminals");
 const started = (await wire.ask("terminal", { do: "start", cwd: home.path("work") })).data as {
-	terminal: { id: string; panes: { id: string }[] };
+	terminal: { id: string; panes: { id: string; pid: number }[] };
 };
 await wire.ask("terminal", { do: "rename", terminal: started.terminal.id, name: "build" });
 await wire.ask("terminal", { do: "bindings", terminal: started.terminal.id });
 await wire.ask("terminal", {
 	do: "close",
 	terminal: started.terminal.id,
-	panes: started.terminal.panes.map(pane => pane.id),
+	panes: started.terminal.panes.map(({ id, pid }) => ({ id, pid })),
 });
 await wire.next(frame => frame.t === "terminals" && Array.isArray(frame.gone));
 mark = save("terminals", wire, home, mark);

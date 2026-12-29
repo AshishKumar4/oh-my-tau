@@ -61,7 +61,7 @@ import { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
-import { Terminals } from "./terminals";
+import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
 import { PaneView, type ViewName } from "./view";
 
@@ -213,9 +213,11 @@ export class HubClient {
 
 	/** A command bound to a key, on a pane this client has open: it runs through the view of that pane. */
 	async #command(request: Record<string, unknown>): Promise<void> {
-		const { id, pane, command } = request;
-		const view = [...this.#views.values()].find(view => view.pane === pane);
+		const { id, command } = request;
+		const pane = paneNamed(request.pane);
+		const view = [...this.#views.values()].find(view => view.pane.id === pane?.id && view.pane.pid === pane.pid);
 		try {
+			if (!pane) throw new Error("Name the pane and its pid");
 			if (typeof command !== "string" || !command) throw new Error("Name the command");
 			if (!view) throw new Error("Open the pane first");
 			if (!(await view.run(command))) throw new Error(CHANGED);

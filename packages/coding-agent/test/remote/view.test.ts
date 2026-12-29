@@ -83,11 +83,14 @@ describe("a view of a pane over the wire", () => {
 		fs.mkdirSync(home.path("sub"));
 		await home.tmux(["send-keys", "-t", pane.pane, `cd ${home.path("sub")}`, "Enter"]);
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
-		const command = (text: string) => wire.ask("terminal", { do: "command", pane: pane.id, command: text });
+		const named = { id: pane.id, pid: pane.pid };
+		const command = (text: string, on = named) => wire.ask("terminal", { do: "command", pane: on, command: text });
 		expect((await command("split-window -h")).error).toBe("Open the pane first");
 		const client = new ScreenClient(wire, "keys");
 		client.open(pane, 100, 30, false);
 		await client.until(() => client.rows > 0);
+		// Another program in the same pane is not the one the view shows.
+		expect((await command("split-window -h", { ...named, pid: named.pid + 1 })).error).toBe("Open the pane first");
 		const panes = async () =>
 			(await home.tmux(["list-panes", "-t", pane.window, "-F", "#{pane_id} #{pane_current_path}"]))
 				.trim()
@@ -139,8 +142,15 @@ describe("a view of a pane over the wire", () => {
 		expect(client.ended).toBe("closed");
 		expect(client.text().join("\n")).not.toContain("send-keys");
 
-		// A pane that runs another program than the one listed is not opened.
+		// What was typed into a view closed before its first picture still reaches its pane, once that showed.
 		const other = await shell(home);
+		const typed = home.path("typed");
+		wire.send({ v: "brief", op: "view", pane: { id: other.id, pid: other.pid }, columns: 100, rows: 30 });
+		wire.send({ v: "brief", input: [{ t: `touch ${typed}` }, { k: "Enter" }] });
+		wire.send({ v: "brief", close: true });
+		await until(() => fs.existsSync(typed), "what was typed before the pane showed");
+
+		// A pane that runs another program than the one listed is not opened.
 		const late = new ScreenClient(wire, "late");
 		late.open({ id: other.id, pid: other.pid + 1 }, 100, 30);
 		await late.until(() => late.ended !== undefined);

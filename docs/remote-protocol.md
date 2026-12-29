@@ -68,15 +68,17 @@ A client that wants the terminals of the computer asks once. Clients that never 
 | `{op:"terminals"}` | Every terminal: `Terminal[]`. From then on `{t:"terminals", changed?, gone?}` tells what differs |
 | `{op:"terminal", do:"start", cwd}` | `{terminal}`: a shell in `cwd`, in a tmux session of its own |
 | `{op:"terminal", do:"rename", terminal, name}` | `{}` |
-| `{op:"terminal", do:"close", terminal, panes}` | `{}`; refused unless the window has exactly these panes |
-| `{op:"terminal", do:"bindings", terminal?}` | The user's prefix and key table, of the tmux server of `terminal` or the default one |
-| `{op:"terminal", do:"command", pane, command}` | `{}` once tmux ran one command of the key table on `pane`, through the view of it this client has open |
+| `{op:"terminal", do:"close", terminal, panes:[{id, pid}]}` | `{}`; refused unless the window has exactly these panes, each still with this process |
+| `{op:"terminal", do:"bindings", terminal}` | The user's prefix and key table, of the tmux server of `terminal` |
+| `{op:"terminal", do:"command", pane:{id, pid}, command}` | `{}` once tmux ran one command of the key table on the pane, through the view of it this client has open |
 
 ```
-Terminal = { id, group, index, name?, command?, cwd, activeAt, layout, panes: [{ id, pid, tty, active }] }
+Terminal = { id, server, group, index, name?, command?, cwd, activeAt, layout, panes: [{ id, pid, tty, active }] }
 ```
 
-A terminal is a tmux window. `group` is its tmux session and `index` its number there. `name` is there only when a person named the window. `command` is what runs in its active pane; it is absent while the shell waits. `layout` is tmux's `#{window_layout}`. A session belongs to the pane with the same `tty`.
+A terminal is a tmux window. `server` names its tmux server, a word without meaning to clients; it changes when that server starts again. Each server has its own sessions and keys: two servers can both have a session `0`. `group` is the tmux session on that server, and `index` the window's number there. `name` is there only when a person named the window. `command` is what runs in its active pane; it is absent while the shell waits. `layout` is tmux's `#{window_layout}`. A session belongs to the pane with the same `tty`.
+
+A pane is always named with its process, `{id, pid}`, also in `view`. tmux keeps a pane's id when another program takes it over (`respawn-pane`), so the service compares both in the same tmux command that closes, types or runs: what the user asked about is what ends.
 
 While a client follows the terminals, the service reads them once a second, and only then. A change reaches the client within about a second, also when the user works in tmux itself. A new terminal, a rename, a split or a closed window goes out within 150 ms of the reading that found it. A change of `activeAt` alone goes out every 5 seconds at most.
 
@@ -105,7 +107,7 @@ A client shows a pane without a terminal emulator of its own. The service keeps 
 | `{v, input:[...]}` | What the user does, in order (below) |
 | `{v, size:[columns, rows]}` | The room changed |
 | `{v, sizes:true}` | Gives the window the size of the room again |
-| `{v, close:true}` | Closes the view. It has no answer |
+| `{v, close:true}` | Closes the view. It has no answer. What was typed before still reaches the pane, also when the view closes before its first step, once the pane shows as the one named |
 | `{id, op:"lines", v, from, to}` | History lines `[from, to)`, at most 500: `{rows, styles?}` |
 
 `pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by now ends the view with `changed`.

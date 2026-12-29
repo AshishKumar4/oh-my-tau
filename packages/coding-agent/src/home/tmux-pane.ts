@@ -866,9 +866,9 @@ export class TmuxPane implements OpenPane {
 	}
 
 	close(): void {
-		// From the way back on nothing more is taken; what was still reaches the pane, unless it never showed.
+		// From the way back on nothing more is taken. What was still reaches the pane, once it showed as the one named:
+		// the user typed it into a window they saw opening.
 		this.#taking = false;
-		if (!this.#terminal) this.#drop();
 		this.#pump();
 	}
 
@@ -974,7 +974,8 @@ export class TmuxPane implements OpenPane {
 			];
 			if (known.window_panes === "1") {
 				this.#size = new WindowSize(control, ids.window, target, this.#sizing);
-				if (this.#inside && (await step(this.#size.take(this.#room)))) return;
+				// One the user left while it opened keeps its size: it shows only to take what they typed.
+				if (this.#inside && this.#taking && (await step(this.#size.take(this.#room)))) return;
 			}
 			if (await step(this.#picture())) return;
 			await Promise.race([left, ended]);

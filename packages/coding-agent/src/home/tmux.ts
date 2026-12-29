@@ -41,13 +41,17 @@ const START_SIZE = "-x 140 -y 45";
 const ROW = "\x1e\n";
 
 /**
- * Runs `act` if `target` still is what Home listed, with exactly `panes` when they are given. tmux checks and acts
- * as one, and says `done` when it did.
+ * Runs `act` if `target` still is what Home listed, with exactly `panes` when they are given, each with its process.
+ * tmux checks and acts as one, and says `done` when it did.
  */
-async function onlyIfSame(target: Target, act: string, panes?: readonly string[]): Promise<void> {
+async function onlyIfSame(
+	target: Target,
+	act: string,
+	panes?: readonly { pane: string; pid: number }[],
+): Promise<void> {
 	// As many panes, each of them there; tmux lists panes in an order of its own, not in that of the window.
-	const named = new Set(panes);
-	const each = [...named].map(pane => `#{m:* ${pane} *, #{P:#{pane_id} }}`);
+	const named = new Set(panes?.map(({ pane, pid }) => `${pane}=${pid}`));
+	const each = [...named].map(pane => `#{m:* ${pane} *, #{P:#{pane_id}=#{pane_pid} }}`);
 	const count = panes ? [`#{==:#{window_panes},${named.size}}`] : [];
 	const condition = [sameFormat(target), ...count, ...each].reduce((all, one) => `#{&&:${all},${one}}`);
 	const said = await tmux(target.server, [
@@ -149,11 +153,13 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 	const leads = new Map<string, Pane>();
 	for (const pane of panes) if (!leads.has(pane.window)) leads.set(pane.window, pane);
 	return [...leads.values()].map(lead => {
-		const id = `${server.name}.${lead.pid}${lead.window}`;
+		const serverName = `${server.name}.${lead.pid}`;
+		const id = `${serverName}${lead.window}`;
 		const mine = panes.filter(pane => pane.window === lead.window && pane.session === lead.session);
 		const active = mine.find(pane => pane.active === "1") ?? lead;
 		return {
 			id,
+			server: serverName,
 			group: lead.group || lead.session,
 			index: Number(lead.index),
 			name: personalName(lead.automaticRename, lead.name, active.command),
@@ -351,18 +357,18 @@ class TmuxWorkspace implements Workspace {
 		await onlyIfSame(target, `rename-window -t ${target.window} -- ${quote(tmuxLiteral(name))}`);
 	}
 
-	async close(id: string, panes?: readonly string[]): Promise<void> {
+	async close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[]): Promise<void> {
 		const target = targetOf(id);
 		const own = panes?.map(pane => {
-			const of = targetOf(pane);
+			const of = targetOf(pane.id);
 			if (
 				of.server.socket !== target.server.socket ||
 				of.pid !== target.pid ||
 				of.window !== target.window ||
 				!of.pane
 			)
-				throw new Error(`${pane} is no pane of ${id}`);
-			return of.pane;
+				throw new Error(`${pane.id} is no pane of ${id}`);
+			return { pane: of.pane, pid: pane.pid };
 		});
 		await onlyIfSame({ ...target, pane: undefined }, `kill-window -t ${target.window}`, own);
 	}

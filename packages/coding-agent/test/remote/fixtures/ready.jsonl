@@ -1,7 +1,7 @@
 {"from":"hub","frame":{"t":"ready","name":"workstation","v":1,"features":["terminals"],"home":"/home/me"}}
 {"from":"hub","frame":{"t":"sessions","sessions":[]}}
-{"from":"client","frame":{"id":"c15908a4-999f-4948-ab3f-e0e6b4987dbc","op":"recent"}}
-{"from":"hub","frame":{"t":"result","id":"c15908a4-999f-4948-ab3f-e0e6b4987dbc","data":{"projects":[],"sessions":[]}}}
-{"from":"client","frame":{"id":"04af3d32-609a-4bdf-aafc-3799c35453fb","op":"nonsense"}}
-{"from":"hub","frame":{"t":"result","id":"04af3d32-609a-4bdf-aafc-3799c35453fb","error":"Unknown request: nonsense"}}
+{"from":"client","frame":{"id":"84bb9f84-3607-474d-ad5d-54a3bda401a9","op":"recent"}}
+{"from":"hub","frame":{"t":"result","id":"84bb9f84-3607-474d-ad5d-54a3bda401a9","data":{"projects":[],"sessions":[]}}}
+{"from":"client","frame":{"id":"6c1468c9-dcd7-4667-91fa-10890815a47b","op":"nonsense"}}
+{"from":"hub","frame":{"t":"result","id":"6c1468c9-dcd7-4667-91fa-10890815a47b","error":"Unknown request: nonsense"}}
 {"from":"hub","frame":{"t":"sessions","theme":{"dark":"titanium","light":"light"}}}
