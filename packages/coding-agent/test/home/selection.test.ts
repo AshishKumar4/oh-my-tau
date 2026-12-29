@@ -9,7 +9,7 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { Terminal } from "@oh-my-pi/pi-utils/vterm";
 import type { OpenPane } from "../../src/home/workspace";
 import { PaneScreen, Selections } from "../../src/ui/apps/home/pane-screen";
-import { BACK, Home, Lab, Pty, showing, until } from "./lab";
+import { Home, Lab, Pty, showing, until } from "./lab";
 
 const TEST_MS = 60_000;
 
@@ -27,7 +27,7 @@ async function where(pty: Pty, text: string): Promise<{ x: number; y: number }> 
 
 /** Home with a window running `program` from the size Home gives it, open on a terminal of `cols` x `rows`. */
 async function opened(lab: Lab, program: string, cols = 60, rows = 20, rate?: number) {
-	const size = ["-x", String(cols), "-y", String(rows - 1)];
+	const size = ["-x", String(cols), "-y", String(rows)];
 	await lab.tmux(["new-session", "-d", "-s", "work", "-n", "shown", ...size, "--", "sh", "-c", program]);
 	const pty = new Pty(cols, rows, rate);
 	const home = new Home(lab, pty);
@@ -52,7 +52,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			pty.type(press(start.x, start.y) + drag(start.x + 4, start.y) + drag(11, wide.y) + release(11, wide.y));
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual([`${long}\nwide 日本語`]);
-			expect(pty.rows()[0]).toContain("Copied 2 lines");
+			expect(pty.sees("Copied 2 lines")).toBe(true);
 			// It stays shown until a key.
 			expect(pty.marked(start.y - 1).length).toBeGreaterThan(0);
 			pty.type("x");
@@ -88,7 +88,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			await using _pty = pty;
 			await using _home = home;
 			const last = await where(pty, "200");
-			const top = Number(pty.rows()[1]);
+			const top = Number(pty.rows()[0]);
 			// From the end of the number five rows up, to the line above the pane, held there a while.
 			const from = { x: 4, y: last.y - 5 };
 			const pressed = Number(pty.rows()[from.y - 1]);
@@ -145,19 +145,19 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			await using _home = home;
 			const words = await where(pty, "clickable");
 			pty.type(click(5, 6));
-			await until(() => showing(lab, "=work:", "^[[<0;5;5M^[[<0;5;5m"), "the click in the program");
+			await until(() => showing(lab, "=work:", "^[[<0;5;6M^[[<0;5;6m"), "the click in the program");
 			// A key, and another button, while the first is still down: the program gets all of it in the order it came.
 			pty.type(`${press(5, 6)}k${release(5, 6)}`);
-			await until(() => showing(lab, "=work:", "^[[<0;5;5Mk^[[<0;5;5m"), "the key after the press");
+			await until(() => showing(lab, "=work:", "^[[<0;5;6Mk^[[<0;5;6m"), "the key after the press");
 			pty.type(`\r${press(7, 6)}\x1b[<2;9;6M\x1b[<2;9;6m`);
-			await until(() => showing(lab, "=work:", "^[[<0;7;5M^[[<2;9;5M^[[<2;9;5m"), "both buttons");
+			await until(() => showing(lab, "=work:", "^[[<0;7;6M^[[<2;9;6M^[[<2;9;6m"), "both buttons");
 			pty.type(`\r${press(7, 6)}\x1b[<64;9;6M${release(7, 6)}`);
-			await until(() => showing(lab, "=work:", "^[[<0;7;5M^[[<64;9;5M^[[<0;7;5m"), "the wheel after the press");
+			await until(() => showing(lab, "=work:", "^[[<0;7;6M^[[<64;9;6M^[[<0;7;6m"), "the wheel after the press");
 			pty.type(press(words.x, words.y) + drag(words.x + 4, words.y) + release(words.x + 8, words.y));
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual(["clickable"]);
 			await Bun.sleep(200);
-			expect(await showing(lab, "=work:", `;${words.y - 1}M`)).toBe(false);
+			expect(await showing(lab, "=work:", `;${words.y}M`)).toBe(false);
 		},
 		TEST_MS,
 	);
@@ -174,7 +174,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			await using _home = home;
 			const one = await where(pty, "one");
 			pty.type(press(one.x, one.y) + drag(one.x + 4, one.y) + release(one.x + 4, one.y));
-			const y = one.y - 1;
+			const y = one.y;
 			await until(
 				() => showing(lab, "=work:", `^[[<0;1;${y}M^[[<32;5;${y}M^[[<0;5;${y}m`),
 				"the drag in the program",
@@ -198,7 +198,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			await using _pty = pty;
 			await using _home = home;
 			const words = await where(pty, "plain");
-			pty.type(click(words.x, words.y) + click(8, 8) + `\x1b[<64;5;5M\x1b[<65;5;5M`);
+			pty.type(click(words.x, words.y) + click(8, 8) + `\x1b[<64;5;6M\x1b[<65;5;6M`);
 			pty.type(press(words.x, words.y) + drag(words.x + 6, words.y) + release(words.x + 9, words.y));
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual(["plain word"]);
@@ -229,8 +229,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			pty.type("\r");
 			await Bun.sleep(500);
 			expect(pty.copies).toEqual(["from the program"]);
-			pty.type(BACK);
-			await until(() => !pty.rows()[0]?.includes("← omoi"), "Home's list");
+			await home.back();
 			await home.open();
 			pty.type("\r");
 			await Bun.sleep(500);
@@ -252,6 +251,9 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			mouse: () => {},
 			resize: () => {},
 			close: () => {},
+			isPrefix: () => false,
+			takeRoom: () => {},
+			sizing: () => false,
 		};
 		const copies: string[] = [];
 		const screen = new PaneScreen(pane, new Selections(text => copies.push(text)));
@@ -286,15 +288,17 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			await where(pty, "line 300 of");
 			const steps: number[] = [];
 			const before = pty.received;
-			pty.type(press(1, 5));
+			// The window stands right of the whole sidebar.
+			const left = 36;
+			pty.type(press(left + 1, 5));
 			for (let y = 6; y < 36; y++) {
 				const started = performance.now();
-				pty.type(drag(20, y));
+				pty.type(drag(left + 20, y));
 				// Looked for each millisecond: the time it takes, not the time between looks.
-				while (!pty.marked(y - 1).includes(18) && performance.now() - started < 5_000) await Bun.sleep(1);
+				while (!pty.marked(y - 1).includes(left + 18) && performance.now() - started < 5_000) await Bun.sleep(1);
 				steps.push(performance.now() - started);
 			}
-			pty.type(release(20, 35));
+			pty.type(release(left + 20, 35));
 			await until(() => pty.copies.length > 0, "the copy");
 			const sorted = [...steps].sort((a, b) => a - b);
 			const bytes = (pty.received - before) / steps.length;

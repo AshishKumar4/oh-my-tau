@@ -1,26 +1,31 @@
 /**
- * State of Home: the sessions and terminals of this PC as one list, what is on the selected one, and what the keys do.
- * Home stays alive while a window is open, so it knows meanwhile what else wants the user.
+ * State of Home: the sessions and terminals of this PC as one list in a sidebar, the window of the selected one beside
+ * it, and what the keys do. The window shows as it is while the user looks; going in, what they type goes to it.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type Accessor, batch, computed, signal } from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, computed, createRoot, effect, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { KeyEvent } from "@oh-my-pi/pi-tui/events";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
-import { BACK_KEY, type TerminalPane, type TerminalWindow, type Workspace } from "../../../home/workspace";
+import {
+	BACK_KEY,
+	type PassCopy,
+	type TerminalPane,
+	type TerminalWindow,
+	type Workspace,
+} from "../../../home/workspace";
 import type { HubSession } from "../../../remote/hub";
 import type { RecentWork } from "../../../remote/pc";
 import { splitCardTitle } from "../../../utils/title-card";
 import { shortenPath } from "../../../utils/render-utils";
-import { type PaneScreen, Selections } from "./pane-screen";
+import { PaneScreen, Selections } from "./pane-screen";
 
 const WINDOWS_MS = 1_000;
-const PICTURE_MS = 400;
 const NOTICE_MS = 5_000;
 /** A question that has just come up takes no answer: the key was meant for what stood there before. */
 const NEW_QUESTION_MS = 300;
@@ -69,18 +74,54 @@ export type Mode = "list" | "find" | "session" | "terminal" | "resume" | "rename
 const CHOOSING: ReadonlySet<Mode> = new Set<Mode>(["session", "terminal", "resume"]);
 const TYPING: ReadonlySet<Mode> = new Set<Mode>(["find", "session", "terminal", "resume", "rename"]);
 
-/** The columns of ` ← omoi ` at the left end of the line above an open pane, which comes back. */
-export const BACK_COLUMNS = 8;
+/** Where the user is: the list of the sidebar, or the window beside it. */
+export type Focus = "sidebar" | "window";
+
+/** The columns of the sidebar, and of its slim form, of tiles alone. */
+export const SIDEBAR_COLUMNS = 36;
+export const SLIM_COLUMNS = 7;
+/** A window as wide as a terminal of its own leaves room for the whole sidebar. */
+const WINDOW_COLUMNS = 80;
+/** Narrower than this, the sidebar covers the window while it has the focus. */
+const COVERS_UNDER = 70;
+
+/** Where things are on the screen: the sidebar at the left, and the window. */
+export interface Layout {
+	/** The sidebar's columns; 0 while the window is alone. */
+	readonly side: number;
+	readonly slim: boolean;
+	/** The window's first column and its size: under the sidebar, where it covers the window. */
+	readonly window: { readonly left: number; readonly columns: number; readonly rows: number };
+}
+
+export function layoutOf(width: number, height: number, focus: Focus, zoomed: boolean): Layout {
+	const whole = { left: 0, columns: width, rows: height };
+	if (focus === "window" && (zoomed || width < COVERS_UNDER)) return { side: 0, slim: false, window: whole };
+	if (width < COVERS_UNDER) return { side: Math.min(SIDEBAR_COLUMNS, width), slim: false, window: whole };
+	const slim = width < SIDEBAR_COLUMNS + WINDOW_COLUMNS;
+	const side = slim ? SLIM_COLUMNS : SIDEBAR_COLUMNS;
+	return { side, slim, window: { left: side, columns: width - side, rows: height } };
+}
+
+/** A window beside the sidebar: the row it is of, and its pane. */
+export interface Shown {
+	readonly row: HomeRow;
+	/** The pane and what it runs, as {@link paneKey} names them. */
+	readonly key: string;
+	readonly screen: PaneScreen;
+}
 
 export interface HomeOptions {
 	hub: HubLink;
 	workspace: Workspace;
 	/** The folder Home was started in. */
 	cwd: string;
-	/** Opens the window of `row` within Home, as {@link HomeModel.opened}; settles once the user is back. */
-	open(row: HomeRow): Promise<void>;
+	/** The size of Home's screen. */
+	size: { readonly columns: Accessor<number>; readonly rows: Accessor<number> };
 	/** Puts `text` on the user's clipboard. */
 	copy(text: string): void;
+	/** What a program in a shown window copies, as tmux passes it on. */
+	pass: PassCopy;
 	quit(): void;
 }
 
@@ -156,7 +197,7 @@ async function foldersAt(typed: string): Promise<string[]> {
 }
 
 /** A pane and what it runs: another process in it is another terminal. */
-function paneKey({ pane }: HomeRow): string | undefined {
+export function paneKey({ pane }: HomeRow): string | undefined {
 	return pane && `${pane.id} ${pane.pid}`;
 }
 
@@ -174,10 +215,17 @@ export class HomeModel {
 	readonly mode = signal<Mode>("list");
 	/** What is typed in the modes that type. */
 	readonly input = signal("");
-	readonly #picture = signal<{ of: string; rows: readonly string[] } | undefined>(undefined);
 	readonly notice = signal<{ text: string; isProblem: boolean } | undefined>(undefined);
-	/** The pane open within Home, under a line naming its row: what the user types goes to it. */
-	readonly opened = signal<{ readonly screen: PaneScreen; readonly row: HomeRow } | undefined>(undefined);
+	readonly focus = signal<Focus>("sidebar");
+	/** The window alone, as `C-b z` asks for it. */
+	readonly zoomed = signal(false);
+	/** The keys, listed over the window while the user reads them: `?` in the sidebar. */
+	readonly keysShown = signal(false);
+	readonly #shown = signal<Shown | undefined>(undefined);
+	/** A window opening to take the place of the shown one, once it shows. */
+	readonly #pending = signal<Shown | undefined>(undefined);
+	/** Why the window of a row could not open; it is not tried again while the row stays as it is. */
+	readonly #failure = signal<{ key: string; why: string } | undefined>(undefined);
 	/** One selection for all panes of Home; a copy of it says so. */
 	readonly selections = new Selections(text => {
 		this.#options.copy(text);
@@ -210,17 +258,13 @@ export class HomeModel {
 	#subject: HomeRow | undefined;
 	/** Since when the question whether to end it is on screen. */
 	#askedAt = Infinity;
-	#isAway = false;
-	/**
-	 * What the user opened while the pane they came back from was still being put away, to open once it is; and what they
-	 * typed since, which is for it: in the list, the same keys close windows. Only the back key takes it back.
-	 */
-	#next: { readonly row: HomeRow; readonly held: (() => void)[] } | undefined;
-	/** When the user last typed for an open pane, or could have. */
+	/** When the user last typed for the window, or could have. */
 	#typedAt = -Infinity;
-	/** Whether the user came back from the open pane by themselves. */
-	#hasLeft = false;
-	#isReading = false;
+	/** The prefix key typed for the window, which goes with the next key. */
+	#prefixed: Pick<KeyEvent, "id" | "text" | "kind"> | undefined;
+	/** A press that went into the window: what follows of it does nothing more. */
+	#focusPress = false;
+	#stopEffects: (() => void) | undefined;
 	/** First list line on the screen (kept by the painter). */
 	top = 0;
 
@@ -265,12 +309,18 @@ export class HomeModel {
 		if (row) this.#selected.set({ key: row.key, window: row.window?.id, at: this.rows().indexOf(row) });
 	}
 
-	/** What is on the screen of the selected row, once it was read. */
-	readonly picture: Accessor<readonly string[]> = () => {
-		const picture = this.#picture();
+	/** The window beside the sidebar. */
+	readonly shown: Accessor<Shown | undefined> = () => this.#shown();
+
+	/** Why the selected row's window could not open. */
+	readonly failure: Accessor<string | undefined> = () => {
+		const failure = this.#failure();
 		const row = this.current();
-		return picture && row && picture.of === paneKey(row) ? picture.rows : [];
+		return failure && row && paneKey(row) === failure.key ? failure.why : undefined;
 	};
+
+	readonly layout: Accessor<Layout> = () =>
+		layoutOf(this.#options.size.columns(), this.#options.size.rows(), this.focus(), this.zoomed());
 
 	/** What the selected session asks. */
 	readonly question: Accessor<Question | undefined> = () => {
@@ -286,10 +336,11 @@ export class HomeModel {
 	readonly isTyping: Accessor<boolean> = () => TYPING.has(this.mode());
 	readonly choice: Accessor<number> = () => Math.min(this.#choice(), Math.max(0, (this.choices()?.length ?? 1) - 1));
 
-	/** It finished since the user last looked at it. */
+	/** It finished since the user last looked at it, and is not before their eyes now. */
 	isNew(row: HomeRow): boolean {
 		const { session } = row;
-		return session?.status === "idle" && session.since > (this.#visits().get(session.pid) ?? this.#begun);
+		if (session?.status !== "idle" || this.#shown()?.row.session?.pid === session.pid) return false;
+		return session.since > (this.#visits().get(session.pid) ?? this.#begun);
 	}
 
 	/** The painter tells which row the user sees as the selected one, with how many options of its question. */
@@ -309,14 +360,6 @@ export class HomeModel {
 
 	readonly subject = (): HomeRow | undefined => this.#subject;
 
-	/** Another session than `row` that wants the user. */
-	newsBeside(row: HomeRow): string | undefined {
-		const asking = this.#all().filter(other => other.section === "asks" && other.key !== this.latest(row)?.key);
-		if (asking.length > 1) return `${asking.length} need you`;
-		const [one] = asking;
-		return one && `${one.name} ${one.session?.status === "asking" ? "asks you" : "stopped"}`;
-	}
-
 	/** `row` as it is now: a session that joins takes the place of the window it was started in. */
 	latest(row: HomeRow): HomeRow | undefined {
 		const rows = this.#all();
@@ -328,24 +371,120 @@ export class HomeModel {
 
 	run(): void {
 		void this.#readWindows();
-		void this.#readPicture();
 		this.#timers.push(
 			setInterval(() => {
 				this.now.set(Date.now());
 				if (this.mode.peek() !== "find" && Date.now() - this.#begun > FILL_MS) this.#pin();
 				void this.#readWindows();
 			}, WINDOWS_MS),
-			setInterval(() => void this.#readPicture(), PICTURE_MS),
 		);
+		this.#stopEffects = createRoot(dispose => {
+			// The window beside the sidebar is the selected row's, unless what is to be chosen stands there.
+			effect(() => {
+				if (this.isChoosing()) return;
+				const row = this.current();
+				untrack(() => this.#look(row));
+			});
+			// It takes the place of the one shown once it shows.
+			effect(() => {
+				const pending = this.#pending();
+				if (pending && pending.screen.pane.version() > 0) untrack(() => this.#swap(pending));
+			});
+			effect(() => {
+				const shown = this.#shown();
+				const { window } = this.layout();
+				shown?.screen.pane.resize(window.columns, window.rows);
+			});
+			return dispose;
+		});
 	}
 
 	dispose(): void {
 		this.#isOver = true;
 		for (const timer of this.#timers) clearInterval(timer);
 		clearTimeout(this.#noticeTimer);
+		this.#stopEffects?.();
 	}
 
-	/** Goes on while a window is open: the line above it names what runs there now. */
+	/** Closes the windows Home holds, which gives a window it sized its own size back. */
+	async close(): Promise<void> {
+		const panes = [this.#shown.peek(), this.#pending.peek()].flatMap(held => (held ? [held.screen.pane] : []));
+		for (const pane of panes) pane.close();
+		await Promise.allSettled(panes.map(pane => pane.closed));
+	}
+
+	/**
+	 * Shows the window of `row` beside the sidebar, as it is: it opens, and takes the place of the one shown once it
+	 * shows. While the user is in a window, it stays.
+	 */
+	#look(row: HomeRow | undefined): void {
+		const key = row && paneKey(row);
+		const shown = this.#shown.peek();
+		const pending = this.#pending.peek();
+		if (key === pending?.key || (key === shown?.key && !pending)) return;
+		if (shown && this.focus.peek() === "window") return;
+		// What opened for a row the user moved on from goes again.
+		pending?.screen.pane.close();
+		this.#pending.set(undefined);
+		if (key === shown?.key) return;
+		if (!row?.pane || !key || this.#failure.peek()?.key === key) return this.#replace(undefined);
+		const { window } = this.layout();
+		const room = { columns: window.columns, rows: window.rows };
+		const pane = this.#options.workspace.open(row.pane, room, this.#options.pass);
+		const next: Shown = { row, key, screen: new PaneScreen(pane, this.selections) };
+		this.#pending.set(next);
+		pane.closed.then(
+			() => this.#ended(next),
+			(error: unknown) => this.#ended(next, error),
+		);
+	}
+
+	#swap(next: Shown): void {
+		if (this.#pending.peek() !== next) return;
+		this.#pending.set(undefined);
+		this.#replace(next);
+	}
+
+	/** `next` is the window shown; the one before closes, seen up to now. */
+	#replace(next: Shown | undefined): void {
+		const before = this.#shown.peek();
+		if (before === next) return;
+		this.#shown.set(next);
+		before?.screen.pane.close();
+		const visits = new Map(this.#visits.peek());
+		for (const seen of [before, next]) if (seen?.row.session) visits.set(seen.row.session.pid, Date.now());
+		this.#visits.set(visits);
+	}
+
+	/** A window Home held closed: by itself, or it could not open, saying why. */
+	#ended(entry: Shown, error?: unknown): void {
+		const why = error === undefined ? undefined : toError(error).message;
+		if (this.#pending.peek() === entry) {
+			this.#pending.set(undefined);
+			if (why) this.#failure.set({ key: entry.key, why });
+		}
+		if (this.#shown.peek() === entry) {
+			this.#shown.set(undefined);
+			if (why) this.say(why, true);
+			if (this.focus.peek() === "window") {
+				// What the user goes on typing was for the window, which ended under their hands.
+				this.#typedAt = performance.now();
+				this.#toSidebar();
+			}
+		}
+		void this.#readWindows();
+	}
+
+	/** Back to the sidebar, with the rest of the screen. */
+	#toSidebar(): void {
+		this.#prefixed = undefined;
+		batch(() => {
+			this.focus.set("sidebar");
+			this.zoomed.set(false);
+		});
+	}
+
+	/** The windows of tmux, read again: the sidebar names what runs in each now. */
 	async #readWindows(): Promise<void> {
 		const turn = ++this.#windowsAsked;
 		try {
@@ -359,21 +498,6 @@ export class HomeModel {
 		}
 	}
 
-	async #readPicture(): Promise<void> {
-		const row = this.current();
-		const of = row && paneKey(row);
-		if (!row?.pane || !of || this.#isAway || this.#isReading || this.isChoosing()) return;
-		this.#isReading = true;
-		try {
-			this.#picture.set({ of, rows: await this.#options.workspace.picture(row.pane.id) });
-		} catch {
-			// It closed just now; the list says so in a moment.
-			this.#picture.set(undefined);
-		} finally {
-			this.#isReading = false;
-		}
-	}
-
 	say(text: string, isProblem = false): void {
 		// What was still under way ends with Home.
 		if (this.#isOver) return;
@@ -384,7 +508,6 @@ export class HomeModel {
 
 	select(row: HomeRow): void {
 		this.#pin(row);
-		void this.#readPicture();
 	}
 
 	/** Move by `step` in the list, or in what there is to choose from. */
@@ -401,41 +524,25 @@ export class HomeModel {
 		if (next) this.select(next);
 	}
 
-	async open(row = this.#seen(), held: readonly (() => void)[] = []): Promise<void> {
-		if (row && this.#isAway) {
-			if (!this.opened.peek()) this.#next = { row, held: [] };
-			return;
-		}
+	/** Goes into the window of `row`: what is typed goes to it, and a window of it alone takes Home's size. */
+	open(row = this.#seen()): void {
 		if (!row?.window) {
 			// What follows was typed for what the user thought they opened.
 			this.#typedAt = performance.now();
 			if (row) this.say(`${row.name} runs in a terminal outside tmux, so it cannot be opened here.`, true);
 			return;
 		}
-		this.#isAway = true;
 		this.#pin(row);
 		this.#show("list");
-		this.#hasLeft = false;
-		let isOpen = false;
-		try {
-			const open = this.#options.open(row);
-			isOpen = this.opened.peek() !== undefined;
-			// The pane takes what was typed for it while the last one was put away.
-			if (isOpen) for (const give of held) give();
-			await open;
-		} catch (error) {
-			this.say(toError(error).message, true);
-		} finally {
-			// It ended by itself, or did not open: the user can be typing for it now.
-			if (isOpen && !this.#hasLeft) this.#typedAt = performance.now();
-			this.#isAway = false;
-			if (row.session) this.#visits.set(new Map(this.#visits.peek()).set(row.session.pid, Date.now()));
-			void this.#readWindows();
-			void this.#readPicture();
-			const next = this.#next;
-			this.#next = undefined;
-			if (next) void this.open(next.row, next.held);
-		}
+		const key = paneKey(row);
+		this.#failure.set(undefined);
+		this.#look(row);
+		const pending = this.#pending.peek();
+		if (pending && pending.key === key) this.#swap(pending);
+		const shown = this.#shown.peek();
+		if (!shown || shown.key !== key) return;
+		this.focus.set("window");
+		shown.screen.pane.takeRoom();
 	}
 
 	/** Whether one row is asked about, and everything else waits. */
@@ -571,7 +678,7 @@ export class HomeModel {
 			const row = this.#all().find(other => other.window?.id === window);
 			this.notice.set(undefined);
 			// Until its shell has started, tmux only sees itself in it.
-			if (row) await this.open(mode === "terminal" ? { ...row, name: "shell", topic: shown(choice.cwd) } : row);
+			if (row) this.open(mode === "terminal" ? { ...row, name: "shell", topic: shown(choice.cwd) } : row);
 		});
 	}
 
@@ -611,7 +718,7 @@ export class HomeModel {
 		if (CHOOSING.has(mode)) void this.choose();
 		else if (mode === "rename") void this.#rename();
 		else if (mode === "end") void this.#end();
-		else void this.open();
+		else this.open();
 	}
 
 	cancel(): void {
@@ -627,14 +734,6 @@ export class HomeModel {
 		}
 	}
 
-	/** Leaves the open pane at the user's wish: what is typed from now on is for Home, also the rest of one read. */
-	#comeBack(): void {
-		this.#hasLeft = true;
-		this.#typedAt = -Infinity;
-		this.opened.peek()?.screen.pane.close();
-		this.opened.set(undefined);
-	}
-
 	/** Whether the pane ended while the user was typing for it, and still is. */
 	#isStray(): boolean {
 		const now = performance.now();
@@ -644,14 +743,10 @@ export class HomeModel {
 	}
 
 	paste(text: string): boolean {
-		if (this.#next) {
-			this.#next.held.push(() => this.paste(text));
-			return true;
-		}
-		const opened = this.opened.peek();
-		if (opened) {
+		const shown = this.#shown.peek();
+		if (shown && this.focus.peek() === "window") {
 			this.#typedAt = performance.now();
-			opened.screen.paste(text);
+			shown.screen.paste(text);
 		} else if (this.#isStray()) return true;
 		else if (this.isTyping()) this.#type(this.input.peek() + stripControl(text).replace(/\s+/g, " "));
 		return true;
@@ -660,23 +755,23 @@ export class HomeModel {
 	key(key: Pick<KeyEvent, "id" | "text" | "kind">): boolean {
 		// The back key, too, is let go of after it has done its work.
 		if (key.kind === "release") return false;
-		if (this.#next) {
-			if (key.id === BACK_KEY) this.#next = undefined;
-			else this.#next.held.push(() => this.key(key));
-			return true;
-		}
-		const opened = this.opened.peek();
-		if (opened) {
-			// Every key but Home's own goes to the pane, C-b and ctrl+c too.
-			if (key.id === BACK_KEY) this.#comeBack();
-			else {
-				this.#typedAt = performance.now();
-				opened.screen.key(key);
-			}
+		const shown = this.#shown.peek();
+		if (shown && this.focus.peek() === "window") {
+			this.#windowKey(key, shown.screen);
 			return true;
 		}
 		if (this.#isStray()) return true;
 		const { id, text } = key;
+		// The list of keys goes with the next key, which does what it does.
+		if (this.keysShown.peek()) {
+			this.keysShown.set(false);
+			if (id === "?" || id === "escape") return true;
+		}
+		// To the window, and back with the same key.
+		if (id === BACK_KEY) {
+			this.open();
+			return true;
+		}
 		if (key.kind === "repeat" && !REPEATS.test(id) && !(this.isTyping() && text)) return true;
 		if (this.mode.peek() === "list") this.#pin();
 		if (id === "ctrl+c") this.#options.quit();
@@ -694,6 +789,29 @@ export class HomeModel {
 		else if (this.isTyping()) return this.#edit(id, text);
 		else return this.#command(id);
 		return true;
+	}
+
+	/**
+	 * A key for the window: every key but Home's own goes to its program, ctrl+c too. After the prefix of its tmux, `z`
+	 * shows the window alone and brings the rest back, and the prefix again sends it; the prefix and any other key go on
+	 * to the program.
+	 */
+	#windowKey(key: Pick<KeyEvent, "id" | "text" | "kind">, screen: PaneScreen): void {
+		if (key.id === BACK_KEY) {
+			this.#typedAt = -Infinity;
+			return this.#toSidebar();
+		}
+		this.#typedAt = performance.now();
+		const prefixed = this.#prefixed;
+		this.#prefixed = undefined;
+		if (prefixed) {
+			if (key.id === "z") return this.zoomed.set(!this.zoomed.peek());
+			screen.key(prefixed);
+			if (!screen.pane.isPrefix(key)) screen.key(key);
+			return;
+		}
+		if (screen.pane.isPrefix(key)) this.#prefixed = key;
+		else screen.key(key);
 	}
 
 	#edit(id: string, text: string | undefined): boolean {
@@ -718,24 +836,33 @@ export class HomeModel {
 		else if (id === "x") this.enter("end");
 		else if (id === "/") this.enter("find");
 		else if (id === "q") this.#options.quit();
+		else if (id === "?") this.keysShown.set(true);
 		else return false;
 		return true;
 	}
 
 	/**
-	 * A mouse event at a cell of the screen. While a pane is open, a click on the left end of the line above it comes
-	 * back, and the rest is the pane's; else the wheel moves through the list.
+	 * A mouse event at a cell of the screen. In the window, it is the window's, and a press there goes in; a press goes
+	 * on in it wherever the mouse goes. In the sidebar, the wheel moves through the list, and a click is the painter's.
 	 */
 	mouse(event: MouseEvent): boolean {
-		const opened = this.opened.peek();
-		if (!opened) {
-			if (event.button !== "wheel-up" && event.button !== "wheel-down") return false;
-			this.move(event.button === "wheel-up" ? -1 : 1);
+		const { side, window } = this.layout();
+		const shown = this.#shown.peek();
+		if (this.#focusPress) {
+			if (event.action === "release") this.#focusPress = false;
 			return true;
 		}
-		// A press goes on wherever the mouse goes, as past the top edge.
-		if (event.row > 0 || opened.screen.isHolding) opened.screen.mouse(event, event.row - 1, event.col);
-		else if (event.col < BACK_COLUMNS && event.button === "left" && event.action === "press") this.#comeBack();
+		if (shown && (event.col >= side || shown.screen.isHolding)) {
+			if (event.action === "press" && event.button === "left" && this.focus.peek() === "sidebar") {
+				this.#focusPress = true;
+				this.open();
+				return true;
+			}
+			shown.screen.mouse(event, event.row, event.col - window.left);
+			return true;
+		}
+		if (event.col >= side || (event.button !== "wheel-up" && event.button !== "wheel-down")) return false;
+		this.move(event.button === "wheel-up" ? -1 : 1);
 		return true;
 	}
 
@@ -744,15 +871,15 @@ export class HomeModel {
 	 * hint. While one row is asked about, a click beside the hints only takes the question back.
 	 */
 	click(act: string): void {
-		if (this.#next) return;
+		// A click in the sidebar is the sidebar's.
+		if (this.focus.peek() === "window") this.#toSidebar();
 		const [kind, ...rest] = act.split(":");
-		if (kind === "back") return this.#comeBack();
 		const value = rest.join(":");
 		if (this.#isConfirming() && kind !== "key") this.cancel();
-		else if (kind === "open") void this.open();
+		else if (kind === "open") this.open();
 		else if (kind === "row") {
 			const row = this.rows().find(other => other.key === value);
-			if (row && this.current()?.key === value) void this.open();
+			if (row && this.current()?.key === value) this.open();
 			else if (row) this.select(row);
 		} else if (kind === "choice") void this.choose(value);
 		else if (kind === "answer") void this.answer(Number(value));

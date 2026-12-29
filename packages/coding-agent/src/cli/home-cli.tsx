@@ -5,12 +5,10 @@ import type { CursorShape } from "@oh-my-pi/pi-tui/driver/io";
 import { logger } from "@oh-my-pi/pi-utils";
 import { HubLink } from "../home/hub-link";
 import { tmuxWorkspace } from "../home/tmux";
-import type { Workspace } from "../home/workspace";
 import { Hub } from "../remote/hub";
 import { type FullscreenShell, runStandalone } from "../ui/apps/fullscreen";
 import { Home } from "../ui/apps/home/home";
-import { HomeModel, type HomeRow } from "../ui/apps/home/model";
-import { PaneScreen } from "../ui/apps/home/pane-screen";
+import { HomeModel } from "../ui/apps/home/model";
 import { copyToClipboard, isClipboardTerminalLocal } from "../utils/clipboard";
 
 /** Onto the clipboard of the user's terminal, also over SSH; and of this PC's desktop when that is the one they see. */
@@ -27,35 +25,18 @@ function pass(text: string, selections: string): void {
 const CURSOR_SHAPES: readonly CursorShape[] = ["default", "block", "block", "underline", "underline", "bar", "bar"];
 
 /**
- * Opens the window of `row` within Home, under the line Home draws above it, in all the room but that line; settles
- * once the user is back. Meanwhile the terminal reports the mouse and draws the cursor as the pane's program asked.
+ * While Home runs, the terminal reports the mouse as the window beside the sidebar needs it, and draws the cursor as
+ * its program asked while the user is in it.
  */
-async function openWithin(
-	shell: FullscreenShell,
-	workspace: Workspace,
-	model: HomeModel,
-	row: HomeRow,
-	size: { columns: () => number; rows: () => number },
-): Promise<void> {
-	if (!row.pane) return;
-	const pane = workspace.open(row.pane, { columns: size.columns(), rows: size.rows() - 1 }, pass);
-	const screen = new PaneScreen(pane, model.selections);
-	model.opened.set({ screen, row });
-	const host = shell.host;
-	const stop = createRoot(dispose => {
-		effect(() => pane.resize(size.columns(), size.rows() - 1));
-		effect(() => host?.setMouse(screen.mouseTracking()));
-		effect(() => host?.driver.setCursorShape(CURSOR_SHAPES[screen.cursorStyle()] ?? "default"));
+function followWindow(shell: FullscreenShell, model: HomeModel): () => void {
+	return createRoot(dispose => {
+		effect(() => shell.host?.setMouse(model.shown()?.screen.mouseTracking() ?? "click"));
+		effect(() => {
+			const screen = model.focus() === "window" ? model.shown()?.screen : undefined;
+			shell.host?.driver.setCursorShape(CURSOR_SHAPES[screen?.cursorStyle() ?? 0] ?? "default");
+		});
 		return dispose;
 	});
-	try {
-		await pane.closed;
-	} finally {
-		stop();
-		host?.setMouse("click");
-		host?.driver.setCursorShape("default");
-		model.opened.set(undefined);
-	}
 }
 
 export async function runHome(): Promise<void> {
@@ -74,26 +55,35 @@ export async function runHome(): Promise<void> {
 		.catch(error =>
 			logger.warn("Could not give windows an earlier Home sized their own size back", { error: String(error) }),
 		);
+	let model: HomeModel | undefined;
 	try {
 		await runStandalone({ title: "Omoi", ownsScreen: true }, ({ shell, columns, rows }) => {
 			const done = Promise.withResolvers<void>();
-			const model: HomeModel = new HomeModel({
+			const home = new HomeModel({
 				hub: link,
 				workspace,
 				cwd: process.cwd(),
-				open: row => openWithin(shell, workspace, model, row, { columns, rows }),
+				size: { columns, rows },
 				copy,
+				pass,
 				quit: done.resolve,
 			});
-			model.run();
+			model = home;
+			home.run();
+			const stop = followWindow(shell, home);
 			return {
-				view: () => <Home model={model} rows={rows} />,
+				view: () => <Home model={home} rows={rows} />,
 				done: done.promise,
 				mouse: "click",
-				dispose: () => model.dispose(),
+				dispose: () => {
+					stop();
+					home.dispose();
+				},
 			};
 		});
 	} finally {
+		// A window Home sized gets its own size back.
+		await model?.close();
 		link.close();
 		hub.stop();
 	}

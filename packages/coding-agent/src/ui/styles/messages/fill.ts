@@ -71,6 +71,8 @@ export function withResolvedColor(theme: Theme, key: string): Theme {
 		has: color => color === key || theme.has(color),
 		fgSgr: color => (color === key ? theme.fgResolved(color, "").slice(0, -"\x1b[39m".length) : theme.fgSgr(color)),
 		hex: color => theme.hex(color),
+		paletteHex: slot => theme.paletteHex(slot),
+		terminalHex: part => theme.terminalHex(part),
 	};
 	byKey.set(key, created);
 	return created;

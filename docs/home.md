@@ -9,47 +9,49 @@ ssh yourpc -t omoi       # from anywhere else
 
 Home needs [tmux](https://github.com/tmux/tmux) 3.2 or newer. What you start in Home runs there, so it goes on when you close the terminal or lose the connection. Your own tmux windows are in the list too.
 
-## The list
+## The sidebar and the window
 
-| Section   | What is in it                                             |
-| --------- | --------------------------------------------------------- |
-| Needs you | Sessions that ask something, and sessions that failed     |
-| Working   | Sessions with a running turn, and what they do now        |
-| Ready     | Sessions that wait for a message. A full dot is a new one |
-| Terminals | tmux windows without a session                            |
+Home looks like an app: a sidebar at the left lists everything, and the window of the selected entry fills the rest of the screen. Moving in the sidebar shows each window as it is, cut where it must be; nothing changes in tmux while you only look. Going in, with `Enter` or a click on the window, gives it Home's size and your keys.
 
-A wide terminal also shows the screen of the selected entry. A session that you started outside tmux is in the list, but Home cannot open it.
+| Section   | What is in it                                         |
+| --------- | ----------------------------------------------------- |
+| Needs you | Sessions that ask something, and sessions that failed |
+| Working   | Sessions with a running turn, and what they do now    |
+| Ready     | Sessions that wait for a message. A dot is a new one  |
+| Terminals | tmux windows without a session                        |
+
+Each session has a tile in its own color, the same as on the phone, and below its name what it asks, what it does now, or what it is about. When something that needs you is out of view, the edge of the list says so. Under 116 columns the sidebar is slim, of tiles only; under 70 columns the sidebar covers the window while you are in the sidebar, and steps aside when you go into the window. A session that you started outside tmux is in the list, but its screen is not.
 
 ## Keys
 
-| Key       | What it does                                             |
-| --------- | -------------------------------------------------------- |
-| `↑` `↓`   | Select. `j` and `k` work too                             |
-| `Enter`   | Open the selected entry                                  |
-| `Ctrl+\`  | Come back from an open entry. It goes on without you     |
-| `1` … `9` | Give that answer to the question of the selected session |
-| `n`       | Start a session: choose a recent folder, or type a path  |
-| `t`       | Start a terminal                                         |
-| `r`       | Resume a saved session                                   |
-| `e`       | Rename the window                                        |
-| `x`       | End the session, or close the terminal. Home asks first  |
-| `/`       | Find by name, topic or folder                            |
-| `Esc`     | Go one step back                                         |
-| `q`       | Leave Home. Everything goes on                           |
+| Key         | What it does                                                               |
+| ----------- | -------------------------------------------------------------------------- |
+| `↑` `↓`     | Select. `j` and `k` work too                                               |
+| `Enter`     | Go into the selected window                                                |
+| `Ctrl+\`    | Between the sidebar and the window. The window goes on as it is            |
+| Prefix, `z` | The window alone, and the sidebar back. Your tmux prefix, such as `Ctrl+B` |
+| `1` … `9`   | Give that answer to the question of the selected session                   |
+| `n`         | Start a session: choose a recent folder, or type a path                    |
+| `t`         | Start a terminal                                                           |
+| `r`         | Resume a saved session                                                     |
+| `e`         | Rename the window                                                          |
+| `x`         | End the session, or close the terminal. Home asks first                    |
+| `/`         | Find by name, topic or folder                                              |
+| `Esc`       | Go one step back                                                           |
+| `q`         | Leave Home. Everything goes on                                             |
+| `?`         | The keys                                                                   |
 
-The mouse works too: click an entry to select it, click it again to open it, and click a key hint to use it.
+The mouse works too: click an entry to select it, click it again or click its window to go in.
 
-## An open entry
+## In a window
 
-Home shows one pane of tmux, below a line of its own. This line tells you when another session needs you.
-
-- Every key goes to the program, also `Ctrl+C` and the prefix key of tmux. Only `Ctrl+\` is for Home. A click on `← omoi` comes back too.
+- Every key goes to the program, also `Ctrl+C`. Only `Ctrl+\` is for Home, and your tmux prefix followed by `z`; the prefix twice sends it to the program, and the prefix with any other key sends both.
 - If the pane is in copy mode, what you type takes it out first, as `q` would.
 - The mouse wheel scrolls through what the pane showed before. If the program uses the mouse, it gets the wheel and the clicks.
-- Drag to select and copy, as in a terminal: a double click takes a word, a triple click the line, and `Alt` with a drag takes a block. Dragging past the top or the bottom edge scrolls on. What you select goes to your clipboard when you let go, also over SSH. If the program uses drags itself, such as omp, a drag is its own; with `Alt` it is Home's. A program that copies by itself reaches your clipboard as it does in tmux, with `set-clipboard on` or `allow-passthrough on`.
-- When the program ends, Home comes back by itself.
+- Drag to select and copy, as in a terminal: a double click takes a word, a triple click the line, and `Alt` with a drag takes a block. Dragging to the top or the bottom edge scrolls on. What you select goes to your clipboard when you let go, also over SSH. If the program uses drags itself, such as omp, a drag is its own; with `Alt` it is Home's. A program that copies by itself reaches your clipboard as it does in tmux, with `set-clipboard on` or `allow-passthrough on`.
+- When the program ends, you are back in the sidebar.
 - Images do not show here. To see them, attach with tmux.
 
-Home changes one thing in your tmux: a window with one pane takes the size of Home while it is open, and gets its old size back when you leave. Your sessions, your other windows, keys and settings stay as they are, and so do windows that you split or gave a size yourself. Home cannot open a window with `synchronize-panes`.
+Home changes one thing in your tmux: a window with one pane that you go into takes the size of Home, and gets its old size back when you move on to another entry or leave Home. If another Home, or the phone, goes into the same window later, the size is theirs from then on, and the last of them gives it back. Your sessions, your other windows, keys and settings stay as they are, and so do windows that you split or gave a size yourself. Home cannot open a window with `synchronize-panes`.
 
 Each session or terminal that you start in Home has a tmux session of its own, such as `omoi-website-3f2a1c`. To open one without Home, use `tmux attach -t omoi-website-3f2a1c`.

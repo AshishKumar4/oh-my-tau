@@ -65,7 +65,7 @@ interface Pending {
 }
 
 export class TmuxControl {
-	/** Settles when the client has ended, with what tmux said about why. */
+	/** Settles when the client has ended, with what tmux said about why; fails when tmux did not answer. */
 	readonly ended: Promise<string>;
 	readonly #child: Bun.Subprocess<"pipe", "pipe", "pipe">;
 	readonly #reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
@@ -74,6 +74,8 @@ export class TmuxControl {
 	#block: { number: string; reply: Reply; ours: boolean } | undefined;
 	/** What tmux said as it ended the client, and then why it ended: commands sent after it go unanswered. */
 	#exit = "";
+	/** Whether Home ended it, for tmux did not answer. */
+	#unanswered = false;
 	#over = false;
 	#waiting: Timer | undefined;
 	#rest = new Uint8Array(0);
@@ -105,7 +107,10 @@ export class TmuxControl {
 	 * the replies after them could not be told apart any more.
 	 */
 	#wait(): Timer {
-		return setTimeout(() => this.#stop("tmux did not answer"), TIMEOUT_MS);
+		return setTimeout(() => {
+			this.#unanswered = !this.#over;
+			this.#stop("tmux did not answer");
+		}, TIMEOUT_MS);
 	}
 
 	/**
@@ -157,6 +162,7 @@ export class TmuxControl {
 		}
 		const [stderr] = await Promise.all([new Response(this.#child.stderr).text(), this.#child.exited]);
 		this.#end(this.#exit || stderr.trim() || "tmux ended");
+		if (this.#unanswered) throw new Error(this.#exit);
 		return this.#exit;
 	}
 

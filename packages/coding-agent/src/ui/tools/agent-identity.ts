@@ -86,12 +86,6 @@ export interface AgentPalette {
 	readonly subagents: readonly string[];
 }
 
-/** Theme internals the palette reads when the theme has them (`ResolvedTheme`). */
-interface ThemeSurfaces {
-	readonly json?: { readonly terminal?: { readonly background?: unknown } };
-	paletteHex?(slot: number): string | undefined;
-}
-
 const kPalette = Symbol("omp.agent-palette");
 
 /** The agent palette of `theme`, resolved once per theme instance. */
@@ -106,9 +100,7 @@ function luminance(hex: string): number {
 }
 
 function surfaceHex(theme: Theme): string {
-	const background = (theme as ThemeSurfaces).json?.terminal?.background;
-	if (typeof background === "string" && /^#[0-9a-f]{6}$/i.test(background)) return background;
-	return theme.hex("statusLineBg");
+	return theme.terminalHex("background") ?? theme.hex("statusLineBg");
 }
 
 function resolvePalette(theme: Theme): AgentPalette {
@@ -126,10 +118,9 @@ function resolvePalette(theme: Theme): AgentPalette {
 	const declared = SUBAGENT_KEYS.map(key => (theme.has(key) ? theme.hex(key) : undefined));
 	for (const hex of declared) if (hex) picked.push(hex);
 	const generatedFrom = picked.length;
-	const ansi = (theme as ThemeSurfaces).paletteHex;
 	for (const slot of ANSI_CANDIDATES) {
 		if (picked.length >= SLOTS) break;
-		const hex = ansi?.call(theme, slot);
+		const hex = theme.paletteHex(slot);
 		if (hex && hexToOklch(hex).c >= MIN_CHROMA && readable(hex) && distinct(hex)) picked.push(hex);
 	}
 	if (picked.length < SLOTS) {
