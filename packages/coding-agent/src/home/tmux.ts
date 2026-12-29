@@ -12,11 +12,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
+import { bufferOwner, inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
 import {
-	CHANGED,
+	ChangedError,
 	commandLine,
 	FIELD,
+	idOf,
 	ownServer,
 	quote,
 	type Server,
@@ -29,7 +30,7 @@ import {
 	tmuxLiteral,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, PassCopy, TerminalPane, TerminalWindow, Workspace } from "./workspace";
+import type { PassCopy, TerminalPane, TerminalWindow, Workspace } from "./workspace";
 
 /** Begins the name of each session Home and the phone start. */
 const START_SESSION = "omoi";
@@ -62,7 +63,7 @@ async function onlyIfSame(
 		condition,
 		`${act} ; display-message -p done`,
 	]);
-	if (said.trim() !== "done") throw new Error(CHANGED);
+	if (said.trim() !== "done") throw new ChangedError();
 }
 
 /** The name a person gave a window. One that tmux names after whatever runs in it has none. */
@@ -78,6 +79,7 @@ interface Pane {
 	index: string;
 	automaticRename: string;
 	name: string;
+	layout: string;
 	activity: string;
 	active: string;
 	command: string;
@@ -97,6 +99,7 @@ const PANE_FORMAT = [
 	"#{window_index}",
 	"#{automatic-rename}",
 	"#{window_name}",
+	"#{window_layout}",
 	"#{window_activity}",
 	"#{pane_active}",
 	"#{pane_current_command}",
@@ -116,6 +119,7 @@ function paneOf(row: string): Pane {
 		index,
 		automaticRename,
 		name,
+		layout,
 		activity,
 		active,
 		command,
@@ -133,6 +137,7 @@ function paneOf(row: string): Pane {
 		index,
 		automaticRename,
 		name,
+		layout,
 		activity,
 		active,
 		command,
@@ -150,7 +155,7 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 	for (const pane of panes) if (!leads.has(pane.window)) leads.set(pane.window, pane);
 	return [...leads.values()].map(lead => {
 		const serverName = `${server.name}.${lead.pid}`;
-		const id = `${serverName}${lead.window}`;
+		const id = idOf({ server, pid: lead.pid, window: lead.window });
 		const mine = panes.filter(pane => pane.window === lead.window && pane.session === lead.session);
 		const active = mine.find(pane => pane.active === "1") ?? lead;
 		return {
@@ -163,11 +168,12 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 			command: active.command && active.command !== active.shell ? active.command : undefined,
 			cwd: active.cwd,
 			panes: mine.map(pane => ({
-				id: `${id}${pane.id}`,
+				id: idOf({ server, pid: lead.pid, window: lead.window, pane: pane.id }),
 				tty: pane.tty,
 				pid: Number(pane.process),
 				active: pane === active,
 			})),
+			layout: lead.layout,
 			activeAt: Number(lead.activity) * 1000,
 		};
 	});
@@ -230,8 +236,10 @@ function running(pid: number): boolean {
 	}
 }
 
-class TmuxWorkspace implements Workspace {
+export class TmuxWorkspace implements Workspace {
 	readonly #servers: readonly Server[];
+	/** What each server listed last, by its socket, and the pid it runs as. */
+	readonly #listed = new Map<string, { pid: number; windows: TerminalWindow[] }>();
 
 	constructor(servers: readonly string[]) {
 		const own = ownServer();
@@ -244,25 +252,47 @@ class TmuxWorkspace implements Workspace {
 		return (await Promise.all(this.#servers.map(server => this.#windowsOf(server)))).flat();
 	}
 
+	/**
+	 * The windows of `server`. One that did not answer, as one that is busy or stopped, still has those it listed
+	 * last, as long as it runs: only a server that ended, or never ran, has none.
+	 */
 	async #windowsOf(server: Server): Promise<TerminalWindow[]> {
+		const known = this.#listed.get(server.socket);
 		// A server that never ran has no socket; one that crashed leaves one that refuses.
-		if (!fs.existsSync(server.socket)) return [];
-		const listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT + ROW.trimEnd()]).catch(error => {
+		if (!fs.existsSync(server.socket)) {
+			this.#listed.delete(server.socket);
+			return [];
+		}
+		let listed: string;
+		try {
+			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT + ROW.trimEnd()]);
+		} catch (error) {
 			logger.debug("A tmux server did not list its windows", { server: server.name, error: String(error) });
-			return "";
-		});
+			if (known && running(known.pid)) return known.windows;
+			this.#listed.delete(server.socket);
+			return [];
+		}
 		const panes = listed.split(ROW).filter(Boolean).map(paneOf);
 		// Not the window Home runs in: opened, it would show Home inside Home.
 		const own = ownServer()?.socket === server.socket ? Bun.env.TMUX_PANE : undefined;
 		const homes = new Set(panes.filter(pane => pane.id === own).map(pane => pane.window));
-		return windowsOf(
+		const windows = windowsOf(
 			server,
 			panes.filter(pane => !homes.has(pane.window)),
 		);
+		const [first] = panes;
+		if (first) this.#listed.set(server.socket, { pid: Number(first.pid), windows });
+		else this.#listed.delete(server.socket);
+		return windows;
+	}
+
+	/** What `id` names on one of its servers; it names nothing elsewhere. */
+	target(id: string): Target {
+		return targetOf(id, this.#servers);
 	}
 
 	async picture(id: string): Promise<string[]> {
-		const target = targetOf(id);
+		const target = this.target(id);
 		const capture = `capture-pane -p -e -N -t ${tmuxTarget(target)}`;
 		const captured = await tmux(target.server, [
 			"if-shell",
@@ -272,12 +302,12 @@ class TmuxWorkspace implements Workspace {
 			sameFormat(target),
 			capture,
 		]);
-		if (!captured) throw new Error(CHANGED);
+		if (!captured) throw new ChangedError();
 		return rowsOf(captured);
 	}
 
-	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy): OpenPane {
-		return new TmuxPane(pane, room, copy);
+	open(pane: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy): TmuxPane {
+		return new TmuxPane(this.target(pane.id), pane.pid, room, copy);
 	}
 
 	async tidy(): Promise<void> {
@@ -292,12 +322,25 @@ class TmuxWorkspace implements Workspace {
 		if (!$which("tmux")) return;
 		for (const server of this.#servers) {
 			if (!fs.existsSync(server.socket)) continue;
-			const listed = await tmux(server, [
+			const read = (args: readonly string[]) =>
+				tmux(server, args).catch(error => {
+					logger.debug("A tmux server did not answer as Home tidied up", {
+						server: server.name,
+						error: String(error),
+					});
+					return "";
+				});
+			// What a Home that ended loaded to pass on and could not, when it ended in between.
+			for (const buffer of (await read(["list-buffers", "-F", "#{buffer_name}"])).split("\n")) {
+				const owner = bufferOwner(buffer);
+				if (owner !== undefined && !running(owner)) await read(["delete-buffer", "-b", buffer]);
+			}
+			const listed = await read([
 				"list-windows",
 				"-a",
 				"-F",
 				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}`,
-			]).catch(() => "");
+			]);
 			for (const line of listed.split("\n")) {
 				const [serverPid = "", window = "", mark = "", sizer = ""] = line.split(FIELD);
 				const pid = Number((mark || sizer).split(/[ .]/)[0]);
@@ -344,18 +387,18 @@ class TmuxWorkspace implements Workspace {
 		);
 		const [pid = "", window = "", panePid] = started.trim().split(" ");
 		if (!window.startsWith("@") || !(Number(panePid) > 0)) throw new Error("tmux did not start the terminal");
-		return { id: `${server.name}.${pid}${window}`, pid: Number(panePid) };
+		return { id: idOf({ server, pid, window }), pid: Number(panePid) };
 	}
 
 	async rename(id: string, name: string): Promise<void> {
-		const target = targetOf(id);
+		const target = this.target(id);
 		await onlyIfSame(target, `rename-window -t ${target.window} -- ${quote(tmuxLiteral(name))}`);
 	}
 
 	async close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[]): Promise<void> {
-		const target = targetOf(id);
+		const target = this.target(id);
 		const own = panes?.map(pane => {
-			const of = targetOf(pane.id);
+			const of = this.target(pane.id);
 			if (
 				of.server.socket !== target.server.socket ||
 				of.pid !== target.pid ||
@@ -373,7 +416,7 @@ class TmuxWorkspace implements Workspace {
  * The windows of the default tmux server, of the one this process runs in, and of the old server of the phone's
  * sessions; or of `servers`, by label as with `tmux -L` or by socket path. New windows go to the first.
  */
-export function tmuxWorkspace(options: { servers?: readonly string[] } = {}): Workspace {
+export function tmuxWorkspace(options: { servers?: readonly string[] } = {}): TmuxWorkspace {
 	return new TmuxWorkspace(options.servers ?? ["default", OLD_SERVER]);
 }
 

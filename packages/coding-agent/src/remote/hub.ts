@@ -1,7 +1,10 @@
 /**
- * What a phone reaches after the gateway let it in, all on one connection: every live session of this user with the
- * question it waits on, the sessions it opens, and the usage, settings and work of this PC.
+ * What a client reaches, all on one connection: every live session of this user with the question it waits on, the
+ * sessions it opens, and the usage, settings and work of this PC. A phone comes through the gateway; a client on this
+ * computer, or through SSH, through `omp remote stdio`. `docs/remote-protocol.md` is the reference.
  *
+ *   hub    {t:"ready", name, v, features, home}      first, after the gateway's handshake; a client uses only the
+ *                                                    features named there
  *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs,
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
@@ -19,12 +22,15 @@
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
 import { createConnection, type Socket } from "node:net";
+import * as os from "node:os";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as path from "node:path";
 import { getLogsDir, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
+import { tmuxWorkspace } from "../home/tmux";
+import { CHANGED } from "../home/tmux-server";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -39,22 +45,26 @@ import { isClosedTodo } from "../tools/details/todo";
 import { parseHtmlForm } from "../tools/html-form/parse";
 import { nameCard } from "../utils/title-card";
 import { type ProcessTerminal, processTerminals } from "../utils/process-terminals";
-import {
-	changeSetting,
-	holdAccount,
-	listSettings,
-	recentWork,
-	startSession,
-	statsSummary,
-	themeNames,
-	unblockAccount,
-	usageSummary,
-	useOnly,
-} from "./pc";
-import { AgyAccounts } from "./agy";
+import type * as Pc from "./pc";
+import type { AgyAccounts } from "./agy";
+import { pcName } from "./identity";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
+import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
+import { PaneView, type ViewName } from "./view";
+
+/** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
+const FEATURES: readonly string[] = ["terminals"];
+
+function isViewName(value: unknown): value is ViewName {
+	return typeof value === "string" || typeof value === "number";
+}
+
+/** The first frame on every transport; `home` lets a client show paths as `~/…`, which stay absolute on the wire. */
+export function readyFrame(): { t: "ready"; name: string; v: 1; features: readonly string[]; home: string } {
+	return { t: "ready", name: pcName(), v: 1, features: FEATURES, home: os.homedir() };
+}
 
 const CHANGE_DELAY_MS = 150;
 const PEER_CHECK_MS = 1_000;
@@ -114,12 +124,28 @@ type Send = (text: string) => boolean;
 
 /** Sessions one phone may have open at a time. */
 const MAX_OPEN = 8;
+/**
+ * History answers that may wait for a client's transport to take more: a client that asks more meanwhile hears that
+ * it should wait. Each answer holds 500 lines at most.
+ */
+const LINES_WAITING = 64;
+/**
+ * Views one client may have open at a time. Each is a tmux control client, about 2 MB of its own, and holds the
+ * pane's screen and history here, about 3 MB at 100 columns with a full history: enough for every pane of a few
+ * split windows at once.
+ */
+const MAX_VIEWS = 32;
 
-/** One connected phone. */
+/** One connected client. */
 export class HubClient {
 	readonly #hub: Hub;
 	readonly #send: Send;
 	readonly #open = new Map<number, OpenSession>();
+	readonly #views = new Map<ViewName, PaneView>();
+	/** Answers of history lines that wait for the transport to take more, as the steps of views do. */
+	readonly #lines: (() => void)[] = [];
+	#closed: Promise<void> | undefined;
+	#flowing = true;
 
 	constructor(hub: Hub, send: Send) {
 		this.#hub = hub;
@@ -127,7 +153,24 @@ export class HubClient {
 	}
 
 	send(frame: object): void {
-		this.#send(JSON.stringify(frame));
+		this.#sendText(JSON.stringify(frame));
+	}
+
+	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
+	get flowing(): boolean {
+		return this.#flowing;
+	}
+
+	/** Bytes of input that wait to reach the panes of all this client's views. */
+	get waiting(): number {
+		let waiting = 0;
+		for (const view of this.#views.values()) waiting += view.waiting;
+		return waiting;
+	}
+
+	#sendText(text: string): boolean {
+		this.#flowing = this.#send(text);
+		return this.#flowing;
 	}
 
 	receive(text: string): void {
@@ -140,23 +183,92 @@ export class HubClient {
 		if (!isRecord(request)) return;
 		const pid = Number(request.pid);
 		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f);
+		else if (request.op === "view") this.#openView(request);
+		else if (request.op === "lines") this.#readLines(request);
+		else if (request.op === "terminal" && request.do === "command") void this.#command(request);
+		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid);
 		else if (request.op === "close") this.#closeSession(pid);
 		else void this.#hub.answer(request, this);
 	}
 
-	/** The network caught up: read on from the sessions. */
+	/** The network caught up: read on from the sessions, answer what waits, and step on. */
 	drained(): void {
+		this.#flowing = true;
 		for (const session of this.#open.values()) session.resume();
+		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
+		for (const view of this.#views.values()) view.drained();
 	}
 
-	close(): void {
-		this.#hub.disconnect(this);
-		for (const session of [...this.#open.values()]) session.close();
+	/** The client is gone; settles once the panes it looked at gave back what they changed. */
+	close(): Promise<void> {
+		this.#closed ??= (async () => {
+			this.#hub.disconnect(this);
+			// A Map goes on past the entries deleted as it is walked: each session closes once.
+			for (const session of this.#open.values()) session.close();
+			const views = [...this.#views.values()];
+			for (const view of views) view.close();
+			await Promise.all(views.map(view => view.closed));
+		})();
+		return this.#closed;
 	}
 
 	peersChanged(): void {
-		for (const session of [...this.#open.values()]) session.peerChanged();
+		for (const session of this.#open.values()) session.peerChanged();
+	}
+
+	/** The session `pid` serves its socket now. */
+	socketUp(pid: number): void {
+		this.#open.get(pid)?.socketUp();
+	}
+
+	/** A view of a pane, by the client's name for it; one of the same name that is open closes first. */
+	#openView(request: Record<string, unknown>): void {
+		const { v } = request;
+		if (!isViewName(v)) return;
+		this.#views.get(v)?.close();
+		this.#views.delete(v);
+		if (this.#views.size >= MAX_VIEWS)
+			return this.send({ v, n: 1, end: `At most ${MAX_VIEWS} views are open at once` });
+		const view = PaneView.open(this.#hub.workspace, v, request, this, () => {
+			if (this.#views.get(v) === view) this.#views.delete(v);
+		});
+		if (typeof view === "string") return this.send({ v, n: 1, end: view });
+		this.#views.set(v, view);
+	}
+
+	/** A command bound to a key, on a pane this client has open: it runs through the view of that pane. */
+	async #command(request: Record<string, unknown>): Promise<void> {
+		const { id, command } = request;
+		const pane = paneNamed(request.pane);
+		// A view that closes runs nothing more; another of the same pane may.
+		const view = [...this.#views.values()].find(
+			view => view.open && view.pane.id === pane?.id && view.pane.pid === pane.pid,
+		);
+		try {
+			if (!pane) throw new Error("Name the pane and its pid");
+			if (typeof command !== "string" || !command) throw new Error("Name the command");
+			if (!view) throw new Error("Open the pane first");
+			const keys = await view.run(command);
+			if (!keys) throw new Error(CHANGED);
+			// Where tmux has the keys now: a window or pane the command made, so the client need not guess.
+			this.send({ t: "result", id, data: keys });
+		} catch (error) {
+			this.send({ t: "result", id, error: toError(error).message });
+		}
+	}
+
+	#readLines(request: Record<string, unknown>): void {
+		const { id, v, from, to } = request;
+		const view = isViewName(v) ? this.#views.get(v) : undefined;
+		if (!view) return this.send({ t: "result", id, error: "This view is closed" });
+		if (!Number.isInteger(from) || !Number.isInteger(to))
+			return this.send({ t: "result", id, error: "Name the lines" });
+		// Read when the answer goes: what the client numbers so is what the view's steps told it.
+		const answer = () => this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
+		if (this.#flowing && this.#lines.length === 0) answer();
+		else if (this.#lines.length < LINES_WAITING) this.#lines.push(answer);
+		else this.send({ t: "result", id, error: `At most ${LINES_WAITING} answers of lines wait at once` });
 	}
 
 	/** The phone wants no more of it. It hears nothing back: `closed` is for a session that ended by itself. */
@@ -173,7 +285,7 @@ export class HubClient {
 		const session = new OpenSession(
 			pid,
 			() => this.#hub.peer(pid),
-			json => this.#send(`{"s":${pid},"f":${json}}`),
+			json => this.#sendText(`{"s":${pid},"f":${json}}`),
 			() => {
 				if (this.#open.get(pid) !== session) return;
 				this.#open.delete(pid);
@@ -200,6 +312,7 @@ class SessionWatch {
 	readonly #pid: number;
 	readonly #changed: (delay?: number) => void;
 	readonly #closed: (wasReady: boolean) => void;
+	readonly #up: () => void;
 	#socket: Socket;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
@@ -221,10 +334,11 @@ class SessionWatch {
 	#transcript: Transcript | undefined;
 	#leaf: string | null = null;
 
-	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void) {
+	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void, up: () => void) {
 		this.#pid = pid;
 		this.#changed = changed;
 		this.#closed = closed;
+		this.#up = up;
 		this.#socket = this.#connect();
 	}
 
@@ -445,6 +559,7 @@ class SessionWatch {
 				this.#ready = true;
 				this.#closeTranscript();
 				this.#show(frame.data as unknown as RpcFollowSnapshot);
+				this.#up();
 				break;
 			case "snapshot":
 				this.#show((frame as { snapshot: RpcFollowSnapshot }).snapshot);
@@ -497,7 +612,15 @@ function isRunning(pid: number): boolean {
 
 export class Hub {
 	readonly #lifetime = new AbortController();
-	readonly #agy = new AgyAccounts();
+	/**
+	 * What this PC answers beyond its sessions and terminals: settings, accounts, usage and statistics. They load with
+	 * the first request for them, a third of a second that a client which starts with its sessions does not wait for.
+	 */
+	#pc: Promise<{ pc: typeof Pc; agy: AgyAccounts }> | undefined;
+	/** The tmux servers of this computer: what a client names in them is found there, and nowhere else. */
+	readonly workspace = tmuxWorkspace();
+	/** The tmux windows of this computer, for the clients that follow them. */
+	readonly #windows = new Terminals(this.workspace);
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	#terminals = new Map<number, ProcessTerminal>();
@@ -512,6 +635,16 @@ export class Hub {
 	#sent = new Map<number, string>();
 
 	start(): void {
+		this.#joinRoom();
+		// What a Home or a service that ended without tidying up left on the user's windows goes back.
+		this.workspace
+			.tidy()
+			.catch(error =>
+				logger.warn("Could not give back what an earlier Home or service changed", { error: String(error) }),
+			);
+	}
+
+	#joinRoom(): void {
 		this.#join().catch(error => {
 			logger.warn("Remote hub could not join the session room", { error: String(error) });
 			this.#rejoinLater();
@@ -587,15 +720,19 @@ export class Hub {
 		this.#clients.add(client);
 		this.#readTerminals();
 		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(json => JSON.parse(json)) });
-		themeNames().then(
-			theme => client.send({ t: "sessions", theme }),
-			error => logger.warn("Could not read the theme for a phone", { error: String(error) }),
-		);
+		// A setting that cannot be read leaves the phone without its theme, and nothing else.
+		this.#loadPc()
+			.then(({ pc }) => pc.themeNames())
+			.then(
+				theme => client.send({ t: "sessions", theme }),
+				error => logger.warn("Could not read the theme for a phone", { error: String(error) }),
+			);
 		return client;
 	}
 
 	disconnect(client: HubClient): void {
 		this.#clients.delete(client);
+		this.#windows.leave(client);
 	}
 
 	async #join(): Promise<void> {
@@ -619,7 +756,7 @@ export class Hub {
 	}
 
 	#rejoinLater(): void {
-		if (!this.#lifetime.signal.aborted) setTimeout(() => this.start(), REJOIN_DELAY_MS).unref();
+		if (!this.#lifetime.signal.aborted) setTimeout(() => this.#joinRoom(), REJOIN_DELAY_MS).unref();
 	}
 
 	#onRoom(message: MeshDown): void {
@@ -670,6 +807,9 @@ export class Hub {
 				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
 				setTimeout(() => watch.retry(), SOCKET_RETRY_MS).unref();
 			},
+			() => {
+				for (const client of this.#clients) client.socketUp(pid);
+			},
 		);
 		this.#watches.set(pid, watch);
 	}
@@ -713,23 +853,27 @@ export class Hub {
 	async answer(request: Record<string, unknown>, client: HubClient): Promise<void> {
 		const { id } = request;
 		try {
-			client.send({ t: "result", id, data: await this.#run(request) });
+			client.send({ t: "result", id, data: await this.#run(request, client) });
 		} catch (error) {
 			client.send({ t: "result", id, error: toError(error).message });
 		}
 	}
 
-	async #run(request: Record<string, unknown>): Promise<unknown> {
+	#loadPc(): Promise<{ pc: typeof Pc; agy: AgyAccounts }> {
+		// Latency boundary: a start of `omp remote stdio` is felt at every connection of a desktop app.
+		this.#pc ??= Promise.all([import("./pc"), import("./agy")]).then(([pc, { AgyAccounts }]) => ({
+			pc,
+			agy: new AgyAccounts(),
+		}));
+		return this.#pc;
+	}
+
+	async #run(request: Record<string, unknown>, client: HubClient): Promise<unknown> {
 		switch (request.op) {
-			case "usage":
-				return usageSummary(this.#agy);
-			case "stats":
-				return statsSummary(typeof request.range === "string" ? request.range : undefined);
-			case "recent":
-				return recentWork();
-			case "start":
-				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
-				return startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
+			case "terminals":
+				return this.#windows.follow(client);
+			case "terminal":
+				return this.#windows.act(request);
 			case "end": {
 				const pid = Number(request.pid);
 				const peer = this.#peers.get(pid);
@@ -748,15 +892,38 @@ export class Hub {
 				await Bun.write(path.join(getLogsDir(), `phone-${name}.json`), value);
 				return {};
 			}
+			case "answer": {
+				const watch = this.#watches.get(Number(request.pid));
+				if (!isRecord(request.response) || !watch?.answer(request.response))
+					throw new Error("This question is already answered");
+				return {};
+			}
+			default:
+				return this.#runPc(request);
+		}
+	}
+
+	async #runPc(request: Record<string, unknown>): Promise<unknown> {
+		const { pc, agy } = await this.#loadPc();
+		switch (request.op) {
+			case "usage":
+				return pc.usageSummary(agy);
+			case "stats":
+				return pc.statsSummary(typeof request.range === "string" ? request.range : undefined);
+			case "recent":
+				return pc.recentWork();
+			case "start":
+				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
+				return pc.startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
 			case "settings":
-				return listSettings();
+				return pc.listSettings();
 			case "set":
 				if (typeof request.setting !== "string") throw new Error("Name a setting");
-				await changeSetting(request.setting, request.value);
+				await pc.changeSetting(request.setting, request.value);
 				return {};
 			case "hold":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
-				await holdAccount(request.provider, Number(request.credentialId), {
+				await pc.holdAccount(request.provider, Number(request.credentialId), {
 					held: request.held === true,
 					until: typeof request.until === "number" ? request.until : undefined,
 					family: typeof request.family === "string" ? request.family : undefined,
@@ -764,26 +931,20 @@ export class Hub {
 				return {};
 			case "use":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
-				await useOnly(request.provider, Number(request.credentialId));
+				await pc.useOnly(request.provider, Number(request.credentialId));
 				return {};
 			case "signIn":
-				return this.#agy.signIn({ add: request.add === true, accepted: request.accepted === true });
+				return agy.signIn({ add: request.add === true, accepted: request.accepted === true });
 			case "signInCode":
-				return this.#agy.enterCode(String(request.signIn), String(request.code));
+				return agy.enterCode(String(request.signIn), String(request.code));
 			case "signOut":
 				if (request.provider !== AGY_PROVIDER) throw new Error("Sign out of this account on your PC");
-				await this.#agy.signOut(Number(request.credentialId));
+				await agy.signOut(Number(request.credentialId));
 				return {};
 			case "unblock":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
-				await unblockAccount(request.provider, Number(request.credentialId));
+				await pc.unblockAccount(request.provider, Number(request.credentialId));
 				return {};
-			case "answer": {
-				const watch = this.#watches.get(Number(request.pid));
-				if (!isRecord(request.response) || !watch?.answer(request.response))
-					throw new Error("This question is already answered");
-				return {};
-			}
 			default:
 				throw new Error(`Unknown request: ${String(request.op)}`);
 		}

@@ -26,6 +26,11 @@ export interface TerminalOptions {
 	 * margins down to the bottom.
 	 */
 	emulate?: "xterm" | "tmux";
+	/**
+	 * As tmux's `scroll-on-clear` (on by default): whether clearing the whole normal screen moves what it shows into
+	 * history first. Only where tmux's ways are followed.
+	 */
+	scrollOnClear?: boolean;
 	allowProposedApi?: boolean;
 	disableStdin?: boolean;
 }
@@ -138,9 +143,11 @@ function defaultTabs(columns: number): boolean[] {
 	return Array.from({ length: columns }, (_, column) => column > 0 && column % 8 === 0);
 }
 
-function createState(columns: number, rows: number): BufferState {
+/** A blank screen; `trimmed` numbers its lines past those of a buffer it takes the place of. */
+function createState(columns: number, rows: number, trimmed = 0): BufferState {
 	return {
 		lines: Array.from({ length: rows }, () => new BufferLine(columns)),
+		trimmed,
 		baseY: 0,
 		viewportY: 0,
 		cursorX: 0,
@@ -208,6 +215,8 @@ export class Terminal {
 	readonly buffer: TerminalBuffers;
 	/** What the program asked of the terminal. */
 	readonly modes: TerminalModes = initialModes();
+	/** See {@link TerminalOptions.scrollOnClear}: tmux reads the option of the pane anew each time. */
+	scrollOnClear: boolean;
 
 	#scrollback: number;
 	readonly #convertEol: boolean;
@@ -252,6 +261,7 @@ export class Terminal {
 	}>();
 	/** The most any of them takes: past it, the string is dropped as it comes. */
 	#stringLimit = 0;
+	#bells = 0;
 	#decoder = new TextDecoder();
 	#dataListeners = new Set<(data: string) => void>();
 	#disposed = false;
@@ -262,6 +272,7 @@ export class Terminal {
 		this.#scrollback = Math.max(0, Math.floor(options.scrollback ?? 1_000));
 		this.#convertEol = options.convertEol ?? false;
 		this.#tmux = options.emulate === "tmux";
+		this.scrollOnClear = options.scrollOnClear ?? true;
 		this.#scrollBottom = this.rows - 1;
 		this.#tabs = defaultTabs(this.cols);
 		this.#normal = createState(this.cols, this.rows);
@@ -287,6 +298,11 @@ export class Terminal {
 		if (callback) queueMicrotask(callback);
 	}
 
+	/** How many times the program rang the bell (BEL outside a string); a reader that saw fewer has news. */
+	get bells(): number {
+		return this.#bells;
+	}
+
 	/** The SGR that gives text written now its rendition, after a reset; "" for the plain one. */
 	get rendition(): string {
 		return cellSgr(new BufferCell().setFrom({ chars: "", width: 1, attrs: this.#attrs }), { styledUnderlines: true });
@@ -294,11 +310,12 @@ export class Terminal {
 
 	/**
 	 * Goes on from `previous`, a terminal of the same output that this one shows a picture of: takes what no screen
-	 * shows, the rendition, character sets and saved cursors, and, unless output went missing between the two, the
-	 * character REP repeats and a sequence or character only part of which came. `previous` reads no further.
+	 * shows, the rendition, character sets, saved cursors and bells rung, and, unless output went missing between the
+	 * two, the character REP repeats and a sequence or character only part of which came. `previous` reads no further.
 	 */
 	continueFrom(previous: Terminal, gap = false): void {
 		this.#attrs = previous.#attrs;
+		this.#bells = previous.#bells;
 		this.#charsets = [...previous.#charsets];
 		this.#shifted = previous.#shifted;
 		this.#saved = previous.#saved;
@@ -325,6 +342,7 @@ export class Terminal {
 		const normal = this.#normal;
 		if (normal.baseY === 0) return;
 		normal.lines = normal.lines.slice(normal.baseY);
+		normal.trimmed += normal.baseY;
 		normal.baseY = 0;
 		normal.viewportY = 0;
 	}
@@ -510,6 +528,9 @@ export class Terminal {
 				if (this.#convertEol) this.#active.cursorX = 0;
 				this.#lineFeed(false);
 				break;
+			case "\x07":
+				this.#bells++;
+				break;
 			case "\r":
 				this.#active.cursorX = 0;
 				this.#pendingWrap = false;
@@ -677,11 +698,12 @@ export class Terminal {
 			case "X":
 				this.#eraseCells(amount);
 				break;
+			// tmux moves a region by its height at most (`screen_write_scrollup`, `screen_write_scrolldown`).
 			case "S":
-				for (let index = 0; index < amount; index++) this.#scrollUp();
+				for (let index = 0; index < this.#regionBound(amount); index++) this.#scrollUp();
 				break;
 			case "T":
-				for (let index = 0; index < amount; index++) this.#scrollDown();
+				for (let index = 0; index < this.#regionBound(amount); index++) this.#scrollDown();
 				break;
 			case "m":
 				this.#setRendition(sequence.params);
@@ -790,6 +812,7 @@ export class Terminal {
 			line.cells[column + 1] = Object.freeze({ chars: "", width: 0, attrs: cell.attrs });
 		}
 		const end = column + width;
+		line.used = Math.max(line.used, Math.min(this.cols, end));
 		// Past the last column the cursor waits to wrap; without autowrap it stays on the last one.
 		this.#active.cursorX = this.#autowrap ? end : Math.min(end, this.cols - 1);
 		this.#pendingWrap = end >= this.cols;
@@ -818,6 +841,7 @@ export class Terminal {
 		});
 		if (!widen) return;
 		if (column + 1 < this.cols) line.cells[column + 1] = Object.freeze({ chars: "", width: 0, attrs: cell.attrs });
+		line.used = Math.max(line.used, Math.min(this.cols, column + 2));
 		this.#active.cursorX = column + 2;
 		this.#pendingWrap = this.#active.cursorX >= this.cols;
 	}
@@ -859,20 +883,50 @@ export class Terminal {
 	}
 
 	#scrollUp(): void {
+		const whole = this.#scrollTop === 0 && this.#scrollBottom === this.rows - 1;
+		// tmux keeps the top line of any scroll region of the normal screen (`grid_scroll_history_region`).
+		if (!this.#usingAlternate && (whole || (this.#tmux && this.#scrollback > 0)))
+			return this.#scrollIntoHistory(this.#scrollTop, this.#scrollBottom);
 		const top = this.#active.baseY + this.#scrollTop;
 		const bottom = this.#active.baseY + this.#scrollBottom;
-		if (this.#scrollTop === 0 && this.#scrollBottom === this.rows - 1 && !this.#usingAlternate) {
-			const followedBottom = this.#active.viewportY === this.#active.baseY;
-			this.#active.lines.push(new BufferLine(this.cols, this.#blank()));
-			const capacity = this.rows + this.#scrollback;
-			if (this.#active.lines.length > capacity) this.#active.lines.splice(0, this.#active.lines.length - capacity);
-			this.#active.baseY = Math.max(0, this.#active.lines.length - this.rows);
-			if (followedBottom) this.#active.viewportY = this.#active.baseY;
-			else this.#active.viewportY = Math.min(this.#active.viewportY, this.#active.baseY);
-			return;
-		}
 		this.#active.lines.splice(top, 1);
 		this.#active.lines.splice(bottom, 0, new BufferLine(this.cols, this.#blank()));
+	}
+
+	/**
+	 * The top line of the rows `top` to `bottom` of the normal screen goes into history, the rows below it move up, and a
+	 * blank one comes at `bottom`.
+	 */
+	#scrollIntoHistory(top = 0, bottom = this.rows - 1): void {
+		const normal = this.#normal;
+		const followedBottom = normal.viewportY === normal.baseY;
+		const history = normal.lines.length - this.rows;
+		// tmux drops a tenth of a full history at once (`grid_collect_history`), xterm a line at a time.
+		const over =
+			this.#tmux && this.#scrollback > 0
+				? history < this.#scrollback
+					? 0
+					: Math.min(history, Math.max(1, Math.floor(this.#scrollback / 10)))
+				: history + 1 - this.#scrollback;
+		const blank = new BufferLine(this.cols, this.#blank());
+		if (top === 0 && bottom === this.rows - 1) normal.lines.push(blank);
+		else {
+			const [leaving] = normal.lines.splice(normal.baseY + top, 1);
+			normal.lines.splice(normal.baseY, 0, leaving!);
+			normal.lines.splice(normal.baseY + 1 + bottom, 0, blank);
+		}
+		if (over > 0) {
+			normal.lines.splice(0, over);
+			normal.trimmed += over;
+		}
+		normal.baseY = Math.max(0, normal.lines.length - this.rows);
+		if (followedBottom) normal.viewportY = normal.baseY;
+		else normal.viewportY = Math.min(normal.viewportY, normal.baseY);
+	}
+
+	/** A count of lines to scroll the region by, as tmux bounds it: no further than the region is high. */
+	#regionBound(amount: number): number {
+		return this.#tmux ? Math.min(amount, this.#scrollBottom - this.#scrollTop + 1) : amount;
 	}
 
 	#scrollDown(): void {
@@ -918,8 +972,21 @@ export class Terminal {
 	#eraseDisplay(mode: number): void {
 		if (mode === 3 && !this.#usingAlternate) {
 			this.#active.lines = this.#active.lines.slice(this.#active.baseY);
+			this.#active.trimmed += this.#active.baseY;
 			this.#active.baseY = 0;
 			this.#active.viewportY = 0;
+			return;
+		}
+		const home = this.#active.cursorX === 0 && this.#active.cursorY === 0;
+		// tmux moves what the screen holds into history as it clears the whole of it (`scroll-on-clear`).
+		if (
+			(mode === 2 || (mode === 0 && home)) &&
+			this.#tmux &&
+			this.scrollOnClear &&
+			!this.#usingAlternate &&
+			this.#scrollback > 0
+		) {
+			this.#clearIntoHistory();
 			return;
 		}
 		if (mode === 2) {
@@ -938,6 +1005,16 @@ export class Terminal {
 		}
 	}
 
+	/** tmux's `grid_view_clear_history`: the rows up to the last one written go into history, and the screen is blank. */
+	#clearIntoHistory(): void {
+		const screen = this.#normal;
+		let last = 0;
+		for (let row = 0; row < this.rows; row++) if (screen.lines[screen.baseY + row]!.used > 0) last = row + 1;
+		for (let row = 0; row < last; row++) this.#scrollIntoHistory();
+		for (let row = 0; row < this.rows - last; row++)
+			screen.lines[screen.baseY + row] = new BufferLine(this.cols, this.#blank());
+	}
+
 	#eraseLine(mode: number): void {
 		const line = this.#currentLine();
 		if (mode === 0) this.#eraseRange(line, this.#active.cursorX, this.cols);
@@ -949,6 +1026,11 @@ export class Terminal {
 		const blank = sharedBlankCell(this.#blank());
 		for (let column = Math.max(0, start); column < Math.min(this.cols, end); column++) line.cells[column] = blank;
 		this.#repairWideCells(line);
+		// The whole line: tmux frees it, as never written, and the line above no longer wraps into it.
+		if (this.#tmux && start <= 0 && end >= this.cols) {
+			line.used = 0;
+			line.isWrapped = false;
+		}
 	}
 
 	/** The last row lines inserted or deleted at the cursor move within; none outside the margins, as xterm has it. */
@@ -992,14 +1074,24 @@ export class Terminal {
 		const blanks = Array.from({ length: Math.min(count, this.cols) }, () => blank);
 		line.cells.splice(column, 0, ...blanks);
 		line.cells.length = this.cols;
+		// tmux moves the cells after it to the end of the row (`grid_move_cells`), which counts the row as written.
+		if (column < this.cols - 1 && this.cols - column - count > 0) line.used = this.cols;
 	}
 
 	#deleteCells(count: number): void {
 		const line = this.#currentLine();
-		line.cells.splice(this.#active.cursorX, count);
+		const x = this.#active.cursorX;
+		line.cells.splice(x, count);
 		const blank = sharedBlankCell(this.#blank());
 		while (line.cells.length < this.cols) line.cells.push(blank);
 		this.#repairWideCells(line);
+		// As tmux counts what it moved and cleared (`grid_view_delete_cells`).
+		const deleted = Math.min(count, this.cols - x);
+		if (this.cols - x - deleted > 0) line.used = Math.max(line.used, this.cols - deleted);
+		if (this.#tmux && x === 0 && deleted >= this.cols) {
+			line.used = 0;
+			line.isWrapped = false;
+		}
 	}
 
 	#eraseCells(count: number): void {
@@ -1197,8 +1289,9 @@ export class Terminal {
 	}
 
 	#reset(): void {
+		if (this.#tmux) return this.#resetAsTmux();
 		this.#attrs = DEFAULT_CELL_ATTRIBUTES;
-		this.#normal = createState(this.cols, this.rows);
+		this.#normal = createState(this.cols, this.rows, this.#normal.trimmed + this.#normal.lines.length);
 		this.#alternate = createState(this.cols, this.rows);
 		this.#usingAlternate = false;
 		this.#active = this.#normal;
@@ -1215,6 +1308,27 @@ export class Terminal {
 		this.#alternateSaved = undefined;
 		this.#alternateAttrs = DEFAULT_CELL_ATTRIBUTES;
 		Object.assign(this.modes, initialModes());
+	}
+
+	/**
+	 * tmux's RIS (`input_reset_cell`, `screen_write_reset`): rendition, character sets, saved cursor, tabs, margins and
+	 * modes as new, but the cursor's shape; the screen cleared as `ED 2` clears it, and the cursor home. History stays,
+	 * and so does the alternate screen.
+	 */
+	#resetAsTmux(): void {
+		this.#attrs = DEFAULT_CELL_ATTRIBUTES;
+		this.#charsets = ["B", "B"];
+		this.#shifted = false;
+		this.#saved = undefined;
+		this.#tabs = defaultTabs(this.cols);
+		this.#scrollTop = 0;
+		this.#scrollBottom = this.rows - 1;
+		this.#originMode = false;
+		this.#autowrap = true;
+		this.#insertMode = false;
+		Object.assign(this.modes, initialModes(), { cursorStyle: this.modes.cursorStyle });
+		this.#eraseDisplay(2);
+		this.#setCursor(0, 0);
 	}
 
 	#tabForward(count: number): void {
@@ -1251,6 +1365,7 @@ export class Terminal {
 		for (let row = 0; row < this.rows; row++) {
 			const line = new BufferLine(this.cols);
 			line.cells.fill(cell);
+			line.used = this.cols;
 			this.#active.lines[this.#active.baseY + row] = line;
 		}
 		this.#scrollTop = 0;
@@ -1295,6 +1410,7 @@ export class Terminal {
 						target += cell.width;
 						source += cell.width;
 					}
+					line.used = target;
 					lines.push(line);
 				}
 			}
@@ -1321,6 +1437,8 @@ export class Terminal {
 		const baseY = Math.max(0, lines.length - rows);
 		return {
 			lines,
+			// Lines of another width: numbered past those they take the place of.
+			trimmed: state.trimmed + state.lines.length,
 			baseY,
 			viewportY: baseY,
 			cursorX,

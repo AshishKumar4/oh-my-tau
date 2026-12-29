@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
 import { createConnection, type Socket } from "node:net";
 import * as os from "node:os";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -12,6 +13,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { MeshPeer } from "@oh-my-pi/pi-coding-agent/irc/mesh-protocol";
+import { OpenSession } from "@oh-my-pi/pi-coding-agent/remote/open-session";
 import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { SessionServer } from "@oh-my-pi/pi-coding-agent/remote/session-server";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -19,6 +22,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
+import { until } from "../home/lab";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
@@ -240,5 +244,214 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		await mode.handleNewCommand();
 		expect(await back.next(isFrame("snapshot"))).toMatchObject({ snapshot: { reset: true, entries: [] } });
 		back.close();
+	}, 20_000);
+
+	it("is opened from the hub before its socket is up, and goes live once it is", async () => {
+		// A session joins the room before it listens: opened in between, it is read from what the room says.
+		mode.sessionServer?.stop();
+		while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
+		const frames: Frame[] = [];
+		let heard = Promise.withResolvers<void>();
+		const peer = (): MeshPeer => ({
+			pid: process.pid,
+			project: home.path(),
+			sessionFile: null,
+			sessionId: session.sessionManager.getSessionId(),
+			status: "running",
+			agents: [],
+		});
+		const open = new OpenSession(
+			process.pid,
+			peer,
+			json => {
+				frames.push(JSON.parse(json));
+				heard.resolve();
+				heard = Promise.withResolvers<void>();
+				return true;
+			},
+			() => {},
+		);
+		const next = async (matches: (frame: Frame) => boolean): Promise<Frame> => {
+			for (;;) {
+				const found = frames.find(matches);
+				if (found) return found;
+				await heard.promise;
+			}
+		};
+		open.receive({ type: "follow", id: "follow" });
+		expect(await next(frame => frame.id === "follow")).toMatchObject({ data: { status: { working: true } } });
+
+		const server = new SessionServer(mode);
+		mode.sessionServer = server;
+		await server.start();
+		open.socketUp();
+		const live = await next(frame => frame.type === "snapshot");
+		expect(live).toMatchObject({ snapshot: { status: { working: false } } });
+		open.receive({ type: "prompt", id: "prompt", message: "From the hub" });
+		expect(await next(frame => frame.id === "prompt")).toMatchObject({ success: true });
+		open.close();
+		server.stop();
+	}, 20_000);
+
+	it("going live, shows the session's own entries until its transcript tells the same conversation", async () => {
+		mode.sessionServer?.stop();
+		while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
+		// Another conversation's file, which the room named before.
+		let count = 0;
+		const line = (parentId: string | null, role: string, text: string) =>
+			JSON.stringify({
+				type: "message",
+				id: `old${count++}`,
+				parentId,
+				timestamp: "2026-12-28T00:00:00.000Z",
+				message: { role, content: role === "user" ? text : [{ type: "text", text }] },
+			});
+		const old = home.join("old.jsonl");
+		await Bun.write(old, `${line(null, "user", "Old question")}\n${line("old0", "assistant", "Old answer")}\n`);
+		// The new session's first prompt: it writes its file only with its first reply.
+		session.sessionManager.appendMessage({ role: "user", content: "First from the phone", timestamp: 1 });
+		expect(session.sessionManager.isSessionOnDisk()).toBe(false);
+
+		// The terminal went on with a new conversation: the room names no file for it yet, or one not yet written.
+		for (const sessionFile of [null, session.sessionManager.getSessionFile()!]) {
+			const room: MeshPeer = {
+				pid: process.pid,
+				project: home.path(),
+				sessionFile: old,
+				sessionId: "old-conversation",
+				status: "idle",
+				agents: [],
+			};
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				process.pid,
+				() => room,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			open.receive({ type: "follow", id: "follow" });
+			await until(() => frames.find(frame => frame.id === "follow"), "the follow");
+			expect(JSON.stringify(frames)).toContain("Old answer");
+
+			frames.length = 0;
+			Object.assign(room, { sessionFile, sessionId: session.sessionManager.getSessionId() });
+			const server = new SessionServer(mode);
+			mode.sessionServer = server;
+			await server.start();
+			open.socketUp();
+			const { snapshot } = (await until(
+				() => frames.find(frame => frame.type === "snapshot"),
+				"the live snapshot",
+			)) as {
+				snapshot: { entries: Frame[]; status: Frame };
+			};
+			expect(snapshot.status.sessionId).toBe(session.sessionManager.getSessionId());
+			expect(JSON.stringify(snapshot.entries)).toContain("First from the phone");
+			expect(JSON.stringify(snapshot.entries)).not.toContain("Old");
+			open.close();
+			server.stop();
+			while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
+		}
+	}, 20_000);
+
+	it("makes one connection to a session at a time, and leaves none behind", async () => {
+		const pid = 2 ** 22 + 4322;
+		const connections = new Set<Socket>();
+		const fake = net.createServer(socket => {
+			connections.add(socket);
+			socket.on("close", () => connections.delete(socket));
+		});
+		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
+		try {
+			const open = new OpenSession(
+				pid,
+				() => undefined,
+				() => true,
+				() => {},
+			);
+			// The room tells of the socket while the first attempt is on its way.
+			open.socketUp();
+			open.socketUp();
+			await Bun.sleep(200);
+			expect(connections.size).toBe(1);
+			open.close();
+			await Bun.sleep(200);
+			expect(connections.size).toBe(0);
+		} finally {
+			fake.close();
+		}
+	}, 20_000);
+
+	it("never shows one conversation's transcript with another's status, wherever the room changes", async () => {
+		let count = 0;
+		const line = (parentId: string | null, role: string, text: string) =>
+			JSON.stringify({
+				type: "message",
+				id: `old${count++}`,
+				parentId,
+				timestamp: "2026-12-28T00:00:00.000Z",
+				message: { role, content: role === "user" ? text : [{ type: "text", text }] },
+			});
+		const old = home.join("old.jsonl");
+		await Bun.write(old, `${line(null, "user", "Old question")}\n${line("old0", "assistant", "Old answer")}\n`);
+		// No session serves a socket for this pid: what it shows comes from the room and the transcript.
+		const pid = 2 ** 22 + 4323;
+		const before: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: old,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		const after: MeshPeer = { ...before, sessionFile: null, sessionId: "conversation-b" };
+		// The room changes at the room's first reading, its second, and so on: somewhere amid the transcript's.
+		for (let changesAt = 1; changesAt <= 6; changesAt++) {
+			let readings = 0;
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				pid,
+				() => (++readings < changesAt ? before : after),
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			open.receive({ type: "follow", id: "follow" });
+			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
+				data: { entries: Frame[]; status: { sessionId?: string } };
+			};
+			const told = JSON.stringify(data.entries).includes("Old answer");
+			expect({ changesAt, conversation: data.status.sessionId, told }).toEqual({
+				changesAt,
+				conversation: told ? "conversation-a" : data.status.sessionId,
+				told,
+			});
+			if (told) expect(data.status.sessionId).toBe("conversation-a");
+			open.close();
+		}
+	}, 20_000);
+
+	it("leaves no connection behind when closed while connecting", async () => {
+		const pid = 2 ** 22 + 4321;
+		const connections = new Set<Socket>();
+		const fake = net.createServer(socket => {
+			connections.add(socket);
+			socket.on("close", () => connections.delete(socket));
+		});
+		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
+		try {
+			for (let round = 0; round < 5; round++) {
+				const open = new OpenSession(
+					pid,
+					() => undefined,
+					() => true,
+					() => {},
+				);
+				open.close();
+			}
+			await Bun.sleep(200);
+			expect(connections.size).toBe(0);
+		} finally {
+			fake.close();
+		}
 	}, 20_000);
 });

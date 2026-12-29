@@ -6,7 +6,14 @@ import * as readline from "node:readline/promises";
 import { formatAge, hasFsCode, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
-import { type DeviceStatus, askService, connectService, type PairOffer, serveRemote } from "../remote/service";
+import {
+	type DeviceStatus,
+	askService,
+	connectService,
+	type PairOffer,
+	pairLink,
+	serveRemote,
+} from "../remote/service";
 import { cfgRemoteHost } from "../remote/settings";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 import { encodeQr, qrHalfBlocks } from "../ui/transcript/figures/qr";
@@ -30,14 +37,11 @@ export async function runRemoteCommand(action: string, id: string | undefined): 
 	}
 }
 
+/** Serves until a stop signal or a hangup ends the process (`serveRemote`). */
 async function serve(): Promise<void> {
-	const stop = new AbortController();
-	for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stop.abort());
-	await serveRemote(stop.signal).catch(error => {
+	await serveRemote().catch(error => {
 		throw hasFsCode(error, "EADDRINUSE") ? new RemoteError("omp remote is already running.") : error;
 	});
-	// Reports still running must not hold the service open.
-	process.exit(0);
 }
 
 function notRunning(): RemoteError {
@@ -113,8 +117,7 @@ async function pair(): Promise<void> {
 }
 
 function qr(host: string, offer: PairOffer): string {
-	const query = new URLSearchParams({ host, port: String(offer.port), fp: offer.fingerprint, secret: offer.secret });
-	const rows = qrHalfBlocks(encodeQr(`omp-remote://pair?${query}`), "dark");
+	const rows = qrHalfBlocks(encodeQr(pairLink(host, offer)), "dark");
 	return rows.map(row => ` \x1b[47m\x1b[30m${row}\x1b[0m`).join("\n");
 }
 

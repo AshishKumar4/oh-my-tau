@@ -4,7 +4,6 @@ import * as os from "node:os";
 import { Gateway } from "@oh-my-pi/pi-coding-agent/remote/gateway";
 import { Hub } from "@oh-my-pi/pi-coding-agent/remote/hub";
 import {
-	connectPayload,
 	DeviceStore,
 	loadIdentity,
 	pairCode,
@@ -12,6 +11,7 @@ import {
 	type RemoteIdentity,
 } from "@oh-my-pi/pi-coding-agent/remote/identity";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Phone } from "./phone";
 
 type Frame = Record<string, unknown>;
 
@@ -47,28 +47,6 @@ class Connection {
 	}
 }
 
-class Phone {
-	readonly key: string;
-	readonly #privateKey: CryptoKey;
-
-	private constructor(key: string, privateKey: CryptoKey) {
-		this.key = key;
-		this.#privateKey = privateKey;
-	}
-
-	static async create(): Promise<Phone> {
-		const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
-		const point = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey));
-		return new Phone(point.toString("base64url"), pair.privateKey);
-	}
-
-	async sign(fingerprint: string, nonce: string): Promise<string> {
-		const algorithm = { name: "ECDSA", hash: "SHA-256" };
-		const payload = connectPayload(fingerprint, nonce);
-		return Buffer.from(await crypto.subtle.sign(algorithm, this.#privateKey, payload)).toString("base64url");
-	}
-}
-
 describe.skipIf(process.platform === "win32")("remote gateway", () => {
 	let home: TempDir;
 	let homedir: ReturnType<typeof spyOn>;
@@ -85,8 +63,8 @@ describe.skipIf(process.platform === "win32")("remote gateway", () => {
 		port = gateway.port!;
 	});
 
-	afterEach(() => {
-		gateway.stop();
+	afterEach(async () => {
+		await gateway.stop();
 		homedir.mockRestore();
 		home.removeSync();
 	});

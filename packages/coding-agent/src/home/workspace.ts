@@ -33,6 +33,8 @@ export interface TerminalWindow {
 	command?: string;
 	cwd: string;
 	panes: TerminalPane[];
+	/** How tmux lays out its panes, as `#{window_layout}`: `<checksum>,<width>x<height>,<x>,<y>` and the panes in it. */
+	layout: string;
 	/** Epoch ms of its last output. */
 	activeAt: number;
 }

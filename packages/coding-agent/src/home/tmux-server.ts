@@ -12,6 +12,13 @@ export const TIMEOUT_MS = 5_000;
 export const MISSING =
 	"Terminals here need tmux, which is not installed: install the tmux package, such as with `apt install tmux` or `brew install tmux`";
 export const CHANGED = "This window has closed or changed since Home showed it";
+
+/** The window or pane is no longer the one that was listed: it closed, or runs another program. */
+export class ChangedError extends Error {
+	constructor() {
+		super(CHANGED);
+	}
+}
 /** Opening a pane needs control mode as tmux 3.2 has it: pausing output, subscriptions. */
 const OPENS_FROM = [3, 2] as const;
 /** Separates the fields tmux lists: a path may hold a newline, and nothing holds this. */
@@ -58,11 +65,20 @@ export interface Target {
 	pane?: string;
 }
 
-/** Ids are `default.4242@3` for a window and `default.4242@3%7` for a pane of it. */
-export function targetOf(id: string): Target {
+/**
+ * Ids are `default.4242@3` for a window and `default.4242@3%7` for a pane of it, of one of `servers`, those a
+ * workspace lists: an id that names another server, or a socket of its own, names nothing.
+ */
+export function targetOf(id: string, servers: readonly Server[]): Target {
 	const match = /^(.+)\.(\d+)(@\d+)(%\d+)?$/.exec(id);
-	if (!match) throw new Error(`${id} names no tmux window or pane`);
-	return { server: serverOf(match[1]!), pid: match[2]!, window: match[3]!, pane: match[4] };
+	const server = match ? servers.find(server => server.name === match[1]) : undefined;
+	if (!match || !server) throw new Error(`${id} names no tmux window or pane of this computer`);
+	return { server, pid: match[2]!, window: match[3]!, pane: match[4] };
+}
+
+/** The id of a window, or of a pane of it: what {@link targetOf} reads back. */
+export function idOf({ server, pid, window, pane }: Target): string {
+	return `${server.name}.${pid}${window}${pane ?? ""}`;
 }
 
 /** `@3`, or `@3.%7`, which tmux finds no more once the pane has left the window. */

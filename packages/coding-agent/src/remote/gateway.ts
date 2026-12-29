@@ -14,7 +14,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Server, ServerWebSocket } from "bun";
-import type { Hub, HubClient } from "./hub";
+import { type Hub, type HubClient, readyFrame } from "./hub";
 import {
 	type DeviceStore,
 	isDeviceKey,
@@ -36,6 +36,8 @@ const MAX_EARLY_CHARS = 64 * 1024;
 const MAX_EARLY_MESSAGES = 32;
 /** A prompt with a few photos. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+/** What a phone may ask while the connection it replaced gives back what it held: a frame of each kind, about. */
+const MAX_HELD_CHARS = 2 * MAX_FRAME_BYTES;
 const PAIRING_MS = 2 * 60_000;
 const MAX_DEVICE_NAME = 64;
 
@@ -46,6 +48,8 @@ interface Connection {
 	/** Messages sent right after the first one, which is the only attempt a connection gets. */
 	early?: string[];
 	hub?: HubClient;
+	/** What the phone asks, held until the connections it had before gave back all they held. */
+	held?: string[];
 }
 
 type Phone = ServerWebSocket<Connection>;
@@ -68,6 +72,10 @@ export class Gateway {
 	readonly #devices: DeviceStore;
 	readonly #hub: Hub;
 	readonly #phones = new Set<Phone>();
+	/** Per device: settles once every connection it had is gone and gave back all it held. */
+	readonly #settled = new Map<string, Promise<void>>();
+	/** Clients still giving back what they held, also of connections that are gone. */
+	readonly #closing = new Set<Promise<void>>();
 	#server: Server<Connection> | undefined;
 	#pairing: Pairing | undefined;
 
@@ -111,14 +119,49 @@ export class Gateway {
 				close: phone => {
 					this.#phones.delete(phone);
 					clearTimeout(phone.data.timer);
-					phone.data.hub?.close();
+					this.#leave(phone);
 				},
 			},
 		});
 	}
 
-	stop(): void {
-		void this.#server?.stop(true);
+	/**
+	 * Settles once every phone's connection closed, and every client, also of a connection that was gone before, gave
+	 * back what it held: typed input delivered, window sizes back.
+	 */
+	async stop(): Promise<void> {
+		for (const phone of this.#phones) this.#leave(phone);
+		await this.#server?.stop(true);
+		await Promise.all(this.#closing);
+	}
+
+	/** The connection of `phone` is gone: its client gives back what it held, and the phone's next waits for that. */
+	#leave(phone: Phone): void {
+		const hub = phone.data.hub;
+		if (!hub) return;
+		const closing = hub.close();
+		this.#closing.add(closing);
+		void closing.finally(() => this.#closing.delete(closing));
+		const device = phone.data.device?.id;
+		if (!device) return;
+		const settled = Promise.all([this.#settled.get(device), closing]).then(() => undefined);
+		this.#settled.set(device, settled);
+		void settled.finally(() => {
+			if (this.#settled.get(device) === settled) this.#settled.delete(device);
+		});
+	}
+
+	/**
+	 * Sends `text` to `phone`; false while more waits than the network takes. Bun drops a frame it cannot take any
+	 * more, and what follows would build on what the phone never had: the connection ends instead.
+	 */
+	#send(phone: Phone, text: string): boolean {
+		const sent = phone.send(text, true);
+		if (sent === 0 && phone.readyState === WebSocket.OPEN) {
+			logger.warn("A phone's connection took nothing more; it ends", { device: phone.data.device?.id });
+			phone.terminate();
+		}
+		return sent > 0;
 	}
 
 	/** Offer pairing to one phone; resolves with it, or undefined when nobody paired in time. */
@@ -155,7 +198,13 @@ export class Gateway {
 	}
 
 	#onMessage(phone: Phone, text: string): void {
-		const { hub, early } = phone.data;
+		const { hub, early, held } = phone.data;
+		if (held) {
+			const waiting = held.reduce((chars, message) => chars + message.length, text.length);
+			if (waiting > MAX_HELD_CHARS) return refuse(phone, "Too much before the connection it replaced was through");
+			held.push(text);
+			return;
+		}
 		if (hub) return hub.receive(text);
 		if (early) {
 			const held = early.reduce((chars, message) => chars + message.length, text.length);
@@ -189,12 +238,25 @@ export class Gateway {
 		// A phone has one connection, the one it opened last. What still arrives over the others was held up by the
 		// network, and the phone has sent it again.
 		const own = [...this.#phones].filter(other => other.data.device?.id === device.id);
-		for (const older of own.slice(0, own.indexOf(phone))) older.terminate();
+		for (const older of own.slice(0, own.indexOf(phone))) {
+			this.#leave(older);
+			older.terminate();
+		}
 		if (own.at(-1) !== phone) return phone.close();
-		send(phone, { t: "ready", name: pcName() });
-		phone.data.hub = this.#hub.connect(text => phone.send(text, true) !== -1);
-		for (const text of phone.data.early ?? []) phone.data.hub.receive(text);
+		send(phone, readyFrame());
+		const hub = this.#hub.connect(text => this.#send(phone, text));
+		phone.data.hub = hub;
+		// Let in at once; what it asks waits until what its connections before held is through: what they typed reaches
+		// a pane before anything of this one, and a size they took is given back first.
+		const held = phone.data.early ?? [];
 		phone.data.early = undefined;
+		phone.data.held = held;
+		void (this.#settled.get(device.id) ?? Promise.resolve()).then(() => {
+			phone.data.held = undefined;
+			// Gone meanwhile itself: what it asked is nothing.
+			if (!this.#phones.has(phone)) return;
+			for (const text of held) hub.receive(text);
+		});
 	}
 
 	async #acceptPairing(phone: Phone, message: Record<string, unknown>): Promise<void> {

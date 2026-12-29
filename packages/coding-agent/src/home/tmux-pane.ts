@@ -11,20 +11,21 @@ import * as path from "node:path";
 import { $which, getDaemonDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { cellSgr, Terminal, tmuxWidth, VS16 } from "@oh-my-pi/pi-utils/vterm";
 import { commands, type Reply, TmuxControl } from "./tmux-control";
+import { commandWords } from "./tmux-keys";
 import {
-	CHANGED,
+	ChangedError,
 	checkVersion,
 	commandLine,
 	commandText,
 	FIELD,
+	idOf,
 	MISSING,
 	quote,
 	type Target,
-	targetOf,
 	tmux,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, PassCopy, TerminalPane } from "./workspace";
+import type { OpenPane, PassCopy } from "./workspace";
 
 /** Marks a window whose size a Home set, with the pid of that Home. */
 /**
@@ -44,7 +45,7 @@ const REFUSED = "omoi-refused";
  * for the terminal outside, and its title, last as it may hold spaces; of the window, its mark.
  */
 const SUBSCRIPTION = "omoi-pane";
-const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{pane_title}";
+const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_title}";
 const MARK_SUBSCRIPTION = "omoi-mark";
 const RESET = "\x1b[0m";
 /** Shift out to the line drawing of G1, and in again. */
@@ -97,6 +98,7 @@ const PICTURE = [
 	"mouse_sgr_flag",
 	"mouse_utf8_flag",
 	"pane_dead",
+	"scroll-on-clear",
 	"pane_title",
 ] as const;
 
@@ -243,6 +245,7 @@ export function screenOf(
 		rows: number("pane_height"),
 		scrollback: number("history_limit"),
 		emulate: "tmux",
+		scrollOnClear: picture["scroll-on-clear"] !== "0",
 	});
 	const tabs = tabsOf(picture.pane_tabs);
 	terminal.write(`\x1b[3g${tabs.map(column => `\x1b[${column + 1}G\x1bH`).join("")}\x1b[H`);
@@ -315,6 +318,24 @@ const KEY_NAMES: Readonly<Record<string, string>> = {
 	left: "Left",
 	right: "Right",
 };
+
+/** tmux's names of keys that are no one character, as `send-keys` takes them. */
+const TMUX_KEYS: ReadonlySet<string> = new Set([
+	...Object.values(KEY_NAMES),
+	"BTab",
+	...Array.from({ length: 12 }, (_, at) => `F${at + 1}`),
+]);
+
+/**
+ * Whether `name` names a key as `send-keys` takes it, such as `S-Enter`, `C-M-x` or `F5`: `C-`, `M-` and `S-` before a
+ * name of tmux's or one printable character. Nothing else, so that no name is read as an option, a command or text.
+ */
+export function isTmuxKey(name: string): boolean {
+	const base = name.replace(/^(?:[CMS]-)+(?=.)/, "");
+	if (TMUX_KEYS.has(base)) return true;
+	const [char, ...more] = base;
+	return char !== undefined && more.length === 0 && /^[^\p{C}]$/u.test(char);
+}
 
 /**
  * A key without text as `send-keys` names it: by tmux's names with `C-`, `M-` and `S-`, which tmux encodes the way
@@ -397,12 +418,69 @@ interface Ids {
 type Input =
 	| { readonly kind: "key"; readonly name: string }
 	| { readonly kind: "text" | "paste"; readonly text: string }
-	| { readonly kind: "mouse"; readonly event: MouseEvent; readonly x: number; readonly y: number };
+	| { readonly kind: "mouse"; readonly event: MouseEvent; readonly x: number; readonly y: number }
+	| Command;
+
+/** What an input takes while it waits, in bytes. */
+function bytesOf(input: Input): number {
+	switch (input.kind) {
+		case "text":
+		case "paste":
+			return Buffer.byteLength(input.text);
+		case "key":
+			return input.name.length;
+		case "command":
+			return input.words.reduce((bytes, word) => bytes + Buffer.byteLength(word) + 1, 0);
+		case "mouse":
+			return 16;
+	}
+}
+
+/** A command bound to a key, as its words, and the one who waits to hear whether it ran. */
+interface Command {
+	readonly kind: "command";
+	readonly words: readonly string[];
+	readonly ran: PromiseWithResolvers<Keys | undefined>;
+}
+
+/** What only goes to the pane while it runs the program it ran when opened, is not dead, and is not synchronized. */
+function typingGuard(pane: Ids): string {
+	return all(`#{==:#{pane_pid},${pane.pid}}`, "#{==:#{pane_dead},0}", "#{==:#{pane_synchronized},0}");
+}
+
+/** Where tmux has the keys of a session: its active window, and the active pane there with its process. */
+export interface Keys {
+	window: string;
+	pane: string;
+	pid: number;
+}
+
+/**
+ * Runs `command` on `pane`, as one step behind the same guard as typing: where the pane's session has the keys once
+ * tmux ran it, undefined when the pane is not the one opened any more. tmux takes no target for a command from where
+ * it runs, not even from `if-shell -t`: the pane's own goes into it, or, for a new window, its session.
+ */
+async function runOn(control: TmuxControl, pane: Ids, { words }: Command): Promise<Keys | undefined> {
+	const [name = "", ...args] = words;
+	const session = `${pane.session}:`;
+	const target = name === "new-window" || name === "neww" ? session : pane.target;
+	const line = guardedLine(pane.target, typingGuard(pane), [
+		[name, "-t", target, ...args],
+		["display-message", "-p", "-t", session, "#{window_id} #{pane_id} #{pane_pid}"],
+	]);
+	const replies = await control.send(line.line, line.expecting);
+	if (line.ran(replies)) {
+		const [window = "", active = "", pid = ""] = (replies.at(-1)?.lines[0] ?? "").split(" ");
+		return { window, pane: active, pid: Number(pid) };
+	}
+	if (line.refused(replies)) return undefined;
+	throw new Error(`This needs tmux itself: ${replies.at(-1)?.lines.join(" ") || name}`);
+}
 
 /** What one command line passes on, in order: keys by name, together; bytes, together; each paste on its own. */
 type Piece = { readonly kind: "keys"; names: string[] } | { readonly kind: "bytes" | "paste"; data: Buffer };
 
-function piecesOf(inputs: readonly Input[], terminal: Terminal): Piece[] {
+function piecesOf(inputs: readonly Exclude<Input, Command>[], terminal: Terminal): Piece[] {
 	const pieces: Piece[] = [];
 	for (const input of inputs) {
 		const last = pieces.at(-1);
@@ -460,6 +538,17 @@ export function inputFolder(): string {
 	return runtime ? path.join(runtime, "omp", "home") : path.join(path.dirname(getDaemonDir()), "home");
 }
 
+/** Names the tmux buffer that passes on input `name`, which begins with the pid of the process that loads it. */
+const BUFFER = "omoi-";
+/** The whole name of such a buffer: `omoi-<pid>-<8 hex digits of the pane>-<count>`, and no other's. */
+const BUFFER_NAME = /^omoi-(\d+)-[0-9a-f]{8}-\d+$/;
+
+/** The pid of the process that loaded the tmux buffer `name` to pass on input; none for a buffer of anyone else's. */
+export function bufferOwner(name: string): number | undefined {
+	const pid = BUFFER_NAME.exec(name)?.[1];
+	return pid === undefined ? undefined : Number(pid);
+}
+
 /** The path of a file `name` in {@link inputFolder}, which is there afterwards. */
 function inputFile(name: string): string {
 	const runtime = Bun.env.XDG_RUNTIME_DIR;
@@ -507,7 +596,7 @@ async function deliver(
 			} finally {
 				fs.closeSync(opened);
 			}
-			const buffer = `omoi-${name}`;
+			const buffer = `${BUFFER}${name}`;
 			buffers.push(buffer);
 			loads.push(["load-buffer", "-b", buffer, file]);
 			// A paste in marks, if the program asked for them, and its line ends as carriage returns; else as it is.
@@ -516,9 +605,8 @@ async function deliver(
 		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it to its
 		// own name finds out, stopping the rest.
 		const there = buffers.map(buffer => ["set-buffer", "-b", buffer, "-n", buffer]);
-		const guard = all(`#{==:#{pane_pid},${pane.pid}}`, "#{==:#{pane_dead},0}", "#{==:#{pane_synchronized},0}");
 		const then = [...there, ["copy-mode", "-q", "-t", pane.target], ...sends];
-		const line = guardedLine(pane.target, guard, then, loads);
+		const line = guardedLine(pane.target, typingGuard(pane), then, loads);
 		const replies = await control.send(line.line, line.expecting).catch(() => undefined);
 		if (!replies) return "ended";
 		if (line.ran(replies)) return "delivered";
@@ -592,6 +680,8 @@ class WindowSize {
 	#room: { columns: number; rows: number };
 	/** What this sizer wrote last into the window's mark. */
 	#mark: string | undefined;
+	/** A sizing went to tmux and its answer did not come whole: the marks may be this sizer's all the same. */
+	#unsure = false;
 	#work: Promise<void> = Promise.resolve();
 
 	constructor(control: TmuxControl, window: string, target: Target, holding: Signal<boolean>) {
@@ -625,10 +715,27 @@ class WindowSize {
 	/** Gives the window its size back, if this sizer set it and nobody changed it since. */
 	async release(): Promise<void> {
 		await this.#work;
-		if (!this.#mark) return;
-		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, this.#mark, this.owner)).catch(error =>
+		const mark = this.#mark ?? (this.#unsure ? await this.#markOfOwn() : undefined);
+		if (!mark) return;
+		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, mark, this.owner)).catch(error =>
 			logger.debug("Could not give a tmux window its size back", { error: String(error) }),
 		);
+	}
+
+	/**
+	 * The mark on the window while it names this sizer: what a sizing whose answer was lost left, read by a client of
+	 * its own, since the one of the pane may be gone. The sizer's name is this process's and this sizer's alone.
+	 */
+	async #markOfOwn(): Promise<string | undefined> {
+		const format = `#{pid}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_BY}}`;
+		const shown = await tmux(this.#target.server, ["display-message", "-p", "-t", this.#window, format]).catch(
+			error => {
+				logger.debug("Could not read the marks of a tmux window", { error: String(error) });
+				return "";
+			},
+		);
+		const [pid, sizer, mark] = shown.trimEnd().split(FIELD);
+		return pid === this.#target.pid && sizer === this.owner && mark ? mark : undefined;
 	}
 
 	#then(work: () => Promise<void>): Promise<void> {
@@ -677,10 +784,20 @@ class WindowSize {
 			["resize-window", "-t", window, "-x", String(columns), "-y", String(rows)],
 			["display-message", "-p", "-t", window, `#{${SIZED_BY}}`],
 		]);
-		const replies = await this.#control.send(line.line, line.expecting);
-		if (!line.ran(replies)) return false;
-		this.#mark = replies.at(-1)!.lines[0];
-		return true;
+		let replies: readonly Reply[];
+		try {
+			replies = await this.#control.send(line.line, line.expecting);
+		} catch (error) {
+			this.#unsure = true;
+			throw error;
+		}
+		if (line.ran(replies)) {
+			this.#mark = replies.at(-1)!.lines[0];
+			return true;
+		}
+		// Refused by its guard, nothing changed; failed past it, the marks may be this sizer's.
+		if (!line.refused(replies)) this.#unsure = true;
+		return false;
 	}
 }
 
@@ -694,7 +811,8 @@ export class TmuxPane implements OpenPane {
 	readonly closed: Promise<void>;
 	readonly #version = signal(0);
 	readonly #target: Target;
-	readonly #listed: TerminalPane;
+	/** The process the pane ran when it was listed. */
+	readonly #pid: number;
 	readonly #copy: PassCopy;
 	readonly #leave = Promise.withResolvers<void>();
 	#room: { columns: number; rows: number };
@@ -712,6 +830,8 @@ export class TmuxPane implements OpenPane {
 	/** Until the user goes back, what they do for the pane is taken; what was taken before still reaches it. */
 	#taking = true;
 	readonly #queue: Input[] = [];
+	/** Bytes of {@link #queue}. */
+	#waiting = 0;
 	#queued = false;
 	#sending = false;
 	/** Names this pane's files of input and tmux buffers apart from those of any other, and how many it named. */
@@ -730,14 +850,16 @@ export class TmuxPane implements OpenPane {
 	/** The prefix keys of its tmux, once read. */
 	#prefixes: readonly string[] | undefined;
 
-	constructor(listed: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy) {
-		this.#target = targetOf(listed.id);
-		this.#listed = listed;
+	/** Opens the pane of `target` while it runs `pid`, as its workspace listed it. */
+	constructor(target: Target, pid: number, room: { columns: number; rows: number }, copy: PassCopy) {
+		this.#target = target;
+		this.#pid = pid;
 		this.#room = room;
 		this.#copy = copy;
 		// Settled by whichever comes first: the user, the pane's end, a failure; awaited only while open.
 		this.#leave.promise.catch(() => undefined);
-		this.closed = this.#run();
+		// However it ends, also before it opened: a command that waits hears that it did not run.
+		this.closed = this.#run().finally(() => this.#drop());
 	}
 
 	/** Whether this pane holds the size of its window, as the latest to take the room. */
@@ -767,8 +889,34 @@ export class TmuxPane implements OpenPane {
 		if (name) this.#take({ kind: "key", name });
 	}
 
+	/** A key by tmux's name for it, as a client elsewhere sends it; none that {@link isTmuxKey} refuses. */
+	tmuxKey(name: string): void {
+		if (isTmuxKey(name)) this.#take({ kind: "key", name });
+	}
+
 	paste(text: string): void {
 		if (text) this.#take({ kind: "paste", text });
+	}
+
+	/**
+	 * Runs a command bound to a key, as `list-keys` writes it, on this pane, after what was typed before it. Resolves
+	 * with the window and pane its session has the keys in once tmux ran it, as ids of its workspace, undefined when the
+	 * pane closed or changed; rejects, saying why, for what needs tmux itself: more than one command, a command that
+	 * names a target of its own, or one tmux refuses.
+	 */
+	async run(command: string): Promise<{ terminal: string; pane: { id: string; pid: number } } | undefined> {
+		const words = commandWords(command);
+		if (!words) throw new Error("This needs tmux itself: it is more than one command");
+		// A flag group with `t` names a target; only the pane's own may go in.
+		if (words.slice(1).some(word => /^-[A-Za-z]*t/.test(word)))
+			throw new Error("This needs tmux itself: it names a target of its own");
+		if (!this.#taking) return undefined;
+		const ran = Promise.withResolvers<Keys | undefined>();
+		this.#take({ kind: "command", words, ran });
+		const keys = await ran.promise;
+		if (!keys) return undefined;
+		const window = { ...this.#target, window: keys.window, pane: undefined };
+		return { terminal: idOf(window), pane: { id: idOf({ ...window, pane: keys.pane }), pid: keys.pid } };
 	}
 
 	mouse(event: MouseEvent, x: number, y: number): void {
@@ -785,10 +933,17 @@ export class TmuxPane implements OpenPane {
 		return this.#prefixes !== undefined;
 	}
 
-	takeRoom(): void {
+	/** Settles once the window was taken, or could not be; before the pane shows, it is taken as it opens. */
+	takeRoom(): Promise<void> {
 		this.#inside = true;
+		if (!this.#taking || !this.#size) return Promise.resolve();
 		// A command that fails ended the client, which ends the pane.
-		if (this.#taking) void this.#size?.take(this.#room).catch(() => undefined);
+		return this.#size.take(this.#room).catch(() => undefined);
+	}
+
+	/** Bytes of what was taken and waits to go to the pane: text as UTF-8, a key by its name, a command as written. */
+	get waiting(): number {
+		return this.#waiting;
 	}
 
 	resize(columns: number, rows: number): void {
@@ -798,9 +953,9 @@ export class TmuxPane implements OpenPane {
 	}
 
 	close(): void {
-		// From the way back on nothing more is taken; what was still reaches the pane, unless it never showed.
+		// From the way back on nothing more is taken. What was still reaches the pane, once it showed as the one named:
+		// the user typed it into a window they saw opening.
 		this.#taking = false;
-		if (!this.#terminal) this.#queue.length = 0;
 		this.#pump();
 	}
 
@@ -849,9 +1004,9 @@ export class TmuxPane implements OpenPane {
 			known.pid !== target.pid ||
 			known.window_id !== target.window ||
 			known.pane_id !== target.pane ||
-			known.pane_pid !== String(this.#listed.pid)
+			known.pane_pid !== String(this.#pid)
 		)
-			throw new Error(CHANGED);
+			throw new ChangedError();
 		if (known.pane_synchronized === "1")
 			throw new Error(
 				"This window sends what is typed to all its panes (synchronize-panes), which Home would not show: open it in tmux",
@@ -906,7 +1061,8 @@ export class TmuxPane implements OpenPane {
 			];
 			if (known.window_panes === "1") {
 				this.#size = new WindowSize(control, ids.window, target, this.#sizing);
-				if (this.#inside && (await step(this.#size.take(this.#room)))) return;
+				// One the user left while it opened keeps its size: it shows only to take what they typed.
+				if (this.#inside && this.#taking && (await step(this.#size.take(this.#room)))) return;
 			}
 			if (await step(this.#picture())) return;
 			await Promise.race([left, ended]);
@@ -971,7 +1127,7 @@ export class TmuxPane implements OpenPane {
 		// pane never showed.
 		if (!intact || picture.pid !== this.#target.pid || picture.pane_pid !== ids.pid || picture.pane_dead === "1") {
 			if (this.#terminal) this.#leave.resolve();
-			else this.#leave.reject(new Error(CHANGED));
+			else this.#leave.reject(new ChangedError());
 			return;
 		}
 		if (asked.resumes && !this.#pausedLately) this.#paused.delete(ids.pane);
@@ -1051,8 +1207,11 @@ export class TmuxPane implements OpenPane {
 			const space = value.indexOf(" ");
 			this.#size?.marked(value.slice(0, space), value.slice(space + 1));
 		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
-			const [dead = "", pid = "", clipboard, passthrough, ...title] = line.slice(line.indexOf(" : ") + 3).split(" ");
+			const [dead = "", pid = "", clipboard, passthrough, scrollOnClear, ...title] = line
+				.slice(line.indexOf(" : ") + 3)
+				.split(" ");
 			this.#title.set(title.join(" "));
+			if (this.#terminal) this.#terminal.scrollOnClear = scrollOnClear !== "0";
 			if (dead === "1" || pid !== ids.pid) this.#leave.resolve();
 			this.#passes(clipboard, passthrough);
 		} else if (kind === "%exit") this.#leave.resolve();
@@ -1062,6 +1221,7 @@ export class TmuxPane implements OpenPane {
 	#take(input: Input): void {
 		if (!this.#taking) return;
 		this.#queue.push(input);
+		this.#waiting += bytesOf(input);
 		if (this.#queued) return;
 		this.#queued = true;
 		queueMicrotask(() => {
@@ -1084,7 +1244,27 @@ export class TmuxPane implements OpenPane {
 		const ids = this.#ids;
 		const terminal = this.#terminal;
 		if (this.#picturing || !control || !ids || !terminal) return;
-		const pieces = piecesOf(this.#queue.splice(0), terminal);
+		const head = this.#queue[0];
+		if (head?.kind === "command") {
+			this.#queue.shift();
+			this.#waiting -= bytesOf(head);
+			this.#sending = true;
+			// A command tmux refuses is no reason to leave; the pane's end is found as it is for typing.
+			runOn(control, ids, head)
+				.then(ran => head.ran.resolve(ran), head.ran.reject)
+				.finally(() => {
+					this.#sending = false;
+					this.#pump();
+				});
+			return;
+		}
+		const until = this.#queue.findIndex(input => input.kind === "command");
+		const batch = this.#queue.splice(0, until < 0 ? this.#queue.length : until);
+		for (const input of batch) this.#waiting -= bytesOf(input);
+		const pieces = piecesOf(
+			batch.filter((input): input is Exclude<Input, Command> => input.kind !== "command"),
+			terminal,
+		);
 		if (pieces.length === 0) return this.#pump();
 		this.#sending = true;
 		deliver(control, ids, pieces, () => `${this.#name}-${this.#named++}`)
@@ -1106,6 +1286,7 @@ export class TmuxPane implements OpenPane {
 	/** Nothing more is taken, and nothing that waits goes out: without what came before it, it would mean something else. */
 	#drop(): void {
 		this.#taking = false;
-		this.#queue.length = 0;
+		this.#waiting = 0;
+		for (const input of this.#queue.splice(0)) if (input.kind === "command") input.ran.resolve(undefined);
 	}
 }
