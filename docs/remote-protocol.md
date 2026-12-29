@@ -46,6 +46,7 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 
 | Request | Answer |
 | --- | --- |
+| `{op:"ping"}` | `{}` at once, after everything sent before it on the connection was taken: the connection is read |
 | `{op:"usage"}`, `{op:"recent"}`, `{op:"settings"}` | Usage, recent folders and sessions, settings |
 | `{op:"stats", range?}` | Statistics of `24h`, `7d`, `30d` or `all` |
 | `{op:"start", cwd, sessionId?}` | A new session in `cwd`, or the saved one resumed: `{pid, window}` |

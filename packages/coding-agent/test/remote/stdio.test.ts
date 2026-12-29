@@ -15,6 +15,14 @@ async function speaksTheHub(wire: Wire): Promise<void> {
 	expect(await wire.next()).toEqual({ t: "sessions", sessions: [] });
 	expect((await wire.ask("recent")).data).toEqual({ projects: [], sessions: [] });
 	expect((await wire.ask("nonsense")).error).toBe("Unknown request: nonsense");
+	// Answered at once, after what came before it: a request still on its way answers later.
+	const settings = wire.ask("settings");
+	expect(await Promise.race([wire.ask("ping"), settings.then(() => "settings first")])).toEqual({
+		t: "result",
+		id: expect.any(String),
+		data: {},
+	});
+	await settings;
 	wire.child.stdin.end();
 	expect(await wire.child.exited).toBe(0);
 	expect(await new Response(wire.child.stderr).text()).toBe("");

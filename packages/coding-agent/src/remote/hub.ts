@@ -184,6 +184,8 @@ export class HubClient {
 		const pid = Number(request.pid);
 		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f);
 		else if (request.op === "view") this.#openView(request);
+		// At once, behind all that came before it: the client learns that its connection is read.
+		else if (request.op === "ping") this.send({ t: "result", id: request.id, data: {} });
 		else if (request.op === "lines") this.#readLines(request);
 		else if (request.op === "terminal" && request.do === "command") void this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
