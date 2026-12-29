@@ -30,7 +30,7 @@ export async function processTerminals(pids: readonly number[]): Promise<Map<num
 	if (pids.length === 0) return new Map();
 	const [windows, listed] = await Promise.all([tmuxWorkspace().windows(), controllingTerminals(pids)]);
 	const names = new Map<string, string>();
-	for (const window of windows) for (const tty of window.ttys) if (window.name) names.set(tty, window.name);
+	for (const window of windows) for (const pane of window.panes) if (window.name) names.set(pane.tty, window.name);
 	return new Map(
 		listed.split("\n").flatMap(line => {
 			const [pid, terminal] = line.trim().split(/\s+/);

@@ -15,8 +15,11 @@ export interface TerminalWindow {
 	/** What runs in its active pane, such as `htop`; absent while its shell waits. */
 	command?: string;
 	cwd: string;
-	/** The terminals of its panes, such as `/dev/pts/7`: a process on one of them is in this window. */
-	ttys: string[];
+	/**
+	 * Its panes, each with an id of the same kind as the window's and its terminal, such as `/dev/pts/7`: a process on
+	 * that terminal runs in that pane.
+	 */
+	panes: { id: string; tty: string }[];
 	/** Epoch ms of its last output. */
 	activeAt: number;
 }
@@ -42,14 +45,21 @@ export interface OpenWindow {
 export interface Workspace {
 	/** Every window of the user; none when tmux does not run. */
 	windows(): Promise<TerminalWindow[]>;
-	/** What is on its active pane now: one string a row, colored with SGR sequences only. Rejects once it has closed. */
+	/**
+	 * What is on a pane now, the one `id` names or the active one of the window it names: one string a row, colored
+	 * with SGR sequences only. Rejects once it has closed.
+	 */
 	picture(id: string): Promise<string[]>;
-	/** Give this terminal to a window until the user comes back. The caller has let go of the terminal. */
+	/**
+	 * Give this terminal to a window until the user comes back; given a pane, that pane becomes the active one of its
+	 * window first. The caller has let go of the terminal.
+	 */
 	open(id: string, header: WindowHeader): OpenWindow;
 	/** Start a shell in `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
+	/** Of a window. */
 	rename(id: string, name: string): Promise<void>;
-	/** End everything in it. */
+	/** End everything in a window. */
 	close(id: string): Promise<void>;
 }
 

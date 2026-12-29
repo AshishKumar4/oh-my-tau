@@ -223,7 +223,8 @@ export async function recentWork(): Promise<RecentWork> {
 export async function startSession(cwd: string, sessionId?: string): Promise<{ pid: number; window: string }> {
 	if (!path.isAbsolute(cwd) || !(await fs.stat(cwd).catch(() => undefined))?.isDirectory())
 		throw new Error(`${cwd} is not a folder on this PC`);
-	const session = [...resolveRestartCmd(), ...(sessionId ? ["--resume", sessionId] : [])];
+	// Named, since a launcher called `omoi` opens Home when it is given nothing.
+	const session = [...resolveRestartCmd(), "launch", ...(sessionId ? ["--resume", sessionId] : [])];
 	const { id, pid } = await tmuxWorkspace().start(cwd, session);
 	return { pid, window: id };
 }

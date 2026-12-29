@@ -13,13 +13,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-// tmux parses quoted arguments as a POSIX shell does.
+// tmux reads single-quoted words as a POSIX shell does.
 import { quotePosixArgument as quote } from "../utils/shell-quote";
 import { BACK_KEY, type OpenWindow, type TerminalWindow, type WindowHeader, type Workspace } from "./workspace";
 
 const TIMEOUT_MS = 5_000;
 const MISSING =
-	"Terminals here need tmux, which is not installed: install the tmux package, such as `apt install tmux`";
+	"Terminals here need tmux, which is not installed: install the tmux package, such as with `apt install tmux` or `brew install tmux`";
 const OPENS_FROM = [3, 4] as const;
 /** The session that holds the windows Home and the phone start. */
 const START_SESSION = "omoi";
@@ -194,24 +194,24 @@ const isView = (pane: Pane) => pane.session.startsWith(VIEW_PREFIX);
 
 /** Each window once, from a session of the user's where it has one: every session of a group lists it. */
 function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
-	const seats = new Map<string, Pane>();
+	const leads = new Map<string, Pane>();
 	for (const pane of panes) {
-		const seat = seats.get(pane.window);
-		if (!seat || (isView(seat) && !isView(pane))) seats.set(pane.window, pane);
+		const lead = leads.get(pane.window);
+		if (!lead || (isView(lead) && !isView(pane))) leads.set(pane.window, pane);
 	}
-	return [...seats.values()].map(seat => {
-		const mine = panes.filter(pane => pane.window === seat.window && pane.session === seat.session);
-		const active = mine.find(pane => pane.active === "1") ?? seat;
+	return [...leads.values()].map(lead => {
+		const mine = panes.filter(pane => pane.window === lead.window && pane.session === lead.session);
+		const active = mine.find(pane => pane.active === "1") ?? lead;
 		return {
-			id: `${server.name}${seat.window}`,
-			group: seat.group || seat.session,
-			index: Number(seat.index),
-			name: personalName(seat.automaticRename, seat.name, active.command),
+			id: `${server.name}${lead.window}`,
+			group: lead.group || lead.session,
+			index: Number(lead.index),
+			name: personalName(lead.automaticRename, lead.name, active.command),
 			// The shell the window started with waits for a command.
 			command: active.command && active.command !== active.shell ? active.command : undefined,
 			cwd: active.cwd,
-			ttys: mine.map(pane => pane.tty),
-			activeAt: Number(seat.activity) * 1000,
+			panes: mine.map(pane => ({ id: `${server.name}${pane.id}`, tty: pane.tty })),
+			activeAt: Number(lead.activity) * 1000,
 		};
 	});
 }
@@ -253,10 +253,11 @@ function rowsOf(captured: string): string[] {
 	});
 }
 
-function splitId(id: string): { server: Server; window: string } {
-	const match = /^(.+)(@\d+)$/.exec(id);
-	if (!match) throw new Error(`${id} names no tmux window`);
-	return { server: serverOf(match[1]!), window: match[2]! };
+/** The server of a window or pane id, and the id tmux has for it, such as `@3` or `%7`. */
+function splitId(id: string): { server: Server; target: string } {
+	const match = /^(.+)([@%]\d+)$/.exec(id);
+	if (!match) throw new Error(`${id} names no tmux window or pane`);
+	return { server: serverOf(match[1]!), target: match[2]! };
 }
 
 /** Whether this process runs in a systemd service, whose stop would end a tmux server it starts. */
@@ -301,6 +302,12 @@ function versionAtLeast(version: string, [major, minor]: readonly [number, numbe
 	return Number(a) > major || (Number(a) === major && Number(b) >= minor);
 }
 
+/** The window a view shows, and the pane of it the user asked for. */
+interface Opening {
+	window: string;
+	pane?: string;
+}
+
 /** How a view gets its client, and how that client comes back. */
 interface Seat {
 	/** Flags of the client that makes the view. */
@@ -319,10 +326,11 @@ class View implements OpenWindow {
 	#header: WindowHeader;
 	#done = false;
 
-	constructor(server: Server, window: string, header: WindowHeader) {
+	/** Opens the window `target` names, or the window of the pane it names. */
+	constructor(server: Server, target: string, header: WindowHeader) {
 		this.#server = server;
 		this.#header = header;
-		this.closed = this.#run(window).finally(() => {
+		this.closed = this.#run(target).finally(() => {
 			this.#done = true;
 		});
 	}
@@ -335,17 +343,19 @@ class View implements OpenWindow {
 		);
 	}
 
-	async #run(window: string): Promise<void> {
+	async #run(target: string): Promise<void> {
 		const pane = Bun.env.TMUX_PANE;
 		const here = pane !== undefined && ownServer()?.socket === this.#server.socket;
 		const clients = ["list-clients", "-F", ["#{client_name}", "#{pane_id}", "#{client_activity}"].join(FIELD)];
-		const version = ["display-message", "-p", "#{version}"];
-		const shown = await tmux(this.#server, here ? commandLine(version, clients) : version);
-		const [running = "", ...listed] = shown.trimEnd().split("\n");
+		const facts = ["display-message", "-p", "-t", target, ["#{version}", "#{window_id}"].join(FIELD)];
+		const shown = await tmux(this.#server, here ? commandLine(facts, clients) : facts);
+		const [first = "", ...listed] = shown.trimEnd().split("\n");
+		const [running = "", window = ""] = first.split(FIELD);
 		if (!versionAtLeast(running, OPENS_FROM))
 			throw new Error(`Opening a window needs tmux ${OPENS_FROM.join(".")} or newer; this PC has tmux ${running}`);
 		await this.#bindKeys();
-		if (!here) return this.#attach(window);
+		const opening = { window, pane: target.startsWith("%") ? target : undefined };
+		if (!here) return this.#attach(opening);
 		// The client that shows Home, which the user has just used.
 		const [client] = listed
 			.map(line => line.split(FIELD))
@@ -353,7 +363,7 @@ class View implements OpenWindow {
 			.sort((a, b) => Number(b[2]) - Number(a[2]))
 			.map(([name]) => name);
 		if (!client) throw new Error("No tmux client shows Home");
-		return this.#switch(window, client);
+		return this.#switch(opening, client);
 	}
 
 	/** Copies the user's root table, so a view keeps their mouse and keys, and adds the way back. */
@@ -374,7 +384,7 @@ class View implements OpenWindow {
 	}
 
 	/** Makes the view and puts a client in it, as one command line. */
-	#commands(window: string, { flags, back, last }: Seat): string[] {
+	#commands({ window, pane }: Opening, { flags, back, last }: Seat): string[] {
 		const target = this.#target;
 		const set = (option: string, value: string) => ["set-option", "-t", target, option, value];
 		// The view follows the user's own window switching; when its window ends, the user comes back instead.
@@ -383,6 +393,7 @@ class View implements OpenWindow {
 		return commandLine(
 			// Before new-session, which makes a new group of that name when no session has the window.
 			["has-session", "-t", window],
+			...(pane ? [["select-pane", "-t", pane]] : []),
 			["new-session", ...flags, "-t", window, "-s", this.#name],
 			set("destroy-unattached", "keep-last"),
 			["select-window", "-t", `${target}${window}`],
@@ -398,10 +409,10 @@ class View implements OpenWindow {
 	}
 
 	/** Home has the terminal: tmux attaches in it, nested when Home runs in another server, until the user is back. */
-	async #attach(window: string): Promise<void> {
+	async #attach(opening: Opening): Promise<void> {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
-		const commands = this.#commands(window, {
+		const commands = this.#commands(opening, {
 			flags: [],
 			// Killing the view leaves its window drawn as it was; detaching would draw the neighbour first.
 			back: `if-shell -F ${quote("#{>:#{session_group_size},1}")} { kill-session -t ${quote(`=${this.#name}`)} } { detach-client -s ${quote(this.#target)} }`,
@@ -424,10 +435,10 @@ class View implements OpenWindow {
 	}
 
 	/** Home runs in this server: its client switches to the view, and a control client tells when it leaves. */
-	async #switch(window: string, client: string): Promise<void> {
+	async #switch(opening: Opening, client: string): Promise<void> {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
-		const commands = this.#commands(window, {
+		const commands = this.#commands(opening, {
 			flags: ["-f", "ignore-size,no-output"],
 			// tmux tells no client what commands of a hook do, so the control client is told by being let go.
 			back: `switch-client -c ${quote(client)} -l ; detach-client -s ${quote(this.#target)}`,
@@ -520,20 +531,22 @@ class TmuxWorkspace implements Workspace {
 	}
 
 	async picture(id: string): Promise<string[]> {
-		const { server, window } = splitId(id);
+		const { server, target } = splitId(id);
 		// -N keeps the colored spaces at the end of a row, such as of a full-width bar.
-		return rowsOf(await tmux(server, ["capture-pane", "-p", "-e", "-N", "-t", window]));
+		return rowsOf(await tmux(server, ["capture-pane", "-p", "-e", "-N", "-t", target]));
 	}
 
 	open(id: string, header: WindowHeader): OpenWindow {
-		const { server, window } = splitId(id);
-		return new View(server, window, header);
+		const { server, target } = splitId(id);
+		return new View(server, target, header);
 	}
 
 	async start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }> {
 		const server = this.#servers[0]!;
 		const argv = command?.length ? ["--", ...loginShell(command)] : [];
-		const options = ["-d", "-c", tmuxLiteral(cwd), "-P", "-F", "#{window_id} #{pane_pid}", ...argv].map(quote).join(" ");
+		const options = ["-d", "-c", tmuxLiteral(cwd), "-P", "-F", "#{window_id} #{pane_pid}", ...argv]
+			.map(quote)
+			.join(" ");
 		const scope = inService() ? $which("systemd-run") : null;
 		const exists = `#{S:#{?#{==:#{session_name},${START_SESSION}},1,}}`;
 		const started = await tmux(
@@ -558,13 +571,13 @@ class TmuxWorkspace implements Workspace {
 	}
 
 	async rename(id: string, name: string): Promise<void> {
-		const { server, window } = splitId(id);
-		await tmux(server, ["rename-window", "-t", window, "--", tmuxArgument(tmuxLiteral(name))]);
+		const { server, target } = splitId(id);
+		await tmux(server, ["rename-window", "-t", target, "--", tmuxArgument(tmuxLiteral(name))]);
 	}
 
 	async close(id: string): Promise<void> {
-		const { server, window } = splitId(id);
-		await tmux(server, ["kill-window", "-t", window]);
+		const { server, target } = splitId(id);
+		await tmux(server, ["kill-window", "-t", target]);
 	}
 }
 

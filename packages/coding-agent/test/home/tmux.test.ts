@@ -171,6 +171,15 @@ const tmuxId = (window: TerminalWindow) => window.id.slice(window.id.indexOf("@"
 /** Prints `text` without its words in a row, so that only its output on a screen shows them together. */
 const printing = (text: string) => ["sh", "-c", `printf '%s %s\\n' ${text.split(" ").join(" ")}; exec sleep 1000`];
 
+/** The id of a pane of `window` that is not its active one. */
+async function inactivePane(lab: Lab, window: TerminalWindow): Promise<string> {
+	const listed = await lab.tmux(["list-panes", "-t", tmuxId(window), "-F", "#{pane_active} #{pane_id}"]);
+	return `default${listed
+		.split("\n")
+		.find(line => line.startsWith("0 "))!
+		.slice(2)}`;
+}
+
 async function showing(lab: Lab, window: TerminalWindow, text: string, label = "default"): Promise<boolean> {
 	return (await lab.tmux(["capture-pane", "-p", "-t", tmuxId(window)], label)).includes(text);
 }
@@ -195,8 +204,13 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 				{ group: session, index: 0, name: undefined, command: "sleep" },
 				{ group: session, index: 1, name, command: "cat" },
 			]);
-			expect(windows[0]!.ttys).toHaveLength(2);
+			expect(windows[0]!.panes.map(pane => pane.id)).toEqual([
+				expect.stringMatching(/^default%\d+$/),
+				expect.stringMatching(/^default%\d+$/),
+			]);
+			expect(new Set(windows[0]!.panes.map(pane => pane.tty)).size).toBe(2);
 			expect(windows[0]!.id).toBe(split!.id);
+
 			expect(windows[1]!.activeAt).toBeGreaterThan(Date.now() - 60_000);
 
 			// Home in a window of the same server: the list leaves that window out.
@@ -211,6 +225,10 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			expect(Array.isArray(seen.value) && seen.value.map(window => window.id).sort()).toEqual(
 				windows.map(window => window.id).sort(),
 			);
+			// The server where phones started sessions before is listed while it runs.
+			await lab.tmux(["new-session", "-d", "-s", "0", "--", "sleep", "1002"], "omp-remote");
+			const old = (await lab.windows()).filter(window => window.id.startsWith("omp-remote@"));
+			expect(old.map(({ group, command }) => ({ group, command }))).toEqual([{ group: "0", command: "sleep" }]);
 		},
 		TEST_MS,
 	);
@@ -248,6 +266,11 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			expect(rows.join("\n")).not.toContain("\x1b]8");
 			expect(rows.join("\n")).toContain("link after");
 			expect(rows.join("\n")).not.toContain("not active");
+			// The id of a pane pictures that pane.
+			const inactive = await inactivePane(lab, window!);
+			expect(window!.panes.map(pane => pane.id)).toContain(inactive);
+			const { value: alone } = await lab.call("picture", [inactive]);
+			expect(Array.isArray(alone) && alone.join("\n")).toContain("not active");
 			expect((await lab.call("picture", ["default@99"])).error).toBeTruthy();
 		},
 		TEST_MS,
@@ -322,6 +345,29 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			);
 			expect(screen.sees("USER-STATUS")).toBe(true);
 			expect(await lab.sessions()).toEqual(["work"]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"opens a pane of a split window, made the active one",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
+			await lab.tmux(["split-window", "-t", "=work:", "--", "cat", "-"]);
+			const [window] = await lab.windows();
+			const pane = await inactivePane(lab, window!);
+			const target = pane.slice(pane.indexOf("%"));
+
+			await using pty = new Pty(80, 20);
+			const { events } = lab.open(pty, pane);
+			await until(() => pty.rows()[0]?.includes("← omoi"), "the view");
+			pty.type("to that pane\r");
+			const typed = async () => (await lab.tmux(["capture-pane", "-p", "-t", target])).includes("to that pane");
+			await until(typed, "the typing in that pane");
+			expect(await lab.tmux(["display-message", "-p", "-t", target, "#{pane_active}"])).toBe("1\n");
+			pty.type(BACK);
+			await until(() => events() === "closed\n", "coming back");
 		},
 		TEST_MS,
 	);
@@ -480,6 +526,24 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
+		"comes back on a click at the left end of its line, for a user who has the mouse on",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "--", "cat", "-"]);
+			await lab.tmux(["set-option", "-g", "mouse", "on"]);
+			const [window] = await lab.windows();
+			await using pty = new Pty(80, 20);
+			const { events } = lab.open(pty, window!.id);
+			await until(() => pty.rows()[0]?.includes("← omoi"), "the view");
+			// A press and a release of the left button on the arrow, as SGR mouse reports.
+			pty.type("\x1b[<0;2;1M\x1b[<0;2;1m");
+			await until(() => events() === "closed\n", "coming back");
+			await until(async () => (await lab.sessions()).join() === "work", "the view to go");
+		},
+		TEST_MS,
+	);
+
+	it(
 		"settles when the server ends",
 		async () => {
 			await using lab = new Lab();
@@ -536,6 +600,34 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			expect(windows.trim().split("\n")).toHaveLength(2);
 			expect(windows).toContain(`${id.slice(id.indexOf("@"))} ${cwd}`);
 			expect(await lab.sessions()).toEqual(["omoi"]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"starts a phone's session with `launch`, so that an omp started as omoi does not open Home there",
+		async () => {
+			await using lab = new Lab();
+			const launcher = lab.path("omoi");
+			const argv = lab.path("argv");
+			fs.writeFileSync(launcher, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argv}'\nexec sleep 1000\n`, { mode: 0o755 });
+			// A compiled omp started by the launcher `omoi` starts its sessions by that launcher.
+			const child = Bun.spawn([process.execPath, FIXTURE, "session", lab.path("."), "a-session"], {
+				env: { ...lab.env, PI_COMPILED: "1" },
+				argv0: launcher,
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const { value, error }: Called = JSON.parse((await new Response(child.stdout).text()).trim());
+			expect(error).toBeUndefined();
+			if (!isRecord(value)) throw new Error("startSession answered nothing");
+			expect(String(value.window)).toMatch(/^default@\d+$/);
+			expect(Number(value.pid)).toBeGreaterThan(0);
+			const started = await until(
+				() => (fs.existsSync(argv) ? fs.readFileSync(argv, "utf8").trim() : undefined),
+				"the launcher to run",
+			);
+			expect(started.split("\n")).toEqual(["launch", "--resume", "a-session"]);
 		},
 		TEST_MS,
 	);
