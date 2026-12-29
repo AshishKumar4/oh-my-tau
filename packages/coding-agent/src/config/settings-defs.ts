@@ -40,6 +40,7 @@ export const TAB_GROUPS: Record<SettingTab, readonly string[]> = {
 		"Notifications",
 		"Speech",
 		"Collab",
+		"Remote",
 		"Stream",
 		"Magic Keywords",
 		"Startup & Updates",

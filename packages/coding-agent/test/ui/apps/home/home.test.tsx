@@ -12,6 +12,7 @@ import type { HubSession } from "../../../../src/remote/hub";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { Home } from "../../../../src/ui/apps/home/home";
 import { HomeModel } from "../../../../src/ui/apps/home/model";
+import { parseHtmlForm } from "../../../../src/tools/html-form/parse";
 import "../../../../src/ui/styles/apps/screen/look";
 import { paintAppRows, paintStyledRows } from "../harness";
 
@@ -120,13 +121,16 @@ interface Noted {
 	order: string[];
 	/** Starting a session waits for it. */
 	startGate: Promise<void>;
+	/** Each window closed, with the panes it was to have then, as `<id> <pane>=<pid>,…`. */
+	closedWith: string[];
 	panes: Map<string, ReturnType<typeof fakePane>>;
 }
 
 /** Home over a hub and terminals that only note what is asked of them. */
 async function open(sessions: HubSession[], windows: TerminalWindow[], width = 120, reportsFrames = false) {
 	// The size of the screen last painted, as Home's terminal tells it.
-	const size = { columns: width, rows: 30 };
+	const columns = signal(width);
+	const rows = signal(30);
 	const asked: Record<string, unknown>[] = [];
 	const noted: Noted = {
 		entered: [],
@@ -137,6 +141,7 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 		order: [],
 		late: false,
 		startGate: Promise.resolve(),
+		closedWith: [],
 		panes: new Map(),
 	};
 	const closed: string[] = [];
@@ -177,14 +182,17 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 		},
 		start: async () => ({ id: "@9", pid: 9 }),
 		rename: async () => {},
-		close: async id => void closed.push(id),
+		close: async (id, panes) => {
+			closed.push(id);
+			noted.closedWith.push(`${id} ${panes?.map(pane => `${pane.id}=${pane.pid}`).join(",")}`);
+		},
 		tidy: async () => {},
 	};
 	const model: HomeModel = new HomeModel({
 		hub,
 		workspace,
 		cwd: "/work/here",
-		size: { columns: () => size.columns, rows: () => size.rows },
+		size: { columns, rows },
 		copy: () => {},
 		pass: text => void noted.passed.push(text),
 		quit: () => void (isOver = true),
@@ -209,6 +217,12 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 				await Bun.sleep(5);
 			}
 		},
+		/** Painted at a size, then a key. */
+		async pressAt(columns: number, rows: number, id: string) {
+			this.screen(columns, rows);
+			this.pressUnseen(id);
+			await Bun.sleep(5);
+		},
 		/** A key on its way while the screen still shows what was there before. */
 		pressUnseen: (id: string) => model.key({ id, text: id.length === 1 ? id : undefined, kind: "press" }),
 		click: (act: string) => model.click(act),
@@ -220,9 +234,13 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 		},
 		hold: (id: string) => model.key({ id, text: id, kind: "repeat" }),
 		rows: () => paintStyledRows(() => Home({ model, rows: () => 30 }), env, 120),
+		/** The terminal takes another size; nothing is painted at it yet. */
+		resize(width: number, height: number) {
+			columns.set(width);
+			rows.set(height);
+		},
 		screen(columns = width, rows = 30) {
-			size.columns = columns;
-			size.rows = rows;
+			this.resize(columns, rows);
 			return paintAppRows(() => Home({ model, rows: () => rows }), env, columns)
 				.map(stripEscapes)
 				.join("\n");
@@ -352,6 +370,146 @@ function served(home: Awaited<ReturnType<typeof open>>, columns: number, rows: n
 	);
 }
 
+test("x ends the window as the user saw it: a pane split off since makes tmux refuse", async () => {
+	const windows = [windowOf(1)];
+	const home = await open([], windows);
+	home.screen();
+	// Split in another client, the first pane still the active one; the list hears of it before a new frame.
+	windows[0] = windowOf(1, {
+		panes: [
+			{ id: "%1", tty: "/dev/pts/1", pid: 1, active: true },
+			{ id: "%7", tty: "/dev/pts/7", pid: 7, active: false },
+		],
+	});
+	await Bun.sleep(1_100);
+	home.pressUnseen("x");
+	home.screen();
+	await Bun.sleep(320);
+	await home.press("y");
+	expect(home.noted.closedWith).toEqual(["@1 %1=1"]);
+});
+
+test("y ends nothing while the question whether to is not all on the screen", async () => {
+	const home = await open([], [windowOf(1)]);
+	await home.pressAt(120, 6, "x");
+	home.screen(120, 6);
+	await Bun.sleep(320);
+	await home.pressAt(120, 6, "y");
+	expect(home.closed).toEqual([]);
+	// Where it all shows, it ends a while after.
+	home.screen(120, 30);
+	await Bun.sleep(320);
+	await home.pressAt(120, 30, "y");
+	expect(home.closed).toEqual(["@1"]);
+});
+
+test("the card shows what a question says around it and what each option means, or takes no digit", async () => {
+	const form = parseHtmlForm(
+		"<p>This drops the table orders in the database billing-prod.</p><p>Proceed?</p>" +
+			'<label><input type="radio" name="go" value="yes"> Yes</label><label><input type="radio" name="go" value="no"> No</label>',
+	);
+	const dialog = {
+		type: "extension_ui_request" as const,
+		id: "f1",
+		method: "form_fields" as const,
+		form: { sections: form.sections, cards: form.cards },
+	};
+	const home = await open([session(1, "db", "asking", { dialog })], [windowOf(1)]);
+	expect(home.screen()).toContain("This drops the table orders in the database billing-prod.");
+	await home.read();
+	await home.press("1");
+	expect(home.asked("answer")).toMatchObject([{ response: { data: { go: "yes" } } }]);
+	// Where what it says around it does not fit, Enter goes in, and digits answer nothing.
+	const detail = "Every order of the last ten years goes, and nothing of it can be brought back afterwards.";
+	const select = asks(2, "shop", "Delete?", ["Yes", "No"]);
+	const many = {
+		...select,
+		dialog: { ...select.dialog!, optionDetails: [{ description: detail }, { description: "" }] },
+	};
+	const narrow = await open([many], [windowOf(2)], 60);
+	expect(narrow.screen(60, 30)).toContain("afterwards.");
+	narrow.screen(60, 9);
+	await Bun.sleep(320);
+	expect(narrow.screen(60, 9)).toContain("Enter goes in");
+	narrow.pressUnseen("1");
+	await Bun.sleep(5);
+	expect(narrow.asked("answer")).toEqual([]);
+});
+
+test("a click on the pane goes in only while it shows the conversation the frame showed", async () => {
+	const home = await open([session(1, "docs", "idle", { tty: "/dev/pts/1" })], [windowOf(1)]);
+	home.screen();
+	// Another conversation in the same program and pane, not painted yet.
+	home.send({
+		t: "sessions",
+		changed: [{ ...session(1, "docs", "idle", { tty: "/dev/pts/1" }), sessionId: "id-next" }],
+	});
+	await Bun.sleep(5);
+	home.model.mouse(press(60));
+	home.model.mouse(release(60));
+	home.pressUnseen("x");
+	expect(home.entered).toEqual([]);
+	expect(home.typed).toEqual([]);
+});
+
+test("a click goes where the pane was in the frame the user saw, not where a frame held back moved it", async () => {
+	const home = await open([], [windowOf(1)], 120, true);
+	home.screen();
+	home.model.presented();
+	await home.press("enter");
+	home.model.presented();
+	// Wider than the room, the program asks for the mouse and its cursor goes far right: the next view follows it.
+	const terminal = home.panes.get("%1")!.terminal!;
+	terminal.resize(200, 30);
+	terminal.write("\x1b[?1000h\x1b[?1006h\x1b[1;150Hfar");
+	home.screen();
+	home.model.mouse(press(60));
+	home.model.mouse(release(60));
+	expect(home.mice[0]).toBe("%1 press 23,5");
+});
+
+test("from a resize until a frame of the new size went out, no digit answers", async () => {
+	const home = await open([asks(1, "shop", "Ship it?", ["Yes", "No"])], [windowOf(1)], 120, true);
+	home.screen();
+	home.model.presented();
+	await Bun.sleep(320);
+	home.resize(48, 30);
+	home.pressUnseen("1");
+	await Bun.sleep(5);
+	expect(home.asked("answer")).toEqual([]);
+});
+
+test("closing lets go of the window at once, beside a start on its way, and starts nothing after its choices", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	let letGo = () => {};
+	home.noted.startGate = new Promise(resolve => {
+		letGo = resolve;
+	});
+	home.screen();
+	await home.press("n", "s", "h", "o", "p", "enter");
+	const closing = home.model.close();
+	expect(home.closedPanes).toEqual(["%1"]);
+	letGo();
+	await closing;
+	// A choice confirmed as Home closes starts nothing.
+	const other = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	await other.press("n", "s", "h", "o", "p");
+	const choosing = other.model.choose();
+	await other.model.close();
+	await choosing;
+	expect(other.asked("start")).toEqual([]);
+});
+
+test("a window gone into before a picture of it came copies nothing to the clipboard", async () => {
+	const home = await open([], [windowOf(1), windowOf(2)]);
+	home.screen();
+	home.noted.late = true;
+	await home.press("down", "enter");
+	home.screen();
+	home.panes.get("%2")!.copies("unseen");
+	expect(home.passed).toEqual([]);
+});
+
 test("a pane split off beside the one shown keeps it shown, and Enter goes into it", async () => {
 	const windows = [windowOf(1)];
 	const home = await open([], windows);
@@ -466,14 +624,15 @@ test("the mouse waits behind what is typed before the pane told its prefix", asy
 	const home = await open([], [windowOf(1), windowOf(2)]);
 	home.noted.late = true;
 	await home.press("down", "enter");
+	// Its picture comes, with a program that asks for the mouse; its prefix not yet.
+	const pane = home.panes.get("%2")!;
+	pane.picture();
+	pane.terminal!.write("\x1b[?1000h\x1b[?1006h");
+	home.screen();
 	await home.press("a");
 	home.model.mouse(press(60));
 	home.model.mouse(release(60));
 	expect(home.order).toEqual([]);
-	// Its picture comes, with a program that asks for the mouse, and then its prefix.
-	const pane = home.panes.get("%2")!;
-	pane.picture();
-	pane.terminal!.write("\x1b[?1000h\x1b[?1006h");
 	pane.tells();
 	home.screen();
 	expect(home.order[0]).toBe("%2 a");
@@ -567,9 +726,9 @@ test("Home draws the question as a card over the window, and a digit answers onl
 	await home.press("2");
 	expect(home.asked("answer")).toMatchObject([{ response: { value: "New ones" } }]);
 	// Where it does not fit, it says how to answer, and digits answer nothing.
-	home.screen(50, 30);
+	home.screen(50, 6);
 	await Bun.sleep(320);
-	expect(home.screen(50, 30)).toContain("Enter go");
+	expect(home.screen(50, 6)).toContain("Enter go");
 	home.pressUnseen("1");
 	await Bun.sleep(5);
 	expect(home.asked("answer")).toHaveLength(1);

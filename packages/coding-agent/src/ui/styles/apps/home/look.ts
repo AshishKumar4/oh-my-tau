@@ -17,6 +17,7 @@ import {
 	type Layout,
 	type Act,
 	type Mode,
+	paneKey,
 	plain,
 	type Rect,
 	type Section,
@@ -288,29 +289,31 @@ interface Card {
 function questionCard(row: HomeRow, question: Question, palette: Palette, width: number, height: number): Card {
 	const bar = `${palette.fg(palette.attention)}▎ `;
 	const inner = width - 3;
-	const title = wrap(question.title, inner).map(
-		text => `${bar}\x1b[1m${palette.fg(palette.attention)}${text}\x1b[22m`,
-	);
-	const options = question.options.map((option, at) => {
-		const head = `${palette.fg(palette.accent)}${at + 1}  ${palette.fg(palette.ink)}\x1b[1m${option.label}\x1b[22m`;
-		const room = inner - visibleWidth(head);
-		const detail =
-			option.detail && room > 3 ? `  ${palette.fg(palette.quiet)}${truncate(option.detail, room - 2)}` : "";
-		return { head, fits: room >= 0, text: `${bar}${head}${detail}` };
+	const title = wrap(question.title, inner).map((text): Line => ({
+		text: `${bar}\x1b[1m${palette.fg(palette.attention)}${text}\x1b[22m`,
+	}));
+	// All that explains the question and each option, never cut: what the answer means can stand in any of it.
+	const context = question.context
+		.flatMap(text => wrap(text, inner))
+		.map((text): Line => ({ text: `${bar}${palette.fg(palette.quiet)}${text}` }));
+	const options = question.options.flatMap((option, at): Line[] => {
+		const number = `${at + 1}  `;
+		const indent = " ".repeat(number.length);
+		const label = wrap(option.label, inner - number.length).map((text, line): Line => ({
+			text: `${bar}${palette.fg(palette.accent)}${line === 0 ? number : indent}${palette.fg(palette.ink)}\x1b[1m${text}\x1b[22m`,
+			act: `answer:${at}`,
+		}));
+		const detail = option.detail
+			? wrap(option.detail, inner - number.length).map((text): Line => ({
+					text: `${bar}${indent}${palette.fg(palette.quiet)}${text}`,
+					act: `answer:${at}`,
+				}))
+			: [];
+		return [...label, ...detail];
 	});
-	const lines = [...title, ...options.map(option => option.text)];
-	const isWhole =
-		question.options.length > 0 && options.every(option => option.fits) && lines.length + 2 <= height && inner > 0;
-	if (isWhole)
-		return {
-			lines: [
-				blank,
-				...title.map(text => ({ text })),
-				...options.map(({ text }, at): Line => ({ text, act: `answer:${at}` })),
-				blank,
-			],
-			isWhole,
-		};
+	const lines = [...title, ...context, ...(context.length > 0 ? [{ text: bar }] : []), ...options];
+	const isWhole = question.options.length > 0 && inner > 0 && lines.length + 2 <= height;
+	if (isWhole) return { lines: [blank, ...lines, blank], isWhole };
 	const how = row.window ? "Enter goes in to answer it there." : "Too little room here to answer it.";
 	return {
 		lines: [
@@ -560,8 +563,29 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 	};
 	const cardShows = card?.isWhole === true && cardRect !== undefined && !isUnder(cardRect, keysCover);
 	const answers = new Set(cardShows && question ? question.options.map((_, at) => at) : []);
-	const shown = isView && shownColumns > 0 ? model.shown() : undefined;
-	model.paints({ row, answers, pane: shown, layout, covers: [...covers, ...keysCover], acts: shownActs });
+	// The pane as drawn: only where some of it shows, and only once a picture of it is there.
+	const shown = isView && shownColumns > 0 && window.hasPicture ? model.shown() : undefined;
+	// Whether to end a row is asked at the foot of the sidebar or over that of the window: all of it, or not at all.
+	const subject = model.mode() === "end" ? model.subject() : undefined;
+	const asked = subject
+		? footLines(model, cx.theme, palette, isWhole ? layout.side - 4 : layout.window.columns - 2)
+		: [];
+	const askedRect: Rect = { row: firstOver, col: layout.side, rows: over.length, columns: width - layout.side };
+	const asksWhole = isWhole
+		? height >= HEAD_ROWS + asked.length + 2
+		: over.length === asked.length && over.length <= height && !isUnder(askedRect, keysCover);
+	const asks = subject && asked.length > 0 && asksWhole ? subject.key : undefined;
+	const paneRow = shown && model.rows().find(each => paneKey(each) === shown.key);
+	model.paints({
+		row,
+		answers,
+		pane: shown,
+		paneRow,
+		layout,
+		covers: [...covers, ...keysCover],
+		acts: shownActs,
+		asks,
+	});
 	const mode = model.mode();
 	if (mode === "find" || mode === "rename") {
 		// At the foot of the sidebar, or over that of the window.

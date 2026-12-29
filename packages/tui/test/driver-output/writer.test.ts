@@ -6,6 +6,24 @@ import { duplicated, lines, Vt } from "./vt";
 const CURSOR_HIDE = "\x1b[?25l";
 const SYNC_BEGIN = "\x1b[?2026h";
 
+describe("presented", () => {
+	it("tells of a frame once it is on the screen, not of one a resize held back", async () => {
+		let presented = 0;
+		const vt = new Vt({ rows: 6, onPresented: () => presented++ });
+		vt.present({ viewport: [], fullscreen: ["one"], cursor: null });
+		expect(presented).toBe(1);
+		vt.present({ viewport: ["inline"], cursor: null });
+		expect(presented).toBe(2);
+		// A resize borrows the screen until it settles: the frames meanwhile are not the ones shown.
+		vt.resize(18, 6);
+		vt.present({ viewport: ["borrowed"], cursor: null });
+		expect(presented).toBe(2);
+		await vt.settle();
+		vt.present({ viewport: ["settled"], cursor: null });
+		expect(presented).toBe(3);
+	});
+});
+
 describe("history", () => {
 	it("writes each batch once, acknowledges its id, and anchors the viewport below it", () => {
 		const vt = new Vt({ rows: 6 });

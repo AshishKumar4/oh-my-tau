@@ -6,6 +6,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
 
 /** The Home installed before this one, as it may still run in another terminal of the same PC. */
@@ -275,6 +276,22 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 			await Bun.sleep(3_500);
 			const count = () => (fs.existsSync(attaches) ? fs.readFileSync(attaches, "utf8").split("\n").length - 1 : 0);
 			expect(count()).toBeLessThanOrEqual(1);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"draws its rows in Tern, which has no native Home yet, and takes keys there",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "tern", "-x", "120", "-y", "40", "--", "cat"]);
+			await using pty = new Pty(150, 35);
+			await using home = new Home(lab, pty, undefined, { TERM_PROGRAM: "tern" });
+			// Tern answers the hello of its protocol, as it does.
+			pty.type(encodeTspJson("r", { r: "hello", v: 1, term: "tern", kinds: ["col", "text"], hour12: true }));
+			await home.listing("tern");
+			pty.type("/");
+			await until(() => pty.sees("/ "), "the search, from a key");
 		},
 		TEST_MS,
 	);
