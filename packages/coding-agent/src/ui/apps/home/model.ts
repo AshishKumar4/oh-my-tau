@@ -520,7 +520,11 @@ export class HomeModel {
 			if (row?.session)
 				await this.#options.hub.ask("end", { pid: row.session.pid, sessionId: row.session.sessionId });
 			else if (row && this.latest(row)?.session) throw new Error("A session runs there now, so it stays open.");
-			else if (row?.window) await this.#options.workspace.close(row.window.id);
+			else if (row?.window)
+				await this.#options.workspace.close(
+					row.window.id,
+					row.window.panes.map(pane => pane.id),
+				);
 			if (row) this.say(row.session ? `${row.name} saves and ends.` : `Closed ${row.name}.`);
 			await this.#readWindows();
 		});
