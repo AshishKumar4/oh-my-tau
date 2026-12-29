@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
+import { bufferOwner, inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
 import {
 	ChangedError,
 	commandLine,
@@ -29,7 +29,7 @@ import {
 	tmuxLiteral,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, PassCopy, TerminalPane, TerminalWindow, Workspace } from "./workspace";
+import type { PassCopy, TerminalPane, TerminalWindow, Workspace } from "./workspace";
 
 /** Begins the name of each session Home and the phone start. */
 const START_SESSION = "omoi";
@@ -235,7 +235,7 @@ function running(pid: number): boolean {
 	}
 }
 
-class TmuxWorkspace implements Workspace {
+export class TmuxWorkspace implements Workspace {
 	readonly #servers: readonly Server[];
 
 	constructor(servers: readonly string[]) {
@@ -266,8 +266,13 @@ class TmuxWorkspace implements Workspace {
 		);
 	}
 
+	/** What `id` names on one of its servers; it names nothing elsewhere. */
+	target(id: string): Target {
+		return targetOf(id, this.#servers);
+	}
+
 	async picture(id: string): Promise<string[]> {
-		const target = targetOf(id);
+		const target = this.target(id);
 		const capture = `capture-pane -p -e -N -t ${tmuxTarget(target)}`;
 		const captured = await tmux(target.server, [
 			"if-shell",
@@ -281,8 +286,8 @@ class TmuxWorkspace implements Workspace {
 		return rowsOf(captured);
 	}
 
-	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy): OpenPane {
-		return new TmuxPane(pane, room, copy);
+	open(pane: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy): TmuxPane {
+		return new TmuxPane(this.target(pane.id), pane.pid, room, copy);
 	}
 
 	async tidy(): Promise<void> {
@@ -297,12 +302,25 @@ class TmuxWorkspace implements Workspace {
 		if (!$which("tmux")) return;
 		for (const server of this.#servers) {
 			if (!fs.existsSync(server.socket)) continue;
-			const listed = await tmux(server, [
+			const read = (args: readonly string[]) =>
+				tmux(server, args).catch(error => {
+					logger.debug("A tmux server did not answer as Home tidied up", {
+						server: server.name,
+						error: String(error),
+					});
+					return "";
+				});
+			// What a Home that ended loaded to pass on and could not, when it ended in between.
+			for (const buffer of (await read(["list-buffers", "-F", "#{buffer_name}"])).split("\n")) {
+				const owner = bufferOwner(buffer);
+				if (owner !== undefined && !running(owner)) await read(["delete-buffer", "-b", buffer]);
+			}
+			const listed = await read([
 				"list-windows",
 				"-a",
 				"-F",
 				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}`,
-			]).catch(() => "");
+			]);
 			for (const line of listed.split("\n")) {
 				const [serverPid = "", window = "", mark = "", sizer = ""] = line.split(FIELD);
 				const pid = Number((mark || sizer).split(/[ .]/)[0]);
@@ -353,14 +371,14 @@ class TmuxWorkspace implements Workspace {
 	}
 
 	async rename(id: string, name: string): Promise<void> {
-		const target = targetOf(id);
+		const target = this.target(id);
 		await onlyIfSame(target, `rename-window -t ${target.window} -- ${quote(tmuxLiteral(name))}`);
 	}
 
 	async close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[]): Promise<void> {
-		const target = targetOf(id);
+		const target = this.target(id);
 		const own = panes?.map(pane => {
-			const of = targetOf(pane.id);
+			const of = this.target(pane.id);
 			if (
 				of.server.socket !== target.server.socket ||
 				of.pid !== target.pid ||
@@ -378,7 +396,7 @@ class TmuxWorkspace implements Workspace {
  * The windows of the default tmux server, of the one this process runs in, and of the old server of the phone's
  * sessions; or of `servers`, by label as with `tmux -L` or by socket path. New windows go to the first.
  */
-export function tmuxWorkspace(options: { servers?: readonly string[] } = {}): Workspace {
+export function tmuxWorkspace(options: { servers?: readonly string[] } = {}): TmuxWorkspace {
 	return new TmuxWorkspace(options.servers ?? ["default", OLD_SERVER]);
 }
 

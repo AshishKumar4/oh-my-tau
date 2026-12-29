@@ -30,14 +30,11 @@ export async function runRemoteCommand(action: string, id: string | undefined): 
 	}
 }
 
+/** Serves until a stop signal or a hangup ends the process (`serveRemote`). */
 async function serve(): Promise<void> {
-	const stop = new AbortController();
-	for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stop.abort());
-	await serveRemote(stop.signal).catch(error => {
+	await serveRemote().catch(error => {
 		throw hasFsCode(error, "EADDRINUSE") ? new RemoteError("omp remote is already running.") : error;
 	});
-	// Reports still running must not hold the service open.
-	process.exit(0);
 }
 
 function notRunning(): RemoteError {

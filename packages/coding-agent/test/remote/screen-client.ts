@@ -4,7 +4,7 @@
  */
 import { type CellAttributes, defaultAttributes } from "@oh-my-pi/pi-utils/vterm";
 import type { Modes, Run, Step, Style } from "../../src/remote/screen";
-import type { Frame, Wire } from "./wire";
+import type { Frame, Frames } from "./wire";
 
 export interface Cell {
 	chars: string;
@@ -22,7 +22,7 @@ const BLANK: Cell = { chars: " ", width: 1, style: 0 };
 
 export class ScreenClient {
 	readonly v: string | number;
-	readonly #wire: Wire;
+	readonly #wire: Frames;
 	/** How long the client waits before it acknowledges a step, as a slow network would. */
 	readonly #ackMs: number;
 	readonly styles = new Map<number, Style>([[0, {}]]);
@@ -40,7 +40,7 @@ export class ScreenClient {
 	readonly steps: Frame[] = [];
 	#heard = Promise.withResolvers<void>();
 
-	constructor(wire: Wire, v: string | number, ackMs = 0) {
+	constructor(wire: Frames, v: string | number, ackMs = 0) {
 		this.#wire = wire;
 		this.v = v;
 		this.#ackMs = ackMs;

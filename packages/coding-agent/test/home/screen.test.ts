@@ -8,7 +8,8 @@ import * as path from "node:path";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
-import { columnsOf, tabsOf, TmuxPane, writeCapture } from "../../src/home/tmux-pane";
+import { tmuxWorkspace } from "../../src/home/tmux";
+import { columnsOf, tabsOf, type TmuxPane, writeCapture } from "../../src/home/tmux-pane";
 
 const COLUMNS = 100;
 const ROWS = 30;
@@ -69,7 +70,7 @@ class Lab implements AsyncDisposable {
 		]);
 		const [server, window, id, pid, tty = ""] = shown.trim().split(" ");
 		const listed = { id: `${this.socket}.${server}${window}${id}`, tty, pid: Number(pid), active: true };
-		const pane = new TmuxPane(listed, { columns: COLUMNS, rows: ROWS }, () => {});
+		const pane = tmuxWorkspace({ servers: [this.socket] }).open(listed, { columns: COLUMNS, rows: ROWS }, () => {});
 		pane.closed.catch(() => undefined);
 		await until(() => pane.terminal, "the first picture");
 		return { pane, id: id! };

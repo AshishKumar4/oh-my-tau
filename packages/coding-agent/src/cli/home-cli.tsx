@@ -2,7 +2,7 @@
 /** `omoi`: Home on this terminal, over a hub of its own. */
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import type { CursorShape } from "@oh-my-pi/pi-tui/driver/io";
-import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { HubLink } from "../home/hub-link";
 import { tmuxWorkspace } from "../home/tmux";
 import { Hub } from "../remote/hub";
@@ -49,12 +49,8 @@ export async function runHome(): Promise<void> {
 		});
 		return { send: text => client.receive(text), close: () => client.close() };
 	});
+	// What an earlier Home left on the windows goes back as the hub starts.
 	const workspace = tmuxWorkspace();
-	workspace
-		.tidy()
-		.catch(error =>
-			logger.warn("Could not give windows an earlier Home sized their own size back", { error: String(error) }),
-		);
 	let model: HomeModel | undefined;
 	// Also when the terminal goes away, as with a lost SSH connection, or the process is told to end.
 	const unregister = postmortem.register("home", () => model?.close());

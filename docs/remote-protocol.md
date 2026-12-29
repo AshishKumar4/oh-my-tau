@@ -92,7 +92,7 @@ The service does not attach to tmux to hear of changes: tmux would show an attac
 
 Keys and commands are as `tmux list-keys -T prefix` prints them. A key bound with `-r` repeats within `repeatTime` ms.
 
-`command` takes a command as `bindings` gives it, such as `split-window -h -c "#{pane_current_path}"`. The service puts the pane in as its target, since tmux takes none from where a command runs, and runs it in the same step that checks the pane is still the one listed, as typing does. `new-window` goes into the pane's tmux session. A command that needs tmux itself is refused with a sentence saying so: more than one command, one with commands inside it (`{ … }`), one that names a target of its own (such as `select-window -t :3`), or one tmux refuses with the pane as its target. Moving between windows, choosing, renaming, copy mode and zoom are the client's own.
+`command` is the same trust as typing: whoever may type into the pane can run `tmux` there anyway, so the service runs any one command on that pane, not only those of the key table. What it keeps strict is the form: one command, quoted as tmux reads it, on that pane alone. It takes a command as `bindings` gives it, such as `split-window -h -c "#{pane_current_path}"`. The service puts the pane in as its target, since tmux takes none from where a command runs, and runs it in the same step that checks the pane is still the one listed, as typing does. `new-window` goes into the pane's tmux session. A command that needs tmux itself is refused with a sentence saying so: more than one command, one with commands inside it (`{ … }`), one that names a target of its own (such as `select-window -t :3`), or one tmux refuses with the pane as its target. Moving between windows, choosing, renaming, copy mode and zoom are the client's own.
 
 ## Screens
 
@@ -110,9 +110,13 @@ A client shows a pane without a terminal emulator of its own. The service keeps 
 | `{v, close:true}` | Closes the view. It has no answer. What was typed before still reaches the pane, also when the view closes before its first step, once the pane shows as the one named |
 | `{id, op:"lines", v, from, to}` | History lines `[from, to)`, at most 500: `{rows, styles?}` |
 
-`pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by now ends the view with `changed`.
+`pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by now ends the view with `changed`. `columns` and `rows` are 1 to 10000 each, as tmux can size a window; a view asked or resized past that ends with a sentence saying so.
 
-With `sizes:false` the view only looks: nothing of the user's changes, and the pane keeps its size. With `sizes:true`, `columns` x `rows` is the size of the whole window, as Home gives it when the user goes in: the window takes it, and gets its own size and layout back once the last view that sized it closes. The latest view that asked has the window. This holds between services too, Home and `omp remote` on the same computer. A view that lost the window goes on as one that only looks and hears `sizes:false`; `{v, sizes:true}` takes it back.
+With `sizes:false` the view only looks: nothing of the user's changes, and the pane keeps its size. With `sizes:true`, `columns` x `rows` is the size of the whole window, as Home gives it when the user goes in: the window takes it, and gets its own size and layout back once the last view that sized it closes. The latest view that asked has the window. This holds between services too, Home and `omp remote` on the same computer. A view that lost the window goes on as one that only looks and hears `sizes:false`; `{v, sizes:true}` takes it back. A view that asked for the size hears in its first step whether it has it: a window of several panes keeps its own size, and such a view hears `sizes:false`, also each time it asks again.
+
+The window's size goes back however a view ends: closed, its connection gone, its client asleep (below), or its service stopped (`omp remote serve` and `omp remote stdio` give every window back before they exit, on a stop signal and on a hangup too).
+
+A view is a tmux client, attached to the pane's session as Home is. So tmux counts it in `#{session_attached}`: a session with `destroy-unattached on` ends when its last client leaves, and while someone views it, that is when the view closes.
 
 ### Steps
 
@@ -132,7 +136,11 @@ With `sizes:false` the view only looks: nothing of the user's changes, and the p
 | `sizes: true \| false` | This view has the window's size now, or lost it |
 | `end: reason` | `closed`, `changed`, or a sentence for the user. Nothing follows |
 
-The service sends the next step once fewer than two are on the way, with everything that changed meanwhile, and never more than 60 a second. Steps of a view come in order; acknowledge each one.
+Steps of a view come in order; acknowledge each one as it arrives. A step holds everything that changed since the one before, and they come never more than 60 a second, and only as fast as the network takes them. Two may always be on the way. More may follow while the oldest one on the way left less than a round trip ago, and a quarter more (at least 1/60 s): the round trip is the shortest the acks measured in the last 10 s. So on a long but fast network steps flow as they come, and on a slow one the acks come later and the steps wait: either way the screen shows the newest state about a round trip later, never a backlog. Answers of `lines` wait for the same: while the connection takes nothing more, they wait their turn.
+
+A client that acknowledges nothing for 15 s while steps are on the way is gone, as a phone whose app was put to sleep: by then TCP itself sent again four times. Its view ends with `stalled`, and its window gets its size back. A client that wakes hears the `end` and opens the view again.
+
+A client has at most 32 views open at once: each is a tmux client of its own (about 2 MB of its own memory) and holds the pane's screen and history in the service (about 3 MB for 100 columns and a full history). One more ends at once with a sentence saying so.
 
 ### Rows and styles
 
@@ -167,3 +175,5 @@ History lines have numbers. `lines` tells which exist, `[first, top)`, and `{op:
 | `{m:[action, button, y, x, mods]}` | The mouse on cell `x`, `y` of the pane. `action` is `press`, `release`, `move` or `drag`; `button` is `left`, `middle`, `right`, `wheel-up`, `wheel-down`, `wheel-left`, `wheel-right` or `none`; `mods` holds `S`, `M`, `C`. The program gets it only as it asked for the mouse |
 
 Input reaches only this pane, and only while it runs what the list showed. tmux encodes keys the way the program asked. Selecting and copying is the client's: it has the lines, and `wrapped` tells which belong together.
+
+What was typed and waits to reach the pane, such as a paste while the pane opens, may hold 16 MiB of characters (16777216); more ends the view with a sentence saying so.

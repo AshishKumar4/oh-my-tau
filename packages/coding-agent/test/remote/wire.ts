@@ -49,6 +49,29 @@ export class Home implements AsyncDisposable {
 		return stdout;
 	}
 
+	/** A program, a shell by default, in a window of 100 x 30 on this home's server, as a client names its pane. */
+	async shell(command: readonly string[] = ["sh", "-i"]) {
+		const shown = await this.tmux([
+			"new-session",
+			"-d",
+			"-x",
+			"100",
+			"-y",
+			"30",
+			"-P",
+			"-F",
+			"#{pid} #{window_id} #{pane_id} #{pane_pid}",
+			"--",
+			...command,
+		]);
+		const [server, window, pane, pid] = shown.trim().split(" ");
+		return { id: `default.${server}${window}${pane}`, pid: Number(pid), pane: pane!, window: window! };
+	}
+
+	async windowSize(window: string): Promise<string> {
+		return (await this.tmux(["display-message", "-p", "-t", window, "#{window_width}x#{window_height}"])).trim();
+	}
+
 	/** `omp remote stdio` in this home, as a shell command line. */
 	stdioCommand(): string {
 		const env = Object.entries(this.env).map(([key, value]) => `${key}=${value}`);
@@ -62,9 +85,11 @@ export class Home implements AsyncDisposable {
 	}
 }
 
-/** One connection to a hub over a child's stdin and stdout, and the bytes that went each way. */
-export class Wire implements AsyncDisposable {
-	readonly child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+/**
+ * What a client hears of a hub, however it is connected: answers go to who asked, steps of a view to who takes them,
+ * and the rest stands in line for {@link next}.
+ */
+export abstract class Frames {
 	readonly #frames: Frame[] = [];
 	/** Answers someone waits for, by request id: they never stand in the line of frames. */
 	readonly #answers = new Map<string, PromiseWithResolvers<Frame>>();
@@ -72,49 +97,37 @@ export class Wire implements AsyncDisposable {
 	readonly #takers: { take: (frame: Frame) => boolean; handle: (frame: Frame) => void }[] = [];
 	#wake = Promise.withResolvers<void>();
 	#ended = false;
-	bytesIn = 0;
-	bytesOut = 0;
 	/** Every frame each way, in order, when asked to keep them. */
 	readonly log: { from: "client" | "hub"; frame: Frame }[] = [];
 	readonly #keep: boolean;
 
-	constructor(command: readonly string[], env?: Record<string, string>, keep = false) {
+	constructor(keep = false) {
 		this.#keep = keep;
-		this.child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-		void this.#read();
 	}
 
-	async #read(): Promise<void> {
-		const decoder = new TextDecoder();
-		let rest = "";
-		for await (const chunk of this.child.stdout) {
-			this.bytesIn += chunk.length;
-			rest += decoder.decode(chunk, { stream: true });
-			const lines = rest.split("\n");
-			rest = lines.pop() ?? "";
-			for (const line of lines) {
-				if (!line) continue;
-				const frame: Frame = JSON.parse(line);
-				if (this.#keep) this.log.push({ from: "hub", frame });
-				const answer = frame.t === "result" ? this.#answers.get(String(frame.id)) : undefined;
-				const taker = this.#takers.find(({ take }) => take(frame));
-				if (answer) answer.resolve(frame);
-				else if (taker) taker.handle(frame);
-				else this.#frames.push(frame);
-			}
-			this.#wake.resolve();
-			this.#wake = Promise.withResolvers<void>();
-		}
+	abstract send(frame: Frame): void;
+
+	/** Why the hub ended, for a test that waited in vain. */
+	protected abstract why(): Promise<string>;
+
+	protected sent(frame: Frame): void {
+		if (this.#keep) this.log.push({ from: "client", frame });
+	}
+
+	protected heard(frame: Frame): void {
+		if (this.#keep) this.log.push({ from: "hub", frame });
+		const answer = frame.t === "result" ? this.#answers.get(String(frame.id)) : undefined;
+		const taker = this.#takers.find(({ take }) => take(frame));
+		if (answer) answer.resolve(frame);
+		else if (taker) taker.handle(frame);
+		else this.#frames.push(frame);
+		this.#wake.resolve();
+		this.#wake = Promise.withResolvers<void>();
+	}
+
+	protected ended(): void {
 		this.#ended = true;
 		this.#wake.resolve();
-	}
-
-	send(frame: Frame): void {
-		if (this.#keep) this.log.push({ from: "client", frame });
-		const text = `${JSON.stringify(frame)}\n`;
-		this.bytesOut += Buffer.byteLength(text);
-		this.child.stdin.write(text);
-		this.child.stdin.flush();
 	}
 
 	/** Frames that `take` takes go to `handle`, as they come. */
@@ -129,7 +142,7 @@ export class Wire implements AsyncDisposable {
 			const at = this.#frames.findIndex(match);
 			if (at >= 0) return this.#frames.splice(0, at + 1).at(-1)!;
 			this.#frames.length = 0;
-			if (this.#ended) throw new Error(`The hub ended: ${await new Response(this.child.stderr).text()}`);
+			if (this.#ended) throw new Error(`The hub ended: ${await this.why()}`);
 			const left = deadline - Date.now();
 			if (left <= 0) throw new Error("Gave up waiting for a frame");
 			await Promise.race([this.#wake.promise, Bun.sleep(left)]);
@@ -147,6 +160,44 @@ export class Wire implements AsyncDisposable {
 		} finally {
 			this.#answers.delete(id);
 		}
+	}
+}
+
+/** One connection to a hub over a child's stdin and stdout, and the bytes that went each way. */
+export class Wire extends Frames implements AsyncDisposable {
+	readonly child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+	bytesIn = 0;
+	bytesOut = 0;
+
+	constructor(command: readonly string[], env?: Record<string, string>, keep = false) {
+		super(keep);
+		this.child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		void this.#read();
+	}
+
+	async #read(): Promise<void> {
+		const decoder = new TextDecoder();
+		let rest = "";
+		for await (const chunk of this.child.stdout) {
+			this.bytesIn += chunk.length;
+			rest += decoder.decode(chunk, { stream: true });
+			const lines = rest.split("\n");
+			rest = lines.pop() ?? "";
+			for (const line of lines) if (line) this.heard(JSON.parse(line));
+		}
+		this.ended();
+	}
+
+	protected why(): Promise<string> {
+		return new Response(this.child.stderr).text();
+	}
+
+	send(frame: Frame): void {
+		this.sent(frame);
+		const text = `${JSON.stringify(frame)}\n`;
+		this.bytesOut += Buffer.byteLength(text);
+		this.child.stdin.write(text);
+		this.child.stdin.flush();
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {

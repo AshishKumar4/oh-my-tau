@@ -65,11 +65,15 @@ export interface Target {
 	pane?: string;
 }
 
-/** Ids are `default.4242@3` for a window and `default.4242@3%7` for a pane of it. */
-export function targetOf(id: string): Target {
+/**
+ * Ids are `default.4242@3` for a window and `default.4242@3%7` for a pane of it, of one of `servers`, those a
+ * workspace lists: an id that names another server, or a socket of its own, names nothing.
+ */
+export function targetOf(id: string, servers: readonly Server[]): Target {
 	const match = /^(.+)\.(\d+)(@\d+)(%\d+)?$/.exec(id);
-	if (!match) throw new Error(`${id} names no tmux window or pane`);
-	return { server: serverOf(match[1]!), pid: match[2]!, window: match[3]!, pane: match[4] };
+	const server = match ? servers.find(server => server.name === match[1]) : undefined;
+	if (!match || !server) throw new Error(`${id} names no tmux window or pane of this computer`);
+	return { server, pid: match[2]!, window: match[3]!, pane: match[4] };
 }
 
 /** `@3`, or `@3.%7`, which tmux finds no more once the pane has left the window. */

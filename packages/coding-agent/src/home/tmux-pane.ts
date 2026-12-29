@@ -21,11 +21,10 @@ import {
 	MISSING,
 	quote,
 	type Target,
-	targetOf,
 	tmux,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, PassCopy, TerminalPane } from "./workspace";
+import type { OpenPane, PassCopy } from "./workspace";
 
 /** Marks a window whose size a Home set, with the pid of that Home. */
 /**
@@ -507,6 +506,15 @@ export function inputFolder(): string {
 	return runtime ? path.join(runtime, "omp", "home") : path.join(path.dirname(getDaemonDir()), "home");
 }
 
+/** Names the tmux buffer that passes on input `name`, which begins with the pid of the process that loads it. */
+const BUFFER = "omoi-";
+
+/** The pid of the process that loaded the tmux buffer `name` to pass on input; none for a buffer of anyone else's. */
+export function bufferOwner(name: string): number | undefined {
+	const pid = name.startsWith(BUFFER) ? /^\d+(?=-)/.exec(name.slice(BUFFER.length))?.[0] : undefined;
+	return pid === undefined ? undefined : Number(pid);
+}
+
 /** The path of a file `name` in {@link inputFolder}, which is there afterwards. */
 function inputFile(name: string): string {
 	const runtime = Bun.env.XDG_RUNTIME_DIR;
@@ -554,7 +562,7 @@ async function deliver(
 			} finally {
 				fs.closeSync(opened);
 			}
-			const buffer = `omoi-${name}`;
+			const buffer = `${BUFFER}${name}`;
 			buffers.push(buffer);
 			loads.push(["load-buffer", "-b", buffer, file]);
 			// A paste in marks, if the program asked for them, and its line ends as carriage returns; else as it is.
@@ -740,7 +748,8 @@ export class TmuxPane implements OpenPane {
 	readonly closed: Promise<void>;
 	readonly #version = signal(0);
 	readonly #target: Target;
-	readonly #listed: Pick<TerminalPane, "id" | "pid">;
+	/** The process the pane ran when it was listed. */
+	readonly #pid: number;
 	readonly #copy: PassCopy;
 	readonly #leave = Promise.withResolvers<void>();
 	#room: { columns: number; rows: number };
@@ -776,14 +785,16 @@ export class TmuxPane implements OpenPane {
 	/** The prefix keys of its tmux, once read. */
 	#prefixes: readonly string[] | undefined;
 
-	constructor(listed: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy) {
-		this.#target = targetOf(listed.id);
-		this.#listed = listed;
+	/** Opens the pane of `target` while it runs `pid`, as its workspace listed it. */
+	constructor(target: Target, pid: number, room: { columns: number; rows: number }, copy: PassCopy) {
+		this.#target = target;
+		this.#pid = pid;
 		this.#room = room;
 		this.#copy = copy;
 		// Settled by whichever comes first: the user, the pane's end, a failure; awaited only while open.
 		this.#leave.promise.catch(() => undefined);
-		this.closed = this.#run();
+		// However it ends, also before it opened: a command that waits hears that it did not run.
+		this.closed = this.#run().finally(() => this.#drop());
 	}
 
 	/** Whether this pane holds the size of its window, as the latest to take the room. */
@@ -853,10 +864,20 @@ export class TmuxPane implements OpenPane {
 		return this.#prefixes !== undefined;
 	}
 
-	takeRoom(): void {
+	/** Settles once the window was taken, or could not be; before the pane shows, it is taken as it opens. */
+	takeRoom(): Promise<void> {
 		this.#inside = true;
+		if (!this.#taking || !this.#size) return Promise.resolve();
 		// A command that fails ended the client, which ends the pane.
-		if (this.#taking) void this.#size?.take(this.#room).catch(() => undefined);
+		return this.#size.take(this.#room).catch(() => undefined);
+	}
+
+	/** Characters typed and pasted that wait to go to the pane. */
+	get waiting(): number {
+		let waiting = 0;
+		for (const input of this.#queue)
+			if (input.kind === "text" || input.kind === "paste") waiting += input.text.length;
+		return waiting;
 	}
 
 	resize(columns: number, rows: number): void {
@@ -917,7 +938,7 @@ export class TmuxPane implements OpenPane {
 			known.pid !== target.pid ||
 			known.window_id !== target.window ||
 			known.pane_id !== target.pane ||
-			known.pane_pid !== String(this.#listed.pid)
+			known.pane_pid !== String(this.#pid)
 		)
 			throw new ChangedError();
 		if (known.pane_synchronized === "1")
