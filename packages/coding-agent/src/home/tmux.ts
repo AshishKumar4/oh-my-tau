@@ -39,6 +39,8 @@ interface Server {
 	/** How ids name it: the label of `tmux -L`, or the path of its socket. */
 	name: string;
 	socket: string;
+	/** How tmux reaches it: by label tmux makes the directory of the socket, which a server that never ran lacks. */
+	flags: readonly string[];
 }
 
 function socketDirectory(): string {
@@ -54,7 +56,8 @@ function socketDirectory(): string {
 
 /** The server of a label, as with `tmux -L`, or of a socket path. */
 function serverOf(name: string): Server {
-	return { name, socket: name.includes("/") ? name : path.join(socketDirectory(), name) };
+	if (name.includes("/")) return { name, socket: name, flags: ["-S", name] };
+	return { name, socket: path.join(socketDirectory(), name), flags: ["-L", name] };
 }
 
 /** The server this process runs in, if it runs in tmux. */
@@ -73,7 +76,7 @@ export function tmuxArgument(value: string): string {
 }
 
 /** `text` shown as it is where tmux expands formats: names, start directories and the status line. */
-function literal(text: string): string {
+export function tmuxLiteral(text: string): string {
 	return text.replaceAll("#", "##");
 }
 
@@ -93,7 +96,7 @@ async function tmux(server: Server, args: readonly string[], { stdin, wrap = [] 
 	const binary = $which("tmux");
 	if (!binary) throw new Error(MISSING);
 	// -u: names and pictures come through as UTF-8 whatever the locale of this process.
-	const child = Bun.spawn([...wrap, binary, "-u", "-S", server.socket, ...args], {
+	const child = Bun.spawn([...wrap, binary, "-u", ...server.flags, ...args], {
 		stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
 		stdout: "pipe",
 		stderr: "pipe",
@@ -128,6 +131,7 @@ interface Pane {
 	shell: string;
 	cwd: string;
 	tty: string;
+	id: string;
 }
 
 /** What {@link paneOf} reads, in its order. */
@@ -146,6 +150,7 @@ const PANE_FORMAT = [
 	"#{b:default-shell}",
 	"#{pane_current_path}",
 	"#{pane_tty}",
+	"#{pane_id}",
 ].join(FIELD);
 
 function paneOf(row: string): Pane {
@@ -164,6 +169,7 @@ function paneOf(row: string): Pane {
 		shell,
 		cwd,
 		tty,
+		id,
 	] = row.split(FIELD);
 	return {
 		session,
@@ -180,6 +186,7 @@ function paneOf(row: string): Pane {
 		shell,
 		cwd,
 		tty,
+		id,
 	};
 }
 
@@ -270,14 +277,16 @@ function loginShell(command: readonly string[]): string[] {
 
 /** The commands that draw the line above a view, as the user's own status line would be drawn. */
 function headerCommands(target: string, { title, detail, news, colors }: WindowHeader): string[][] {
-	const text = (value: string) => literal(value.replace(/[\x00-\x1f\x7f]+/g, " "));
+	const text = (value: string) => tmuxLiteral(value.replace(/[\x00-\x1f\x7f]+/g, " "));
 	const format = [
 		// Runs what the user's own status line runs, such as the saves of tmux-continuum, and shows none of it.
 		"#{?#{E:@omoi-status},,}",
 		`#[range=left]#[fg=${colors.accent},bold] ← omoi #[norange]`,
+		// The title and the detail give way first when the line is short.
+		`#[fg=${colors.soft},nobold]#[list=on align=left]#[list=left-marker]#[list=right-marker]…#[list=on]`,
 		`#[fg=${colors.ink},bold] ${text(title)}#[nobold]`,
 		detail ? `#[fg=${colors.soft}]  ${text(detail)}` : "",
-		"#[align=right]",
+		"#[nolist align=right]  ",
 		news ? `#[fg=${colors.accent}]${text(news)}  ` : "",
 		`#[fg=${colors.soft}]${BACK_KEY} `,
 	].join("");
@@ -398,7 +407,7 @@ class View implements OpenWindow {
 			back: `if-shell -F ${quote("#{>:#{session_group_size},1}")} { kill-session -t ${quote(`=${this.#name}`)} } { detach-client -s ${quote(this.#target)} }`,
 			last: [["set-option", "-t", this.#target, "detach-on-destroy", "on"]],
 		});
-		const child = Bun.spawn([binary, "-S", this.#server.socket, ...commands], {
+		const child = Bun.spawn([binary, ...this.#server.flags, ...commands], {
 			stdin: "inherit",
 			// tmux draws on the terminal of its stdin; what it says as it leaves stays off the screen.
 			stdout: "pipe",
@@ -420,14 +429,15 @@ class View implements OpenWindow {
 		if (!binary) throw new Error(MISSING);
 		const commands = this.#commands(window, {
 			flags: ["-f", "ignore-size,no-output"],
-			back: `switch-client -c ${quote(client)} -l`,
+			// tmux tells no client what commands of a hook do, so the control client is told by being let go.
+			back: `switch-client -c ${quote(client)} -l ; detach-client -s ${quote(this.#target)}`,
 			last: [
 				["set-option", "-t", this.#target, "@omoi-switch", "1"],
 				["set-option", "-t", this.#target, "detach-on-destroy", "off"],
 				["switch-client", "-c", client, "-t", this.#target],
 			],
 		});
-		const child = Bun.spawn([binary, "-u", "-S", this.#server.socket, "-C", ...commands], {
+		const child = Bun.spawn([binary, "-u", ...this.#server.flags, "-C", ...commands], {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -442,6 +452,23 @@ class View implements OpenWindow {
 	}
 }
 
+/** Whether a line from a control client says that `client` left `view`, or that the view ended. */
+function left(line: string, client: string, view: string): boolean {
+	const [kind, ...words] = line.split(" ");
+	switch (kind) {
+		case "%exit":
+			return true;
+		case "%client-detached":
+			return words[0] === client;
+		case "%client-session-changed":
+			return words[0] === client && words.slice(2).join(" ") !== view;
+		case "%session-changed":
+			// The view has ended, and tmux has put the control client in another session.
+			return words.slice(1).join(" ") !== view;
+	}
+	return false;
+}
+
 /** Reads a control client until `client` leaves `view`, or the view or the server ends. */
 async function untilLeft(stdout: ReadableStream<Uint8Array>, client: string, view: string): Promise<void> {
 	let block: string[] = [];
@@ -452,13 +479,10 @@ async function untilLeft(stdout: ReadableStream<Uint8Array>, client: string, vie
 		const lines = buffered.split("\n");
 		buffered = lines.pop()!;
 		for (const line of lines) {
-			const [kind, who, , ...session] = line.split(" ");
-			if (kind === "%begin") block = [];
-			else if (kind === "%error") throw new Error(block.join("\n") || "tmux could not open the window");
-			else if (kind === "%exit") return;
-			else if (kind === "%client-detached" && who === client) return;
-			else if (kind === "%client-session-changed" && who === client && session.join(" ") !== view) return;
-			else if (!kind?.startsWith("%")) block.push(line);
+			if (line.startsWith("%begin")) block = [];
+			else if (line.startsWith("%error")) throw new Error(block.join("\n") || "tmux could not open the window");
+			else if (!line.startsWith("%")) block.push(line);
+			else if (left(line, client, view)) return;
 		}
 	}
 }
@@ -486,7 +510,13 @@ class TmuxWorkspace implements Workspace {
 		});
 		const panes = listed.split(ROW).filter(Boolean).map(paneOf);
 		killLeftovers(server, panes);
-		return windowsOf(server, panes);
+		// Not the window Home runs in: opened, it would show Home inside Home.
+		const own = ownServer()?.socket === server.socket ? Bun.env.TMUX_PANE : undefined;
+		const homes = new Set(panes.filter(pane => pane.id === own).map(pane => pane.window));
+		return windowsOf(
+			server,
+			panes.filter(pane => !homes.has(pane.window)),
+		);
 	}
 
 	async picture(id: string): Promise<string[]> {
@@ -503,7 +533,7 @@ class TmuxWorkspace implements Workspace {
 	async start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }> {
 		const server = this.#servers[0]!;
 		const argv = command?.length ? ["--", ...loginShell(command)] : [];
-		const options = ["-d", "-c", literal(cwd), "-P", "-F", "#{window_id} #{pane_pid}", ...argv].map(quote).join(" ");
+		const options = ["-d", "-c", tmuxLiteral(cwd), "-P", "-F", "#{window_id} #{pane_pid}", ...argv].map(quote).join(" ");
 		const scope = inService() ? $which("systemd-run") : null;
 		const exists = `#{S:#{?#{==:#{session_name},${START_SESSION}},1,}}`;
 		const started = await tmux(
@@ -529,7 +559,7 @@ class TmuxWorkspace implements Workspace {
 
 	async rename(id: string, name: string): Promise<void> {
 		const { server, window } = splitId(id);
-		await tmux(server, ["rename-window", "-t", window, "--", tmuxArgument(literal(name))]);
+		await tmux(server, ["rename-window", "-t", window, "--", tmuxArgument(tmuxLiteral(name))]);
 	}
 
 	async close(id: string): Promise<void> {
