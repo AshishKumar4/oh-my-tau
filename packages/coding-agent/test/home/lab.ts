@@ -114,13 +114,22 @@ export class Lab implements AsyncDisposable {
 export class Pty implements AsyncDisposable {
 	readonly terminal: Bun.Terminal;
 	readonly #screen: VirtualTerminal;
+	/** What the clipboard got through OSC 52, in order. */
+	readonly copies: string[] = [];
+	/** How many bytes the terminal got. */
+	received = 0;
 
 	constructor(cols = 80, rows = 20, rate?: number) {
 		this.#screen = new VirtualTerminal({ cols, rows, scrollback: 0 });
+		this.#screen.onString((kind, body) => {
+			const [, data] = /^52;[^;]*;([A-Za-z0-9+/=]*)$/.exec(kind === "osc" ? body : "") ?? [];
+			if (data !== undefined) this.copies.push(Buffer.from(data, "base64").toString("utf8"));
+		}, Number.POSITIVE_INFINITY);
 		this.terminal = new Bun.Terminal({
 			cols,
 			rows,
 			data: (_terminal, data) => {
+				this.received += data.length;
 				this.#screen.write(data);
 				// Nothing more is read meanwhile: the PTY fills up, and the writer waits, as for a slow terminal.
 				if (rate) Bun.sleepSync((data.length / rate) * 1000);
@@ -135,6 +144,13 @@ export class Pty implements AsyncDisposable {
 
 	sees(text: string): boolean {
 		return this.rows().some(row => row.includes(text));
+	}
+
+	/** The columns of row `row` drawn on a background of their own, as a selection is. */
+	marked(row: number): number[] {
+		const line = this.#screen.buffer.active.getLine(row);
+		if (!line) return [];
+		return line.cells.flatMap((cell, col) => (cell.attrs.bgMode !== 0 ? [col] : []));
 	}
 
 	/** Where the cursor stands, and whether it shows. */

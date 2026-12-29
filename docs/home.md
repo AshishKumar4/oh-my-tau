@@ -46,6 +46,7 @@ Home shows one pane of tmux, below a line of its own. This line tells you when a
 - Every key goes to the program, also `Ctrl+C` and the prefix key of tmux. Only `Ctrl+\` is for Home. A click on `← omoi` comes back too.
 - If the pane is in copy mode, what you type takes it out first, as `q` would.
 - The mouse wheel scrolls through what the pane showed before. If the program uses the mouse, it gets the wheel and the clicks.
+- Drag to select and copy, as in a terminal: a double click takes a word, a triple click the line, and `Alt` with a drag takes a block. Dragging past the top or the bottom edge scrolls on. What you select goes to your clipboard when you let go, also over SSH. If the program uses drags itself, such as omp, a drag is its own; with `Alt` it is Home's. A program that copies by itself reaches your clipboard as it does in tmux, with `set-clipboard on` or `allow-passthrough on`.
 - When the program ends, Home comes back by itself.
 - Images do not show here. To see them, attach with tmux.
 

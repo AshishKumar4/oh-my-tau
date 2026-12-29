@@ -10,6 +10,13 @@ import { Hub } from "../remote/hub";
 import { type FullscreenShell, runStandalone } from "../ui/apps/fullscreen";
 import { Home } from "../ui/apps/home/home";
 import { HomeModel, type HomeRow } from "../ui/apps/home/model";
+import { PaneScreen } from "../ui/apps/home/pane-screen";
+import { copyToClipboard, isClipboardTerminalLocal } from "../utils/clipboard";
+
+/** Onto the clipboard of the user's terminal, also over SSH; and of this PC's desktop when that is the one they see. */
+function copy(text: string): void {
+	void copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true });
+}
 
 /** DECSCUSR as the driver names cursors: blinking or not is the terminal's own. */
 const CURSOR_SHAPES: readonly CursorShape[] = ["default", "block", "block", "underline", "underline", "bar", "bar"];
@@ -26,13 +33,14 @@ async function openWithin(
 	size: { columns: () => number; rows: () => number },
 ): Promise<void> {
 	if (!row.pane) return;
-	const pane = workspace.open(row.pane, { columns: size.columns(), rows: size.rows() - 1 });
-	model.opened.set({ pane, row });
+	const pane = workspace.open(row.pane, { columns: size.columns(), rows: size.rows() - 1 }, copy);
+	const screen = new PaneScreen(pane, model.selections);
+	model.opened.set({ screen, row });
 	const host = shell.host;
 	const stop = createRoot(dispose => {
 		effect(() => pane.resize(size.columns(), size.rows() - 1));
-		effect(() => host?.setMouse(pane.mouseTracking()));
-		effect(() => host?.driver.setCursorShape(CURSOR_SHAPES[pane.cursorStyle()] ?? "default"));
+		effect(() => host?.setMouse(screen.mouseTracking()));
+		effect(() => host?.driver.setCursorShape(CURSOR_SHAPES[screen.cursorStyle()] ?? "default"));
 		return dispose;
 	});
 	try {
@@ -69,6 +77,7 @@ export async function runHome(): Promise<void> {
 				workspace,
 				cwd: process.cwd(),
 				open: row => openWithin(shell, workspace, model, row, { columns, rows }),
+				copy,
 				quit: done.resolve,
 			});
 			model.run();

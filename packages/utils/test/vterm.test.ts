@@ -113,6 +113,16 @@ describe("vterm xterm-compatible golden streams", () => {
 		expect(resumed.buffer.active.getLine(0)!.translateToString(true)).toBe("1mX");
 	});
 
+	test("tells of OSC and DCS strings up to a length; a BEL ends an OSC, and is a byte of a DCS", async () => {
+		const terminal = new Terminal({ cols: 10, rows: 2, scrollback: 0 });
+		const strings: string[] = [];
+		terminal.onString((kind, body) => strings.push(`${kind}:${body}`), 20);
+		await write(terminal, "\x1b]52;c;eA==\x07\x1bPtmux;\x1b\x1b]0;t\x07\x1b\\");
+		await write(terminal, `\x1b]0;${"x".repeat(30)}\x1b\\ok`);
+		expect(strings).toEqual(["osc:52;c;eA==", "dcs:tmux;\x1b\x1b]0;t\x07"]);
+		expect(terminal.buffer.active.getLine(0)!.translateToString(true)).toBe("ok");
+	});
+
 	test("evicts scrollback at the configured line limit", async () => {
 		const terminal = new Terminal({ cols: 6, rows: 3, scrollback: 2 });
 		await write(terminal, "1\r\n2\r\n3\r\n4\r\n5\r\n6");

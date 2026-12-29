@@ -58,9 +58,17 @@ function showsBlank(cell: BufferCell): boolean {
 	);
 }
 
+/** Columns `[start, end)` of a row drawn in the rendition `sgr` in place of their own, as a selection is. */
+export interface RowMark {
+	readonly start: number;
+	readonly end: number;
+	readonly sgr: string;
+}
+
 /**
  * The cells `[start, end)` of a row as styled text, each change of style after a reset, the first too, and the cells
  * at the end that show nothing dropped. A wide character counts its two columns; one cut at either edge is a blank.
+ * Cells of `mark` take its rendition, and show even blank.
  */
 export function styledRow(
 	line: BufferLine,
@@ -68,6 +76,7 @@ export function styledRow(
 	start = 0,
 	end = line.length,
 	cell = new BufferCell(),
+	mark?: RowMark,
 ): string {
 	let rendered = "";
 	let pending = "";
@@ -81,13 +90,14 @@ export function styledRow(
 		// A wide character's right half, or one whose right half the end cuts off.
 		const cut = width === 0 || (width === 2 && column + 1 >= end);
 		const chars = cut ? " " : cell.getChars() || " ";
-		const next = renditionSgr(data.attrs, cell, options);
+		const marked = mark !== undefined && column >= mark.start && column < mark.end;
+		const next = marked ? mark.sgr : renditionSgr(data.attrs, cell, options);
 		if (next !== style) {
 			pending += `${RESET}${next}`;
 			style = next;
 		}
 		pending += chars;
-		if (chars !== " " || showsBlank(cell)) {
+		if (chars !== " " || marked || showsBlank(cell)) {
 			rendered += pending;
 			pending = "";
 		}

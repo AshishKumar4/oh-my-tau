@@ -12,7 +12,7 @@ import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatCompactAge } from "@oh-my-pi/pi-utils";
 import type { Question } from "../../../../home/question";
-import { BACK_KEY, type OpenPane } from "../../../../home/workspace";
+import { BACK_KEY } from "../../../../home/workspace";
 import {
 	BACK_COLUMNS,
 	type HomeModel,
@@ -22,6 +22,7 @@ import {
 	type Section,
 	SECTIONS,
 } from "../../../apps/home/model";
+import type { PaneScreen } from "../../../apps/home/pane-screen";
 import { keyLabel } from "../../../keys/hints";
 import { shortenPath } from "../../../../utils/render-utils";
 
@@ -341,12 +342,22 @@ function emptyLines(model: HomeModel, cx: PaintContext, width: number, height: n
 	return [...Array.from({ length: above }, () => blank), ...centered];
 }
 
-/** The line above an open pane: the way back, what the pane is, news from elsewhere, and the key that comes back. */
+/**
+ * The line above an open pane: the way back, what the pane is, a notice such as of a copy, news from elsewhere, and
+ * the key that comes back.
+ */
 function paneHeader(model: HomeModel, row: HomeRow, theme: Theme, width: number): string {
 	const back = theme.style("strong", theme.fg("accent", " ← omoi ".padEnd(BACK_COLUMNS)));
 	const named = `${theme.style("strong", row.name)}${row.topic ? `  ${theme.fg("muted", plain(row.topic))}` : ""}`;
+	const notice = model.notice();
 	const news = model.newsBeside(row);
-	const right = `${news ? `${theme.fg("accent", plain(news))}  ` : ""}${theme.fg("muted", keyLabel(theme, BACK_KEY))} `;
+	const right = [
+		notice && theme.fg(notice.isProblem ? "error" : "muted", notice.text),
+		news && theme.fg("accent", plain(news)),
+		`${theme.fg("muted", keyLabel(theme, BACK_KEY))} `,
+	]
+		.filter(Boolean)
+		.join("  ");
 	const line = padTo(spread(`${back}${named}`, right, width), width);
 	// A cut line ends its own styles, and the ground with them.
 	const [ground] = sgrPair(part => theme.bg("selectedBg", part));
@@ -357,13 +368,13 @@ function paneHeader(model: HomeModel, row: HomeRow, theme: Theme, width: number)
 function paneBlock(
 	node: UiNode,
 	model: HomeModel,
-	pane: OpenPane,
+	screen: PaneScreen,
 	row: HomeRow,
 	cx: PaintContext,
 	height: number,
 ): Block {
 	const { width, theme } = cx;
-	const view = pane.view(width, height - 1);
+	const view = screen.view(width, height - 1, theme);
 	const rows = [paneHeader(model, model.latest(row) ?? row, theme, width)];
 	for (let at = 0; at < height - 1; at++) rows.push(view.rows[at] ?? "");
 	const hits: Hit[] = [{ node, row: 0, col: 0, width, height }];
@@ -374,7 +385,7 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 	const { home: model, rows: screenRows } = (node.props() as { term: { home: HomeModel; rows: () => number } }).term;
 	const { theme, width } = cx;
 	const opened = model.opened();
-	if (opened) return paneBlock(node, model, opened.pane, opened.row, cx, Math.max(2, screenRows()));
+	if (opened) return paneBlock(node, model, opened.screen, opened.row, cx, Math.max(2, screenRows()));
 	const height = Math.max(8, screenRows());
 	const bodyHeight = height - 4;
 	const rows: string[] = [headLine(model, theme, width), ""];
