@@ -125,6 +125,11 @@ type Send = (text: string) => boolean;
 /** Sessions one phone may have open at a time. */
 const MAX_OPEN = 8;
 /**
+ * History answers that may wait for a client's transport to take more: a client that asks more meanwhile hears that
+ * it should wait. Each answer holds 500 lines at most.
+ */
+const LINES_WAITING = 64;
+/**
  * Views one client may have open at a time. Each is a tmux control client, about 2 MB of its own, and holds the
  * pane's screen and history here, about 3 MB at 100 columns with a full history: enough for every pane of a few
  * split windows at once.
@@ -154,6 +159,13 @@ export class HubClient {
 	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
 	get flowing(): boolean {
 		return this.#flowing;
+	}
+
+	/** Bytes of input that wait to reach the panes of all this client's views. */
+	get waiting(): number {
+		let waiting = 0;
+		for (const view of this.#views.values()) waiting += view.waiting;
+		return waiting;
 	}
 
 	#sendText(text: string): boolean {
@@ -229,7 +241,10 @@ export class HubClient {
 	async #command(request: Record<string, unknown>): Promise<void> {
 		const { id, command } = request;
 		const pane = paneNamed(request.pane);
-		const view = [...this.#views.values()].find(view => view.pane.id === pane?.id && view.pane.pid === pane.pid);
+		// A view that closes runs nothing more; another of the same pane may.
+		const view = [...this.#views.values()].find(
+			view => view.open && view.pane.id === pane?.id && view.pane.pid === pane.pid,
+		);
 		try {
 			if (!pane) throw new Error("Name the pane and its pid");
 			if (typeof command !== "string" || !command) throw new Error("Name the command");
@@ -252,7 +267,8 @@ export class HubClient {
 		// Read when the answer goes: what the client numbers so is what the view's steps told it.
 		const answer = () => this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
 		if (this.#flowing && this.#lines.length === 0) answer();
-		else this.#lines.push(answer);
+		else if (this.#lines.length < LINES_WAITING) this.#lines.push(answer);
+		else this.send({ t: "result", id, error: `At most ${LINES_WAITING} answers of lines wait at once` });
 	}
 
 	/** The phone wants no more of it. It hears nothing back: `closed` is for a session that ended by itself. */
@@ -619,16 +635,20 @@ export class Hub {
 	#sent = new Map<number, string>();
 
 	start(): void {
-		this.#join().catch(error => {
-			logger.warn("Remote hub could not join the session room", { error: String(error) });
-			this.#rejoinLater();
-		});
+		this.#joinRoom();
 		// What a Home or a service that ended without tidying up left on the user's windows goes back.
 		this.workspace
 			.tidy()
 			.catch(error =>
 				logger.warn("Could not give back what an earlier Home or service changed", { error: String(error) }),
 			);
+	}
+
+	#joinRoom(): void {
+		this.#join().catch(error => {
+			logger.warn("Remote hub could not join the session room", { error: String(error) });
+			this.#rejoinLater();
+		});
 	}
 
 	stop(): void {
@@ -700,10 +720,13 @@ export class Hub {
 		this.#clients.add(client);
 		this.#readTerminals();
 		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(json => JSON.parse(json)) });
-		this.#loadPc().then(
-			async ({ pc }) => client.send({ t: "sessions", theme: await pc.themeNames() }),
-			error => logger.warn("Could not read the theme for a phone", { error: String(error) }),
-		);
+		// A setting that cannot be read leaves the phone without its theme, and nothing else.
+		this.#loadPc()
+			.then(({ pc }) => pc.themeNames())
+			.then(
+				theme => client.send({ t: "sessions", theme }),
+				error => logger.warn("Could not read the theme for a phone", { error: String(error) }),
+			);
 		return client;
 	}
 
@@ -733,7 +756,7 @@ export class Hub {
 	}
 
 	#rejoinLater(): void {
-		if (!this.#lifetime.signal.aborted) setTimeout(() => this.start(), REJOIN_DELAY_MS).unref();
+		if (!this.#lifetime.signal.aborted) setTimeout(() => this.#joinRoom(), REJOIN_DELAY_MS).unref();
 	}
 
 	#onRoom(message: MeshDown): void {

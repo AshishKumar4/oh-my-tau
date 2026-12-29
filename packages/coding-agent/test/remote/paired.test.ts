@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { readLines } from "@oh-my-pi/pi-utils";
 import { pairProof } from "../../src/remote/identity";
-import { STALL_MS } from "../../src/remote/view";
+import { STALL_MS, WAITING_INPUT } from "../../src/remote/view";
 import { FIXTURE, until } from "../home/lab";
 import { Network, Phone, PhoneLink, Service } from "./phone";
 import { ScreenClient } from "./screen-client";
@@ -235,6 +235,130 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 			await homeView.exited;
 		}
 		await sizeIs(home, pane.window, "100x30", "the size Home gives back");
+	}, 60_000);
+
+	it("delivers what a phone typed before it changed networks before what it types after, and sizes for it then", async () => {
+		await using home = new Home();
+		const typed = home.path("typed");
+		const pane = await home.shell(["sh", "-c", `stty -echo; exec cat > ${typed}`]);
+		const service = new Service(home);
+		await using _service = service;
+		const phone = await Phone.create();
+		const device = await service.pair(phone);
+		const [wifi, cellular] = [new Network(service.port), new Network(service.port)];
+		try {
+			const link = await service.connect(phone, device, wifi.port);
+			const view = await sizing(link, "a", pane);
+			// What it pasted waits behind a command that takes a second, as a paste behind a slow pane does.
+			const paste = `${Array.from({ length: 2000 }, (_, at) => `line ${at}`).join("\n")}\n`;
+			const named = { id: pane.id, pid: pane.pid };
+			link.send({ id: "slow", op: "terminal", do: "command", pane: named, command: 'run-shell "sleep 1"' });
+			view.send([{ p: paste }]);
+			// All of it is with the service.
+			await link.ask("terminals");
+
+			// Another network, at once: the phone types on, in a room of another size.
+			wifi.sleep();
+			const back = await service.connect(phone, device, cellular.port);
+			const again = new ScreenClient(back, "b");
+			again.open(pane, 70, 25);
+			again.send([{ t: "AFTER" }, { k: "Enter" }]);
+			await until(() => fs.readFileSync(typed, "utf8").includes("AFTER"), "what it typed after", 15_000);
+			const lines = fs.readFileSync(typed, "utf8").trimEnd().split("\n");
+			expect(lines.length).toBe(2001);
+			expect(lines.at(-1)).toBe("AFTER");
+			expect(lines.at(-2)).toBe("line 1999");
+			await again.until(() => again.steps.some(step => step.sizes === true));
+			await sizeIs(home, pane.window, "70x25", "the new room's size");
+		} finally {
+			wifi.stop();
+			cellular.stop();
+		}
+	}, 60_000);
+
+	it("waits, as it stops, for a phone that was gone a moment before to give back all it held", async () => {
+		await using home = new Home();
+		const typed = home.path("typed");
+		const pane = await home.shell(["sh", "-c", `stty -echo; exec cat > ${typed}`]);
+		const service = new Service(home);
+		await using _service = service;
+		const phone = await Phone.create();
+		const device = await service.pair(phone);
+		const network = new Network(service.port);
+		try {
+			const link = await service.connect(phone, device, network.port);
+			const view = await sizing(link, "a", pane);
+			const named = { id: pane.id, pid: pane.pid };
+			link.send({ id: "slow", op: "terminal", do: "command", pane: named, command: 'run-shell "sleep 1"' });
+			view.send([{ t: "held" }, { k: "Enter" }]);
+			await link.ask("terminals");
+			network.cut();
+			await Bun.sleep(100);
+			expect(await service.stop()).toBe(0);
+			expect(fs.readFileSync(typed, "utf8")).toBe("held\n");
+			expect(await home.windowSize(pane.window)).toBe("100x30");
+			expect((await home.tmux(["show-options", "-wqv", "-t", pane.window, "@omoi-home"])).trim()).toBe("");
+		} finally {
+			network.stop();
+		}
+	}, 60_000);
+
+	it("carries a paste as large as the docs promise to its pane", async () => {
+		await using home = new Home();
+		const typed = home.path("typed");
+		const pane = await home.shell(["sh", "-c", `stty -echo; exec cat > ${typed}`]);
+		const service = new Service(home);
+		await using _service = service;
+		const phone = await Phone.create();
+		const device = await service.pair(phone);
+		const link = await service.connect(phone, device);
+		const view = new ScreenClient(link, "a");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		const line = `${"x".repeat(99)}\n`;
+		const paste = line.repeat(Math.floor(WAITING_INPUT / line.length));
+		view.send([{ p: paste }]);
+		await until(() => fs.statSync(typed).size === paste.length || undefined, "the whole paste", 30_000);
+		expect(fs.readFileSync(typed, "utf8")).toBe(paste);
+		expect(view.ended).toBeUndefined();
+	}, 60_000);
+
+	it("keeps the answers of lines that wait for a phone that reads nothing to a bound", async () => {
+		await using home = new Home();
+		// Lines that do not compress: the connection's own compression would take them all in.
+		const pane = await home.shell(["sh", "-c", "head -c 400000 /dev/urandom | base64 -w 90; exec cat"]);
+		const service = new Service(home);
+		await using _service = service;
+		const phone = await Phone.create();
+		const device = await service.pair(phone);
+		const link = await service.connect(phone, device);
+		const view = new ScreenClient(link, "a");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.lines[1] - view.lines[0] > 1000);
+		link.pause();
+		const answers = Array.from({ length: 600 }, () =>
+			link.ask("lines", { v: "a", from: view.lines[0], to: view.lines[0] + 500 }),
+		);
+		await Bun.sleep(1_000);
+		link.resume();
+		const errors = (await Promise.all(answers)).flatMap(answer => (answer.error ? [answer.error] : []));
+		expect(errors.length).toBeGreaterThan(0);
+		expect(new Set(errors)).toEqual(new Set(["At most 64 answers of lines wait at once"]));
+	}, 60_000);
+
+	it("ends the connection of a phone that took nothing for long rather than drop what it was told", async () => {
+		await using home = new Home();
+		const { service, phone, device } = await setUp(home);
+		await using _service = service;
+		const link = await service.connect(phone, device);
+		link.pause();
+		// More than Bun keeps for a connection (16 MB), after the connection's compression: settings, many times.
+		for (let at = 0; at < 1500; at++) link.send({ id: at, op: "settings" });
+		await Bun.sleep(20_000);
+		link.resume();
+		await link.closed.promise;
+		const back = await service.connect(phone, device);
+		expect((await back.ask("terminals")).data).toHaveLength(1);
 	}, 60_000);
 
 	it.each([

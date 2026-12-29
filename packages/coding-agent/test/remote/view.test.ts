@@ -5,6 +5,8 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { WAITING_INPUT } from "../../src/remote/view";
 import { until } from "../home/lab";
 import { ScreenClient } from "./screen-client";
 import { CLI, Home, Wire } from "./wire";
@@ -78,12 +80,16 @@ describe("a view of a pane over the wire", () => {
 		const buffers = async () => (await home.tmux(["list-buffers", "-F", "#{buffer_name}"])).trim().split("\n");
 		await home.tmux(["set-buffer", "-b", `omoi-${killed.child.pid}-0badcafe-0`, "half a paste"]);
 		await home.tmux(["set-buffer", "-b", `omoi-${process.pid}-0badcafe-0`, "on its way"]);
+		// One the user named so, that only looks like those.
+		await home.tmux(["set-buffer", "-b", `omoi-${killed.child.pid}-notes`, "the user's"]);
 
 		await using next = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
 		await next.next(frame => frame.t === "ready");
 		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
 		await until(async () => !(await buffers()).includes(`omoi-${killed.child.pid}-0badcafe-0`), "the buffer gone");
-		expect(await buffers()).toEqual([`omoi-${process.pid}-0badcafe-0`]);
+		expect((await buffers()).sort()).toEqual(
+			[`omoi-${killed.child.pid}-notes`, `omoi-${process.pid}-0badcafe-0`].sort(),
+		);
 	}, 60_000);
 
 	it("refuses a room tmux cannot give, and leaves the window to the view that has it", async () => {
@@ -94,11 +100,17 @@ describe("a view of a pane over the wire", () => {
 		a.open(pane, 80, 20);
 		await a.until(() => a.steps.some(step => step.sizes === true));
 
-		const room = "Give the room as columns and rows, each 1 to 10000";
-		const wide = new ScreenClient(wire, "wide");
-		wide.open(pane, 20_000, 10);
-		await wide.until(() => wide.ended !== undefined);
-		expect(wide.ended).toBe(room);
+		const room = "Give the room as 2 to 10000 columns and 1 to 10000 rows";
+		for (const [v, columns, rows] of [
+			["wide", 20_000, 10],
+			["narrow", 1, 10],
+			["flat", 10, 0],
+		] as const) {
+			const refused = new ScreenClient(wire, v);
+			refused.open(pane, columns, rows);
+			await refused.until(() => refused.ended !== undefined);
+			expect(refused.ended).toBe(room);
+		}
 		expect(a.steps.some(step => step.sizes === false)).toBe(false);
 		// A view that grows past it ends, and gives back what it changed.
 		const grows = new ScreenClient(wire, "grows");
@@ -158,9 +170,59 @@ describe("a view of a pane over the wire", () => {
 		expect(views.slice(0, 32).every(view => view.ended === undefined)).toBe(true);
 
 		const first = views[0]!;
-		first.send([{ p: "x".repeat(16 * 1024 * 1024 + 1) }]);
+		first.send([{ p: "x".repeat(WAITING_INPUT + 1) }]);
 		await first.until(() => first.ended !== undefined);
-		expect(first.ended).toBe(`More was typed than the pane takes at once: ${16 * 1024 * 1024} characters`);
+		expect(first.ended).toBe(`More was typed than waits at once: ${WAITING_INPUT} bytes`);
+	}, 60_000);
+
+	it("bounds what waits to be typed for all of a client's views together, in bytes", async () => {
+		await using home = new Home();
+		const [one, two] = [await home.shell(["sleep", "1000"]), await home.shell(["sleep", "1000"])];
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const [a, b] = [new ScreenClient(wire, "a"), new ScreenClient(wire, "b")];
+		// Taken as each opens, before either pane shows: it all waits. Three bytes a character.
+		a.open(one, 60, 20, false);
+		b.open(two, 60, 20, false);
+		a.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2) }]);
+		b.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2 + 1) }]);
+		await b.until(() => b.ended !== undefined);
+		expect(b.ended).toBe(`More was typed than waits at once: ${WAITING_INPUT} bytes`);
+		await a.until(() => a.rows > 0);
+		expect(a.ended).toBeUndefined();
+	}, 60_000);
+
+	it("gives a window back whose sizing tmux carried out but never answered", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		const bin = home.path("bin");
+		fs.mkdirSync(bin);
+		const fixture = path.join(import.meta.dir, "fixtures", "tmux-loses-reply.ts");
+		fs.writeFileSync(path.join(bin, "tmux"), `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, {
+			mode: 0o755,
+		});
+		const env = { ...home.env, PATH: `${bin}:${home.env.PATH}`, REAL_TMUX: Bun.which("tmux")! };
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], env);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 60, 20);
+		await view.until(() => view.ended !== undefined);
+		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
+		expect((await home.tmux(["show-options", "-wqv", "-t", pane.window, "@omoi-home"])).trim()).toBe("");
+	}, 60_000);
+
+	it("runs a command through a view of the pane that is open, beside one that closes", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const [closing, open] = [new ScreenClient(wire, "closing"), new ScreenClient(wire, "open")];
+		closing.open(pane, 100, 30, false);
+		open.open(pane, 100, 30, false);
+		await open.until(() => open.rows > 0);
+		await closing.until(() => closing.rows > 0);
+		wire.send({ v: "closing", close: true });
+		const named = { id: pane.id, pid: pane.pid };
+		const answer = await wire.ask("terminal", { do: "command", pane: named, command: "split-window" });
+		expect(answer.error).toBeUndefined();
+		expect((await home.tmux(["list-panes", "-t", pane.window])).trim().split("\n")).toHaveLength(2);
 	}, 60_000);
 
 	it("runs the commands of the user's keys on the pane, with its target put in", async () => {

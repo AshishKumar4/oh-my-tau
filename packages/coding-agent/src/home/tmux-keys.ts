@@ -2,7 +2,7 @@
  * The user's own tmux keys, as their server has them: the prefix and the second prefix, how long a key bound with `-r`
  * repeats, and what each key of the prefix table runs. Read anew whenever asked: the user may bind keys at any time.
  */
-import { commandLine, type Server, tmux } from "./tmux-server";
+import { ChangedError, commandLine, type Target, tmux } from "./tmux-server";
 
 /** What a key of the prefix table does: its command as `list-keys` prints it, and whether it repeats. */
 export interface Binding {
@@ -23,17 +23,21 @@ export interface Bindings {
 /** tmux's word for a prefix that is not set. */
 const NONE = "None";
 
-export async function readBindings(server: Server): Promise<Bindings> {
+/** The prefixes and the prefix table of the server `server` while it runs as `pid`; another since is no answer. */
+export async function readBindings({ server, pid }: Pick<Target, "server" | "pid">): Promise<Bindings> {
 	const listed = await tmux(
 		server,
 		commandLine(
+			["display-message", "-p", "#{pid}"],
 			["show-options", "-gv", "prefix"],
 			["show-options", "-gv", "prefix2"],
 			["show-options", "-gv", "repeat-time"],
 			["list-keys", "-T", "prefix"],
 		),
 	);
-	const [prefix = NONE, prefix2 = NONE, repeatTime = "", ...lines] = listed.split("\n");
+	const [running, prefix = NONE, prefix2 = NONE, repeatTime = "", ...lines] = listed.split("\n");
+	// The keys of a server that started again since are another's.
+	if (running !== pid) throw new ChangedError();
 	const keys = new Map<string, Binding>();
 	for (const line of lines) {
 		const bound = bindingOf(line);

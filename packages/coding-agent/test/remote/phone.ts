@@ -183,6 +183,15 @@ export class PhoneLink extends Frames {
 		this.#socket.close();
 	}
 
+	/** Reads nothing more for now, as a phone too busy to: the PC meets TCP's back pressure. */
+	pause(): void {
+		this.#socket.pause();
+	}
+
+	resume(): void {
+		this.#socket.resume();
+	}
+
 	protected async why(): Promise<string> {
 		return "the connection closed";
 	}

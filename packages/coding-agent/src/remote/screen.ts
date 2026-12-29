@@ -138,8 +138,8 @@ export class ScreenEncoder {
 		const { active, normal } = terminal.buffer;
 		const alternate = active === terminal.buffer.alternate;
 		const { cols: columns, rows } = terminal;
-		// Styles start anew as a new picture does: the rows the client has are sent again, and the history lines it
-		// has, of the old styles, are no longer the ones of their numbers.
+		// Styles start anew as a new picture does: the client's screen starts blank again, at its size, and gets every
+		// row that is not; the history lines it has, of the old styles, are no longer the ones of their numbers.
 		const forgets = this.#styles.length > STYLES_AT_MOST;
 		if (forgets) this.#forget();
 		const renewed = terminal !== this.#terminal || forgets;
@@ -227,14 +227,14 @@ export class ScreenEncoder {
 		return answer;
 	}
 
-	/** Forgets every style but the plain one, and that the client has any row: ids are given anew from 1. */
+	/** Forgets every style but the plain one, and the screen the client has, which `size` blanks: ids start from 1. */
 	#forget(): void {
 		this.#styles.length = 1;
 		this.#byKey.clear();
 		this.#byKey.set("{}", 0);
 		this.#ids = new WeakMap();
 		this.#fresh = [];
-		this.#shown = this.#shown.map(() => BLANK);
+		this.#size = undefined;
 	}
 
 	/** Styles that came since: before the rows that use them, in the same frame. */

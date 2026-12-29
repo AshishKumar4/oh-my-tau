@@ -16,6 +16,10 @@ Over SSH, the login shell finds `omp` through its `PATH`. Keys, agents, jump hos
 
 `omp remote stdio` ends at once when its stdin ends; a stop, a hangup or a lost stdout end it the same way. The windows its views sized get their size back first, and nothing is left behind.
 
+A client is gone only once all it held is settled: what it had typed has reached its panes, and the windows it sized have their size back. A phone has one connection on the paired transport, the one it opened last: a newer one, as after a change of networks, ends the older one and is let in at once, but what it asks waits until all the older one held is through. So what was typed through the old connection reaches a pane before anything typed through the new one, and a size the old one took is given back before the new one takes it. `omp remote serve` ends only after every client is settled, also one whose connection was gone before.
+
+A frame the paired transport cannot take any more, as of a phone that reads nothing for long while much is said, ends the connection: what followed would build on what the phone never got. The phone connects again and gets everything anew.
+
 ## The first frame
 
 ```json
@@ -110,7 +114,7 @@ A client shows a pane without a terminal emulator of its own. The service keeps 
 | `{v, close:true}` | Closes the view. It has no answer. What was typed before still reaches the pane, also when the view closes before its first step, once the pane shows as the one named |
 | `{id, op:"lines", v, from, to}` | History lines `[from, to)`, at most 500: `{rows, styles?}` |
 
-`pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by now ends the view with `changed`. `columns` and `rows` are 1 to 10000 each, as tmux can size a window; a view asked or resized past that ends with a sentence saying so.
+`pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by now ends the view with `changed`. `columns` are 2 to 10000 and `rows` 1 to 10000: tmux sizes a window up to 10000 a side, and the screen the service keeps of a pane has two columns at least. A view asked or resized past that ends with a sentence saying so.
 
 With `sizes:false` the view only looks: nothing of the user's changes, and the pane keeps its size. With `sizes:true`, `columns` x `rows` is the size of the whole window, as Home gives it when the user goes in: the window takes it, and gets its own size and layout back once the last view that sized it closes. The latest view that asked has the window. This holds between services too, Home and `omp remote` on the same computer. A view that lost the window goes on as one that only looks and hears `sizes:false`; `{v, sizes:true}` takes it back. A view that asked for the size hears in its first step whether it has it: a window of several panes keeps its own size, and such a view hears `sizes:false`, also each time it asks again.
 
@@ -136,9 +140,9 @@ A view is a tmux client, attached to the pane's session as Home is. So tmux coun
 | `sizes: true \| false` | This view has the window's size now, or lost it |
 | `end: reason` | `closed`, `changed`, or a sentence for the user. Nothing follows |
 
-Steps of a view come in order; acknowledge each one as it arrives. A step holds everything that changed since the one before, and they come never more than 60 a second, and only as fast as the network takes them. Two may always be on the way. More may follow while the oldest one on the way left less than a round trip ago, and a quarter more (at least 1/60 s): the round trip is the shortest the acks measured in the last 10 s. So on a long but fast network steps flow as they come, and on a slow one the acks come later and the steps wait: either way the screen shows the newest state about a round trip later, never a backlog. Answers of `lines` wait for the same: while the connection takes nothing more, they wait their turn.
+Steps of a view come in order; acknowledge each one as it arrives. A step holds everything that changed since the one before, and they come never more than 60 a second, and only as fast as the network takes them. Two may always be on the way. More may follow while the oldest one on the way left less than a round trip ago, and a quarter more (at least 1/60 s): the round trip is the shortest the acks measured in the last 10 s, none when none came in that time. So on a long but fast network steps flow as they come, and on a slow one the acks come later and the steps wait: either way the screen shows the newest state about a round trip later, never a backlog. Answers of `lines` wait for the same: while the connection takes nothing more, they wait their turn, 64 at most; one more is answered with a sentence saying so.
 
-A client that acknowledges nothing for 15 s while steps are on the way is gone, as a phone whose app was put to sleep: by then TCP itself sent again four times. Its view ends with `stalled`, and its window gets its size back. A client that wakes hears the `end` and opens the view again.
+A client that acknowledges nothing for 15 s while steps are on the way (counted from its last ack, or from the oldest step on the way when that left later) is gone, as a phone whose app was put to sleep: by then TCP itself sent again four times. Its view ends with `stalled`, and its window gets its size back. A client that wakes hears the `end` and opens the view again.
 
 A client has at most 32 views open at once: each is a tmux client of its own (about 2 MB of its own memory) and holds the pane's screen and history in the service (about 3 MB for 100 columns and a full history). One more ends at once with a sentence saying so.
 
@@ -180,4 +184,4 @@ The screen is tmux's in what tmux keeps too: clearing the whole screen moves it 
 
 Input reaches only this pane, and only while it runs what the list showed. tmux encodes keys the way the program asked. Selecting and copying is the client's: it has the lines, and `wrapped` tells which belong together.
 
-What was typed and waits to reach the pane, such as a paste while the pane opens, may hold 16 MiB of characters (16777216); more ends the view with a sentence saying so.
+What waits to reach the panes of one client's views, such as a paste while a pane opens, may hold 8 MiB (8388608 bytes): text counts as UTF-8, a key by its name, a click as 16 bytes, a command as written. More ends the view it was sent to with a sentence saying so. A paste of 8 MiB reaches its pane over every transport: the paired one carries frames of 16 MiB of JSON, and text this long fits in one even where each byte takes two in JSON, as line ends, tabs, quotes and backslashes do. Other control characters take six bytes each in JSON (`\u0001`): text of many of those reaches the paired transport's bound sooner.
