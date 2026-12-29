@@ -138,14 +138,18 @@ function listLines(model: HomeModel, cx: PaintContext, width: number, height: nu
 	return lines.slice(model.top, model.top + height);
 }
 
-function questionLines(question: Question, theme: Theme, width: number): Line[] {
+/** At most `height` lines: what can be answered counts more than what explains it. */
+function questionLines(question: Question, theme: Theme, width: number, height: number): Line[] {
 	const lines: Line[] = wrap(question.title, width - 1).map(text => ({
 		text: ` ${theme.style("strong", theme.fg("warning", text))}`,
 	}));
 	const context = question.context.flatMap(text => wrap(text, width - 1));
-	for (const text of context.slice(0, CONTEXT_LINES)) lines.push({ text: ` ${theme.fg("muted", text)}` });
-	if (context.length > CONTEXT_LINES) lines.push({ text: ` ${theme.fg("dim", theme.symbols.ellipsis)}` });
-	lines.push(blank);
+	const answers = Math.max(1, question.options.length);
+	const room = Math.max(0, Math.min(CONTEXT_LINES, height - lines.length - answers - 1));
+	const shown = context.length > room ? context.slice(0, Math.max(0, room - 1)) : context;
+	for (const text of shown) lines.push({ text: ` ${theme.fg("muted", text)}` });
+	if (shown.length < context.length && room > 0) lines.push({ text: ` ${theme.fg("dim", theme.symbols.ellipsis)}` });
+	if (height > lines.length + answers) lines.push(blank);
 	for (const [at, option] of question.options.entries()) {
 		const detail = option.detail ? `  ${theme.fg("muted", option.detail)}` : "";
 		lines.push({ act: `answer:${at}`, text: ` ${theme.fg("accent", String(at + 1))}  ${option.label}${detail}` });
@@ -185,7 +189,7 @@ function sideLines(row: HomeRow, model: HomeModel, cx: PaintContext, width: numb
 	];
 	if (row.session?.problem)
 		head.push(...wrap(row.session.problem, width - 1).map(text => ({ text: ` ${theme.fg("error", text)}` })), blank);
-	if (question) head.push(...questionLines(question, theme, width), blank);
+	if (question) head.push(...questionLines(question, theme, width, height - head.length), blank);
 	const room = Math.max(0, height - head.length);
 	const picture = [...model.picture()];
 	while (picture.length > 0 && !picture.at(-1)?.trim()) picture.pop();
@@ -349,7 +353,7 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 			rows.push(`${padTo(list[at]?.text ?? "", span)}${line}${truncate(lines[at]?.text ?? "", side)}`);
 	} else {
 		const question = model.question();
-		const asked = question ? questionLines(question, theme, width).slice(0, Math.floor(bodyHeight / 2)) : [];
+		const asked = question ? questionLines(question, theme, width, Math.floor(bodyHeight * 0.6)) : [];
 		const list = listLines(model, cx, width, bodyHeight - (asked.length > 0 ? asked.length + 1 : 0));
 		const lines = asked.length > 0 ? [...list, blank, ...asked] : list;
 		put(lines, 0, width);
