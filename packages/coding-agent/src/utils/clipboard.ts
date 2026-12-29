@@ -136,11 +136,12 @@ let macClipboardWrite = Promise.resolve();
  * @param text - UTF-8 text to place on the clipboard.
  * @param options - Fullscreen selection can target the client terminal alone (SSH),
  * and request its active driver’s multiplexer envelope. Other callers keep their ordinary route.
- * `html` and `richText` carry the document's styled and structured flavors.
+ * `html` and `richText` carry the document's styled and structured flavors. `selections` are the terminal's selections
+ * to write, as OSC 52 letters them; its clipboard by default.
  */
 export async function copyToClipboard(
 	text: string,
-	options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string; richText?: string },
+	options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string; richText?: string; selections?: string },
 ): Promise<void> {
 	const rich = options?.html !== undefined || options?.richText !== undefined;
 	if (!rich) copyThroughTerminal(text, options);
@@ -160,10 +161,10 @@ const OSC5522_CHUNK = 3072;
  */
 function copyThroughTerminal(
 	text: string,
-	options?: { passthrough?: boolean; html?: string; richText?: string },
+	options?: { passthrough?: boolean; html?: string; richText?: string; selections?: string },
 ): void {
 	if (!process.stdout.isTTY) return;
-	let osc = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
+	let osc = `\x1b]52;${options?.selections ?? "c"};${Buffer.from(text).toString("base64")}\x07`;
 	if (options?.html !== undefined || options?.richText !== undefined) {
 		osc += "\x1b]5522;type=write\x07";
 		for (const [mime, data] of [

@@ -80,6 +80,8 @@ export class PaneScreen {
 	#terminal: Terminal | undefined;
 	/** The lines the last view showed, a row each, the buffer line of its first, and how far it is moved right and down. */
 	#shown: BufferLine[] = [];
+	/** Those of the live screen as they were drawn: output may change them before the user's next move is read. */
+	#drawn = new Map<BufferLine, BufferLine>();
 	#first = 0;
 	#left = 0;
 	#top = 0;
@@ -139,11 +141,13 @@ export class PaneScreen {
 		const [mark] = sgrPair(text => theme.bg("selectedBg", theme.fgResolved("text", text)));
 		const shown: BufferLine[] = [];
 		const drawn: string[] = [];
+		this.#drawn.clear();
 		for (let row = 0; row < Math.min(rows, terminal.rows); row++) {
 			const index = this.#first + row;
 			const line = buffer.getLine(index);
 			if (!line) break;
 			shown.push(line);
+			if (index >= buffer.baseY) this.#drawn.set(line, line.snapshot());
 			const marked = range && markOf(range, index, line);
 			const text = styledRow(
 				line,
@@ -162,11 +166,14 @@ export class PaneScreen {
 	}
 
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
+		if (event.kind === "release") return;
+		this.#passHeld();
 		this.#typed();
 		this.pane.key(event);
 	}
 
 	paste(text: string): void {
+		this.#passHeld();
 		this.#typed();
 		this.pane.paste(text);
 	}
@@ -256,6 +263,11 @@ export class PaneScreen {
 		return line && { line, at: this.#first + at };
 	}
 
+	/** The span of `unit` at column `col` of the view, in `line` as the user sees it. */
+	#spanAt(line: BufferLine, col: number, unit: Unit): Span {
+		return { ...spanAt(this.#drawn.get(line) ?? line, col + this.#left, unit), line };
+	}
+
 	/** What is typed lets go of the selection, and brings the view back to the live screen. */
 	#typed(): void {
 		if (!this.#selection && this.#scroll === 0) return;
@@ -265,7 +277,16 @@ export class PaneScreen {
 		this.#changed();
 	}
 
+	/** A press held back goes to its program now, before what comes after it. */
+	#passHeld(): void {
+		const gesture = this.#gesture;
+		if (gesture?.kind !== "held" || !gesture.program) return;
+		this.#gesture = { kind: "program" };
+		this.pane.mouse(gesture.press, gesture.x, gesture.y);
+	}
+
 	#press(event: MouseEvent, row: number, col: number, x: number, y: number, terminal: Terminal): void {
+		this.#passHeld();
 		this.#stopEdge();
 		this.#gesture = undefined;
 		// A click lets go of the selection.
@@ -290,7 +311,7 @@ export class PaneScreen {
 		// Home's own clicks: one selects from a cell on, two a word, three a line.
 		const shown = this.#lineAt(row);
 		if (!shown) return;
-		const word = spanAt(shown.line, col + this.#left, "word");
+		const word = this.#spanAt(shown.line, col, "word");
 		const last = this.#click;
 		const now = performance.now();
 		const count = last && now - last.at <= MULTI_CLICK_MS && same(last.span, word) ? (last.count % 3) + 1 : 1;
@@ -329,7 +350,7 @@ export class PaneScreen {
 		const shown = this.#lineAt(row);
 		const buffer = this.#terminal?.buffer.active;
 		if (!shown || !buffer) return;
-		const anchor = spanAt(shown.line, col + this.#left, unit);
+		const anchor = this.#spanAt(shown.line, col, unit);
 		this.#selection = { buffer, anchor, focus: anchor, unit, block, at: { anchor: shown.at, focus: shown.at } };
 		this.#gesture = { kind: "select" };
 		this.#selections.take(this);
@@ -341,7 +362,7 @@ export class PaneScreen {
 		const selection = this.#selection;
 		const shown = this.#lineAt(row);
 		if (!selection || !shown) return;
-		selection.focus = spanAt(shown.line, col + this.#left, selection.unit);
+		selection.focus = this.#spanAt(shown.line, col, selection.unit);
 		selection.at.focus = shown.at;
 		this.#changed();
 		const up = row < 0;
@@ -361,7 +382,7 @@ export class PaneScreen {
 		this.#edge = undefined;
 	}
 
-	/** Copies what the selection covers, and keeps what output could change under it to tell when it does. */
+	/** Copies what the selection covers as the user saw it, and keeps what output could change to tell when it does. */
 	#copy(): void {
 		const selection = this.#selection;
 		const range = selection && this.#range(selection.buffer);
@@ -370,12 +391,16 @@ export class PaneScreen {
 			return;
 		}
 		const { buffer } = selection;
+		const seen = (index: number) => {
+			const line = buffer.getLine(index);
+			return line && (this.#drawn.get(line) ?? line);
+		};
 		selection.kept = new Map();
 		for (let index = Math.max(range.first, buffer.baseY); index <= range.last; index++) {
 			const line = buffer.getLine(index);
-			if (line) selection.kept.set(line, line.translateToString());
+			if (line) selection.kept.set(line, (seen(index) ?? line).translateToString());
 		}
-		const text = textOf(buffer, range);
+		const text = textOf(seen, range);
 		if (text) this.#selections.copy(text);
 	}
 

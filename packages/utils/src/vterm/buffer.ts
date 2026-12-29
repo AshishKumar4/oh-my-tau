@@ -187,6 +187,14 @@ export class BufferLine {
 		this.cells = Array.from({ length: columns }, () => blank);
 	}
 
+	/** The line as it is now, which later output leaves alone. */
+	snapshot(): BufferLine {
+		const line = new BufferLine(0);
+		line.cells = this.cells.slice();
+		line.isWrapped = this.isWrapped;
+		return line;
+	}
+
 	/** Number of grid columns in the line. */
 	get length(): number {
 		return this.cells.length;

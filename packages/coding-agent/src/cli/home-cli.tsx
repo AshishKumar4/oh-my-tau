@@ -18,6 +18,11 @@ function copy(text: string): void {
 	void copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true });
 }
 
+/** What a program in a pane copies: the user's terminal decides whether to take it, as when tmux passes it on. */
+function pass(text: string, selections: string): void {
+	void copyToClipboard(text, { terminalOnly: true, passthrough: true, selections });
+}
+
 /** DECSCUSR as the driver names cursors: blinking or not is the terminal's own. */
 const CURSOR_SHAPES: readonly CursorShape[] = ["default", "block", "block", "underline", "underline", "bar", "bar"];
 
@@ -33,7 +38,7 @@ async function openWithin(
 	size: { columns: () => number; rows: () => number },
 ): Promise<void> {
 	if (!row.pane) return;
-	const pane = workspace.open(row.pane, { columns: size.columns(), rows: size.rows() - 1 }, copy);
+	const pane = workspace.open(row.pane, { columns: size.columns(), rows: size.rows() - 1 }, pass);
 	const screen = new PaneScreen(pane, model.selections);
 	model.opened.set({ screen, row });
 	const host = shell.host;
