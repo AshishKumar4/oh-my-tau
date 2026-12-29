@@ -202,8 +202,11 @@ export class PaneView {
 		this.#next();
 	}
 
-	/** Runs a command bound to a key of the user's on the pane: false when the pane is not the one opened any more. */
-	run(command: string): Promise<boolean> {
+	/**
+	 * Runs a command bound to a key of the user's on the pane: where its session has the keys then, undefined when the
+	 * pane is not the one opened any more.
+	 */
+	run(command: string): ReturnType<TmuxPane["run"]> {
 		return this.#pane.run(command);
 	}
 

@@ -76,6 +76,11 @@ export function targetOf(id: string, servers: readonly Server[]): Target {
 	return { server, pid: match[2]!, window: match[3]!, pane: match[4] };
 }
 
+/** The id of a window, or of a pane of it: what {@link targetOf} reads back. */
+export function idOf({ server, pid, window, pane }: Target): string {
+	return `${server.name}.${pid}${window}${pane ?? ""}`;
+}
+
 /** `@3`, or `@3.%7`, which tmux finds no more once the pane has left the window. */
 export function tmuxTarget({ window, pane }: Target): string {
 	return pane ? `${window}.${pane}` : window;
