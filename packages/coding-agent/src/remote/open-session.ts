@@ -82,12 +82,14 @@ export class OpenSession {
 		});
 	}
 
-	/** A frame of the phone. */
-	receive(frame: unknown): void {
+	/** A frame of the phone, meant for `conversation` if it names one. */
+	receive(frame: unknown, conversation?: unknown): void {
 		if (!isRecord(frame)) return;
 		this.#later(async () => {
 			await this.#connected;
 			try {
+				if (conversation && conversation !== this.#peer()?.sessionId)
+					throw new Error("Its terminal shows another conversation now");
 				if (await this.#answer(frame)) return;
 				if (this.#socket) this.#socket.write(`${JSON.stringify(frame)}\n`);
 				else this.#respond(frame, undefined, READ_ONLY);

@@ -16,6 +16,8 @@
  *   phone  {op:"open", pid} | {op:"close", pid}      open and close a session; its conversation is read from its
  *                                                    transcript, the rest goes over its socket
  *   both   {s: pid, f: frame}                        its frames
+ *   phone  {s: pid, f: frame, c: sessionId}          only for this conversation, not for the one the terminal may show
+ *                                                    by the time it arrives
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
 import { createConnection, type Socket } from "node:net";
@@ -139,7 +141,7 @@ export class HubClient {
 		}
 		if (!isRecord(request)) return;
 		const pid = Number(request.pid);
-		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f);
+		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f, request.c);
 		else if (request.op === "open") this.#openSession(pid);
 		else if (request.op === "close") this.#closeSession(pid);
 		else void this.#hub.answer(request, this);
