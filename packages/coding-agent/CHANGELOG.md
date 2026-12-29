@@ -8,6 +8,7 @@
 
 ### Added
 
+- `omoi` without arguments opens Home: every session and tmux window of this PC in a sidebar, beside the window of the selected one. Go in and back with `Ctrl+\`, select and copy text, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))
 - `omoi` without arguments opens Home: every session and tmux window of this PC on one screen, with a live preview. Open one and come back with `Ctrl+\`, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))
 - Remote clients can show a terminal without an emulator of their own: the service keeps the screen, equal to tmux cell by cell, and sends only what changed, at most 60 times a second and never more than the network takes; typing, keys by tmux name, pastes, the mouse, history lines, the title, copies and the bell come along, and the window takes the size of the latest client that goes in ([docs](../../docs/remote-protocol.md#screens))
 - Remote clients can list the tmux windows of a computer and hear within a second what changed, also in tmux itself, without the service attaching to any session; they can start, rename and close windows and read the user's prefix and key table ([docs](../../docs/remote-protocol.md#terminals))

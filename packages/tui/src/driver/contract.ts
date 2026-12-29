@@ -117,6 +117,11 @@ export interface TerminalDriver {
 	stop(): Promise<void>;
 	/** Show a frame; returns the history id it wrote, if any (the acknowledgement). */
 	present(frame: FramePlan): number | undefined;
+	/**
+	 * Each frame that went to the terminal, as it goes: a driver that holds frames back while the terminal does not
+	 * take its output, or while a resize settles, tells which it wrote; one without this writes every frame it is given.
+	 */
+	onPresented?(listener: () => void): () => void;
 	/** Screen row mapped into the displayed viewport; null outside it or when its anchor is unknown. Omitted by screen-origin drivers. */
 	viewportRow?(screenRow: number): number | null;
 	/** Write raw bytes (protocol messages, images); bypasses frame diffing. */

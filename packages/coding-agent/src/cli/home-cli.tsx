@@ -55,8 +55,10 @@ export async function runHome(): Promise<void> {
 	// Also when the terminal goes away, as with a lost SSH connection, or the process is told to end.
 	const unregister = postmortem.register("home", () => model?.close());
 	try {
-		await runStandalone({ title: "Omoi", ownsScreen: true }, ({ shell, columns, rows }) => {
+		// Tern has no native Home yet: it draws Home's rows, as any terminal does.
+		await runStandalone({ title: "Omoi", ownsScreen: true, rowsOnly: true }, ({ shell, columns, rows }) => {
 			const done = Promise.withResolvers<void>();
+			const driver = shell.host?.driver;
 			const home = new HomeModel({
 				hub: link,
 				workspace,
@@ -65,16 +67,20 @@ export async function runHome(): Promise<void> {
 				copy,
 				pass,
 				quit: done.resolve,
+				reportsFrames: driver?.onPresented !== undefined,
 			});
 			model = home;
 			home.run();
 			const stop = followWindow(shell, home);
+			// What the user sees is what went to the terminal: a frame held back over a slow line was not seen.
+			const unpresented = driver?.onPresented?.(() => home.presented());
 			return {
 				view: () => <Home model={home} rows={rows} />,
 				done: done.promise,
 				mouse: "click",
 				dispose: () => {
 					stop();
+					unpresented?.();
 					home.dispose();
 				},
 			};

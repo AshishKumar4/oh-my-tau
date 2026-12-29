@@ -114,20 +114,50 @@ export interface Rect {
 	readonly columns: number;
 }
 
+/** A cell span of one row the user can click, and what a click there does. */
+export interface Act {
+	readonly row: number;
+	readonly col: number;
+	readonly columns: number;
+	/** As {@link HomeModel.click} takes it. */
+	readonly act: string;
+}
+
 /**
- * What is on the screen, as the painter last drew it. Mouse, keys, answers and what a program copies ask this alone:
- * the selected row may have moved on, and the window may not show it yet.
+ * What is on the screen, as the painter drew it in the last frame that went to the terminal. Mouse, digits and what a
+ * program copies ask this alone: the selected row may have moved on, the window may not show it yet, and a frame the
+ * terminal did not take was never seen.
  */
 export interface Painted {
 	/** The row the user sees selected. */
 	readonly row: HomeRow | undefined;
-	/** The options of its question the user can read now, by index. */
+	/** The options of its question that Home's card shows whole, by index: none unless all of them. */
 	readonly answers: ReadonlySet<number>;
-	/** The pane drawn in the window, at the place `layout` gives it; none while something else stands there. */
+	/** The pane drawn in the window, where some of it shows, at the place `layout` gives it. */
 	readonly pane: Shown | undefined;
+	/** The row of that pane as the frame listed it: the conversation a click there goes into. */
+	readonly paneRow: HomeRow | undefined;
 	readonly layout: Layout;
-	/** Where Home drew over the pane: the keys, or what it asks at the foot. */
+	/** Where Home drew over the pane: the keys, the question, what it asks at the foot. */
 	readonly covers: readonly Rect[];
+	/** What a click does where it is: only what shows, nothing under what covers it. */
+	readonly acts: readonly Act[];
+	/** The row whose end Home asks about, when all of the question shows. */
+	readonly asks: string | undefined;
+}
+
+/** Nothing on the screen yet, or since it changed its size: nothing to act on until a frame of it goes out. */
+function unpainted(layout: Layout): Painted {
+	return {
+		row: undefined,
+		answers: new Set(),
+		pane: undefined,
+		paneRow: undefined,
+		layout,
+		covers: [],
+		acts: [],
+		asks: undefined,
+	};
 }
 
 /** A window beside the sidebar: the row it is of, and its pane. */
@@ -150,6 +180,8 @@ export interface HomeOptions {
 	/** What a program in a shown window copies, as tmux passes it on. */
 	pass: PassCopy;
 	quit(): void;
+	/** Whether the terminal tells which frames went to it ({@link HomeModel.presented}); else each painted one did. */
+	reportsFrames: boolean;
 }
 
 /** What a notice says of a copy: how many lines, or characters of one. */
@@ -223,10 +255,11 @@ async function foldersAt(typed: string): Promise<string[]> {
 	return [...(isWhole ? [full] : []), ...below.map(entry => path.join(parent, entry.name)).sort()];
 }
 
-/** A key or a paste for the window's program. */
+/** A key, a paste or the mouse for the window's program. */
 interface WindowInput {
 	readonly key?: Pick<KeyEvent, "id" | "text" | "kind">;
 	readonly paste?: string;
+	readonly mouse?: { readonly event: MouseEvent; readonly row: number; readonly col: number };
 }
 
 function isInside(rect: Rect, { row, col }: { row: number; col: number }): boolean {
@@ -238,14 +271,13 @@ export function paneKey({ pane }: HomeRow): string | undefined {
 	return pane && `${pane.id} ${pane.pid}`;
 }
 
-/** The same conversation in the same panes. A terminal can open another one under the same pid. */
+/**
+ * The same conversation in the same pane, running the same program. A terminal can open another one under the same
+ * pid; another pane of the window coming or going changes neither.
+ */
 function isSame(a: HomeRow, b: HomeRow): boolean {
-	const key = (row: HomeRow) => [row.key, row.session?.sessionId, paneKey(row), ...panesOf(row)].join();
+	const key = (row: HomeRow) => [row.key, row.session?.sessionId, paneKey(row)].join();
 	return key(a) === key(b);
-}
-
-function panesOf({ window }: HomeRow): string[] {
-	return window?.panes.map(({ id }) => id) ?? [];
 }
 
 export class HomeModel {
@@ -287,14 +319,12 @@ export class HomeModel {
 	#choicesTurn = 0;
 	/** The selected row as the user sees it, its question and since when, and how many of the options are in sight. */
 	/** What the painter drew last, with the question it showed and since when. */
-	#onScreen: Painted & { question?: string; at: number } = {
-		row: undefined,
-		answers: new Set(),
-		pane: undefined,
-		layout: layoutOf(0, 0, "sidebar", false),
-		covers: [],
-		at: 0,
-	};
+	#onScreen: Painted & { question?: string; at: number } = { ...unpainted(layoutOf(0, 0, "sidebar", false)), at: 0 };
+	/** What the painter drew last, until a frame of it goes to the terminal. */
+	#composed: Painted | undefined;
+	/** Home is closing: nothing opens any more, and what is starting is waited for. */
+	#closing = false;
+	readonly #starting = new Set<Promise<void>>();
 	/** Window lists are asked for side by side; a late one must not undo a newer one. */
 	#windowsAsked = 0;
 	#windowsRead = 0;
@@ -390,12 +420,25 @@ export class HomeModel {
 		return session.since > (this.#visits().get(session.pid) ?? this.#begun);
 	}
 
-	/** The painter tells what it drew. */
+	/** The painter tells what it drew; it is on the screen once a frame of it goes to the terminal. */
 	paints(painted: Painted): void {
-		if (this.mode.peek() === "end") this.#askedAt = Math.min(this.#askedAt, Date.now());
+		this.#composed = painted;
+		if (!this.#options.reportsFrames) this.presented();
+	}
+
+	/** A frame went to the terminal: what the painter drew last is what the user sees. */
+	presented(): void {
+		const painted = this.#composed;
+		if (!painted) return;
+		// What the mouse points at in the pane is of this frame from now on.
+		painted.pane?.screen.commit();
+		// The time to read whether to end a row starts as all of that question first stands there.
+		if (painted.asks !== this.#onScreen.asks) this.#askedAt = painted.asks === undefined ? Infinity : Date.now();
 		const question = painted.row && this.questionOf(painted.row)?.id;
-		const { question: before, at } = this.#onScreen;
-		this.#onScreen = { ...painted, question, at: question === before ? at : Date.now() };
+		const { question: before, answers: answered, at } = this.#onScreen;
+		// The time to read starts as the whole question first stands there.
+		const isStill = question === before && answered.size > 0 && painted.answers.size > 0;
+		this.#onScreen = { ...painted, question, at: isStill ? at : Date.now() };
 	}
 
 	/** The pane the user sees in the window, if it is the one Home holds open. */
@@ -438,6 +481,16 @@ export class HomeModel {
 				const row = this.current();
 				untrack(() => this.#look(row));
 			});
+			// A screen of another size shows nothing the user has seen: nothing acts until a frame of it goes out.
+			effect(() => {
+				this.#options.size.columns();
+				this.#options.size.rows();
+				untrack(() => {
+					this.#composed = undefined;
+					this.#onScreen = { ...unpainted(this.layout()), at: 0 };
+					this.#askedAt = Infinity;
+				});
+			});
 			// It takes the place of the one shown once it shows: a picture of it is there.
 			effect(() => {
 				const pending = this.#pending();
@@ -466,11 +519,13 @@ export class HomeModel {
 		this.#stopEffects?.();
 	}
 
-	/** Closes the windows Home holds, which gives a window it sized its own size back. */
+	/** Closes the windows Home holds, which gives a window it sized its own size back; one still starting, too. */
 	async close(): Promise<void> {
-		const panes = [this.#shown.peek(), this.#pending.peek()].flatMap(held => (held ? [held.screen.pane] : []));
-		for (const pane of panes) pane.close();
-		await Promise.allSettled(panes.map(pane => pane.closed));
+		this.#closing = true;
+		const screens = [this.#shown.peek(), this.#pending.peek()].flatMap(held => (held ? [held.screen] : []));
+		for (const screen of screens) screen.close();
+		// A start on its way opens nothing any more; it is waited for, beside the panes giving their size back.
+		await Promise.allSettled([...this.#starting, ...screens.map(screen => screen.pane.closed)]);
 	}
 
 	/**
@@ -484,15 +539,15 @@ export class HomeModel {
 		if (pending ? key === pending.key : key === shown?.key) return;
 		if (shown && this.focus.peek() === "window") return;
 		// What opened for a row the user moved on from goes again.
-		pending?.screen.pane.close();
+		pending?.screen.close();
 		this.#pending.set(undefined);
 		if (key === shown?.key) return;
-		if (!row?.pane || !key || this.#failure.peek()?.key === key) return this.#replace(undefined);
+		if (!row?.pane || !key || this.#failure.peek()?.key === key || this.#closing) return this.#replace(undefined);
 		const { window } = this.layout();
 		const room = { columns: window.columns, rows: window.rows };
 		// What its program copies reaches the user's clipboard while the user sees it, and only then.
 		const pass: PassCopy = (text, selections) => {
-			if (this.#onScreen.pane === next && this.#shown.peek() === next) this.#options.pass(text, selections);
+			if (this.#paintedPane() === next) this.#options.pass(text, selections);
 		};
 		const pane = this.#options.workspace.open(row.pane, room, pass);
 		const next: Shown = { row, key, screen: new PaneScreen(pane, this.selections) };
@@ -514,7 +569,7 @@ export class HomeModel {
 		const before = this.#shown.peek();
 		if (before === next) return;
 		this.#shown.set(next);
-		before?.screen.pane.close();
+		before?.screen.close();
 		const visits = new Map(this.#visits.peek());
 		for (const seen of [before, next]) if (seen?.row.session) visits.set(seen.row.session.pid, Date.now());
 		this.#visits.set(visits);
@@ -592,6 +647,7 @@ export class HomeModel {
 
 	/** Goes into the window of `row`: what is typed goes to it, and a window of it alone takes Home's size. */
 	open(row = this.#seen()): void {
+		if (this.#closing) return;
 		if (!row?.window) {
 			// What follows was typed for what the user thought they opened.
 			this.#typedAt = performance.now();
@@ -652,7 +708,9 @@ export class HomeModel {
 
 	/** Open one of the modes the hints name. */
 	enter(mode: Mode): void {
-		const row = this.#seen();
+		const seen = this.#seen();
+		// What ends is the row as the user saw it, with the panes it had then: tmux checks them as it closes.
+		const row = mode === "end" && seen ? this.#onScreen.row : seen;
 		this.#subject = row;
 		if (mode === "rename") {
 			if (!row?.window) return this.say("Only a window has a name to change.", true);
@@ -725,11 +783,11 @@ export class HomeModel {
 		const mode = this.mode.peek();
 		const choices = await this.#choicesOfNow();
 		const choice = key === undefined ? choices?.[this.choice()] : choices?.find(other => other.key === key);
-		if (!choice) return;
+		if (!choice || this.#closing) return;
 		this.#show("list");
 		const live = this.#all().find(row => choice.sessionId && row.session?.sessionId === choice.sessionId);
 		if (live) return this.open(live);
-		await this.#do(async () => {
+		const starting = this.#do(async () => {
 			this.say(mode === "terminal" ? "Opening a terminal…" : "Starting a session…");
 			const window =
 				mode === "terminal"
@@ -746,6 +804,9 @@ export class HomeModel {
 			// Until its shell has started, tmux only sees itself in it.
 			if (row) this.open(mode === "terminal" ? { ...row, name: "shell", topic: shown(choice.cwd) } : row);
 		});
+		this.#starting.add(starting);
+		await starting;
+		this.#starting.delete(starting);
 	}
 
 	async #rename(): Promise<void> {
@@ -760,9 +821,9 @@ export class HomeModel {
 	}
 
 	async #end(): Promise<void> {
-		// Nothing ends by an answer to a question that nobody can have read.
-		if (Date.now() - this.#askedAt < NEW_QUESTION_MS) return;
 		const row = this.#subject;
+		// Nothing ends by an answer to a question that nobody can have read, all of it, a while.
+		if (!row || this.#onScreen.asks !== row.key || Date.now() - this.#askedAt < NEW_QUESTION_MS) return;
 		this.#show("list");
 		await this.#do(async () => {
 			if (row?.session)
@@ -857,11 +918,17 @@ export class HomeModel {
 	 * the prefix and anything else go on to the program. Until the pane tells its prefix, what is typed waits.
 	 */
 	#toWindow(input: WindowInput, screen: PaneScreen): void {
-		const { key } = input;
+		const { key, mouse } = input;
 		if (key?.id === BACK_KEY) {
 			this.#typedAt = -Infinity;
 			this.#waiting = [];
 			return this.#toSidebar();
+		}
+		// The mouse needs no prefix, but comes after what waits.
+		if (mouse) {
+			if (this.#waiting.length > 0) this.#waiting.push(input);
+			else screen.mouse(mouse.event, mouse.row, mouse.col);
+			return;
 		}
 		this.#typedAt = performance.now();
 		if (this.#waiting.length > 0 || !screen.pane.knowsPrefix()) {
@@ -923,26 +990,41 @@ export class HomeModel {
 			if (event.action === "release") this.#focusPress = false;
 			return true;
 		}
-		// Where the pane was drawn, as it was drawn: not what is selected since, nor what stands over it.
-		const { pane, layout, covers } = this.#onScreen;
+		// As the frame the user sees drew it: not what is selected since, nor what stands over what.
+		const { pane, layout, covers, acts } = this.#onScreen;
 		const { side, window } = layout;
+		const isHolding = pane?.screen.isHolding === true;
+		if (!isHolding && event.action === "press" && event.button === "left") {
+			const act = acts.find(
+				each => event.row === each.row && event.col >= each.col && event.col < each.col + each.columns,
+			);
+			if (act) {
+				this.click(act.act);
+				return true;
+			}
+		}
 		const inPane = event.col >= side && !covers.some(rect => isInside(rect, event));
-		if (pane && (inPane || pane.screen.isHolding)) {
+		if (pane && (inPane || isHolding)) {
 			const held = this.#paintedPane();
 			if (event.action === "press" && event.button === "left" && this.focus.peek() === "sidebar") {
 				this.#focusPress = true;
-				// Into the pane clicked, while Home holds it; else what is typed next was meant for it.
-				if (held) this.open(this.latest(held.row) ?? held.row);
+				// Into the pane clicked, while Home holds it and a row still has it; else what is typed next was meant
+				// for it, and goes nowhere.
+				// The conversation the frame showed there, if a row is still that one.
+				const painted = this.#onScreen.paneRow;
+				const row = held && painted ? this.rows().find(each => isSame(each, painted)) : undefined;
+				if (row) this.open(row);
 				else this.#typedAt = performance.now();
 				return true;
 			}
 			// A press on the empty column beside the window counts as one on its first.
 			const col = event.col >= side ? Math.max(0, event.col - window.left) : event.col - window.left;
-			held?.screen.mouse(event, event.row, col);
+			if (held) this.#toWindow({ mouse: { event, row: event.row, col } }, held.screen);
 			return true;
 		}
-		if (event.col >= side || (event.button !== "wheel-up" && event.button !== "wheel-down")) return false;
-		this.move(event.button === "wheel-up" ? -1 : 1);
+		if (event.col < side && (event.button === "wheel-up" || event.button === "wheel-down"))
+			this.move(event.button === "wheel-up" ? -1 : 1);
+		// All of the screen is Home's: nothing else takes its mouse.
 		return true;
 	}
 

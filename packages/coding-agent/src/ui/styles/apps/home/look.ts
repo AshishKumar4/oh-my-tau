@@ -7,7 +7,6 @@
 import * as os from "node:os";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
-import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { padTo, sliceCells, sliceColumns, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatCompactAge, mixHex } from "@oh-my-pi/pi-utils";
@@ -16,6 +15,7 @@ import {
 	type HomeModel,
 	type HomeRow,
 	type Layout,
+	type Act,
 	type Mode,
 	paneKey,
 	plain,
@@ -31,9 +31,6 @@ import { ownHue, type Palette, paletteOf } from "./palette";
 export const HOME_ROLE = "omp.app.home";
 
 const CHOOSER_WIDTH = 88;
-/** Lines of a question that stand above its options. */
-const CONTEXT_LINES = 6;
-const TITLE_LINES = 4;
 /** Rows above the list: a blank one, the name and the PC, a blank one, the button for a new session, a blank one. */
 const HEAD_ROWS = 5;
 /** Lines of a notice at the foot of the sidebar, at most. */
@@ -222,11 +219,23 @@ function footLines(model: HomeModel, theme: Theme, palette: Palette, width: numb
 	if (mode === "find") return [`${palette.fg(palette.accent)}/ ${palette.fg(palette.ink)}${model.input()}`];
 	if (mode === "rename")
 		return [`${quiet}Name ${palette.fg(palette.accent)}❯ ${palette.fg(palette.ink)}${model.input()}`];
-	if (mode === "end" && row)
+	if (mode === "end" && row) {
+		// All of it shows, or `y` does nothing: names can differ in their last letters only.
+		const panes = row.window?.panes.length ?? 1;
+		const what = row.session
+			? "It saves first, to resume."
+			: panes > 1
+				? `Its ${panes} panes end.`
+				: "What runs in it ends.";
+		const keys = `${palette.fg(palette.accent)}y ${quiet}yes ${palette.fg(palette.accent)}${keyLabel(theme, "escape")} ${quiet}no`;
+		const name = wrap(`${row.session ? "End" : "Close"} ${row.name}?`, width);
+		const told = wrap(what, width).map(text => `${quiet}${text}`);
+		const isBeside = told.length === 1 && visibleWidth(what) + 1 + visibleWidth(keys) <= width;
 		return [
-			`${palette.fg(palette.ink)}\x1b[1m${row.session ? "End" : "Close"} ${row.name}?\x1b[22m`,
-			`${quiet}${row.session ? "It saves first, to resume." : "What runs in it ends."} ${palette.fg(palette.accent)}y ${quiet}yes ${palette.fg(palette.accent)}${keyLabel(theme, "escape")} ${quiet}no`,
+			...name.map(text => `${palette.fg(palette.ink)}\x1b[1m${text}\x1b[22m`),
+			...(isBeside ? [`${told[0]} ${keys}`] : [...told, keys]),
 		];
+	}
 	if (!notice) return [];
 	const tone = palette.fg(notice.isProblem ? palette.bad : palette.quiet);
 	return wrap(notice.text, width)
@@ -242,7 +251,9 @@ function sidebar(model: HomeModel, cx: PaintContext, palette: Palette, layout: L
 	if (layout.slim) {
 		const head = [blank, { text: `${side}   ${palette.fg("#ff9564")}◉` }, blank];
 		const list = slimLines(model, palette, Math.max(0, height - head.length));
-		return [...head, ...list].map(line => ({ ...line, text: fill(line.text) }));
+		// Its ground goes all the way down.
+		const rest = Array.from({ length: Math.max(0, height - head.length - list.length) }, () => blank);
+		return [...head, ...list, ...rest].map(line => ({ ...line, text: fill(line.text) }));
 	}
 	const brand = BRAND.map(([text, color]) => `\x1b[1m${palette.fg(color)}${text}`).join("");
 	const named = spread(`${brand}\x1b[22m`, `${palette.fg(palette.faint)}${plain(os.hostname())}`, width - 4);
@@ -272,29 +283,68 @@ function sidebar(model: HomeModel, cx: PaintContext, palette: Palette, layout: L
 	return lines.slice(0, height).map(line => ({ ...line, text: fill(line.text) }));
 }
 
-/** At most `height` lines: what can be answered counts more than what explains it. */
-function questionLines(question: Question, palette: Palette, width: number, height: number): Line[] {
-	const title = wrap(question.title, width - 1).slice(0, Math.max(1, Math.min(TITLE_LINES, height - 1)));
-	const all = question.options.length;
-	const room = Math.max(1, height - title.length);
-	const options = all <= room ? all : room - 1;
-	const answers = question.options.slice(0, options).map((option, at): Line => {
-		const detail = option.detail ? `  ${palette.fg(palette.quiet)}${option.detail}` : "";
-		return {
+/** Whether two spans of cells share one. */
+function overlaps(a: Rect, b: Rect): boolean {
+	return a.row < b.row + b.rows && b.row < a.row + a.rows && a.col < b.col + b.columns && b.col < a.col + a.columns;
+}
+
+/** The narrowest card and question that can be read. */
+const READABLE_COLUMNS = 16;
+
+/** Home's card of a question: its lines, which option each line answers, and whether all of it shows. */
+interface Card {
+	readonly lines: readonly Line[];
+	readonly isWhole: boolean;
+}
+
+/**
+ * The question as a card `width` wide and at most `height` high: its title and every option with its number, each
+ * whole. What does not fit that way says how to answer instead, and answers nothing.
+ */
+function questionCard(row: HomeRow, question: Question, palette: Palette, width: number, height: number): Card {
+	const bar = `${palette.fg(palette.attention)}▎ `;
+	const inner = width - 3;
+	const title = wrap(question.title, inner).map((text): Line => ({
+		text: `${bar}\x1b[1m${palette.fg(palette.attention)}${text}\x1b[22m`,
+	}));
+	// All that explains the question and each option, never cut: what the answer means can stand in any of it.
+	const context = question.context
+		.flatMap(text => wrap(text, inner))
+		.map((text): Line => ({ text: `${bar}${palette.fg(palette.quiet)}${text}` }));
+	const options = question.options.flatMap((option, at): Line[] => {
+		const number = `${at + 1}  `;
+		const indent = " ".repeat(number.length);
+		const label = wrap(option.label, inner - number.length).map((text, line): Line => ({
+			text: `${bar}${palette.fg(palette.accent)}${line === 0 ? number : indent}${palette.fg(palette.ink)}\x1b[1m${text}\x1b[22m`,
 			act: `answer:${at}`,
-			text: ` ${palette.fg(palette.accent)}${at + 1}  ${palette.fg(palette.ink)}${option.label}${detail}`,
-		};
+		}));
+		const detail = option.detail
+			? wrap(option.detail, inner - number.length).map((text): Line => ({
+					text: `${bar}${indent}${palette.fg(palette.quiet)}${text}`,
+					act: `answer:${at}`,
+				}))
+			: [];
+		return [...label, ...detail];
 	});
-	if (options < all) answers.push({ text: ` ${palette.fg(palette.quiet)}and ${all - options} more` });
-	const context = question.context.flatMap(text => wrap(text, width - 1));
-	const left = Math.max(0, Math.min(CONTEXT_LINES, height - title.length - answers.length - 1));
-	const shown = context.length > left ? [...context.slice(0, Math.max(0, left - 1)), "…"] : context;
-	const lines: Line[] = [
-		...title.map(text => ({ text: ` \x1b[1m${palette.fg(palette.attention)}${text}\x1b[22m` })),
-		...shown.slice(0, left).map(text => ({ text: ` ${palette.fg(palette.quiet)}${text}` })),
-	];
-	if (height > lines.length + answers.length) lines.push(blank);
-	return [...lines, ...answers].slice(0, height);
+	const lines = [...title, ...context, ...(context.length > 0 ? [{ text: bar }] : []), ...options];
+	const isWhole =
+		question.options.length > 0 &&
+		question.options.every(option => option.label.trim() !== "") &&
+		inner >= READABLE_COLUMNS &&
+		lines.length + 2 <= height;
+	if (isWhole) return { lines: [blank, ...lines, blank], isWhole };
+	const how = row.window ? "Enter goes in to answer it there." : "Too little room here to answer it.";
+	return {
+		lines: [
+			blank,
+			{
+				text: `${bar}\x1b[1m${palette.fg(palette.attention)}${truncate(question.title, Math.max(1, inner))}\x1b[22m`,
+			},
+			{ text: `${bar}${palette.fg(palette.quiet)}${truncate(how, Math.max(1, inner))}` },
+			blank,
+		].slice(0, Math.max(0, height)),
+		isWhole,
+	};
 }
 
 function facts(row: HomeRow): string {
@@ -313,19 +363,17 @@ function facts(row: HomeRow): string {
 		.join(" · ");
 }
 
-/** A row whose window Home cannot show: what it is, what it asks, and why its screen is not here. */
-function rowLines(row: HomeRow, model: HomeModel, palette: Palette, width: number, height: number): Line[] {
+/** A row whose window Home cannot show: what it is, and why its screen is not here; its question is on the card. */
+function rowLines(row: HomeRow, model: HomeModel, palette: Palette): Line[] {
 	const head: Line[] = [
 		blank,
 		{ text: ` \x1b[1m${palette.fg(palette.ink)}${row.name}\x1b[22m  ${palette.fg(palette.quiet)}${row.topic}` },
 		{ text: ` ${palette.fg(palette.quiet)}${facts(row)}` },
 		blank,
 	];
-	const question = model.questionOf(row);
-	const asked = question ? questionLines(question, palette, width, Math.max(1, height - head.length - 2)) : [];
 	const why =
 		model.failure() ?? (row.window ? undefined : "It runs in a terminal outside tmux, so its screen is not here.");
-	return [...head, ...asked, ...(why ? [blank, { text: ` ${palette.fg(palette.faint)}${why}` }] : [])];
+	return [...head, ...(why ? [blank, { text: ` ${palette.fg(palette.faint)}${why}` }] : [])];
 }
 
 function chooserLines(model: HomeModel, cx: PaintContext, palette: Palette, width: number, height: number): Line[] {
@@ -429,36 +477,6 @@ function columnsOf(text: string, start: number, end: number): string {
 	return crosses ? ` ${sliceColumns(text, start + 1, end)}` : sliceColumns(text, start, end);
 }
 
-/** Whitespace as one space, for text that may break across rows. */
-const flat = (text: string) => text.replace(/\s+/g, " ").trim();
-
-/**
- * The options of `question` the user can read in the pane drawn in `view`: those whose whole label shows, not under
- * what Home draws over it, nor out of view where the sidebar covers it.
- */
-function readableOptions(question: Question, view: PaneView, layout: Layout, covers: readonly Rect[]): Set<number> {
-	if (!view.isLive) return new Set();
-	const { side, window } = layout;
-	const parts: string[] = [];
-	for (const [row, text] of view.rows.entries()) {
-		// The pane's columns the screen shows on this row: right of the sidebar, outside what covers them.
-		let spans = [[Math.max(0, side - window.left), window.columns]];
-		for (const rect of covers) {
-			if (row < rect.row || row >= rect.row + rect.rows) continue;
-			const [from, to] = [rect.col - window.left, rect.col + rect.columns - window.left];
-			spans = spans.flatMap(([a, b]) =>
-				[
-					[a, Math.min(b, from)],
-					[Math.max(a, to), b],
-				].filter(([x, y]) => x < y),
-			);
-		}
-		for (const [a, b] of spans) parts.push(stripEscapes(sliceColumns(text, a, b)));
-	}
-	const seen = flat(parts.join(" "));
-	return new Set(question.options.flatMap((option, at) => (seen.includes(flat(option.label)) ? [at] : [])));
-}
-
 /** What fills the window: what is to be chosen, the window beside the selected row, or why there is none. */
 function windowLines(model: HomeModel, cx: PaintContext, palette: Palette, layout: Layout): Line[] | PaneView {
 	const { columns, rows } = layout.window;
@@ -471,7 +489,7 @@ function windowLines(model: HomeModel, cx: PaintContext, palette: Palette, layou
 	if (shown) return shown.screen.view(columns, rows, cx.theme);
 	const row = model.current();
 	if (!row || model.isLoading()) return emptyLines(model, cx, palette, columns, rows);
-	return rowLines(row, model, palette, columns, rows);
+	return rowLines(row, model, palette);
 }
 
 defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
@@ -482,16 +500,29 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 	const height = Math.max(4, screenRows());
 	const palette = paletteOf(cx.theme);
 	const layout = model.layout();
+	// One hit, of all of the screen: what a click does, Home finds in what the user saw (Painted).
 	const hits: Hit[] = [{ node, row: 0, col: 0, width, height }];
 	const window = windowLines(model, cx, palette, layout);
 	const isView = !Array.isArray(window);
 	const drawn = isView ? window.rows : window.map(line => line.text);
 	const side = layout.side > 0 ? sidebar(model, cx, palette, layout, height) : [];
+	// The window's columns that show: past the sidebar, or what the covering sidebar leaves of it.
+	const shownFrom = layout.window.left > 0 ? layout.window.left : layout.side;
+	const shownColumns = Math.max(0, width - shownFrom);
 	// Without the whole sidebar, what it would ask or tell stands over the foot of the window.
 	const isWhole = layout.side > 0 && !layout.slim;
 	const over = isWhole ? [] : footLines(model, cx.theme, palette, layout.window.columns - 2);
 	const firstOver = height - over.length;
+	// The selected row's question, as Home's card over the foot of the window, while the sidebar has the focus.
+	const row = model.current();
+	const question = row && model.questionOf(row);
+	const card =
+		row && question && model.focus() === "sidebar" && model.mode() === "list" && shownColumns > 4
+			? questionCard(row, question, palette, shownColumns - 2, firstOver)
+			: undefined;
+	const cardTop = firstOver - (card?.lines.length ?? 0);
 	const rows: string[] = [];
+	const acts: Act[] = [];
 	for (let at = 0; at < height; at++) {
 		const drawnRow = drawn[at] ?? "";
 		const pane =
@@ -499,29 +530,37 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 				? onGround(` ${over[at - firstOver]}`, palette.bg(palette.raised), layout.window.columns)
 				: drawnRow;
 		// Beside the sidebar, past an empty column on the window's ground; under it, the part it leaves.
-		const beside =
+		let beside =
 			layout.window.left > 0
 				? `${" ".repeat(layout.window.left - layout.side)}${pane}`
 				: columnsOf(pane, layout.side, layout.window.columns);
+		const cardLine = card && at >= cardTop && at < firstOver ? card.lines[at - cardTop] : undefined;
+		if (cardLine) {
+			// Over the window, a column in from its edges.
+			const under = layout.window.left > 0 ? layout.window.left - layout.side : 0;
+			beside = `${padTo(sliceColumns(beside, 0, under + 1), under + 1)}${RESET}${onGround(cardLine.text, palette.bg(palette.raised), shownColumns - 2)}${RESET}`;
+			if (cardLine.act) acts.push({ row: at, col: shownFrom + 1, columns: shownColumns - 2, act: cardLine.act });
+		}
 		const left = side[at]?.text ?? "";
-		rows.push(left ? `${left}${RESET}${beside}${beside ? RESET : ""}` : `${pane}${pane ? RESET : ""}`);
+		rows.push(layout.side > 0 ? `${left}${RESET}${beside}${beside ? RESET : ""}` : `${pane}${pane ? RESET : ""}`);
 		const act = side[at]?.act;
-		if (act) hits.push({ node, act, row: at, col: 0, width: layout.side, height: 1 });
-		const chosen = !isView ? window[at]?.act : undefined;
-		if (chosen && at < height)
-			hits.push({ node, act: chosen, row: at, col: layout.window.left, width: layout.window.columns, height: 1 });
+		if (act) acts.push({ row: at, col: 0, columns: layout.side, act });
+		const chosen = !isView && !cardLine ? window[at]?.act : undefined;
+		if (chosen && shownColumns > 0) acts.push({ row: at, col: shownFrom, columns: shownColumns, act: chosen });
 	}
-	// What Home draws over the window: what it asks or tells at the foot, and the keys over the middle.
+	// What Home draws over the window: what it asks or tells at the foot, the question, and the keys over the middle.
 	const covers: Rect[] = [];
 	if (over.length > 0)
 		covers.push({ row: firstOver, col: layout.side, rows: over.length, columns: width - layout.side });
+	if (card) covers.push({ row: cardTop, col: shownFrom, rows: card.lines.length, columns: shownColumns });
+	const keysCover: Rect[] = [];
 	if (model.keysShown()) {
 		const span = Math.min(66, layout.window.columns - 2);
 		const left = layout.window.left + Math.max(0, Math.floor((layout.window.columns - span) / 2));
 		const panel = keyLines(cx.theme, palette, span);
 		const top = Math.max(0, Math.floor((height - panel.length) / 2));
 		const shownRows = Math.min(panel.length, height - top);
-		covers.push({ row: top, col: left, rows: shownRows, columns: span });
+		keysCover.push({ row: top, col: left, rows: shownRows, columns: span });
 		for (const [at, line] of panel.slice(0, shownRows).entries()) {
 			const row = rows[top + at]!;
 			const panelRow = onGround(line, palette.bg(palette.raised), span);
@@ -529,24 +568,42 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 				`${padTo(sliceColumns(row, 0, left), left)}${RESET}${panelRow}${RESET}${columnsOf(row, left + span, width)}`;
 		}
 	}
-	// The selected row as the user sees it, with the options of its question they can read: in its own pane, or
-	// as Home draws them where nothing covers them.
-	const row = model.current();
-	const question = row && model.questionOf(row);
-	const shown = isView ? model.shown() : undefined;
-	const isCovered = (at: number) => covers.some(rect => at >= rect.row && at < rect.row + rect.rows);
-	const answers = !question
-		? new Set<number>()
-		: isView
-			? shown && row && shown.key === paneKey(row)
-				? readableOptions(question, window, layout, covers)
-				: new Set<number>()
-			: new Set(
-					window.flatMap((line, at) =>
-						line.act?.startsWith("answer:") && !isCovered(at) ? [Number(line.act.slice(7))] : [],
-					),
-				);
-	model.paints({ row, answers, pane: shown, layout, covers });
+	// A click does only what shows where it is; the card's options count only while all of the card shows.
+	const isUnder = (rect: Rect, above: readonly Rect[]) => above.some(other => overlaps(rect, other));
+	const shownActs = acts.filter(act => {
+		const rect = { ...act, rows: 1 };
+		return act.act.startsWith("answer:") ? !isUnder(rect, keysCover) : !isUnder(rect, [...covers, ...keysCover]);
+	});
+	const cardRect: Rect | undefined = card && {
+		row: cardTop,
+		col: shownFrom,
+		rows: card.lines.length,
+		columns: shownColumns,
+	};
+	const cardShows = card?.isWhole === true && cardRect !== undefined && !isUnder(cardRect, keysCover);
+	const answers = new Set(cardShows && question ? question.options.map((_, at) => at) : []);
+	// The pane as drawn: only where some of it shows, and only once a picture of it is there.
+	const shown = isView && shownColumns > 0 && window.hasPicture ? model.shown() : undefined;
+	// Whether to end a row is asked at the foot of the sidebar or over that of the window: all of it, or not at all.
+	const subject = model.mode() === "end" ? model.subject() : undefined;
+	const askedColumns = isWhole ? layout.side - 4 : layout.window.columns - 2;
+	const asked = subject && askedColumns >= READABLE_COLUMNS ? footLines(model, cx.theme, palette, askedColumns) : [];
+	const askedRect: Rect = { row: firstOver, col: layout.side, rows: over.length, columns: width - layout.side };
+	const asksWhole = isWhole
+		? height >= HEAD_ROWS + asked.length + 2
+		: over.length === asked.length && over.length <= height && !isUnder(askedRect, keysCover);
+	const asks = subject && asked.length > 0 && asksWhole ? subject.key : undefined;
+	const paneRow = shown && model.rows().find(each => paneKey(each) === shown.key);
+	model.paints({
+		row,
+		answers,
+		pane: shown,
+		paneRow,
+		layout,
+		covers: [...covers, ...keysCover],
+		acts: shownActs,
+		asks,
+	});
 	const mode = model.mode();
 	if (mode === "find" || mode === "rename") {
 		// At the foot of the sidebar, or over that of the window.

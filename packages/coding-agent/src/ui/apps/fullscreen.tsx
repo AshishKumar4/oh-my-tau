@@ -94,6 +94,8 @@ export interface StandaloneOptions {
 	readonly title?: string;
 	/** It hands the terminal over and takes it back: nothing of it is for the terminal's own scrollback. */
 	readonly ownsScreen?: boolean;
+	/** Drawn as rows also where the terminal could draw it natively (Tern): an app it has no native form of. */
+	readonly rowsOnly?: boolean;
 }
 
 /**
@@ -112,6 +114,7 @@ export async function withStandaloneShell<T>(
 		role: "omp.session",
 		...(options.title ? { title: options.title } : {}),
 		...(options.ownsScreen ? { screen: () => "fullscreen" as const } : {}),
+		...(options.rowsOnly ? { native: false } : {}),
 	});
 	try {
 		return await run(shell);

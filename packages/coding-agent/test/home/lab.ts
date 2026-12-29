@@ -177,13 +177,14 @@ export class Pty implements AsyncDisposable {
 export class Home implements AsyncDisposable {
 	readonly child: Bun.Subprocess;
 
-	/** Home of this checkout, or of the program `omp` names, such as an older one installed. */
+	/** Home of this checkout, or of the program `omp` names, such as an older one installed; `env` adds to the lab's. */
 	constructor(
 		lab: Lab,
 		readonly pty: Pty,
 		omp: readonly string[] = [process.execPath, CLI],
+		env: Record<string, string> = {},
 	) {
-		this.child = Bun.spawn([...omp, "home"], { env: lab.env, terminal: pty.terminal });
+		this.child = Bun.spawn([...omp, "home"], { env: { ...lab.env, ...env }, terminal: pty.terminal });
 	}
 
 	/** Whether the sidebar has the focus: its selected row is marked at its left edge, or it lists nothing. */

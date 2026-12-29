@@ -6,6 +6,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
 
 /** The Home installed before this one, as it may still run in another terminal of the same PC. */
@@ -173,11 +174,18 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 				await home.listing("shared");
 				await until(() => olderPty.sees("shared"), "the older Home's list");
 				const mark = async () => (await lab.tmux(["show-options", "-wqv", "-t", "=work:", "@omoi-home"])).trim();
-				// The older Home opens the window under a line of its own.
+				// The older Home opens the window at a size of its own, however the Home installed lays itself out: the
+				// size the mark names as its, the size before both kept.
+				let olderSize = "";
 				const olderIn = async () => {
 					olderPty.type("\r");
-					await until(async () => (await windowState(lab, "=work:")) === "140x29 marked manual", "the older size");
-					expect(await mark()).toMatch(/^\d+ 120x40 140x29$/);
+					await until(async () => {
+						const ours = /^\d+ 120x40 (\d+x\d+)$/.exec(await mark())?.[1];
+						if (!ours || ours === "113x35" || (await windowState(lab, "=work:")) !== `${ours} marked manual`)
+							return false;
+						olderSize = ours;
+						return true;
+					}, "the older size");
 				};
 				const newIn = async () => {
 					await home.open();
@@ -203,7 +211,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 					// This Home only looks now, and its terminal's size changes nothing.
 					await home.resize(148, 34);
 					await Bun.sleep(400);
-					expect(await windowState(lab, "=work:")).toBe("140x29 marked manual");
+					expect(await windowState(lab, "=work:")).toBe(`${olderSize} marked manual`);
 					await olderOut();
 					await home.quit();
 				}
@@ -275,6 +283,22 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 			await Bun.sleep(3_500);
 			const count = () => (fs.existsSync(attaches) ? fs.readFileSync(attaches, "utf8").split("\n").length - 1 : 0);
 			expect(count()).toBeLessThanOrEqual(1);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"draws its rows in Tern, which has no native Home yet, and takes keys there",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "tern", "-x", "120", "-y", "40", "--", "cat"]);
+			await using pty = new Pty(150, 35);
+			await using home = new Home(lab, pty, undefined, { TERM_PROGRAM: "tern" });
+			// Tern answers the hello of its protocol, as it does.
+			pty.type(encodeTspJson("r", { r: "hello", v: 1, term: "tern", kinds: ["col", "text"], hour12: true }));
+			await home.listing("tern");
+			pty.type("/");
+			await until(() => pty.sees("/ "), "the search, from a key");
 		},
 		TEST_MS,
 	);

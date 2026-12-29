@@ -168,6 +168,7 @@ export function createTerminalDriver(
 	};
 	terminal.onInput(deliver);
 	const resizeListeners = new Set<(columns: number, rows: number) => void>();
+	const presentedListeners = new Set<() => void>();
 
 	let resizeScrollback =
 		options.resizeScrollback ?? SCROLLBACK_MODES[env.PI_TUI_RESIZE_SCROLLBACK ?? ""] ?? "preserve";
@@ -261,6 +262,9 @@ export function createTerminalDriver(
 	};
 	const writer = new FrameWriter({
 		sink,
+		onPresented: () => {
+			for (const listener of presentedListeners) listener();
+		},
 		columns: terminal.columns,
 		rows: terminal.rows,
 		synchronizedOutput: () => terminal.capabilities.synchronizedOutput,
@@ -459,6 +463,10 @@ export function createTerminalDriver(
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;
+		},
+		onPresented: listener => {
+			presentedListeners.add(listener);
+			return () => presentedListeners.delete(listener);
 		},
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),

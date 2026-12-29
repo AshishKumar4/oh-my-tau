@@ -22,6 +22,8 @@ Home looks like an app: a sidebar at the left lists everything, and the window o
 
 Each session has a tile in its own color, the same as on the phone, and below its name what it asks, what it does now, or what it is about. When something that needs you is out of view, the edge of the list says so. Under 117 columns the sidebar is slim, of tiles only; under 70 columns the sidebar covers the window while you are in the sidebar, and steps aside when you go into the window. A session that you started outside tmux is in the list, but its screen is not.
 
+When the selected session asks something, Home shows the question as a card over the foot of the window, for sessions in tmux and outside alike: all it says around the question, and each option with what it means. A digit gives that answer once the card has stood there whole for a moment; where the card does not fit, it says how to answer instead, and digits do nothing.
+
 ## Keys
 
 | Key         | What it does                                                                 |
