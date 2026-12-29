@@ -519,6 +519,8 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			} finally {
 				process.kill(server, "SIGCONT");
 			}
+			// A key right after it did not open counts as typed for it; a person reads why first.
+			await Bun.sleep(600);
 			await home.open();
 			pty.type("after\r");
 			await until(() => showing(lab, "=work:", "got:after"), "the pane, open again");
