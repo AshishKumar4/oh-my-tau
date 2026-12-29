@@ -163,7 +163,11 @@ style = { f?, b?, u?, a?, l?, w? }
 
 ### History
 
-History lines have numbers. `lines` tells which exist, `[first, top)`, and `{op:"lines"}` reads them. A number is never used again for other content: when tmux wraps the history anew, at a new size, on leaving the alternate screen or after it paused a pane that wrote too fast, the history gets numbers past all old ones, and what a client kept below `first` is gone.
+History lines have numbers. `lines` tells which exist, `[first, top)`, and `{op:"lines"}` reads them, as numbered by the last step the client has: what the service has dropped since is not in the answer. A number is never used again for other content: when tmux wraps the history anew, at a new size, on leaving the alternate screen or after it paused a pane that wrote too fast, the history gets numbers past all old ones, and what a client kept below `first` is gone.
+
+Style numbers are a view's own. A view that met more than 4096 styles, as of a program that keeps changing true colors, starts its styles anew: that step brings every row that is not blank again, with styles numbered from 1, and the history gets numbers past all old ones, as above. So no row a client keeps refers to a style number given anew.
+
+The screen is tmux's in what tmux keeps too: clearing the whole screen moves it into history as the pane's `scroll-on-clear` says (a change of the option counts within a second, as tmux tells it), a reset (`ESC c`) keeps the history, and a scroll moves a region by its height at most.
 
 ### Input
 

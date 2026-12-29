@@ -26,6 +26,11 @@ export interface TerminalOptions {
 	 * margins down to the bottom.
 	 */
 	emulate?: "xterm" | "tmux";
+	/**
+	 * As tmux's `scroll-on-clear` (on by default): whether clearing the whole normal screen moves what it shows into
+	 * history first. Only where tmux's ways are followed.
+	 */
+	scrollOnClear?: boolean;
 	allowProposedApi?: boolean;
 	disableStdin?: boolean;
 }
@@ -210,6 +215,8 @@ export class Terminal {
 	readonly buffer: TerminalBuffers;
 	/** What the program asked of the terminal. */
 	readonly modes: TerminalModes = initialModes();
+	/** See {@link TerminalOptions.scrollOnClear}: tmux reads the option of the pane anew each time. */
+	scrollOnClear: boolean;
 
 	#scrollback: number;
 	readonly #convertEol: boolean;
@@ -265,6 +272,7 @@ export class Terminal {
 		this.#scrollback = Math.max(0, Math.floor(options.scrollback ?? 1_000));
 		this.#convertEol = options.convertEol ?? false;
 		this.#tmux = options.emulate === "tmux";
+		this.scrollOnClear = options.scrollOnClear ?? true;
 		this.#scrollBottom = this.rows - 1;
 		this.#tabs = defaultTabs(this.cols);
 		this.#normal = createState(this.cols, this.rows);
@@ -690,11 +698,12 @@ export class Terminal {
 			case "X":
 				this.#eraseCells(amount);
 				break;
+			// tmux moves a region by its height at most (`screen_write_scrollup`, `screen_write_scrolldown`).
 			case "S":
-				for (let index = 0; index < amount; index++) this.#scrollUp();
+				for (let index = 0; index < this.#regionBound(amount); index++) this.#scrollUp();
 				break;
 			case "T":
-				for (let index = 0; index < amount; index++) this.#scrollDown();
+				for (let index = 0; index < this.#regionBound(amount); index++) this.#scrollDown();
 				break;
 			case "m":
 				this.#setRendition(sequence.params);
@@ -915,6 +924,11 @@ export class Terminal {
 		else normal.viewportY = Math.min(normal.viewportY, normal.baseY);
 	}
 
+	/** A count of lines to scroll the region by, as tmux bounds it: no further than the region is high. */
+	#regionBound(amount: number): number {
+		return this.#tmux ? Math.min(amount, this.#scrollBottom - this.#scrollTop + 1) : amount;
+	}
+
 	#scrollDown(): void {
 		const top = this.#active.baseY + this.#scrollTop;
 		const bottom = this.#active.baseY + this.#scrollBottom;
@@ -965,7 +979,13 @@ export class Terminal {
 		}
 		const home = this.#active.cursorX === 0 && this.#active.cursorY === 0;
 		// tmux moves what the screen holds into history as it clears the whole of it (`scroll-on-clear`).
-		if ((mode === 2 || (mode === 0 && home)) && this.#tmux && !this.#usingAlternate && this.#scrollback > 0) {
+		if (
+			(mode === 2 || (mode === 0 && home)) &&
+			this.#tmux &&
+			this.scrollOnClear &&
+			!this.#usingAlternate &&
+			this.#scrollback > 0
+		) {
 			this.#clearIntoHistory();
 			return;
 		}
@@ -1269,6 +1289,7 @@ export class Terminal {
 	}
 
 	#reset(): void {
+		if (this.#tmux) return this.#resetAsTmux();
 		this.#attrs = DEFAULT_CELL_ATTRIBUTES;
 		this.#normal = createState(this.cols, this.rows, this.#normal.trimmed + this.#normal.lines.length);
 		this.#alternate = createState(this.cols, this.rows);
@@ -1287,6 +1308,27 @@ export class Terminal {
 		this.#alternateSaved = undefined;
 		this.#alternateAttrs = DEFAULT_CELL_ATTRIBUTES;
 		Object.assign(this.modes, initialModes());
+	}
+
+	/**
+	 * tmux's RIS (`input_reset_cell`, `screen_write_reset`): rendition, character sets, saved cursor, tabs, margins and
+	 * modes as new, but the cursor's shape; the screen cleared as `ED 2` clears it, and the cursor home. History stays,
+	 * and so does the alternate screen.
+	 */
+	#resetAsTmux(): void {
+		this.#attrs = DEFAULT_CELL_ATTRIBUTES;
+		this.#charsets = ["B", "B"];
+		this.#shifted = false;
+		this.#saved = undefined;
+		this.#tabs = defaultTabs(this.cols);
+		this.#scrollTop = 0;
+		this.#scrollBottom = this.rows - 1;
+		this.#originMode = false;
+		this.#autowrap = true;
+		this.#insertMode = false;
+		Object.assign(this.modes, initialModes(), { cursorStyle: this.modes.cursorStyle });
+		this.#eraseDisplay(2);
+		this.#setCursor(0, 0);
 	}
 
 	#tabForward(count: number): void {

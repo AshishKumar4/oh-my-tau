@@ -5,6 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { type TerminalsWorkspace, Terminals } from "../../src/remote/terminals";
+import { until } from "../home/lab";
 import { ScreenClient } from "./screen-client";
 import { CLI, type Frame, Home, Wire } from "./wire";
 
@@ -188,6 +189,30 @@ describe("terminals over the wire", () => {
 		expect(byKey.get("#")).toEqual({ command: "list-buffers", repeat: false });
 		expect(byKey.get("$")?.command).toBe('command-prompt -I "#S" { rename-session "%%" }');
 		expect(byKey.get("%")).toEqual({ command: "split-window -h", repeat: false });
+	}, 30_000);
+
+	it("keeps the windows of a tmux server that does not answer for a while, and drops them once it ended", async () => {
+		await using home = new Home();
+		await home.tmux(["new-session", "-d", "-s", "work"]);
+		const server = Number((await home.tmux(["display-message", "-p", "#{pid}"])).trim());
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const frames: Frame[] = [];
+		wire.on(
+			frame => frame.t === "terminals",
+			frame => void frames.push(frame),
+		);
+		const [work] = (await wire.ask("terminals")).data as Terminal[];
+		expect(work).toMatchObject({ group: "work" });
+		// Stopped longer than a reading waits for tmux (5 s).
+		process.kill(server, "SIGSTOP");
+		try {
+			await Bun.sleep(7_000);
+		} finally {
+			process.kill(server, "SIGCONT");
+		}
+		expect(frames.filter(frame => Array.isArray(frame.gone))).toEqual([]);
+		await home.tmux(["kill-server"]);
+		await until(() => frames.some(frame => (frame.gone as string[] | undefined)?.includes(work!.id)), "gone");
 	}, 30_000);
 
 	it("stops reading the windows when the only client leaves while its first list is read", async () => {

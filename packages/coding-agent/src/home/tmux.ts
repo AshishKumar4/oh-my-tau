@@ -237,6 +237,8 @@ function running(pid: number): boolean {
 
 export class TmuxWorkspace implements Workspace {
 	readonly #servers: readonly Server[];
+	/** What each server listed last, by its socket, and the pid it runs as. */
+	readonly #listed = new Map<string, { pid: number; windows: TerminalWindow[] }>();
 
 	constructor(servers: readonly string[]) {
 		const own = ownServer();
@@ -249,21 +251,38 @@ export class TmuxWorkspace implements Workspace {
 		return (await Promise.all(this.#servers.map(server => this.#windowsOf(server)))).flat();
 	}
 
+	/**
+	 * The windows of `server`. One that did not answer, as one that is busy or stopped, still has those it listed
+	 * last, as long as it runs: only a server that ended, or never ran, has none.
+	 */
 	async #windowsOf(server: Server): Promise<TerminalWindow[]> {
+		const known = this.#listed.get(server.socket);
 		// A server that never ran has no socket; one that crashed leaves one that refuses.
-		if (!fs.existsSync(server.socket)) return [];
-		const listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT + ROW.trimEnd()]).catch(error => {
+		if (!fs.existsSync(server.socket)) {
+			this.#listed.delete(server.socket);
+			return [];
+		}
+		let listed: string;
+		try {
+			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT + ROW.trimEnd()]);
+		} catch (error) {
 			logger.debug("A tmux server did not list its windows", { server: server.name, error: String(error) });
-			return "";
-		});
+			if (known && running(known.pid)) return known.windows;
+			this.#listed.delete(server.socket);
+			return [];
+		}
 		const panes = listed.split(ROW).filter(Boolean).map(paneOf);
 		// Not the window Home runs in: opened, it would show Home inside Home.
 		const own = ownServer()?.socket === server.socket ? Bun.env.TMUX_PANE : undefined;
 		const homes = new Set(panes.filter(pane => pane.id === own).map(pane => pane.window));
-		return windowsOf(
+		const windows = windowsOf(
 			server,
 			panes.filter(pane => !homes.has(pane.window)),
 		);
+		const [first] = panes;
+		if (first) this.#listed.set(server.socket, { pid: Number(first.pid), windows });
+		else this.#listed.delete(server.socket);
+		return windows;
 	}
 
 	/** What `id` names on one of its servers; it names nothing elsewhere. */

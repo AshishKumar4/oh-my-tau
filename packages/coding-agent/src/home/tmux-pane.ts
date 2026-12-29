@@ -44,7 +44,7 @@ const REFUSED = "omoi-refused";
  * for the terminal outside, and its title, last as it may hold spaces; of the window, its mark.
  */
 const SUBSCRIPTION = "omoi-pane";
-const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{pane_title}";
+const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_title}";
 const MARK_SUBSCRIPTION = "omoi-mark";
 const RESET = "\x1b[0m";
 /** Shift out to the line drawing of G1, and in again. */
@@ -97,6 +97,7 @@ const PICTURE = [
 	"mouse_sgr_flag",
 	"mouse_utf8_flag",
 	"pane_dead",
+	"scroll-on-clear",
 	"pane_title",
 ] as const;
 
@@ -243,6 +244,7 @@ export function screenOf(
 		rows: number("pane_height"),
 		scrollback: number("history_limit"),
 		emulate: "tmux",
+		scrollOnClear: picture["scroll-on-clear"] !== "0",
 	});
 	const tabs = tabsOf(picture.pane_tabs);
 	terminal.write(`\x1b[3g${tabs.map(column => `\x1b[${column + 1}G\x1bH`).join("")}\x1b[H`);
@@ -1141,8 +1143,11 @@ export class TmuxPane implements OpenPane {
 			const space = value.indexOf(" ");
 			this.#size?.marked(value.slice(0, space), value.slice(space + 1));
 		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
-			const [dead = "", pid = "", clipboard, passthrough, ...title] = line.slice(line.indexOf(" : ") + 3).split(" ");
+			const [dead = "", pid = "", clipboard, passthrough, scrollOnClear, ...title] = line
+				.slice(line.indexOf(" : ") + 3)
+				.split(" ");
 			this.#title.set(title.join(" "));
+			if (this.#terminal) this.#terminal.scrollOnClear = scrollOnClear !== "0";
 			if (dead === "1" || pid !== ids.pid) this.#leave.resolve();
 			this.#passes(clipboard, passthrough);
 		} else if (kind === "%exit") this.#leave.resolve();

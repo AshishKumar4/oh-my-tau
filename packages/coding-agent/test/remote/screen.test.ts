@@ -8,8 +8,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type CellAttributes, type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-pane";
+import { ScreenEncoder, STYLES_AT_MOST } from "../../src/remote/screen";
 import { type Cell, type Line, ScreenClient } from "./screen-client";
-import { CLI, type Frame, Home, Wire } from "./wire";
+import { CLI, type Frame, Frames, Home, Wire } from "./wire";
+
+/** A client's link that goes nowhere: for steps a test hands to a client itself. */
+class Silent extends Frames {
+	send(): void {}
+
+	protected async why(): Promise<string> {
+		return "it is silent";
+	}
+}
 
 const COLUMNS = 100;
 const ROWS = 30;
@@ -159,10 +169,13 @@ async function program(
 	name: string,
 	command: readonly string[],
 	steps: readonly [string, Act][],
-	options: { settle?: number; ackMs?: number; check?: (client: ScreenClient) => void } = {},
+	options: { settle?: number; ackMs?: number; check?: (client: ScreenClient) => void; conf?: string } = {},
 ): Promise<void> {
 	await using home = new Home();
-	fs.writeFileSync(home.path(".tmux.conf"), "set -g default-terminal tmux-256color\nset -g history-limit 5000\n");
+	fs.writeFileSync(
+		home.path(".tmux.conf"),
+		`set -g default-terminal tmux-256color\nset -g history-limit 5000\n${options.conf ?? ""}`,
+	);
 	const shown = await home.tmux([
 		"new-session",
 		"-d",
@@ -269,6 +282,94 @@ describe("a screen over the wire is what tmux shows", () => {
 		},
 		TEST_MS,
 	);
+
+	it(
+		"for clearing and resetting the screen as scroll-on-clear says, and scrolling a region past its height",
+		async () => {
+			const clear = entered("printf '\\033[H\\033[2J'");
+			await program(
+				"clearing",
+				["sh", "-i"],
+				[
+					["history", entered("seq 1 60")],
+					["clear into history", clear],
+					["region past its height", entered("seq 1 20; printf '\\033[5;10r\\033[40S\\033[3T\\033[r'")],
+					["reset", entered("seq 1 10; printf '\\033[?25l\\033[4h\\033c'")],
+					[
+						"scroll-on-clear off",
+						async (_client, home, target) => {
+							await home.tmux(["set-option", "-p", "-t", target, "scroll-on-clear", "off"]);
+							// tmux tells a subscription what changed once a second.
+							await Bun.sleep(1_500);
+						},
+					],
+					["clear in place", entered("seq 1 10; printf '\\033[H\\033[2J'")],
+				],
+			);
+			await program(
+				"no scroll",
+				["sh", "-i"],
+				[
+					["history", entered("seq 1 60")],
+					["clear in place", clear],
+					["reset", entered("seq 1 10; printf '\\033c'")],
+				],
+				{ conf: "set -g scroll-on-clear off\n" },
+			);
+		},
+		TEST_MS,
+	);
+
+	it("answers history lines by the numbers its steps told, after the terminal dropped its oldest ones", () => {
+		const terminal = new Terminal({ cols: 20, rows: 5, scrollback: 50, emulate: "tmux" });
+		const encoder = new ScreenEncoder();
+		for (let line = 0; line < 70; line++) terminal.write(`line ${line}\r\n`);
+		const [first, top] = encoder.step(terminal, undefined).lines!;
+		const told = new Map(encoder.lines(first, top).rows!.map(([number, runs]) => [number, runs]));
+		// More output, and no step yet: the terminal drops a tenth of its full history, as tmux does.
+		for (let line = 70; line < 90; line++) terminal.write(`line ${line}\r\n`);
+		expect(terminal.buffer.normal.trimmed).toBeGreaterThan(0);
+		const rows = encoder.lines(first, top).rows!;
+		expect(rows.length).toBeGreaterThan(0);
+		expect(rows.length).toBeLessThan(told.size);
+		for (const [number, runs] of rows) expect(runs).toEqual(told.get(number)!);
+	});
+
+	it("starts its styles anew past their bound, and a client still has every color right", () => {
+		const terminal = new Terminal({ cols: 80, rows: 10, scrollback: 100, emulate: "tmux" });
+		const encoder = new ScreenEncoder();
+		const client = new ScreenClient(new Silent(), "colors");
+		let highest = 0;
+		// A gradient that changes every frame: 80 true colors a frame, 4800 in all.
+		for (let frame = 0; frame < 60; frame++) {
+			const row = Array.from({ length: 80 }, (_, x) => {
+				const color = frame * 80 + x;
+				return `\x1b[38;2;${(color >> 16) & 255};${(color >> 8) & 255};${color & 255}mx`;
+			}).join("");
+			terminal.write(`\x1b[H${row}\x1b[0m\r\n`);
+			const step = encoder.step(terminal, undefined);
+			for (const id of Object.keys(step.styles ?? {})) highest = Math.max(highest, Number(id));
+			client.apply(step);
+		}
+		expect(highest).toBeLessThanOrEqual(STYLES_AT_MOST + 80);
+		const line = terminal.buffer.active.getLine(terminal.buffer.active.baseY)!;
+		for (let x = 0; x < 80; x++)
+			expect(client.attrsOf(client.screen[0]!.cells[x]!.style).fg).toBe(line.cells[x]!.attrs.fg);
+	});
+
+	it("finds no move on an alternate screen of 10000 equal rows, at once", () => {
+		const rows = 10_000;
+		const terminal = new Terminal({ cols: 20, rows, scrollback: 0, emulate: "tmux" });
+		terminal.write(`\x1b[?1049h\x1b[H${Array.from({ length: rows }, () => "─".repeat(20)).join("\r\n")}`);
+		const encoder = new ScreenEncoder();
+		encoder.step(terminal, undefined);
+		terminal.write("\x1b[1;1HX");
+		const started = performance.now();
+		const step = encoder.step(terminal, undefined);
+		expect(performance.now() - started).toBeLessThan(200);
+		expect(step.scroll).toBeUndefined();
+		expect(step.rows?.map(([y]) => y)).toEqual([0]);
+	});
 
 	it(
 		"for less, vi, nano, whiptail and watch",
