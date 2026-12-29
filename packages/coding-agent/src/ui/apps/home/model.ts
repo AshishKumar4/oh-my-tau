@@ -498,7 +498,8 @@ export class HomeModel {
 			await this.#readWindows();
 			const row = this.#all().find(other => other.window?.id === window);
 			this.notice.set(undefined);
-			if (row) await this.open(row);
+			// Until its shell has started, tmux only sees itself in it.
+			if (row) await this.open(mode === "terminal" ? { ...row, name: "shell", topic: shown(choice.cwd) } : row);
 		});
 	}
 
