@@ -20,7 +20,8 @@
  */
 import { createConnection, type Socket } from "node:net";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
-import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
+import { getLogsDir, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
@@ -282,7 +283,8 @@ class SessionWatch {
 	/** Reads the transcript in place of the socket. */
 	async read(file: string): Promise<void> {
 		if (this.#isClosed || this.#transcript?.file === file) return;
-		this.#transcript?.close();
+		this.#closeTranscript();
+		this.#forget();
 		const transcript = new Transcript(file);
 		this.#transcript = transcript;
 		const show = async (): Promise<void> => {
@@ -352,16 +354,25 @@ class SessionWatch {
 		this.#transcript = undefined;
 	}
 
-	/** The snapshot has all of it, also of another conversation than before. */
+	/** What was known until now is of another conversation, or comes again. */
+	#forget(): void {
+		this.#status = {};
+		this.#said = "";
+		this.#thought = "";
+		this.#phase = undefined;
+		this.#tool = undefined;
+		this.#output = undefined;
+		this.#problem = undefined;
+		this.#asks = undefined;
+		this.#model = undefined;
+		this.#askedAt = undefined;
+		this.#lastAt = undefined;
+		this.#isBusy = false;
+		this.#leaf = null;
+	}
+
 	#show(snapshot: RpcFollowSnapshot): void {
-		[this.#said, this.#tool, this.#output, this.#problem, this.#asks] = [
-			"",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-		];
-		[this.#askedAt, this.#lastAt, this.#model, this.#isBusy] = [undefined, undefined, undefined, false];
+		this.#forget();
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
 		const reply = runningReply(snapshot) ?? [];
@@ -482,6 +493,7 @@ export class Hub {
 	readonly #watches = new Map<number, SessionWatch>();
 	#terminals = new Map<number, ProcessTerminal>();
 	#terminalTimer: NodeJS.Timeout | undefined;
+	#terminalsAsked = 0;
 	#peerTimer: NodeJS.Timeout | undefined;
 	#peers = new Map<number, MeshPeer>();
 	#timer: NodeJS.Timeout | undefined;
@@ -537,9 +549,12 @@ export class Hub {
 	/** Reads the terminals now, and on as long as a phone looks: tmux does not say when a window's name changes. */
 	#readTerminals(): void {
 		clearTimeout(this.#terminalTimer);
+		const turn = ++this.#terminalsAsked;
 		processTerminals([...this.#peers.keys()])
 			.then(
 				terminals => {
+					// A newer reading knows more sessions.
+					if (turn !== this.#terminalsAsked) return;
 					this.#terminals = terminals;
 					this.#changed();
 				},
@@ -713,6 +728,12 @@ export class Hub {
 					throw new Error("Its terminal shows another conversation now");
 				// As closing its terminal does: the session saves and can be resumed.
 				process.kill(pid, "SIGTERM");
+				return {};
+			}
+			case "crash": {
+				// What iOS told the phone of a crash of the app.
+				const at = new Date().toISOString().replaceAll(":", "-");
+				await Bun.write(path.join(getLogsDir(), `phone-crash-${at}.json`), JSON.stringify(request.value));
 				return {};
 			}
 			case "settings":
