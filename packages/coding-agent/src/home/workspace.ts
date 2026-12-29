@@ -5,7 +5,7 @@
 
 /** One window of tmux. */
 export interface TerminalWindow {
-	/** Names it on this PC for as long as it lives. */
+	/** Names it on this PC for as long as it and its tmux server live. */
 	id: string;
 	/** The tmux session it is in, and its place there. */
 	group: string;
@@ -51,16 +51,16 @@ export interface Workspace {
 	 */
 	picture(id: string): Promise<string[]>;
 	/**
-	 * Give this terminal to a window until the user comes back; given a pane, that pane becomes the active one of its
-	 * window first. The caller has let go of the terminal.
+	 * Give this terminal to a window until the user comes back, showing the pane `id` names, or the window's active one.
+	 * What the user's other terminals show of it stays as it is. The caller has let go of the terminal.
 	 */
 	open(id: string, header: WindowHeader): OpenWindow;
-	/** Start a shell in `cwd`, or `command` in place of it; its first process has `pid`. */
+	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
-	/** Of a window. */
+	/** Of a window; refuses one that is not the window Home listed. */
 	rename(id: string, name: string): Promise<void>;
-	/** End everything in a window. */
-	close(id: string): Promise<void>;
+	/** End everything in a window; refuses one that is not the window Home listed, or holds other panes than `panes`. */
+	close(id: string, panes?: readonly string[]): Promise<void>;
 }
 
 /** Comes back from an open window. Neither tmux nor omp uses it by default. */

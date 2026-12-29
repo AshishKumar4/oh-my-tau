@@ -1,5 +1,4 @@
 /** What a phone can do on this PC outside a session: start, resume and end sessions, settings, account holds. */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AggregatedStats, DashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
@@ -221,8 +220,6 @@ export async function recentWork(): Promise<RecentWork> {
  * screen, outlives this service, and opens on the PC as Home opens any terminal.
  */
 export async function startSession(cwd: string, sessionId?: string): Promise<{ pid: number; window: string }> {
-	if (!path.isAbsolute(cwd) || !(await fs.stat(cwd).catch(() => undefined))?.isDirectory())
-		throw new Error(`${cwd} is not a folder on this PC`);
 	// Named, since a launcher called `omoi` opens Home when it is given nothing.
 	const session = [...resolveRestartCmd(), "launch", ...(sessionId ? ["--resume", sessionId] : [])];
 	const { id, pid } = await tmuxWorkspace().start(cwd, session);
