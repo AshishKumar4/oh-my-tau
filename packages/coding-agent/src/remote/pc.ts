@@ -10,12 +10,12 @@ import {
 	CREDENTIAL_HOLD_SCOPE,
 	isManualCredentialHoldScope,
 } from "@oh-my-pi/pi-ai/auth/types";
-import { $which } from "@oh-my-pi/pi-utils";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import "../config/all-settings";
 import { type AnySetting, all, lookup } from "../config/registry";
 import { SETTING_TABS, TAB_GROUPS } from "../config/settings-defs";
 import { Settings } from "../config/settings";
+import { tmuxWorkspace } from "../home/tmux";
 import { discoverAuthStorage } from "../sdk";
 import { listRecentProjects, listRecentSessions, sessionDisplayName } from "../session/session-listing";
 import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
@@ -24,8 +24,6 @@ import type { AgyAccounts } from "./agy";
 
 const REPORT_TIMEOUT_MS = 60_000;
 const RECENT_LIMIT = 40;
-/** tmux server that holds the sessions a phone starts: `tmux -L omp-remote attach` opens them on this PC. */
-const TMUX_SOCKET = "omp-remote";
 
 async function run(command: string[], cwd?: string): Promise<string> {
 	const child = Bun.spawn(command, {
@@ -219,25 +217,15 @@ export async function recentWork(): Promise<RecentWork> {
 }
 
 /**
- * Start a terminal session in `cwd`, or resume `sessionId` there, and return its pid. It runs in tmux: it needs no
- * window, outlives this service, and can be opened on the PC. The user's login shell starts it, so its tools find the
- * same PATH as in a terminal.
+ * Start a terminal session in `cwd`, or resume `sessionId` there: its pid, and its window in tmux, where it needs no
+ * screen, outlives this service, and opens on the PC as Home opens any terminal.
  */
-export async function startSession(cwd: string, sessionId?: string): Promise<number> {
+export async function startSession(cwd: string, sessionId?: string): Promise<{ pid: number; window: string }> {
 	if (!path.isAbsolute(cwd) || !(await fs.stat(cwd).catch(() => undefined))?.isDirectory())
 		throw new Error(`${cwd} is not a folder on this PC`);
-	const tmux = $which("tmux");
-	if (!tmux) throw new Error("Starting a session needs tmux on this PC");
-	const shell = /\/(ba|z)?sh$/.test(Bun.env.SHELL ?? "") ? Bun.env.SHELL! : "/bin/sh";
 	const session = [...resolveRestartCmd(), ...(sessionId ? ["--resume", sessionId] : [])];
-	const start = [tmux, "-L", TMUX_SOCKET, "new-session", "-d", "-P", "-F", "#{pane_pid}", "-x", "140", "-y", "45"];
-	const command = [...start, "-c", cwd, "--", shell, "-lic", 'exec "$@"', "omp", ...session];
-	// Outside this service's own control group, or stopping the service would stop the sessions.
-	const scope = $which("systemd-run");
-	const output = await run(scope ? [scope, "--user", "--scope", "--quiet", "--collect", "--", ...command] : command);
-	const pid = Number(output.trim());
-	if (!Number.isInteger(pid) || pid <= 0) throw new Error("tmux did not start the session");
-	return pid;
+	const { id, pid } = await tmuxWorkspace().start(cwd, session);
+	return { pid, window: id };
 }
 
 export interface SettingRow {

@@ -36,7 +36,7 @@ import type { RpcExtensionUIRequest, RpcFollowSnapshot, RpcFollowStatus } from "
 import { RpcFrameDecoder } from "../modes/rpc/rpc-frame";
 import { isClosedTodo } from "../tools/details/todo";
 import { nameCard } from "../utils/title-card";
-import { windowNames } from "../utils/tmux-window-names";
+import { type ProcessTerminal, processTerminals } from "../utils/process-terminals";
 import {
 	changeSetting,
 	holdAccount,
@@ -59,7 +59,7 @@ const PEER_CHECK_MS = 1_000;
 /** A line changes with every word; a list is read more slowly than that. */
 const LINE_DELAY_MS = 1500;
 const LINE_CHARS = 140;
-const WINDOW_NAMES_MS = 15_000;
+const TERMINALS_MS = 15_000;
 const OUTPUT_LINES = 2;
 const REJOIN_DELAY_MS = 1_000;
 /** A session joins the room before its socket is up; one that never opens it is of an older build. */
@@ -73,6 +73,8 @@ export interface HubSession {
 	sessionId?: string;
 	/** What the owner calls it: the name of its tmux window. */
 	name?: string;
+	/** The terminal it runs on, such as `/dev/pts/7`; in tmux, the terminal of one of its window's panes. */
+	tty?: string;
 	/** What it is about, headed by that name. */
 	title?: string;
 	project: string;
@@ -439,8 +441,8 @@ export class Hub {
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	readonly #joinedAt = new Map<number, number>();
-	#windows = new Map<number, string>();
-	#windowTimer: NodeJS.Timeout | undefined;
+	#terminals = new Map<number, ProcessTerminal>();
+	#terminalTimer: NodeJS.Timeout | undefined;
 	#peerTimer: NodeJS.Timeout | undefined;
 	#peers = new Map<number, MeshPeer>();
 	#timer: NodeJS.Timeout | undefined;
@@ -458,7 +460,7 @@ export class Hub {
 
 	stop(): void {
 		this.#lifetime.abort();
-		clearTimeout(this.#windowTimer);
+		clearTimeout(this.#terminalTimer);
 		clearTimeout(this.#timer);
 		clearInterval(this.#peerTimer);
 		for (const watch of this.#watches.values()) watch.close();
@@ -467,6 +469,7 @@ export class Hub {
 	sessions(): HubSession[] {
 		return [...this.#peers.values()].map(peer => {
 			const watch = this.#watches.get(peer.pid);
+			const terminal = this.#terminals.get(peer.pid);
 			const live = watch?.ready ? watch : undefined;
 			// The room only tells that its process runs.
 			const working = live ? live.streaming : (watch?.isBusy ?? false);
@@ -476,8 +479,9 @@ export class Hub {
 			return {
 				pid: peer.pid,
 				sessionId: peer.sessionId,
-				name: this.#windows.get(peer.pid),
-				title: peer.title && nameCard(peer.title, this.#windows.get(peer.pid)),
+				name: terminal?.name,
+				tty: terminal?.tty,
+				title: peer.title && nameCard(peer.title, terminal?.name),
 				project: peer.project,
 				cwd: peer.cwd,
 				status,
@@ -491,21 +495,21 @@ export class Hub {
 		});
 	}
 
-	/** Reads the window names now, and on as long as a phone looks: tmux does not say when one changes. */
-	#readWindows(): void {
-		clearTimeout(this.#windowTimer);
-		windowNames([...this.#peers.keys()])
+	/** Reads the terminals now, and on as long as a phone looks: tmux does not say when a window's name changes. */
+	#readTerminals(): void {
+		clearTimeout(this.#terminalTimer);
+		processTerminals([...this.#peers.keys()])
 			.then(
-				names => {
-					this.#windows = names;
+				terminals => {
+					this.#terminals = terminals;
 					this.#changed();
 				},
-				error => logger.warn("Could not read the tmux window names", { error: String(error) }),
+				error => logger.warn("Could not read the terminals of the sessions", { error: String(error) }),
 			)
 			.finally(() => {
 				if (this.#clients.size === 0 || this.#lifetime.signal.aborted) return;
-				clearTimeout(this.#windowTimer);
-				this.#windowTimer = setTimeout(() => this.#readWindows(), WINDOW_NAMES_MS);
+				clearTimeout(this.#terminalTimer);
+				this.#terminalTimer = setTimeout(() => this.#readTerminals(), TERMINALS_MS);
 			});
 	}
 
@@ -518,7 +522,7 @@ export class Hub {
 		this.#publish();
 		const client = new HubClient(this, send);
 		this.#clients.add(client);
-		this.#readWindows();
+		this.#readTerminals();
 		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(json => JSON.parse(json)) });
 		themeNames().then(
 			theme => client.send({ t: "sessions", theme }),
@@ -585,7 +589,7 @@ export class Hub {
 		}
 		const joined = [...this.#peers.keys()].filter(pid => !this.#watches.has(pid));
 		for (const pid of joined) this.#watch(pid);
-		if (joined.length > 0) this.#readWindows();
+		if (joined.length > 0) this.#readTerminals();
 		for (const client of this.#clients) client.peersChanged();
 		for (const peer of this.#peers.values()) this.#readIfSilent(peer);
 		this.#changed();
@@ -662,12 +666,7 @@ export class Hub {
 				return recentWork();
 			case "start":
 				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
-				return {
-					pid: await startSession(
-						request.cwd,
-						typeof request.sessionId === "string" ? request.sessionId : undefined,
-					),
-				};
+				return startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
 			case "end": {
 				const pid = Number(request.pid);
 				if (!this.#peers.has(pid)) throw new Error("This session is not running any more");

@@ -358,7 +358,7 @@ import {
 	nameCard,
 	splitCardTitle,
 } from "../utils/title-card";
-import { ownWindowName } from "../utils/tmux-window-names";
+import { ownWindowName } from "../home/tmux";
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
