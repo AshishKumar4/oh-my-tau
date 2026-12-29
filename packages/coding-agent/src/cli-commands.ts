@@ -85,6 +85,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.collabHelp,
 	},
 	{
+		name: "home",
+		load: () => import("./commands/home").then(m => m.default),
+		help: commandHelp.homeHelp,
+	},
+	{
 		name: "remote",
 		load: () => import("./commands/remote").then(m => m.default),
 		help: commandHelp.remoteHelp,

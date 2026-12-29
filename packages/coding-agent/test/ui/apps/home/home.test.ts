@@ -1,0 +1,188 @@
+import { afterEach, expect, test } from "bun:test";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { HubLink } from "../../../../src/home/hub-link";
+import type { TerminalWindow, Workspace } from "../../../../src/home/workspace";
+import type { HubSession } from "../../../../src/remote/hub";
+import { Home } from "../../../../src/ui/apps/home/home";
+import { HomeModel, type HomeRow } from "../../../../src/ui/apps/home/model";
+import { paintAppRows } from "../harness";
+
+const env = staticEnvironment(loadThemeSync("dark"));
+
+function session(pid: number, name: string, status: HubSession["status"], more: Partial<HubSession> = {}): HubSession {
+	return {
+		pid,
+		name,
+		title: `🧪 ${name}: Work on ${name}`,
+		sessionId: `id-${pid}`,
+		project: "/work",
+		cwd: `/work/${name}`,
+		tty: `/dev/pts/${pid}`,
+		status,
+		since: Date.now(),
+		runningAgents: 0,
+		controllable: true,
+		...more,
+	};
+}
+
+function asks(pid: number, name: string, question: string, options: string[]): HubSession {
+	const dialog = {
+		type: "extension_ui_request" as const,
+		id: `q-${pid}`,
+		method: "select" as const,
+		title: question,
+		options,
+	};
+	return session(pid, name, "asking", { dialog });
+}
+
+const windowOf = (pid: number, more: Partial<TerminalWindow> = {}): TerminalWindow => ({
+	id: `@${pid}`,
+	group: "main",
+	index: pid,
+	cwd: "/work",
+	ttys: [`/dev/pts/${pid}`],
+	activeAt: Date.now(),
+	...more,
+});
+
+/** Home over a hub and terminals that only note what is asked of them. */
+async function open(sessions: HubSession[], windows: TerminalWindow[]) {
+	const asked: Record<string, unknown>[] = [];
+	const opened: string[] = [];
+	const closed: string[] = [];
+	let isOver = false;
+	let send = (_frame: object): void => {};
+	const hub = new HubLink(receive => {
+		send = frame => receive(JSON.stringify(frame));
+		return {
+			close() {},
+			send(text) {
+				const request = JSON.parse(text);
+				asked.push(request);
+				if (request.op === "start") {
+					windows.push(windowOf(9));
+					send({ t: "sessions", changed: [session(9, "fresh", "idle")] });
+				}
+				const saved = { sessionId: "old", title: "Fix the login", cwd: "/work/shop", at: 1 };
+				const data =
+					request.op === "recent"
+						? { projects: [{ cwd: "/work/shop", at: 1 }], sessions: [saved] }
+						: request.op === "start"
+							? { pid: 9, window: "@9" }
+							: undefined;
+				queueMicrotask(() => send({ t: "result", id: request.id, data }));
+			},
+		};
+	});
+	const workspace: Workspace = {
+		windows: async () => [...windows],
+		picture: async id => [`\x1b[32mon ${id}\x1b[0m`, ""],
+		open: () => ({ closed: Promise.resolve(), show() {} }),
+		start: async () => ({ id: "@9", pid: 9 }),
+		rename: async () => {},
+		close: async id => void closed.push(id),
+	};
+	const model = new HomeModel({
+		hub,
+		workspace,
+		cwd: "/work/here",
+		open: async (row: HomeRow) => void opened.push(row.name),
+		quit: () => void (isOver = true),
+	});
+	model.run();
+	running.push(model);
+	send({ t: "sessions", sessions });
+	await Bun.sleep(5);
+	return {
+		send,
+		asked: (op: string) => asked.filter(request => request.op === op),
+		opened,
+		closed,
+		isOver: () => isOver,
+		async press(...ids: string[]) {
+			for (const id of ids) {
+				model.key({ id, text: id.length === 1 ? id : undefined, kind: "press" });
+				await Bun.sleep(5);
+			}
+		},
+		hold: (id: string) => model.key({ id, text: id, kind: "repeat" }),
+		screen: (width = 120) =>
+			paintAppRows(() => Home({ model, rows: () => 30 }), env, width)
+				.map(stripEscapes)
+				.join("\n"),
+	};
+}
+
+const running: HomeModel[] = [];
+afterEach(() => {
+	for (const model of running.splice(0)) model.dispose();
+});
+
+test("lists sessions by what they need, with the terminals they run in and those they do not", async () => {
+	const home = await open(
+		[
+			session(1, "docs", "idle"),
+			session(2, "api", "working", { line: "bun test" }),
+			asks(3, "shop", "Ship it?", ["Yes"]),
+		],
+		[windowOf(1), windowOf(2), windowOf(3), windowOf(7, { name: "logs", command: "journalctl" })],
+	);
+	// What is on the selected one comes a moment later.
+	await Bun.sleep(450);
+	const wide = home.screen();
+	const places = ["Needs you 1", "shop", "Working 1", "api", "bun test", "Ready 1", "docs", "Terminals 1", "logs"];
+	const found = places.map(text => wide.indexOf(text));
+	expect(found).toEqual(found.toSorted((a, b) => a - b));
+	expect(found).not.toContain(-1);
+	expect(wide).toContain("on @3");
+	expect(home.screen(70)).toContain("1  Yes");
+	await home.press("/", "j", "o", "u", "r", "enter");
+	expect(home.opened).toEqual(["logs"]);
+});
+
+test("a digit answers the question on screen, also when another one has moved above it", async () => {
+	const home = await open([asks(1, "shop", "Which payments?", ["All", "New ones"])], [windowOf(1), windowOf(2)]);
+	await home.press("up");
+	home.send({
+		t: "sessions",
+		changed: [{ ...asks(2, "api", "Drop the table?", ["Yes", "No"]), since: Date.now() + 1e3 }],
+	});
+	expect(home.screen(70).indexOf("api")).toBeLessThan(home.screen(70).indexOf("shop"));
+	await home.press("2");
+	expect(home.asked("answer")).toMatchObject([{ pid: 1, response: { id: "q-1", value: "New ones" } }]);
+});
+
+test("starts and resumes sessions, and goes to them", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	await home.press("n", "s", "h", "o", "p", "enter");
+	expect(home.asked("start")).toMatchObject([{ cwd: "/work/shop" }]);
+	expect(home.opened).toEqual(["fresh"]);
+	await home.press("r", "l", "o", "g", "i", "n");
+	expect(home.screen()).toContain("Fix the login");
+	await home.press("enter");
+	expect(home.asked("start")[1]).toMatchObject({ cwd: "/work/shop", sessionId: "old" });
+});
+
+test("ends only what was asked about, and only after a yes", async () => {
+	const home = await open(
+		[session(1, "docs", "idle"), session(2, "api", "working")],
+		[windowOf(1), windowOf(2), windowOf(7)],
+	);
+	await home.press("x");
+	home.hold("x");
+	expect(home.screen()).toContain("End api?");
+	// It ended by itself meanwhile, and another session stands in its place.
+	home.send({ t: "sessions", gone: [2] });
+	expect(home.screen()).toContain("End api?");
+	await home.press("y");
+	expect(home.asked("end").map(({ pid }) => pid)).toEqual([2]);
+	await home.press("end", "x", "n", "x", "y");
+	expect(home.closed).toEqual(["@7"]);
+	expect(home.isOver()).toBe(false);
+	await home.press("q");
+	expect(home.isOver()).toBe(true);
+});

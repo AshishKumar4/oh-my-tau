@@ -14,6 +14,7 @@ try {
  * CLI entry point — registers all commands explicitly and delegates to the
  * lightweight CLI runner from pi-utils.
  */
+import * as path from "node:path";
 import type * as WorkerThreads from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
@@ -488,6 +489,13 @@ function canRestartFromTerminal(argv: string[]): boolean {
 	}
 }
 
+/** What this process was asked to do: `omoi` alone, on a terminal, opens Home. */
+function argvOfCall(): string[] {
+	const argv = process.argv.slice(2);
+	const isOmoi = path.basename(process.argv0).replace(/\.exe$/i, "") === "omoi";
+	return isOmoi && argv.length === 0 && process.stdin.isTTY && process.stdout.isTTY ? ["home"] : argv;
+}
+
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
@@ -671,7 +679,7 @@ if (isProcessEntry || !Bun.isMainThread) {
 	// terminal lifetime; help/version/subcommand launches never start one. See #10930. The
 	// registration lives for the process — a one-shot entry exits right after runCli settles.
 	postmortem.registerStdioDisconnectHandling();
-	const entry = runCli(process.argv.slice(2));
+	const entry = runCli(argvOfCall());
 	postmortem.reportUnsettledEntry(entry, () => runningCommand);
 	entry.catch(async error => {
 		// Failure boundary: inspector/postmortem is irrelevant to successful startup.

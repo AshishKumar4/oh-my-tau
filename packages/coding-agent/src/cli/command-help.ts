@@ -44,6 +44,10 @@ export const collabHelp = {
 		"List active local Collab host metadata without URLs; use collab link <instanceId|pid> to retrieve a control link (--view for view-only)",
 } satisfies CommandMetadata;
 
+export const homeHelp = {
+	description: "Show every session and terminal of this PC on one screen, and open, start, answer or end them there",
+} satisfies CommandMetadata;
+
 export const remoteHelp = {
 	description: "Let a paired phone follow and control this PC's sessions",
 } satisfies CommandMetadata;
