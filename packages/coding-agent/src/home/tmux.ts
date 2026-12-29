@@ -13,7 +13,7 @@ import * as path from "node:path";
 import type { SgrOptions } from "@oh-my-pi/pi-utils/vterm";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
+import { inputFolder, SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
 import {
 	CHANGED,
 	commandLine,
@@ -237,6 +237,14 @@ class TmuxWorkspace implements Workspace {
 	}
 
 	async tidy(): Promise<void> {
+		// What a Home that ended was passing on to a pane.
+		const folder = inputFolder();
+		const left = await fs.promises.readdir(folder).catch(error => {
+			if (isEnoent(error)) return [];
+			throw error;
+		});
+		for (const name of left)
+			if (!running(Number(name.split("-")[0]))) await fs.promises.rm(path.join(folder, name), { force: true });
 		if (!$which("tmux")) return;
 		for (const server of this.#servers) {
 			if (!fs.existsSync(server.socket)) continue;

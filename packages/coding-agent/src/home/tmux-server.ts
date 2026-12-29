@@ -110,12 +110,13 @@ export async function tmux(server: Server, args: readonly string[], wrap: readon
 		stdout: "pipe",
 		stderr: "pipe",
 		timeout: TIMEOUT_MS,
+		killSignal: "SIGKILL",
 	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
+	const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+	const exitCode = await child.exited;
+	// A server that does not answer, as one that is stopped, holds on to the output of its client: no end of it comes.
+	if (child.signalCode) throw new Error("tmux did not answer");
+	const [stdout, stderr] = await output;
 	if (exitCode !== 0) throw new Error(stderr.trim() || `tmux ${args[0]} failed`);
 	return stdout;
 }
