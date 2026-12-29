@@ -962,6 +962,39 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 		TEST_MS,
 	);
 
+	it.skipIf(process.platform !== "linux")(
+		"keeps up on a terminal that takes 100 KB a second: ctrl+c answers soon, memory stays, the screen and modes come right",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-x", "160", "-y", "44", "--", "sh", "-i"]);
+			await lab.tmux(["set-option", "-g", "mouse", "on"]);
+			const [window] = await lab.windows();
+			const events = lab.events();
+			const slow = Bun.spawn(
+				[
+					process.execPath,
+					path.join(import.meta.dir, "fixtures/slow-terminal.ts"),
+					window!.id,
+					events.file,
+					"100000",
+				],
+				{
+					env: lab.env,
+					stdout: "pipe",
+					stderr: "inherit",
+				},
+			);
+			const seen = JSON.parse((await new Response(slow.stdout).text()).trim());
+			expect(seen.answered).toBeLessThan(1_000);
+			expect(Math.max(...seen.megabytes) - Math.min(...seen.megabytes)).toBeLessThan(20);
+			expect(seen.shown.slice(0, 44)).toEqual(seen.pane.slice(0, 44));
+			expect(seen.modes).toEqual({ "1000": false, "1006": false, "2004": true });
+			expect(seen.drops).toBeGreaterThan(0);
+			expect(events.read()).toBe("closed\n");
+		},
+		TEST_MS,
+	);
+
 	const resurrect = [
 		path.join(os.homedir(), "tmux-resurrect"),
 		path.join(os.homedir(), ".tmux/plugins/tmux-resurrect"),
