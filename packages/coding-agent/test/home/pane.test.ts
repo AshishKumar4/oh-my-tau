@@ -371,7 +371,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		"gives a click made while it opens to a program that asked for the mouse",
 		async () => {
 			await using lab = new Lab();
-			const program = "printf '\\033[?1000h\\033[?1006h'; exec cat -v";
+			const program = "printf '\\033[1;45Hready\\n\\033[?1000h\\033[?1006h'; exec cat -v";
 			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "clicked", "--", "sh", "-c", program]);
 			await until(
 				async () => (await lab.tmux(["display-message", "-p", "-t", "=work:", "#{mouse_sgr_flag}"])).trim() === "1",
@@ -380,9 +380,11 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using pty = new Pty(66, 25);
 			await using home = new Home(lab, pty);
 			await home.listing("clicked");
-			// The key that opens it and a click at row 5, column 10 of the terminal, the pane's too, in one read.
-			pty.type("\r\x1b[<0;10;5M\x1b[<0;10;5m");
-			await until(() => showing(lab, "=work:", "^[[<0;10;5M^[[<0;10;5m"), "the click in the program");
+			await until(() => pty.sees("ready"), "the pane beside the covering sidebar");
+			// The key that opens it and a click at row 5, column 50 of the terminal, the pane's too, in one read: the
+			// click is where the user saw the pane.
+			pty.type("\r\x1b[<0;50;5M\x1b[<0;50;5m");
+			await until(() => showing(lab, "=work:", "^[[<0;50;5M^[[<0;50;5m"), "the click in the program");
 		},
 		TEST_MS,
 	);
