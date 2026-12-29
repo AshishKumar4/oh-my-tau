@@ -12,17 +12,12 @@ import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
-import {
-	BACK_KEY,
-	type OpenPane,
-	type TerminalPane,
-	type TerminalWindow,
-	type Workspace,
-} from "../../../home/workspace";
+import { BACK_KEY, type TerminalPane, type TerminalWindow, type Workspace } from "../../../home/workspace";
 import type { HubSession } from "../../../remote/hub";
 import type { RecentWork } from "../../../remote/pc";
 import { splitCardTitle } from "../../../utils/title-card";
 import { shortenPath } from "../../../utils/render-utils";
+import { type PaneScreen, Selections } from "./pane-screen";
 
 const WINDOWS_MS = 1_000;
 const PICTURE_MS = 400;
@@ -84,7 +79,16 @@ export interface HomeOptions {
 	cwd: string;
 	/** Opens the window of `row` within Home, as {@link HomeModel.opened}; settles once the user is back. */
 	open(row: HomeRow): Promise<void>;
+	/** Puts `text` on the user's clipboard. */
+	copy(text: string): void;
 	quit(): void;
+}
+
+/** What a notice says of a copy: how many lines, or characters of one. */
+function copied(text: string): string {
+	const lines = text.split("\n").length;
+	const characters = [...text].length;
+	return lines > 1 ? `Copied ${lines} lines` : `Copied ${characters} character${characters === 1 ? "" : "s"}`;
 }
 
 /** Text from elsewhere on one row: titles, names and paths may hold escape sequences. */
@@ -173,7 +177,12 @@ export class HomeModel {
 	readonly #picture = signal<{ of: string; rows: readonly string[] } | undefined>(undefined);
 	readonly notice = signal<{ text: string; isProblem: boolean } | undefined>(undefined);
 	/** The pane open within Home, under a line naming its row: what the user types goes to it. */
-	readonly opened = signal<{ readonly pane: OpenPane; readonly row: HomeRow } | undefined>(undefined);
+	readonly opened = signal<{ readonly screen: PaneScreen; readonly row: HomeRow } | undefined>(undefined);
+	/** One selection for all panes of Home; a copy of it says so. */
+	readonly selections = new Selections(text => {
+		this.#options.copy(text);
+		this.say(copied(text));
+	});
 	/** Ticks once a second, for the times in the list. */
 	readonly now = signal(Date.now());
 	readonly choices = signal<readonly Choice[] | undefined>(undefined);
@@ -622,7 +631,7 @@ export class HomeModel {
 	#comeBack(): void {
 		this.#hasLeft = true;
 		this.#typedAt = -Infinity;
-		this.opened.peek()?.pane.close();
+		this.opened.peek()?.screen.pane.close();
 		this.opened.set(undefined);
 	}
 
@@ -642,7 +651,7 @@ export class HomeModel {
 		const opened = this.opened.peek();
 		if (opened) {
 			this.#typedAt = performance.now();
-			opened.pane.paste(text);
+			opened.screen.paste(text);
 		} else if (this.#isStray()) return true;
 		else if (this.isTyping()) this.#type(this.input.peek() + stripControl(text).replace(/\s+/g, " "));
 		return true;
@@ -662,7 +671,7 @@ export class HomeModel {
 			if (key.id === BACK_KEY) this.#comeBack();
 			else {
 				this.#typedAt = performance.now();
-				opened.pane.key(key);
+				opened.screen.key(key);
 			}
 			return true;
 		}
@@ -724,7 +733,8 @@ export class HomeModel {
 			this.move(event.button === "wheel-up" ? -1 : 1);
 			return true;
 		}
-		if (event.row > 0) opened.pane.mouse(event, event.row - 1, event.col);
+		// A press goes on wherever the mouse goes, as past the top edge.
+		if (event.row > 0 || opened.screen.isHolding) opened.screen.mouse(event, event.row - 1, event.col);
 		else if (event.col < BACK_COLUMNS && event.button === "left" && event.action === "press") this.#comeBack();
 		return true;
 	}

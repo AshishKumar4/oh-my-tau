@@ -242,6 +242,16 @@ export class Terminal {
 	#state: "ground" | "escape" | "intermediate" | "csi" | "string" = "ground";
 	#sequence = "";
 	#stringEscape = false;
+	/** What began the string: `]` an OSC, `P` a DCS, `_` an APC, `^` a PM. */
+	#stringKind = "";
+	/** The string so far, for those who asked for strings, while it is within what one of them takes. */
+	#stringBody: string | undefined;
+	#stringListeners = new Set<{
+		readonly listener: (kind: "osc" | "dcs", body: string) => void;
+		readonly limit: number;
+	}>();
+	/** The most any of them takes: past it, the string is dropped as it comes. */
+	#stringLimit = 0;
 	#decoder = new TextDecoder();
 	#dataListeners = new Set<(data: string) => void>();
 	#disposed = false;
@@ -301,6 +311,8 @@ export class Terminal {
 		this.#state = previous.#state;
 		this.#sequence = previous.#sequence;
 		this.#stringEscape = previous.#stringEscape;
+		this.#stringKind = previous.#stringKind;
+		this.#stringBody = this.#stringListeners.size > 0 ? previous.#stringBody : undefined;
 		this.#decoder = previous.#decoder;
 	}
 
@@ -342,10 +354,39 @@ export class Terminal {
 		return { dispose: () => this.#dataListeners.delete(listener) };
 	}
 
+	/**
+	 * Tells `listener` of each OSC and DCS string the program writes, without its introducer and terminator, as of a
+	 * clipboard write; one longer than `limit` characters is dropped, as a terminal with a buffer of that size does.
+	 */
+	onString(listener: (kind: "osc" | "dcs", body: string) => void, limit: number): Disposable {
+		const entry = { listener, limit };
+		this.#stringListeners.add(entry);
+		this.#stringLimit = Math.max(this.#stringLimit, limit);
+		return {
+			dispose: () => {
+				this.#stringListeners.delete(entry);
+				this.#stringLimit = Math.max(0, ...[...this.#stringListeners].map(other => other.limit));
+			},
+		};
+	}
+
 	/** Releases parser state and event listeners. */
 	dispose(): void {
 		this.#disposed = true;
 		this.#dataListeners.clear();
+		this.#stringListeners.clear();
+		this.#stringLimit = 0;
+	}
+
+	/** The end of a string, whose last `trim` characters began its terminator. */
+	#endString(trim: number): void {
+		this.#state = "ground";
+		this.#stringEscape = false;
+		const body = this.#stringBody?.slice(0, trim || undefined);
+		this.#stringBody = undefined;
+		if (body === undefined) return;
+		const kind = this.#stringKind === "]" ? "osc" : "dcs";
+		for (const { listener, limit } of this.#stringListeners) if (body.length <= limit) listener(kind, body);
 	}
 
 	#emitData(data: string): void {
@@ -378,14 +419,16 @@ export class Terminal {
 			const char = code > 0xffff ? text.slice(index, index + 2) : text[index]!;
 			index += char.length;
 			if (this.#state === "string") {
-				if (this.#stringEscape && char === "\\") {
-					this.#state = "ground";
-					this.#stringEscape = false;
-				} else if (char === "\x07") {
-					this.#state = "ground";
-					this.#stringEscape = false;
+				// ST ends any string; BEL an OSC only, and is a byte of any other.
+				if ((this.#stringEscape && char === "\\") || (char === "\x07" && this.#stringKind === "]")) {
+					this.#endString(this.#stringEscape ? -1 : 0);
 				} else {
 					this.#stringEscape = char === "\x1b";
+					if (this.#stringBody !== undefined) {
+						this.#stringBody += char;
+						// One more for the terminator that may be beginning.
+						if (this.#stringBody.length > this.#stringLimit + 1) this.#stringBody = undefined;
+					}
 				}
 				continue;
 			}
@@ -504,6 +547,8 @@ export class Terminal {
 			case "^":
 				this.#state = "string";
 				this.#stringEscape = false;
+				this.#stringKind = char;
+				this.#stringBody = this.#stringListeners.size > 0 && (char === "]" || char === "P") ? "" : undefined;
 				break;
 			case "7":
 				this.#saveCursor();

@@ -6,7 +6,8 @@
  *     prints `{"value": result}` as one line of JSON, or `{"error": message}`; `session` is the phone's start
  *   workspace.ts open <pane> <events> [columns rows]
  *     opens the pane, as JSON of the list, in a room of `columns` x `rows` (100 x 30), appends `open` to the file <events> once it shows,
- *     and `closed` or `error <message>` when it ends; SIGUSR2 closes it, as the back key would
+ *     `copied <JSON text>` for what its program puts on the clipboard, and `closed` or `error <message>` when it ends;
+ *     SIGUSR2 closes it, as the back key would
  */
 import * as fs from "node:fs";
 import { tmuxWorkspace } from "../../../src/home/tmux";
@@ -17,7 +18,9 @@ const workspace = tmuxWorkspace(Bun.env.OMOI_SERVERS ? { servers: Bun.env.OMOI_S
 
 if (op === "open") {
 	const [listed, events, columns = "100", rows = "30"] = args;
-	const pane = workspace.open(JSON.parse(listed!), { columns: Number(columns), rows: Number(rows) });
+	const pane = workspace.open(JSON.parse(listed!), { columns: Number(columns), rows: Number(rows) }, text =>
+		fs.appendFileSync(events!, `copied ${JSON.stringify(text)}\n`),
+	);
 	process.on("SIGUSR2", () => pane.close());
 	const shown = setInterval(() => {
 		if (pane.version() === 0) return;

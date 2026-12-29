@@ -6,11 +6,10 @@
  */
 import { type Accessor, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
-import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { $which, getDaemonDir, logger, toError } from "@oh-my-pi/pi-utils";
-import { cellSgr, type SgrOptions, styledRow, Terminal, tmuxWidth, VS16 } from "@oh-my-pi/pi-utils/vterm";
+import { cellSgr, Terminal, tmuxWidth, VS16 } from "@oh-my-pi/pi-utils/vterm";
 import { commands, type Reply, TmuxControl } from "./tmux-control";
 import {
 	CHANGED,
@@ -25,7 +24,7 @@ import {
 	tmux,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, PaneView, TerminalPane } from "./workspace";
+import type { OpenPane, TerminalPane } from "./workspace";
 
 /** Marks a window whose size a Home set, with the pid of that Home. */
 export const SIZED_BY = "@omoi-home";
@@ -41,8 +40,19 @@ const RESET = "\x1b[0m";
 const SO = "\x0e";
 const SI = "\x0f";
 
-/** What Home learns of a pane before it connects, in this order. */
-const FACTS = ["pid", "session_id", "window_id", "pane_id", "pane_pid", "window_panes", "pane_synchronized"] as const;
+/** What Home learns of a pane before it connects, in this order: of the pane, and what tmux passes on of its program. */
+const FACTS = [
+	"pid",
+	"session_id",
+	"window_id",
+	"pane_id",
+	"pane_pid",
+	"window_panes",
+	"pane_synchronized",
+	"set-clipboard",
+	"allow-passthrough",
+	"input-buffer-size",
+] as const;
 
 /** What a picture of the pane holds besides its rows, in this order. */
 const PICTURE = [
@@ -98,9 +108,14 @@ function cursorStyleOf(shape: string, blinking: boolean): number {
 	return still ? still - Number(blinking) : 0;
 }
 
+/** The characters of a capture's text, without the styles, links and shifts of `capture-pane -e`. */
+function plainOf(text: string): string {
+	return text.replace(/\x1b\[[0-9;:]*m|\x1b\]8;[^\x07\x1b]*(?:\x1b\\|\x07)|[\x0e\x0f]/g, "");
+}
+
 /** How many columns tmux gives text of a capture: its styles, links and shifts take none. */
 export function columnsOf(text: string): number {
-	const plain = text.replace(/\x1b\[[0-9;:]*m|\x1b\]8;[^\x07\x1b]*(?:\x1b\\|\x07)|[\x0e\x0f]/g, "");
+	const plain = plainOf(text);
 	let columns = 0;
 	let last = 0;
 	for (const char of plain) {
@@ -168,11 +183,45 @@ export function tabsOf(listed: string): number[] {
 	return listed.split(",").filter(Boolean).map(Number);
 }
 
+/** How many characters of `text` are not blanks. */
+function inked(text: string): number {
+	let count = 0;
+	for (const char of text) if (char !== " ") count++;
+	return count;
+}
+
+/**
+ * Which rows of a capture go on from the row before: `joined` is the same capture with `-J`, a line of each line the
+ * program wrote, wrapped over rows or not. Each takes the rows that hold its characters. Blank rows after a wrap are
+ * taken as rows of their own, which copy as nothing either way. None when the two do not agree.
+ */
+export function wrapsOf(rows: readonly string[], joined: readonly string[]): boolean[] | undefined {
+	const continues = rows.map(() => false);
+	let row = 0;
+	for (const line of joined) {
+		if (row >= rows.length) return undefined;
+		const want = inked(line);
+		let got = inked(plainOf(rows[row++]!));
+		while (got < want && row < rows.length) {
+			continues[row] = true;
+			got += inked(plainOf(rows[row++]!));
+		}
+		if (got !== want) return undefined;
+	}
+	return rows.slice(row).every(left => inked(plainOf(left)) === 0) ? continues : undefined;
+}
+
 /**
  * A terminal holding what tmux shows of a pane: its history and screens as `capture-pane -e` wrote them (`main`, and
- * `saved`, the normal screen while the alternate one is on), its cursor, margins, tabs and modes.
+ * `saved`, the normal screen while the alternate one is on), which rows of `main` go on from the row before, as
+ * {@link wrapsOf} tells from `joined`, its cursor, margins, tabs and modes.
  */
-export function screenOf(picture: Picture, main: readonly string[], saved: readonly string[]): Terminal {
+export function screenOf(
+	picture: Picture,
+	main: readonly string[],
+	saved: readonly string[],
+	joined: readonly string[],
+): Terminal {
 	const number = (key: keyof Picture) => Number(picture[key]) || 0;
 	const on = (key: keyof Picture) => picture[key] === "1";
 	const terminal = new Terminal({
@@ -193,6 +242,13 @@ export function screenOf(picture: Picture, main: readonly string[], saved: reado
 		terminal.write(`${moveTo(number("alternate_saved_y"), number("alternate_saved_x"))}\x1b[?1049h\x1b[H`);
 		writeCapture(terminal, main.slice(history), tabs, carried);
 	} else writeCapture(terminal, main, tabs);
+	const wraps = wrapsOf(main, joined);
+	if (!wraps) logger.warn("A capture of a tmux pane and its joined lines do not agree: copies of it break each row");
+	for (const [row, continues] of (wraps ?? []).entries()) {
+		const buffer = alternate && row >= history ? terminal.buffer.alternate : terminal.buffer.normal;
+		const line = buffer.getLine(alternate && row >= history ? row - history : row);
+		if (line) line.isWrapped = continues;
+	}
 	const upper = number("scroll_region_upper");
 	let modes = `\x1b[${upper + 1};${number("scroll_region_lower") + 1}r`;
 	if (on("origin_flag")) modes += "\x1b[?6h";
@@ -573,7 +629,7 @@ export class TmuxPane implements OpenPane {
 	readonly #version = signal(0);
 	readonly #target: Target;
 	readonly #listed: TerminalPane;
-	readonly #sgr: SgrOptions;
+	readonly #copy: (text: string) => void;
 	readonly #leave = Promise.withResolvers<void>();
 	#room: { columns: number; rows: number };
 	#ids: Ids | undefined;
@@ -598,16 +654,14 @@ export class TmuxPane implements OpenPane {
 	#paused = new Set<string>();
 	#redraw: Timer | undefined;
 	#drawn = 0;
-	/** How many rows above the live screen the view shows; 0 follows the pane. */
-	#scroll = 0;
-	#left = 0;
-	#top = 0;
+	/** What tmux passes on of what the program writes for the terminal outside it. */
+	#passing = { clipboard: false, passthrough: false, limit: 0 };
 
-	constructor(listed: TerminalPane, room: { columns: number; rows: number }, sgr: SgrOptions = {}) {
+	constructor(listed: TerminalPane, room: { columns: number; rows: number }, copy: (text: string) => void) {
 		this.#target = targetOf(listed.id);
 		this.#listed = listed;
 		this.#room = room;
-		this.#sgr = sgr;
+		this.#copy = copy;
 		// Settled by whichever comes first: the user, the pane's end, a failure; awaited only while open.
 		this.#leave.promise.catch(() => undefined);
 		this.closed = this.#run();
@@ -622,41 +676,6 @@ export class TmuxPane implements OpenPane {
 		return this.#terminal;
 	}
 
-	view(columns: number, rows: number): PaneView {
-		this.#version();
-		const terminal = this.#terminal;
-		if (!terminal) return { rows: [] };
-		const buffer = terminal.buffer.active;
-		const cursorX = Math.min(terminal.cols - 1, buffer.cursorX);
-		const cursorY = buffer.cursorY;
-		// A pane wider or taller than the room shows from its top left, moved along so that the cursor stays in view.
-		const fit = (offset: number, at: number, room: number, size: number) =>
-			Math.max(0, Math.min(size - room, at < offset ? at : at >= offset + room ? at - room + 1 : offset));
-		this.#left = fit(this.#left, cursorX, columns, terminal.cols);
-		this.#top = fit(this.#top, cursorY, rows, terminal.rows);
-		const first = buffer.baseY + this.#top - this.#scroll;
-		const shown: string[] = [];
-		for (let row = 0; row < Math.min(rows, terminal.rows); row++) {
-			const line = buffer.getLine(first + row);
-			const text = line ? styledRow(line, this.#sgr, this.#left, this.#left + columns) : "";
-			shown.push(text.includes("\x1b[") ? `${text}${RESET}` : text);
-		}
-		const seen = this.#scroll === 0 && terminal.modes.cursorVisible;
-		const cursor = seen ? { row: cursorY - this.#top, col: cursorX - this.#left } : undefined;
-		return cursor && cursor.row < rows && cursor.col < columns ? { rows: shown, cursor } : { rows: shown };
-	}
-
-	cursorStyle(): number {
-		this.#version();
-		return this.#terminal?.modes.cursorStyle ?? 0;
-	}
-
-	mouseTracking(): MouseTracking {
-		this.#version();
-		const tracking = this.#terminal?.modes.mouseTrackingMode ?? "none";
-		return tracking === "any" ? "any" : tracking === "drag" ? "drag" : "click";
-	}
-
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
 		if (event.kind === "release") return;
 		// Text goes as it is; the other keys by name.
@@ -669,17 +688,9 @@ export class TmuxPane implements OpenPane {
 		if (text) this.#take({ kind: "paste", text });
 	}
 
-	mouse(event: MouseEvent, row: number, col: number): void {
-		const terminal = this.#terminal;
-		const x = col + this.#left;
-		const y = row + this.#top;
-		// Before the first picture, what the program asked for is not known yet: the event waits in line.
-		if (!terminal || mouseReport(event, x, y, terminal.modes)) return this.#take({ kind: "mouse", event, x, y });
-		if (event.button !== "wheel-up" && event.button !== "wheel-down") return;
-		// The program did not ask for the mouse: the wheel goes through what the pane showed before.
-		const history = terminal.buffer.active.baseY;
-		this.#scroll = Math.max(0, Math.min(history, this.#scroll + (event.button === "wheel-up" ? 3 : -3)));
-		this.#changed();
+	mouse(event: MouseEvent, x: number, y: number): void {
+		// Written as the program asks once it shows: before, what it asked for is not known yet.
+		this.#take({ kind: "mouse", event, x, y });
 	}
 
 	resize(columns: number, rows: number): void {
@@ -756,6 +767,11 @@ export class TmuxPane implements OpenPane {
 			target: `${known.session_id}:${known.window_id}.${known.pane_id}`,
 		};
 		this.#ids = ids;
+		this.#passing = {
+			clipboard: known["set-clipboard"] === "on",
+			passthrough: known["allow-passthrough"] !== "off",
+			limit: Number(known["input-buffer-size"]),
+		};
 		const control = new TmuxControl(
 			[
 				binary,
@@ -827,6 +843,8 @@ export class TmuxPane implements OpenPane {
 			`display-message -p -t ${target} ${quote(formatOf(PICTURE))}`,
 			`capture-pane -p -e -N -S - -E - -t ${target}`,
 			`capture-pane -p -e -N -a -q -t ${target}`,
+			// Of the same rows, a line of each line the program wrote: which rows a wrap goes on in.
+			`capture-pane -p -J -S - -E - -t ${target}`,
 		];
 		lines.push(...this.#setup.splice(0));
 		const asked: Asked = { count: lines.length, resumes: this.#paused.has(ids.pane) };
@@ -846,7 +864,7 @@ export class TmuxPane implements OpenPane {
 		this.#picturing = false;
 		const ids = this.#ids;
 		if (!ids) return;
-		const [facts, main, saved] = replies;
+		const [facts, main, saved, joined] = replies;
 		const picture = fieldsOf(PICTURE, facts?.lines[0] ?? "");
 		const intact = replies.length === asked.count && replies.every(reply => reply.ok);
 		// The pane is gone, runs another program, or remain-on-exit holds it dead: Home goes back, and says so if the
@@ -857,7 +875,8 @@ export class TmuxPane implements OpenPane {
 			return;
 		}
 		if (asked.resumes && !this.#pausedLately) this.#paused.delete(ids.pane);
-		const next = screenOf(picture, main!.lines, saved!.lines);
+		const next = screenOf(picture, main!.lines, saved!.lines, joined!.lines);
+		next.onString((kind, body) => this.#passOn(kind, body), this.#passing.limit);
 		// The screen it takes the place of read the pane up to the picture: what no picture shows comes from there,
 		// but for what tmux dropped while the pane was paused.
 		if (this.#terminal) next.continueFrom(this.#terminal, asked.resumes);
@@ -867,6 +886,19 @@ export class TmuxPane implements OpenPane {
 			this.#again = false;
 			void this.#picture().catch(() => undefined);
 		} else this.#pump();
+	}
+
+	/**
+	 * What the program writes for the terminal outside, which tmux passes on as the server says: a copy to the clipboard,
+	 * OSC 52, with set-clipboard on, or in its passthrough with allow-passthrough on. Nothing else of a passthrough, as of
+	 * an image, has its place in Home; a question for the clipboard is never passed on.
+	 */
+	#passOn(kind: "osc" | "dcs", body: string): void {
+		const passthrough = /^tmux;\x1b\x1b\](.*?)(?:\x07|\x1b\x1b\\)$/s.exec(body);
+		const osc = kind === "osc" ? this.#passing.clipboard && body : this.#passing.passthrough && passthrough?.[1];
+		const [, data] = /^52;[^;]*;([A-Za-z0-9+/=]+)$/.exec(osc || "") ?? [];
+		const text = data && Buffer.from(data, "base64").toString("utf8");
+		if (text) this.#copy(text);
 	}
 
 	#output(pane: string, data: Uint8Array): void {
@@ -915,11 +947,6 @@ export class TmuxPane implements OpenPane {
 	/** Takes what the user did, in order: what one read of the terminal brought goes in one batch. */
 	#take(input: Input): void {
 		if (!this.#taking) return;
-		if (this.#scroll !== 0) {
-			// Typing brings the view back to the live screen.
-			this.#scroll = 0;
-			this.#changed();
-		}
 		this.#queue.push(input);
 		if (this.#queued) return;
 		this.#queued = true;

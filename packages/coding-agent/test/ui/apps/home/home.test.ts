@@ -7,6 +7,7 @@ import type { OpenPane, TerminalWindow, Workspace } from "../../../../src/home/w
 import type { HubSession } from "../../../../src/remote/hub";
 import { Home } from "../../../../src/ui/apps/home/home";
 import { HomeModel, type HomeRow } from "../../../../src/ui/apps/home/model";
+import { PaneScreen } from "../../../../src/ui/apps/home/pane-screen";
 import { paintAppRows, paintStyledRows } from "../harness";
 
 const env = staticEnvironment(loadThemeSync("dark"));
@@ -97,6 +98,7 @@ async function open(
 		hub,
 		workspace,
 		cwd: "/work/here",
+		copy: () => {},
 		open: async (row: HomeRow) => {
 			opened.push(row.name);
 			await within?.(row, model);
@@ -312,9 +314,7 @@ test("what is typed as a pane ends by itself closes nothing in the list", async 
 	const pane: OpenPane = {
 		closed: ended.promise,
 		version: () => 0,
-		view: () => ({ rows: [] }),
-		cursorStyle: () => 0,
-		mouseTracking: () => "click",
+		terminal: undefined,
 		key() {},
 		paste() {},
 		mouse() {},
@@ -322,7 +322,7 @@ test("what is typed as a pane ends by itself closes nothing in the list", async 
 		close() {},
 	};
 	const home = await open([session(1, "docs", "idle")], [windowOf(1), windowOf(2)], async (row, model) => {
-		model.opened.set({ pane, row });
+		model.opened.set({ screen: new PaneScreen(pane, model.selections), row });
 		await pane.closed;
 		model.opened.set(undefined);
 	});
