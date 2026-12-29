@@ -74,8 +74,12 @@ export class Wire implements AsyncDisposable {
 	#ended = false;
 	bytesIn = 0;
 	bytesOut = 0;
+	/** Every frame each way, in order, when asked to keep them. */
+	readonly log: { from: "client" | "hub"; frame: Frame }[] = [];
+	readonly #keep: boolean;
 
-	constructor(command: readonly string[], env?: Record<string, string>) {
+	constructor(command: readonly string[], env?: Record<string, string>, keep = false) {
+		this.#keep = keep;
 		this.child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		void this.#read();
 	}
@@ -91,6 +95,7 @@ export class Wire implements AsyncDisposable {
 			for (const line of lines) {
 				if (!line) continue;
 				const frame: Frame = JSON.parse(line);
+				if (this.#keep) this.log.push({ from: "hub", frame });
 				const answer = frame.t === "result" ? this.#answers.get(String(frame.id)) : undefined;
 				const taker = this.#takers.find(({ take }) => take(frame));
 				if (answer) answer.resolve(frame);
@@ -105,6 +110,7 @@ export class Wire implements AsyncDisposable {
 	}
 
 	send(frame: Frame): void {
+		if (this.#keep) this.log.push({ from: "client", frame });
 		const text = `${JSON.stringify(frame)}\n`;
 		this.bytesOut += Buffer.byteLength(text);
 		this.child.stdin.write(text);

@@ -4,9 +4,12 @@
  * steps (`screen.ts`): the next one once fewer than two are on the way, with the newest state, never more than 60 a
  * second. So a slow network shows the newest screen, not a backlog.
  *
+ * With `sizes`, the window takes the size of the client's room, as Home gives it when the user goes in: the latest
+ * view to ask has it, here or in any other Home or service; one that lost it goes on looking and hears `sizes:false`.
+ *
  *   client {v, op:"view", pane:{id, pid}, columns, rows, sizes}
  *   hub    {v, n, ...step}                              the last one has `end`
- *   client {v, ack:n}   {v, input:[...]}   {v, size:[columns, rows]}   {v, close:true}
+ *   client {v, ack:n}   {v, input:[...]}   {v, size:[columns, rows]}   {v, sizes:true}   {v, close:true}
  */
 import { createRoot, effect, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
@@ -68,15 +71,21 @@ export class PaneView {
 	#timer: NodeJS.Timeout | undefined;
 	/** What the program copied since the last step. */
 	#clip: string | undefined;
+	/** Whether the client last heard that this view sizes the window. */
+	#sizing = false;
 	/** The client closed it: it hears nothing more. */
 	#closing = false;
 	#ended = false;
 
-	/** Opens `pane` in a room of `columns` x `rows` for `send`; `gone` hears that nothing more comes. */
+	/**
+	 * Opens `pane` in a room of `columns` x `rows` for `send`, and gives its window that size if `sizes`; `gone` hears
+	 * that nothing more comes.
+	 */
 	constructor(
 		v: ViewName,
 		pane: { id: string; pid: number },
 		room: { columns: number; rows: number },
+		sizes: boolean,
 		send: (frame: object) => void,
 		gone: () => void,
 	) {
@@ -86,9 +95,12 @@ export class PaneView {
 			this.#clip = text;
 			this.#changes();
 		});
+		if (sizes) this.#pane.takeRoom();
 		this.#stopWatching = createRoot(dispose => {
 			effect(() => {
 				this.#pane.version();
+				this.#pane.sizing();
+				this.#pane.title();
 				untrack(() => this.#changes());
 			});
 			return dispose;
@@ -104,8 +116,8 @@ export class PaneView {
 	}
 
 	/**
-	 * The view a `{v, op:"view", pane:{id, pid}, columns, rows}` request asks for, or why it cannot be opened, as the
-	 * client hears it in `end`.
+	 * The view a `{v, op:"view", pane:{id, pid}, columns, rows, sizes}` request asks for, or why it cannot be opened, as
+	 * the client hears it in `end`.
 	 */
 	static open(
 		v: ViewName,
@@ -117,7 +129,7 @@ export class PaneView {
 		if (!isRecord(pane) || typeof pane.id !== "string" || !isCount(pane.pid)) return "Name the pane and its pid";
 		if (!isCount(columns) || !isCount(rows)) return "Give the room as columns and rows";
 		try {
-			return new PaneView(v, { id: pane.id, pid: pane.pid }, { columns, rows }, send, gone);
+			return new PaneView(v, { id: pane.id, pid: pane.pid }, { columns, rows }, request.sizes === true, send, gone);
 		} catch (error) {
 			return toError(error).message;
 		}
@@ -133,6 +145,7 @@ export class PaneView {
 		if (Array.isArray(frame.input)) for (const input of frame.input) if (isRecord(input)) this.#input(input);
 		if (Array.isArray(frame.size) && isCount(frame.size[0]) && isCount(frame.size[1]))
 			pane.resize(frame.size[0], frame.size[1]);
+		if (frame.sizes === true) pane.takeRoom();
 		if (frame.close === true) this.close();
 	}
 
@@ -180,9 +193,11 @@ export class PaneView {
 		// Before the first picture there is nothing to show; the picture changes the version.
 		if (!terminal) return;
 		this.#changed = false;
-		const step = this.#encoder.step(terminal, undefined);
+		const step = this.#encoder.step(terminal, this.#pane.title() || undefined);
 		if (this.#clip !== undefined) step.clip = this.#clip;
 		this.#clip = undefined;
+		const sizing = this.#pane.sizing();
+		if (sizing !== this.#sizing) step.sizes = this.#sizing = sizing;
 		if (Object.keys(step).length === 0) return;
 		this.#sentAt = performance.now();
 		this.#send({ v: this.#v, n: ++this.#n, ...step });

@@ -21,7 +21,7 @@ export interface Line {
 const BLANK: Cell = { chars: " ", width: 1, style: 0 };
 
 export class ScreenClient {
-	readonly v: string;
+	readonly v: string | number;
 	readonly #wire: Wire;
 	/** How long the client waits before it acknowledges a step, as a slow network would. */
 	readonly #ackMs: number;
@@ -40,7 +40,7 @@ export class ScreenClient {
 	readonly steps: Frame[] = [];
 	#heard = Promise.withResolvers<void>();
 
-	constructor(wire: Wire, v: string, ackMs = 0) {
+	constructor(wire: Wire, v: string | number, ackMs = 0) {
 		this.#wire = wire;
 		this.v = v;
 		this.#ackMs = ackMs;
@@ -85,18 +85,24 @@ export class ScreenClient {
 	async until(check: () => boolean, ms = 15_000): Promise<void> {
 		const deadline = Date.now() + ms;
 		while (!check()) {
-			if (Date.now() > deadline) throw new Error("Gave up waiting for the screen");
+			if (Date.now() > deadline)
+				throw new Error(`Gave up waiting for ${check}; the screen shows:\n${this.text().join("\n").trim()}`);
 			await Promise.race([this.#heard.promise, Bun.sleep(50)]);
 		}
 	}
 
 	text(): string[] {
-		return this.screen.map(line => line.cells.map(cell => (cell.width === 0 ? "" : cell.chars)).join("").trimEnd());
+		return this.screen.map(line =>
+			line.cells
+				.map(cell => (cell.width === 0 ? "" : cell.chars))
+				.join("")
+				.trimEnd(),
+		);
 	}
 
 	/** History lines `[from, to)`, asked in answers of at most 500, into {@link history}. */
 	async fetch(from: number, to: number): Promise<void> {
-		for (let start = from; start < to; ) {
+		for (let start = from; start < to;) {
 			const { data, error } = await this.#wire.ask("lines", { v: this.v, from: start, to });
 			if (error) throw new Error(String(error));
 			const { rows, styles } = data as Pick<Step, "rows" | "styles">;
@@ -116,7 +122,8 @@ export class ScreenClient {
 		if (step.scroll) {
 			const k = step.scroll;
 			// On the normal screen the rows that leave are history now, numbered on from the top.
-			if (!this.modes.alternate) for (let at = 0; at < k; at++) this.history.set(this.lines[1] + at, this.screen[at]!);
+			if (!this.modes.alternate)
+				for (let at = 0; at < k; at++) this.history.set(this.lines[1] + at, this.screen[at]!);
 			this.screen = [...this.screen.slice(k), ...Array.from({ length: k }, () => this.#line([], false))];
 		}
 		this.#learn(step.styles);
@@ -159,7 +166,11 @@ export class ScreenClient {
 		const { f, b, u, a = "", l } = this.styles.get(style) ?? {};
 		const attrs = defaultAttributes();
 		const color = (value: Style["f"]): [0 | 1 | 2, number] =>
-			value === undefined ? [0, 0] : typeof value === "number" ? [1, value] : [2, Number.parseInt(value.slice(1), 16)];
+			value === undefined
+				? [0, 0]
+				: typeof value === "number"
+					? [1, value]
+					: [2, Number.parseInt(value.slice(1), 16)];
 		[attrs.fgMode, attrs.fg] = color(f);
 		[attrs.bgMode, attrs.bg] = color(b);
 		[attrs.ulMode, attrs.ul] = color(u);

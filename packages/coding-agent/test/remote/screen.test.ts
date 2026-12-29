@@ -95,7 +95,20 @@ async function compare(home: Home, client: ScreenClient, target: string, program
 		await client.quiet();
 		const format = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_tabs} #{history_size}";
 		const [facts = "", screen = ""] = (
-			await home.tmux(["display-message", "-p", "-t", target, format, ";", "capture-pane", "-p", "-e", "-N", "-t", target])
+			await home.tmux([
+				"display-message",
+				"-p",
+				"-t",
+				target,
+				format,
+				";",
+				"capture-pane",
+				"-p",
+				"-e",
+				"-N",
+				"-t",
+				target,
+			])
 		).split(/\n(.*)/s);
 		const [width = 0, height = 0, x, y, visible, , history = 0] = facts.split(" ").map(Number);
 		const tabs = tabsOf(facts.split(" ")[5] ?? "");
@@ -180,8 +193,14 @@ async function program(
 	wire.send({ v: "view", close: true });
 }
 
-const typed = (value: string): Act => client => client.send([text(value)]);
-const entered = (value: string): Act => client => client.send([text(value), key("Enter")]);
+const typed =
+	(value: string): Act =>
+	client =>
+		client.send([text(value)]);
+const entered =
+	(value: string): Act =>
+	client =>
+		client.send([text(value), key("Enter")]);
 
 describe("a screen over the wire is what tmux shows", () => {
 	it(
@@ -322,6 +341,8 @@ describe("a screen over the wire is what tmux shows", () => {
 
 	it("adds up", () => {
 		expect(found.length).toBeGreaterThan(0);
-		expect(found.filter(one => one.differing > 0 || !one.cursor).map(one => `${one.program} ${one.step}`)).toEqual([]);
+		expect(found.filter(one => one.differing > 0 || !one.cursor).map(one => `${one.program} ${one.step}`)).toEqual(
+			[],
+		);
 	});
 });

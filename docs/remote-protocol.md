@@ -2,7 +2,7 @@
 
 This is how a client talks to the service of one computer: the iPhone app, Home, and the desktop apps. Sessions and terminals live on the computer. A client shows them and passes on what the user does.
 
-Each message is one JSON object.
+Each message is one JSON object. `packages/coding-agent/test/remote/fixtures` holds a recorded example of every frame, from a real `omp remote stdio`; `record.ts` there records them again.
 
 ## Transports
 
@@ -14,15 +14,15 @@ Each message is one JSON object.
 
 Over SSH, the login shell finds `omp` through its `PATH`. Keys, agents, jump hosts and `~/.ssh/config` are SSH's business.
 
-`omp remote stdio` ends at once when its stdin ends, and leaves nothing behind.
+`omp remote stdio` ends at once when its stdin ends. The windows its views sized get their size back first, and nothing is left behind.
 
 ## The first frame
 
 ```json
-{"t":"ready","name":"workstation","v":1,"features":[]}
+{"t":"ready","name":"workstation","v":1,"features":["terminals"],"home":"/home/me"}
 ```
 
-`name` is the computer's name. A client uses only the features named in `features`. On the paired transport, `ready` follows the handshake.
+`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
 
 ## Sessions
 
@@ -88,3 +88,77 @@ The service does not attach to tmux to hear of changes: tmux would show an attac
 ```
 
 Keys and commands are as `tmux list-keys -T prefix` prints them. A key bound with `-r` repeats within `repeatTime` ms.
+
+## Screens
+
+A client shows a pane without a terminal emulator of its own. The service keeps the screen, equal to tmux cell by cell, and sends what changed, never the program's bytes. A slow network shows the newest screen, not a backlog.
+
+### Opening and closing
+
+| Frame | Meaning |
+| --- | --- |
+| `{v, op:"view", pane:{id, pid}, columns, rows, sizes}` | Opens a view; `v` is the client's name for it, a string or a number, new for each view |
+| `{v, ack:n}` | The client has step `n` |
+| `{v, input:[...]}` | What the user does, in order (below) |
+| `{v, size:[columns, rows]}` | The room changed |
+| `{v, sizes:true}` | Gives the window the size of the room again |
+| `{v, close:true}` | Closes the view. It has no answer |
+| `{id, op:"lines", v, from, to}` | History lines `[from, to)`, at most 500: `{rows, styles?}` |
+
+`pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by now ends the view with `changed`.
+
+With `sizes:false` the view only looks: nothing of the user's changes, and the pane keeps its size. With `sizes:true`, `columns` x `rows` is the size of the whole window, as Home gives it when the user goes in: the window takes it, and gets its own size and layout back once the last view that sized it closes. The latest view that asked has the window. This holds between services too, Home and `omp remote` on the same computer. A view that lost the window goes on as one that only looks and hears `sizes:false`; `{v, sizes:true}` takes it back.
+
+### Steps
+
+`{v, n, ...}` is one step of the screen. `n` counts from 1. Only what changed is in it. A client applies its parts in this order:
+
+| Part | Meaning |
+| --- | --- |
+| `size: [columns, rows]` | The pane's size. The screen is blank after it, and every row that is not comes in the same step |
+| `scroll: k` | The screen moved up by `k` rows, 1 to `rows`; the `k` rows at the bottom are blank. On the normal screen the rows that left are history now, numbered from the old `top` on, exactly as they were. On the alternate screen only the screen moved |
+| `styles: {"3": style}` | Styles that come now, before their first use |
+| `rows: [[y, runs, wrapped?], ...]` | Rows that changed. `wrapped` is `true` when the row goes on from the row above it |
+| `cursor: [y, x, shape, visible]` | `shape` is DECSCUSR 0 to 6, the odd ones blinking. `x` may equal the columns: the next character wraps |
+| `modes: {mouse?, alternate?, title?}` | Whole, whenever a part changed. `mouse` is `click`, `drag` or `any`; none means the program wants no mouse |
+| `lines: [first, top]` | The numbers of the oldest history line kept and of the first row of the screen |
+| `clip: text` | The program copied this, as tmux would pass it on (`set-clipboard`) |
+| `bell: true` | The program rang the bell |
+| `sizes: true \| false` | This view has the window's size now, or lost it |
+| `end: reason` | `closed`, `changed`, or a sentence for the user. Nothing follows |
+
+The service sends the next step once fewer than two are on the way, with everything that changed meanwhile, and never more than 60 a second. Steps of a view come in order; acknowledge each one.
+
+### Rows and styles
+
+`runs` is `[text, style?, text, style?, ...]`. A number after a text is the style of that text; a text without one has style 0, which is plain. A string is one cell per code point. An array of strings is one cell per element, for cells of several code points, such as `e` with U+0301, a flag or joined emoji. The service says where cells begin: a client never counts widths itself. Cells past the last run are blank in style 0.
+
+```
+style = { f?, b?, u?, a?, l?, w? }
+```
+
+| Key | Meaning |
+| --- | --- |
+| `f`, `b`, `u` | Text, background and underline color: an index of the 256, or `"#rrggbb"`. None is the terminal's own |
+| `a` | Letters: `b` bold, `d` dim, `i` italic, `u` underline, `r` reverse, `s` strikethrough, `o` overline, `k` blink, `h` hidden |
+| `l` | The kind of underline: 2 double, 3 curly, 4 dotted, 5 dashed. With `u` alone it is single |
+| `w` | `2`: each cell of the text is two columns wide |
+
+```json
+{"v":"a","n":4,"styles":{"7":{"f":2,"a":"b"},"8":{"w":2}},"rows":[[3,["$ ","ls",7," ",["é"],"日本",8]]],"cursor":[3,9,0,true]}
+```
+
+### History
+
+History lines have numbers. `lines` tells which exist, `[first, top)`, and `{op:"lines"}` reads them. A number is never used again for other content: when tmux wraps the history anew, at a new size, on leaving the alternate screen or after it paused a pane that wrote too fast, the history gets numbers past all old ones, and what a client kept below `first` is gone.
+
+### Input
+
+| Item | Meaning |
+| --- | --- |
+| `{t:"text"}` | Typed text, as it is |
+| `{k:"S-Enter"}` | A key by its tmux name: `C-`, `M-` and `S-` before a name such as `Enter`, `BSpace`, `Up`, `PPage`, `F5`, or one character. Other names are dropped |
+| `{p:"pasted"}` | Pasted text; it is bracketed if the program asked for that |
+| `{m:[action, button, y, x, mods]}` | The mouse on cell `x`, `y` of the pane. `action` is `press`, `release`, `move` or `drag`; `button` is `left`, `middle`, `right`, `wheel-up`, `wheel-down`, `wheel-left`, `wheel-right` or `none`; `mods` holds `S`, `M`, `C`. The program gets it only as it asked for the mouse |
+
+Input reaches only this pane, and only while it runs what the list showed. tmux encodes keys the way the program asked. Selecting and copying is the client's: it has the lines, and `wrapped` tells which belong together.
