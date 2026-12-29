@@ -2,9 +2,10 @@
  * The terminals of this user in tmux. Home lists the windows of every server it knows, and starts each new terminal
  * in a session of its own on the default server.
  *
- * Opening a pane shows it within Home (`tmux-pane.ts`): a client of tmux in control mode brings what it writes, and
- * what the user types goes to it alone. Nothing of Home's stays on the server, but the size it gives a window of one
- * pane while it is open, marked so that a Home which ended without putting it back has it put back by the next.
+ * Opening a window shows it within Home (`tmux-window.ts`): a client of tmux in control mode brings what its panes
+ * write, and what the user types goes each to the pane it was meant for. Nothing of Home's stays on the server, but the
+ * size it gives a window while it is open, marked so that a Home which ended without putting it back has it put back by
+ * the next.
  *
  * Listing, pictures and starting need tmux 3.1; opening needs 3.2, and says so.
  */
@@ -12,7 +13,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { bufferOwner, inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
+import { bufferOwner, inputFolder } from "./tmux-input";
+import { TmuxPane } from "./tmux-pane";
+import { SIZED_BY, SIZED_LAYOUT, SIZER, unlayout, unsizing } from "./tmux-size";
+import { TmuxWindows } from "./tmux-window";
 import {
 	ChangedError,
 	commandLine,
@@ -30,7 +34,7 @@ import {
 	tmuxLiteral,
 	tmuxTarget,
 } from "./tmux-server";
-import type { PassCopy, TerminalPane, TerminalWindow, Workspace } from "./workspace";
+import type { OpenWindow, PaneRef, PassCopy, TerminalPane, TerminalWindow, WindowPort, Workspace } from "./workspace";
 
 /** Begins the name of each session Home and the phone start. */
 const START_SESSION = "omoi";
@@ -72,6 +76,7 @@ function personalName(automaticRename: string, name: string, command: string): s
 }
 
 interface Pane {
+	sessionId: string;
 	session: string;
 	group: string;
 	pid: string;
@@ -92,6 +97,7 @@ interface Pane {
 
 /** What {@link paneOf} reads, in its order. */
 const PANE_FORMAT = [
+	"#{session_id}",
 	"#{session_name}",
 	"#{session_group}",
 	"#{pid}",
@@ -112,6 +118,7 @@ const PANE_FORMAT = [
 
 function paneOf(row: string): Pane {
 	const [
+		sessionId,
 		session,
 		group,
 		pid,
@@ -130,6 +137,7 @@ function paneOf(row: string): Pane {
 		process,
 	] = row.split(FIELD);
 	return {
+		sessionId,
 		session,
 		group,
 		pid,
@@ -161,6 +169,7 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 		return {
 			id,
 			server: serverName,
+			session: lead.sessionId,
 			group: lead.group || lead.session,
 			index: Number(lead.index),
 			name: personalName(lead.automaticRename, lead.name, active.command),
@@ -240,6 +249,7 @@ export class TmuxWorkspace implements Workspace {
 	readonly #servers: readonly Server[];
 	/** What each server listed last, by its socket, and the pid it runs as. */
 	readonly #listed = new Map<string, { pid: number; windows: TerminalWindow[] }>();
+	readonly #windows = new TmuxWindows();
 
 	constructor(servers: readonly string[]) {
 		const own = ownServer();
@@ -306,8 +316,24 @@ export class TmuxWorkspace implements Workspace {
 		return rowsOf(captured);
 	}
 
+	openWindow(window: TerminalWindow, room: { columns: number; rows: number }, copy: PassCopy): OpenWindow {
+		return this.#windows.of(this.target(window.id), window.session).view(undefined, room, copy);
+	}
+
+	/** Opens `pane` alone, as a view of the phone shows it. */
 	open(pane: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy): TmuxPane {
-		return new TmuxPane(this.target(pane.id), pane.pid, room, copy);
+		const target = this.target(pane.id);
+		// The session Home listed its window in; one not listed is in the one tmux finds for it.
+		const window = this.#listed
+			.get(target.server.socket)
+			?.windows.find(each => each.id === idOf({ ...target, pane: undefined }));
+		return new TmuxPane(this.#windows.of(target, window?.session), pane, room, copy);
+	}
+
+	port(pane: PaneRef): WindowPort {
+		const window = this.#windows.onServer(this.target(pane.id));
+		if (!window) throw new Error("No window of that tmux server is open");
+		return window;
 	}
 
 	async tidy(): Promise<void> {
@@ -339,14 +365,16 @@ export class TmuxWorkspace implements Workspace {
 				"list-windows",
 				"-a",
 				"-F",
-				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}`,
+				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_LAYOUT}}`,
 			]);
 			for (const line of listed.split("\n")) {
-				const [serverPid = "", window = "", mark = "", sizer = ""] = line.split(FIELD);
+				const [serverPid = "", window = "", mark = "", sizer = "", layouts = ""] = line.split(FIELD);
+				// Layouts an older Home left beside no mark: they tell nothing any more.
+				if (!mark && layouts) await read(unlayout(window));
 				const pid = Number((mark || sizer).split(/[ .]/)[0]);
 				if ((!mark && !sizer) || running(pid)) continue;
 				// A Home that ended without giving the size back: the same checks as it would have made on leaving.
-				await tmux(server, unsizing(window, serverPid, mark, sizer)).catch(error =>
+				await tmux(server, unsizing(window, serverPid, mark, sizer, layouts)).catch(error =>
 					logger.debug("Could not put back the size of a tmux window", { window, error: String(error) }),
 				);
 			}

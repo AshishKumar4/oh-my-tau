@@ -118,6 +118,9 @@ export class Pty implements AsyncDisposable {
 	readonly copies: string[] = [];
 	/** How many bytes the terminal got. */
 	received = 0;
+	/** All the terminal got, as text: what it drew at any time, also what it drew over since. */
+	written = "";
+	readonly #decoder = new TextDecoder();
 
 	constructor(cols = 80, rows = 20, rate?: number) {
 		this.#screen = new VirtualTerminal({ cols, rows, scrollback: 0 });
@@ -130,6 +133,7 @@ export class Pty implements AsyncDisposable {
 			rows,
 			data: (_terminal, data) => {
 				this.received += data.length;
+				this.written += this.#decoder.decode(data, { stream: true });
 				this.#screen.write(data);
 				// Nothing more is read meanwhile: the PTY fills up, and the writer waits, as for a slow terminal.
 				if (rate) Bun.sleepSync((data.length / rate) * 1000);

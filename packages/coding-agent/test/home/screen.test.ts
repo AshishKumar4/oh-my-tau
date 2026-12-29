@@ -9,7 +9,8 @@ import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { tmuxWorkspace } from "../../src/home/tmux";
-import { columnsOf, tabsOf, type TmuxPane, writeCapture } from "../../src/home/tmux-pane";
+import type { TmuxPane } from "../../src/home/tmux-pane";
+import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-picture";
 
 const COLUMNS = 100;
 const ROWS = 30;
