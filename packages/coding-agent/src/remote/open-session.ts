@@ -2,7 +2,7 @@
  * A session one phone has open. Its conversation comes from its transcript; what it does this second, and every
  * command, goes over its own socket. A session of a build without that socket can still be read.
  */
-import { assertPromptSession } from "../modes/rpc/rpc-session-commands";
+import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
 import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";

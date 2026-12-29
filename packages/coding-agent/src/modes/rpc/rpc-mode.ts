@@ -117,10 +117,10 @@ import type { ExtensionTheme } from "../../extensibility/extensions/render-types
 import { extensionTheme } from "../../ui/extensions/render-output";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { encodedBytes } from "./rpc-frame";
+import { assertPromptSession } from "./rpc-prompt-session";
 import {
 	findRpcModel,
 	isRpcSessionCommand,
-	assertPromptSession,
 	rpcError,
 	rpcSuccess,
 	type RpcModelLookupSession,

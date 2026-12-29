@@ -15,7 +15,7 @@ import { type AnySetting, all, lookup } from "../config/registry";
 import { SETTING_TABS, TAB_GROUPS } from "../config/settings-defs";
 import { Settings } from "../config/settings";
 import { tmuxWorkspace } from "../home/tmux";
-import { discoverAuthStorage } from "../sdk";
+import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { listRecentProjects, listRecentSessions, sessionDisplayName } from "../session/session-listing";
 import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import { resolveRestartCmd } from "../subprocess/worker-client";
