@@ -10,13 +10,13 @@ omp remote install                     # run the service now and at every start 
 omp remote pair                        # show a QR code for the app
 ```
 
-| Command | Effect |
-| --- | --- |
-| `omp remote` | List paired phones |
-| `omp remote pair` | Pair one phone. The code works once, for 2 minutes |
-| `omp remote remove <id>` | Remove a phone and close its connections |
-| `omp remote uninstall` | Stop the service. Paired phones are kept |
-| `omp remote serve` | Run the service in the foreground |
+| Command                  | Effect                                             |
+| ------------------------ | -------------------------------------------------- |
+| `omp remote`             | List paired phones                                 |
+| `omp remote pair`        | Pair one phone. The code works once, for 2 minutes |
+| `omp remote remove <id>` | Remove a phone and close its connections           |
+| `omp remote uninstall`   | Stop the service. Paired phones are kept           |
+| `omp remote serve`       | Run the service in the foreground                  |
 
 Interactive sessions appear by themselves. A session of an older omp can be read, but not written to, until you restart it.
 
@@ -27,6 +27,7 @@ From the phone you can also:
 - Read usage and statistics.
 - Set an account aside, until a time you choose or until you release it, let sessions use one account of a provider only, and clear the rate limits omp waits out.
 - See what is left of the Google accounts of `agy`, add one, and sign in or out. `agy` asks Google for the limits at most every 5 minutes, and only while the app asks for them. To sign in, open the page on the phone and paste the code Google shows; omp does not see the sign-in itself.
+- When the app crashed or hung, iOS writes a report. The app hands it to this PC, as `~/.omp/logs/phone-report-<id>.json`, and to nobody else.
 - Change settings. Credentials are never sent: the phone sees only whether one is set, and they can be changed only on the PC.
 
 ## Security

@@ -730,10 +730,12 @@ export class Hub {
 				process.kill(pid, "SIGTERM");
 				return {};
 			}
-			case "crash": {
-				// What iOS told the phone of a crash of the app.
-				const at = new Date().toISOString().replaceAll(":", "-");
-				await Bun.write(path.join(getLogsDir(), `phone-crash-${at}.json`), JSON.stringify(request.value));
+			case "report": {
+				// What iOS told the phone of a crash of the app. A phone that heard no answer sends it again.
+				const { name, value } = request;
+				if (typeof name !== "string" || !/^report-[0-9A-Fa-f-]{36}$/.test(name) || typeof value !== "string")
+					throw new Error("Not a report");
+				await Bun.write(path.join(getLogsDir(), `phone-${name}.json`), value);
 				return {};
 			}
 			case "settings":
