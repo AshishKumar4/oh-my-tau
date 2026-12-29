@@ -13,8 +13,10 @@ import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { inputFolder, SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
+import { ServerWatch, type WindowsChange } from "./tmux-watch";
 import {
 	CHANGED,
+	checkVersion,
 	commandLine,
 	FIELD,
 	ownServer,
@@ -45,8 +47,11 @@ const ROW = "\x1e\n";
  * as one, and says `done` when it did.
  */
 async function onlyIfSame(target: Target, act: string, panes?: readonly string[]): Promise<void> {
-	const same = sameFormat(target);
-	const condition = panes ? `#{&&:${same},#{==:#{P:#{pane_id} },${panes.map(pane => `${pane} `).join("")}}}` : same;
+	// As many panes, each of them there; tmux lists panes in an order of its own, not in that of the window.
+	const named = new Set(panes);
+	const each = [...named].map(pane => `#{m:* ${pane} *, #{P:#{pane_id} }}`);
+	const count = panes ? [`#{==:#{window_panes},${named.size}}`] : [];
+	const condition = [sameFormat(target), ...count, ...each].reduce((all, one) => `#{&&:${all},${one}}`);
 	const said = await tmux(target.server, [
 		"if-shell",
 		"-F",
@@ -71,6 +76,7 @@ interface Pane {
 	index: string;
 	automaticRename: string;
 	name: string;
+	layout: string;
 	activity: string;
 	active: string;
 	command: string;
@@ -82,7 +88,7 @@ interface Pane {
 }
 
 /** What {@link paneOf} reads, in its order. */
-const PANE_FORMAT = [
+const PANE_FIELDS = [
 	"#{session_name}",
 	"#{session_group}",
 	"#{pid}",
@@ -90,6 +96,7 @@ const PANE_FORMAT = [
 	"#{window_index}",
 	"#{automatic-rename}",
 	"#{window_name}",
+	"#{window_layout}",
 	"#{window_activity}",
 	"#{pane_active}",
 	"#{pane_current_command}",
@@ -98,7 +105,10 @@ const PANE_FORMAT = [
 	"#{pane_tty}",
 	"#{pane_id}",
 	"#{pane_pid}",
-].join(FIELD);
+];
+const PANE_FORMAT = PANE_FIELDS.join(FIELD);
+/** What the list shows of a pane but its window's activity, which tmux reports apart (`tmux-watch.ts`). */
+const LISTED_FORMAT = PANE_FIELDS.filter(field => field !== "#{window_activity}").join("|");
 
 function paneOf(row: string): Pane {
 	const [
@@ -109,6 +119,7 @@ function paneOf(row: string): Pane {
 		index,
 		automaticRename,
 		name,
+		layout,
 		activity,
 		active,
 		command,
@@ -126,6 +137,7 @@ function paneOf(row: string): Pane {
 		index,
 		automaticRename,
 		name,
+		layout,
 		activity,
 		active,
 		command,
@@ -159,6 +171,7 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 				pid: Number(pane.process),
 				active: pane === active,
 			})),
+			layout: lead.layout,
 			activeAt: Number(lead.activity) * 1000,
 		};
 	});
@@ -233,6 +246,16 @@ class TmuxWorkspace implements Workspace {
 	async windows(): Promise<TerminalWindow[]> {
 		if (!$which("tmux")) return [];
 		return (await Promise.all(this.#servers.map(server => this.#windowsOf(server)))).flat();
+	}
+
+	async watch(changed: (change: WindowsChange) => void): Promise<() => Promise<void>> {
+		const binary = $which("tmux");
+		if (!binary) return async () => {};
+		await checkVersion(binary);
+		const watches = this.#servers.map(server => new ServerWatch(binary, server, LISTED_FORMAT, changed));
+		return async () => {
+			await Promise.all(watches.map(watch => watch.close()));
+		};
 	}
 
 	async #windowsOf(server: Server): Promise<TerminalWindow[]> {

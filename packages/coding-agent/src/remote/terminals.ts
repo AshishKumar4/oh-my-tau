@@ -1,0 +1,175 @@
+/**
+ * The terminals of this computer, for the clients that asked for them: all at once, then what differs, as tmux reports
+ * it. Nothing is watched while no client follows them.
+ *
+ *   client {id, op:"terminals"}                            answers Terminal[], then {t:"terminals", changed?, gone?}
+ *          {id, op:"terminal", do:"start", cwd}            answers {terminal}
+ *          {id, op:"terminal", do:"rename", terminal, name}
+ *          {id, op:"terminal", do:"close", terminal, panes} only while it has exactly those panes
+ *          {id, op:"terminal", do:"bindings", terminal?}   the prefix and key table of the terminal's tmux server
+ */
+import { logger } from "@oh-my-pi/pi-utils";
+import { readBindings } from "../home/tmux-keys";
+import { serverOf, targetOf } from "../home/tmux-server";
+import type { WindowsChange } from "../home/tmux-watch";
+import type { TerminalWindow, Workspace } from "../home/workspace";
+
+/** A window came, went or changed: soon, and what comes with it in one frame. */
+const CHANGE_DELAY_MS = 150;
+/** A window that writes has a new activity every second; a list shows its age in minutes. */
+const ACTIVITY_DELAY_MS = 5_000;
+
+export interface TerminalsClient {
+	send(frame: object): void;
+}
+
+export class Terminals {
+	readonly #workspace: Workspace;
+	readonly #clients = new Set<TerminalsClient>();
+	#windows = new Map<string, TerminalWindow>();
+	/** JSON of each terminal as the clients have it. */
+	#sent = new Map<string, string>();
+	#unwatch: Promise<() => Promise<void>> | undefined;
+	#reading: Promise<void> | undefined;
+	#unread = false;
+	#timer: NodeJS.Timeout | undefined;
+	#due = 0;
+
+	constructor(workspace: Workspace) {
+		this.#workspace = workspace;
+	}
+
+	/** Every terminal, and what differs from now on, for `client`. */
+	async follow(client: TerminalsClient): Promise<TerminalWindow[]> {
+		if (!this.#unwatch) {
+			const unwatch = this.#workspace.watch(change => this.#changed(change));
+			this.#unwatch = unwatch;
+			// tmux too old to watch: the next one who asks hears why, too.
+			unwatch.catch(() => {
+				if (this.#unwatch === unwatch) this.#unwatch = undefined;
+			});
+		}
+		await this.#unwatch;
+		await this.#read();
+		// The others first: from here on all have the same.
+		this.#publish();
+		this.#clients.add(client);
+		return [...this.#sent.values()].map(json => JSON.parse(json));
+	}
+
+	leave(client: TerminalsClient): void {
+		if (!this.#clients.delete(client) || this.#clients.size > 0) return;
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		this.#sent.clear();
+		const unwatch = this.#unwatch;
+		this.#unwatch = undefined;
+		void unwatch?.then(stop => stop()).catch(() => undefined);
+	}
+
+	async act(request: Record<string, unknown>): Promise<object> {
+		const text = (key: string): string => {
+			const value = request[key];
+			if (typeof value !== "string" || !value) throw new Error(`Name the ${key}`);
+			return value;
+		};
+		switch (request.do) {
+			case "start": {
+				const { id } = await this.#workspace.start(text("cwd"));
+				await this.#read();
+				this.#publish();
+				const terminal = this.#windows.get(id);
+				if (!terminal) throw new Error("The terminal ended as it started");
+				return { terminal };
+			}
+			case "rename":
+				await this.#workspace.rename(text("terminal"), text("name"));
+				return this.#done();
+			case "close": {
+				const { panes } = request;
+				if (!Array.isArray(panes) || !panes.every(pane => typeof pane === "string"))
+					throw new Error("Name the panes the terminal has");
+				await this.#workspace.close(text("terminal"), panes);
+				return this.#done();
+			}
+			case "bindings": {
+				const server =
+					typeof request.terminal === "string" ? targetOf(request.terminal).server : serverOf("default");
+				const { prefix, prefix2, repeatTime, keys } = await readBindings(server);
+				return {
+					prefix,
+					...(prefix2 ? { prefix2 } : {}),
+					repeatTime,
+					keys: [...keys].map(([key, { command, repeat }]) => ({ key, command, repeat })),
+				};
+			}
+			default:
+				throw new Error(`Unknown terminal request: ${String(request.do)}`);
+		}
+	}
+
+	/** What a request changed goes out before its answer. */
+	async #done(): Promise<object> {
+		await this.#read();
+		this.#publish();
+		return {};
+	}
+
+	#changed(change: WindowsChange): void {
+		if ("windows" in change) {
+			void this.#read().then(() => this.#later(CHANGE_DELAY_MS));
+			return;
+		}
+		for (const [id, activeAt] of change.activeAt) {
+			const window = this.#windows.get(id);
+			if (!window || window.activeAt === activeAt) continue;
+			this.#windows.set(id, { ...window, activeAt });
+			this.#later(ACTIVITY_DELAY_MS);
+		}
+	}
+
+	/** Reads the windows anew, after a reading on its way: what changed meanwhile is in the next one. */
+	#read(): Promise<void> {
+		this.#unread = true;
+		this.#reading ??= (async () => {
+			try {
+				while (this.#unread) {
+					this.#unread = false;
+					const windows = await this.#workspace.windows();
+					this.#windows = new Map(windows.map(window => [window.id, window]));
+				}
+			} catch (error) {
+				logger.warn("Could not list the terminals", { error: String(error) });
+			} finally {
+				this.#reading = undefined;
+			}
+		})();
+		return this.#reading;
+	}
+
+	/** Tells the clients what differs within `delay`, or sooner when something else is due sooner. */
+	#later(delay: number): void {
+		if (this.#clients.size === 0) return;
+		const at = Date.now() + delay;
+		if (this.#timer && this.#due <= at) return;
+		clearTimeout(this.#timer);
+		this.#due = at;
+		this.#timer = setTimeout(() => this.#publish(), delay);
+	}
+
+	#publish(): void {
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		const now = new Map([...this.#windows].map(([id, window]) => [id, JSON.stringify(window)]));
+		const changed = [...now].filter(([id, json]) => this.#sent.get(id) !== json);
+		const gone = [...this.#sent.keys()].filter(id => !now.has(id));
+		this.#sent = now;
+		if (changed.length === 0 && gone.length === 0) return;
+		const frame = {
+			t: "terminals",
+			...(changed.length > 0 ? { changed: changed.map(([, json]) => JSON.parse(json)) } : {}),
+			...(gone.length > 0 ? { gone } : {}),
+		};
+		for (const client of this.#clients) client.send(frame);
+	}
+}

@@ -58,3 +58,31 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 | `{s:pid, f:frame}` | Both ways: the session's own [follow](rpc.md#following-a-session) frames and commands |
 | `{op:"close", pid}` | The client stops following it. It has no answer |
 | `{t:"closed", pid}` | The session ended, or could not be opened |
+
+## Terminals
+
+A client that wants the terminals of the computer asks once. Clients that never ask, such as the iPhone app, never get them.
+
+| Request | Answer |
+| --- | --- |
+| `{op:"terminals"}` | Every terminal: `Terminal[]`. From then on `{t:"terminals", changed?, gone?}` tells what differs |
+| `{op:"terminal", do:"start", cwd}` | `{terminal}`: a shell in `cwd`, in a tmux session of its own |
+| `{op:"terminal", do:"rename", terminal, name}` | `{}` |
+| `{op:"terminal", do:"close", terminal, panes}` | `{}`; refused unless the window has exactly these panes |
+| `{op:"terminal", do:"bindings", terminal?}` | The user's prefix and key table, of the tmux server of `terminal` or the default one |
+
+```
+Terminal = { id, group, index, name?, command?, cwd, activeAt, layout, panes: [{ id, pid, tty, active }] }
+```
+
+A terminal is a tmux window. `group` is its tmux session and `index` its number there. `name` is there only when a person named the window. `command` is what runs in its active pane; it is absent while the shell waits. `layout` is tmux's `#{window_layout}`. A session belongs to the pane with the same `tty`.
+
+What changes reaches the client within about a second, also when the user works in tmux itself. tmux checks for changes once a second and tells the service only when something changed, so nothing is read while nothing changes. A new terminal, a rename, a split or a closed window goes out within 150 ms of the service hearing of it. A change of `activeAt` alone goes out every 5 seconds at most.
+
+`bindings` answers:
+
+```json
+{"prefix":"C-a","prefix2":"C-b","repeatTime":500,"keys":[{"key":"%","command":"split-window -h","repeat":false}]}
+```
+
+Keys and commands are as `tmux list-keys -T prefix` prints them. A key bound with `-r` repeats within `repeatTime` ms.

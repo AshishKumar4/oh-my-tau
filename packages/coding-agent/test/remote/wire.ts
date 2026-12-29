@@ -14,6 +14,7 @@ export type Frame = Record<string, unknown>;
 /** A home of its own for one test: no daemon, session, tmux server or setting of the user's is reached. */
 export class Home implements AsyncDisposable {
 	readonly #dir = TempDir.createSync("@omoi-remote-");
+	readonly #labels = new Set(["default"]);
 	readonly env: Record<string, string>;
 
 	constructor() {
@@ -35,6 +36,19 @@ export class Home implements AsyncDisposable {
 		return path.join(this.#dir.path(), name);
 	}
 
+	/** tmux on the server `label` of this home, as the user would run it. */
+	async tmux(args: readonly string[], label = "default"): Promise<string> {
+		this.#labels.add(label);
+		const child = Bun.spawn(["tmux", "-L", label, ...args], { env: this.env, stdout: "pipe", stderr: "pipe" });
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		if (code !== 0) throw new Error(`tmux ${args.join(" ")}: ${stderr.trim()}`);
+		return stdout;
+	}
+
 	/** `omp remote stdio` in this home, as a shell command line. */
 	stdioCommand(): string {
 		const env = Object.entries(this.env).map(([key, value]) => `${key}=${value}`);
@@ -42,6 +56,7 @@ export class Home implements AsyncDisposable {
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {
+		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
 		// The daemon the hub started ends once nothing holds it.
 		await this.#dir.remove();
 	}
@@ -51,6 +66,8 @@ export class Home implements AsyncDisposable {
 export class Wire implements AsyncDisposable {
 	readonly child: Bun.Subprocess<"pipe", "pipe", "pipe">;
 	readonly #frames: Frame[] = [];
+	/** Answers someone waits for, by request id: they never stand in the line of frames. */
+	readonly #answers = new Map<string, PromiseWithResolvers<Frame>>();
 	#wake = Promise.withResolvers<void>();
 	#ended = false;
 	bytesIn = 0;
@@ -69,7 +86,13 @@ export class Wire implements AsyncDisposable {
 			rest += decoder.decode(chunk, { stream: true });
 			const lines = rest.split("\n");
 			rest = lines.pop() ?? "";
-			for (const line of lines) if (line) this.#frames.push(JSON.parse(line));
+			for (const line of lines) {
+				if (!line) continue;
+				const frame: Frame = JSON.parse(line);
+				const answer = frame.t === "result" ? this.#answers.get(String(frame.id)) : undefined;
+				if (answer) answer.resolve(frame);
+				else this.#frames.push(frame);
+			}
 			this.#wake.resolve();
 			this.#wake = Promise.withResolvers<void>();
 		}
@@ -98,11 +121,17 @@ export class Wire implements AsyncDisposable {
 		}
 	}
 
-	/** The answer to a request. */
+	/** The answer to a request; frames meanwhile stay for {@link next}. */
 	async ask(op: string, fields: Frame = {}): Promise<Frame> {
 		const id = crypto.randomUUID();
+		const answer = Promise.withResolvers<Frame>();
+		this.#answers.set(id, answer);
 		this.send({ ...fields, id, op });
-		return this.next(frame => frame.t === "result" && frame.id === id);
+		try {
+			return await answer.promise;
+		} finally {
+			this.#answers.delete(id);
+		}
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {

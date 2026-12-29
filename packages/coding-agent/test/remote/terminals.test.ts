@@ -1,0 +1,148 @@
+/**
+ * Terminals over the wire: the list once, then what differs as tmux reports it, also of what the user does in tmux
+ * itself; starting, renaming and closing; and the user's own prefix and key table.
+ */
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import { CLI, type Frame, Home, Wire } from "./wire";
+
+interface Pane {
+	id: string;
+	pid: number;
+	tty: string;
+	active: boolean;
+}
+
+interface Terminal {
+	id: string;
+	group: string;
+	index: number;
+	name?: string;
+	command?: string;
+	cwd: string;
+	layout: string;
+	activeAt: number;
+	panes: Pane[];
+}
+
+/** The next `terminals` frame that tells of `id`, changed or gone. */
+function about(id: string) {
+	return (frame: Frame) =>
+		frame.t === "terminals" &&
+		((frame.changed as Terminal[] | undefined)?.some(terminal => terminal.id === id) ||
+			(frame.gone as string[] | undefined)?.includes(id)) === true;
+}
+
+const changedOf = (frame: Frame, id: string) => (frame.changed as Terminal[]).find(terminal => terminal.id === id)!;
+
+describe("terminals over the wire", () => {
+	it("lists them, tells what differs, and starts, renames and closes them", async () => {
+		await using home = new Home();
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		await wire.next(frame => frame.t === "ready");
+		// No tmux server runs yet.
+		expect((await wire.ask("terminals")).data).toEqual([]);
+
+		// One the user starts in tmux itself: the server comes, and with it the terminal.
+		await home.tmux(["new-session", "-d", "-s", "work", "-x", "100", "-y", "30", "-c", home.path(".")]);
+		const came = await wire.next(frame => frame.t === "terminals");
+		const [theirs] = came.changed as Terminal[];
+		expect(theirs).toMatchObject({ group: "work", index: 0, cwd: fs.realpathSync(home.path(".")) });
+		expect(theirs!.layout).toMatch(/^[0-9a-f]{4},100x30,0,0,\d+$/);
+		expect(theirs!.panes).toEqual([
+			{
+				id: expect.stringMatching(/%\d+$/),
+				pid: expect.any(Number),
+				tty: expect.stringMatching(/^\/dev\//),
+				active: true,
+			},
+		]);
+
+		// One the client starts: what differs comes before the answer.
+		const folder = home.path("project");
+		fs.mkdirSync(folder);
+		const started = (await wire.ask("terminal", { do: "start", cwd: folder })).data as { terminal: Terminal };
+		expect(started.terminal).toMatchObject({
+			cwd: fs.realpathSync(folder),
+			group: expect.stringMatching(/^omoi-project-/),
+		});
+
+		// The user splits a window in tmux: its panes and layout differ.
+		const target = theirs!.panes[0]!.id.slice(theirs!.panes[0]!.id.indexOf("%"));
+		await home.tmux(["split-window", "-h", "-t", target]);
+		const split = changedOf(await wire.next(about(theirs!.id)), theirs!.id);
+		expect(split.panes).toHaveLength(2);
+		expect(split.layout).toMatch(/^[0-9a-f]{4},100x30,0,0\{/);
+
+		const renamed = wire.ask("terminal", { do: "rename", terminal: theirs!.id, name: "logs" });
+		expect(changedOf(await wire.next(about(theirs!.id)), theirs!.id).name).toBe("logs");
+		expect((await renamed).data).toEqual({});
+
+		// Closing names the panes the client saw: one more came meanwhile, and nothing is closed.
+		const seen = split.panes.map(pane => pane.id);
+		await home.tmux(["split-window", "-v", "-t", target]);
+		await wire.next(about(theirs!.id));
+		expect((await wire.ask("terminal", { do: "close", terminal: theirs!.id, panes: seen })).error).toBe(
+			"This window has closed or changed since Home showed it",
+		);
+		const listed = (await wire.ask("terminals")).data as Terminal[];
+		const all = listed.find(terminal => terminal.id === theirs!.id)!.panes.map(pane => pane.id);
+		expect(await wire.ask("terminal", { do: "close", terminal: theirs!.id, panes: all })).toMatchObject({ data: {} });
+		expect(await home.tmux(["list-windows", "-a", "-F", "#{session_name}"])).not.toContain("work");
+
+		// What a window writes moves its activity on, in time.
+		const before = started.terminal.activeAt;
+		// tmux keeps the activity in seconds: writing within the same second moves nothing on.
+		await Bun.sleep(1_100);
+		await home.tmux([
+			"send-keys",
+			"-t",
+			started.terminal.panes[0]!.id.slice(started.terminal.panes[0]!.id.indexOf("%")),
+			"echo written",
+			"Enter",
+		]);
+		const active = await wire.next(about(started.terminal.id), 10_000);
+		expect(changedOf(active, started.terminal.id).activeAt).toBeGreaterThan(before);
+
+		// The server ends: its terminals go; it starts again, and they come.
+		await home.tmux(["kill-server"]);
+		expect((await wire.next(about(started.terminal.id))).gone).toContain(started.terminal.id);
+		await home.tmux(["new-session", "-d", "-s", "again"]);
+		expect(((await wire.next(frame => frame.t === "terminals")).changed as Terminal[])[0]).toMatchObject({
+			group: "again",
+		});
+	}, 60_000);
+
+	it("gives the user's own prefix and key table", async () => {
+		await using home = new Home();
+		fs.writeFileSync(
+			home.path(".tmux.conf"),
+			[
+				"set -g prefix C-a",
+				"set -g prefix2 C-b",
+				"set -g repeat-time 700",
+				'bind \'"\' split-window -v -c "#{pane_current_path}"',
+				"bind -r M-Up resize-pane -U 5",
+				"bind '#' list-buffers",
+				"bind '$' command-prompt -I '#S' { rename-session '%%' }",
+				"",
+			].join("\n"),
+		);
+		await home.tmux(["new-session", "-d"]);
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const { data } = await wire.ask("terminal", { do: "bindings" });
+		const { prefix, prefix2, repeatTime, keys } = data as {
+			prefix: string;
+			prefix2: string;
+			repeatTime: number;
+			keys: { key: string; command: string; repeat: boolean }[];
+		};
+		expect({ prefix, prefix2, repeatTime }).toEqual({ prefix: "C-a", prefix2: "C-b", repeatTime: 700 });
+		const byKey = new Map(keys.map(({ key, ...rest }) => [key, rest]));
+		expect(byKey.get('"')).toEqual({ command: 'split-window -v -c "#{pane_current_path}"', repeat: false });
+		expect(byKey.get("M-Up")).toEqual({ command: "resize-pane -U 5", repeat: true });
+		expect(byKey.get("#")).toEqual({ command: "list-buffers", repeat: false });
+		expect(byKey.get("$")?.command).toBe('command-prompt -I "#S" { rename-session "%%" }');
+		expect(byKey.get("%")).toEqual({ command: "split-window -h", repeat: false });
+	}, 30_000);
+});

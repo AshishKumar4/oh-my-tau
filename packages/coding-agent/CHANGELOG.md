@@ -9,6 +9,7 @@
 ### Added
 
 - `omoi` without arguments opens Home: every session and tmux window of this PC on one screen, with a live preview. Open one and come back with `Ctrl+\`, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))
+- Remote clients can list the tmux windows of a computer and hear within a second what changed, also in tmux itself, with no polling while nothing changes; they can start, rename and close windows and read the user's prefix and key table ([docs](../../docs/remote-protocol.md#terminals))
 - `omp remote stdio` serves one client on stdin and stdout, on this computer or through `ssh -T <host> omp remote stdio`, with no pairing ([docs](../../docs/remote-protocol.md))
 - `omp remote` lets a paired phone follow and control this PC's sessions over a private network: pairing by QR code and a confirmed six-digit code, device keys, instant removal, a hub with every session and its open question, starting, resuming and ending sessions, usage, statistics, settings, timed account holds, clearing rate-limit blocks, and the limits and Google accounts of Antigravity CLI ([docs](../../docs/remote.md))
 - A terminal session serves the RPC protocol on a private local socket (`~/.omp/run/sessions/<pid>.sock`), so another client of the same user can follow and control it beside the terminal: prompts, questions, stop, model, subagents and session switches
@@ -23,6 +24,8 @@
 - RPC `prompt` takes a `sessionId` and is refused in any other session, for clients whose view can be older than the last session change
 
 ### Fixed
+
+- Closing a terminal in Home no longer fails for a window whose panes were split out of order
 
 - Confirmations raised by extensions, a reached plan reserve, `/goal drop` and leaving plan mode can be answered by a remote user of the session, as its questions already could
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort

@@ -28,6 +28,7 @@ import { getLogsDir, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
+import { tmuxWorkspace } from "../home/tmux";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -58,6 +59,7 @@ import { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
+import { Terminals } from "./terminals";
 import { Transcript } from "./transcript";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
@@ -510,6 +512,8 @@ function isRunning(pid: number): boolean {
 export class Hub {
 	readonly #lifetime = new AbortController();
 	readonly #agy = new AgyAccounts();
+	/** The tmux windows of this computer, for the clients that follow them. */
+	readonly #windows = new Terminals(tmuxWorkspace());
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	#terminals = new Map<number, ProcessTerminal>();
@@ -608,6 +612,7 @@ export class Hub {
 
 	disconnect(client: HubClient): void {
 		this.#clients.delete(client);
+		this.#windows.leave(client);
 	}
 
 	async #join(): Promise<void> {
@@ -725,14 +730,18 @@ export class Hub {
 	async answer(request: Record<string, unknown>, client: HubClient): Promise<void> {
 		const { id } = request;
 		try {
-			client.send({ t: "result", id, data: await this.#run(request) });
+			client.send({ t: "result", id, data: await this.#run(request, client) });
 		} catch (error) {
 			client.send({ t: "result", id, error: toError(error).message });
 		}
 	}
 
-	async #run(request: Record<string, unknown>): Promise<unknown> {
+	async #run(request: Record<string, unknown>, client: HubClient): Promise<unknown> {
 		switch (request.op) {
+			case "terminals":
+				return this.#windows.follow(client);
+			case "terminal":
+				return this.#windows.act(request);
 			case "usage":
 				return usageSummary(this.#agy);
 			case "stats":
