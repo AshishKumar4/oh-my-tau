@@ -680,7 +680,7 @@ class WindowSize {
 	#room: { columns: number; rows: number };
 	/** What this sizer wrote last into the window's mark. */
 	#mark: string | undefined;
-	/** A sizing went to tmux and its answer did not come whole: the marks may be this sizer's all the same. */
+	/** The answer to the last sizing did not come whole: tmux may have carried it out, and marked it, all the same. */
 	#unsure = false;
 	#work: Promise<void> = Promise.resolve();
 
@@ -715,7 +715,7 @@ class WindowSize {
 	/** Gives the window its size back, if this sizer set it and nobody changed it since. */
 	async release(): Promise<void> {
 		await this.#work;
-		const mark = this.#mark ?? (this.#unsure ? await this.#markOfOwn() : undefined);
+		const mark = this.#unsure ? await this.#markOfOwn() : this.#mark;
 		if (!mark) return;
 		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, mark, this.owner)).catch(error =>
 			logger.debug("Could not give a tmux window its size back", { error: String(error) }),
@@ -793,6 +793,7 @@ class WindowSize {
 		}
 		if (line.ran(replies)) {
 			this.#mark = replies.at(-1)!.lines[0];
+			this.#unsure = false;
 			return true;
 		}
 		// Refused by its guard, nothing changed; failed past it, the marks may be this sizer's.
