@@ -657,6 +657,89 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		server.stop();
 	}, 20_000);
 
+	it("tells no entry written to another branch, as the late result of a command started there", async () => {
+		const { sessionManager } = session;
+		const firstUser = sessionManager.appendMessage({ role: "user", content: "first prompt", timestamp: 1 });
+		const firstAnswer = sessionManager.appendMessage(createAssistantMessage("first answer"));
+		const client = new Client();
+		await client.call({ type: "follow" });
+		// Back to the first prompt and on from there; a command started on the other branch ends after that.
+		sessionManager.branch(firstUser);
+		sessionManager.appendMessage({ role: "user", content: "second prompt", timestamp: 3 });
+		sessionManager.appendMessageToBranch(
+			{
+				role: "bashExecution",
+				command: "sleep 5",
+				output: "late output",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: 4,
+			},
+			firstAnswer,
+		);
+		sessionManager.appendMessage(createAssistantMessage("second answer"));
+		await client.next(frame => frame.type === "entry" && JSON.stringify(frame).includes("second answer"));
+		const told = JSON.stringify(client.frames.filter(frame => frame.type === "entry"));
+		expect(told).toContain("second prompt");
+		expect(told).not.toContain("sleep 5");
+		client.close();
+	});
+
+	it("going live, keeps the session's own snapshot over what its file's watcher queued behind it", async () => {
+		mode.sessionServer?.stop();
+		while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
+		const { sessionManager } = session;
+		sessionManager.appendMessage({ role: "user", content: "Live question", timestamp: 1 });
+		sessionManager.appendMessage(createAssistantMessage("Live answer"));
+		const main = home.join("socketless.jsonl");
+		const first = { type: "message", id: "s1", parentId: null, timestamp: "x" };
+		await Bun.write(main, `${JSON.stringify({ ...first, message: { role: "user", content: "Socketless" } })}\n`);
+		// Agents whose files take a while to look through for an entry that is nowhere.
+		const agentFile = home.join("agent.jsonl");
+		await longConversation(agentFile, 100);
+		const room: MeshPeer = {
+			pid: process.pid,
+			project: home.path(),
+			sessionFile: main,
+			sessionId: "socketless-conversation",
+			status: "running",
+			agents: Array.from({ length: 8 }, (_, at) => ({
+				id: `agent-${at}`,
+				status: "idle",
+				sessionFile: agentFile,
+			})),
+		};
+		const frames: Frame[] = [];
+		const open = new OpenSession(
+			process.pid,
+			() => room,
+			json => (frames.push(JSON.parse(json)), true),
+			() => {},
+		);
+		open.receive({ type: "follow", id: "follow" });
+		await until(() => frames.find(frame => frame.id === "follow"), "the follow");
+		const server = new SessionServer(mode);
+		mode.sessionServer = server;
+		await server.start();
+
+		// Something long first; the socket comes up behind it; the file gains a line its watcher sees meanwhile.
+		open.receive({ type: "get_entry", id: "long", entryId: "nowhere" });
+		open.socketUp();
+		const appended = { ...first, id: "s2", parentId: "s1", message: { role: "user", content: "Appended" } };
+		await fs.appendFile(main, `${JSON.stringify(appended)}\n`);
+		await Bun.sleep(600);
+		open.receive({ type: "get_history_page", id: "after" });
+		await until(() => frames.find(frame => frame.id === "after"), "the answer after all of it", 20_000);
+		const live = frames.findIndex(
+			frame => frame.type === "snapshot" && JSON.stringify(frame).includes("Live answer"),
+		);
+		expect(live).toBeGreaterThan(-1);
+		expect(JSON.stringify(frames.slice(live))).not.toContain("Appended");
+		open.close();
+		server.stop();
+	}, 30_000);
+
 	it("leaves no connection behind when closed while connecting", async () => {
 		const pid = 2 ** 22 + 4321;
 		const connections = new Set<Socket>();

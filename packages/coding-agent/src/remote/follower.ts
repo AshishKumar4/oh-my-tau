@@ -7,6 +7,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import { sessionEntryLeafId } from "../session/session-entries";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
 import type { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type {
@@ -110,7 +111,10 @@ export class Follower {
 				this.#tellReply();
 				clearTimeout(this.#codeTimer);
 				this.#codeTimer = undefined;
-				if (isHistoryEntry(entry)) this.#output({ type: "entry", entry: compactEntry(entry) });
+				// One written to another branch, as the late result of a command started there, is no part of this
+				// conversation: it keeps the leaf where it was, and the session shows it only on that branch.
+				if (isHistoryEntry(entry) && sessionEntryLeafId(entry) === entry.id)
+					this.#output({ type: "entry", entry: compactEntry(entry) });
 				if (entry.type === "message" && entry.message.role === "assistant") this.#readCost();
 				this.#statusLater();
 			}),

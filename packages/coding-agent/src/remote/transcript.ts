@@ -30,6 +30,9 @@ const NONE = -1;
 
 type Json = Record<string, unknown>;
 
+/** The file changed under an operation, written anew where it stands: the operation starts over on it as it is. */
+class Rewritten extends Error {}
+
 /** What a reader sees of a line, made when a page shows it. */
 interface View {
 	/** Part of the conversation, as the session itself counts it. */
@@ -66,6 +69,13 @@ export class Transcript {
 	#listener: (() => void) | undefined;
 	/** One reader at a time. */
 	#turn: Promise<unknown> = Promise.resolve();
+	/**
+	 * The file as the operation running opened it: one file for one operation, whatever replaces it under its name
+	 * meanwhile. None when there is no file.
+	 */
+	#handle: fs.FileHandle | undefined;
+	/** The operation running started over once: what it indexed, it indexed itself. */
+	#isRetry = false;
 	readonly #keys: LineKeys = { idStart: 0, idEnd: 0, parentStart: 0, parentEnd: 0 };
 
 	constructor(file: string) {
@@ -100,8 +110,7 @@ export class Transcript {
 
 	/** The newest page of the branch the conversation is on, down to line `after`. */
 	page(options: { after?: string } = {}): Promise<TranscriptPage> {
-		return this.#exclusive(async () => {
-			await this.#update();
+		return this.#operation(async () => {
 			const after = options.after === undefined ? undefined : keyOf(options.after);
 			return this.#pageFrom(this.#leaf, undefined, after);
 		});
@@ -112,8 +121,7 @@ export class Transcript {
 	 * file; none when the file does not have it.
 	 */
 	older(before: string): Promise<TranscriptPage | undefined> {
-		return this.#exclusive(async () => {
-			await this.#update();
+		return this.#operation(async () => {
 			const [id, parts] = partOf(before);
 			const slot = await this.#lookup(id);
 			if (slot === NONE) return undefined;
@@ -138,13 +146,16 @@ export class Transcript {
 		/** Results met on the way back, until the message that called for them. */
 		let results = carried;
 		let parts = fromParts;
-		for (let slot = from; slot !== NONE; slot = await this.#parentOf(slot)) {
+		const walk = this.#index.walk();
+		for (let slot = from; slot !== NONE && this.#index.visit(slot, walk); slot = await this.#parentOf(slot)) {
 			if (after && this.#index.is(slot, after)) {
 				// The messages that called for these are on the phone already.
 				for (const result of results.values()) page.add(result, []);
 				return { entries: page.entries(), hasMore: false, metAfter: true, leaf };
 			}
 			const line = await this.#view(slot);
+			// What does not parse is no entry, and none before it is on this branch.
+			if (!line) break;
 			if (line.resultOf !== undefined) {
 				results.set(line.resultOf, line.shown[0]!);
 			} else if (line.shown.length > 0) {
@@ -168,13 +179,16 @@ export class Transcript {
 		const results = new Map<string, string>();
 		const at = this.#index.at(slot);
 		const later: number[] = [];
+		const walk = this.#index.walk();
 		for (let on = this.#leaf; on !== slot; on = this.#index.parent(on)) {
 			// What follows it on a branch was written after it, and is read already.
-			if (on === NONE || !this.#index.isMet(on) || this.#index.at(on) < at) return results;
+			if (on === NONE || !this.#index.isMet(on) || this.#index.at(on) < at || !this.#index.visit(on, walk))
+				return results;
 			later.push(on);
 		}
 		for (const next of later.toReversed()) {
 			const line = await this.#view(next);
+			if (!line) break;
 			if (line.resultOf !== undefined) results.set(line.resultOf, line.shown[0]!);
 			else if (line.shown.length > 0) break;
 		}
@@ -186,41 +200,48 @@ export class Transcript {
 	 * went on from another line, or `until` is not in the part read: a page tells it then.
 	 */
 	since(after: string | null, until?: string): Promise<Json[] | undefined> {
-		return this.#exclusive(async () => {
-			await this.#update();
+		return this.#operation(async () => {
 			const index = this.#index;
 			const from = after === null ? NONE : index.slotOf(after);
 			const to = until === undefined ? this.#leaf : index.slotOf(until);
-			if ((after !== null && (from === NONE || !index.isMet(from))) || (to !== NONE && !index.isMet(to)))
-				return undefined;
+			// Either end not in the file yet: then nothing tells what was added.
+			if (after !== null && (from === NONE || !index.isMet(from))) return undefined;
+			if (until !== undefined && (to === NONE || !index.isMet(to))) return undefined;
 			const floor = from === NONE ? 0 : index.at(from);
 			const added: number[] = [];
+			const walk = index.walk();
 			for (let slot = to; slot !== from; slot = index.parent(slot)) {
+				// A parent met again closes a cycle: the walk ends there, as at the first line.
+				if (slot !== NONE && !index.visit(slot, walk)) {
+					if (from === NONE) break;
+					return undefined;
+				}
 				// A line before `after` is on another branch; one not read is far back, beyond what a client missed.
 				if (slot === NONE || !index.isMet(slot) || index.at(slot) < floor) return undefined;
 				added.push(slot);
 			}
 			const entries: Json[] = [];
-			for (const slot of added.toReversed())
-				for (const json of (await this.#view(slot)).shown) entries.push(JSON.parse(json));
+			for (const slot of added.toReversed()) {
+				const line = await this.#view(slot);
+				if (!line) return undefined;
+				for (const json of line.shown) entries.push(JSON.parse(json));
+			}
 			return entries;
 		});
 	}
 
 	/** What a reader sees of one entry the file just gained; undefined when it is not in the part read. */
 	entry(id: string): Promise<Json[] | undefined> {
-		return this.#exclusive(async () => {
-			await this.#update();
+		return this.#operation(async () => {
 			const slot = this.#index.slotOf(id);
 			if (slot === NONE || !this.#index.isMet(slot)) return undefined;
-			return (await this.#view(slot)).shown.map(json => JSON.parse(json));
+			return (await this.#view(slot))?.shown.map(json => JSON.parse(json));
 		});
 	}
 
 	/** Whether entry `id`, or a part of it, is among the lines read: nothing more is read for it. */
 	knows(id: string): Promise<boolean> {
-		return this.#exclusive(async () => {
-			await this.#update();
+		return this.#operation(async () => {
 			const slot = this.#index.slotOf(partOf(id)[0]);
 			return slot !== NONE && this.#index.isMet(slot);
 		});
@@ -232,8 +253,7 @@ export class Transcript {
 	 * keeps its place: the session shows that branch the same.
 	 */
 	goTo(entry: string | null): Promise<boolean> {
-		return this.#exclusive(async () => {
-			await this.#update();
+		return this.#operation(async () => {
 			if (entry === null) {
 				this.#leaf = NONE;
 				return true;
@@ -247,11 +267,10 @@ export class Transcript {
 
 	/** One entry with everything the compact form leaves out, wherever it is in the file; none when it has none. */
 	whole(id: string): Promise<Json | undefined> {
-		return this.#exclusive(async () => {
-			await this.#update();
+		return this.#operation(async () => {
 			const slot = await this.#lookup(partOf(id)[0]);
-			if (slot === NONE) return undefined;
-			return compactEntry(await this.#entryAt(slot), { isWhole: true });
+			const entry = slot === NONE ? undefined : await this.#entryAt(slot);
+			return entry && compactEntry(entry, { isWhole: true });
 		});
 	}
 
@@ -261,27 +280,44 @@ export class Transcript {
 		return result;
 	}
 
+	/**
+	 * Runs `work` on the file as it is now, once what it gained is indexed. The session writer replaces the file
+	 * whole under its name: an operation keeps to the file it opened, and one that finds it written anew where it
+	 * stands starts over.
+	 */
+	#operation<T>(work: () => Promise<T>): Promise<T> {
+		return this.#exclusive(async () => {
+			for (this.#isRetry = false; ; this.#isRetry = true) {
+				const handle = await openFile(this.file);
+				this.#handle = handle;
+				try {
+					await this.#update(handle && (await handle.stat()));
+					return await work();
+				} catch (error) {
+					if (!(error instanceof Rewritten)) throw error;
+					this.#forget();
+				} finally {
+					this.#handle = undefined;
+					await handle?.close();
+				}
+			}
+		});
+	}
+
+	/** Bytes `at` to `at + bytes`, all within the size the operation found: fewer is a file cut short under it. */
 	async #read(at: number, bytes: number): Promise<Buffer> {
-		const handle = await fs.open(this.file, "r");
-		try {
-			const buffer = Buffer.allocUnsafe(bytes);
-			const { bytesRead } = await handle.read(buffer, 0, bytes, at);
-			return buffer.subarray(0, bytesRead);
-		} finally {
-			await handle.close();
-		}
+		const buffer = Buffer.allocUnsafe(bytes);
+		const { bytesRead } = await this.#handle!.read(buffer, 0, bytes, at);
+		if (bytesRead < bytes) throw new Rewritten();
+		return buffer;
 	}
 
 	/** False until the first reply: a session writes nothing before that. */
 	async isWritten(): Promise<boolean> {
-		return (await this.#stat()).size > 0;
-	}
-
-	async #stat(): Promise<{ size: number; ino: number }> {
 		try {
-			return await fs.stat(this.file);
+			return (await fs.stat(this.file)).size > 0;
 		} catch (error) {
-			if (isEnoent(error)) return { size: 0, ino: 0 };
+			if (isEnoent(error)) return false;
 			throw error;
 		}
 	}
@@ -293,9 +329,9 @@ export class Transcript {
 		this.#start = this.#end = 0;
 	}
 
-	/** Reads what was added since the last time. A file that shrank, or another under its name, is read anew. */
-	async #update(): Promise<void> {
-		const { size, ino } = await this.#stat();
+	/** Indexes what was added since the last time. A file that shrank, or another under its name, is read anew. */
+	async #update(stat: { size: number; ino: number } | undefined): Promise<void> {
+		const { size, ino } = stat ?? { size: 0, ino: 0 };
 		if (size < this.#end || ino !== this.#ino) this.#forget();
 		this.#ino = ino;
 		if (size === 0) return;
@@ -390,23 +426,35 @@ export class Transcript {
 
 	/** The newest line of the conversation at line `slot` or before it, past the session's own bookkeeping. */
 	async #historyFrom(slot: number): Promise<number> {
-		while (slot !== NONE && !(await this.#view(slot)).isHistory) slot = await this.#parentOf(slot);
-		return slot;
+		const walk = this.#index.walk();
+		for (; slot !== NONE && this.#index.visit(slot, walk); slot = await this.#parentOf(slot)) {
+			const line = await this.#view(slot);
+			if (!line) return NONE;
+			if (line.isHistory) return slot;
+		}
+		return NONE;
 	}
 
-	/** The leaf the file selects once its newest entry is `newest`: `sessionEntryLeafId`, as the session loads it. */
+	/**
+	 * The leaf the file selects once its newest entry is `newest`: `sessionEntryLeafId` of the last entry that
+	 * parses, as the session loads it.
+	 */
 	async #leafAfter(newest: number): Promise<number> {
-		const entry = await this.#entryAt(newest);
-		const leaf = sessionEntryLeafId(entry);
+		const before = this.#entriesBefore(this.#index.at(newest));
+		const last = (await this.#entryAt(newest)) ?? (await before.next()).value;
+		if (!last) return NONE;
+		const leaf = sessionEntryLeafId(last);
 		if (leaf === null) return NONE;
-		if (leaf === entry.id) return newest;
 		const slot = await this.#lookup(leaf);
+		if (slot !== NONE) return slot;
 		// The leaf it kept is gone, rolled back or written anew: the newest entry that selects itself.
-		return slot !== NONE ? slot : this.#newestSelfSelected();
+		for await (const entry of before) if (lastSelfSelectedLeafId([entry]) !== null) return this.#lookup(entry.id);
+		return NONE;
 	}
 
-	async #newestSelfSelected(): Promise<number> {
-		for (let end = this.#end, bytes = CHUNK_BYTES; end > 0;) {
+	/** The entries before byte `end`, a line start, newest first; a line that does not parse is none. */
+	async *#entriesBefore(end: number): AsyncGenerator<SessionEntry> {
+		for (let bytes = CHUNK_BYTES; end > 0;) {
 			const at = Math.max(0, end - bytes);
 			const piece = await this.#read(at, end - at);
 			const first = at === 0 ? 0 : piece.indexOf(10) + 1;
@@ -415,21 +463,29 @@ export class Transcript {
 				continue;
 			}
 			for (const line of piece.toString("utf8", first).split("\n").toReversed()) {
-				const entry: unknown = line === "" ? undefined : JSON.parse(line);
-				if (isEntry(entry) && lastSelfSelectedLeafId([entry]) !== null) return this.#lookup(entry.id);
+				const entry = parsed(line);
+				if (isEntry(entry)) yield entry;
 			}
 			end = at + first;
 		}
-		return NONE;
 	}
 
-	async #entryAt(slot: number): Promise<SessionEntry> {
-		const line = await this.#read(this.#index.at(slot), this.#index.bytes(slot));
-		return JSON.parse(line.toString()) as SessionEntry;
+	/**
+	 * The entry of line `slot`; none when the line does not parse, which the session's own loader skips as well, and
+	 * the index forgets it. Another entry at its place is a file written anew where it stands, unless the index was
+	 * made from this very file in this operation: then the line names two ids, and is skipped too.
+	 */
+	async #entryAt(slot: number): Promise<SessionEntry | undefined> {
+		const entry = parsed((await this.#read(this.#index.at(slot), this.#index.bytes(slot))).toString());
+		if (isEntry(entry) && entry.id === this.#index.idOf(slot)) return entry;
+		if (entry !== undefined && !this.#isRetry) throw new Rewritten();
+		this.#index.unmeet(slot);
+		return undefined;
 	}
 
-	async #view(slot: number): Promise<View> {
-		return view(await this.#entryAt(slot));
+	async #view(slot: number): Promise<View | undefined> {
+		const entry = await this.#entryAt(slot);
+		return entry && view(entry);
 	}
 
 	/** Indexes the whole lines in `piece[from, to)`, which starts at byte `at` of the file; returns the newest entry. */
@@ -531,4 +587,25 @@ function view(entry: SessionEntry): View {
 /** An entry of the conversation tree; the title and the header of a file are none. */
 function isEntry(line: unknown): line is SessionEntry {
 	return isRecord(line) && typeof line.id === "string" && "parentId" in line;
+}
+
+/** The JSON of a line; none for one that does not parse, as a line torn by a crash, which the session skips too. */
+function parsed(line: string): unknown {
+	if (line === "") return undefined;
+	try {
+		return JSON.parse(line);
+	} catch (error) {
+		if (error instanceof SyntaxError) return undefined;
+		throw error;
+	}
+}
+
+/** The file to read; none while there is none. */
+async function openFile(file: string): Promise<fs.FileHandle | undefined> {
+	try {
+		return await fs.open(file, "r");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
 }

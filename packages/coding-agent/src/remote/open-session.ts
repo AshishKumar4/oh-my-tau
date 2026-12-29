@@ -180,7 +180,7 @@ export class OpenSession {
 	#watch(): void {
 		const transcript = this.#current();
 		this.#watched = transcript?.file;
-		if (!this.#isClosed) transcript?.watch(() => this.#later(() => this.#sendAdded()));
+		if (!this.#isClosed) transcript?.watch(() => this.#later(() => this.#sendAdded(transcript)));
 	}
 
 	close(): void {
@@ -337,10 +337,17 @@ export class OpenSession {
 		following?.(snapshot);
 	}
 
-	/** What the transcript gained; all of it again when the conversation went on from an earlier entry. */
-	async #sendAdded(): Promise<void> {
-		const transcript = this.#current();
-		if (!transcript) return;
+	/**
+	 * What `transcript` gained; all of it again when the conversation went on from an earlier entry. As it is by its
+	 * turn: nothing once the socket came up, or the room names another file or conversation; what changed tells then.
+	 */
+	async #sendAdded(transcript: Transcript): Promise<void> {
+		const isWatched =
+			!this.#socket &&
+			!this.#isClosed &&
+			this.#current() === transcript &&
+			this.#peer()?.sessionId === this.#conversation;
+		if (!isWatched) return;
 		const added = await transcript.since(this.#leaf);
 		if (!added) return void (await this.#sendAll(this.#peerStatus()));
 		this.#leaf = transcript.leaf;

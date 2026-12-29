@@ -42,6 +42,9 @@ export class LineIndex {
 	#keys = new Uint8Array(16_384);
 	/** Open addressing: slot + 1 at each used place, 0 at a free one. */
 	#table = new Int32Array(4096);
+	/** The last walk along parents that met each slot: a walk meets each once, whatever cycle a file holds. */
+	#seen = new Uint32Array(1024);
+	#walks = 0;
 
 	/** The slot of the id the file writes as `source[start, end)`; -1 when the index has none. */
 	find(source: Uint8Array, start: number, end: number): number {
@@ -70,11 +73,38 @@ export class LineIndex {
 		return slot;
 	}
 
-	/** The line of `slot` starts at byte `at`, is `bytes` long, and follows slot `parent` (-1 for none). */
+	/**
+	 * The line of `slot` starts at byte `at`, is `bytes` long, and follows slot `parent` (-1 for none). Of two lines
+	 * with one id the last in the file counts, as the session loads it, whichever the reader meets first.
+	 */
 	met(slot: number, parent: number, at: number, bytes: number): void {
+		if (this.#at[slot]! > at) return;
 		this.#parent[slot] = parent;
 		this.#at[slot] = at;
 		this.#bytes[slot] = bytes;
+	}
+
+	/** The line of `slot` is none after all: it does not parse, and the session's own loader skips it too. */
+	unmeet(slot: number): void {
+		this.#parent[slot] = EMPTY;
+		this.#at[slot] = EMPTY;
+	}
+
+	/** Starts a walk along parents; {@link visit} tells whether it meets a slot the first time. */
+	walk(): number {
+		this.#walks = (this.#walks + 1) >>> 0;
+		if (this.#walks === 0) {
+			this.#seen.fill(0);
+			this.#walks = 1;
+		}
+		return this.#walks;
+	}
+
+	/** Whether walk `walk` meets `slot` the first time; a parent met again closes a cycle, and the walk ends there. */
+	visit(slot: number, walk: number): boolean {
+		if (this.#seen[slot] === walk) return false;
+		this.#seen[slot] = walk;
+		return true;
 	}
 
 	/** The slot of `id`; -1 when the index has none. */
@@ -124,6 +154,7 @@ export class LineIndex {
 			this.#parent = grown(this.#parent, new Int32Array(length));
 			this.#at = grown(this.#at, new Float64Array(length));
 			this.#bytes = grown(this.#bytes, new Uint32Array(length));
+			this.#seen = grown(this.#seen, new Uint32Array(length));
 			this.#keyAt = grown(this.#keyAt, new Uint32Array(length + 1));
 		}
 		const needed = this.#keyAt[slots - 1]! + keyBytes;

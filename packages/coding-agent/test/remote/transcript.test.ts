@@ -223,3 +223,104 @@ it.skipIf(process.platform !== "linux")(
 	},
 	60_000,
 );
+
+it("counts the last line of an id, read backward or forward, and ends a walk where its parents go round", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("odd.jsonl");
+	const named = (id: string, parentId: string | null, text: string) =>
+		`${JSON.stringify({ type: "message", id, parentId, timestamp: "x", message: { role: "user", content: text } })}\n`;
+	const start = user(null, "Start");
+	// One id written twice, a long way apart: the second is the one the session loads.
+	await fs.writeFile(file, start.json + named("twice", start.id, "Written first"));
+	await longConversation(file, 2, { parent: start.id, append: true });
+	await fs.appendFile(file, named("twice", start.id, "Written last") + reply("twice", text("After")).json);
+	const transcript = new Transcript(file);
+	expect(await transcript.whole("twice")).toMatchObject({ message: { content: [{ text: "Written last" }] } });
+	expect(words((await transcript.page()).entries)).toEqual(["Start", "Written last", "After"]);
+	transcript.close();
+
+	// Parents that go round: each line once, and the walk ends at the first met again.
+	await fs.writeFile(file, named("x", "y", "Ex") + named("y", "x", "Why") + named("z", "x", "Zed"));
+	const round = new Transcript(file);
+	const page = await round.page();
+	expect(words(page.entries)).toEqual(["Why", "Ex", "Zed"]);
+	expect(page.hasMore).toBe(false);
+	expect(words((await round.since(null))!)).toEqual(["Why", "Ex", "Zed"]);
+	expect(await round.goTo("x")).toBe(true);
+	round.close();
+});
+
+it("tells nothing added up to an entry its file does not have yet", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("ahead.jsonl");
+	const start = user(null, "Start");
+	await write(file, [start]);
+	const transcript = new Transcript(file);
+	expect(await transcript.since(null, "not-yet")).toBeUndefined();
+	expect(await transcript.since(start.id, "not-yet")).toBeUndefined();
+	expect(words((await transcript.since(null, start.id))!)).toEqual(["Start"]);
+	transcript.close();
+});
+
+it("skips a line that does not parse, as the session does, so that a torn line keeps nothing from opening", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("torn.jsonl");
+	const start = user(null, "Start");
+	const answered = reply(start.id, text("Answer"));
+	// A crash tore a line; the next one was written right after what it had.
+	const torn = user(answered.id, "Torn").json.slice(0, 80);
+	const lost = user(answered.id, "Lost with it");
+	await write(file, [start, answered, { json: torn + lost.json }]);
+	const transcript = new Transcript(file);
+	expect(words((await transcript.page()).entries)).toEqual(["Start", "Answer"]);
+	expect(transcript.leaf).toBe(answered.id);
+	const again = user(answered.id, "Again");
+	await fs.appendFile(file, again.json);
+	expect(words((await transcript.page()).entries)).toEqual(["Start", "Answer", "Again"]);
+	expect(await new Transcript(file).whole(lost.id)).toBeUndefined();
+	transcript.close();
+});
+
+it.skipIf(process.platform !== "linux")(
+	"goes on when its file is cut short while it reads what the file gained",
+	async () => {
+		using dir = TempDir.createSync("@pi-remote-transcript-");
+		const file = dir.join("cut.jsonl");
+		const start = user(null, "Start");
+		const answered = reply(start.id, text("First answer"));
+		await write(file, [start, answered]);
+		const transcript = new Transcript(file);
+		await transcript.page();
+		await longConversation(file, 200, { parent: answered.id, append: true });
+		const before = bytesRead();
+		const reading = transcript.page();
+		while (bytesRead() - before < 40 << 20) await Bun.sleep(1);
+		// Written anew where it stands, shorter.
+		await fs.truncate(file, start.json.length + answered.json.length);
+		const page = await Promise.race([reading, Bun.sleep(10_000).then(() => undefined)]);
+		expect(page && words(page.entries)).toEqual(["Start", "First answer"]);
+		transcript.close();
+	},
+	60_000,
+);
+
+it.skipIf(process.platform !== "linux")(
+	"keeps to the file it opened for one question while another replaces it, and reads that one next",
+	async () => {
+		using dir = TempDir.createSync("@pi-remote-transcript-");
+		const file = dir.join("replaced.jsonl");
+		const ids = await longConversation(file, 200);
+		const other = dir.join("other.jsonl");
+		await write(other, [user(null, "Another conversation")]);
+		const transcript = new Transcript(file);
+		const before = bytesRead();
+		const finding = transcript.whole(ids[0]!);
+		while (bytesRead() - before < 40 << 20) await Bun.sleep(1);
+		// The session writer replaces a file whole under its name.
+		await fs.rename(other, file);
+		expect(await finding).toMatchObject({ id: ids[0] });
+		expect(words((await transcript.page()).entries)).toEqual(["Another conversation"]);
+		transcript.close();
+	},
+	60_000,
+);
