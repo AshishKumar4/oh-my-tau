@@ -64,11 +64,12 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 			await until(async () => (await windowState(lab, "=work:")) === "123x40 marked manual", "the sidebar back");
 			await until(() => pty.sees("omoi"), "the sidebar in view");
 
-			// The prefix twice sends it once; with another key, both go.
-			pty.type(`${PREFIX}${PREFIX}x\r${PREFIX}y\r`);
-			await until(() => showsLine(lab, "=work:", "^By"), "the prefix with another key");
+			// The prefix twice sends it once, by tmux's own key for it; a key bound to nothing does nothing.
+			pty.type(`${PREFIX}${PREFIX}x\r${PREFIX}yw\r`);
+			await until(() => showsLine(lab, "=work:", "w"), "what follows");
 			expect(await showsLine(lab, "=work:", "^Bx")).toBe(true);
 			expect(await showing(lab, "=work:", "^B^B")).toBe(false);
+			expect(await showing(lab, "=work:", "yw")).toBe(false);
 
 			// Leaving gives the window back as it was.
 			await home.quit();
@@ -276,6 +277,137 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 			await Bun.sleep(3_500);
 			const count = () => (fs.existsSync(attaches) ? fs.readFileSync(attaches, "utf8").split("\n").length - 1 : 0);
 			expect(count()).toBeLessThanOrEqual(1);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"shows all panes of a window, sizes it whole, and gives back its size and how its panes were laid out",
+		async () => {
+			await using lab = new Lab();
+			const program = (name: string) => ["sh", "-c", `echo ${name}; exec cat -v`];
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"split",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("left"),
+			]);
+			await lab.tmux(["split-window", "-h", "-t", "=work:", "--", ...program("right")]);
+			const layout = async () =>
+				(await lab.tmux(["display-message", "-p", "-t", "=work:", "#{window_layout}"])).trim();
+			const before = await layout();
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("split");
+			await until(() => pty.sees("left") && pty.sees("right"), "both panes beside the sidebar");
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
+
+			await home.open();
+			await until(async () => (await windowState(lab, "=work:")) === "123x40 marked manual", "Home's size");
+			// The active pane is the one split off: what is typed goes there.
+			pty.type("abc\r");
+			await until(() => showsLine(lab, "=work:.1", "abc"), "the typing in the active pane");
+			// A click on the other pane makes it the active one, and what is typed follows.
+			const at = pty.rows().findIndex(row => row.includes("left"));
+			const col = pty.rows()[at]!.indexOf("left") + 2;
+			pty.type(`\x1b[<0;${col};${at + 3}M\x1b[<0;${col};${at + 3}m`);
+			await until(
+				async () => (await lab.tmux(["display-message", "-p", "-t", "=work:.0", "#{pane_active}"])).trim() === "1",
+				"the left pane active",
+			);
+			pty.type("def\r");
+			await until(() => showsLine(lab, "=work:.0", "def"), "the typing in the left pane");
+
+			await home.quit();
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
+			expect(await layout()).toBe(before);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"after the prefix, the user's own keys: split, the next pane, a key of their own, a new window and back, close a pane",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key y split-window -v\n");
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "keys", "-x", "120", "-y", "40", "--", "cat"]);
+			const panes = async () =>
+				(await lab.tmux(["list-panes", "-t", "=work:keys", "-F", "#{pane_id}"])).trim().split("\n");
+			const active = async () =>
+				(await lab.tmux(["display-message", "-p", "-t", "=work:keys", "#{pane_id}"])).trim();
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("keys");
+			await home.open();
+			await until(async () => (await windowState(lab, "=work:keys")) === "123x40 marked manual", "Home's size");
+
+			// tmux's % splits side by side, in the window Home shows, which stays at Home's size.
+			pty.type(`${PREFIX}%`);
+			await until(async () => (await panes()).length === 2, "two panes");
+			await until(
+				async () => (await windowState(lab, "=work:keys")) === "123x40 marked manual",
+				"still Home's size",
+			);
+			const [first, second] = await panes();
+			expect(await active()).toBe(second);
+			// o goes to the next pane.
+			pty.type(`${PREFIX}o`);
+			await until(async () => (await active()) === first, "the first pane active");
+			// A key of the user's own config: y splits below.
+			pty.type(`${PREFIX}y`);
+			await until(async () => (await panes()).length === 3, "three panes");
+
+			// c makes a new window in the same tmux session, and Home goes into it; p back to the one before.
+			pty.type(`${PREFIX}c`);
+			await until(
+				async () =>
+					(await lab.tmux(["list-windows", "-t", "=work", "-F", "#{window_id}"])).trim().split("\n").length === 2,
+				"a new window",
+			);
+			await until(
+				async () => (await windowState(lab, "=work:1")) === "123x40 marked manual",
+				"the new window at Home's size",
+			);
+			expect(home.inSidebar()).toBe(false);
+			pty.type(`${PREFIX}p`);
+			await until(
+				async () => (await windowState(lab, "=work:keys")) === "123x40 marked manual",
+				"back in the first",
+			);
+
+			// x asks, as Home asks, and y closes the active pane.
+			pty.type(`${PREFIX}x`);
+			await until(() => pty.sees("Close this pane of"), "Home asking");
+			await Bun.sleep(400);
+			pty.type("y");
+			await until(async () => (await panes()).length === 2, "a pane closed");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"shows the user's keys a while after the prefix, and puts them away with the next key",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "keys", "-x", "120", "-y", "40", "--", "cat", "-v"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("keys");
+			await home.open();
+			pty.type(PREFIX);
+			await until(() => pty.sees("your tmux keys") && pty.sees("split side by side"), "the keys after the prefix");
+			pty.type("y");
+			await until(() => !pty.sees("your tmux keys"), "the keys put away");
+			pty.type("q\r");
+			await until(() => showsLine(lab, "=work:", "q"), "what is typed after");
 		},
 		TEST_MS,
 	);

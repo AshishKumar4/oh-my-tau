@@ -31,7 +31,7 @@ When the selected session asks something, Home shows the question as a card over
 | `↑` `↓`     | Select. `j` and `k` work too                                                 |
 | `Enter`     | Go into the selected window                                                  |
 | `Ctrl+\`    | Between the sidebar and the window. The window goes on as it is              |
-| Prefix, `z` | The window alone, and the sidebar back. Your tmux prefix, such as `Ctrl+B`   |
+| Prefix, key | In a window: what your tmux binds that key to. Your prefix, such as `Ctrl+B` |
 | `1` … `9`   | Give that answer to the question of the selected session, if you can read it |
 | `n`         | Start a session: choose a recent folder, or type a path                      |
 | `t`         | Start a terminal                                                             |
@@ -47,13 +47,21 @@ The mouse works too: click an entry to select it, click it again or click its wi
 
 ## In a window
 
-- Every key goes to the program, also `Ctrl+C`. Only `Ctrl+\` is for Home, and your tmux prefix followed by `z`; the prefix twice sends it to the program, and the prefix with any other key sends both.
+Home shows the whole tmux window, every pane where tmux lays it out. The active pane has an edge in its session's color and takes what you type; a click on another pane makes that one active, as in tmux.
+
+- Every key goes to the program, also `Ctrl+C`. Only `Ctrl+\` is for Home, and your tmux prefix with the key after it, which does what your own tmux binds that key to, read from your server:
+  - What tmux does by itself runs in tmux, on the active pane: splitting, going to a pane, sizing, swapping and closing panes, layouts, pasting, `send-prefix` and the like. Keys bound with `-r` repeat as in tmux.
+  - `resize-pane -Z`, usually `z`, shows the pane alone and the sidebar away, and brings both back.
+  - `new-window`, usually `c`, makes the window in the same tmux session, with your own arguments, and goes into it. `next-window`, `previous-window`, `last-window` and `select-window` go by the numbers of that session; in a session of one window, next and previous go on through the sidebar.
+  - `choose-tree` and the like, and `detach-client`, go to the sidebar. `rename-window`, `kill-pane` and `kill-window` ask as Home asks.
+  - Anything else says that it needs tmux itself.
+- Half a second after the prefix, a panel shows your keys; `?` after the prefix shows all of them.
 - If the pane is in copy mode, what you type takes it out first, as `q` would.
 - The mouse wheel scrolls through what the pane showed before. If the program uses the mouse, it gets the wheel and the clicks.
 - Drag to select and copy, as in a terminal: a double click takes a word, a triple click the line, and `Alt` with a drag takes a block. Dragging to the top or the bottom edge scrolls on. What you select goes to your clipboard when you let go, also over SSH. If the program uses drags itself, such as omp, a drag is its own; with `Alt` it is Home's. A program that copies by itself reaches your clipboard as it does in tmux, with `set-clipboard on` or `allow-passthrough on`.
 - When the program ends, you are back in the sidebar.
 - Images do not show here. To see them, attach with tmux.
 
-Home changes one thing in your tmux: a window with one pane that you go into takes the size of Home, and gets its old size back when you move on to another entry or leave Home. If another Home, or the phone, goes into the same window later, the size is theirs from then on, and the last of them gives it back. Your sessions, your other windows, keys and settings stay as they are, and so do windows that you split or gave a size yourself. Home cannot open a window with `synchronize-panes`.
+Home changes one thing in your tmux: a window that you go into takes the size of Home, and gets its old size back when you move on to another entry or leave Home, its panes laid out as they were. If another Home, or the phone, goes into the same window later, the size is theirs from then on, and the last of them gives it back. Your sessions, your other windows, keys and settings stay as they are; a window that you gave a size of your own keeps it, and one whose panes you laid out anew meanwhile keeps that layout and is sized no more. Home cannot open a window with `synchronize-panes`.
 
 Each session or terminal that you start in Home has a tmux session of its own, such as `omoi-website-3f2a1c`. To open one without Home, use `tmux attach -t omoi-website-3f2a1c`.

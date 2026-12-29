@@ -95,20 +95,34 @@ describe("a view of a pane over the wire", () => {
 		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
 	}, 60_000);
 
-	it("tells a view that asked to size a split window that it does not", async () => {
+	it("sizes a split window whole for a view that asks, gives its layout back, and not a window of a size its own", async () => {
 		await using home = new Home();
 		const pane = await home.shell();
 		await home.tmux(["split-window", "-d", "-t", pane.pane]);
+		const layout = async () =>
+			(await home.tmux(["display-message", "-p", "-t", pane.window, "#{window_layout}"])).trim();
+		const before = await layout();
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
 		const view = new ScreenClient(wire, "a");
 		view.open(pane, 60, 20);
 		await view.until(() => view.steps.length > 0);
-		expect(view.steps[0]!.sizes).toBe(false);
-		// Asked again, it hears so again.
-		wire.send({ v: "a", sizes: true });
-		await view.until(() => view.steps.filter(step => step.sizes === false).length === 2);
+		expect(view.steps[0]!.sizes).toBe(true);
+		expect(await home.windowSize(pane.window)).toBe("60x20");
+		wire.send({ v: "a", close: true });
+		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
+		expect(await layout()).toBe(before);
+
+		// A size the user gave the window stays: a view that asks hears that it does not size it, also asked again.
+		await home.tmux(["set-option", "-w", "-t", pane.window, "window-size", "manual"]);
+		const refused = new ScreenClient(wire, "b");
+		refused.open(pane, 60, 20);
+		await refused.until(() => refused.steps.length > 0);
+		expect(refused.steps[0]!.sizes).toBe(false);
+		wire.send({ v: "b", sizes: true });
+		await refused.until(() => refused.steps.filter(step => step.sizes === false).length === 2);
+		expect(await home.windowSize(pane.window)).toBe("100x30");
 		// One that only looks hears nothing of it.
-		const looks = new ScreenClient(wire, "b");
+		const looks = new ScreenClient(wire, "c");
 		looks.open(pane, 60, 20, false);
 		await looks.until(() => looks.steps.length > 0);
 		expect(looks.steps[0]!.sizes).toBeUndefined();

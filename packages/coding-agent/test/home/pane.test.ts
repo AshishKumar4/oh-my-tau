@@ -60,7 +60,8 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 
 			pty.type("typed by a person\r");
 			await until(() => showing(lab, "=work:", "typed by a person"), "the typing in the pane");
-			pty.type("\x02x");
+			// C-b twice: tmux's own key sends the prefix.
+			pty.type("\x02\x02x");
 			await until(() => showing(lab, "=work:", "^Bx"), "C-b in the pane");
 			pty.type("\x03");
 			// cat -v stops at ctrl+c: the window ends, and Home comes back.
@@ -597,7 +598,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	it(
-		"leaves the window, size and focus of the user's own client as they were, and resizes no split window",
+		"leaves the window and focus of the user's own client as they were, and gives a split window back its size and layout",
 		async () => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "mine", "-x", "100", "-y", "30", "--", "cat"]);
@@ -643,18 +644,25 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 					"#{pane_id} #{pane_active} #{pane_width}x#{pane_height}",
 				]));
 			const before = await state();
+			const layout = async () =>
+				(await lab.tmux(["display-message", "-p", "-t", "=work:1", "#{window_layout}"])).trim();
+			const laidOut = await layout();
+			// What the user's client has as active, without the sizes Home gives the split window while it is in it.
+			const focus = async () => (await state()).replace(/\d+x\d+/g, "");
 			await using pty = new Pty(60, 20);
 			await using home = new Home(lab, pty);
 			await home.listing("mine");
-			// The split window: shown from its top left, not resized.
 			await home.select("split");
 			await home.open();
-			await until(() => pty.sees("the left"), "the pane within Home");
-			expect(await state()).toBe(before);
+			await until(() => pty.sees("the left") && pty.sees("the right"), "both panes within Home");
+			expect(await focus()).toBe(before.replace(/\d+x\d+/g, ""));
 			pty.type("typed\r");
 			await until(() => showing(lab, "=work:1.0", "typed"), "the typing in the active pane");
+			// Moving on gives it back its size, and its panes as they were laid out.
 			await home.back();
-			expect(await state()).toBe(before);
+			await home.select("mine");
+			await until(async () => (await state()) === before, "the split window as it was");
+			expect(await layout()).toBe(laidOut);
 			expect(user.sees("[work]")).toBe(true);
 			client.kill();
 			await client.exited;

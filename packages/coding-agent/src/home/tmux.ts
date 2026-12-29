@@ -12,7 +12,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { bufferOwner, inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
+import { type Bindings, readBindings } from "./tmux-keys";
+import { bufferOwner, inputFolder, SIZED_BY, SIZED_LAYOUT, SIZER, TmuxPane, unsizing } from "./tmux-pane";
 import {
 	ChangedError,
 	commandLine,
@@ -309,6 +310,10 @@ export class TmuxWorkspace implements Workspace {
 		return new TmuxPane(this.target(pane.id), pane.pid, room, copy);
 	}
 
+	bindings(id: string): Promise<Bindings> {
+		return readBindings(this.target(id).server);
+	}
+
 	async tidy(): Promise<void> {
 		// What a Home that ended was passing on to a pane.
 		const folder = inputFolder();
@@ -338,14 +343,14 @@ export class TmuxWorkspace implements Workspace {
 				"list-windows",
 				"-a",
 				"-F",
-				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}`,
+				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_LAYOUT}}`,
 			]);
 			for (const line of listed.split("\n")) {
-				const [serverPid = "", window = "", mark = "", sizer = ""] = line.split(FIELD);
+				const [serverPid = "", window = "", mark = "", sizer = "", layouts = ""] = line.split(FIELD);
 				const pid = Number((mark || sizer).split(/[ .]/)[0]);
 				if ((!mark && !sizer) || running(pid)) continue;
 				// A Home that ended without giving the size back: the same checks as it would have made on leaving.
-				await tmux(server, unsizing(window, serverPid, mark, sizer)).catch(error =>
+				await tmux(server, unsizing(window, serverPid, mark, sizer, layouts)).catch(error =>
 					logger.debug("Could not put back the size of a tmux window", { window, error: String(error) }),
 				);
 			}

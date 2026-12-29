@@ -33,6 +33,8 @@ import type { OpenPane, PassCopy } from "./workspace";
  */
 export const SIZED_BY = "@omoi-home";
 export const SIZER = "@omoi-sizer";
+/** How the sizer found the panes laid out, and how its size laid them out: `<layout before> <its layout>`. */
+export const SIZED_LAYOUT = "@omoi-layout";
 /** At most how often Home draws the pane anew, as its renderer draws frames: what the pane writes faster comes together. */
 const FRAME_MS = 16;
 /** How many seconds Home may fall behind the pane before tmux pauses it and Home takes a new picture. */
@@ -44,7 +46,8 @@ const REFUSED = "omoi-refused";
  * for the terminal outside, and its title, last as it may hold spaces; of the window, its mark.
  */
 const SUBSCRIPTION = "omoi-pane";
-const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_title}";
+const SUBSCRIBED =
+	"#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_active} #{pane_title}";
 const MARK_SUBSCRIPTION = "omoi-mark";
 const RESET = "\x1b[0m";
 /** Shift out to the line drawing of G1, and in again. */
@@ -58,13 +61,11 @@ const FACTS = [
 	"window_id",
 	"pane_id",
 	"pane_pid",
-	"window_panes",
+	"window_visible_layout",
 	"pane_synchronized",
 	"set-clipboard",
 	"allow-passthrough",
 	"input-buffer-size",
-	"prefix",
-	"prefix2",
 ] as const;
 
 /** What a picture of the pane holds besides its rows, in this order. */
@@ -99,6 +100,7 @@ const PICTURE = [
 	"pane_dead",
 	"scroll-on-clear",
 	"pane_title",
+	"pane_active",
 ] as const;
 
 export type Picture = Record<(typeof PICTURE)[number], string>;
@@ -591,15 +593,17 @@ async function deliver(
 }
 
 /**
- * The commands that give a window the sizer `sizer` sized, by its mark `mark`, its own size back: when the mark, the
- * sizer, the manual size and the dimensions are still that sizer's, the size before and the window's own policy come
- * back; when anything of it changed since under its mark, only the mark goes; another's stays, but for a name of
+ * The commands that give a window the sizer `sizer` sized, by its mark `mark` and its layouts `layouts`, its own size
+ * back: when the mark, the sizer, the manual size and the dimensions are still that sizer's, the size before and the
+ * window's own policy come back, and the panes as they were laid out unless the user laid them out anew meanwhile;
+ * when anything else of it changed since under its mark, only the mark goes; another's stays, but for a name of
  * `sizer` an older Home left beside its own mark.
  */
-export function unsizing(window: string, serverPid: string, mark: string, sizer: string): string[] {
+export function unsizing(window: string, serverPid: string, mark: string, sizer: string, layouts: string): string[] {
 	const [pid = "", before = "", ours = ""] = mark.split(" ");
 	const [width = "", height = ""] = before.split("x");
 	const [columns = "", rows = ""] = ours.split("x");
+	const [layoutBefore = ""] = layouts.split(" ");
 	const bySizer = `#{==:#{${SIZER}},${sizer}}`;
 	const same = all(
 		`#{==:#{pid},${serverPid}}`,
@@ -611,21 +615,37 @@ export function unsizing(window: string, serverPid: string, mark: string, sizer:
 	);
 	const unmark = ["set-option", "-wu", "-t", window, SIZED_BY];
 	const unname = ["set-option", "-wu", "-t", window, SIZER];
-	const back = commandText(
+	const unlayout = ["set-option", "-wu", "-t", window, SIZED_LAYOUT];
+	const unsize = [
 		["resize-window", "-t", window, "-x", width, "-y", height],
 		["set-option", "-wu", "-t", window, "window-size"],
 		unmark,
 		unname,
-	);
+		unlayout,
+	];
+	// The panes as they were, while they are as this size laid them out; checked before the size changes them.
+	const back = layoutBefore
+		? commandText([
+				"if-shell",
+				"-F",
+				"-t",
+				window,
+				LAID_OUT_SO,
+				commandText(...unsize, ["select-layout", "-t", window, layoutBefore]),
+				commandText(...unsize),
+			])
+		: commandText(...unsize);
 	const onlyMark = commandText(
 		["if-shell", "-F", "-t", window, all(`#{m:${pid} *,#{${SIZED_BY}}}`, bySizer), commandText(unmark)],
-		["if-shell", "-F", "-t", window, bySizer, commandText(unname)],
+		["if-shell", "-F", "-t", window, bySizer, commandText(unname, unlayout)],
 	);
 	return ["if-shell", "-F", "-t", window, same, back, onlyMark];
 }
 
 /** The window's size of a sizer's, as the third part of its mark names it. */
 const MARKED_SIZE = `#{&&:#{==:#{window-size},manual},#{==:#{window_width}x#{window_height},#{s/^[^ ]+ [^ ]+ ([^ ]+).*/\\1/:${SIZED_BY}}}}`;
+/** Whether the window's panes are as the sizer's size laid them out, as the second part of its layouts names it. */
+const LAID_OUT_SO = `#{?#{${SIZED_LAYOUT}},#{==:#{window_layout},#{s/^[^ ]* //:${SIZED_LAYOUT}}},0}`;
 /** The size the window had before the first sizer, as the second part of its mark names it. */
 const MARKED_BEFORE = `#{s/^[^ ]+ ([^ ]+).*/\\1/:${SIZED_BY}}`;
 
@@ -646,8 +666,9 @@ class WindowSize {
 	readonly #target: Target;
 	readonly #holding: Signal<boolean>;
 	#room: { columns: number; rows: number };
-	/** What this sizer wrote last into the window's mark. */
+	/** What this sizer wrote last into the window's mark, and of its layouts. */
 	#mark: string | undefined;
+	#layouts = "";
 	#work: Promise<void> = Promise.resolve();
 
 	constructor(control: TmuxControl, window: string, target: Target, holding: Signal<boolean>) {
@@ -682,7 +703,8 @@ class WindowSize {
 	async release(): Promise<void> {
 		await this.#work;
 		if (!this.#mark) return;
-		await tmux(this.#target.server, unsizing(this.#window, this.#target.pid, this.#mark, this.owner)).catch(error =>
+		const commands = unsizing(this.#window, this.#target.pid, this.#mark, this.owner, this.#layouts);
+		await tmux(this.#target.server, commands).catch(error =>
 			logger.debug("Could not give a tmux window its size back", { error: String(error) }),
 		);
 	}
@@ -714,28 +736,37 @@ class WindowSize {
 	async #fitNow(): Promise<void> {
 		if (!this.#holding.peek() || !this.#mark) return;
 		this.#holding.set(
-			await this.#resize(all(`#{==:#{${SIZED_BY}},${this.#mark}}`, `#{==:#{${SIZER}},${this.owner}}`, MARKED_SIZE)),
+			// Not once the user laid the panes out anew: the window is theirs then.
+			await this.#resize(
+				all(`#{==:#{${SIZED_BY}},${this.#mark}}`, `#{==:#{${SIZER}},${this.owner}}`, MARKED_SIZE, LAID_OUT_SO),
+			),
 		);
 	}
 
 	/**
-	 * The window at the room's size, marked, if tmux finds it of this pane alone and `condition` true of it, on the
-	 * server that listed it: one that started again since has other windows of the same numbers.
+	 * The window at the room's size, marked with how its panes were laid out before the first sizer and how this size
+	 * lays them out, if tmux finds `condition` true of it on the server that listed it: one that started again since
+	 * has other windows of the same numbers.
 	 */
 	async #resize(condition: string): Promise<boolean> {
 		const window = this.#window;
 		const { columns, rows } = this.#room;
 		const before = `#{?#{${SIZED_BY}},${MARKED_BEFORE},#{window_width}x#{window_height}}`;
-		const ours = all(`#{==:#{pid},${this.#target.pid}}`, "#{==:#{window_panes},1}", condition);
+		const layoutBefore = `#{?#{${SIZED_BY}},#{s/ .*//:${SIZED_LAYOUT}},#{window_layout}}`;
+		const ours = all(`#{==:#{pid},${this.#target.pid}}`, condition);
 		const line = guardedLine(window, ours, [
 			["set-option", "-w", "-F", "-t", window, SIZED_BY, `${process.pid} ${before} ${columns}x${rows}`],
 			["set-option", "-w", "-t", window, SIZER, this.owner],
+			["set-option", "-w", "-F", "-t", window, SIZED_LAYOUT, layoutBefore],
 			["resize-window", "-t", window, "-x", String(columns), "-y", String(rows)],
+			["set-option", "-w", "-F", "-t", window, SIZED_LAYOUT, `#{${SIZED_LAYOUT}} #{window_layout}`],
 			["display-message", "-p", "-t", window, `#{${SIZED_BY}}`],
+			["display-message", "-p", "-t", window, `#{${SIZED_LAYOUT}}`],
 		]);
 		const replies = await this.#control.send(line.line, line.expecting);
 		if (!line.ran(replies)) return false;
-		this.#mark = replies.at(-1)!.lines[0];
+		this.#mark = replies.at(-2)!.lines[0];
+		this.#layouts = replies.at(-1)!.lines[0] ?? "";
 		return true;
 	}
 }
@@ -784,8 +815,9 @@ export class TmuxPane implements OpenPane {
 	#inside = false;
 	readonly #sizing = signal(false);
 	readonly #title = signal("");
-	/** The prefix keys of its tmux, once read. */
-	#prefixes: readonly string[] | undefined;
+	readonly #active = signal(false);
+	/** How tmux shows the window's panes: one alone while it zooms it. */
+	readonly #layout = signal("");
 
 	/** Opens the pane of `target` while it runs `pid`, as its workspace listed it. */
 	constructor(target: Target, pid: number, room: { columns: number; rows: number }, copy: PassCopy) {
@@ -805,6 +837,11 @@ export class TmuxPane implements OpenPane {
 	}
 
 	/** The pane's title, as tmux keeps it: as its program set it, where allow-set-title lets it. */
+	/** Whether it is the active pane of its window, as tmux says as soon as that changes. */
+	get active(): Accessor<boolean> {
+		return this.#active;
+	}
+
 	get title(): Accessor<string> {
 		return this.#title;
 	}
@@ -857,13 +894,9 @@ export class TmuxPane implements OpenPane {
 		this.#take({ kind: "mouse", event, x, y });
 	}
 
-	isPrefix(key: Pick<KeyEvent, "id" | "text">): boolean {
-		const name = key.text === undefined ? keyName(key.id) : undefined;
-		return name !== undefined && this.#prefixes?.includes(name) === true;
-	}
-
-	knowsPrefix(): boolean {
-		return this.#prefixes !== undefined;
+	/** How tmux shows the panes of its window, as `#{window_visible_layout}`; "" before it opened. */
+	get layout(): Accessor<string> {
+		return this.#layout;
 	}
 
 	/** Settles once the window was taken, or could not be; before the pane shows, it is taken as it opens. */
@@ -957,7 +990,7 @@ export class TmuxPane implements OpenPane {
 		this.#ids = ids;
 		this.#passes(known["set-clipboard"], known["allow-passthrough"]);
 		this.#limit = Number(known["input-buffer-size"]);
-		this.#prefixes = [known.prefix, known.prefix2].filter(key => key && key !== "None");
+		this.#layout.set(known.window_visible_layout);
 		const control = new TmuxControl(
 			[
 				binary,
@@ -995,11 +1028,9 @@ export class TmuxPane implements OpenPane {
 				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${ids.window}:#{${SIZER}} #{${SIZED_BY}}`)}`,
 				...others.map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
 			];
-			if (known.window_panes === "1") {
-				this.#size = new WindowSize(control, ids.window, target, this.#sizing);
-				// One the user left while it opened keeps its size: it shows only to take what they typed.
-				if (this.#inside && this.#taking && (await step(this.#size.take(this.#room)))) return;
-			}
+			this.#size = new WindowSize(control, ids.window, target, this.#sizing);
+			// One the user left while it opened keeps its size: it shows only to take what they typed.
+			if (this.#inside && this.#taking && (await step(this.#size.take(this.#room)))) return;
 			if (await step(this.#picture())) return;
 			await Promise.race([left, ended]);
 		} finally {
@@ -1074,6 +1105,7 @@ export class TmuxPane implements OpenPane {
 		if (this.#terminal) next.continueFrom(this.#terminal, asked.resumes);
 		this.#terminal = next;
 		this.#title.set(picture.pane_title);
+		this.#active.set(picture.pane_active === "1");
 		this.#changed();
 		if (this.#again) {
 			this.#again = false;
@@ -1133,8 +1165,11 @@ export class TmuxPane implements OpenPane {
 			this.#paused.add(ids.pane);
 			if (this.#picturing) this.#pausedLately = true;
 			void this.#picture().catch(() => undefined);
-		} else if (kind === "%layout-change" && first === ids.window) void this.#picture().catch(() => undefined);
-		else if ((kind === "%window-close" || kind === "%unlinked-window-close") && first === ids.window)
+		} else if (kind === "%layout-change" && first === ids.window) {
+			// %layout-change <window> <layout> <visible layout> <flags>
+			this.#layout.set(line.split(" ")[3] ?? "");
+			void this.#picture().catch(() => undefined);
+		} else if ((kind === "%window-close" || kind === "%unlinked-window-close") && first === ids.window)
 			this.#leave.resolve();
 		// detach-on-destroy off moves a client whose session ended to another session.
 		else if (kind === "%session-changed" && first !== ids.session) this.#leave.resolve();
@@ -1143,9 +1178,10 @@ export class TmuxPane implements OpenPane {
 			const space = value.indexOf(" ");
 			this.#size?.marked(value.slice(0, space), value.slice(space + 1));
 		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
-			const [dead = "", pid = "", clipboard, passthrough, scrollOnClear, ...title] = line
+			const [dead = "", pid = "", clipboard, passthrough, scrollOnClear, active, ...title] = line
 				.slice(line.indexOf(" : ") + 3)
 				.split(" ");
+			this.#active.set(active === "1");
 			this.#title.set(title.join(" "));
 			if (this.#terminal) this.#terminal.scrollOnClear = scrollOnClear !== "0";
 			if (dead === "1" || pid !== ids.pid) this.#leave.resolve();

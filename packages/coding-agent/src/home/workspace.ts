@@ -5,6 +5,7 @@
 import type { Accessor, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Terminal } from "@oh-my-pi/pi-utils/vterm";
+import type { Bindings } from "./tmux-keys";
 
 /** One pane of a window. */
 export interface TerminalPane {
@@ -57,15 +58,20 @@ export interface OpenPane {
 	paste(text: string): void;
 	/** A mouse event for the program at cell `x`, `y` of the pane, which it gets as it asked, or not if it did not. */
 	mouse(event: MouseEvent, x: number, y: number): void;
-	/** Whether `key` is a prefix key of its tmux server, such as `C-b`. */
-	isPrefix(key: Pick<KeyEvent, "id" | "text">): boolean;
-	/** Whether it has read the prefix keys of its tmux: before, no key can be told one. */
-	knowsPrefix(): boolean;
+	/** How tmux shows the panes of its window, as `#{window_visible_layout}`; "" before it opened. */
+	readonly layout: Accessor<string>;
+	/** Whether it is the active pane of its window, as tmux says as soon as that changes. */
+	readonly active: Accessor<boolean>;
+	/**
+	 * Runs one command of tmux on the pane, its target put in, after what was typed before it, while the pane runs
+	 * what it ran: false when it did not; fails, saying why, for what tmux refused.
+	 */
+	run(command: string): Promise<boolean>;
 	/** The room Home has for it changed. */
 	resize(columns: number, rows: number): void;
 	/**
-	 * The user went in: a window of this pane alone takes the room's size, from whoever held it, and follows the room
-	 * while it holds it; until then it is as it is.
+	 * The user went in: its window takes the room's size, from whoever held it, and follows the room while it holds
+	 * it; until then it is as it is.
 	 */
 	takeRoom(): void;
 	/** Whether it holds the size of its window; another that took the room since holds it now. */
@@ -88,6 +94,8 @@ export interface Workspace {
 	 * alone takes the size of the room while it is open.
 	 */
 	open(pane: TerminalPane, room: { columns: number; rows: number }, copy: PassCopy): OpenPane;
+	/** The user's own keys of the tmux server of the window `id`: its prefix, and what the keys after it run. */
+	bindings(id: string): Promise<Bindings>;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
 	/** Of a window; refuses one that is not the window Home listed. */

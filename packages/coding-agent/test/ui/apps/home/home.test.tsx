@@ -7,6 +7,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { HubLink } from "../../../../src/home/hub-link";
+import type { Bindings } from "../../../../src/home/tmux-keys";
 import type { OpenPane, PassCopy, TerminalWindow, Workspace } from "../../../../src/home/workspace";
 import type { HubSession } from "../../../../src/remote/hub";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -58,19 +59,45 @@ const windowOf = (pid: number, more: Partial<TerminalWindow> = {}): TerminalWind
 	...more,
 });
 
+/** tmux's own keys, as a server without configuration has them, the ones these tests use. */
+const BINDINGS: Bindings = {
+	prefix: "C-b",
+	repeatTime: 500,
+	keys: new Map([
+		["C-b", { command: "send-prefix", repeat: false }],
+		["z", { command: "resize-pane -Z", repeat: false }],
+		["%", { command: "split-window -h", repeat: false }],
+		["o", { command: "select-pane -t :.+", repeat: false }],
+		["c", { command: "new-window", repeat: false }],
+		["n", { command: "next-window", repeat: false }],
+		["p", { command: "previous-window", repeat: false }],
+		["x", { command: 'confirm-before -p "kill-pane #P? (y/n)" kill-pane', repeat: false }],
+		["?", { command: "list-keys -N", repeat: false }],
+		["[", { command: "copy-mode", repeat: false }],
+		["Up", { command: "select-pane -U", repeat: true }],
+	]),
+};
+
 /** A pane that shows `on <its id>`, ends when told to, and notes what is done with it. */
 function fakePane(
 	id: string,
 	room: { columns: number; rows: number },
 	noted: Noted,
 	copy: PassCopy,
-): OpenPane & { end(): void; picture(): void; replaces(): void; copies(text: string): void; tells(): void } {
+): OpenPane & {
+	end(): void;
+	picture(): void;
+	replaces(): void;
+	copies(text: string): void;
+	tells(): void;
+	lays(layout: string): void;
+} {
 	const newTerminal = () => new Terminal({ cols: room.columns, rows: room.rows, scrollback: 0 });
 	let terminal = newTerminal();
 	terminal.write(`on ${id}`);
 	// A picture of it comes at once, or when the test says so.
 	const version = signal(noted.late ? 0 : 1);
-	let knows = !noted.late;
+	const layout = signal("");
 	const ended = Promise.withResolvers<void>();
 	const end = () => {
 		noted.closedPanes.push(id);
@@ -90,7 +117,7 @@ function fakePane(
 		},
 		copies: text => copy(text, "c"),
 		tells: () => {
-			knows = true;
+			noted.letBindings();
 			version.set(version.peek() + 1);
 		},
 		key: event => {
@@ -105,8 +132,14 @@ function fakePane(
 		resize() {},
 		close: end,
 		end,
-		isPrefix: key => knows && key.id === "ctrl+b",
-		knowsPrefix: () => knows,
+		layout,
+		// tmux lays out the panes of its window anew.
+		lays: text => layout.set(text),
+		active: signal(false),
+		run: async command => {
+			noted.ran.push(`${id} ${command}`);
+			return true;
+		},
 		takeRoom: () => void noted.entered.push(id),
 		sizing: () => false,
 	};
@@ -127,6 +160,10 @@ interface Noted {
 	order: string[];
 	/** Starting a session waits for it. */
 	startGate: Promise<void>;
+	/** The tmux commands run on panes, as `<pane> <command>`. */
+	ran: string[];
+	/** When panes are late, the user's keys come once the test lets them. */
+	letBindings(): void;
 	/** Each window closed, with the panes it was to have then, as `<id> <pane>=<pid>,…`. */
 	closedWith: string[];
 	panes: Map<string, ReturnType<typeof fakePane>>;
@@ -147,6 +184,8 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 		order: [],
 		late: false,
 		startGate: Promise.resolve(),
+		ran: [],
+		letBindings: () => {},
 		closedWith: [],
 		panes: new Map(),
 	};
@@ -193,6 +232,18 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 			noted.closedWith.push(`${id} ${panes?.map(pane => `${pane.id}=${pane.pid}`).join(",")}`);
 		},
 		tidy: async () => {},
+		bindings: async () => {
+			if (noted.late) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				const before = noted.letBindings;
+				noted.letBindings = () => {
+					before();
+					resolve();
+				};
+				await promise;
+			}
+			return BINDINGS;
+		},
 	};
 	const model: HomeModel = new HomeModel({
 		hub,
@@ -308,16 +359,17 @@ test("moving in the sidebar shows each window beside it, and closes the one befo
 	expect(home.closedPanes).toEqual(["%1", "%2"]);
 });
 
-test("the prefix and z show the window alone and bring the sidebar back; the prefix twice sends it", async () => {
+test("after the prefix, a key does what the user's tmux binds it to: z the window alone, the prefix again sends it, one bound to nothing nothing", async () => {
 	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
 	await home.press("enter");
 	expect(home.model.layout().side).toBeGreaterThan(0);
 	await home.press("ctrl+b", "z");
 	expect(home.model.layout()).toMatchObject({ side: 0, window: { left: 0, columns: 120 } });
 	expect(home.screen()).not.toContain("Ready 1");
-	await home.press("ctrl+b", "z", "ctrl+b", "ctrl+b", "ctrl+b", "x");
+	await home.press("ctrl+b", "z", "ctrl+b", "ctrl+b", "ctrl+b", "y", "x");
 	expect(home.model.layout().side).toBeGreaterThan(0);
-	expect(home.typed).toEqual(["%1 ctrl+b", "%1 ctrl+b", "%1 x"]);
+	expect(home.ran).toEqual(["%1 send-prefix"]);
+	expect(home.typed).toEqual(["%1 x"]);
 	// Back to the sidebar brings it back too.
 	await home.press("ctrl+b", "z", "ctrl+\\");
 	expect(home.model.layout().side).toBeGreaterThan(0);
@@ -583,25 +635,65 @@ test("a pane split off beside the one shown keeps it shown, and Enter goes into 
 	expect(home.entered).toEqual(["%1"]);
 });
 
-test("a click goes nowhere when the pane drawn is no longer the active one of its window, nor what is typed next", async () => {
-	const windows = [windowOf(1)];
-	const home = await open([], windows);
-	home.screen();
-	// Another client makes another pane of the window the active one; its picture has not come yet.
-	home.noted.late = true;
-	windows[0] = windowOf(1, {
-		panes: [
-			{ id: "%1", tty: "/dev/pts/1", pid: 1, active: false },
-			{ id: "%7", tty: "/dev/pts/7", pid: 7, active: true },
-		],
+/** A window of two panes side by side, the first or the second active. */
+function twoPanes(pid: number, firstActive: boolean): TerminalWindow {
+	const pane = (id: number, active: boolean) => ({ id: `%${id}`, tty: `/dev/pts/${id}`, pid: id, active });
+	return windowOf(pid, {
+		panes: [pane(pid, firstActive), pane(pid + 1, !firstActive)],
+		layout: `c0de,121x30,0,0{60x30,0,0,${pid},60x30,61,0,${pid + 1}}`,
 	});
-	await Bun.sleep(1_100);
-	expect(home.screen()).toContain("on %1");
-	home.model.mouse(press(60));
-	home.model.mouse(release(60));
+}
+
+test("a window shows all its panes, and a click goes into the pane it is on, what is typed after it too", async () => {
+	const home = await open([], [twoPanes(5, true)]);
+	const screen = home.screen();
+	expect(screen).toContain("on %5");
+	expect(screen).toContain("on %6");
+	// Beside the sidebar and its empty column: the second pane from column 37 + 61.
+	home.model.mouse(press(37 + 61 + 5, 3));
+	home.model.mouse(release(37 + 61 + 5, 3));
 	await home.press("x");
-	expect(home.entered).toEqual([]);
-	expect(home.typed).toEqual([]);
+	expect(home.entered).toEqual(["%5"]);
+	expect(home.ran).toEqual(["%6 select-pane"]);
+	expect(home.typed).toEqual(["%6 x"]);
+	// The user's key for the next pane goes back to the first.
+	await home.press("ctrl+b", "o", "y");
+	expect(home.ran).toEqual(["%6 select-pane", "%5 select-pane"]);
+	expect(home.typed).toEqual(["%6 x", "%5 y"]);
+});
+
+test("a click goes into the pane the frame showed there, while tmux has laid the panes out anew since", async () => {
+	const home = await open([], [twoPanes(5, true)]);
+	home.screen();
+	// tmux makes the first pane wider; the terminal still shows the second where it was.
+	home.noted.panes.get("%5")!.lays("c0de,121x30,0,0{100x30,0,0,5,20x30,101,0,6}");
+	home.model.mouse(press(37 + 61 + 5, 3));
+	home.model.mouse(release(37 + 61 + 5, 3));
+	expect(home.ran).toEqual(["%6 select-pane"]);
+	// Once a frame of the new layout went out, the same cell is in the first.
+	home.screen();
+	home.model.mouse(press(37 + 61 + 5, 3));
+	home.model.mouse(release(37 + 61 + 5, 3));
+	expect(home.ran).toEqual(["%6 select-pane", "%5 select-pane"]);
+});
+
+test("the user's key to close a pane asks for that pane, and once let go of, x asks for the window again", async () => {
+	const home = await open([], [twoPanes(5, true)]);
+	await home.press("enter");
+	await home.press("ctrl+b", "x");
+	expect(home.screen()).toContain("Close this pane of");
+	await Bun.sleep(320);
+	home.screen();
+	await home.press("y");
+	expect(home.ran).toEqual(["%5 kill-pane"]);
+	// Asked again and let go of: x in the sidebar asks for the whole window, and y closes it.
+	await home.press("enter", "ctrl+b", "x", "escape", "x");
+	expect(home.screen()).toContain("Its 2 panes end.");
+	await Bun.sleep(320);
+	home.screen();
+	await home.press("y");
+	expect(home.ran).toEqual(["%5 kill-pane"]);
+	expect(home.noted.closedWith).toEqual(["@5 %5=5,%6=6"]);
 });
 
 test("under a covering sidebar, a click does what the sidebar shows there, never what is drawn below it", async () => {
@@ -690,6 +782,7 @@ test("the mouse waits behind what is typed before the pane told its prefix", asy
 	home.model.mouse(release(60));
 	expect(home.order).toEqual([]);
 	pane.tells();
+	await Bun.sleep(5);
 	home.screen();
 	expect(home.order[0]).toBe("%2 a");
 	expect(home.order.slice(1).some(mouse => mouse.startsWith("%2 press"))).toBe(true);
@@ -737,7 +830,7 @@ test("moving to a row without a window of tmux closes the one shown: nothing mor
 test("a click goes into the pane it is on, not into the one selected since, whose picture has not come", async () => {
 	const home = await open([], [windowOf(1), windowOf(2)]);
 	home.screen();
-	expect(home.model.shown()?.key).toStartWith("%1");
+	expect(home.model.shown()?.key).toBe("@1");
 	home.noted.late = true;
 	await home.press("down");
 	expect(home.screen()).toContain("on %1");
@@ -799,13 +892,13 @@ test("Home draws the question as a card over the window, and a digit answers onl
 	expect(home.screen()).not.toContain("▎ Which payments?");
 });
 
-test("a paste after the prefix comes after it, and what is typed before the prefix is known waits for it", async () => {
+test("a paste after the prefix goes on, the prefix not, and what is typed before the prefix is known waits for it", async () => {
 	const home = await open([], [windowOf(1), windowOf(2)]);
 	await home.press("enter");
 	await home.press("ctrl+b");
 	home.model.paste("pasted");
 	await home.press("x");
-	expect(home.typed).toEqual(["%1 ctrl+b", "%1 paste:pasted", "%1 x"]);
+	expect(home.typed).toEqual(["%1 paste:pasted", "%1 x"]);
 	await home.press("ctrl+\\");
 	// Gone into before its pane told its prefix: ctrl+b z must not reach it.
 	home.noted.late = true;
@@ -814,6 +907,7 @@ test("a paste after the prefix comes after it, and what is typed before the pref
 	await home.press("ctrl+b", "z", "a");
 	expect(home.typed).toEqual([]);
 	home.panes.get("%2")!.tells();
+	await Bun.sleep(5);
 	home.screen();
 	expect(home.typed).toEqual(["%2 a"]);
 	expect(home.model.zoomed()).toBe(true);
@@ -829,7 +923,7 @@ test("back to the sidebar by a click, what is typed next is the sidebar's", asyn
 });
 
 test("below the last tile of the slim sidebar, the window stays in its columns", async () => {
-	const home = await open([], [windowOf(1)], 100);
+	const home = await open([], [windowOf(1, { layout: "c0de,92x30,0,0,1" })], 100);
 	home.panes.get("%1")!.terminal!.write("\x1b[28;1Hbottom");
 	const rows = home.screen(100, 30).split("\n");
 	expect(rows[27]!.indexOf("bottom")).toBe(8);
@@ -986,27 +1080,25 @@ test("a key never reaches a row that took the place of the one on screen", async
 	expect(other.screen()).not.toContain("End ");
 });
 
-test("Enter goes into the pane shown, not the one that became the active one of its window", async () => {
-	const pane = (id: number, active: boolean) => ({ id: `%${id}`, tty: `/dev/pts/${id}`, pid: id, active });
-	const windows = [windowOf(1), windowOf(5, { panes: [pane(5, true), pane(6, false)] })];
+test("Enter goes into the window shown, and what is typed goes to the pane drawn as its active one", async () => {
+	const windows = [windowOf(1), twoPanes(5, true)];
 	const home = await open([session(1, "docs", "idle")], windows);
 	await home.press("down");
-	expect(home.screen()).toContain("on %5");
-	// The other pane becomes the active one, and the list has not heard of it: what is shown and Enter are of the first.
-	windows[1] = windowOf(5, { panes: [pane(5, false), pane(6, true)] });
-	await home.press("enter");
+	const screen = home.screen();
+	expect(screen).toContain("on %5");
+	expect(screen).toContain("on %6");
+	// The other pane becomes the active one in another client, and the list has not heard of it: what is typed goes
+	// to the one drawn active.
+	windows[1] = twoPanes(5, false);
+	await home.press("enter", "a");
 	expect(home.entered).toEqual(["%5"]);
-	// Back in the sidebar, the list reads the other pane, which nobody has seen: Enter does nothing yet.
-	await home.press("ctrl+\\");
+	expect(home.typed).toEqual(["%5 a"]);
+	// Once it has, to the other, drawn active from then on.
 	await Bun.sleep(1_100);
-	home.click("row:@5");
-	home.pressUnseen("enter");
+	home.screen();
+	await home.press("b");
+	expect(home.typed).toEqual(["%5 a", "%6 b"]);
 	expect(home.entered).toEqual(["%5"]);
-	expect(home.screen()).toContain("on %6");
-	// What follows a key that did nothing was typed for it too, for a moment.
-	await Bun.sleep(600);
-	await home.press("enter");
-	expect(home.entered).toEqual(["%5", "%6"]);
 });
 
 test("what is typed as a pane ends by itself closes nothing in the list", async () => {
