@@ -69,6 +69,23 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
+	it.each(["SIGHUP", "SIGTERM"] as const)(
+		"gives a window its size back when the terminal goes away or Home is told to end: %s",
+		async signal => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "kept", "-x", "120", "-y", "40", "--", "cat"]);
+			await using pty = new Pty(150, 35);
+			await using home = new Home(lab, pty);
+			await home.listing("kept");
+			await home.open();
+			await until(async () => (await windowState(lab, "=work:")) === "114x35 marked manual", "Home's size");
+			home.child.kill(signal);
+			await home.child.exited;
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
+		},
+		TEST_MS,
+	);
+
 	it(
 		"lets the latest to go in size a window: an earlier Home only looks until it goes in again, and only the last gives the size back",
 		async () => {
