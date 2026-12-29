@@ -1,8 +1,11 @@
-# oh-my-tau
+# Omoi
 
-![oh-my-tau: familiar model interfaces and shared context](assets/tau-banner.svg)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/omoi-banner-light.svg">
+  <img alt="Omoi: familiar tools, shared context" src="assets/omoi-banner-dark.svg">
+</picture>
 
-oh-my-tau builds on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps OMP's tools and integrations while changing how supported models receive instructions and delegate work.
+Omoi (思い, Japanese for a thought or a feeling) builds on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps OMP's tools and integrations while changing how supported models receive instructions and delegate work. The command is still `omp`, and there is [an iPhone app](https://github.com/AshishKumar4/omoi-ios) for it.
 
 ## What is different, and why?
 
@@ -13,7 +16,7 @@ The goal is to reduce interface differences, not to reproduce the original clien
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/AshishKumar4/oh-my-tau/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh | bash
 ```
 
 The installer builds OMP from source and puts `omp` on your PATH. It:

@@ -8,12 +8,12 @@ import * as pluginCli from "../cli/plugin-cli";
 import { initTheme } from "../ui/theme/service";
 
 /**
- * oh-my-tau rebuilds from its source checkout. Upstream's release channels (the
+ * Omoi rebuilds from its source checkout. Upstream's release channels (the
  * build service, npm, Homebrew, mise) publish upstream builds, and installing one
  * would replace this fork, so `omp update` never does.
  */
 export const FORK_UPDATE_HINT =
-	"This is an oh-my-tau build. Update it by running its installer again: ~/.omp/src/oh-my-pi/scripts/install.sh";
+	"This is an Omoi build. Update it by running its installer again: ~/.omp/src/oh-my-pi/scripts/install.sh";
 
 export default class Update extends Command {
 	static description = commandHelp.description;

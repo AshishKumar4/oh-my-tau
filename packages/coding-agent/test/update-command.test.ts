@@ -25,7 +25,7 @@ describe("update command plugin dispatch", () => {
 		expect(write).not.toHaveBeenCalledWith(`${FORK_UPDATE_HINT}\n`);
 	});
 
-	it("points an oh-my-tau build at its installer instead of an upstream release", async () => {
+	it("points an Omoi build at its installer instead of an upstream release", async () => {
 		const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
 		const write = spyOn(process.stdout, "write").mockReturnValue(true);
 

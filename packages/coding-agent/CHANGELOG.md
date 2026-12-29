@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- This fork is now called Omoi, at github.com/AshishKumar4/omoi. The command `omp` and `~/.omp` keep their names
+
 ### Added
 
 - `omp remote` lets a paired phone follow and control this PC's sessions over a private network: pairing by QR code and a confirmed six-digit code, device keys, instant removal, a hub with every session and its open question, starting, resuming and ending sessions, usage, statistics, settings, timed account holds, clearing rate-limit blocks, and the limits and Google accounts of Antigravity CLI ([docs](../../docs/remote.md))

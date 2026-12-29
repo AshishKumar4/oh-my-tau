@@ -1,6 +1,6 @@
-# oh-my-tau profile
+# Omoi profile
 
-This is how I run OMP: my working rules, two extra subagents, the playbook I use to split work across them, and the two skills my rules depend on. It installs as an OMP plugin, so it works on oh-my-tau and on upstream OMP.
+This is how I run OMP: my working rules, two extra subagents, the playbook I use to split work across them, and the two skills my rules depend on. It installs as an OMP plugin, so it works on Omoi and on upstream OMP.
 
 ## What you get
 
@@ -17,13 +17,13 @@ OMP's own `reviewer`, `task` and `scout` agents fill the other lanes.
 
 ## Install
 
-From an oh-my-tau checkout, after installing with `scripts/install.sh`:
+From an Omoi checkout, after installing with `scripts/install.sh`:
 
 ```sh
 omp plugin install ./profile
 ```
 
-This links the directory, so `git pull` updates the profile too. To remove it, run `omp plugin uninstall oh-my-tau-profile`.
+This links the directory, so `git pull` updates the profile too. To remove it, run `omp plugin uninstall omoi-profile`.
 
 ## Models
 

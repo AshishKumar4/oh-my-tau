@@ -225,7 +225,7 @@ export const ttsrHelp = {
 } satisfies CommandMetadata;
 
 export const updateHelp = {
-	description: "Say how to update this oh-my-tau build (scripts/install.sh), or update installed plugins",
+	description: "Say how to update this Omoi build (scripts/install.sh), or update installed plugins",
 } satisfies CommandMetadata;
 
 export const usageHelp = {

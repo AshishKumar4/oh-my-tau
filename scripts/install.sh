@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Install or update oh-my-tau, a fork of oh-my-pi, from source. Run with --help for the options.
+# Install or update Omoi, a fork of oh-my-pi, from source. Run with --help for the options.
 #
-#   curl -fsSL https://raw.githubusercontent.com/AshishKumar4/oh-my-tau/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh | bash
 
 set -euo pipefail
 
 usage() {
 	cat <<'EOF'
-Install or update oh-my-tau (a fork of oh-my-pi) from source.
+Install or update Omoi (a fork of oh-my-pi) from source.
 
-  curl -fsSL https://raw.githubusercontent.com/AshishKumar4/oh-my-tau/main/scripts/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh | bash
 
 Run it again, or run ~/.omp/src/oh-my-pi/scripts/install.sh, to update.
 
@@ -24,14 +24,14 @@ Options:
 Environment:
   OMP_INSTALL_DIR            where omp goes (default: where omp is now, else ~/.local/bin)
   OMP_INSTALL_SRC            source checkout (default: ~/.omp/src/oh-my-pi)
-  OMP_INSTALL_REPO           repository to build (default: the oh-my-tau GitHub repository)
+  OMP_INSTALL_REPO           repository to build (default: the Omoi GitHub repository)
   OMP_INSTALL_BRANCH         branch to build (default: main)
   OMP_HARNESS_CACHE_DIR      client profile cache (default: ~/.omp/cache/harness)
   OMP_HARNESS_CLAUDE_MODELS  Claude models to record a profile for
 EOF
 }
 
-REPO="${OMP_INSTALL_REPO:-https://github.com/AshishKumar4/oh-my-tau.git}"
+REPO="${OMP_INSTALL_REPO:-https://github.com/AshishKumar4/omoi.git}"
 BRANCH="${OMP_INSTALL_BRANCH:-main}"
 SRC_DIR="${OMP_INSTALL_SRC:-$HOME/.omp/src/oh-my-pi}"
 CACHE_DIR="${OMP_HARNESS_CACHE_DIR:-$HOME/.omp/cache/harness}"
@@ -94,7 +94,7 @@ export PATH
 check_prerequisites() {
 	step "Checking your system"
 	if ! command -v bun >/dev/null; then
-		warn "Bun is not installed. oh-my-tau builds and runs with Bun."
+		warn "Bun is not installed. Omoi builds and runs with Bun."
 		ask "Install Bun with its official installer (bun.sh)?" y ||
 			die "Install Bun (curl -fsSL https://bun.sh/install | bash), then run this again."
 		curl -fsSL https://bun.sh/install | bash
@@ -533,7 +533,7 @@ setup_agy() {
 
 summary() {
 	local omp="$1"
-	printf '\n%s%s✓ oh-my-tau is ready.%s %s\n' "$BOLD" "$GREEN" "$RESET" "$("$omp" --version 2>/dev/null)"
+	printf '\n%s%s✓ Omoi is ready.%s %s\n' "$BOLD" "$GREEN" "$RESET" "$("$omp" --version 2>/dev/null)"
 	cat <<EOF
 
 ${BOLD}Start${RESET}
@@ -565,7 +565,7 @@ EOF
 		info "    $SRC_DIR/scripts/install.sh --record-only"
 		echo
 	fi
-	local update="curl -fsSL https://raw.githubusercontent.com/AshishKumar4/oh-my-tau/main/scripts/install.sh | bash"
+	local update="curl -fsSL https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh | bash"
 	[ -f "$SRC_DIR/scripts/install.sh" ] && update="$SRC_DIR/scripts/install.sh"
 	cat <<EOF
 ${BOLD}Update${RESET}
@@ -575,7 +575,7 @@ EOF
 
 # ─── main ───────────────────────────────────────────────────────────────────
 
-[ "${OMP_INSTALL_FETCHED:-0}" = 1 ] || printf '%soh-my-tau installer%s\n' "$BOLD" "$RESET"
+[ "${OMP_INSTALL_FETCHED:-0}" = 1 ] || printf '%sOmoi installer%s\n' "$BOLD" "$RESET"
 
 if [ "$DO_BUILD" = 1 ]; then
 	if [ "${OMP_INSTALL_FETCHED:-0}" != 1 ]; then
