@@ -14,7 +14,7 @@ Each message is one JSON object. `packages/coding-agent/test/remote/fixtures` ho
 
 Over SSH, the login shell finds `omp` through its `PATH`. Keys, agents, jump hosts and `~/.ssh/config` are SSH's business.
 
-`omp remote stdio` ends at once when its stdin ends. The windows its views sized get their size back first, and nothing is left behind.
+`omp remote stdio` ends at once when its stdin ends; a stop, a hangup or a lost stdout end it the same way. The windows its views sized get their size back first, and nothing is left behind.
 
 ## The first frame
 
