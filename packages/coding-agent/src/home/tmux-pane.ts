@@ -11,8 +11,9 @@ import * as path from "node:path";
 import { $which, getDaemonDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { cellSgr, Terminal, tmuxWidth, VS16 } from "@oh-my-pi/pi-utils/vterm";
 import { commands, type Reply, TmuxControl } from "./tmux-control";
+import { commandWords } from "./tmux-keys";
 import {
-	CHANGED,
+	ChangedError,
 	checkVersion,
 	commandLine,
 	commandText,
@@ -400,12 +401,40 @@ interface Ids {
 type Input =
 	| { readonly kind: "key"; readonly name: string }
 	| { readonly kind: "text" | "paste"; readonly text: string }
-	| { readonly kind: "mouse"; readonly event: MouseEvent; readonly x: number; readonly y: number };
+	| { readonly kind: "mouse"; readonly event: MouseEvent; readonly x: number; readonly y: number }
+	| Command;
+
+/** A command bound to a key, as its words, and the one who waits to hear whether it ran. */
+interface Command {
+	readonly kind: "command";
+	readonly words: readonly string[];
+	readonly ran: PromiseWithResolvers<boolean>;
+}
+
+/** What only goes to the pane while it runs the program it ran when opened, is not dead, and is not synchronized. */
+function typingGuard(pane: Ids): string {
+	return all(`#{==:#{pane_pid},${pane.pid}}`, "#{==:#{pane_dead},0}", "#{==:#{pane_synchronized},0}");
+}
+
+/**
+ * Runs `command` on `pane`, as one step behind the same guard as typing: true once tmux ran it, false when the pane is
+ * not the one opened any more. tmux takes no target for a command from where it runs, not even from `if-shell -t`:
+ * the pane's own goes into it, or, for a new window, its session.
+ */
+async function runOn(control: TmuxControl, pane: Ids, { words }: Command): Promise<boolean> {
+	const [name = "", ...args] = words;
+	const target = name === "new-window" || name === "neww" ? `${pane.session}:` : pane.target;
+	const line = guardedLine(pane.target, typingGuard(pane), [[name, "-t", target, ...args]]);
+	const replies = await control.send(line.line, line.expecting);
+	if (line.ran(replies)) return true;
+	if (line.refused(replies)) return false;
+	throw new Error(`This needs tmux itself: ${replies.at(-1)?.lines.join(" ") || name}`);
+}
 
 /** What one command line passes on, in order: keys by name, together; bytes, together; each paste on its own. */
 type Piece = { readonly kind: "keys"; names: string[] } | { readonly kind: "bytes" | "paste"; data: Buffer };
 
-function piecesOf(inputs: readonly Input[], modes: Terminal["modes"]): Piece[] {
+function piecesOf(inputs: readonly Exclude<Input, Command>[], modes: Terminal["modes"]): Piece[] {
 	const pieces: Piece[] = [];
 	for (const input of inputs) {
 		const last = pieces.at(-1);
@@ -519,9 +548,8 @@ async function deliver(
 		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it to its
 		// own name finds out, stopping the rest.
 		const there = buffers.map(buffer => ["set-buffer", "-b", buffer, "-n", buffer]);
-		const guard = all(`#{==:#{pane_pid},${pane.pid}}`, "#{==:#{pane_dead},0}", "#{==:#{pane_synchronized},0}");
 		const then = [...there, ["copy-mode", "-q", "-t", pane.target], ...sends];
-		const line = guardedLine(pane.target, guard, then, loads);
+		const line = guardedLine(pane.target, typingGuard(pane), then, loads);
 		const replies = await control.send(line.line, line.expecting).catch(() => undefined);
 		if (!replies) return "ended";
 		if (line.ran(replies)) return "delivered";
@@ -771,6 +799,23 @@ export class TmuxPane implements OpenPane {
 		if (text) this.#take({ kind: "paste", text });
 	}
 
+	/**
+	 * Runs a command bound to a key, as `list-keys` writes it, on this pane, after what was typed before it. Resolves
+	 * true once tmux ran it, false when the pane closed or changed; rejects, saying why, for what needs tmux itself: more
+	 * than one command, a command that names a target of its own, or one tmux refuses.
+	 */
+	run(command: string): Promise<boolean> {
+		const words = commandWords(command);
+		if (!words) return Promise.reject(new Error("This needs tmux itself: it is more than one command"));
+		// A flag group with `t` names a target; only the pane's own may go in.
+		if (words.slice(1).some(word => /^-[A-Za-z]*t/.test(word)))
+			return Promise.reject(new Error("This needs tmux itself: it names a target of its own"));
+		if (!this.#taking) return Promise.resolve(false);
+		const ran = Promise.withResolvers<boolean>();
+		this.#take({ kind: "command", words, ran });
+		return ran.promise;
+	}
+
 	mouse(event: MouseEvent, x: number, y: number): void {
 		// Written as the program asks once it shows: before, what it asked for is not known yet.
 		this.#take({ kind: "mouse", event, x, y });
@@ -796,7 +841,7 @@ export class TmuxPane implements OpenPane {
 	close(): void {
 		// From the way back on nothing more is taken; what was still reaches the pane, unless it never showed.
 		this.#taking = false;
-		if (!this.#terminal) this.#queue.length = 0;
+		if (!this.#terminal) this.#drop();
 		this.#pump();
 	}
 
@@ -847,7 +892,7 @@ export class TmuxPane implements OpenPane {
 			known.pane_id !== target.pane ||
 			known.pane_pid !== String(this.#listed.pid)
 		)
-			throw new Error(CHANGED);
+			throw new ChangedError();
 		if (known.pane_synchronized === "1")
 			throw new Error(
 				"This window sends what is typed to all its panes (synchronize-panes), which Home would not show: open it in tmux",
@@ -967,7 +1012,7 @@ export class TmuxPane implements OpenPane {
 		// pane never showed.
 		if (!intact || picture.pid !== this.#target.pid || picture.pane_pid !== ids.pid || picture.pane_dead === "1") {
 			if (this.#terminal) this.#leave.resolve();
-			else this.#leave.reject(new Error(CHANGED));
+			else this.#leave.reject(new ChangedError());
 			return;
 		}
 		if (asked.resumes && !this.#pausedLately) this.#paused.delete(ids.pane);
@@ -1078,7 +1123,25 @@ export class TmuxPane implements OpenPane {
 		const ids = this.#ids;
 		const terminal = this.#terminal;
 		if (this.#picturing || !control || !ids || !terminal) return;
-		const pieces = piecesOf(this.#queue.splice(0), terminal.modes);
+		const head = this.#queue[0];
+		if (head?.kind === "command") {
+			this.#queue.shift();
+			this.#sending = true;
+			// A command tmux refuses is no reason to leave; the pane's end is found as it is for typing.
+			runOn(control, ids, head)
+				.then(ran => head.ran.resolve(ran), head.ran.reject)
+				.finally(() => {
+					this.#sending = false;
+					this.#pump();
+				});
+			return;
+		}
+		const until = this.#queue.findIndex(input => input.kind === "command");
+		const batch = this.#queue.splice(0, until < 0 ? this.#queue.length : until);
+		const pieces = piecesOf(
+			batch.filter((input): input is Exclude<Input, Command> => input.kind !== "command"),
+			terminal.modes,
+		);
 		if (pieces.length === 0) return this.#pump();
 		this.#sending = true;
 		deliver(control, ids, pieces, () => `${this.#name}-${this.#named++}`)
@@ -1100,6 +1163,6 @@ export class TmuxPane implements OpenPane {
 	/** Nothing more is taken, and nothing that waits goes out: without what came before it, it would mean something else. */
 	#drop(): void {
 		this.#taking = false;
-		this.#queue.length = 0;
+		for (const input of this.#queue.splice(0)) if (input.kind === "command") input.ran.resolve(false);
 	}
 }

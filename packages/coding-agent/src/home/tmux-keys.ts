@@ -48,38 +48,64 @@ export async function readBindings(server: Server): Promise<Bindings> {
 }
 
 /**
- * One line of `list-keys`: `bind-key [-r] -T <table> <key> <command>`. tmux writes a key that holds a character of
- * its own syntax escaped (`args_escape`): as `\X` when it is that one character, else in quotes.
+ * One word of tmux's command syntax as `list-keys` writes it (`args_escape`), from `at`: bare, `\X` for one character,
+ * or in quotes, `"…"` with backslash escapes or `'…'` as it is. `bare` says whether nothing in it was quoted or escaped.
  */
-function bindingOf(line: string): { key: string; command: string; repeat: boolean } | undefined {
-	let at = 0;
-	const word = (): string => {
-		while (line[at] === " ") at++;
-		const start = at;
-		while (at < line.length && line[at] !== " ") at++;
-		return line.slice(start, at);
-	};
-	if (word() !== "bind-key") return undefined;
-	let repeat = false;
-	for (let flag = word(); flag !== "-T"; flag = word()) {
-		if (flag === "-r") repeat = true;
-		else if (!flag) return undefined;
-	}
-	word();
-	while (line[at] === " ") at++;
-	const quote = line[at];
-	let key = "";
-	if (quote === "\\") {
-		key = line[at + 1] ?? "";
-		at += 2;
-	} else if (quote === '"' || quote === "'") {
-		for (at++; at < line.length && line[at] !== quote; at++) {
-			// In double quotes a backslash escapes the next character.
-			if (quote === '"' && line[at] === "\\") at++;
-			key += line[at] ?? "";
+function wordAt(text: string, from: number): { word: string; end: number; bare: boolean } | undefined {
+	let at = from;
+	while (text[at] === " ") at++;
+	if (at >= text.length) return undefined;
+	let word = "";
+	let bare = true;
+	while (at < text.length && text[at] !== " ") {
+		const char = text[at]!;
+		if (char === "'" || char === '"') {
+			bare = false;
+			for (at++; at < text.length && text[at] !== char; at++) {
+				if (char === '"' && text[at] === "\\") {
+					at++;
+					word += ESCAPED[text[at] ?? ""] ?? text[at] ?? "";
+				} else word += text[at];
+			}
+			at++;
+		} else if (char === "\\") {
+			bare = false;
+			word += text[at + 1] ?? "";
+			at += 2;
+		} else {
+			word += char;
+			at++;
 		}
-		at++;
-	} else key = word();
-	const command = line.slice(at).trim();
-	return key && command ? { key, command, repeat } : undefined;
+	}
+	return { word, end: at, bare };
+}
+
+/** What a backslash and these letters stand for in double quotes (`VIS_CSTYLE`). */
+const ESCAPED: Readonly<Record<string, string>> = { n: "\n", t: "\t", r: "\r" };
+
+/** One line of `list-keys`: `bind-key [-r] -T <table> <key> <command>`. */
+function bindingOf(line: string): { key: string; command: string; repeat: boolean } | undefined {
+	let next = wordAt(line, 0);
+	if (next?.word !== "bind-key") return undefined;
+	let repeat = false;
+	for (next = wordAt(line, next.end); next && next.word !== "-T"; next = wordAt(line, next.end))
+		if (next.word === "-r") repeat = true;
+	const table = next && wordAt(line, next.end);
+	const key = table && wordAt(line, table.end);
+	if (!key) return undefined;
+	const command = line.slice(key.end).trim();
+	return key.word && command ? { key: key.word, command, repeat } : undefined;
+}
+
+/**
+ * The words of one command as `list-keys` writes it, such as `split-window -h -c "#{pane_current_path}"`; none for
+ * more than one command (`;`) or commands within commands (`{ … }`), whose target cannot be put in from outside.
+ */
+export function commandWords(command: string): string[] | undefined {
+	const words: string[] = [];
+	for (let next = wordAt(command, 0); next; next = wordAt(command, next.end)) {
+		if (next.bare && (next.word === "{" || next.word === "}" || next.word.endsWith(";"))) return undefined;
+		words.push(next.word);
+	}
+	return words.length > 0 ? words : undefined;
 }

@@ -9,6 +9,7 @@
  *          {id, op:"terminal", do:"rename", terminal, name}
  *          {id, op:"terminal", do:"close", terminal, panes} only while it has exactly those panes
  *          {id, op:"terminal", do:"bindings", terminal?}   the prefix and key table of the terminal's tmux server
+ *          {id, op:"terminal", do:"command", pane, command} goes to the client's view of the pane (hub.ts, view.ts)
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { readBindings } from "../home/tmux-keys";

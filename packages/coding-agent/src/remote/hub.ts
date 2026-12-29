@@ -30,6 +30,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
 import { tmuxWorkspace } from "../home/tmux";
+import { CHANGED } from "../home/tmux-server";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -163,6 +164,7 @@ export class HubClient {
 		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f);
 		else if (request.op === "view") this.#openView(request);
 		else if (request.op === "lines") this.#readLines(request);
+		else if (request.op === "terminal" && request.do === "command") void this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid);
 		else if (request.op === "close") this.#closeSession(pid);
@@ -207,6 +209,20 @@ export class HubClient {
 		);
 		if (typeof view === "string") return this.send({ v, n: 1, end: view });
 		this.#views.set(v, view);
+	}
+
+	/** A command bound to a key, on a pane this client has open: it runs through the view of that pane. */
+	async #command(request: Record<string, unknown>): Promise<void> {
+		const { id, pane, command } = request;
+		const view = [...this.#views.values()].find(view => view.pane === pane);
+		try {
+			if (typeof command !== "string" || !command) throw new Error("Name the command");
+			if (!view) throw new Error("Open the pane first");
+			if (!(await view.run(command))) throw new Error(CHANGED);
+			this.send({ t: "result", id, data: {} });
+		} catch (error) {
+			this.send({ t: "result", id, error: toError(error).message });
+		}
 	}
 
 	#readLines(request: Record<string, unknown>): void {

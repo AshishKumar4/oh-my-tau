@@ -15,7 +15,7 @@ import { createRoot, effect, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { isRecord, toError } from "@oh-my-pi/pi-utils";
 import { TmuxPane } from "../home/tmux-pane";
-import { CHANGED } from "../home/tmux-server";
+import { ChangedError } from "../home/tmux-server";
 import { ScreenEncoder, type Step } from "./screen";
 
 /** At most 60 steps a second. */
@@ -56,6 +56,8 @@ function isCell(value: unknown): value is number {
 }
 
 export class PaneView {
+	/** The pane's id, as the list names it. */
+	readonly pane: string;
 	readonly #v: ViewName;
 	readonly #send: (frame: object) => void;
 	readonly #pane: TmuxPane;
@@ -90,6 +92,7 @@ export class PaneView {
 		gone: () => void,
 	) {
 		this.#v = v;
+		this.pane = pane.id;
 		this.#send = send;
 		this.#pane = new TmuxPane(pane, room, text => {
 			this.#clip = text;
@@ -107,10 +110,7 @@ export class PaneView {
 		});
 		this.closed = this.#pane.closed.then(
 			() => this.#end("closed"),
-			(error: unknown) => {
-				const { message } = toError(error);
-				this.#end(message === CHANGED ? "changed" : message);
-			},
+			(error: unknown) => this.#end(error instanceof ChangedError ? "changed" : toError(error).message),
 		);
 		void this.closed.finally(gone);
 	}
@@ -147,6 +147,11 @@ export class PaneView {
 			pane.resize(frame.size[0], frame.size[1]);
 		if (frame.sizes === true) pane.takeRoom();
 		if (frame.close === true) this.close();
+	}
+
+	/** Runs a command bound to a key of the user's on the pane: false when the pane is not the one opened any more. */
+	run(command: string): Promise<boolean> {
+		return this.#pane.run(command);
 	}
 
 	/** History lines `[from, to)` as the client numbers them. */

@@ -14,7 +14,7 @@ import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { inputFolder, SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
 import {
-	CHANGED,
+	ChangedError,
 	commandLine,
 	FIELD,
 	ownServer,
@@ -58,7 +58,7 @@ async function onlyIfSame(target: Target, act: string, panes?: readonly string[]
 		condition,
 		`${act} ; display-message -p done`,
 	]);
-	if (said.trim() !== "done") throw new Error(CHANGED);
+	if (said.trim() !== "done") throw new ChangedError();
 }
 
 /** The name a person gave a window. One that tmux names after whatever runs in it has none. */
@@ -271,7 +271,7 @@ class TmuxWorkspace implements Workspace {
 			sameFormat(target),
 			capture,
 		]);
-		if (!captured) throw new Error(CHANGED);
+		if (!captured) throw new ChangedError();
 		return rowsOf(captured);
 	}
 

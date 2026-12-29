@@ -75,6 +75,40 @@ describe("a view of a pane over the wire", () => {
 		expect(b.ended).toBeUndefined();
 	}, 60_000);
 
+	it("runs the commands of the user's keys on the pane, with its target put in", async () => {
+		await using home = new Home();
+		const pane = await shell(home);
+		fs.mkdirSync(home.path("sub"));
+		await home.tmux(["send-keys", "-t", pane.pane, `cd ${home.path("sub")}`, "Enter"]);
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const command = (text: string) => wire.ask("terminal", { do: "command", pane: pane.id, command: text });
+		expect((await command("split-window -h")).error).toBe("Open the pane first");
+		const client = new ScreenClient(wire, "keys");
+		client.open(pane, 100, 30, false);
+		await client.until(() => client.rows > 0);
+		const panes = async () =>
+			(await home.tmux(["list-panes", "-t", pane.window, "-F", "#{pane_id} #{pane_current_path}"]))
+				.trim()
+				.split("\n");
+
+		// As list-keys writes the user's bindings: in the pane's window, from the pane's folder.
+		expect(await command('split-window -v -c "#{pane_current_path}"')).toMatchObject({ data: {} });
+		expect((await panes()).map(line => line.split(" ")[1])).toEqual([
+			fs.realpathSync(home.path("sub")),
+			fs.realpathSync(home.path("sub")),
+		]);
+		expect(await command("next-layout")).toMatchObject({ data: {} });
+		expect(await command("new-window")).toMatchObject({ data: {} });
+		expect((await home.tmux(["list-windows", "-F", "#{session_name}"])).trim().split("\n")).toHaveLength(2);
+
+		// What it cannot put the pane's target in, and what tmux refuses, needs tmux itself: nothing of it runs.
+		expect((await command("split-window ; kill-server")).error).toStartWith("This needs tmux itself");
+		expect((await command("if-shell true { kill-server }")).error).toStartWith("This needs tmux itself");
+		expect((await command("select-window -t :0")).error).toStartWith("This needs tmux itself");
+		expect((await command("kill-server")).error).toStartWith("This needs tmux itself");
+		expect(await panes()).toHaveLength(2);
+	}, 60_000);
+
 	it("passes on what is typed and clicked, and tells the title, a copy and how it ends", async () => {
 		await using home = new Home();
 		fs.writeFileSync(home.path(".tmux.conf"), "set -g set-clipboard on\n");

@@ -70,6 +70,7 @@ A client that wants the terminals of the computer asks once. Clients that never 
 | `{op:"terminal", do:"rename", terminal, name}` | `{}` |
 | `{op:"terminal", do:"close", terminal, panes}` | `{}`; refused unless the window has exactly these panes |
 | `{op:"terminal", do:"bindings", terminal?}` | The user's prefix and key table, of the tmux server of `terminal` or the default one |
+| `{op:"terminal", do:"command", pane, command}` | `{}` once tmux ran one command of the key table on `pane`, through the view of it this client has open |
 
 ```
 Terminal = { id, group, index, name?, command?, cwd, activeAt, layout, panes: [{ id, pid, tty, active }] }
@@ -88,6 +89,8 @@ The service does not attach to tmux to hear of changes: tmux would show an attac
 ```
 
 Keys and commands are as `tmux list-keys -T prefix` prints them. A key bound with `-r` repeats within `repeatTime` ms.
+
+`command` takes a command as `bindings` gives it, such as `split-window -h -c "#{pane_current_path}"`. The service puts the pane in as its target, since tmux takes none from where a command runs, and runs it in the same step that checks the pane is still the one listed, as typing does. `new-window` goes into the pane's tmux session. A command that needs tmux itself is refused with a sentence saying so: more than one command, one with commands inside it (`{ … }`), one that names a target of its own (such as `select-window -t :3`), or one tmux refuses with the pane as its target. Moving between windows, choosing, renaming, copy mode and zoom are the client's own.
 
 ## Screens
 
