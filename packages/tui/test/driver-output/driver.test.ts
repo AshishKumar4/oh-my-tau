@@ -228,6 +228,25 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(output()).toContain("transcript");
 	});
 
+	it("tells of each frame it wrote, and of none it held back for the backlog", async () => {
+		let pending = 0;
+		let drain: (() => void) | undefined;
+		const { driver } = await setup({}, { pending: () => pending, onDrain: callback => (drain = callback) });
+		const presented = vi.fn();
+		driver.onPresented?.(presented);
+		const frame = { viewport: ["live"], cursor: null };
+		driver.present(frame);
+		expect(presented).toHaveBeenCalledTimes(1);
+		pending = 1 << 20;
+		driver.present(frame);
+		expect(presented).toHaveBeenCalledTimes(1);
+		pending = 0;
+		drain!();
+		driver.present(frame);
+		expect(presented).toHaveBeenCalledTimes(2);
+		await driver.stop();
+	});
+
 	it("probes the anchor after a resize on ConPTY inside a multiplexer (the mux answers), not outside", async () => {
 		vi.useFakeTimers();
 		try {

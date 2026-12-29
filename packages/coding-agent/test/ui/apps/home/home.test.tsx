@@ -1,3 +1,4 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -8,8 +9,10 @@ import { Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { HubLink } from "../../../../src/home/hub-link";
 import type { OpenPane, PassCopy, TerminalWindow, Workspace } from "../../../../src/home/workspace";
 import type { HubSession } from "../../../../src/remote/hub";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { Home } from "../../../../src/ui/apps/home/home";
 import { HomeModel } from "../../../../src/ui/apps/home/model";
+import "../../../../src/ui/styles/apps/screen/look";
 import { paintAppRows, paintStyledRows } from "../harness";
 
 const env = staticEnvironment(loadThemeSync("dark"));
@@ -81,9 +84,15 @@ function fakePane(
 			knows = true;
 			version.set(version.peek() + 1);
 		},
-		key: event => void noted.typed.push(`${id} ${event.id}`),
+		key: event => {
+			noted.typed.push(`${id} ${event.id}`);
+			noted.order.push(`${id} ${event.id}`);
+		},
 		paste: text => void noted.typed.push(`${id} paste:${text}`),
-		mouse: (event, x, y) => void noted.mice.push(`${id} ${event.action} ${x},${y}`),
+		mouse: (event, x, y) => {
+			noted.mice.push(`${id} ${event.action} ${x},${y}`);
+			noted.order.push(`${id} ${event.action} ${x},${y}`);
+		},
 		resize() {},
 		close: end,
 		end,
@@ -105,11 +114,15 @@ interface Noted {
 	passed: string[];
 	/** Panes opened from now on show no picture and know no prefix until the test says so. */
 	late: boolean;
+	/** What the programs got, keys and mouse together, in order. */
+	order: string[];
+	/** Starting a session waits for it. */
+	startGate: Promise<void>;
 	panes: Map<string, ReturnType<typeof fakePane>>;
 }
 
 /** Home over a hub and terminals that only note what is asked of them. */
-async function open(sessions: HubSession[], windows: TerminalWindow[], width = 120) {
+async function open(sessions: HubSession[], windows: TerminalWindow[], width = 120, reportsFrames = false) {
 	// The size of the screen last painted, as Home's terminal tells it.
 	const size = { columns: width, rows: 30 };
 	const asked: Record<string, unknown>[] = [];
@@ -119,7 +132,9 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 		closedPanes: [],
 		mice: [],
 		passed: [],
+		order: [],
 		late: false,
+		startGate: Promise.resolve(),
 		panes: new Map(),
 	};
 	const closed: string[] = [];
@@ -132,10 +147,6 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 			send(text) {
 				const request = JSON.parse(text);
 				asked.push(request);
-				if (request.op === "start") {
-					windows.push(windowOf(9));
-					send({ t: "sessions", changed: [session(9, "fresh", "idle")] });
-				}
 				const saved = { sessionId: "old", title: "Fix the login", cwd: "/work/shop", at: 1 };
 				const data =
 					request.op === "recent"
@@ -143,7 +154,14 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 						: request.op === "start"
 							? { pid: 9, window: "@9" }
 							: undefined;
-				queueMicrotask(() => send({ t: "result", id: request.id, data }));
+				// A start answers once the test lets it.
+				void (request.op === "start" ? noted.startGate : Promise.resolve()).then(() => {
+					if (request.op === "start") {
+						windows.push(windowOf(9));
+						send({ t: "sessions", changed: [session(9, "fresh", "idle")] });
+					}
+					queueMicrotask(() => send({ t: "result", id: request.id, data }));
+				});
 			},
 		};
 	});
@@ -168,6 +186,7 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 		copy: () => {},
 		pass: text => void noted.passed.push(text),
 		quit: () => void (isOver = true),
+		reportsFrames,
 	});
 	model.run();
 	running.push(model);
@@ -315,6 +334,150 @@ test("what needs the user is never out of view: the edge of the list says so", a
 	expect(screen).not.toContain("Ship it?");
 });
 
+/** Home served by the real backend on a terminal of `columns` by `rows`: mouse dispatch as the user gets it. */
+function served(home: Awaited<ReturnType<typeof open>>, columns: number, rows: number) {
+	home.screen(columns, rows);
+	const theme = loadThemeSync("dark");
+	return createTestTerminal(
+		() => ({
+			layer: (
+				<overlay key="fullscreen" size="full" role="omp.app.screen">
+					<Home model={home.model} rows={() => rows} />
+				</overlay>
+			),
+		}),
+		{ columns, rows, theme },
+	);
+}
+
+test("a pane split off beside the one shown keeps it shown, and Enter goes into it", async () => {
+	const windows = [windowOf(1)];
+	const home = await open([], windows);
+	home.screen();
+	// The user splits the window in another client: the pane shown is still the active one.
+	windows[0] = windowOf(1, {
+		panes: [
+			{ id: "%1", tty: "/dev/pts/1", pid: 1, active: true },
+			{ id: "%7", tty: "/dev/pts/7", pid: 7, active: false },
+		],
+	});
+	await Bun.sleep(1_100);
+	home.screen();
+	await home.press("enter");
+	expect(home.entered).toEqual(["%1"]);
+});
+
+test("a click goes nowhere when the pane drawn is no longer the active one of its window, nor what is typed next", async () => {
+	const windows = [windowOf(1)];
+	const home = await open([], windows);
+	home.screen();
+	// Another client makes another pane of the window the active one; its picture has not come yet.
+	home.noted.late = true;
+	windows[0] = windowOf(1, {
+		panes: [
+			{ id: "%1", tty: "/dev/pts/1", pid: 1, active: false },
+			{ id: "%7", tty: "/dev/pts/7", pid: 7, active: true },
+		],
+	});
+	await Bun.sleep(1_100);
+	expect(home.screen()).toContain("on %1");
+	home.model.mouse(press(60));
+	home.model.mouse(release(60));
+	await home.press("x");
+	expect(home.entered).toEqual([]);
+	expect(home.typed).toEqual([]);
+});
+
+test("under a covering sidebar, a click does what the sidebar shows there, never what is drawn below it", async () => {
+	const home = await open([asks(1, "shop", "Drop the table?", ["Yes", "No"])], []);
+	const term = served(home, 36, 24);
+	await Bun.sleep(320);
+	term.render();
+	// Where the rows of the sidebar are, and where the window would hold the question.
+	for (let row = 6; row < 12; row++) term.mouse({ row, col: 20, button: "left", action: "press", mods: [] });
+	await Bun.sleep(10);
+	expect(home.asked("answer")).toEqual([]);
+	term.dispose();
+});
+
+test("a drag from the window over a row of the sidebar keeps its own rows", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	const term = served(home, 120, 24);
+	await home.press("enter");
+	home.panes.get("%1")!.terminal!.write("\x1b[?1002h\x1b[?1006h");
+	term.render();
+	const row = term.screen().findIndex(line => line.includes("docs"));
+	term.mouse({ row: 12, col: 60, button: "left", action: "press", mods: [] });
+	term.mouse({ row, col: 10, button: "left", action: "drag", mods: [] });
+	term.mouse({ row, col: 10, button: "left", action: "release", mods: [] });
+	// Rows as far apart as on the screen; one relative to the row of the sidebar would be 0.
+	const rowOf = (action: string) => Number(home.mice.find(mouse => mouse.includes(action))?.split(",")[1]);
+	expect(rowOf("drag") - rowOf("press")).toBe(row - 12);
+	term.dispose();
+});
+
+test("what the terminal has not taken was not seen: no answer nor click counts until a frame of it went out", async () => {
+	const home = await open([asks(1, "shop", "Drop the table?", ["Yes", "No"])], [], 120, true);
+	home.screen();
+	await Bun.sleep(320);
+	home.pressUnseen("1");
+	await Bun.sleep(5);
+	expect(home.asked("answer")).toEqual([]);
+	// The frame goes out; the question is read from then on.
+	home.model.presented();
+	home.pressUnseen("1");
+	await Bun.sleep(5);
+	expect(home.asked("answer")).toEqual([]);
+	await Bun.sleep(320);
+	home.pressUnseen("1");
+	await Bun.sleep(5);
+	expect(home.asked("answer")).toMatchObject([{ response: { value: "Yes" } }]);
+});
+
+test("a session that starts after Home began to close opens and sizes nothing", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	let letGo = () => {};
+	home.noted.startGate = new Promise(resolve => {
+		letGo = resolve;
+	});
+	await home.press("n", "s", "h", "o", "p", "enter");
+	expect(home.asked("start")).toHaveLength(1);
+	const closing = home.model.close();
+	letGo();
+	await closing;
+	await Bun.sleep(20);
+	expect(home.entered).toEqual([]);
+	expect(home.panes.has("%9")).toBe(false);
+});
+
+test("a pane under the covering sidebar copies nothing to the clipboard", async () => {
+	const home = await open([], [windowOf(1)]);
+	home.screen(36, 24);
+	home.panes.get("%1")!.copies("hidden");
+	expect(home.passed).toEqual([]);
+	home.screen(120, 24);
+	home.panes.get("%1")!.copies("seen");
+	expect(home.passed).toEqual(["seen"]);
+});
+
+test("the mouse waits behind what is typed before the pane told its prefix", async () => {
+	const home = await open([], [windowOf(1), windowOf(2)]);
+	home.noted.late = true;
+	await home.press("down", "enter");
+	await home.press("a");
+	home.model.mouse(press(60));
+	home.model.mouse(release(60));
+	expect(home.order).toEqual([]);
+	// Its picture comes, with a program that asks for the mouse, and then its prefix.
+	const pane = home.panes.get("%2")!;
+	pane.picture();
+	pane.terminal!.write("\x1b[?1000h\x1b[?1006h");
+	pane.tells();
+	home.screen();
+	expect(home.order[0]).toBe("%2 a");
+	expect(home.order.slice(1).some(mouse => mouse.startsWith("%2 press"))).toBe(true);
+});
+
 test("the window keeps an empty column off the sidebar, and a press there is one on its first column", async () => {
 	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
 	expect(home.model.layout()).toMatchObject({ side: 36, window: { left: 37, columns: 83 } });
@@ -344,7 +507,8 @@ test("moving to a row without a window of tmux closes the one shown: nothing mor
 	home.screen();
 	expect(home.model.shown()).toBeUndefined();
 	expect(home.closedPanes).toEqual(["%1"]);
-	expect(home.model.mouse(press(60))).toBe(false);
+	home.model.mouse(press(60));
+	expect(home.entered).toEqual(["%1"]);
 	home.panes.get("%1")!.copies("secret");
 	expect(home.passed).toEqual([]);
 	// Nor does a search that finds nothing leave one open.
@@ -375,7 +539,7 @@ test("what is to be chosen stands over the window: clicks are its own, and the p
 	expect(home.model.isChoosing()).toBe(true);
 	const screen = home.screen();
 	expect(screen).not.toContain("on %1");
-	expect(home.model.mouse(press(100, 3))).toBe(false);
+	home.model.mouse(press(100, 0));
 	expect(home.entered).toEqual([]);
 	home.panes.get("%1")!.copies("secret");
 	expect(home.passed).toEqual([]);
@@ -386,23 +550,36 @@ test("what is to be chosen stands over the window: clicks are its own, and the p
 	expect(home.passed).toEqual(["seen"]);
 });
 
-test("a digit answers only an option that can be read: not in the pane's history, nor under the sidebar", async () => {
+test("Home draws the question as a card over the window, and a digit answers only while all of it shows", async () => {
 	const home = await open([asks(1, "shop", "Which payments?", ["All", "New ones"])], [windowOf(1)]);
-	await home.read();
-	// The program shows only its own name.
-	await home.press("1");
+	// What the program shows of it counts for nothing: the card is Home's.
+	home.panes.get("%1")!.terminal!.write("\r\n 1. All\r\n 2. New ones");
+	const screen = home.screen();
+	expect(screen).toContain("▎ Which payments?");
+	expect(screen).toMatch(/▎ 2 {2}New ones/);
+	// Not before it stood there a while.
+	home.pressUnseen("2");
+	await Bun.sleep(5);
 	expect(home.asked("answer")).toEqual([]);
-	const terminal = home.panes.get("%1")!.terminal!;
-	terminal.write("\r\n 1. All\r\n 2. New ones");
 	await home.read();
 	await home.press("2");
 	expect(home.asked("answer")).toMatchObject([{ response: { value: "New ones" } }]);
-	// Covered by the sidebar on a narrow screen, where the options stand at the left.
-	home.screen(64, 30);
+	// Where it does not fit, it says how to answer, and digits answer nothing.
+	home.screen(50, 30);
+	await Bun.sleep(320);
+	expect(home.screen(50, 30)).toContain("Enter go");
+	home.pressUnseen("1");
+	await Bun.sleep(5);
+	expect(home.asked("answer")).toHaveLength(1);
+	// Covered whole by the sidebar, there is none.
+	home.screen(36, 30);
 	await Bun.sleep(320);
 	home.pressUnseen("1");
 	await Bun.sleep(5);
 	expect(home.asked("answer")).toHaveLength(1);
+	// In the window, keys are the program's, and there is no card.
+	await home.press("enter");
+	expect(home.screen()).not.toContain("▎ Which payments?");
 });
 
 test("a paste after the prefix comes after it, and what is typed before the prefix is known waits for it", async () => {
@@ -432,6 +609,13 @@ test("back to the sidebar by a click, what is typed next is the sidebar's", asyn
 	expect(home.model.focus()).toBe("sidebar");
 	await home.press("down");
 	expect(home.model.current()?.key).toBe(home.model.rows()[2]!.key);
+});
+
+test("below the last tile of the slim sidebar, the window stays in its columns", async () => {
+	const home = await open([], [windowOf(1)], 100);
+	home.panes.get("%1")!.terminal!.write("\x1b[28;1Hbottom");
+	const rows = home.screen(100, 30).split("\n");
+	expect(rows[27]!.indexOf("bottom")).toBe(8);
 });
 
 test("a wide character across the edge of the covering sidebar leaves a blank, and the rest stays in its columns", async () => {
@@ -490,10 +674,10 @@ test("a digit meant for one question never answers the one that took its place",
 	expect(home.asked("answer")).toMatchObject([{ response: { id: "q-next", value: "Yes" } }]);
 });
 
-test("a session outside tmux has its question drawn by Home, and only answers in sight can be given", async () => {
+test("a session outside tmux has its question on the card too, answered only when all of it shows", async () => {
 	const many = asks(1, "shop", "Which one?", ["a", "b", "c", "d", "e", "f"]);
 	const home = await open([many], []);
-	expect(home.screen(120, 10)).toContain("and 4 more");
+	expect(home.screen(120, 8)).toContain("Too little room here to answer it.");
 	await Bun.sleep(320);
 	home.pressUnseen("6");
 	expect(home.asked("answer")).toEqual([]);
