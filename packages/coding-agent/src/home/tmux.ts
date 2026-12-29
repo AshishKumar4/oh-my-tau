@@ -30,7 +30,7 @@ import {
 	tmuxLiteral,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, TerminalWindow, Workspace } from "./workspace";
+import type { OpenPane, TerminalPane, TerminalWindow, Workspace } from "./workspace";
 
 /** Begins the name of each session Home and the phone start. */
 const START_SESSION = "omoi";
@@ -79,6 +79,7 @@ interface Pane {
 	cwd: string;
 	tty: string;
 	id: string;
+	process: string;
 }
 
 /** What {@link paneOf} reads, in its order. */
@@ -97,12 +98,44 @@ const PANE_FORMAT = [
 	"#{pane_current_path}",
 	"#{pane_tty}",
 	"#{pane_id}",
+	"#{pane_pid}",
 ].join(FIELD);
 
 function paneOf(row: string): Pane {
-	const [session, group, pid, window, index, automaticRename, name, activity, active, command, shell, cwd, tty, id] =
-		row.split(FIELD);
-	return { session, group, pid, window, index, automaticRename, name, activity, active, command, shell, cwd, tty, id };
+	const [
+		session,
+		group,
+		pid,
+		window,
+		index,
+		automaticRename,
+		name,
+		activity,
+		active,
+		command,
+		shell,
+		cwd,
+		tty,
+		id,
+		process,
+	] = row.split(FIELD);
+	return {
+		session,
+		group,
+		pid,
+		window,
+		index,
+		automaticRename,
+		name,
+		activity,
+		active,
+		command,
+		shell,
+		cwd,
+		tty,
+		id,
+		process,
+	};
 }
 
 /** Each window once, from the first session that holds it: a group lists it again for each of its sessions. */
@@ -121,7 +154,12 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 			// The shell the window started with waits for a command.
 			command: active.command && active.command !== active.shell ? active.command : undefined,
 			cwd: active.cwd,
-			panes: mine.map(pane => ({ id: `${id}${pane.id}`, tty: pane.tty })),
+			panes: mine.map(pane => ({
+				id: `${id}${pane.id}`,
+				tty: pane.tty,
+				pid: Number(pane.process),
+				active: pane === active,
+			})),
 			activeAt: Number(lead.activity) * 1000,
 		};
 	});
@@ -232,8 +270,8 @@ class TmuxWorkspace implements Workspace {
 		return rowsOf(captured);
 	}
 
-	open(id: string, room: { columns: number; rows: number }): OpenPane {
-		return new TmuxPane(targetOf(id), room, this.#sgr);
+	open(pane: TerminalPane, room: { columns: number; rows: number }): OpenPane {
+		return new TmuxPane(pane, room, this.#sgr);
 	}
 
 	async tidy(): Promise<void> {

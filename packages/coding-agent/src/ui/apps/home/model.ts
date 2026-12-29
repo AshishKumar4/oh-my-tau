@@ -615,6 +615,8 @@ export class HomeModel {
 	}
 
 	key(key: Pick<KeyEvent, "id" | "text" | "kind">): boolean {
+		// The back key, too, is let go of after it has done its work.
+		if (key.kind === "release") return false;
 		if (this.#next) {
 			if (key.id === BACK_KEY) this.#next = undefined;
 			else this.#next.held.push(() => this.key(key));
@@ -630,7 +632,6 @@ export class HomeModel {
 			}
 			return true;
 		}
-		if (key.kind === "release") return false;
 		if (this.#isStray()) return true;
 		const { id, text } = key;
 		if (key.kind === "repeat" && !REPEATS.test(id) && !(this.isTyping() && text)) return true;

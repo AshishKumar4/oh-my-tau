@@ -21,10 +21,11 @@ import {
 	MISSING,
 	quote,
 	type Target,
+	targetOf,
 	tmux,
 	tmuxTarget,
 } from "./tmux-server";
-import type { OpenPane, PaneView } from "./workspace";
+import type { OpenPane, PaneView, TerminalPane } from "./workspace";
 
 /** Marks a window whose size a Home set, with the pid of that Home. */
 export const SIZED_BY = "@omoi-home";
@@ -415,9 +416,14 @@ async function deliver(
 			}
 			const name = nameOf();
 			const file = inputFile(name);
-			// Noted first: a full disk can leave a part of it. Only its owner reads it, and no file that was there is used.
+			// Only its owner reads it, and no file that was there is used, nor removed. A full disk can leave a part of it.
+			const opened = fs.openSync(file, "wx", 0o600);
 			files.push(file);
-			fs.writeFileSync(file, piece.data, { flag: "wx", mode: 0o600 });
+			try {
+				fs.writeFileSync(opened, piece.data);
+			} finally {
+				fs.closeSync(opened);
+			}
 			const buffer = `omoi-${name}`;
 			buffers.push(buffer);
 			loads.push(["load-buffer", "-b", buffer, file]);
@@ -566,6 +572,7 @@ export class TmuxPane implements OpenPane {
 	readonly closed: Promise<void>;
 	readonly #version = signal(0);
 	readonly #target: Target;
+	readonly #listed: TerminalPane;
 	readonly #sgr: SgrOptions;
 	readonly #leave = Promise.withResolvers<void>();
 	#room: { columns: number; rows: number };
@@ -596,8 +603,9 @@ export class TmuxPane implements OpenPane {
 	#left = 0;
 	#top = 0;
 
-	constructor(target: Target, room: { columns: number; rows: number }, sgr: SgrOptions = {}) {
-		this.#target = target;
+	constructor(listed: TerminalPane, room: { columns: number; rows: number }, sgr: SgrOptions = {}) {
+		this.#target = targetOf(listed.id);
+		this.#listed = listed;
 		this.#room = room;
 		this.#sgr = sgr;
 		// Settled by whichever comes first: the user, the pane's end, a failure; awaited only while open.
@@ -732,7 +740,8 @@ export class TmuxPane implements OpenPane {
 		if (
 			known.pid !== target.pid ||
 			known.window_id !== target.window ||
-			(target.pane && known.pane_id !== target.pane)
+			known.pane_id !== target.pane ||
+			known.pane_pid !== String(this.#listed.pid)
 		)
 			throw new Error(CHANGED);
 		if (known.pane_synchronized === "1")

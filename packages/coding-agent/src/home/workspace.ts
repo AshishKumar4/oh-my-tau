@@ -6,6 +6,18 @@ import type { Accessor, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 
+/** One pane of a window. */
+export interface TerminalPane {
+	/** Of the same kind as the window's. */
+	id: string;
+	/** Its terminal, such as `/dev/pts/7`: a process on that terminal runs in that pane. */
+	tty: string;
+	/** The process it runs, which others start from: another one, and it is another terminal in the same place. */
+	pid: number;
+	/** Whether what is typed in the window goes to it. */
+	active: boolean;
+}
+
 /** One window of tmux. */
 export interface TerminalWindow {
 	/** Names it on this PC for as long as it and its tmux server live. */
@@ -18,11 +30,7 @@ export interface TerminalWindow {
 	/** What runs in its active pane, such as `htop`; absent while its shell waits. */
 	command?: string;
 	cwd: string;
-	/**
-	 * Its panes, each with an id of the same kind as the window's and its terminal, such as `/dev/pts/7`: a process on
-	 * that terminal runs in that pane.
-	 */
-	panes: { id: string; tty: string }[];
+	panes: TerminalPane[];
 	/** Epoch ms of its last output. */
 	activeAt: number;
 }
@@ -63,10 +71,11 @@ export interface Workspace {
 	 */
 	picture(id: string): Promise<string[]>;
 	/**
-	 * Opens the pane `id` names, or the window's active one, in `room`. What the user's other terminals show stays as
-	 * it is, but a window of that pane alone takes the size of the room while it is open.
+	 * Opens `pane` in `room`; fails once it is gone or runs another process than when it was listed, since the user
+	 * can type for it before they see it. What their other terminals show stays as it is, but a window of that pane
+	 * alone takes the size of the room while it is open.
 	 */
-	open(id: string, room: { columns: number; rows: number }): OpenPane;
+	open(pane: TerminalPane, room: { columns: number; rows: number }): OpenPane;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
 	/** Of a window; refuses one that is not the window Home listed. */

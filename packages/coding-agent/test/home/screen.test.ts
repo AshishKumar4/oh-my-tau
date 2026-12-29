@@ -9,7 +9,6 @@ import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { columnsOf, tabsOf, TmuxPane, writeCapture } from "../../src/home/tmux-pane";
-import { targetOf } from "../../src/home/tmux-server";
 
 const COLUMNS = 100;
 const ROWS = 30;
@@ -64,12 +63,13 @@ class Lab implements AsyncDisposable {
 			String(ROWS),
 			"-P",
 			"-F",
-			"#{pid} #{window_id} #{pane_id}",
+			"#{pid} #{window_id} #{pane_id} #{pane_pid} #{pane_tty}",
 			"--",
 			...command,
 		]);
-		const [pid, window, id] = shown.trim().split(" ");
-		const pane = new TmuxPane(targetOf(`${this.socket}.${pid}${window}${id}`), { columns: COLUMNS, rows: ROWS });
+		const [server, window, id, pid, tty = ""] = shown.trim().split(" ");
+		const listed = { id: `${this.socket}.${server}${window}${id}`, tty, pid: Number(pid), active: true };
+		const pane = new TmuxPane(listed, { columns: COLUMNS, rows: ROWS });
 		pane.closed.catch(() => undefined);
 		await until(() => pane.terminal, "the first picture");
 		return { pane, id: id! };

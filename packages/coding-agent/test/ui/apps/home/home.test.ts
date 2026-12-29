@@ -44,7 +44,7 @@ const windowOf = (pid: number, more: Partial<TerminalWindow> = {}): TerminalWind
 	group: "main",
 	index: pid,
 	cwd: "/work",
-	panes: [{ id: `%${pid}`, tty: `/dev/pts/${pid}` }],
+	panes: [{ id: `%${pid}`, tty: `/dev/pts/${pid}`, pid, active: true }],
 	activeAt: Date.now(),
 	...more,
 });

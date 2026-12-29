@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
-import type { TerminalWindow } from "../../src/home/workspace";
+import type { TerminalPane, TerminalWindow } from "../../src/home/workspace";
 
 export const FIXTURE = path.join(import.meta.dir, "fixtures", "workspace.ts");
 const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
@@ -86,11 +86,12 @@ export class Lab implements AsyncDisposable {
 		return Array.isArray(value) ? value : [];
 	}
 
-	/** The workspace opening the pane `id` in a process of its own, which tells how it went in `events`. */
-	openPane(id: string, size = { columns: 100, rows: 30 }) {
+	/** The workspace opening the pane `listed` in a process of its own, which tells how it went in `events`. */
+	openPane(listed: TerminalPane, size = { columns: 100, rows: 30 }) {
 		const file = this.path(`events-${this.#events++}`);
 		fs.writeFileSync(file, "");
-		const child = Bun.spawn([process.execPath, FIXTURE, "open", id, file, String(size.columns), String(size.rows)], {
+		const open = ["open", JSON.stringify(listed), file, String(size.columns), String(size.rows)];
+		const child = Bun.spawn([process.execPath, FIXTURE, ...open], {
 			env: this.env,
 			stdout: "ignore",
 			stderr: "inherit",

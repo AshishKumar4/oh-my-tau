@@ -4,8 +4,8 @@
  *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> [pane…] | terminals <pid>…
  *     | session <cwd> [session id] | tidy
  *     prints `{"value": result}` as one line of JSON, or `{"error": message}`; `session` is the phone's start
- *   workspace.ts open <id> <events> [columns rows]
- *     opens the pane in a room of `columns` x `rows` (100 x 30), appends `open` to the file <events> once it shows,
+ *   workspace.ts open <pane> <events> [columns rows]
+ *     opens the pane, as JSON of the list, in a room of `columns` x `rows` (100 x 30), appends `open` to the file <events> once it shows,
  *     and `closed` or `error <message>` when it ends; SIGUSR2 closes it, as the back key would
  */
 import * as fs from "node:fs";
@@ -16,8 +16,8 @@ const [op, ...args] = process.argv.slice(2);
 const workspace = tmuxWorkspace(Bun.env.OMOI_SERVERS ? { servers: Bun.env.OMOI_SERVERS.split(",") } : {});
 
 if (op === "open") {
-	const [id, events, columns = "100", rows = "30"] = args;
-	const pane = workspace.open(id!, { columns: Number(columns), rows: Number(rows) });
+	const [listed, events, columns = "100", rows = "30"] = args;
+	const pane = workspace.open(JSON.parse(listed!), { columns: Number(columns), rows: Number(rows) });
 	process.on("SIGUSR2", () => pane.close());
 	const shown = setInterval(() => {
 		if (pane.version() === 0) return;

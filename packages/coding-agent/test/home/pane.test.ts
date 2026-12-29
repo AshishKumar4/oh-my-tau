@@ -719,8 +719,8 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await lab.tmux(["new-session", "-d", "-s", "work", "-x", "120", "-y", "40", "--", "cat"]);
 			await lab.tmux(["new-session", "-d", "-s", "other", "-x", "120", "-y", "40", "--", "cat"]);
 			const [first, second] = (await lab.windows()).sort((a, b) => a.group.localeCompare(b.group));
-			const killed = lab.openPane(second!.id, { columns: 80, rows: 20 });
-			const running = lab.openPane(first!.id, { columns: 70, rows: 20 });
+			const killed = lab.openPane(second!.panes[0]!, { columns: 80, rows: 20 });
+			const running = lab.openPane(first!.panes[0]!, { columns: 70, rows: 20 });
 			await until(() => killed.events().includes("open") && running.events().includes("open"), "both open");
 			killed.child.kill("SIGKILL");
 			await killed.child.exited;
@@ -744,7 +744,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await lab.tmux(["split-window", "-t", "=work:", "--", "cat"]);
 			await lab.tmux(["set-option", "-w", "-t", "=work:", "synchronize-panes", "on"]);
 			const [window] = await lab.windows();
-			const open = lab.openPane(window!.id);
+			const open = lab.openPane(window!.panes[0]!);
 			await open.child.exited;
 			expect(open.events()).toContain("synchronize-panes");
 		},

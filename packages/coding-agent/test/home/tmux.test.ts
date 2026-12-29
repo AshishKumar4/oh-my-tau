@@ -141,9 +141,15 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			// A pane the user added since Home listed the window.
 			await lab.tmux(["split-window", "-d", "-t", tmuxId(window!), "--", "cat", "-"]);
 			expect((await lab.call("close", [window!.id, active])).error).toBe(refused);
-			const open = lab.openPane(`${restarted}${tmuxPane(active)}`);
-			await open.child.exited;
-			expect(open.events()).toBe(`error ${refused}\n`);
+			// The same numbers on a server that started again, and another process in the same pane.
+			const [listed] = window!.panes;
+			const elsewhere = lab.openPane({ ...listed!, id: `${restarted}${tmuxPane(active)}` });
+			await elsewhere.child.exited;
+			expect(elsewhere.events()).toBe(`error ${refused}\n`);
+			await lab.tmux(["respawn-pane", "-k", "-t", tmuxPane(active), "--", "cat", "-"]);
+			const respawned = lab.openPane(listed!);
+			await respawned.child.exited;
+			expect(respawned.events()).toBe(`error ${refused}\n`);
 			expect(await lab.sessions()).toEqual(["work"]);
 
 			const { others } = await panesOf(lab, window!);
@@ -292,7 +298,10 @@ it("without tmux lists no window, and says what to install to open or start one"
 	expect((await lab.call("start", [lab.path("")], env)).error).toContain("install the tmux package");
 	const events = lab.path("events");
 	fs.writeFileSync(events, "");
-	const open = Bun.spawn([process.execPath, FIXTURE, "open", "default.1@1%1", events], { env });
+	const open = Bun.spawn(
+		[process.execPath, FIXTURE, "open", JSON.stringify({ id: "default.1@1%1", pid: 1 }), events],
+		{ env },
+	);
 	await open.exited;
 	expect(fs.readFileSync(events, "utf8")).toContain("install the tmux package");
 });
