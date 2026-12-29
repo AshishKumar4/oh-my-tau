@@ -44,6 +44,7 @@ The mouse works too: click an entry to select it, click it again to open it, and
 Home shows one pane of tmux, below a line of its own. This line tells you when another session needs you.
 
 - Every key goes to the program, also `Ctrl+C` and the prefix key of tmux. Only `Ctrl+\` is for Home. A click on `← omoi` comes back too.
+- If the pane is in copy mode, what you type takes it out first, as `q` would.
 - The mouse wheel scrolls through what the pane showed before. If the program uses the mouse, it gets the wheel and the clicks.
 - When the program ends, Home comes back by itself.
 - Images do not show here. To see them, attach with tmux.

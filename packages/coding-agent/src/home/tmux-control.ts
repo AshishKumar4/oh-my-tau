@@ -5,6 +5,7 @@
  * notifications.
  */
 
+import type { ReadableStreamDefaultReader } from "node:stream/web";
 import { TIMEOUT_MS } from "./tmux-server";
 
 /** tmux's answer to one command. */
@@ -67,10 +68,13 @@ export class TmuxControl {
 	/** Settles when the client has ended, with what tmux said about why. */
 	readonly ended: Promise<string>;
 	readonly #child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+	readonly #reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
 	readonly #handlers: ControlHandlers;
 	readonly #pending: Pending[] = [];
 	#block: { number: string; reply: Reply; ours: boolean } | undefined;
+	/** What tmux said as it ended the client, and then why it ended: commands sent after it go unanswered. */
 	#exit = "";
+	#over = false;
 	#waiting: Timer | undefined;
 	#rest = new Uint8Array(0);
 
@@ -78,6 +82,7 @@ export class TmuxControl {
 	constructor(command: readonly string[], env: Record<string, string | undefined>, handlers: ControlHandlers) {
 		this.#handlers = handlers;
 		this.#child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		this.#reader = this.#child.stdout.getReader();
 		this.ended = this.#run();
 	}
 
@@ -86,6 +91,7 @@ export class TmuxControl {
 	 * before the parser reads on: what comes after the last reply comes after it.
 	 */
 	send(line: string, expecting: Expecting, settled?: (replies: Reply[]) => void): Promise<Reply[]> {
+		if (this.#over) return Promise.reject(new Error(this.#exit));
 		const done = Promise.withResolvers<Reply[]>();
 		this.#pending.push({ expecting, replies: [], settled, done });
 		this.#waiting ??= this.#wait();
@@ -99,49 +105,59 @@ export class TmuxControl {
 	 * the replies after them could not be told apart any more.
 	 */
 	#wait(): Timer {
-		return setTimeout(() => {
-			this.#exit = "tmux did not answer";
-			this.#child.kill("SIGKILL");
-		}, TIMEOUT_MS);
+		return setTimeout(() => this.#stop("tmux did not answer"), TIMEOUT_MS);
+	}
+
+	/**
+	 * Ends the client at once: what tmux left unanswered fails with `why`, and reading ends, also where no end of the
+	 * output would come, as from a server that is stopped, which holds on to the output of each of its clients.
+	 */
+	#stop(why: string): void {
+		if (this.#over) return;
+		this.#end(why);
+		this.#child.kill("SIGKILL");
+		void this.#reader.cancel();
+	}
+
+	#end(why: string): void {
+		if (this.#over) return;
+		this.#over = true;
+		this.#exit = why;
+		clearTimeout(this.#waiting);
+		for (const pending of this.#pending.splice(0)) pending.done.reject(new Error(why));
 	}
 
 	/** Ends the client: tmux detaches it when its input ends; a client that does not go is killed. */
 	async close(): Promise<void> {
-		this.#child.stdin.end();
+		if (!this.#over) this.#child.stdin.end();
 		const exited = this.#child.exited.then(() => true);
-		if (await Promise.race([exited, Bun.sleep(500).then(() => false)])) return;
-		this.#child.kill("SIGTERM");
-		if (await Promise.race([exited, Bun.sleep(500).then(() => false)])) return;
-		this.#child.kill("SIGKILL");
+		if (!(await Promise.race([exited, Bun.sleep(500).then(() => false)]))) {
+			this.#child.kill("SIGTERM");
+			if (!(await Promise.race([exited, Bun.sleep(500).then(() => false)]))) this.#child.kill("SIGKILL");
+		}
 		await this.#child.exited;
+		this.#stop(this.#exit || "closed");
 	}
 
 	async #run(): Promise<string> {
-		const reader = this.#child.stdout.getReader();
-		try {
-			// A flood of output comes without a pause, each read at once: other work, as drawing and reading what the
-			// user types, gets a turn after a while of it.
-			let busy = performance.now();
-			for (;;) {
-				const asked = performance.now();
-				const { value, done } = await reader.read();
-				if (done) break;
-				const now = performance.now();
-				if (now - asked > 1) busy = now;
-				this.#feed(value);
-				if (performance.now() - busy > TURN_MS) {
-					await Bun.sleep(0);
-					busy = performance.now();
-				}
+		// A flood of output comes without a pause, each read at once: other work, as drawing and reading what the user
+		// types, gets a turn after a while of it.
+		let busy = performance.now();
+		for (;;) {
+			const asked = performance.now();
+			const { value, done } = await this.#reader.read();
+			if (done) break;
+			const now = performance.now();
+			if (now - asked > 1) busy = now;
+			this.#feed(value);
+			if (performance.now() - busy > TURN_MS) {
+				await Bun.sleep(0);
+				busy = performance.now();
 			}
-		} finally {
-			reader.releaseLock();
 		}
 		const [stderr] = await Promise.all([new Response(this.#child.stderr).text(), this.#child.exited]);
-		const why = this.#exit || stderr.trim() || "tmux ended";
-		clearTimeout(this.#waiting);
-		for (const pending of this.#pending.splice(0)) pending.done.reject(new Error(why));
-		return why;
+		this.#end(this.#exit || stderr.trim() || "tmux ended");
+		return this.#exit;
 	}
 
 	#feed(chunk: Uint8Array): void {
@@ -185,7 +201,7 @@ export class TmuxControl {
 			this.#block = { number, reply: { ok: true, lines: [] }, ours: flags === "1" };
 			return;
 		}
-		if (text.startsWith("%exit")) this.#exit = text.slice(6).trim() || "detached";
+		if (text.startsWith("%exit") && !this.#over) this.#exit = text.slice(6).trim() || "detached";
 		this.#handlers.notice(text);
 	}
 
