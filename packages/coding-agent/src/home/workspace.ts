@@ -33,7 +33,7 @@ export interface WindowHeader {
 }
 
 export interface OpenWindow {
-	/** Settles once the user came back, or the window closed. */
+	/** Settles once the user came back, or the window or its tmux ended; rejects, saying why, when it could not open. */
 	readonly closed: Promise<void>;
 	/** Changes the line above it. */
 	show(header: WindowHeader): void;
@@ -42,7 +42,7 @@ export interface OpenWindow {
 export interface Workspace {
 	/** Every window of the user; none when tmux does not run. */
 	windows(): Promise<TerminalWindow[]>;
-	/** What is on its active pane now: one string a row, colored with SGR sequences only. */
+	/** What is on its active pane now: one string a row, colored with SGR sequences only. Rejects once it has closed. */
 	picture(id: string): Promise<string[]>;
 	/** Give this terminal to a window until the user comes back. The caller has let go of the terminal. */
 	open(id: string, header: WindowHeader): OpenWindow;

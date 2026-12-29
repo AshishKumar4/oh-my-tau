@@ -1,14 +1,15 @@
 /**
  * Runs one call of the tmux workspace as Home would, in a process whose environment the test chose.
  *
- *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id>
- *     prints the result as one line of JSON, or `{"error": message}`
+ *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> | terminals <pid>…
+ *     prints `{"value": result}` as one line of JSON, or `{"error": message}`
  *   workspace.ts open <id> <events> [title]
  *     appends `closed` or `error <message>` to the file <events>; SIGUSR2 changes the title to `again`
  */
 import * as fs from "node:fs";
 import { tmuxWorkspace } from "../../../src/home/tmux";
 import type { WindowHeader } from "../../../src/home/workspace";
+import { processTerminals } from "../../../src/utils/process-terminals";
 
 const [op, ...args] = process.argv.slice(2);
 const workspace = tmuxWorkspace(Bun.env.OMOI_SERVERS ? { servers: Bun.env.OMOI_SERVERS.split(",") } : {});
@@ -45,6 +46,8 @@ async function call(): Promise<unknown> {
 			return workspace.rename(args[0]!, args[1]!);
 		case "close":
 			return workspace.close(args[0]!);
+		case "terminals":
+			return Object.fromEntries(await processTerminals(args.map(Number)));
 	}
 	throw new Error(`unknown call ${op}`);
 }
