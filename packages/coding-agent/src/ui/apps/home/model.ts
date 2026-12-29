@@ -39,7 +39,7 @@ export interface HomeRow {
 	since: number;
 	session?: HubSession;
 	window?: TerminalWindow;
-	/** What Home shows and opens of it: the pane of the session, where it shares a window, or the window. */
+	/** What Home shows and opens of it: the pane of the session, or the window. */
 	screen?: string;
 }
 
@@ -97,7 +97,7 @@ function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow
 			since: session.since,
 			session,
 			window,
-			screen: window && (window.panes.length > 1 ? window.panes.find(pane => pane.tty === tty)?.id : window.id),
+			screen: window?.panes.find(pane => pane.tty === tty)?.id,
 		});
 	}
 	for (const window of windows) {
@@ -128,7 +128,8 @@ async function foldersAt(typed: string): Promise<string[]> {
 	const isWhole = typed.endsWith("/") || typed === "~";
 	const parent = isWhole ? full : path.dirname(full);
 	const start = isWhole ? "" : path.basename(full).toLowerCase();
-	const entries = await fs.readdir(parent, { withFileTypes: true }).catch(() => []);
+	const entries = await fs.readdir(parent, { withFileTypes: true }).catch(() => undefined);
+	if (!entries) return [];
 	const below = entries.filter(
 		entry =>
 			entry.isDirectory() &&
@@ -151,17 +152,18 @@ export class HomeModel {
 	readonly #windows = signal<readonly TerminalWindow[] | undefined>(undefined);
 	readonly #selected = signal<Pin | undefined>(undefined);
 	/** When the user last looked at a session, by pid; before that, when Home began. */
-	readonly #seen = signal<ReadonlyMap<number, number>>(new Map());
+	readonly #visits = signal<ReadonlyMap<number, number>>(new Map());
 	readonly #begun = Date.now();
 	readonly #options: HomeOptions;
 	readonly #timers: Timer[] = [];
 	#noticeTimer: Timer | undefined;
 	/** Asked for each time something is to be chosen. */
 	#recent: Promise<RecentWork> | undefined;
-	/** Settles once the choices are those of what is typed. */
+	/** Settles once the choices are those of what is typed; the number names what was typed, and where. */
 	#choicesRead: Promise<void> = Promise.resolve();
-	/** The question on the screen, since when, and how many of its options are in sight. */
-	#onScreen: { id: string; at: number; options: number } | undefined;
+	#choicesTurn = 0;
+	/** The selected row as the user sees it, its question and since when, and how many of the options are in sight. */
+	#onScreen: { row?: string; question?: string; at: number; options: number } = { at: 0, options: 0 };
 	/** Window lists are asked for side by side; a late one must not undo a newer one. */
 	#windowsAsked = 0;
 	#windowsRead = 0;
@@ -237,14 +239,20 @@ export class HomeModel {
 	/** It finished since the user last looked at it. */
 	isNew(row: HomeRow): boolean {
 		const { session } = row;
-		return session?.status === "idle" && session.since > (this.#seen().get(session.pid) ?? this.#begun);
+		return session?.status === "idle" && session.since > (this.#visits().get(session.pid) ?? this.#begun);
 	}
 
-	/** The painter tells which question the user sees, with how many options. */
-	shows(question: Question | undefined, options: number): void {
-		const { id } = question ?? {};
-		if (id === undefined) this.#onScreen = undefined;
-		else this.#onScreen = { id, options, at: this.#onScreen?.id === id ? this.#onScreen.at : Date.now() };
+	/** The painter tells which row the user sees as the selected one, with how many options of its question. */
+	shows(row: HomeRow | undefined, options: number): void {
+		const question = row && this.questionOf(row)?.id;
+		const { question: before, at } = this.#onScreen;
+		this.#onScreen = { row: row?.key, question, options, at: question === before ? at : Date.now() };
+	}
+
+	/** The selected row, unless another one took its place since the screen was drawn: nobody has seen that one yet. */
+	#seen(): HomeRow | undefined {
+		const row = this.current();
+		return row?.key === this.#onScreen.row ? row : undefined;
 	}
 
 	readonly subject = (): HomeRow | undefined => this.#subject;
@@ -261,7 +269,8 @@ export class HomeModel {
 	latest(row: HomeRow): HomeRow | undefined {
 		const rows = this.#all();
 		return (
-			rows.find(other => other.key === row.key) ?? rows.find(other => other.screen && other.screen === row.screen)
+			rows.find(other => other.key === row.key) ??
+			rows.find(other => other.window && other.window.id === row.window?.id)
 		);
 	}
 
@@ -339,7 +348,7 @@ export class HomeModel {
 		if (next) this.select(next);
 	}
 
-	async open(row = this.current()): Promise<void> {
+	async open(row = this.#seen()): Promise<void> {
 		if (!row || this.#isAway) return;
 		if (!row.window) {
 			this.say(`${row.name} runs in a terminal outside tmux, so it cannot be opened here.`, true);
@@ -354,7 +363,7 @@ export class HomeModel {
 			this.say(toError(error).message, true);
 		} finally {
 			this.#isAway = false;
-			if (row.session) this.#seen.set(new Map(this.#seen.peek()).set(row.session.pid, Date.now()));
+			if (row.session) this.#visits.set(new Map(this.#visits.peek()).set(row.session.pid, Date.now()));
 			void this.#readWindows();
 			void this.#readPicture();
 		}
@@ -367,14 +376,15 @@ export class HomeModel {
 
 	/** Answers the question the user sees, never one that took its place. */
 	async answer(at: number): Promise<void> {
-		const session = this.current()?.session;
-		const question = this.question();
+		const row = this.#seen();
+		const question = row && this.questionOf(row);
 		const option = question?.options[at];
-		const seen = this.#onScreen;
-		if (!session || !option || seen?.id !== question?.id || at >= (seen?.options ?? 0)) return;
-		if (Date.now() - (seen?.at ?? 0) < NEW_QUESTION_MS) return;
+		const { question: seen, options, at: since } = this.#onScreen;
+		if (!row?.session || !option || seen !== question?.id || at >= options) return;
+		if (Date.now() - since < NEW_QUESTION_MS) return;
+		const { pid } = row.session;
 		await this.#do(async () => {
-			await this.#options.hub.ask("answer", { pid: session.pid, response: option.response });
+			await this.#options.hub.ask("answer", { pid, response: option.response });
 			this.say(`Answered: ${option.label}`);
 		});
 	}
@@ -394,12 +404,13 @@ export class HomeModel {
 			this.choices.set(undefined);
 			this.#choice.set(0);
 		});
+		this.#choicesTurn++;
 		if (CHOOSING.has(mode)) this.#choicesRead = this.#readChoices();
 	}
 
 	/** Open one of the modes the hints name. */
 	enter(mode: Mode): void {
-		const row = this.current();
+		const row = this.#seen();
 		this.#subject = row;
 		if (mode === "rename") {
 			if (!row?.window) return this.say("Only a window has a name to change.", true);
@@ -415,11 +426,12 @@ export class HomeModel {
 	}
 
 	async #readChoices(): Promise<void> {
-		const mode = this.mode.peek();
+		const turn = ++this.#choicesTurn;
 		const typed = this.input.peek().trim();
+		const isResuming = this.mode.peek() === "resume";
 		await this.#do(async () => {
-			const choices = mode === "resume" ? await this.#savedSessions(typed) : await this.#folders(typed);
-			if (this.mode.peek() === mode && this.input.peek().trim() === typed) this.choices.set(choices);
+			const choices = isResuming ? await this.#savedSessions(typed) : await this.#folders(typed);
+			if (turn === this.#choicesTurn) this.choices.set(choices);
 		});
 	}
 
@@ -450,14 +462,23 @@ export class HomeModel {
 			.map(saved => ({ ...saved, key: saved.sessionId, label: plain(saved.title), detail: shown(saved.cwd) }));
 	}
 
+	/** The choices for what is typed now. A path pasted a moment ago has not been looked at yet. */
+	async #choicesOfNow(): Promise<readonly Choice[] | undefined> {
+		const turn = this.#choicesTurn;
+		await this.#choicesRead;
+		return turn === this.#choicesTurn ? this.choices.peek() : undefined;
+	}
+
+	/** Go on typing below the chosen folder. */
+	async #complete(): Promise<void> {
+		const chosen = (await this.#choicesOfNow())?.[this.choice()];
+		if (chosen) this.#type(`${shortenPath(chosen.cwd)}/`);
+	}
+
 	/** Start or resume what is chosen, or the choice that `key` names, and go there. */
 	async choose(key?: string): Promise<void> {
 		const mode = this.mode.peek();
-		const typed = this.input.peek();
-		// A path pasted a moment ago: what stands there is still of what was typed before.
-		await this.#choicesRead;
-		if (this.mode.peek() !== mode || this.input.peek() !== typed) return;
-		const choices = this.choices.peek();
+		const choices = await this.#choicesOfNow();
 		const choice = key === undefined ? choices?.[this.choice()] : choices?.find(other => other.key === key);
 		if (!choice) return;
 		this.#show("list");
@@ -498,6 +519,7 @@ export class HomeModel {
 		await this.#do(async () => {
 			if (row?.session)
 				await this.#options.hub.ask("end", { pid: row.session.pid, sessionId: row.session.sessionId });
+			else if (row && this.latest(row)?.session) throw new Error("A session runs there now, so it stays open.");
 			else if (row?.window) await this.#options.workspace.close(row.window.id);
 			if (row) this.say(row.session ? `${row.name} saves and ends.` : `Closed ${row.name}.`);
 			await this.#readWindows();
@@ -555,11 +577,10 @@ export class HomeModel {
 
 	#edit(id: string, text: string | undefined): boolean {
 		const typed = this.input.peek();
-		const chosen = this.choices.peek()?.[this.choice()];
 		if (id === "backspace") this.#type([...typed].slice(0, -1).join(""));
 		else if (id === "ctrl+u") this.#type("");
 		else if (id === "ctrl+w" || id === "alt+backspace") this.#type(typed.replace(/[^\s/]*[\s/]*$/, ""));
-		else if (id === "tab" && this.mode.peek() !== "resume" && chosen) this.#type(`${shown(chosen.cwd)}/`);
+		else if (id === "tab" && this.isChoosing() && this.mode.peek() !== "resume") void this.#complete();
 		else if (text && !/[\x00-\x1f\x7f]/.test(text)) this.#type(typed + text);
 		else return false;
 		return true;

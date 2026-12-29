@@ -105,10 +105,13 @@ async function open(sessions: HubSession[], windows: TerminalWindow[]) {
 		isOver: () => isOver,
 		async press(...ids: string[]) {
 			for (const id of ids) {
-				model.key({ id, text: id.length === 1 ? id : undefined, kind: "press" });
+				this.screen();
+				this.pressUnseen(id);
 				await Bun.sleep(5);
 			}
 		},
+		/** A key on its way while the screen still shows what was there before. */
+		pressUnseen: (id: string) => model.key({ id, text: id.length === 1 ? id : undefined, kind: "press" }),
 		click: (act: string) => model.click(act),
 		paste: (text: string) => model.paste(text),
 		/** Painted, and looked at long enough to be read. */
@@ -146,7 +149,7 @@ test("lists sessions by what they need, with the terminals they run in and those
 	const found = places.map(text => wide.indexOf(text));
 	expect(found).toEqual(found.toSorted((a, b) => a - b));
 	expect(found).not.toContain(-1);
-	expect(wide).toContain("on @3");
+	expect(wide).toContain("on %3");
 	// What a session says cannot reach the terminal as anything but text.
 	expect(home.rows().join("\n")).not.toMatch(/\x1b\](?!8;)|\x1b\[2J/);
 	expect(home.screen(70)).toContain("1  Yes");
@@ -173,7 +176,7 @@ test("a digit meant for one question never answers the one that took its place",
 	// Someone answered it on the phone; the next one is not painted yet, and then only just.
 	const next = asks(1, "shop", "Delete the rest?", ["Yes", "No"]);
 	home.send({ t: "sessions", changed: [{ ...next, dialog: { ...next.dialog!, id: "q-next" } }] });
-	await home.press("1");
+	home.pressUnseen("1");
 	expect(home.screen()).toContain("Delete the rest?");
 	await home.press("1");
 	home.click("answer:0");
@@ -190,7 +193,8 @@ test("only answers in sight can be given, and none of a question that takes seve
 	const home = await open([many], [windowOf(1)]);
 	expect(home.screen(120, 12)).toContain("see all 6 answers");
 	await Bun.sleep(320);
-	await home.press("6");
+	home.pressUnseen("6");
+	home.pressUnseen("4");
 	expect(home.asked("answer")).toEqual([]);
 	home.send({ t: "sessions", changed: [{ ...many, dialog: { ...many.dialog!, selectionMarker: "checkbox" } }] });
 	expect(home.screen()).toContain("answer it there");
@@ -236,4 +240,38 @@ test("ends only what was asked about, and only after a yes", async () => {
 	expect(home.isOver()).toBe(false);
 	await home.press("q");
 	expect(home.isOver()).toBe(true);
+});
+
+test("a key never reaches a row that took the place of the one on screen", async () => {
+	const home = await open([session(1, "docs", "idle"), session(2, "api", "working")], [windowOf(1), windowOf(2)]);
+	home.screen();
+	home.send({ t: "sessions", gone: [2] });
+	// `api` runs no more; its window is a plain terminal now, and `docs` stands first.
+	for (const id of ["enter", "e", "x"]) home.pressUnseen(id);
+	home.click("open");
+	expect(home.opened).toEqual([]);
+	expect(home.screen()).not.toContain("End ");
+	expect(home.screen()).not.toContain("Close ");
+	// A session that starts in a terminal while Home asks whether to close it keeps it open.
+	const other = await open([], [windowOf(5)]);
+	await Bun.sleep(5);
+	await other.press("down", "x");
+	other.send({ t: "sessions", changed: [session(5, "fresh", "working")] });
+	await other.press("y");
+	expect(other.closed).toEqual([]);
+});
+
+test("Tab goes on in the folder that was pasted, and a folder that is not there cannot be chosen", async () => {
+	const home = await open([session(1, "docs", "idle")], [windowOf(1)]);
+	await home.press("t");
+	home.paste(import.meta.dir.slice(0, -1));
+	home.pressUnseen("tab");
+	await Bun.sleep(30);
+	expect(home.screen(160)).toContain("ui/apps/home/");
+	await home.press("ctrl+u");
+	home.paste("/no/such/folder/");
+	await Bun.sleep(30);
+	expect(home.screen()).toContain("Nothing by that name");
+	await home.press("enter");
+	expect(home.opened).toEqual([]);
 });
