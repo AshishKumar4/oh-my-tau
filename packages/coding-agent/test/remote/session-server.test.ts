@@ -430,6 +430,74 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		}
 	}, 20_000);
 
+	it("follows a session without a socket into its next conversation, and that conversation's transcript", async () => {
+		let count = 0;
+		const line = (parentId: string | null, role: string, text: string) => {
+			const id = `e${count++}`;
+			return {
+				id,
+				json: `${JSON.stringify({
+					type: "message",
+					id,
+					parentId,
+					timestamp: "2026-12-28T00:00:00.000Z",
+					message: { role, content: role === "user" ? text : [{ type: "text", text }] },
+				})}\n`,
+			};
+		};
+		const [question, answer] = [line(null, "user", "Old question"), line("e0", "assistant", "Old answer")];
+		const old = home.join("old.jsonl");
+		await Bun.write(old, question.json + answer.json);
+		const next = home.join("next.jsonl");
+		const asked = line(null, "user", "New question");
+		await Bun.write(next, asked.json);
+		const pid = 2 ** 22 + 4324;
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: old,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		const frames: Frame[] = [];
+		const open = new OpenSession(
+			pid,
+			() => room,
+			json => (frames.push(JSON.parse(json)), true),
+			() => {},
+		);
+		open.receive({ type: "follow", id: "follow" });
+		await until(() => frames.find(frame => frame.id === "follow"), "the follow");
+
+		// The terminal goes on with another conversation, which has its own file.
+		Object.assign(room, { sessionFile: next, sessionId: "conversation-b" });
+		open.peerChanged();
+		const { snapshot } = (await until(() => frames.find(frame => frame.type === "snapshot"), "the next one")) as {
+			snapshot: { entries: Frame[]; reset: boolean; status: { sessionId?: string } };
+		};
+		expect(snapshot.reset).toBe(true);
+		expect(snapshot.status.sessionId).toBe("conversation-b");
+		expect(JSON.stringify(snapshot.entries)).toContain("New question");
+		expect(JSON.stringify(snapshot.entries)).not.toContain("Old");
+		// What that file gains comes as it is written.
+		await fs.appendFile(next, line(asked.id, "assistant", "New answer").json);
+		await until(
+			() => frames.some(frame => frame.type === "entry" && JSON.stringify(frame).includes("New answer")),
+			"the new answer",
+		);
+
+		// Another, not written yet: the phone shows none of the one before.
+		frames.length = 0;
+		Object.assign(room, { sessionFile: null, sessionId: "conversation-c" });
+		open.peerChanged();
+		const empty = (await until(() => frames.find(frame => frame.type === "snapshot"), "the empty one")) as {
+			snapshot: { entries: Frame[]; status: { sessionId?: string } };
+		};
+		expect(empty.snapshot).toMatchObject({ entries: [], reset: true, status: { sessionId: "conversation-c" } });
+		open.close();
+	}, 20_000);
+
 	it("leaves no connection behind when closed while connecting", async () => {
 		const pid = 2 ** 22 + 4321;
 		const connections = new Set<Socket>();

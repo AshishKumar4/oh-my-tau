@@ -51,6 +51,8 @@ export class OpenSession {
 	#transcript: Transcript | undefined;
 	/** The conversation the phone shows, as the last status it got names it. */
 	#conversation: string | undefined;
+	/** The file of the transcript watched for a session without a socket. */
+	#watched: string | undefined;
 	/** The last line of the transcript that the phone has. */
 	#leaf: string | null = null;
 	/** Who waits for the answer to the follow on its way: the snapshot, or nothing once the socket closed. */
@@ -145,10 +147,32 @@ export class OpenSession {
 		this.#socket?.resume();
 	}
 
-	/** The room says something new of the session. */
+	/**
+	 * The room says something new of the session. Of one without a socket, the room alone tells what it does now: in
+	 * another conversation, the phone gets that one whole, and its transcript is the one watched from now on.
+	 */
 	peerChanged(): void {
-		if (!this.#peer()) return this.close();
-		if (this.#isFollowed && !this.#socket) this.#later(async () => this.#sendPeerStatus());
+		const peer = this.#peer();
+		if (!peer) return this.close();
+		if (!this.#isFollowed || this.#socket) return;
+		this.#later(async () => {
+			if (peer.sessionId === this.#conversation && (peer.sessionFile ?? undefined) === this.#watched)
+				return this.#sendPeerStatus();
+			this.#leaf = null;
+			this.#watch();
+			const status = this.#peerStatus();
+			if (!(await this.#sendAll(status)))
+				this.#emit({ type: "snapshot", snapshot: { entries: [], reset: true, hasMore: false, status } });
+			this.#conversation = status.sessionId;
+			this.#status = JSON.stringify(status);
+		});
+	}
+
+	/** Watches the transcript the room names now, for a session without a socket: what it gains goes to the phone. */
+	#watch(): void {
+		const transcript = this.#current();
+		this.#watched = transcript?.file;
+		if (!this.#isClosed) transcript?.watch(() => this.#later(() => this.#sendAdded()));
 	}
 
 	close(): void {
@@ -267,7 +291,7 @@ export class OpenSession {
 			});
 		}
 		this.#isFollowed = true;
-		if (!live && !this.#isClosed) this.#current()?.watch(() => this.#later(() => this.#sendAdded()));
+		if (!live) this.#watch();
 	}
 
 	/** Asks the session for what it does now; it goes on telling. */
@@ -290,19 +314,20 @@ export class OpenSession {
 		const transcript = this.#current();
 		if (!transcript) return;
 		const added = await transcript.since(this.#leaf);
-		if (!added) return this.#sendAll(this.#peerStatus());
+		if (!added) return void (await this.#sendAll(this.#peerStatus()));
 		this.#leaf = transcript.leaf;
 		for (const entry of added) this.#emit({ type: "entry", entry });
 	}
 
 	/** All of the conversation again: from the transcript once it tells it, else as the session itself has it. */
-	async #sendAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<void> {
+	/** Sends the conversation whole; false when neither the transcript nor the session itself could tell it. */
+	async #sendAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<boolean> {
 		const page = (await this.#read(status.sessionId, transcript => transcript.page()))?.found;
 		if (!page) {
-			if (!live) return;
+			if (!live) return false;
 			this.#conversation = live.status.sessionId;
 			this.#emit({ type: "snapshot", snapshot: live });
-			return;
+			return true;
 		}
 		this.#conversation = status.sessionId;
 		this.#leaf = page.leaf;
@@ -318,6 +343,7 @@ export class OpenSession {
 				reply: live && runningReply(live),
 			},
 		});
+		return true;
 	}
 
 	async #onFrame(frame: Json): Promise<void> {
@@ -342,7 +368,7 @@ export class OpenSession {
 				const last = snapshot.entries.at(-1);
 				const id = isRecord(last) ? String(last.id) : undefined;
 				if (id && (await this.#waitFor(async () => (await this.#current()?.goTo(id)) || undefined)))
-					return this.#sendAll(snapshot.status, snapshot);
+					return void (await this.#sendAll(snapshot.status, snapshot));
 				// As the session has it: its own entries.
 				this.#conversation = snapshot.status.sessionId;
 				break;
