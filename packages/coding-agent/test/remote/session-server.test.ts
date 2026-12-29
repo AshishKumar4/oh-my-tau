@@ -12,6 +12,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { MeshPeer } from "@oh-my-pi/pi-coding-agent/irc/mesh-protocol";
+import { OpenSession } from "@oh-my-pi/pi-coding-agent/remote/open-session";
 import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { SessionServer } from "@oh-my-pi/pi-coding-agent/remote/session-server";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -240,5 +242,52 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		await mode.handleNewCommand();
 		expect(await back.next(isFrame("snapshot"))).toMatchObject({ snapshot: { reset: true, entries: [] } });
 		back.close();
+	}, 20_000);
+
+	it("is opened from the hub before its socket is up, and goes live once it is", async () => {
+		// A session joins the room before it listens: opened in between, it is read from what the room says.
+		mode.sessionServer?.stop();
+		while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
+		const frames: Frame[] = [];
+		let heard = Promise.withResolvers<void>();
+		const peer = (): MeshPeer => ({
+			pid: process.pid,
+			project: home.path(),
+			sessionFile: null,
+			sessionId: session.sessionManager.getSessionId(),
+			status: "running",
+			agents: [],
+		});
+		const open = new OpenSession(
+			process.pid,
+			peer,
+			json => {
+				frames.push(JSON.parse(json));
+				heard.resolve();
+				heard = Promise.withResolvers<void>();
+				return true;
+			},
+			() => {},
+		);
+		const next = async (matches: (frame: Frame) => boolean): Promise<Frame> => {
+			for (;;) {
+				const found = frames.find(matches);
+				if (found) return found;
+				await heard.promise;
+			}
+		};
+		open.receive({ type: "follow", id: "follow" });
+		expect(await next(frame => frame.id === "follow")).toMatchObject({ data: { status: { working: true } } });
+
+		const server = new SessionServer(mode);
+		mode.sessionServer = server;
+		await server.start();
+		open.socketUp();
+		const live = await next(frame => frame.type === "snapshot");
+		expect(live).toMatchObject({ snapshot: { status: { working: false } } });
+		open.receive({ type: "prompt", id: "prompt", message: "From the hub" });
+		expect(await next(frame => frame.id === "prompt")).toMatchObject({ success: true });
+		open.close();
+		server.stop();
 	}, 20_000);
 });

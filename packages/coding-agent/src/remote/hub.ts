@@ -1,7 +1,10 @@
 /**
- * What a phone reaches after the gateway let it in, all on one connection: every live session of this user with the
- * question it waits on, the sessions it opens, and the usage, settings and work of this PC.
+ * What a client reaches, all on one connection: every live session of this user with the question it waits on, the
+ * sessions it opens, and the usage, settings and work of this PC. A phone comes through the gateway; a client on this
+ * computer, or through SSH, through `omp remote stdio`. `docs/remote-protocol.md` is the reference.
  *
+ *   hub    {t:"ready", name, v, features, home}      first, after the gateway's handshake; a client uses only the
+ *                                                    features named there
  *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs,
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
@@ -19,12 +22,15 @@
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
 import { createConnection, type Socket } from "node:net";
+import * as os from "node:os";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as path from "node:path";
 import { getLogsDir, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
+import { tmuxWorkspace } from "../home/tmux";
+import { CHANGED } from "../home/tmux-server";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -52,9 +58,24 @@ import {
 	useOnly,
 } from "./pc";
 import { AgyAccounts } from "./agy";
+import { pcName } from "./identity";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
+import { Terminals } from "./terminals";
 import { Transcript } from "./transcript";
+import { PaneView, type ViewName } from "./view";
+
+/** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
+const FEATURES: readonly string[] = ["terminals"];
+
+function isViewName(value: unknown): value is ViewName {
+	return typeof value === "string" || typeof value === "number";
+}
+
+/** The first frame on every transport; `home` lets a client show paths as `~/…`, which stay absolute on the wire. */
+export function readyFrame(): { t: "ready"; name: string; v: 1; features: readonly string[]; home: string } {
+	return { t: "ready", name: pcName(), v: 1, features: FEATURES, home: os.homedir() };
+}
 
 const CHANGE_DELAY_MS = 150;
 const PEER_CHECK_MS = 1_000;
@@ -115,11 +136,12 @@ type Send = (text: string) => boolean;
 /** Sessions one phone may have open at a time. */
 const MAX_OPEN = 8;
 
-/** One connected phone. */
+/** One connected client. */
 export class HubClient {
 	readonly #hub: Hub;
 	readonly #send: Send;
 	readonly #open = new Map<number, OpenSession>();
+	readonly #views = new Map<ViewName, PaneView>();
 
 	constructor(hub: Hub, send: Send) {
 		this.#hub = hub;
@@ -140,6 +162,10 @@ export class HubClient {
 		if (!isRecord(request)) return;
 		const pid = Number(request.pid);
 		if (typeof request.s === "number") this.#open.get(request.s)?.receive(request.f);
+		else if (request.op === "view") this.#openView(request);
+		else if (request.op === "lines") this.#readLines(request);
+		else if (request.op === "terminal" && request.do === "command") void this.#command(request);
+		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid);
 		else if (request.op === "close") this.#closeSession(pid);
 		else void this.#hub.answer(request, this);
@@ -150,13 +176,62 @@ export class HubClient {
 		for (const session of this.#open.values()) session.resume();
 	}
 
-	close(): void {
+	/** The client is gone; settles once the panes it looked at gave back what they changed. */
+	async close(): Promise<void> {
 		this.#hub.disconnect(this);
 		for (const session of [...this.#open.values()]) session.close();
+		const views = [...this.#views.values()];
+		for (const view of views) view.close();
+		await Promise.all(views.map(view => view.closed));
 	}
 
 	peersChanged(): void {
 		for (const session of [...this.#open.values()]) session.peerChanged();
+	}
+
+	/** The session `pid` serves its socket now. */
+	socketUp(pid: number): void {
+		this.#open.get(pid)?.socketUp();
+	}
+
+	/** A view of a pane, by the client's name for it; one of the same name that is open closes first. */
+	#openView(request: Record<string, unknown>): void {
+		const { v } = request;
+		if (!isViewName(v)) return;
+		this.#views.get(v)?.close();
+		const view = PaneView.open(
+			v,
+			request,
+			frame => this.send(frame),
+			() => {
+				if (this.#views.get(v) === view) this.#views.delete(v);
+			},
+		);
+		if (typeof view === "string") return this.send({ v, n: 1, end: view });
+		this.#views.set(v, view);
+	}
+
+	/** A command bound to a key, on a pane this client has open: it runs through the view of that pane. */
+	async #command(request: Record<string, unknown>): Promise<void> {
+		const { id, pane, command } = request;
+		const view = [...this.#views.values()].find(view => view.pane === pane);
+		try {
+			if (typeof command !== "string" || !command) throw new Error("Name the command");
+			if (!view) throw new Error("Open the pane first");
+			if (!(await view.run(command))) throw new Error(CHANGED);
+			this.send({ t: "result", id, data: {} });
+		} catch (error) {
+			this.send({ t: "result", id, error: toError(error).message });
+		}
+	}
+
+	#readLines(request: Record<string, unknown>): void {
+		const { id, v, from, to } = request;
+		const view = isViewName(v) ? this.#views.get(v) : undefined;
+		if (!view) return this.send({ t: "result", id, error: "This view is closed" });
+		if (!Number.isInteger(from) || !Number.isInteger(to))
+			return this.send({ t: "result", id, error: "Name the lines" });
+		this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
 	}
 
 	/** The phone wants no more of it. It hears nothing back: `closed` is for a session that ended by itself. */
@@ -200,6 +275,7 @@ class SessionWatch {
 	readonly #pid: number;
 	readonly #changed: (delay?: number) => void;
 	readonly #closed: (wasReady: boolean) => void;
+	readonly #up: () => void;
 	#socket: Socket;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
@@ -221,10 +297,11 @@ class SessionWatch {
 	#transcript: Transcript | undefined;
 	#leaf: string | null = null;
 
-	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void) {
+	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void, up: () => void) {
 		this.#pid = pid;
 		this.#changed = changed;
 		this.#closed = closed;
+		this.#up = up;
 		this.#socket = this.#connect();
 	}
 
@@ -445,6 +522,7 @@ class SessionWatch {
 				this.#ready = true;
 				this.#closeTranscript();
 				this.#show(frame.data as unknown as RpcFollowSnapshot);
+				this.#up();
 				break;
 			case "snapshot":
 				this.#show((frame as { snapshot: RpcFollowSnapshot }).snapshot);
@@ -498,6 +576,8 @@ function isRunning(pid: number): boolean {
 export class Hub {
 	readonly #lifetime = new AbortController();
 	readonly #agy = new AgyAccounts();
+	/** The tmux windows of this computer, for the clients that follow them. */
+	readonly #windows = new Terminals(tmuxWorkspace());
 	readonly #clients = new Set<HubClient>();
 	readonly #watches = new Map<number, SessionWatch>();
 	#terminals = new Map<number, ProcessTerminal>();
@@ -596,6 +676,7 @@ export class Hub {
 
 	disconnect(client: HubClient): void {
 		this.#clients.delete(client);
+		this.#windows.leave(client);
 	}
 
 	async #join(): Promise<void> {
@@ -670,6 +751,9 @@ export class Hub {
 				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
 				setTimeout(() => watch.retry(), SOCKET_RETRY_MS).unref();
 			},
+			() => {
+				for (const client of this.#clients) client.socketUp(pid);
+			},
 		);
 		this.#watches.set(pid, watch);
 	}
@@ -713,14 +797,18 @@ export class Hub {
 	async answer(request: Record<string, unknown>, client: HubClient): Promise<void> {
 		const { id } = request;
 		try {
-			client.send({ t: "result", id, data: await this.#run(request) });
+			client.send({ t: "result", id, data: await this.#run(request, client) });
 		} catch (error) {
 			client.send({ t: "result", id, error: toError(error).message });
 		}
 	}
 
-	async #run(request: Record<string, unknown>): Promise<unknown> {
+	async #run(request: Record<string, unknown>, client: HubClient): Promise<unknown> {
 		switch (request.op) {
+			case "terminals":
+				return this.#windows.follow(client);
+			case "terminal":
+				return this.#windows.act(request);
 			case "usage":
 				return usageSummary(this.#agy);
 			case "stats":

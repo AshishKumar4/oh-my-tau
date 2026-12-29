@@ -14,7 +14,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Server, ServerWebSocket } from "bun";
-import type { Hub, HubClient } from "./hub";
+import { type Hub, type HubClient, readyFrame } from "./hub";
 import {
 	type DeviceStore,
 	isDeviceKey,
@@ -111,7 +111,7 @@ export class Gateway {
 				close: phone => {
 					this.#phones.delete(phone);
 					clearTimeout(phone.data.timer);
-					phone.data.hub?.close();
+					void phone.data.hub?.close();
 				},
 			},
 		});
@@ -191,7 +191,7 @@ export class Gateway {
 		const own = [...this.#phones].filter(other => other.data.device?.id === device.id);
 		for (const older of own.slice(0, own.indexOf(phone))) older.terminate();
 		if (own.at(-1) !== phone) return phone.close();
-		send(phone, { t: "ready", name: pcName() });
+		send(phone, readyFrame());
 		phone.data.hub = this.#hub.connect(text => phone.send(text, true) !== -1);
 		for (const text of phone.data.early ?? []) phone.data.hub.receive(text);
 		phone.data.early = undefined;

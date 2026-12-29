@@ -1,0 +1,7 @@
+{"from":"hub","frame":{"t":"ready","name":"workstation","v":1,"features":["terminals"],"home":"/home/me"}}
+{"from":"hub","frame":{"t":"sessions","sessions":[]}}
+{"from":"client","frame":{"id":"c15908a4-999f-4948-ab3f-e0e6b4987dbc","op":"recent"}}
+{"from":"hub","frame":{"t":"result","id":"c15908a4-999f-4948-ab3f-e0e6b4987dbc","data":{"projects":[],"sessions":[]}}}
+{"from":"client","frame":{"id":"04af3d32-609a-4bdf-aafc-3799c35453fb","op":"nonsense"}}
+{"from":"hub","frame":{"t":"result","id":"04af3d32-609a-4bdf-aafc-3799c35453fb","error":"Unknown request: nonsense"}}
+{"from":"hub","frame":{"t":"sessions","theme":{"dark":"titanium","light":"light"}}}

@@ -14,7 +14,7 @@ import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
 import {
-	CHANGED,
+	ChangedError,
 	commandLine,
 	FIELD,
 	ownServer,
@@ -45,8 +45,11 @@ const ROW = "\x1e\n";
  * as one, and says `done` when it did.
  */
 async function onlyIfSame(target: Target, act: string, panes?: readonly string[]): Promise<void> {
-	const same = sameFormat(target);
-	const condition = panes ? `#{&&:${same},#{==:#{P:#{pane_id} },${panes.map(pane => `${pane} `).join("")}}}` : same;
+	// As many panes, each of them there; tmux lists panes in an order of its own, not in that of the window.
+	const named = new Set(panes);
+	const each = [...named].map(pane => `#{m:* ${pane} *, #{P:#{pane_id} }}`);
+	const count = panes ? [`#{==:#{window_panes},${named.size}}`] : [];
+	const condition = [sameFormat(target), ...count, ...each].reduce((all, one) => `#{&&:${all},${one}}`);
 	const said = await tmux(target.server, [
 		"if-shell",
 		"-F",
@@ -55,7 +58,7 @@ async function onlyIfSame(target: Target, act: string, panes?: readonly string[]
 		condition,
 		`${act} ; display-message -p done`,
 	]);
-	if (said.trim() !== "done") throw new Error(CHANGED);
+	if (said.trim() !== "done") throw new ChangedError();
 }
 
 /** The name a person gave a window. One that tmux names after whatever runs in it has none. */
@@ -71,6 +74,7 @@ interface Pane {
 	index: string;
 	automaticRename: string;
 	name: string;
+	layout: string;
 	activity: string;
 	active: string;
 	command: string;
@@ -90,6 +94,7 @@ const PANE_FORMAT = [
 	"#{window_index}",
 	"#{automatic-rename}",
 	"#{window_name}",
+	"#{window_layout}",
 	"#{window_activity}",
 	"#{pane_active}",
 	"#{pane_current_command}",
@@ -109,6 +114,7 @@ function paneOf(row: string): Pane {
 		index,
 		automaticRename,
 		name,
+		layout,
 		activity,
 		active,
 		command,
@@ -126,6 +132,7 @@ function paneOf(row: string): Pane {
 		index,
 		automaticRename,
 		name,
+		layout,
 		activity,
 		active,
 		command,
@@ -159,6 +166,7 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 				pid: Number(pane.process),
 				active: pane === active,
 			})),
+			layout: lead.layout,
 			activeAt: Number(lead.activity) * 1000,
 		};
 	});
@@ -263,7 +271,7 @@ class TmuxWorkspace implements Workspace {
 			sameFormat(target),
 			capture,
 		]);
-		if (!captured) throw new Error(CHANGED);
+		if (!captured) throw new ChangedError();
 		return rowsOf(captured);
 	}
 
