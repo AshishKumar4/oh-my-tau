@@ -1,8 +1,9 @@
 /**
  * A terminal that takes about `rate` bytes a second, as over a slow SSH connection, with Home in it: Home opens the
  * window `id`, whose shell runs `yes`, and the user presses ctrl+c; then a burst far faster than the terminal, which
- * ends with mouse off and bracketed paste on. Prints, as one line of JSON, how soon `yes` ended, Home's memory
- * meanwhile, and the screen and modes the terminal ended with.
+ * ends with mouse off and bracketed paste on; then the shell ends in the middle of one more. Prints, as one line of
+ * JSON, how soon `yes` ended, Home's memory meanwhile, the screen and modes after the first burst, and the modes the
+ * terminal is left with.
  *
  *   slow-terminal.ts <id> <events> <rate>
  */
@@ -60,27 +61,28 @@ const rows = Array.from(
 	{ length: ROWS },
 	(_, row) => screen.buffer.active.getLine(row)?.translateToString(true).trimEnd() ?? "",
 );
-const text = bytes.toString("latin1");
-const modes = Object.fromEntries(
-	["1000", "1006", "2004"].map(mode => [
-		mode,
-		text.lastIndexOf(`\x1b[?${mode}h`) > text.lastIndexOf(`\x1b[?${mode}l`),
-	]),
-);
-console.log(
-	JSON.stringify({
-		answered,
-		megabytes,
-		shown: rows.slice(1),
-		pane: tmux("capture-pane", "-p", "-t", pane)
-			.split("\n")
-			.map(row => row.trimEnd()),
-		modes,
-		// Each time Home dropped what the terminal could not take, it ended a cut sequence with CAN.
-		drops: text.split("\x18").length - 1,
-	}),
-);
-terminal.write("\x1c");
+const modes = (...names: string[]) => {
+	const text = Buffer.concat(received).toString("latin1");
+	return Object.fromEntries(
+		names.map(mode => [mode, text.lastIndexOf(`\x1b[?${mode}h`) > text.lastIndexOf(`\x1b[?${mode}l`)]),
+	);
+};
+const seen = {
+	answered,
+	megabytes,
+	shown: rows.slice(1),
+	pane: tmux("capture-pane", "-p", "-t", pane)
+		.split("\n")
+		.map(row => row.trimEnd()),
+	modes: modes("1000", "1006", "2004"),
+};
+
+fast = false;
+tmux("set-option", "-g", "mouse", "on");
+tmux("send-keys", "-t", pane, "yes | head -c 20000000; exit", "Enter");
 await home.exited;
+fast = true;
+await Bun.sleep(1_000);
+console.log(JSON.stringify({ ...seen, left: modes("1000", "1006", "1049", "2004") }));
 terminal.close();
 process.exit(0);

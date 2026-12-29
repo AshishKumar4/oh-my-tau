@@ -969,6 +969,7 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			await lab.tmux(["new-session", "-d", "-s", "work", "-x", "160", "-y", "44", "--", "sh", "-i"]);
 			await lab.tmux(["set-option", "-g", "mouse", "on"]);
 			const [window] = await lab.windows();
+			await lab.tmux(["new-window", "-d", "-t", "work:", "--", "cat"]);
 			const events = lab.events();
 			const slow = Bun.spawn(
 				[
@@ -989,7 +990,7 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			expect(Math.max(...seen.megabytes) - Math.min(...seen.megabytes)).toBeLessThan(20);
 			expect(seen.shown.slice(0, 44)).toEqual(seen.pane.slice(0, 44));
 			expect(seen.modes).toEqual({ "1000": false, "1006": false, "2004": true });
-			expect(seen.drops).toBeGreaterThan(0);
+			expect(seen.left).toEqual({ "1000": false, "1006": false, "1049": false, "2004": false });
 			expect(events.read()).toBe("closed\n");
 		},
 		TEST_MS,

@@ -124,6 +124,19 @@ export class Input {
 /** Ends an escape sequence a terminal is in the middle of. */
 const CANCEL = "\x18";
 /**
+ * Everything a client of tmux switches on, off again. tmux does this as well when a client ends, but it gives up after
+ * half a millisecond when the terminal takes nothing more, as in the middle of a burst.
+ */
+const RESTORE = [
+	CANCEL,
+	// The main screen, its colors and characters; its whole height scrolls, and the cursor stays where it is.
+	"\x1b[?2026l\x1b[?1049l\x1b[?69l\x1b(B\x0f\x1b[0m\x1b7\x1b[r\x1b8",
+	// Plain cursor keys and keypad, and the cursor.
+	"\x1b[?1l\x1b>\x1b[>4m\x1b[0 q\x1b[?25h",
+	// Reports of mouse, focus and theme, and marks around a paste.
+	"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l\x1b[?7727l\x1b[?2031l\x1b[?2004l",
+].join("");
+/**
  * How much goes to the terminal in one write. A write waits until the terminal takes it, as in Node on POSIX, and
  * Home reads no input meanwhile: on a terminal that takes 30 KB a second, a slice waits about 30 ms.
  */
@@ -251,6 +264,7 @@ export class PtyClient {
 			await child.exited;
 			this.#running = false;
 			await this.#drained();
+			if (this.#drawn) process.stdout.write(RESTORE);
 		} finally {
 			this.#stopReading();
 			process.stdout.off("resize", this.#onResize);
