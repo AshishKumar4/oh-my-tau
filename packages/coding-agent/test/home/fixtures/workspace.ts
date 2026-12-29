@@ -2,7 +2,8 @@
  * Runs one call of the tmux workspace as Home would, in a process whose environment the test chose.
  *
  *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> | terminals <pid>…
- *     prints `{"value": result}` as one line of JSON, or `{"error": message}`
+ *     | session <cwd> [session id]
+ *     prints `{"value": result}` as one line of JSON, or `{"error": message}`; `session` is the phone's start
  *   workspace.ts open <id> <events> [title]
  *     appends `closed` or `error <message>` to the file <events>; SIGUSR2 changes the title to `again`
  */
@@ -48,6 +49,10 @@ async function call(): Promise<unknown> {
 			return workspace.close(args[0]!);
 		case "terminals":
 			return Object.fromEntries(await processTerminals(args.map(Number)));
+		case "session": {
+			const { startSession } = await import("../../../src/remote/pc");
+			return startSession(args[0]!, args[1]);
+		}
 	}
 	throw new Error(`unknown call ${op}`);
 }
