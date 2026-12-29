@@ -38,6 +38,8 @@ omp
 
 Or type `omoi` for [Home](docs/home.md): every session and terminal of your PC on one screen, also over SSH.
 
+<img alt="Omoi Home: a list of sessions by what they need, beside the question and the screen of the selected one" src="assets/omoi-home.png">
+
 Inside OMP, use `/login` to connect a provider and `/model` to choose a model. Or choose the model when you start:
 
 ```sh

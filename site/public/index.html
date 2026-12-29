@@ -36,6 +36,9 @@ button { flex:none; min-width:76px; min-height:44px; padding:0 18px; border:0; b
 a { color:inherit; text-decoration-color:var(--dot); text-underline-offset:4px; text-decoration-thickness:2px }
 :focus-visible { outline:3px solid var(--dot); outline-offset:3px }
 .small { color:var(--soft); font-size:15px }
+figure { margin-top:clamp(48px,9vh,84px) }
+figure img { display:block; width:100%; height:auto; border:1px solid var(--line); border-radius:14px; background:#14161a }
+figcaption { color:var(--soft); margin-top:18px; max-width:62ch }
 dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:36px 52px; margin-top:clamp(56px,10vh,96px); padding-top:40px; border-top:1px solid var(--line) }
 dt { font-weight:640; margin-bottom:4px } dd { color:var(--soft) }
 footer { display:flex; flex-wrap:wrap; gap:6px 28px; padding:26px 0 40px; border-top:1px solid var(--line); color:var(--soft); font-size:15px }
@@ -50,7 +53,8 @@ footer a { display:inline-flex; min-height:32px; align-items:center }
 <h1>A coding agent for your terminal</h1>
 <p class="lead">Omoi is my fork of <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. It gives each model the tools it already knows, and lets agents share what you have told one of them. Omoi (思い) is Japanese for a thought or a feeling.</p>
 <div class="run"><code id="cmd">curl -fsSL https://omoi.sh/install | bash</code><button type="button" id="copy">Copy</button></div>
-<p class="small">For Linux, macOS and WSL. It builds from source, which takes a few minutes, and then you start it with <code>omoi</code>.</p>
+<p class="small">For Linux, macOS and WSL. It builds from source, which takes a few minutes, and then you start it with <code>omoi</code>, or <code>omp</code> for one session in the current folder.</p>
+<figure><picture><source media="(max-width: 560px)" srcset="/home-narrow.png" width="1146" height="1256"><img src="/home.png" width="2376" height="1336" alt="Omoi Home: a list of sessions by what they need, beside the question and the screen of the selected one"></picture><figcaption>Type <code>omoi</code> and every session of your computer is on one screen, the ones that need you first. Open one, press <code>Ctrl+\</code>, and you are back. They keep running when you close the terminal, so <code>ssh yourpc -t omoi</code> brings you back from anywhere.</figcaption></figure>
 <dl>
 <div><dt>Familiar tools</dt><dd>With their profiles, Claude, Codex and Gemini models see the tool names and instructions of their own clients. Omoi runs the tools.</dd></div>
 <div><dt>Shared context</dt><dd>A subagent can begin as a fork of your conversation, so you do not have to explain things twice.</dd></div>
