@@ -187,6 +187,11 @@ export class HubClient {
 		for (const session of [...this.#open.values()]) session.peerChanged();
 	}
 
+	/** The session `pid` serves its socket now. */
+	socketUp(pid: number): void {
+		this.#open.get(pid)?.socketUp();
+	}
+
 	/** A view of a pane, by the client's name for it; one of the same name that is open closes first. */
 	#openView(request: Record<string, unknown>): void {
 		const { v } = request;
@@ -208,7 +213,8 @@ export class HubClient {
 		const { id, v, from, to } = request;
 		const view = isViewName(v) ? this.#views.get(v) : undefined;
 		if (!view) return this.send({ t: "result", id, error: "This view is closed" });
-		if (!Number.isInteger(from) || !Number.isInteger(to)) return this.send({ t: "result", id, error: "Name the lines" });
+		if (!Number.isInteger(from) || !Number.isInteger(to))
+			return this.send({ t: "result", id, error: "Name the lines" });
 		this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
 	}
 
@@ -253,6 +259,7 @@ class SessionWatch {
 	readonly #pid: number;
 	readonly #changed: (delay?: number) => void;
 	readonly #closed: (wasReady: boolean) => void;
+	readonly #up: () => void;
 	#socket: Socket;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
@@ -274,10 +281,11 @@ class SessionWatch {
 	#transcript: Transcript | undefined;
 	#leaf: string | null = null;
 
-	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void) {
+	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void, up: () => void) {
 		this.#pid = pid;
 		this.#changed = changed;
 		this.#closed = closed;
+		this.#up = up;
 		this.#socket = this.#connect();
 	}
 
@@ -498,6 +506,7 @@ class SessionWatch {
 				this.#ready = true;
 				this.#closeTranscript();
 				this.#show(frame.data as unknown as RpcFollowSnapshot);
+				this.#up();
 				break;
 			case "snapshot":
 				this.#show((frame as { snapshot: RpcFollowSnapshot }).snapshot);
@@ -725,6 +734,9 @@ export class Hub {
 				if (wasReady) waitsSince = Date.now();
 				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
 				setTimeout(() => watch.retry(), SOCKET_RETRY_MS).unref();
+			},
+			() => {
+				for (const client of this.#clients) client.socketUp(pid);
 			},
 		);
 		this.#watches.set(pid, watch);

@@ -37,13 +37,14 @@ function recentAgents(agents: MeshPeer["agents"]): MeshPeer["agents"] {
 }
 
 export class OpenSession {
+	readonly #pid: number;
 	readonly #peer: () => MeshPeer | undefined;
 	/** Sends a frame of the session; false while more than the network takes is waiting. */
 	readonly #send: (json: string) => boolean;
 	readonly #closed: () => void;
 	#socket: Socket | undefined;
 	/** Settles once it is known whether the session serves its socket. */
-	readonly #connected: Promise<void>;
+	#connected: Promise<void>;
 	#transcript: Transcript | undefined;
 	/** The last line of the transcript that the phone has. */
 	#leaf: string | null = null;
@@ -57,12 +58,17 @@ export class OpenSession {
 	#isClosed = false;
 
 	constructor(pid: number, peer: () => MeshPeer | undefined, send: (json: string) => boolean, closed: () => void) {
+		this.#pid = pid;
 		this.#peer = peer;
 		this.#send = send;
 		this.#closed = closed;
+		this.#connected = this.#connect();
+	}
+
+	/** Connects to the session's socket; settles once it is known whether the session serves it now. */
+	#connect(): Promise<void> {
 		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#connected = promise;
-		const socket = createConnection(sessionEndpoint(pid));
+		const socket = createConnection(sessionEndpoint(this.#pid));
 		socket.on("connect", () => {
 			this.#socket = socket;
 			resolve();
@@ -79,7 +85,29 @@ export class OpenSession {
 		socket.on("error", () => {});
 		socket.on("close", () => {
 			resolve();
-			if (this.#socket) this.close();
+			if (this.#socket === socket) this.close();
+		});
+		return promise;
+	}
+
+	/**
+	 * The session serves its socket now. A session joins the room before its socket is up: one opened in between was
+	 * read from its transcript, and from now on it is live, as if it had been opened now.
+	 */
+	socketUp(): void {
+		if (this.#isClosed) return;
+		this.#later(async () => {
+			if (this.#socket || this.#isClosed) return;
+			this.#connected = this.#connect();
+			await this.#connected;
+			if (!this.#socket || !this.#isFollowed) return;
+			// What the transcript told comes from the session from now on.
+			this.#transcript?.close();
+			const live = await this.#followSocket();
+			if (!live) return;
+			// Nothing written yet: the session's own entries.
+			if (this.#current()) await this.#sendAll(live.status, live);
+			else this.#emit({ type: "snapshot", snapshot: live });
 		});
 	}
 
