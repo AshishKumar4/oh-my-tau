@@ -22,7 +22,7 @@
 			},
 			{
 				"name": "prompt",
-				"doc": "Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.",
+				"doc": "Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.",
 				"params": "PromptParams",
 				"result": "PromptAck",
 				"nullable": false,
@@ -7491,6 +7491,9 @@
 				},
 				"streamingBehavior": {
 					"$ref": "#/$defs/StreamingBehavior"
+				},
+				"sessionId": {
+					"type": "string"
 				}
 			},
 			"required": [

@@ -5912,6 +5912,8 @@ pub struct PromptParams {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7033,7 +7035,7 @@ impl Command for NegotiateProtocolCommand {
 	}
 }
 
-/// Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.
+/// Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.
 ///
 /// The returned value is only the acknowledgement: the work completes with a
 /// `prompt_result` notification carrying this command's id.
@@ -7045,6 +7047,8 @@ pub struct PromptCommand {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 impl Command for PromptCommand {

@@ -40,8 +40,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "prompt",
-		doc: "Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.",
-		params: { message: "string", "images?": IMAGES, "streamingBehavior?": "StreamingBehavior" },
+		doc: "Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.",
+		params: {
+			message: "string",
+			"images?": IMAGES,
+			"streamingBehavior?": "StreamingBehavior",
+			"sessionId?": "string",
+		},
 		result: "PromptAck",
 		completion: "prompt_result",
 	},

@@ -120,6 +120,7 @@ import { encodedBytes } from "./rpc-frame";
 import {
 	findRpcModel,
 	isRpcSessionCommand,
+	assertPromptSession,
 	rpcError,
 	rpcSuccess,
 	type RpcModelLookupSession,
@@ -1947,6 +1948,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
+			assertPromptSession(command, sessionId);
 			const isCurrent = async () =>
 				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
 			if (!(await isCurrent())) return "cancelled";

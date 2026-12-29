@@ -9270,9 +9270,10 @@ type PromptCommand struct {
 	// Images attached to the message.
 	Images            []ImageContent     `json:"images,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
+	SessionID         *string            `json:"sessionId,omitempty"`
 }
 
-// Prompt sends "prompt": Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.
+// Prompt sends "prompt": Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.
 // Its work completes later with a prompt_result frame carrying the request id (see WithRequestID).
 func (c Commands) Prompt(ctx context.Context, p PromptCommand) (PromptAck, error) {
 	var out PromptAck

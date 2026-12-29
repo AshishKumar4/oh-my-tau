@@ -8493,7 +8493,7 @@ extension Wire {
 			}
 		}
 
-		/// Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.
+		/// Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.
 		public struct Prompt: WireCommand {
 			public typealias Response = Wire.PromptAck
 			public static let name = "prompt"
@@ -8501,11 +8501,13 @@ extension Wire {
 			/// Images attached to the message.
 			public var images: [Wire.ImageContent]?
 			public var streamingBehavior: Wire.StreamingBehavior?
+			public var sessionId: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil) {
 				self.message = message
 				self.images = images
 				self.streamingBehavior = streamingBehavior
+				self.sessionId = sessionId
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8514,6 +8516,7 @@ extension Wire {
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(streamingBehavior, forKey: "streamingBehavior")
+				try object.encodeIfPresent(sessionId, forKey: "sessionId")
 			}
 		}
 

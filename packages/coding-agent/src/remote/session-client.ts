@@ -20,7 +20,13 @@ import {
 	RpcUserInputGate,
 } from "../modes/rpc/rpc-mode";
 import { RpcOutputWriter, streamDeltaOf } from "../modes/rpc/rpc-output";
-import { isRpcSessionCommand, rpcError, RpcSessionCommands, rpcSuccess } from "../modes/rpc/rpc-session-commands";
+import {
+	assertPromptSession,
+	isRpcSessionCommand,
+	rpcError,
+	RpcSessionCommands,
+	rpcSuccess,
+} from "../modes/rpc/rpc-session-commands";
 import { RpcSessionEventForwarder } from "../modes/rpc/rpc-session-events";
 import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type { RpcCommand, RpcFormFormat, RpcResponse } from "../modes/rpc/rpc-types";
@@ -271,6 +277,7 @@ export class SessionClient {
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
 			const { id, type, message, images } = command;
+			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
 			agentMesh()?.noteUserInput();
 			const parsed = parseSlashCommand(message);

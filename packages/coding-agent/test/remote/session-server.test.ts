@@ -171,6 +171,13 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		});
 		expect(JSON.stringify(await client.call({ type: "get_messages" }))).toContain("First answer");
 
+		// A message that names its conversation is not for another one.
+		expect(await client.call({ type: "prompt", message: "Meant elsewhere", sessionId: "another" })).toMatchObject({
+			success: false,
+			error: "Another conversation is open there now",
+		});
+		expect(JSON.stringify(await client.call({ type: "get_messages" }))).not.toContain("Meant elsewhere");
+
 		// What needs the screen says so instead of opening a picker nobody at the phone can see.
 		expect(await client.call({ type: "prompt", message: "/settings" })).toMatchObject({ success: false });
 

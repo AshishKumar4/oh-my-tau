@@ -2,6 +2,7 @@
  * A session one phone has open. Its conversation comes from its transcript; what it does this second, and every
  * command, goes over its own socket. A session of a build without that socket can still be read.
  */
+import { assertPromptSession } from "../modes/rpc/rpc-session-commands";
 import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -82,14 +83,14 @@ export class OpenSession {
 		});
 	}
 
-	/** A frame of the phone, meant for `conversation` if it names one. */
-	receive(frame: unknown, conversation?: unknown): void {
+	/** A frame of the phone. */
+	receive(frame: unknown): void {
 		if (!isRecord(frame)) return;
 		this.#later(async () => {
 			await this.#connected;
 			try {
-				if (conversation && conversation !== this.#peer()?.sessionId)
-					throw new Error("Its terminal shows another conversation now");
+				// A session of an older version does not look at it itself.
+				assertPromptSession(frame, this.#peer()?.sessionId);
 				if (await this.#answer(frame)) return;
 				if (this.#socket) this.#socket.write(`${JSON.stringify(frame)}\n`);
 				else this.#respond(frame, undefined, READ_ONLY);

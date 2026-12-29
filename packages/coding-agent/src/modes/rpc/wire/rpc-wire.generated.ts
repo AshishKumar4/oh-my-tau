@@ -1952,6 +1952,7 @@ export interface PromptParams {
 	/** Images attached to the message. */
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
+	sessionId?: string;
 }
 
 export interface SteerParams {
