@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Omoi, a coding agent for your terminal</title>
+<meta name="description" content="A coding agent for your terminal, with familiar tools and shared context. A fork of Oh My Pi.">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0e0b11" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#fbf8f5" media="(prefers-color-scheme: light)">
+<meta property="og:title" content="Omoi">
+<meta property="og:description" content="A coding agent for your terminal, with familiar tools and shared context.">
+<meta property="og:image" content="https://omoi.sh/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+:root { --bg:#0e0b11; --ink:#f4eff0; --soft:#a79fb0; --line:#2a2431; --card:#16121a; --dot:#ff6a5e; --ring:.1 }
+@media (prefers-color-scheme: light) { :root { --bg:#fbf8f5; --ink:#1b161f; --soft:#6d6575; --line:#e6dfe0; --card:#fff; --ring:.15 } }
+* { box-sizing:border-box; margin:0 }
+html { background:var(--bg); color:var(--ink); font:17px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif; -webkit-font-smoothing:antialiased }
+body { position:relative; overflow-x:clip; min-height:100svh; display:flex; flex-direction:column }
+.far { position:absolute; top:-15vmin; right:-34vmin; width:120vmin; opacity:var(--ring); pointer-events:none }
+main,footer { position:relative; width:min(100% - 48px,980px); margin-inline:auto }
+main { padding:clamp(56px,13vh,148px) 0 72px; flex:1 }
+.brand { display:flex; align-items:center; gap:clamp(20px,4vw,40px) }
+.brand .m { width:clamp(84px,16vw,148px); flex:none } .brand .w { width:clamp(170px,36vw,340px) }
+.thought { transform-origin:46px 18px; animation:think 3.6s ease-in-out infinite }
+@keyframes think { 50% { transform:translate(1.1px,-1.1px) scale(.9) } }
+@media (prefers-reduced-motion: reduce) { .thought { animation:none } }
+h1 { font-size:clamp(28px,4.6vw,46px); line-height:1.14; letter-spacing:-.022em; font-weight:640; margin:clamp(36px,6vh,60px) 0 14px; max-width:19ch; text-wrap:balance }
+.lead { color:var(--soft); max-width:56ch }
+.run { display:flex; align-items:center; gap:14px; margin:32px 0 12px; padding:6px 6px 6px 20px; width:fit-content; max-width:100%; background:var(--card); border:1px solid var(--line); border-radius:16px }
+code { font:500 15px/1.5 "JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-variant-ligatures:none }
+.run code { overflow-x:auto; white-space:nowrap; padding:9px 0; scrollbar-width:none }
+button { flex:none; min-width:76px; min-height:44px; padding:0 18px; border:0; border-radius:11px; background:var(--ink); color:var(--bg); font:600 15px system-ui,sans-serif; cursor:pointer }
+@media (max-width: 560px) { .run { flex-direction:column; align-items:stretch; gap:4px; padding:8px 8px 8px 16px; width:100% } .run code { white-space:normal } button { margin-left:-8px } }
+a { color:inherit; text-decoration-color:var(--dot); text-underline-offset:4px; text-decoration-thickness:2px }
+:focus-visible { outline:3px solid var(--dot); outline-offset:3px }
+.small { color:var(--soft); font-size:15px }
+dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:36px 52px; margin-top:clamp(56px,10vh,96px); padding-top:40px; border-top:1px solid var(--line) }
+dt { font-weight:640; margin-bottom:4px } dd { color:var(--soft) }
+footer { display:flex; flex-wrap:wrap; gap:6px 28px; padding:26px 0 40px; border-top:1px solid var(--line); color:var(--soft); font-size:15px }
+footer a { display:inline-flex; min-height:32px; align-items:center }
+</style>
+<svg class="far" viewBox="4.59 4.78 50.81 50.81" aria-hidden="true"><defs><linearGradient id="dawn" gradientUnits="userSpaceOnUse" x1="10" y1="10" x2="52" y2="56"><stop stop-color="#ffc06a"/><stop offset=".48" stop-color="#ff6a5e"/><stop offset="1" stop-color="#8f5cf7"/></linearGradient></defs><path d="M28.45 4.83C23.06 5.79 18.07 8.39 14.28 12.12C10.48 15.84 7.9 20.66 6.9 25.73C5.89 30.79 6.47 36.08 8.44 40.69C10.41 45.29 13.76 49.21 17.86 51.82C21.96 54.43 26.78 55.73 31.49 55.58C36.19 55.43 40.76 53.83 44.44 51.14C48.11 48.45 50.89 44.68 52.35 40.52C53.81 36.37 53.97 31.85 52.87 27.74A1.5 1.5 0 0 0 49.93 28.34C50.41 31.96 49.76 35.65 48.18 38.77C46.59 41.9 44.08 44.46 41.14 46.07C38.2 47.67 34.84 48.33 31.65 48.01C28.47 47.69 25.47 46.39 23.14 44.41C20.82 42.44 19.17 39.81 18.41 37.01C17.65 34.21 17.77 31.27 18.68 28.67C19.59 26.08 21.28 23.85 23.37 22.32C25.47 20.79 27.97 19.97 30.42 19.9A7.6 7.6 0 0 0 28.45 4.83Z" fill="url(#dawn)"/></svg>
+<main>
+<div class="brand">
+<svg class="m" viewBox="4.59 4.78 50.81 50.81" overflow="visible" aria-hidden="true"><g fill="url(#dawn)"><path d="M28.45 4.83C23.06 5.79 18.07 8.39 14.28 12.12C10.48 15.84 7.9 20.66 6.9 25.73C5.89 30.79 6.47 36.08 8.44 40.69C10.41 45.29 13.76 49.21 17.86 51.82C21.96 54.43 26.78 55.73 31.49 55.58C36.19 55.43 40.76 53.83 44.44 51.14C48.11 48.45 50.89 44.68 52.35 40.52C53.81 36.37 53.97 31.85 52.87 27.74A1.5 1.5 0 0 0 49.93 28.34C50.41 31.96 49.76 35.65 48.18 38.77C46.59 41.9 44.08 44.46 41.14 46.07C38.2 47.67 34.84 48.33 31.65 48.01C28.47 47.69 25.47 46.39 23.14 44.41C20.82 42.44 19.17 39.81 18.41 37.01C17.65 34.21 17.77 31.27 18.68 28.67C19.59 26.08 21.28 23.85 23.37 22.32C25.47 20.79 27.97 19.97 30.42 19.9A7.6 7.6 0 0 0 28.45 4.83Z"/><circle class="thought" cx="46" cy="18" r="5.7"/></g></svg>
+<svg class="w" viewBox="0 0 410.93 134" role="img" aria-label="Omoi"><circle cx="47" cy="84.64" r="38.41" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><path d="M122.21 123.05V77.05a30.82 30.82 0 0 1 61.64 0V123.05M183.85 77.05a30.82 30.82 0 0 1 61.64 0V123.05" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><circle cx="320.7" cy="84.64" r="38.41" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><path d="M396.34 123.05V47.14" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><circle cx="396.34" cy="17.08" r="11.84" fill="var(--dot)"/></svg>
+</div>
+<h1>A coding agent for your terminal</h1>
+<p class="lead">Omoi is my fork of <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. It gives each model the tools it already knows, and lets agents share what you have told one of them. Omoi (思い) is Japanese for a thought or a feeling.</p>
+<div class="run"><code id="cmd">curl -fsSL https://omoi.sh/install | bash</code><button type="button" id="copy">Copy</button></div>
+<p class="small">For Linux, macOS and WSL. It builds from source, which takes a few minutes, and then you start it with <code>omp</code>.</p>
+<dl>
+<div><dt>Familiar tools</dt><dd>With their profiles, Claude, Codex and Gemini models see the tool names and instructions of their own clients. Omoi runs the tools.</dd></div>
+<div><dt>Shared context</dt><dd>A subagent can begin as a fork of your conversation, so you do not have to explain things twice.</dd></div>
+<div><dt>Fusion</dt><dd>A lead agent plans and reviews, and a second one does the work and checks it. The idea comes from Devin Fusion.</dd></div>
+<div><dt>In your pocket</dt><dd>Follow your sessions and answer them from your phone, with <a href="https://github.com/AshishKumar4/omoi-ios">the iPhone app</a>. You build it yourself for now.</dd></div>
+</dl>
+</main>
+<footer><a href="https://github.com/AshishKumar4/omoi">Source on GitHub</a><a href="https://github.com/AshishKumar4/omoi#readme">Documentation</a><span style="margin-left:auto;align-self:center">MIT license</span></footer>
+<script>
+const button = document.getElementById("copy"), command = document.getElementById("cmd");
+button.addEventListener("click", async () => {
+	try { await navigator.clipboard.writeText(command.textContent); button.textContent = "Copied"; }
+	catch { getSelection().selectAllChildren(command); button.textContent = "Selected"; }
+	setTimeout(() => button.textContent = "Copy", 1800);
+});
+</script>
+</html>

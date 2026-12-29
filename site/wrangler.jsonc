@@ -1,0 +1,9 @@
+{
+	// The page at omoi.sh. Publish it with: bunx wrangler deploy (in this folder)
+	"$schema": "https://unpkg.com/wrangler/config-schema.json",
+	"name": "omoi-site",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": false,
+	"assets": { "directory": "./public" },
+	"routes": [{ "pattern": "omoi.sh", "custom_domain": true }]
+}
