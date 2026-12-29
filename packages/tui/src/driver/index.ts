@@ -168,6 +168,7 @@ export function createTerminalDriver(
 	};
 	terminal.onInput(deliver);
 	const resizeListeners = new Set<(columns: number, rows: number) => void>();
+	const presentedListeners = new Set<() => void>();
 
 	let resizeScrollback =
 		options.resizeScrollback ?? SCROLLBACK_MODES[env.PI_TUI_RESIZE_SCROLLBACK ?? ""] ?? "preserve";
@@ -455,10 +456,18 @@ export function createTerminalDriver(
 			}
 		},
 		present: (frame: FramePlan) => {
-			if (!backlogged()) return writer.present(frame);
+			if (!backlogged()) {
+				const written = writer.present(frame);
+				for (const listener of presentedListeners) listener();
+				return written;
+			}
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;
+		},
+		onPresented: listener => {
+			presentedListeners.add(listener);
+			return () => presentedListeners.delete(listener);
 		},
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),

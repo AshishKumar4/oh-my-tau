@@ -12,7 +12,6 @@ export function Home(props: { readonly model: HomeModel; readonly rows: Accessor
 			term={{ role: HOME_ROLE, home: model, rows }}
 			onKey={key => model.key(key)}
 			onPaste={paste => model.paste(paste.text)}
-			onAction={act => model.click(act)}
 			onMouse={mouse => model.mouse(mouse)}
 		/>
 	);
