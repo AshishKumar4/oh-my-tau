@@ -1,6 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** `omoi`: Home on this terminal, over a hub of its own. */
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { logger } from "@oh-my-pi/pi-utils";
 import { HubLink } from "../home/hub-link";
 import { tmuxWorkspace } from "../home/tmux";
 import type { WindowHeader, Workspace } from "../home/workspace";
@@ -55,6 +56,7 @@ export async function runHome(): Promise<void> {
 		return { send: text => client.receive(text), close: () => client.close() };
 	});
 	const workspace = tmuxWorkspace();
+	workspace.tidy().catch(error => logger.warn("Could not tidy what an earlier Home left", { error: String(error) }));
 	try {
 		await runStandalone({ title: "Omoi", ownsScreen: true }, ({ shell, rows }) => {
 			const done = Promise.withResolvers<void>();

@@ -85,6 +85,7 @@ async function open(sessions: HubSession[], windows: TerminalWindow[]) {
 		start: async () => ({ id: "@9", pid: 9 }),
 		rename: async () => {},
 		close: async id => void closed.push(id),
+		tidy: async () => {},
 	};
 	const model = new HomeModel({
 		hub,
