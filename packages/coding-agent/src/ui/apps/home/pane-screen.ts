@@ -385,14 +385,14 @@ export class PaneScreen {
 		this.#edge = undefined;
 	}
 
-	/** Whether the lines from the first to the last of `range` are those the user saw between them. */
+	/** Whether the lines of `range` that were in view when last drawn still follow one another as they did. */
 	#isAsDrawn(buffer: BufferView, range: Range): boolean {
-		const from = this.#shown.findIndex(line => line === buffer.getLine(range.first));
-		const to = this.#shown.findIndex(line => line === buffer.getLine(range.last));
-		if (from < 0 || to < 0) return true;
-		return (
-			to - from === range.last - range.first &&
-			this.#shown.slice(from, to).every((line, row) => line === buffer.getLine(range.first + row))
+		const first = this.#shown.findIndex(line => line === buffer.getLine(range.first));
+		const last = this.#shown.findIndex(line => line === buffer.getLine(range.last));
+		if (first < 0 && last < 0) return true;
+		const top = first < 0 ? range.last - last : range.first - first;
+		return this.#shown.every(
+			(line, row) => top + row < range.first || top + row > range.last || line === buffer.getLine(top + row),
 		);
 	}
 
