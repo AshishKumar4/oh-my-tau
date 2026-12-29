@@ -139,6 +139,12 @@ async function foldersAt(typed: string): Promise<string[]> {
 	return [...(isWhole ? [full] : []), ...below.map(entry => path.join(parent, entry.name)).sort()];
 }
 
+/** The same conversation in the same panes. A terminal can open another one under the same pid. */
+function isSame(a: HomeRow, b: HomeRow): boolean {
+	const panes = (row: HomeRow) => row.window?.panes.map(({ id }) => id).join();
+	return a.key === b.key && a.session?.sessionId === b.session?.sessionId && panes(a) === panes(b);
+}
+
 export class HomeModel {
 	readonly mode = signal<Mode>("list");
 	/** What is typed in the modes that type. */
@@ -163,7 +169,7 @@ export class HomeModel {
 	#choicesRead: Promise<void> = Promise.resolve();
 	#choicesTurn = 0;
 	/** The selected row as the user sees it, its question and since when, and how many of the options are in sight. */
-	#onScreen: { row?: string; question?: string; at: number; options: number } = { at: 0, options: 0 };
+	#onScreen: { row?: HomeRow; question?: string; at: number; options: number } = { at: 0, options: 0 };
 	/** Window lists are asked for side by side; a late one must not undo a newer one. */
 	#windowsAsked = 0;
 	#windowsRead = 0;
@@ -246,13 +252,14 @@ export class HomeModel {
 	shows(row: HomeRow | undefined, options: number): void {
 		const question = row && this.questionOf(row)?.id;
 		const { question: before, at } = this.#onScreen;
-		this.#onScreen = { row: row?.key, question, options, at: question === before ? at : Date.now() };
+		this.#onScreen = { row, question, options, at: question === before ? at : Date.now() };
 	}
 
-	/** The selected row, unless another one took its place since the screen was drawn: nobody has seen that one yet. */
+	/** The selected row, unless it is not what was drawn any more: nobody has seen that yet. */
 	#seen(): HomeRow | undefined {
 		const row = this.current();
-		return row?.key === this.#onScreen.row ? row : undefined;
+		const { row: drawn } = this.#onScreen;
+		return row && drawn && isSame(row, drawn) ? row : undefined;
 	}
 
 	readonly subject = (): HomeRow | undefined => this.#subject;

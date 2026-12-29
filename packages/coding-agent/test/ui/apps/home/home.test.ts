@@ -253,12 +253,18 @@ test("a key never reaches a row that took the place of the one on screen", async
 	expect(home.screen()).not.toContain("End ");
 	expect(home.screen()).not.toContain("Close ");
 	// A session that starts in a terminal while Home asks whether to close it keeps it open.
-	const other = await open([], [windowOf(5)]);
-	await Bun.sleep(5);
+	const other = await open([session(1, "docs", "idle")], [windowOf(1), windowOf(5)]);
 	await other.press("down", "x");
+	expect(other.screen()).toContain("Close shell?");
 	other.send({ t: "sessions", changed: [session(5, "fresh", "working")] });
 	await other.press("y");
 	expect(other.closed).toEqual([]);
+	expect(other.screen()).toContain("A session runs there now");
+	// Another conversation in the same terminal is not the one on screen either.
+	other.screen();
+	other.send({ t: "sessions", changed: [{ ...session(5, "fresh", "working"), sessionId: "id-next" }] });
+	other.pressUnseen("x");
+	expect(other.screen()).not.toContain("End ");
 });
 
 test("Tab goes on in the folder that was pasted, and a folder that is not there cannot be chosen", async () => {

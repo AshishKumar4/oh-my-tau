@@ -349,6 +349,14 @@ class SessionWatch {
 		this.#socket.destroy();
 	}
 
+	/** It shows a conversation that has no transcript yet. */
+	forgetFile(): void {
+		if (!this.#transcript) return;
+		this.#closeTranscript();
+		this.#forget();
+		this.#changed();
+	}
+
 	#closeTranscript(): void {
 		this.#transcript?.close();
 		this.#transcript = undefined;
@@ -668,7 +676,8 @@ export class Hub {
 	/** A session that serves no socket shows what its transcript tells. */
 	#readIfSilent(peer: MeshPeer | undefined): void {
 		const watch = peer && this.#watches.get(peer.pid);
-		if (!peer?.sessionFile || !watch || watch.ready || watch.isConnecting) return;
+		if (!peer || !watch || watch.ready || watch.isConnecting) return;
+		if (!peer.sessionFile) return watch.forgetFile();
 		watch.read(peer.sessionFile).catch(error => {
 			logger.debug("Could not read a transcript for the session list", { error: String(error) });
 		});
