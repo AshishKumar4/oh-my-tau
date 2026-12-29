@@ -182,14 +182,17 @@ function facts(row: HomeRow): string {
 function sideLines(row: HomeRow, model: HomeModel, cx: PaintContext, width: number, height: number): Line[] {
 	const { theme } = cx;
 	const question = model.question();
+	const rule: Line = {
+		text: ` ${theme.fg("borderMuted", theme.symbols.box.horizontal.repeat(Math.max(0, width - 1)))}`,
+	};
 	const head: Line[] = [
 		{ text: ` ${theme.style("strong", row.name)}  ${row.section === "terminals" ? "" : row.topic}` },
 		{ text: ` ${theme.fg("muted", facts(row))}` },
-		{ text: ` ${theme.fg("borderMuted", theme.symbols.box.horizontal.repeat(Math.max(0, width - 1)))}` },
+		rule,
 	];
 	if (row.session?.problem)
 		head.push(...wrap(row.session.problem, width - 1).map(text => ({ text: ` ${theme.fg("error", text)}` })), blank);
-	if (question) head.push(...questionLines(question, theme, width, height - head.length), blank);
+	if (question) head.push(...questionLines(question, theme, width, height - head.length), rule);
 	const room = Math.max(0, height - head.length);
 	const picture = [...model.picture()];
 	while (picture.length > 0 && !picture.at(-1)?.trim()) picture.pop();
@@ -372,6 +375,6 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 		hits.push({ node, act: `key:${key}`, row: height - 1, col, width: visibleWidth(hint), height: 1 });
 		foot += `${hint}   `;
 	}
-	rows.push("", truncate(foot, width));
+	rows.push("", truncate(foot.trimEnd(), width));
 	return cursor ? { rows, hits, cursor } : { rows, hits };
 });
