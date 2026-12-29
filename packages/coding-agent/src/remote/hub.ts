@@ -192,7 +192,8 @@ export class HubClient {
 	close(): Promise<void> {
 		this.#closed ??= (async () => {
 			this.#hub.disconnect(this);
-			for (const session of [...this.#open.values()]) session.close();
+			// A Map goes on past the entries deleted as it is walked: each session closes once.
+			for (const session of this.#open.values()) session.close();
 			const views = [...this.#views.values()];
 			for (const view of views) view.close();
 			await Promise.all(views.map(view => view.closed));
@@ -201,7 +202,7 @@ export class HubClient {
 	}
 
 	peersChanged(): void {
-		for (const session of [...this.#open.values()]) session.peerChanged();
+		for (const session of this.#open.values()) session.peerChanged();
 	}
 
 	/** The session `pid` serves its socket now. */
@@ -233,8 +234,10 @@ export class HubClient {
 			if (!pane) throw new Error("Name the pane and its pid");
 			if (typeof command !== "string" || !command) throw new Error("Name the command");
 			if (!view) throw new Error("Open the pane first");
-			if (!(await view.run(command))) throw new Error(CHANGED);
-			this.send({ t: "result", id, data: {} });
+			const keys = await view.run(command);
+			if (!keys) throw new Error(CHANGED);
+			// Where tmux has the keys now: a window or pane the command made, so the client need not guess.
+			this.send({ t: "result", id, data: keys });
 		} catch (error) {
 			this.send({ t: "result", id, error: toError(error).message });
 		}

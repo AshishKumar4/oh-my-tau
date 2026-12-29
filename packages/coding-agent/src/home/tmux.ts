@@ -18,6 +18,7 @@ import {
 	ChangedError,
 	commandLine,
 	FIELD,
+	idOf,
 	ownServer,
 	quote,
 	type Server,
@@ -155,7 +156,7 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 	for (const pane of panes) if (!leads.has(pane.window)) leads.set(pane.window, pane);
 	return [...leads.values()].map(lead => {
 		const serverName = `${server.name}.${lead.pid}`;
-		const id = `${serverName}${lead.window}`;
+		const id = idOf({ server, pid: lead.pid, window: lead.window });
 		const mine = panes.filter(pane => pane.window === lead.window && pane.session === lead.session);
 		const active = mine.find(pane => pane.active === "1") ?? lead;
 		return {
@@ -168,7 +169,7 @@ function windowsOf(server: Server, panes: readonly Pane[]): TerminalWindow[] {
 			command: active.command && active.command !== active.shell ? active.command : undefined,
 			cwd: active.cwd,
 			panes: mine.map(pane => ({
-				id: `${id}${pane.id}`,
+				id: idOf({ server, pid: lead.pid, window: lead.window, pane: pane.id }),
 				tty: pane.tty,
 				pid: Number(pane.process),
 				active: pane === active,
@@ -391,7 +392,7 @@ export class TmuxWorkspace implements Workspace {
 		);
 		const [pid = "", window = "", panePid] = started.trim().split(" ");
 		if (!window.startsWith("@") || !(Number(panePid) > 0)) throw new Error("tmux did not start the terminal");
-		return { id: `${server.name}.${pid}${window}`, pid: Number(panePid) };
+		return { id: idOf({ server, pid, window }), pid: Number(panePid) };
 	}
 
 	async rename(id: string, name: string): Promise<void> {

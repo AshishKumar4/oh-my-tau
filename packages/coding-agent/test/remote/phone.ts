@@ -1,9 +1,26 @@
 /**
- * A phone as the gateway meets it: its own key, the handshake of a paired phone, and the hub's frames over TLS. A
- * link can go through a {@link Network} of the test, which can fall asleep as a phone does and wake up again.
+ * A phone as the gateway meets it, for tests of the paired transport: `omp remote serve` in a home of its own
+ * ({@link Service}), a phone with its own key that pairs with it as `omp remote pair` lets it ({@link Phone}), the
+ * hub's frames over TLS ({@link PhoneLink}), and a network between them that can fall asleep as a phone does, wake up
+ * again, or end every connection ({@link Network}).
+ *
+ *   await using home = new Home();
+ *   await using service = new Service(home);
+ *   const phone = await Phone.create();
+ *   const device = await service.pair(phone);
+ *   const link = await service.connect(phone, device);   // after `ready`
+ *   const view = new ScreenClient(link, "a");             // as over stdio
  */
-import { connectPayload } from "../../src/remote/identity";
-import { type Frame, Frames } from "./wire";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { ipcEndpoint } from "@oh-my-pi/pi-natives";
+import { getConfigDirName, isRecord } from "@oh-my-pi/pi-utils";
+import { connectPayload, pairProof } from "../../src/remote/identity";
+import { connectService } from "../../src/remote/service";
+import { until } from "../home/lab";
+import { type Frame, Frames, type Home } from "./wire";
+
+const SERVE = path.join(import.meta.dir, "fixtures", "serve.ts");
 
 export class Phone {
 	readonly key: string;
@@ -24,6 +41,109 @@ export class Phone {
 		const algorithm = { name: "ECDSA", hash: "SHA-256" };
 		const payload = connectPayload(fingerprint, nonce);
 		return Buffer.from(await crypto.subtle.sign(algorithm, this.#privateKey, payload)).toString("base64url");
+	}
+}
+
+/** The private socket of a {@link Service}: one frame each way at a time, as JSON. */
+export interface Control {
+	send(frame: Frame): void;
+	next(match: (frame: Frame) => boolean): Promise<Frame>;
+	close(): void;
+}
+
+/** `omp remote serve` in a home of its own, on `port` or one of its own, which it tells as it offers pairing. */
+export class Service implements AsyncDisposable {
+	readonly #home: Home;
+	readonly child: Bun.Subprocess<"ignore", "ignore", "pipe">;
+	port = 0;
+	fingerprint = "";
+
+	constructor(home: Home, port = 0) {
+		this.#home = home;
+		this.child = Bun.spawn([process.execPath, SERVE], {
+			env: { ...home.env, PORT: String(port) },
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+	}
+
+	/** Pairs `phone` as `omp remote pair` does, confirmed at the PC; answers its device id. */
+	async pair(phone: Phone): Promise<string> {
+		const control = await this.control();
+		try {
+			control.send({ op: "pair" });
+			const { offer } = (await control.next(frame => isRecord(frame.offer))) as {
+				offer: { secret: string; fingerprint: string; port: number };
+			};
+			this.port = offer.port;
+			this.fingerprint = offer.fingerprint;
+			const link = new PhoneLink(offer.port);
+			const hello = await link.next(frame => frame.t === "hello");
+			const secret = Uint8Array.from(Buffer.from(offer.secret, "base64url"));
+			const proof = await pairProof(secret, offer.fingerprint, String(hello.nonce), phone.key);
+			link.send({ t: "pair", name: "iPhone", key: phone.key, proof: proof.toString("base64url") });
+			await control.next(frame => isRecord(frame.phone));
+			control.send({ confirm: true });
+			return String((await link.next(frame => frame.t === "paired")).device);
+		} finally {
+			control.close();
+		}
+	}
+
+	/** Removes a phone, as `omp remote remove` does; answers whether it was paired. */
+	async remove(device: string): Promise<boolean> {
+		const control = await this.control();
+		try {
+			control.send({ op: "remove", id: device });
+			return (await control.next(frame => "removed" in frame)).removed === true;
+		} finally {
+			control.close();
+		}
+	}
+
+	/** A connection of `phone` through `port`, the service's own unless a {@link Network}'s: the hub's frames follow. */
+	async connect(phone: Phone, device: string, port = this.port): Promise<PhoneLink> {
+		const link = await PhoneLink.connect(port, phone, device, this.fingerprint);
+		await link.next(frame => frame.t === "ready");
+		return link;
+	}
+
+	/** The service's private socket, once it listens, as the other `omp remote` commands reach it. */
+	async control(): Promise<Control> {
+		const frames: Frame[] = [];
+		let heard = Promise.withResolvers<void>();
+		const root = path.join(this.#home.env.HOME!, getConfigDirName());
+		await until(() => fs.existsSync(ipcEndpoint(path.join(root, "run"), "remote")), "the service", 30_000);
+		const connection = await connectService(
+			frame => {
+				frames.push(frame);
+				heard.resolve();
+				heard = Promise.withResolvers<void>();
+			},
+			() => {},
+			root,
+		);
+		return {
+			send: frame => connection.send(JSON.stringify(frame)),
+			next: async match => {
+				for (;;) {
+					const at = frames.findIndex(match);
+					if (at >= 0) return frames.splice(at, 1)[0]!;
+					await heard.promise;
+				}
+			},
+			close: () => connection.destroy(),
+		};
+	}
+
+	async stop(signal: NodeJS.Signals = "SIGTERM"): Promise<number> {
+		this.child.kill(signal);
+		return this.child.exited;
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		this.child.kill("SIGKILL");
+		await this.child.exited;
 	}
 }
 
@@ -100,11 +220,9 @@ export class Network {
 			drain: (socket: Bun.Socket<End>) => this.#flush(socket),
 			close: (socket: Bun.Socket<End>) => {
 				this.#ends.delete(socket);
-				socket.data.peer?.end();
+				this.#end(socket.data.peer);
 			},
-			error: (socket: Bun.Socket<End>) => {
-				socket.data.peer?.end();
-			},
+			error: (socket: Bun.Socket<End>) => this.#end(socket.data.peer),
 		};
 		this.#server = Bun.listen<End>({
 			hostname: "127.0.0.1",
@@ -131,6 +249,13 @@ export class Network {
 			},
 		});
 		this.port = this.#server.port;
+	}
+
+	/** An end goes on after the bytes before it: while asleep, neither side learns of it. */
+	#end(to: Bun.Socket<End> | undefined): void {
+		if (!to) return;
+		if (this.#asleep) this.#waiting.push(() => to.end());
+		else to.end();
 	}
 
 	/** Bytes go on in order: while asleep, they wait for the phone to wake. */

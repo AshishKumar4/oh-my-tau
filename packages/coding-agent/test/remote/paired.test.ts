@@ -1,94 +1,21 @@
 /**
- * A phone paired over TLS with `omp remote serve`, as the iPhone and the Mac app reach it: a view of a terminal, a
- * phone that falls asleep in the middle of one and comes back, one whose sockets iOS takes back, and a service that
- * is stopped while a phone's view sizes a window.
+ * A phone paired over TLS with `omp remote serve`, as the iPhone and the Mac app reach it: a view of a terminal and
+ * what the phone types there; a phone that falls asleep in the middle of a view, for seconds or for minutes; one that
+ * changes networks, whose sockets iOS takes back, or that is removed at the PC; a phone that looks beside a Home that
+ * sizes the window; and a service that ends while phones size windows.
  */
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { getBaseConfigRoot, isRecord } from "@oh-my-pi/pi-utils";
+import { readLines } from "@oh-my-pi/pi-utils";
 import { pairProof } from "../../src/remote/identity";
-import { connectService } from "../../src/remote/service";
 import { STALL_MS } from "../../src/remote/view";
-import { until } from "../home/lab";
-import { Network, Phone, PhoneLink } from "./phone";
+import { FIXTURE, until } from "../home/lab";
+import { Network, Phone, PhoneLink, Service } from "./phone";
 import { ScreenClient } from "./screen-client";
 import { type Frame, Home } from "./wire";
 
-const SERVE = path.join(import.meta.dir, "fixtures", "serve.ts");
-
-/** `omp remote serve` in a home of its own, on a port of its own. */
-class Service implements AsyncDisposable {
-	readonly #home: Home;
-	readonly child: Bun.Subprocess<"ignore", "ignore", "pipe">;
-	port = 0;
-	fingerprint = "";
-
-	constructor(home: Home) {
-		this.#home = home;
-		this.child = Bun.spawn([process.execPath, SERVE], { env: home.env, stdout: "ignore", stderr: "pipe" });
-	}
-
-	/** Pairs `phone` as `omp remote pair` does, confirmed at the PC; answers its device id. */
-	async pair(phone: Phone): Promise<string> {
-		const frames: Frame[] = [];
-		let heard = Promise.withResolvers<void>();
-		const control = await this.#control(frame => {
-			frames.push(frame);
-			heard.resolve();
-			heard = Promise.withResolvers<void>();
-		});
-		const next = async (match: (frame: Frame) => boolean): Promise<Frame> => {
-			for (;;) {
-				const at = frames.findIndex(match);
-				if (at >= 0) return frames.splice(at, 1)[0]!;
-				await heard.promise;
-			}
-		};
-		try {
-			control.send(JSON.stringify({ op: "pair" }));
-			const { offer } = (await next(frame => isRecord(frame.offer))) as {
-				offer: { secret: string; fingerprint: string; port: number };
-			};
-			this.port = offer.port;
-			this.fingerprint = offer.fingerprint;
-			const link = new PhoneLink(offer.port);
-			const hello = await link.next(frame => frame.t === "hello");
-			const secret = Uint8Array.from(Buffer.from(offer.secret, "base64url"));
-			const proof = await pairProof(secret, offer.fingerprint, String(hello.nonce), phone.key);
-			link.send({ t: "pair", name: "iPhone", key: phone.key, proof: proof.toString("base64url") });
-			await next(frame => isRecord(frame.phone));
-			control.send(JSON.stringify({ confirm: true }));
-			return String((await link.next(frame => frame.t === "paired")).device);
-		} finally {
-			control.destroy();
-		}
-	}
-
-	/** The service's private socket, once it listens. */
-	async #control(onFrame: (frame: Frame) => void) {
-		const homedir = spyOn(os, "homedir").mockReturnValue(this.#home.env.HOME!);
-		try {
-			const endpoint = ipcEndpoint(path.join(getBaseConfigRoot(), "run"), "remote");
-			await until(() => fs.existsSync(endpoint), "the service");
-			return await connectService(onFrame, () => {});
-		} finally {
-			homedir.mockRestore();
-		}
-	}
-
-	async stop(signal: NodeJS.Signals = "SIGTERM"): Promise<number> {
-		this.child.kill(signal);
-		return this.child.exited;
-	}
-
-	async [Symbol.asyncDispose](): Promise<void> {
-		this.child.kill("SIGKILL");
-		await this.child.exited;
-	}
-}
+const PAIRED_SERVICE = path.join(import.meta.dir, "fixtures", "paired-service.ts");
 
 /** A home with one shell, a service, and a phone paired with it. */
 async function setUp(home: Home) {
@@ -96,59 +23,98 @@ async function setUp(home: Home) {
 	const service = new Service(home);
 	const phone = await Phone.create();
 	const device = await service.pair(phone);
-	const connect = async (port = service.port) => {
-		const link = await PhoneLink.connect(port, phone, device, service.fingerprint);
-		await link.next(frame => frame.t === "ready");
-		return link;
-	};
-	return { pane, service, connect };
+	return { pane, service, phone, device };
 }
 
+/** A view of the phone that sizes the window, once it does. */
+async function sizing(link: PhoneLink, v: string, pane: { id: string; pid: number }) {
+	const view = new ScreenClient(link, v);
+	view.open(pane, 60, 20);
+	await view.until(() => view.steps.some(step => step.sizes === true));
+	return view;
+}
+
+const sizeIs = (home: Home, window: string, size: string, what: string, ms?: number) =>
+	until(async () => (await home.windowSize(window)) === size, what, ms);
+
 describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
-	it("shows a terminal over TLS, sized to the phone, as tmux has it", async () => {
+	it("pairs an app with the service a shell starts for it, and leaves nothing behind", async () => {
+		const child = Bun.spawn([process.execPath, PAIRED_SERVICE], {
+			env: { PATH: Bun.env.PATH ?? "", TMPDIR: Bun.env.TMPDIR ?? "", HOST: "127.0.0.1" },
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const lines = readLines(child.stdout)[Symbol.asyncIterator]();
+		const next = async () => JSON.parse(new TextDecoder().decode((await lines.next()).value)) as Frame;
+		const { home } = (await next()) as { home: string };
+		const link = new URL(String((await next()).link));
+		expect(link.protocol).toBe("omp-remote:");
+		const [host, port, fingerprint, secret] = ["host", "port", "fp", "secret"].map(key =>
+			link.searchParams.get(key)!,
+		);
+		expect(host).toBe("127.0.0.1");
+
+		const phone = await Phone.create();
+		const pairing = new PhoneLink(Number(port));
+		const hello = await pairing.next(frame => frame.t === "hello");
+		const proof = await pairProof(
+			Uint8Array.from(Buffer.from(secret, "base64url")),
+			fingerprint,
+			String(hello.nonce),
+			phone.key,
+		);
+		pairing.send({ t: "pair", name: "iPhone", key: phone.key, proof: proof.toString("base64url") });
+		const { device } = await pairing.next(frame => frame.t === "paired");
+		expect(await next()).toEqual({ paired: device });
+		expect((await next()).link).toStartWith("omp-remote://pair?");
+
+		const hub = await PhoneLink.connect(Number(port), phone, String(device), fingerprint);
+		await hub.next(frame => frame.t === "ready");
+		const terminals = (await hub.ask("terminals")).data as { group: string }[];
+		expect(terminals.map(terminal => terminal.group)).toEqual(["work"]);
+
+		child.stdin.end();
+		expect(await child.exited).toBe(0);
+		expect(fs.existsSync(home)).toBe(false);
+	}, 60_000);
+
+	it("shows a terminal over TLS, sized to the phone, as tmux has it, and passes on what it types", async () => {
 		await using home = new Home();
-		const { pane, service, connect } = await setUp(home);
+		const { pane, service, phone, device } = await setUp(home);
 		await using _service = service;
-		const link = await connect();
+		const link = await service.connect(phone, device);
 		const terminals = (await link.ask("terminals")).data as { panes: { id: string; pid: number }[] }[];
 		expect(terminals.flatMap(terminal => terminal.panes).map(({ id, pid }) => ({ id, pid }))).toEqual([
 			{ id: pane.id, pid: pane.pid },
 		]);
 
-		const view = new ScreenClient(link, "a");
-		view.open(pane, 60, 20);
-		await view.until(() => view.steps.some(step => step.sizes === true));
+		const view = await sizing(link, "a", pane);
 		expect(await home.windowSize(pane.window)).toBe("60x20");
 		view.send([{ t: "echo over-tls" }, { k: "Enter" }]);
 		await view.until(() => view.text().some(row => row === "over-tls"));
 		const captured = (await home.tmux(["capture-pane", "-p", "-t", pane.pane])).trimEnd().split("\n");
 		expect(view.text().join("\n").trimEnd()).toBe(captured.join("\n"));
 		link.close();
-		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
+		await sizeIs(home, pane.window, "100x30", "the size given back");
 	}, 60_000);
 
 	it(
 		"gives the size back when a phone falls asleep in a view, and shows the newest screen once it wakes",
 		async () => {
 			await using home = new Home();
-			const { pane, service, connect } = await setUp(home);
+			const { pane, service, phone, device } = await setUp(home);
 			await using _service = service;
 			const network = new Network(service.port);
 			try {
-				const link = await connect(network.port);
-				const view = new ScreenClient(link, "a");
-				view.open(pane, 60, 20);
-				await view.until(() => view.steps.some(step => step.sizes === true));
+				const link = await service.connect(phone, device, network.port);
+				const view = await sizing(link, "a", pane);
 
 				// Asleep: the PC goes on, and hears nothing from the phone; its window is its own again in time.
 				network.sleep();
 				const asleep = performance.now();
 				await home.tmux(["send-keys", "-t", pane.pane, "seq 1 3000", "Enter"]);
-				await until(
-					async () => (await home.windowSize(pane.window)) === "100x30",
-					"the size given back",
-					STALL_MS + 10_000,
-				);
+				await sizeIs(home, pane.window, "100x30", "the size given back", STALL_MS + 10_000);
 				expect(performance.now() - asleep).toBeGreaterThanOrEqual(STALL_MS - 1_000);
 
 				// Awake: the view ended, saying why; a new one shows the newest screen and sizes the window again.
@@ -158,7 +124,7 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 				const again = new ScreenClient(link, "b");
 				again.open(pane, 60, 20);
 				await again.until(() => again.text().some(row => row === "3000"));
-				await until(async () => (await home.windowSize(pane.window)) === "60x20", "the size taken again");
+				await sizeIs(home, pane.window, "60x20", "the size taken again");
 			} finally {
 				network.stop();
 			}
@@ -166,27 +132,109 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 		STALL_MS + 60_000,
 	);
 
-	it("gives the size back at once when iOS takes the phone's sockets back, and serves it as it comes back", async () => {
+	it("serves a phone that slept for minutes as it connects again, and the connection it had ends", async () => {
 		await using home = new Home();
-		const { pane, service, connect } = await setUp(home);
+		const { pane, service, phone, device } = await setUp(home);
 		await using _service = service;
 		const network = new Network(service.port);
 		try {
-			const link = await connect(network.port);
-			const view = new ScreenClient(link, "a");
-			view.open(pane, 60, 20);
-			await view.until(() => view.steps.some(step => step.sizes === true));
-			network.cut();
-			await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back", 5_000);
+			const link = await service.connect(phone, device, network.port);
+			await sizing(link, "a", pane);
+			network.sleep();
+			await Bun.sleep(150_000);
+			expect(await home.windowSize(pane.window)).toBe("100x30");
+			// Awake, the app connects anew; whatever became of the connection it had, it ends.
+			network.wake();
+			const back = await service.connect(phone, device, network.port);
+			await link.closed.promise;
+			const view = await sizing(back, "a", pane);
+			view.send([{ t: "echo awake" }, { k: "Enter" }]);
+			await view.until(() => view.text().some(row => row === "awake"));
+		} finally {
+			network.stop();
+		}
+	}, 240_000);
 
-			const back = await connect(network.port);
-			const again = new ScreenClient(back, "a");
-			again.open(pane, 60, 20);
-			await again.until(() => again.steps.some(step => step.sizes === true));
+	it("serves a phone that changed networks at once, and the connection it left ends", async () => {
+		await using home = new Home();
+		const { pane, service, phone, device } = await setUp(home);
+		await using _service = service;
+		const [wifi, cellular] = [new Network(service.port), new Network(service.port)];
+		try {
+			const link = await service.connect(phone, device, wifi.port);
+			await sizing(link, "a", pane);
+			// The old network is gone without a word; the phone comes back through another one.
+			wifi.sleep();
+			const back = await service.connect(phone, device, cellular.port);
+			await sizeIs(home, pane.window, "100x30", "the size of the connection left", 5_000);
+			await sizing(back, "a", pane);
+			expect(await home.windowSize(pane.window)).toBe("60x20");
+			back.close();
+			await sizeIs(home, pane.window, "100x30", "the size given back");
+		} finally {
+			wifi.stop();
+			cellular.stop();
+		}
+	}, 60_000);
+
+	it("gives the size back at once when iOS takes the phone's sockets back, and serves it as it comes back", async () => {
+		await using home = new Home();
+		const { pane, service, phone, device } = await setUp(home);
+		await using _service = service;
+		const network = new Network(service.port);
+		try {
+			await sizing(await service.connect(phone, device, network.port), "a", pane);
+			network.cut();
+			await sizeIs(home, pane.window, "100x30", "the size given back", 5_000);
+			await sizing(await service.connect(phone, device, network.port), "a", pane);
 			expect(await home.windowSize(pane.window)).toBe("60x20");
 		} finally {
 			network.stop();
 		}
+	}, 60_000);
+
+	it("ends the views of a phone removed at the PC, and lets it in no more", async () => {
+		await using home = new Home();
+		const { pane, service, phone, device } = await setUp(home);
+		await using _service = service;
+		const link = await service.connect(phone, device);
+		await sizing(link, "a", pane);
+		expect(await service.remove(device)).toBe(true);
+		await link.closed.promise;
+		await sizeIs(home, pane.window, "100x30", "the size given back", 5_000);
+		await expect(service.connect(phone, device)).rejects.toThrow("The hub ended");
+	}, 60_000);
+
+	it("shows a phone that only looks the window a Home sizes, and leaves it to Home", async () => {
+		await using home = new Home();
+		const { pane, service, phone, device } = await setUp(home);
+		await using _service = service;
+		const events = home.path("home-events");
+		fs.writeFileSync(events, "");
+		const homeView = Bun.spawn(
+			[process.execPath, FIXTURE, "open", JSON.stringify({ id: pane.id, pid: pane.pid }), events, "80", "24"],
+			{ env: home.env, stdout: "ignore", stderr: "inherit" },
+		);
+		try {
+			await until(() => fs.readFileSync(events, "utf8").includes("open"), "Home's pane");
+			await sizeIs(home, pane.window, "80x24", "Home's size");
+
+			const link = await service.connect(phone, device);
+			const view = new ScreenClient(link, "looks");
+			view.open(pane, 60, 20, false);
+			await view.until(() => view.columns === 80 && view.rows === 24);
+			expect(view.steps.some(step => step.sizes !== undefined)).toBe(false);
+			view.send([{ t: "echo from-the-phone" }, { k: "Enter" }]);
+			await view.until(() => view.text().some(row => row === "from-the-phone"));
+			link.close();
+			await link.closed.promise;
+			await Bun.sleep(300);
+			expect(await home.windowSize(pane.window)).toBe("80x24");
+		} finally {
+			homeView.kill("SIGUSR2");
+			await homeView.exited;
+		}
+		await sizeIs(home, pane.window, "100x30", "the size Home gives back");
 	}, 60_000);
 
 	it.each([
@@ -196,15 +244,11 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 		"gives every window its size back when the service ends by %s",
 		async (signal, code) => {
 			await using home = new Home();
-			const { pane, service, connect } = await setUp(home);
+			const { pane, service, phone, device } = await setUp(home);
 			await using _service = service;
 			const panes = [pane, ...(await Promise.all(Array.from({ length: 7 }, () => home.shell())))];
-			const link = await connect();
-			for (const [at, each] of panes.entries()) {
-				const view = new ScreenClient(link, at);
-				view.open(each, 60, 20);
-				await view.until(() => view.steps.some(step => step.sizes === true));
-			}
+			const link = await service.connect(phone, device);
+			for (const [at, each] of panes.entries()) await sizing(link, String(at), each);
 			for (const each of panes) expect(await home.windowSize(each.window)).toBe("60x20");
 
 			expect(await service.stop(signal)).toBe(code);

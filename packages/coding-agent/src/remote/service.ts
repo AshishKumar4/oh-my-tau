@@ -24,8 +24,15 @@ export interface PairOffer extends PairingOffer {
 	port: number;
 }
 
-function controlEndpoint(): string {
-	return ipcEndpoint(path.join(getBaseConfigRoot(), "run"), "remote");
+/** The private socket of the service whose configuration is in `root`, that of this user by default. */
+function controlEndpoint(root = getBaseConfigRoot()): string {
+	return ipcEndpoint(path.join(root, "run"), "remote");
+}
+
+/** The link of a pairing offer that a phone takes, as `omp remote pair` shows it in a QR code. */
+export function pairLink(host: string, offer: PairOffer): string {
+	const query = new URLSearchParams({ host, port: String(offer.port), fp: offer.fingerprint, secret: offer.secret });
+	return `omp-remote://pair?${query}`;
 }
 
 /**
@@ -97,12 +104,13 @@ export async function serveRemote(port = REMOTE_PORT): Promise<void> {
 	});
 }
 
-/** Talk to the running service; rejects when none runs. */
+/** Talk to the running service, of the configuration in `root` (this user's by default); rejects when none runs. */
 export async function connectService(
 	onFrame: (frame: Record<string, unknown>) => void,
 	onClose: () => void,
+	root?: string,
 ): Promise<IpcConnection> {
-	const connection = await Ipc.connect(controlEndpoint(), { ...LISTEN, timeoutMs: 3_000 });
+	const connection = await Ipc.connect(controlEndpoint(root), { ...LISTEN, timeoutMs: 3_000 });
 	connection.start(line => {
 		const frame: unknown = JSON.parse(line);
 		if (isRecord(frame)) onFrame(frame);

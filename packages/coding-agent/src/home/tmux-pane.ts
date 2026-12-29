@@ -18,6 +18,7 @@ import {
 	commandLine,
 	commandText,
 	FIELD,
+	idOf,
 	MISSING,
 	quote,
 	type Target,
@@ -426,7 +427,7 @@ type Input =
 interface Command {
 	readonly kind: "command";
 	readonly words: readonly string[];
-	readonly ran: PromiseWithResolvers<boolean>;
+	readonly ran: PromiseWithResolvers<Keys | undefined>;
 }
 
 /** What only goes to the pane while it runs the program it ran when opened, is not dead, and is not synchronized. */
@@ -434,18 +435,32 @@ function typingGuard(pane: Ids): string {
 	return all(`#{==:#{pane_pid},${pane.pid}}`, "#{==:#{pane_dead},0}", "#{==:#{pane_synchronized},0}");
 }
 
+/** Where tmux has the keys of a session: its active window, and the active pane there with its process. */
+export interface Keys {
+	window: string;
+	pane: string;
+	pid: number;
+}
+
 /**
- * Runs `command` on `pane`, as one step behind the same guard as typing: true once tmux ran it, false when the pane is
- * not the one opened any more. tmux takes no target for a command from where it runs, not even from `if-shell -t`:
- * the pane's own goes into it, or, for a new window, its session.
+ * Runs `command` on `pane`, as one step behind the same guard as typing: where the pane's session has the keys once
+ * tmux ran it, undefined when the pane is not the one opened any more. tmux takes no target for a command from where
+ * it runs, not even from `if-shell -t`: the pane's own goes into it, or, for a new window, its session.
  */
-async function runOn(control: TmuxControl, pane: Ids, { words }: Command): Promise<boolean> {
+async function runOn(control: TmuxControl, pane: Ids, { words }: Command): Promise<Keys | undefined> {
 	const [name = "", ...args] = words;
-	const target = name === "new-window" || name === "neww" ? `${pane.session}:` : pane.target;
-	const line = guardedLine(pane.target, typingGuard(pane), [[name, "-t", target, ...args]]);
+	const session = `${pane.session}:`;
+	const target = name === "new-window" || name === "neww" ? session : pane.target;
+	const line = guardedLine(pane.target, typingGuard(pane), [
+		[name, "-t", target, ...args],
+		["display-message", "-p", "-t", session, "#{window_id} #{pane_id} #{pane_pid}"],
+	]);
 	const replies = await control.send(line.line, line.expecting);
-	if (line.ran(replies)) return true;
-	if (line.refused(replies)) return false;
+	if (line.ran(replies)) {
+		const [window = "", active = "", pid = ""] = (replies.at(-1)?.lines[0] ?? "").split(" ");
+		return { window, pane: active, pid: Number(pid) };
+	}
+	if (line.refused(replies)) return undefined;
 	throw new Error(`This needs tmux itself: ${replies.at(-1)?.lines.join(" ") || name}`);
 }
 
@@ -874,19 +889,23 @@ export class TmuxPane implements OpenPane {
 
 	/**
 	 * Runs a command bound to a key, as `list-keys` writes it, on this pane, after what was typed before it. Resolves
-	 * true once tmux ran it, false when the pane closed or changed; rejects, saying why, for what needs tmux itself: more
-	 * than one command, a command that names a target of its own, or one tmux refuses.
+	 * with the window and pane its session has the keys in once tmux ran it, as ids of its workspace, undefined when the
+	 * pane closed or changed; rejects, saying why, for what needs tmux itself: more than one command, a command that
+	 * names a target of its own, or one tmux refuses.
 	 */
-	run(command: string): Promise<boolean> {
+	async run(command: string): Promise<{ terminal: string; pane: { id: string; pid: number } } | undefined> {
 		const words = commandWords(command);
-		if (!words) return Promise.reject(new Error("This needs tmux itself: it is more than one command"));
+		if (!words) throw new Error("This needs tmux itself: it is more than one command");
 		// A flag group with `t` names a target; only the pane's own may go in.
 		if (words.slice(1).some(word => /^-[A-Za-z]*t/.test(word)))
-			return Promise.reject(new Error("This needs tmux itself: it names a target of its own"));
-		if (!this.#taking) return Promise.resolve(false);
-		const ran = Promise.withResolvers<boolean>();
+			throw new Error("This needs tmux itself: it names a target of its own");
+		if (!this.#taking) return undefined;
+		const ran = Promise.withResolvers<Keys | undefined>();
 		this.#take({ kind: "command", words, ran });
-		return ran.promise;
+		const keys = await ran.promise;
+		if (!keys) return undefined;
+		const window = { ...this.#target, window: keys.window, pane: undefined };
+		return { terminal: idOf(window), pane: { id: idOf({ ...window, pane: keys.pane }), pid: keys.pid } };
 	}
 
 	mouse(event: MouseEvent, x: number, y: number): void {
@@ -1255,6 +1274,6 @@ export class TmuxPane implements OpenPane {
 	/** Nothing more is taken, and nothing that waits goes out: without what came before it, it would mean something else. */
 	#drop(): void {
 		this.#taking = false;
-		for (const input of this.#queue.splice(0)) if (input.kind === "command") input.ran.resolve(false);
+		for (const input of this.#queue.splice(0)) if (input.kind === "command") input.ran.resolve(undefined);
 	}
 }

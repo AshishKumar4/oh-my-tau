@@ -9,6 +9,23 @@ import { until } from "../home/lab";
 import { ScreenClient } from "./screen-client";
 import { CLI, Home, Wire } from "./wire";
 
+/** Where tmux has the keys, as a `command` answers it. */
+interface Keys {
+	terminal: string;
+	pane: { id: string; pid: number };
+}
+
+/** The active window of the home's only session and its active pane, as ids of the list. */
+async function activeOf(home: Home): Promise<Keys> {
+	const [server, window, pane, pid] = (
+		await home.tmux(["display-message", "-p", "#{pid} #{window_id} #{pane_id} #{pane_pid}"])
+	)
+		.trim()
+		.split(" ");
+	const terminal = `default.${server}${window}`;
+	return { terminal, pane: { id: `${terminal}${pane}`, pid: Number(pid) } };
+}
+
 describe("a view of a pane over the wire", () => {
 	it("gives the window to the latest view that takes the room, and back as it was", async () => {
 		await using home = new Home();
@@ -165,15 +182,22 @@ describe("a view of a pane over the wire", () => {
 				.trim()
 				.split("\n");
 
-		// As list-keys writes the user's bindings: in the pane's window, from the pane's folder.
-		expect(await command('split-window -v -c "#{pane_current_path}"')).toMatchObject({ data: {} });
+		// As list-keys writes the user's bindings: in the pane's window, from the pane's folder. The answer names where
+		// tmux has the keys then: the pane the split made.
+		const split = (await command('split-window -v -c "#{pane_current_path}"')).data as Keys;
 		expect((await panes()).map(line => line.split(" ")[1])).toEqual([
 			fs.realpathSync(home.path("sub")),
 			fs.realpathSync(home.path("sub")),
 		]);
-		expect(await command("next-layout")).toMatchObject({ data: {} });
-		expect(await command("new-window")).toMatchObject({ data: {} });
-		expect((await home.tmux(["list-windows", "-F", "#{session_name}"])).trim().split("\n")).toHaveLength(2);
+		expect(split).toEqual(await activeOf(home));
+		expect(split.pane.id).not.toBe(pane.id);
+		expect((await command("next-layout")).data).toEqual(split);
+		// A new window, and one made without going there: the answer names the active one each time.
+		const made = (await command("new-window")).data as Keys;
+		expect(made).toEqual(await activeOf(home));
+		expect(made.terminal).not.toBe(split.terminal);
+		expect((await command("new-window -d")).data).toEqual(made);
+		expect((await home.tmux(["list-windows", "-F", "#{session_name}"])).trim().split("\n")).toHaveLength(3);
 
 		// What it cannot put the pane's target in, and what tmux refuses, needs tmux itself: nothing of it runs.
 		expect((await command("split-window ; kill-server")).error).toStartWith("This needs tmux itself");
@@ -181,6 +205,25 @@ describe("a view of a pane over the wire", () => {
 		expect((await command("select-window -t :0")).error).toStartWith("This needs tmux itself");
 		expect((await command("kill-server")).error).toStartWith("This needs tmux itself");
 		expect(await panes()).toHaveLength(2);
+	}, 60_000);
+
+	it("answers where tmux has the keys after a command on a pane of the old server too", async () => {
+		await using home = new Home();
+		await home.tmux(["new-session", "-d", "-x", "100", "-y", "30", "--", "sh", "-i"], "omp-remote");
+		const [server, window, id, pid] = (
+			await home.tmux(["display-message", "-p", "#{pid} #{window_id} #{pane_id} #{pane_pid}"], "omp-remote")
+		)
+			.trim()
+			.split(" ");
+		const pane = { id: `omp-remote.${server}${window}${id}`, pid: Number(pid) };
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const client = new ScreenClient(wire, "old");
+		client.open(pane, 100, 30, false);
+		await client.until(() => client.rows > 0);
+		const keys = (await wire.ask("terminal", { do: "command", pane, command: "split-window" })).data as Keys;
+		expect(keys.terminal).toBe(`omp-remote.${server}${window}`);
+		expect(keys.pane.id).toStartWith(`omp-remote.${server}${window}%`);
+		expect(keys.pane.id).not.toBe(pane.id);
 	}, 60_000);
 
 	it("passes on what is typed and clicked, and tells the title, a copy and how it ends", async () => {
