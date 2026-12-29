@@ -35,12 +35,16 @@ const ROUND_TRIP_MS = 10_000;
  * By then TCP itself has sent again four times (after 1, 2, 4 and 8 s).
  */
 export const STALL_MS = 15_000;
+/** The largest frame of the paired transport, in bytes of JSON (`gateway.ts`). */
+export const FRAME_BYTES = 16 * 1024 * 1024;
+/** Room in a frame for what is around a paste: the frame's own fields and the view's name. */
+const ENVELOPE_BYTES = 64 * 1024;
 /**
  * Bytes of input that may wait to reach the panes of one client's views. A paste of this much reaches its pane over
- * every transport: the paired one carries frames of 16 MiB of JSON, and text this long fits in one even where each of
- * its bytes takes two in JSON, as line ends and quotes do.
+ * every transport: in one frame of the paired one, with its envelope, even where each of its bytes takes two in JSON,
+ * as line ends and quotes do. 8 MiB less 32 KiB.
  */
-export const WAITING_INPUT = 8 * 1024 * 1024;
+export const WAITING_INPUT = (FRAME_BYTES - ENVELOPE_BYTES) / 2;
 /** tmux's own bound of a window's side (`WINDOW_MAXIMUM`, tmux.h): `resize-window` refuses more. */
 const WINDOW_MAXIMUM = 10_000;
 /** The fewest columns: the screen kept of a pane has two at least. */

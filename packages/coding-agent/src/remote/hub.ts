@@ -57,8 +57,14 @@ import { PaneView, type ViewName } from "./view";
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
 const FEATURES: readonly string[] = ["terminals"];
 
+/** The longest name a client may give a view: what frames carry beside a paste stays small. */
+const VIEW_NAME_CHARS = 256;
+
 function isViewName(value: unknown): value is ViewName {
-	return typeof value === "string" || typeof value === "number";
+	return (
+		(typeof value === "string" && value.length <= VIEW_NAME_CHARS) ||
+		(typeof value === "number" && Number.isFinite(value))
+	);
 }
 
 /** The first frame on every transport; `home` lets a client show paths as `~/…`, which stay absolute on the wire. */

@@ -276,6 +276,42 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 		}
 	}, 60_000);
 
+	it("delivers, in order, what a phone asked through a connection that a third one replaced while the first drained", async () => {
+		await using home = new Home();
+		const typed = home.path("typed");
+		const pane = await home.shell(["sh", "-c", `stty -echo; exec cat > ${typed}`]);
+		const service = new Service(home);
+		await using _service = service;
+		const phone = await Phone.create();
+		const device = await service.pair(phone);
+		const networks = [new Network(service.port), new Network(service.port), new Network(service.port)];
+		try {
+			const first = await service.connect(phone, device, networks[0]!.port);
+			const view = await sizing(first, "a", pane);
+			const named = { id: pane.id, pid: pane.pid };
+			first.send({ id: "slow", op: "terminal", do: "command", pane: named, command: 'run-shell "sleep 1"' });
+			view.send([{ t: "first" }, { k: "Enter" }]);
+			await first.ask("terminals");
+			networks[0]!.sleep();
+			// The second is let in while the first drains, and what it asks waits; then the phone moves on again.
+			const second = await service.connect(phone, device, networks[1]!.port);
+			const looks = new ScreenClient(second, "b");
+			looks.open(pane, 100, 30, false);
+			looks.send([{ t: "second" }, { k: "Enter" }]);
+			// Nothing answers it while the first drains: time enough for it to reach the service, on the loopback.
+			await Bun.sleep(200);
+			networks[1]!.sleep();
+			const third = await service.connect(phone, device, networks[2]!.port);
+			const last = new ScreenClient(third, "c");
+			last.open(pane, 100, 30, false);
+			last.send([{ t: "third" }, { k: "Enter" }]);
+			await until(() => fs.readFileSync(typed, "utf8").includes("third"), "what the third typed", 15_000);
+			expect(fs.readFileSync(typed, "utf8")).toBe("first\nsecond\nthird\n");
+		} finally {
+			for (const network of networks) network.stop();
+		}
+	}, 60_000);
+
 	it("waits, as it stops, for a phone that was gone a moment before to give back all it held", async () => {
 		await using home = new Home();
 		const typed = home.path("typed");
@@ -315,8 +351,11 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 		const view = new ScreenClient(link, "a");
 		view.open(pane, 100, 30, false);
 		await view.until(() => view.rows > 0);
-		const line = `${"x".repeat(99)}\n`;
-		const paste = line.repeat(Math.floor(WAITING_INPUT / line.length));
+		// Each character of it takes two bytes in JSON: a frame holds it whole only with room for the envelope.
+		const line = `${'"'.repeat(99)}\n`;
+		const rest = WAITING_INPUT % line.length;
+		const paste = line.repeat(Math.floor(WAITING_INPUT / line.length)) + (rest ? `${'"'.repeat(rest - 1)}\n` : "");
+		expect(paste.length).toBe(WAITING_INPUT);
 		view.send([{ p: paste }]);
 		await until(() => fs.statSync(typed).size === paste.length || undefined, "the whole paste", 30_000);
 		expect(fs.readFileSync(typed, "utf8")).toBe(paste);

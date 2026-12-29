@@ -15,6 +15,7 @@ import { timingSafeEqual } from "node:crypto";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Server, ServerWebSocket } from "bun";
 import { type Hub, type HubClient, readyFrame } from "./hub";
+import { FRAME_BYTES } from "./view";
 import {
 	type DeviceStore,
 	isDeviceKey,
@@ -34,8 +35,8 @@ const MAX_HANDSHAKE_CHARS = 4 * 1024;
 /** What a phone may send ahead of its proof. */
 const MAX_EARLY_CHARS = 64 * 1024;
 const MAX_EARLY_MESSAGES = 32;
-/** A prompt with a few photos. */
-const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+/** A prompt with a few photos, or the largest paste a view takes. */
+const MAX_FRAME_BYTES = FRAME_BYTES;
 /** What a phone may ask while the connection it replaced gives back what it held: a frame of each kind, about. */
 const MAX_HELD_CHARS = 2 * MAX_FRAME_BYTES;
 const PAIRING_MS = 2 * 60_000;
@@ -50,6 +51,8 @@ interface Connection {
 	hub?: HubClient;
 	/** What the phone asks, held until the connections it had before gave back all they held. */
 	held?: string[];
+	/** Settles once what was held went to the client, in its order, before anything of a later connection. */
+	admitted?: Promise<void>;
 }
 
 type Phone = ServerWebSocket<Connection>;
@@ -139,7 +142,8 @@ export class Gateway {
 	#leave(phone: Phone): void {
 		const hub = phone.data.hub;
 		if (!hub) return;
-		const closing = hub.close();
+		// What it asked before it was let in goes first, even once it is gone: nothing of a later connection overtakes it.
+		const closing = (phone.data.admitted ?? Promise.resolve()).then(() => hub.close());
 		this.#closing.add(closing);
 		void closing.finally(() => this.#closing.delete(closing));
 		const device = phone.data.device?.id;
@@ -251,10 +255,8 @@ export class Gateway {
 		const held = phone.data.early ?? [];
 		phone.data.early = undefined;
 		phone.data.held = held;
-		void (this.#settled.get(device.id) ?? Promise.resolve()).then(() => {
+		phone.data.admitted = (this.#settled.get(device.id) ?? Promise.resolve()).then(() => {
 			phone.data.held = undefined;
-			// Gone meanwhile itself: what it asked is nothing.
-			if (!this.#phones.has(phone)) return;
 			for (const text of held) hub.receive(text);
 		});
 	}

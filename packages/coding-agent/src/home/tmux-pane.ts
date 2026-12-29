@@ -430,7 +430,7 @@ function bytesOf(input: Input): number {
 		case "key":
 			return input.name.length;
 		case "command":
-			return input.words.reduce((bytes, word) => bytes + Buffer.byteLength(word) + 1, 0);
+			return Buffer.byteLength(input.written);
 		case "mouse":
 			return 16;
 	}
@@ -439,6 +439,8 @@ function bytesOf(input: Input): number {
 /** A command bound to a key, as its words, and the one who waits to hear whether it ran. */
 interface Command {
 	readonly kind: "command";
+	/** As it was written, which is what it takes while it waits. */
+	readonly written: string;
 	readonly words: readonly string[];
 	readonly ran: PromiseWithResolvers<Keys | undefined>;
 }
@@ -913,7 +915,7 @@ export class TmuxPane implements OpenPane {
 			throw new Error("This needs tmux itself: it names a target of its own");
 		if (!this.#taking) return undefined;
 		const ran = Promise.withResolvers<Keys | undefined>();
-		this.#take({ kind: "command", words, ran });
+		this.#take({ kind: "command", written: command, words, ran });
 		const keys = await ran.promise;
 		if (!keys) return undefined;
 		const window = { ...this.#target, window: keys.window, pane: undefined };
