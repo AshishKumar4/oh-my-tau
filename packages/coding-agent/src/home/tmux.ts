@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { inputFolder, SIZED_BY, TmuxPane, unsizing } from "./tmux-pane";
+import { inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
 import {
 	CHANGED,
 	commandLine,
@@ -287,15 +287,14 @@ class TmuxWorkspace implements Workspace {
 				"list-windows",
 				"-a",
 				"-F",
-				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}`,
+				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}`,
 			]).catch(() => "");
 			for (const line of listed.split("\n")) {
-				const [serverPid = "", window = "", mark = ""] = line.split(FIELD);
-				// Its owner is `<pid>.<n>`, or the pid alone in a mark of an older Home.
-				const pid = Number(mark.split(/[ .]/)[0]);
-				if (!mark || running(pid)) continue;
+				const [serverPid = "", window = "", mark = "", sizer = ""] = line.split(FIELD);
+				const pid = Number((mark || sizer).split(/[ .]/)[0]);
+				if ((!mark && !sizer) || running(pid)) continue;
 				// A Home that ended without giving the size back: the same checks as it would have made on leaving.
-				await tmux(server, unsizing(window, serverPid, mark)).catch(error =>
+				await tmux(server, unsizing(window, serverPid, mark, sizer)).catch(error =>
 					logger.debug("Could not put back the size of a tmux window", { window, error: String(error) }),
 				);
 			}

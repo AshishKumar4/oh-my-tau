@@ -252,6 +252,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			resize: () => {},
 			close: () => {},
 			isPrefix: () => false,
+			knowsPrefix: () => true,
 			takeRoom: () => {},
 			sizing: () => false,
 		};
@@ -288,8 +289,8 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			await where(pty, "line 300 of");
 			const steps: number[] = [];
 			const before = pty.received;
-			// The window stands right of the whole sidebar.
-			const left = 36;
+			// The window stands right of the whole sidebar and the empty column beside it.
+			const left = 37;
 			pty.type(press(left + 1, 5));
 			for (let y = 6; y < 36; y++) {
 				const started = performance.now();

@@ -11,7 +11,7 @@ Home needs [tmux](https://github.com/tmux/tmux) 3.2 or newer. What you start in 
 
 ## The sidebar and the window
 
-Home looks like an app: a sidebar at the left lists everything, and the window of the selected entry fills the rest of the screen. Moving in the sidebar shows each window as it is, cut where it must be; nothing changes in tmux while you only look. Going in, with `Enter` or a click on the window, gives it Home's size and your keys.
+Home looks like an app: a sidebar at the left lists everything, and the window of the selected entry fills the rest of the screen. Moving in the sidebar shows each window as it is, cut where it must be; nothing changes in tmux while you only look. Going in, with `Enter` or a click on the window, gives it Home's size and your keys. A click goes into the window it is on, even when the selection has just moved on and the next window has not come yet. An empty column keeps the window's text off the sidebar.
 
 | Section   | What is in it                                         |
 | --------- | ----------------------------------------------------- |
@@ -20,26 +20,26 @@ Home looks like an app: a sidebar at the left lists everything, and the window o
 | Ready     | Sessions that wait for a message. A dot is a new one  |
 | Terminals | tmux windows without a session                        |
 
-Each session has a tile in its own color, the same as on the phone, and below its name what it asks, what it does now, or what it is about. When something that needs you is out of view, the edge of the list says so. Under 116 columns the sidebar is slim, of tiles only; under 70 columns the sidebar covers the window while you are in the sidebar, and steps aside when you go into the window. A session that you started outside tmux is in the list, but its screen is not.
+Each session has a tile in its own color, the same as on the phone, and below its name what it asks, what it does now, or what it is about. When something that needs you is out of view, the edge of the list says so. Under 117 columns the sidebar is slim, of tiles only; under 70 columns the sidebar covers the window while you are in the sidebar, and steps aside when you go into the window. A session that you started outside tmux is in the list, but its screen is not.
 
 ## Keys
 
-| Key         | What it does                                                               |
-| ----------- | -------------------------------------------------------------------------- |
-| `↑` `↓`     | Select. `j` and `k` work too                                               |
-| `Enter`     | Go into the selected window                                                |
-| `Ctrl+\`    | Between the sidebar and the window. The window goes on as it is            |
-| Prefix, `z` | The window alone, and the sidebar back. Your tmux prefix, such as `Ctrl+B` |
-| `1` … `9`   | Give that answer to the question of the selected session                   |
-| `n`         | Start a session: choose a recent folder, or type a path                    |
-| `t`         | Start a terminal                                                           |
-| `r`         | Resume a saved session                                                     |
-| `e`         | Rename the window                                                          |
-| `x`         | End the session, or close the terminal. Home asks first                    |
-| `/`         | Find by name, topic or folder                                              |
-| `Esc`       | Go one step back                                                           |
-| `q`         | Leave Home. Everything goes on                                             |
-| `?`         | The keys                                                                   |
+| Key         | What it does                                                                 |
+| ----------- | ---------------------------------------------------------------------------- |
+| `↑` `↓`     | Select. `j` and `k` work too                                                 |
+| `Enter`     | Go into the selected window                                                  |
+| `Ctrl+\`    | Between the sidebar and the window. The window goes on as it is              |
+| Prefix, `z` | The window alone, and the sidebar back. Your tmux prefix, such as `Ctrl+B`   |
+| `1` … `9`   | Give that answer to the question of the selected session, if you can read it |
+| `n`         | Start a session: choose a recent folder, or type a path                      |
+| `t`         | Start a terminal                                                             |
+| `r`         | Resume a saved session                                                       |
+| `e`         | Rename the window                                                            |
+| `x`         | End the session, or close the terminal. Home asks first                      |
+| `/`         | Find by name, topic or folder                                                |
+| `Esc`       | Go one step back                                                             |
+| `q`         | Leave Home. Everything goes on                                               |
+| `?`         | The keys                                                                     |
 
 The mouse works too: click an entry to select it, click it again or click its window to go in.
 

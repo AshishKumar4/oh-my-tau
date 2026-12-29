@@ -7,7 +7,8 @@
 import * as os from "node:os";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
-import { padTo, sliceColumns, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { padTo, sliceCells, sliceColumns, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatCompactAge, mixHex } from "@oh-my-pi/pi-utils";
 import type { Question } from "../../../../home/question";
@@ -18,6 +19,7 @@ import {
 	type Mode,
 	paneKey,
 	plain,
+	type Rect,
 	type Section,
 	SECTIONS,
 } from "../../../apps/home/model";
@@ -418,6 +420,45 @@ function keyLines(theme: Theme, palette: Palette, width: number): string[] {
 	return lines;
 }
 
+/**
+ * Columns `start` to `end` of `text`: a wide character that crosses `start` leaves a blank in its place, so what
+ * follows stays in its columns.
+ */
+function columnsOf(text: string, start: number, end: number): string {
+	const crosses = sliceCells(text, 0, start, false).width > start;
+	return crosses ? ` ${sliceColumns(text, start + 1, end)}` : sliceColumns(text, start, end);
+}
+
+/** Whitespace as one space, for text that may break across rows. */
+const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/**
+ * The options of `question` the user can read in the pane drawn in `view`: those whose whole label shows, not under
+ * what Home draws over it, nor out of view where the sidebar covers it.
+ */
+function readableOptions(question: Question, view: PaneView, layout: Layout, covers: readonly Rect[]): Set<number> {
+	if (!view.isLive) return new Set();
+	const { side, window } = layout;
+	const parts: string[] = [];
+	for (const [row, text] of view.rows.entries()) {
+		// The pane's columns the screen shows on this row: right of the sidebar, outside what covers them.
+		let spans = [[Math.max(0, side - window.left), window.columns]];
+		for (const rect of covers) {
+			if (row < rect.row || row >= rect.row + rect.rows) continue;
+			const [from, to] = [rect.col - window.left, rect.col + rect.columns - window.left];
+			spans = spans.flatMap(([a, b]) =>
+				[
+					[a, Math.min(b, from)],
+					[Math.max(a, to), b],
+				].filter(([x, y]) => x < y),
+			);
+		}
+		for (const [a, b] of spans) parts.push(stripEscapes(sliceColumns(text, a, b)));
+	}
+	const seen = flat(parts.join(" "));
+	return new Set(question.options.flatMap((option, at) => (seen.includes(flat(option.label)) ? [at] : [])));
+}
+
 /** What fills the window: what is to be chosen, the window beside the selected row, or why there is none. */
 function windowLines(model: HomeModel, cx: PaintContext, palette: Palette, layout: Layout): Line[] | PaneView {
 	const { columns, rows } = layout.window;
@@ -457,7 +498,11 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 			at >= firstOver
 				? onGround(` ${over[at - firstOver]}`, palette.bg(palette.raised), layout.window.columns)
 				: drawnRow;
-		const beside = layout.window.left > 0 ? pane : sliceColumns(pane, layout.side, layout.window.columns);
+		// Beside the sidebar, past an empty column on the window's ground; under it, the part it leaves.
+		const beside =
+			layout.window.left > 0
+				? `${" ".repeat(layout.window.left - layout.side)}${pane}`
+				: columnsOf(pane, layout.side, layout.window.columns);
 		const left = side[at]?.text ?? "";
 		rows.push(left ? `${left}${RESET}${beside}${beside ? RESET : ""}` : `${pane}${pane ? RESET : ""}`);
 		const act = side[at]?.act;
@@ -466,27 +511,42 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 		if (chosen && at < height)
 			hits.push({ node, act: chosen, row: at, col: layout.window.left, width: layout.window.columns, height: 1 });
 	}
-	// The user sees the selected row, and what it asks: all its options in its window, or as far as Home draws them.
-	const row = model.current();
-	const question = row && model.questionOf(row);
-	const drawnAnswers = isView ? 0 : window.filter(line => line.act?.startsWith("answer:")).length;
-	const shown = model.shown();
-	const inWindow = row !== undefined && shown !== undefined && shown.key === paneKey(row);
-	model.shows(row, question && inWindow ? question.options.length : drawnAnswers);
-	// The keys, over the middle of the window.
+	// What Home draws over the window: what it asks or tells at the foot, and the keys over the middle.
+	const covers: Rect[] = [];
+	if (over.length > 0)
+		covers.push({ row: firstOver, col: layout.side, rows: over.length, columns: width - layout.side });
 	if (model.keysShown()) {
 		const span = Math.min(66, layout.window.columns - 2);
 		const left = layout.window.left + Math.max(0, Math.floor((layout.window.columns - span) / 2));
 		const panel = keyLines(cx.theme, palette, span);
 		const top = Math.max(0, Math.floor((height - panel.length) / 2));
-		for (const [at, line] of panel.entries()) {
-			const row = rows[top + at];
-			if (row === undefined) break;
+		const shownRows = Math.min(panel.length, height - top);
+		covers.push({ row: top, col: left, rows: shownRows, columns: span });
+		for (const [at, line] of panel.slice(0, shownRows).entries()) {
+			const row = rows[top + at]!;
 			const panelRow = onGround(line, palette.bg(palette.raised), span);
 			rows[top + at] =
-				`${sliceColumns(row, 0, left)}${RESET}${panelRow}${RESET}${sliceColumns(row, left + span, width)}`;
+				`${padTo(sliceColumns(row, 0, left), left)}${RESET}${panelRow}${RESET}${columnsOf(row, left + span, width)}`;
 		}
 	}
+	// The selected row as the user sees it, with the options of its question they can read: in its own pane, or
+	// as Home draws them where nothing covers them.
+	const row = model.current();
+	const question = row && model.questionOf(row);
+	const shown = isView ? model.shown() : undefined;
+	const isCovered = (at: number) => covers.some(rect => at >= rect.row && at < rect.row + rect.rows);
+	const answers = !question
+		? new Set<number>()
+		: isView
+			? shown && row && shown.key === paneKey(row)
+				? readableOptions(question, window, layout, covers)
+				: new Set<number>()
+			: new Set(
+					window.flatMap((line, at) =>
+						line.act?.startsWith("answer:") && !isCovered(at) ? [Number(line.act.slice(7))] : [],
+					),
+				);
+	model.paints({ row, answers, pane: shown, layout, covers });
 	const mode = model.mode();
 	if (mode === "find" || mode === "rename") {
 		// At the foot of the sidebar, or over that of the window.
