@@ -6,11 +6,16 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { readLines } from "@oh-my-pi/pi-utils";
+import { pairProof } from "../../src/remote/identity";
 import { STALL_MS } from "../../src/remote/view";
 import { FIXTURE, until } from "../home/lab";
-import { Network, Phone, type PhoneLink, Service } from "./phone";
+import { Network, Phone, PhoneLink, Service } from "./phone";
 import { ScreenClient } from "./screen-client";
-import { Home } from "./wire";
+import { type Frame, Home } from "./wire";
+
+const PAIRED_SERVICE = path.join(import.meta.dir, "fixtures", "paired-service.ts");
 
 /** A home with one shell, a service, and a phone paired with it. */
 async function setUp(home: Home) {
@@ -33,6 +38,47 @@ const sizeIs = (home: Home, window: string, size: string, what: string, ms?: num
 	until(async () => (await home.windowSize(window)) === size, what, ms);
 
 describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
+	it("pairs an app with the service a shell starts for it, and leaves nothing behind", async () => {
+		const child = Bun.spawn([process.execPath, PAIRED_SERVICE], {
+			env: { PATH: Bun.env.PATH ?? "", TMPDIR: Bun.env.TMPDIR ?? "", HOST: "127.0.0.1" },
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const lines = readLines(child.stdout)[Symbol.asyncIterator]();
+		const next = async () => JSON.parse(new TextDecoder().decode((await lines.next()).value)) as Frame;
+		const { home } = (await next()) as { home: string };
+		const link = new URL(String((await next()).link));
+		expect(link.protocol).toBe("omp-remote:");
+		const [host, port, fingerprint, secret] = ["host", "port", "fp", "secret"].map(key =>
+			link.searchParams.get(key)!,
+		);
+		expect(host).toBe("127.0.0.1");
+
+		const phone = await Phone.create();
+		const pairing = new PhoneLink(Number(port));
+		const hello = await pairing.next(frame => frame.t === "hello");
+		const proof = await pairProof(
+			Uint8Array.from(Buffer.from(secret, "base64url")),
+			fingerprint,
+			String(hello.nonce),
+			phone.key,
+		);
+		pairing.send({ t: "pair", name: "iPhone", key: phone.key, proof: proof.toString("base64url") });
+		const { device } = await pairing.next(frame => frame.t === "paired");
+		expect(await next()).toEqual({ paired: device });
+		expect((await next()).link).toStartWith("omp-remote://pair?");
+
+		const hub = await PhoneLink.connect(Number(port), phone, String(device), fingerprint);
+		await hub.next(frame => frame.t === "ready");
+		const terminals = (await hub.ask("terminals")).data as { group: string }[];
+		expect(terminals.map(terminal => terminal.group)).toEqual(["work"]);
+
+		child.stdin.end();
+		expect(await child.exited).toBe(0);
+		expect(fs.existsSync(home)).toBe(false);
+	}, 60_000);
+
 	it("shows a terminal over TLS, sized to the phone, as tmux has it, and passes on what it types", async () => {
 		await using home = new Home();
 		const { pane, service, phone, device } = await setUp(home);

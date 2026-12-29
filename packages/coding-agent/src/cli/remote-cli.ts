@@ -6,7 +6,14 @@ import * as readline from "node:readline/promises";
 import { formatAge, hasFsCode, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
-import { type DeviceStatus, askService, connectService, type PairOffer, serveRemote } from "../remote/service";
+import {
+	type DeviceStatus,
+	askService,
+	connectService,
+	type PairOffer,
+	pairLink,
+	serveRemote,
+} from "../remote/service";
 import { cfgRemoteHost } from "../remote/settings";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 import { encodeQr, qrHalfBlocks } from "../ui/transcript/figures/qr";
@@ -110,8 +117,7 @@ async function pair(): Promise<void> {
 }
 
 function qr(host: string, offer: PairOffer): string {
-	const query = new URLSearchParams({ host, port: String(offer.port), fp: offer.fingerprint, secret: offer.secret });
-	const rows = qrHalfBlocks(encodeQr(`omp-remote://pair?${query}`), "dark");
+	const rows = qrHalfBlocks(encodeQr(pairLink(host, offer)), "dark");
 	return rows.map(row => ` \x1b[47m\x1b[30m${row}\x1b[0m`).join("\n");
 }
 

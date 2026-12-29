@@ -12,11 +12,9 @@
  *   const view = new ScreenClient(link, "a");             // as over stdio
  */
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { spyOn } from "bun:test";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { getBaseConfigRoot, isRecord } from "@oh-my-pi/pi-utils";
+import { getConfigDirName, isRecord } from "@oh-my-pi/pi-utils";
 import { connectPayload, pairProof } from "../../src/remote/identity";
 import { connectService } from "../../src/remote/service";
 import { until } from "../home/lab";
@@ -46,21 +44,32 @@ export class Phone {
 	}
 }
 
-/** `omp remote serve` in a home of its own, on a port of its own, which it tells as it offers pairing. */
+/** The private socket of a {@link Service}: one frame each way at a time, as JSON. */
+export interface Control {
+	send(frame: Frame): void;
+	next(match: (frame: Frame) => boolean): Promise<Frame>;
+	close(): void;
+}
+
+/** `omp remote serve` in a home of its own, on `port` or one of its own, which it tells as it offers pairing. */
 export class Service implements AsyncDisposable {
 	readonly #home: Home;
 	readonly child: Bun.Subprocess<"ignore", "ignore", "pipe">;
 	port = 0;
 	fingerprint = "";
 
-	constructor(home: Home) {
+	constructor(home: Home, port = 0) {
 		this.#home = home;
-		this.child = Bun.spawn([process.execPath, SERVE], { env: home.env, stdout: "ignore", stderr: "pipe" });
+		this.child = Bun.spawn([process.execPath, SERVE], {
+			env: { ...home.env, PORT: String(port) },
+			stdout: "ignore",
+			stderr: "pipe",
+		});
 	}
 
 	/** Pairs `phone` as `omp remote pair` does, confirmed at the PC; answers its device id. */
 	async pair(phone: Phone): Promise<string> {
-		const control = await this.#control();
+		const control = await this.control();
 		try {
 			control.send({ op: "pair" });
 			const { offer } = (await control.next(frame => isRecord(frame.offer))) as {
@@ -83,7 +92,7 @@ export class Service implements AsyncDisposable {
 
 	/** Removes a phone, as `omp remote remove` does; answers whether it was paired. */
 	async remove(device: string): Promise<boolean> {
-		const control = await this.#control();
+		const control = await this.control();
 		try {
 			control.send({ op: "remove", id: device });
 			return (await control.next(frame => "removed" in frame)).removed === true;
@@ -100,29 +109,20 @@ export class Service implements AsyncDisposable {
 	}
 
 	/** The service's private socket, once it listens, as the other `omp remote` commands reach it. */
-	async #control(): Promise<{
-		send(frame: Frame): void;
-		next(match: (frame: Frame) => boolean): Promise<Frame>;
-		close(): void;
-	}> {
+	async control(): Promise<Control> {
 		const frames: Frame[] = [];
 		let heard = Promise.withResolvers<void>();
-		const homedir = spyOn(os, "homedir").mockReturnValue(this.#home.env.HOME!);
-		let connection: Awaited<ReturnType<typeof connectService>>;
-		try {
-			const endpoint = ipcEndpoint(path.join(getBaseConfigRoot(), "run"), "remote");
-			await until(() => fs.existsSync(endpoint), "the service");
-			connection = await connectService(
-				frame => {
-					frames.push(frame);
-					heard.resolve();
-					heard = Promise.withResolvers<void>();
-				},
-				() => {},
-			);
-		} finally {
-			homedir.mockRestore();
-		}
+		const root = path.join(this.#home.env.HOME!, getConfigDirName());
+		await until(() => fs.existsSync(ipcEndpoint(path.join(root, "run"), "remote")), "the service", 30_000);
+		const connection = await connectService(
+			frame => {
+				frames.push(frame);
+				heard.resolve();
+				heard = Promise.withResolvers<void>();
+			},
+			() => {},
+			root,
+		);
 		return {
 			send: frame => connection.send(JSON.stringify(frame)),
 			next: async match => {
