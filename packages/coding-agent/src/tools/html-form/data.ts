@@ -147,7 +147,7 @@ export function defaultFormData(form: HtmlForm): HtmlFormData {
  * before it (`<p>Which database?</p>` above a radio group), else its section
  * title, else a lone option's label (a single checkbox), else its name.
  */
-export function fieldQuestions(form: HtmlForm): Map<FormField, string> {
+export function fieldQuestions(form: Pick<HtmlForm, "sections">): Map<FormField, string> {
 	const questions = new Map<FormField, string>();
 	for (const section of form.sections) {
 		const title = spansText(section.title);
@@ -244,7 +244,7 @@ export function formContext(form: HtmlForm): string[] {
  * that already is the field's question ({@link fieldQuestions}) is left out.
  * Parts are separated by blank lines; a field without context maps to `""`.
  */
-export function fieldContexts(form: HtmlForm): Map<FormField, string> {
+export function fieldContexts(form: Pick<HtmlForm, "sections">): Map<FormField, string> {
 	const questions = fieldQuestions(form);
 	const parts = new Map<FormField, string[]>();
 	let pending: string[] = [];

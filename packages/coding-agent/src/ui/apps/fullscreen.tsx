@@ -92,6 +92,8 @@ export async function presentFullscreen<T>(
 export interface StandaloneOptions {
 	/** Terminal title while the app runs. */
 	readonly title?: string;
+	/** It hands the terminal over and takes it back: nothing of it is for the terminal's own scrollback. */
+	readonly ownsScreen?: boolean;
 }
 
 /**
@@ -105,7 +107,12 @@ export async function withStandaloneShell<T>(
 	ensureTheme();
 	const shell = new Shell();
 	// Every program's surface is a session surface to Tern, as its styles expect.
-	await shell.start({ theme: currentTheme, role: "omp.session", ...(options.title ? { title: options.title } : {}) });
+	await shell.start({
+		theme: currentTheme,
+		role: "omp.session",
+		...(options.title ? { title: options.title } : {}),
+		...(options.ownsScreen ? { screen: () => "fullscreen" as const } : {}),
+	});
 	try {
 		return await run(shell);
 	} finally {

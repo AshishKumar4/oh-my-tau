@@ -28,9 +28,9 @@ function headerOf(row: HomeRow, model: HomeModel): WindowHeader {
 }
 
 /** Settles once the user is back from the window of `row`. */
-async function stayIn(workspace: Workspace, window: string, row: HomeRow, model: HomeModel): Promise<void> {
+async function stayIn(workspace: Workspace, screen: string, row: HomeRow, model: HomeModel): Promise<void> {
 	let header = headerOf(row, model);
-	const open = workspace.open(window, header);
+	const open = workspace.open(screen, header);
 	const timer = setInterval(() => {
 		const next = headerOf(model.latest(row) ?? row, model);
 		if (Bun.deepEquals(next, header)) return;
@@ -56,15 +56,15 @@ export async function runHome(): Promise<void> {
 	});
 	const workspace = tmuxWorkspace();
 	try {
-		await runStandalone({ title: "Omoi" }, ({ shell, rows }) => {
+		await runStandalone({ title: "Omoi", ownsScreen: true }, ({ shell, rows }) => {
 			const done = Promise.withResolvers<void>();
 			const model: HomeModel = new HomeModel({
 				hub: link,
 				workspace,
 				cwd: process.cwd(),
 				open: async row => {
-					const { window } = row;
-					if (window && shell.host) await shell.host.suspend(() => stayIn(workspace, window.id, row, model));
+					const { screen } = row;
+					if (screen && shell.host) await shell.host.suspend(() => stayIn(workspace, screen, row, model));
 				},
 				quit: done.resolve,
 			});

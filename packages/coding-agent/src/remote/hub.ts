@@ -35,6 +35,7 @@ import {
 import type { RpcExtensionUIRequest, RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import { RpcFrameDecoder } from "../modes/rpc/rpc-frame";
 import { isClosedTodo } from "../tools/details/todo";
+import { parseHtmlForm } from "../tools/html-form/parse";
 import { nameCard } from "../utils/title-card";
 import { type ProcessTerminal, processTerminals } from "../utils/process-terminals";
 import {
@@ -196,7 +197,7 @@ function lastLine(text: string): string | undefined {
 class SessionWatch {
 	readonly #pid: number;
 	readonly #changed: (delay?: number) => void;
-	readonly #closed: () => void;
+	readonly #closed: (wasReady: boolean) => void;
 	#socket: Socket;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
@@ -218,7 +219,7 @@ class SessionWatch {
 	#transcript: Transcript | undefined;
 	#leaf: string | null = null;
 
-	constructor(pid: number, changed: (delay?: number) => void, closed: () => void) {
+	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void) {
 		this.#pid = pid;
 		this.#changed = changed;
 		this.#closed = closed;
@@ -240,10 +241,11 @@ class SessionWatch {
 		socket.on("data", read);
 		socket.on("error", () => {});
 		socket.on("close", () => {
+			const wasReady = this.#ready;
 			this.#ready = false;
 			this.#dialogs.clear();
 			this.#changed();
-			this.#closed();
+			this.#closed(wasReady);
 		});
 		const requests = [
 			{ type: "negotiate_protocol", protocolVersion: 2 },
@@ -286,6 +288,8 @@ class SessionWatch {
 		const show = async (): Promise<void> => {
 			const added = await transcript.since(this.#leaf);
 			const entries = added ?? (await transcript.page()).entries;
+			// The socket opened meanwhile, or another file took its place.
+			if (this.#transcript !== transcript) return;
 			this.#leaf = transcript.leaf;
 			for (const entry of entries) this.#entry(entry);
 			this.#changed(LINE_DELAY_MS);
@@ -339,11 +343,25 @@ class SessionWatch {
 
 	close(): void {
 		this.#isClosed = true;
-		this.#transcript?.close();
+		this.#closeTranscript();
 		this.#socket.destroy();
 	}
 
+	#closeTranscript(): void {
+		this.#transcript?.close();
+		this.#transcript = undefined;
+	}
+
+	/** The snapshot has all of it, also of another conversation than before. */
 	#show(snapshot: RpcFollowSnapshot): void {
+		[this.#said, this.#tool, this.#output, this.#problem, this.#asks] = [
+			"",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		];
+		[this.#askedAt, this.#lastAt, this.#model, this.#isBusy] = [undefined, undefined, undefined, false];
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
 		const reply = runningReply(snapshot) ?? [];
@@ -405,8 +423,7 @@ class SessionWatch {
 			case "response":
 				if (frame.command !== "follow" || !isRecord(frame.data)) return;
 				this.#ready = true;
-				this.#transcript?.close();
-				this.#transcript = undefined;
+				this.#closeTranscript();
 				this.#show(frame.data as unknown as RpcFollowSnapshot);
 				break;
 			case "snapshot":
@@ -434,7 +451,11 @@ class SessionWatch {
 			case "extension_ui_request": {
 				const request = frame as RpcExtensionUIRequest;
 				if (request.method === "cancel") this.#dialogs.delete(request.targetId);
-				else if (request.method === "select" || request.method === "editor" || request.method === "form_fields")
+				// A form that waited before this connection chose its format.
+				else if (request.method === "form") {
+					const { sections, cards } = parseHtmlForm(request.html);
+					this.#dialogs.set(request.id, { ...request, method: "form_fields", form: { sections, cards } });
+				} else if (request.method === "select" || request.method === "editor" || request.method === "form_fields")
 					this.#dialogs.set(request.id, request);
 				else return;
 				break;
@@ -613,14 +634,16 @@ export class Hub {
 	}
 
 	#watch(pid: number): void {
-		const joinedAt = Date.now();
+		let waitsSince = Date.now();
 		const watch = new SessionWatch(
 			pid,
 			delay => this.#changed(delay),
-			() => {
+			wasReady => {
 				if (this.#watches.get(pid) !== watch) return;
 				this.#readIfSilent(this.#peers.get(pid));
-				if (Date.now() - joinedAt > SOCKET_WAIT_MS) return;
+				// A session that restarts keeps its pid and opens its socket anew.
+				if (wasReady) waitsSince = Date.now();
+				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
 				setTimeout(() => watch.retry(), SOCKET_RETRY_MS).unref();
 			},
 		);
@@ -638,6 +661,7 @@ export class Hub {
 
 	/** Tell every phone what differs, at most once per {@link CHANGE_DELAY_MS}. */
 	#changed(delay = CHANGE_DELAY_MS): void {
+		if (this.#lifetime.signal.aborted) return;
 		const at = Date.now() + delay;
 		if (this.#timer && this.#due <= at) return;
 		clearTimeout(this.#timer);
@@ -683,7 +707,10 @@ export class Hub {
 				return startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
 			case "end": {
 				const pid = Number(request.pid);
-				if (!this.#peers.has(pid)) throw new Error("This session is not running any more");
+				const peer = this.#peers.get(pid);
+				if (!peer) throw new Error("This session is not running any more");
+				if (typeof request.sessionId === "string" && request.sessionId !== peer.sessionId)
+					throw new Error("Its terminal shows another conversation now");
 				// As closing its terminal does: the session saves and can be resumed.
 				process.kill(pid, "SIGTERM");
 				return {};

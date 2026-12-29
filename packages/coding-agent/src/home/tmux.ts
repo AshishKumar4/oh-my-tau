@@ -533,7 +533,9 @@ class TmuxWorkspace implements Workspace {
 	async start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }> {
 		const server = this.#servers[0]!;
 		const argv = command?.length ? ["--", ...loginShell(command)] : [];
-		const options = ["-d", "-c", tmuxLiteral(cwd), "-P", "-F", "#{window_id} #{pane_pid}", ...argv].map(quote).join(" ");
+		const options = ["-d", "-c", tmuxLiteral(cwd), "-P", "-F", "#{window_id} #{pane_pid}", ...argv]
+			.map(quote)
+			.join(" ");
 		const scope = inService() ? $which("systemd-run") : null;
 		const exists = `#{S:#{?#{==:#{session_name},${START_SESSION}},1,}}`;
 		const started = await tmux(

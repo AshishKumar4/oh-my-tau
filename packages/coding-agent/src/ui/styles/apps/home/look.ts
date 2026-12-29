@@ -11,7 +11,7 @@ import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatCompactAge } from "@oh-my-pi/pi-utils";
 import type { Question } from "../../../../home/question";
-import { type HomeModel, type HomeRow, type Mode, type Section, SECTIONS } from "../../../apps/home/model";
+import { type HomeModel, type HomeRow, type Mode, plain, type Section, SECTIONS } from "../../../apps/home/model";
 import { keyLabel } from "../../../keys/hints";
 import { shortenPath } from "../../../../utils/render-utils";
 
@@ -24,6 +24,7 @@ const LIST_MAX = 58;
 const CHOOSER_WIDTH = 88;
 /** Lines of a question that stand above its options. */
 const CONTEXT_LINES = 6;
+const TITLE_LINES = 4;
 
 /** The mark and the name in the colors of the logo. */
 const BRAND: readonly (readonly [string, string])[] = [
@@ -127,7 +128,7 @@ function listLines(model: HomeModel, cx: PaintContext, width: number, height: nu
 						? (session?.line ?? session?.todo)
 						: undefined;
 			if (below) {
-				const text = `  ${theme.fg(row.section === "asks" ? "warning" : "dim", below.replace(/\s+/g, " "))}`;
+				const text = `  ${theme.fg(row.section === "asks" ? "warning" : "dim", plain(below))}`;
 				lines.push({ act, text: selectable(text, isSelected, width, theme) });
 			}
 			// The first of a section brings its heading into view.
@@ -138,28 +139,40 @@ function listLines(model: HomeModel, cx: PaintContext, width: number, height: nu
 	return lines.slice(model.top, model.top + height);
 }
 
-/** At most `height` lines: what can be answered counts more than what explains it. */
-function questionLines(question: Question, theme: Theme, width: number, height: number): Line[] {
-	const lines: Line[] = wrap(question.title, width - 1).map(text => ({
-		text: ` ${theme.style("strong", theme.fg("warning", text))}`,
-	}));
-	const context = question.context.flatMap(text => wrap(text, width - 1));
-	const answers = Math.max(1, question.options.length);
-	const room = Math.max(0, Math.min(CONTEXT_LINES, height - lines.length - answers - 1));
-	const shown = context.length > room ? context.slice(0, Math.max(0, room - 1)) : context;
-	for (const text of shown) lines.push({ text: ` ${theme.fg("muted", text)}` });
-	if (shown.length < context.length && room > 0) lines.push({ text: ` ${theme.fg("dim", theme.symbols.ellipsis)}` });
-	if (height > lines.length + answers) lines.push(blank);
-	for (const [at, option] of question.options.entries()) {
+/**
+ * At most `height` lines: what can be answered counts more than what explains it. `options` tells how many of the
+ * answers are among them; one that is not in sight cannot be given here.
+ */
+function questionLines(
+	question: Question,
+	theme: Theme,
+	width: number,
+	height: number,
+): { lines: Line[]; options: number } {
+	const title = wrap(question.title, width - 1).slice(0, Math.max(1, Math.min(TITLE_LINES, height - 1)));
+	const all = question.options.length;
+	const room = Math.max(1, height - title.length);
+	const options = all <= room ? all : room - 1;
+	const answers = question.options.slice(0, options).map((option, at): Line => {
 		const detail = option.detail ? `  ${theme.fg("muted", option.detail)}` : "";
-		lines.push({ act: `answer:${at}`, text: ` ${theme.fg("accent", String(at + 1))}  ${option.label}${detail}` });
-	}
-	if (question.options.length === 0)
-		lines.push({
-			act: "key:enter",
-			text: ` ${theme.fg("accent", keyLabel(theme, "enter"))}  ${theme.fg("muted", "answer it there")}`,
+		return { act: `answer:${at}`, text: ` ${theme.fg("accent", String(at + 1))}  ${option.label}${detail}` };
+	});
+	if (options < all || all === 0) {
+		const says = all === 0 ? "answer it there" : `see all ${all} answers`;
+		answers.push({
+			act: "open",
+			text: ` ${theme.fg("accent", keyLabel(theme, "enter"))}  ${theme.fg("muted", says)}`,
 		});
-	return lines;
+	}
+	const context = question.context.flatMap(text => wrap(text, width - 1));
+	const left = Math.max(0, Math.min(CONTEXT_LINES, height - title.length - answers.length - 1));
+	const shown = context.length > left ? [...context.slice(0, Math.max(0, left - 1)), theme.symbols.ellipsis] : context;
+	const lines: Line[] = [
+		...title.map(text => ({ text: ` ${theme.style("strong", theme.fg("warning", text))}` })),
+		...shown.slice(0, left).map(text => ({ text: ` ${theme.fg("muted", text)}` })),
+	];
+	if (height > lines.length + answers.length) lines.push(blank);
+	return { lines: [...lines, ...answers].slice(0, height), options };
 }
 
 function facts(row: HomeRow): string {
@@ -167,12 +180,12 @@ function facts(row: HomeRow): string {
 	const cwd = session?.cwd ?? window?.cwd;
 	const agents = session?.runningAgents ?? 0;
 	return [
-		cwd && shortenPath(cwd),
-		session?.model,
+		cwd && plain(shortenPath(cwd)),
+		session?.model && plain(session.model),
 		session?.contextPercent !== undefined && `${Math.round(session.contextPercent)}% context`,
 		session?.todos && `${session.todos[0]} of ${session.todos[1]} done`,
 		agents > 0 && `${agents} agent${agents === 1 ? "" : "s"}`,
-		!session && window?.command,
+		!session && window?.command && plain(window.command),
 	]
 		.filter(Boolean)
 		.join(" · ");
@@ -191,8 +204,15 @@ function sideLines(row: HomeRow, model: HomeModel, cx: PaintContext, width: numb
 		rule,
 	];
 	if (row.session?.problem)
-		head.push(...wrap(row.session.problem, width - 1).map(text => ({ text: ` ${theme.fg("error", text)}` })), blank);
-	if (question) head.push(...questionLines(question, theme, width, height - head.length), rule);
+		head.push(
+			...wrap(plain(row.session.problem), width - 1)
+				.slice(0, CONTEXT_LINES)
+				.map(text => ({ text: ` ${theme.fg("error", text)}` })),
+			blank,
+		);
+	const asked = question && questionLines(question, theme, width, Math.max(1, height - head.length));
+	model.shows(question, asked?.options ?? 0);
+	if (asked) head.push(...asked.lines, rule);
 	const room = Math.max(0, height - head.length);
 	const picture = [...model.picture()];
 	while (picture.length > 0 && !picture.at(-1)?.trim()) picture.pop();
@@ -202,7 +222,7 @@ function sideLines(row: HomeRow, model: HomeModel, cx: PaintContext, width: numb
 			{ text: ` ${theme.fg("dim", "It runs in a terminal outside tmux, so its screen is not here.")}` },
 		];
 	const shown = room > 0 ? picture.slice(-room) : [];
-	return [...head, ...shown.map(text => ({ act: "key:enter", text: ` ${truncate(text, width - 1)}\x1b[0m` }))];
+	return [...head, ...shown.map(text => ({ act: "open", text: ` ${truncate(text, width - 1)}\x1b[0m` }))];
 }
 
 function chooserLines(model: HomeModel, cx: PaintContext, width: number, height: number): Line[] {
@@ -229,7 +249,7 @@ function chooserLines(model: HomeModel, cx: PaintContext, width: number, height:
 			const detail = choice.detail ? `  ${theme.fg("muted", choice.detail)}` : "";
 			const when = choice.at === undefined ? "" : theme.fg("dim", age(model.now() - choice.at));
 			const text = spread(` ${choice.label}${detail}`, when, width - 2);
-			return { act: `choice:${top + offset}`, text: selectable(text, top + offset === chosen, width, theme) };
+			return { act: `choice:${choice.key}`, text: selectable(text, top + offset === chosen, width, theme) };
 		}),
 	];
 }
@@ -330,11 +350,12 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 	let cursor: Block["cursor"];
 
 	const put = (lines: readonly Line[], col: number, span: number) => {
-		for (const [at, { act }] of lines.entries())
+		for (const [at, { act }] of lines.slice(0, bodyHeight).entries())
 			if (act) hits.push({ node, act, row: 2 + at, col, width: span, height: 1 });
 	};
 	const row = model.current();
 	if (model.isChoosing()) {
+		model.shows(undefined, 0);
 		const span = Math.min(CHOOSER_WIDTH, width);
 		const left = Math.floor((width - span) / 2);
 		const lines = chooserLines(model, cx, span, bodyHeight);
@@ -342,6 +363,7 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 		for (let at = 0; at < bodyHeight; at++) rows.push(`${" ".repeat(left)}${truncate(lines[at]?.text ?? "", span)}`);
 		cursor = { row: 3, col: Math.min(width - 1, left + 3 + visibleWidth(model.input())) };
 	} else if (!row || model.isLoading()) {
+		model.shows(undefined, 0);
 		const lines = emptyLines(model, cx, width, bodyHeight);
 		for (let at = 0; at < bodyHeight; at++) rows.push(truncate(lines[at]?.text ?? "", width));
 	} else if (width >= WIDE) {
@@ -356,9 +378,10 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 			rows.push(`${padTo(list[at]?.text ?? "", span)}${line}${truncate(lines[at]?.text ?? "", side)}`);
 	} else {
 		const question = model.question();
-		const asked = question ? questionLines(question, theme, width, Math.floor(bodyHeight * 0.6)) : [];
-		const list = listLines(model, cx, width, bodyHeight - (asked.length > 0 ? asked.length + 1 : 0));
-		const lines = asked.length > 0 ? [...list, blank, ...asked] : list;
+		const asked = question && questionLines(question, theme, width, Math.floor(bodyHeight * 0.6));
+		model.shows(question, asked?.options ?? 0);
+		const list = listLines(model, cx, width, bodyHeight - (asked ? asked.lines.length + 1 : 0));
+		const lines = asked ? [...list, blank, ...asked.lines] : list;
 		put(lines, 0, width);
 		for (let at = 0; at < bodyHeight; at++) rows.push(truncate(lines[at]?.text ?? "", width));
 	}

@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type Accessor, batch, computed, signal } from "@oh-my-pi/pi-tui";
 import type { KeyEvent } from "@oh-my-pi/pi-tui/events";
+import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
@@ -19,6 +20,8 @@ import { shortenPath } from "../../../utils/render-utils";
 const WINDOWS_MS = 1_000;
 const PICTURE_MS = 400;
 const NOTICE_MS = 5_000;
+/** A question that has just come up takes no answer: the key was meant for what stood there before. */
+const NEW_QUESTION_MS = 300;
 /** Until then the list fills up, and its first row is the selected one. */
 const FILL_MS = 3_000;
 
@@ -36,6 +39,8 @@ export interface HomeRow {
 	since: number;
 	session?: HubSession;
 	window?: TerminalWindow;
+	/** What Home shows and opens of it: the pane of the session, where it shares a window, or the window. */
+	screen?: string;
 }
 
 /** The selected row, and what stands in for it once it is gone: what is in its window now, or its neighbor. */
@@ -70,24 +75,29 @@ export interface HomeOptions {
 	quit(): void;
 }
 
-const shown = (cwd: string): string => shortenPath(cwd);
+/** Text from elsewhere on one row: titles, names and paths may hold escape sequences. */
+export const plain = (text: string): string => flattenLine(stripControl(text));
+const shown = (cwd: string): string => plain(shortenPath(cwd));
+/** What only a press does: held down, it would go on with whatever comes next. */
+const REPEATS = /^(up|down|pageUp|pageDown|j|k|backspace|ctrl\+[npw]|alt\+backspace)$/;
 
 function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow[]): HomeRow[] {
 	const taken = new Set<string>();
 	const rows: HomeRow[] = [];
 	for (const session of sessions) {
 		const { tty, status } = session;
-		const window = tty ? windows.find(({ ttys }) => ttys.includes(tty)) : undefined;
+		const window = tty ? windows.find(({ panes }) => panes.some(pane => pane.tty === tty)) : undefined;
 		if (window) taken.add(window.id);
 		const card = session.title ? splitCardTitle(session.title) : undefined;
 		rows.push({
 			key: `s${session.pid}`,
 			section: status === "asking" || session.problem ? "asks" : status === "working" ? "working" : "ready",
-			name: session.name ?? card?.code ?? path.basename(session.cwd ?? session.project),
-			topic: card?.title ?? session.title ?? shown(session.cwd ?? session.project),
+			name: plain(window?.name ?? session.name ?? card?.code ?? path.basename(session.cwd ?? session.project)),
+			topic: plain(card?.title ?? session.title ?? shown(session.cwd ?? session.project)),
 			since: session.since,
 			session,
 			window,
+			screen: window && (window.panes.length > 1 ? window.panes.find(pane => pane.tty === tty)?.id : window.id),
 		});
 	}
 	for (const window of windows) {
@@ -95,10 +105,11 @@ function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow
 		rows.push({
 			key: window.id,
 			section: "terminals",
-			name: window.name ?? window.command ?? "shell",
-			topic: [window.name ? window.command : undefined, shown(window.cwd)].filter(Boolean).join("  "),
+			name: plain(window.name ?? window.command ?? "shell"),
+			topic: plain([window.name ? window.command : undefined, shown(window.cwd)].filter(Boolean).join("  ")),
 			since: window.activeAt,
 			window,
+			screen: window.id,
 		});
 	}
 	const place = (row: HomeRow) => SECTIONS.indexOf(row.section);
@@ -131,7 +142,7 @@ export class HomeModel {
 	readonly mode = signal<Mode>("list");
 	/** What is typed in the modes that type. */
 	readonly input = signal("");
-	readonly picture = signal<readonly string[]>([]);
+	readonly #picture = signal<{ of: string; rows: readonly string[] } | undefined>(undefined);
 	readonly notice = signal<{ text: string; isProblem: boolean } | undefined>(undefined);
 	/** Ticks once a second, for the times in the list. */
 	readonly now = signal(Date.now());
@@ -145,7 +156,16 @@ export class HomeModel {
 	readonly #options: HomeOptions;
 	readonly #timers: Timer[] = [];
 	#noticeTimer: Timer | undefined;
+	/** Asked for each time something is to be chosen. */
 	#recent: Promise<RecentWork> | undefined;
+	/** Settles once the choices are those of what is typed. */
+	#choicesRead: Promise<void> = Promise.resolve();
+	/** The question on the screen, since when, and how many of its options are in sight. */
+	#onScreen: { id: string; at: number; options: number } | undefined;
+	/** Window lists are asked for side by side; a late one must not undo a newer one. */
+	#windowsAsked = 0;
+	#windowsRead = 0;
+	#isOver = false;
 	/** What `rename` and `end` were asked for. */
 	#subject: HomeRow | undefined;
 	#isAway = false;
@@ -194,6 +214,12 @@ export class HomeModel {
 		if (row) this.#selected.set({ key: row.key, window: row.window?.id, at: this.rows().indexOf(row) });
 	}
 
+	/** What is on the screen of the selected row, once it was read. */
+	readonly picture: Accessor<readonly string[]> = () => {
+		const picture = this.#picture();
+		return picture && picture.of === this.current()?.screen ? picture.rows : [];
+	};
+
 	/** What the selected session asks. */
 	readonly question: Accessor<Question | undefined> = () => {
 		const row = this.current();
@@ -214,19 +240,29 @@ export class HomeModel {
 		return session?.status === "idle" && session.since > (this.#seen().get(session.pid) ?? this.#begun);
 	}
 
+	/** The painter tells which question the user sees, with how many options. */
+	shows(question: Question | undefined, options: number): void {
+		const { id } = question ?? {};
+		if (id === undefined) this.#onScreen = undefined;
+		else this.#onScreen = { id, options, at: this.#onScreen?.id === id ? this.#onScreen.at : Date.now() };
+	}
+
 	readonly subject = (): HomeRow | undefined => this.#subject;
 
 	/** Another session than `row` that wants the user. */
 	newsBeside(row: HomeRow): string | undefined {
-		const asking = this.#all().filter(other => other.section === "asks" && other.key !== row.key);
+		const asking = this.#all().filter(other => other.section === "asks" && other.key !== this.latest(row)?.key);
 		if (asking.length > 1) return `${asking.length} need you`;
 		const [one] = asking;
 		return one && `${one.name} ${one.session?.status === "asking" ? "asks you" : "stopped"}`;
 	}
 
-	/** `row` as it is now. */
+	/** `row` as it is now: a session that joins takes the place of the window it was started in. */
 	latest(row: HomeRow): HomeRow | undefined {
-		return this.#all().find(other => other.key === row.key);
+		const rows = this.#all();
+		return (
+			rows.find(other => other.key === row.key) ?? rows.find(other => other.screen && other.screen === row.screen)
+		);
 	}
 
 	run(): void {
@@ -243,14 +279,19 @@ export class HomeModel {
 	}
 
 	dispose(): void {
+		this.#isOver = true;
 		for (const timer of this.#timers) clearInterval(timer);
 		clearTimeout(this.#noticeTimer);
 	}
 
 	/** Goes on while a window is open: the line above it names what runs there now. */
 	async #readWindows(): Promise<void> {
+		const turn = ++this.#windowsAsked;
 		try {
-			this.#windows.set(await this.#options.workspace.windows());
+			const windows = await this.#options.workspace.windows();
+			if (turn < this.#windowsRead) return;
+			this.#windowsRead = turn;
+			this.#windows.set(windows);
 		} catch (error) {
 			this.#windows.set(this.#windows.peek() ?? []);
 			this.say(toError(error).message, true);
@@ -258,37 +299,35 @@ export class HomeModel {
 	}
 
 	async #readPicture(): Promise<void> {
-		const window = this.current()?.window;
-		if (this.#isAway || this.#isReading || this.isChoosing()) return;
-		if (!window) return this.picture.set([]);
+		const screen = this.current()?.screen;
+		if (!screen || this.#isAway || this.#isReading || this.isChoosing()) return;
 		this.#isReading = true;
 		try {
-			const rows = await this.#options.workspace.picture(window.id);
-			if (this.current()?.window?.id === window.id) this.picture.set(rows);
+			this.#picture.set({ of: screen, rows: await this.#options.workspace.picture(screen) });
 		} catch {
 			// It closed just now; the list says so in a moment.
-			this.picture.set([]);
+			this.#picture.set(undefined);
 		} finally {
 			this.#isReading = false;
 		}
 	}
 
 	say(text: string, isProblem = false): void {
-		this.notice.set({ text, isProblem });
+		// What was still under way ends with Home.
+		if (this.#isOver) return;
+		this.notice.set({ text: plain(text), isProblem });
 		clearTimeout(this.#noticeTimer);
 		this.#noticeTimer = setTimeout(() => this.notice.set(undefined), NOTICE_MS);
 	}
 
 	select(row: HomeRow): void {
-		const isShown = this.current()?.key === row.key;
 		this.#pin(row);
-		if (isShown) return;
-		this.picture.set([]);
 		void this.#readPicture();
 	}
 
 	/** Move by `step` in the list, or in what there is to choose from. */
 	move(step: number): void {
+		if (this.#isConfirming()) return;
 		if (this.isChoosing()) {
 			const count = this.choices.peek()?.length ?? 0;
 			this.#choice.set(Math.max(0, Math.min(count - 1, this.choice() + step)));
@@ -321,10 +360,19 @@ export class HomeModel {
 		}
 	}
 
+	/** Whether one row is asked about, and everything else waits. */
+	#isConfirming(): boolean {
+		return this.mode.peek() === "end" || this.mode.peek() === "rename";
+	}
+
+	/** Answers the question the user sees, never one that took its place. */
 	async answer(at: number): Promise<void> {
 		const session = this.current()?.session;
-		const option = this.question()?.options[at];
-		if (!session || !option) return;
+		const question = this.question();
+		const option = question?.options[at];
+		const seen = this.#onScreen;
+		if (!session || !option || seen?.id !== question?.id || at >= (seen?.options ?? 0)) return;
+		if (Date.now() - (seen?.at ?? 0) < NEW_QUESTION_MS) return;
 		await this.#do(async () => {
 			await this.#options.hub.ask("answer", { pid: session.pid, response: option.response });
 			this.say(`Answered: ${option.label}`);
@@ -346,7 +394,7 @@ export class HomeModel {
 			this.choices.set(undefined);
 			this.#choice.set(0);
 		});
-		if (CHOOSING.has(mode)) void this.#readChoices();
+		if (CHOOSING.has(mode)) this.#choicesRead = this.#readChoices();
 	}
 
 	/** Open one of the modes the hints name. */
@@ -358,7 +406,11 @@ export class HomeModel {
 			return this.#show(mode, row.window.name ?? "");
 		}
 		if (mode === "end" && !row) return;
-		if (CHOOSING.has(mode)) this.#recent ??= this.#options.hub.ask("recent");
+		if (CHOOSING.has(mode)) {
+			this.#recent = this.#options.hub.ask("recent");
+			// Whoever needs it hears of it; for a typed path nobody does.
+			this.#recent.catch(() => {});
+		}
 		this.#show(mode);
 	}
 
@@ -373,7 +425,7 @@ export class HomeModel {
 
 	async #folders(typed: string): Promise<Choice[]> {
 		const isPath = /^[~/.]/.test(typed);
-		const recent = await this.#recent;
+		const recent = isPath ? undefined : await this.#recent;
 		const places = isPath
 			? (await foldersAt(typed)).map(cwd => ({ cwd, at: undefined }))
 			: [{ cwd: this.#options.cwd, at: undefined }, ...(recent?.projects ?? [])].filter(({ cwd }) =>
@@ -382,7 +434,7 @@ export class HomeModel {
 		const once = new Map(places.map(place => [place.cwd, place] as const));
 		return [...once.values()].map(({ cwd, at }) => ({
 			key: cwd,
-			label: path.basename(cwd) || cwd,
+			label: plain(path.basename(cwd) || cwd),
 			detail: cwd === this.#options.cwd && !isPath ? `${shown(cwd)}  (here)` : shown(cwd),
 			cwd,
 			at,
@@ -395,16 +447,22 @@ export class HomeModel {
 		return (recent?.sessions ?? [])
 			.filter(saved => !live.has(saved.sessionId))
 			.filter(saved => `${saved.title} ${saved.cwd}`.toLowerCase().includes(typed.toLowerCase()))
-			.map(saved => ({ ...saved, key: saved.sessionId, label: saved.title, detail: shown(saved.cwd) }));
+			.map(saved => ({ ...saved, key: saved.sessionId, label: plain(saved.title), detail: shown(saved.cwd) }));
 	}
 
-	/** Start or resume what is chosen, and go there. */
-	async choose(at = this.choice()): Promise<void> {
+	/** Start or resume what is chosen, or the choice that `key` names, and go there. */
+	async choose(key?: string): Promise<void> {
 		const mode = this.mode.peek();
-		const choice = this.choices.peek()?.[at];
+		const typed = this.input.peek();
+		// A path pasted a moment ago: what stands there is still of what was typed before.
+		await this.#choicesRead;
+		if (this.mode.peek() !== mode || this.input.peek() !== typed) return;
+		const choices = this.choices.peek();
+		const choice = key === undefined ? choices?.[this.choice()] : choices?.find(other => other.key === key);
 		if (!choice) return;
 		this.#show("list");
-		this.#recent = undefined;
+		const live = this.#all().find(row => choice.sessionId && row.session?.sessionId === choice.sessionId);
+		if (live) return this.open(live);
 		await this.#do(async () => {
 			this.say(mode === "terminal" ? "Opening a terminal…" : "Starting a session…");
 			const window =
@@ -438,7 +496,8 @@ export class HomeModel {
 		const row = this.#subject;
 		this.#show("list");
 		await this.#do(async () => {
-			if (row?.session) await this.#options.hub.ask("end", { pid: row.session.pid });
+			if (row?.session)
+				await this.#options.hub.ask("end", { pid: row.session.pid, sessionId: row.session.sessionId });
 			else if (row?.window) await this.#options.workspace.close(row.window.id);
 			if (row) this.say(row.session ? `${row.name} saves and ends.` : `Closed ${row.name}.`);
 			await this.#readWindows();
@@ -463,21 +522,25 @@ export class HomeModel {
 		this.input.set(text);
 		if (this.isChoosing()) {
 			this.#choice.set(0);
-			void this.#readChoices();
+			this.#choicesRead = this.#readChoices();
 		}
 	}
 
 	paste(text: string): boolean {
-		if (this.isTyping()) this.#type(this.input.peek() + text.replace(/\s+/g, " "));
+		if (this.isTyping()) this.#type(this.input.peek() + stripControl(text).replace(/\s+/g, " "));
 		return true;
 	}
 
 	key(key: Pick<KeyEvent, "id" | "text" | "kind">): boolean {
 		if (key.kind === "release") return false;
 		const { id, text } = key;
+		if (key.kind === "repeat" && !REPEATS.test(id) && !(this.isTyping() && text)) return true;
 		if (this.mode.peek() === "list") this.#pin();
 		if (id === "ctrl+c") this.#options.quit();
-		else if (id === "escape") this.cancel();
+		else if (this.mode.peek() === "end") {
+			if (id === "y" || id === "enter") this.confirm();
+			else this.cancel();
+		} else if (id === "escape") this.cancel();
 		else if (id === "enter") this.confirm();
 		else if (id === "up" || id === "ctrl+p") this.move(-1);
 		else if (id === "down" || id === "ctrl+n") this.move(1);
@@ -486,10 +549,7 @@ export class HomeModel {
 		else if (id === "home") this.move(-Infinity);
 		else if (id === "end") this.move(Infinity);
 		else if (this.isTyping()) return this.#edit(id, text);
-		else if (this.mode.peek() === "end") {
-			if (id === "y") this.confirm();
-			else if (id !== "x") this.cancel();
-		} else return this.#command(id);
+		else return this.#command(id);
 		return true;
 	}
 
@@ -520,18 +580,21 @@ export class HomeModel {
 		return true;
 	}
 
-	/** A click on something the painter named: `row:<key>`, `choice:<n>`, `answer:<n>`, or what a hint does. */
+	/**
+	 * A click on something the painter named: `row:<key>`, `choice:<key>`, `answer:<n>`, `open`, or `key:<id>` for a key
+	 * hint. While one row is asked about, a click beside the hints only takes the question back.
+	 */
 	click(act: string): void {
 		const [kind, ...rest] = act.split(":");
 		const value = rest.join(":");
-		if (kind === "row") {
+		if (this.#isConfirming() && kind !== "key") this.cancel();
+		else if (kind === "open") void this.open();
+		else if (kind === "row") {
 			const row = this.rows().find(other => other.key === value);
 			if (row && this.current()?.key === value) void this.open(row);
 			else if (row) this.select(row);
-		} else if (kind === "choice") void this.choose(Number(value));
+		} else if (kind === "choice") void this.choose(value);
 		else if (kind === "answer") void this.answer(Number(value));
-		else if (kind === "confirm") this.confirm();
-		else if (kind === "cancel") this.cancel();
 		else if (kind === "key") this.key({ id: value, kind: "press" });
 	}
 }
