@@ -15,6 +15,7 @@ interface Pane {
 
 interface Terminal {
 	id: string;
+	server: string;
 	group: string;
 	index: number;
 	name?: string;
@@ -63,6 +64,7 @@ describe("terminals over the wire", () => {
 		fs.mkdirSync(folder);
 		const started = (await wire.ask("terminal", { do: "start", cwd: folder })).data as { terminal: Terminal };
 		expect(started.terminal).toMatchObject({
+			server: theirs!.server,
 			cwd: fs.realpathSync(folder),
 			group: expect.stringMatching(/^omoi-project-/),
 		});
@@ -78,15 +80,18 @@ describe("terminals over the wire", () => {
 		expect(changedOf(await wire.next(about(theirs!.id)), theirs!.id).name).toBe("logs");
 		expect((await renamed).data).toEqual({});
 
-		// Closing names the panes the client saw: one more came meanwhile, and nothing is closed.
-		const seen = split.panes.map(pane => pane.id);
+		// Closing names the panes the client saw, with their processes: one more came meanwhile, and nothing is closed.
+		const seen = split.panes.map(({ id, pid }) => ({ id, pid }));
+		expect(
+			(await wire.ask("terminal", { do: "close", terminal: theirs!.id, panes: seen.map(pane => pane.id) })).error,
+		).toBe("Name the panes the terminal has, each with its pid");
 		await home.tmux(["split-window", "-v", "-t", target]);
 		await wire.next(about(theirs!.id));
 		expect((await wire.ask("terminal", { do: "close", terminal: theirs!.id, panes: seen })).error).toBe(
 			"This window has closed or changed since Home showed it",
 		);
 		const listed = (await wire.ask("terminals")).data as Terminal[];
-		const all = listed.find(terminal => terminal.id === theirs!.id)!.panes.map(pane => pane.id);
+		const all = listed.find(terminal => terminal.id === theirs!.id)!.panes;
 		expect(await wire.ask("terminal", { do: "close", terminal: theirs!.id, panes: all })).toMatchObject({ data: {} });
 		expect(await home.tmux(["list-windows", "-a", "-F", "#{session_name}"])).not.toContain("work");
 
@@ -140,7 +145,7 @@ describe("terminals over the wire", () => {
 		terminal.close();
 	}, 30_000);
 
-	it("gives the user's own prefix and key table", async () => {
+	it("gives the prefix and key table of the terminal's own tmux server", async () => {
 		await using home = new Home();
 		fs.writeFileSync(
 			home.path(".tmux.conf"),
@@ -156,8 +161,18 @@ describe("terminals over the wire", () => {
 			].join("\n"),
 		);
 		await home.tmux(["new-session", "-d"]);
+		// The server where phones started sessions before, with keys of its own.
+		await home.tmux(["new-session", "-d", "-s", "0", ";", "set", "-g", "prefix", "C-x"], "omp-remote");
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
-		const { data } = await wire.ask("terminal", { do: "bindings" });
+		const terminals = (await wire.ask("terminals")).data as Terminal[];
+		const [mine, old] = ["default.", "omp-remote."].map(server =>
+			terminals.find(terminal => terminal.server.startsWith(server)),
+		);
+		expect(mine!.server).not.toBe(old!.server);
+		expect((await wire.ask("terminal", { do: "bindings" })).error).toBe("Name the terminal");
+		const theirs = (await wire.ask("terminal", { do: "bindings", terminal: old!.id })).data as { prefix: string };
+		expect(theirs.prefix).toBe("C-x");
+		const { data } = await wire.ask("terminal", { do: "bindings", terminal: mine!.id });
 		const { prefix, prefix2, repeatTime, keys } = data as {
 			prefix: string;
 			prefix2: string;

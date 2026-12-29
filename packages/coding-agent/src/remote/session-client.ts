@@ -20,8 +20,8 @@ import {
 	RpcUserInputGate,
 } from "../modes/rpc/rpc-mode";
 import { RpcOutputWriter, streamDeltaOf } from "../modes/rpc/rpc-output";
+import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
 import {
-	assertPromptSession,
 	isRpcSessionCommand,
 	rpcError,
 	RpcSessionCommands,

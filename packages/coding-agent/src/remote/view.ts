@@ -16,7 +16,9 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { isRecord, toError } from "@oh-my-pi/pi-utils";
 import { TmuxPane } from "../home/tmux-pane";
 import { ChangedError } from "../home/tmux-server";
+import type { TerminalPane } from "../home/workspace";
 import { ScreenEncoder, type Step } from "./screen";
+import { paneNamed } from "./terminals";
 
 /** At most 60 steps a second. */
 const STEP_MS = 1000 / 60;
@@ -56,8 +58,8 @@ function isCell(value: unknown): value is number {
 }
 
 export class PaneView {
-	/** The pane's id, as the list names it. */
-	readonly pane: string;
+	/** The pane, as the list names it. */
+	readonly pane: Pick<TerminalPane, "id" | "pid">;
 	readonly #v: ViewName;
 	readonly #send: (frame: object) => void;
 	readonly #pane: TmuxPane;
@@ -92,7 +94,7 @@ export class PaneView {
 		gone: () => void,
 	) {
 		this.#v = v;
-		this.pane = pane.id;
+		this.pane = pane;
 		this.#send = send;
 		this.#pane = new TmuxPane(pane, room, text => {
 			this.#clip = text;
@@ -125,11 +127,12 @@ export class PaneView {
 		send: (frame: object) => void,
 		gone: () => void,
 	): PaneView | string {
-		const { pane, columns, rows } = request;
-		if (!isRecord(pane) || typeof pane.id !== "string" || !isCount(pane.pid)) return "Name the pane and its pid";
+		const { columns, rows } = request;
+		const pane = paneNamed(request.pane);
+		if (!pane) return "Name the pane and its pid";
 		if (!isCount(columns) || !isCount(rows)) return "Give the room as columns and rows";
 		try {
-			return new PaneView(v, { id: pane.id, pid: pane.pid }, { columns, rows }, request.sizes === true, send, gone);
+			return new PaneView(v, pane, { columns, rows }, request.sizes === true, send, gone);
 		} catch (error) {
 			return toError(error).message;
 		}

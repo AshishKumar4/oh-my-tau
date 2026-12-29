@@ -15,7 +15,7 @@ import { loginRiskWarning } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthPrompt } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
-import { discoverAuthStorage } from "../sdk";
+import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import type { UsageAccount } from "./pc";
 
 /** Google is asked for a quota at most this often, and only when a phone asks for it. */

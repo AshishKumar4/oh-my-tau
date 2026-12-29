@@ -1,7 +1,7 @@
 /** Remote access for paired phones, and for clients on this computer or over SSH. */
 import { Args, Command } from "@oh-my-pi/pi-utils/cli";
 import { remoteHelp as commandHelp } from "../cli/command-help";
-import { runRemoteCommand } from "../cli/remote-cli";
+import { serveStdio } from "../remote/stdio";
 
 export default class Remote extends Command {
 	static description = commandHelp.description;
@@ -25,6 +25,14 @@ export default class Remote extends Command {
 
 	async run(): Promise<void> {
 		const { args } = await this.parse(Remote);
+		if (args.action === "stdio") {
+			await serveStdio();
+			// The client is gone: nothing that still runs, as a report, holds the process open.
+			process.exit(0);
+		}
+		// Latency boundary: a desktop app starts `stdio` at every connection and every reconnect over SSH, and it
+		// needs none of the settings, pairing and service code that the other actions load.
+		const { runRemoteCommand } = await import("../cli/remote-cli");
 		await runRemoteCommand(args.action ?? "devices", args.id);
 	}
 }

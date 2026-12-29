@@ -45,23 +45,12 @@ import { isClosedTodo } from "../tools/details/todo";
 import { parseHtmlForm } from "../tools/html-form/parse";
 import { nameCard } from "../utils/title-card";
 import { type ProcessTerminal, processTerminals } from "../utils/process-terminals";
-import {
-	changeSetting,
-	holdAccount,
-	listSettings,
-	recentWork,
-	startSession,
-	statsSummary,
-	themeNames,
-	unblockAccount,
-	usageSummary,
-	useOnly,
-} from "./pc";
-import { AgyAccounts } from "./agy";
+import type * as Pc from "./pc";
+import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
-import { Terminals } from "./terminals";
+import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
 import { PaneView, type ViewName } from "./view";
 
@@ -213,9 +202,11 @@ export class HubClient {
 
 	/** A command bound to a key, on a pane this client has open: it runs through the view of that pane. */
 	async #command(request: Record<string, unknown>): Promise<void> {
-		const { id, pane, command } = request;
-		const view = [...this.#views.values()].find(view => view.pane === pane);
+		const { id, command } = request;
+		const pane = paneNamed(request.pane);
+		const view = [...this.#views.values()].find(view => view.pane.id === pane?.id && view.pane.pid === pane.pid);
 		try {
+			if (!pane) throw new Error("Name the pane and its pid");
 			if (typeof command !== "string" || !command) throw new Error("Name the command");
 			if (!view) throw new Error("Open the pane first");
 			if (!(await view.run(command))) throw new Error(CHANGED);
@@ -575,7 +566,11 @@ function isRunning(pid: number): boolean {
 
 export class Hub {
 	readonly #lifetime = new AbortController();
-	readonly #agy = new AgyAccounts();
+	/**
+	 * What this PC answers beyond its sessions and terminals: settings, accounts, usage and statistics. They load with
+	 * the first request for them, a third of a second that a client which starts with its sessions does not wait for.
+	 */
+	#pc: Promise<{ pc: typeof Pc; agy: AgyAccounts }> | undefined;
 	/** The tmux windows of this computer, for the clients that follow them. */
 	readonly #windows = new Terminals(tmuxWorkspace());
 	readonly #clients = new Set<HubClient>();
@@ -667,8 +662,8 @@ export class Hub {
 		this.#clients.add(client);
 		this.#readTerminals();
 		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(json => JSON.parse(json)) });
-		themeNames().then(
-			theme => client.send({ t: "sessions", theme }),
+		this.#loadPc().then(
+			async ({ pc }) => client.send({ t: "sessions", theme: await pc.themeNames() }),
 			error => logger.warn("Could not read the theme for a phone", { error: String(error) }),
 		);
 		return client;
@@ -803,21 +798,21 @@ export class Hub {
 		}
 	}
 
+	#loadPc(): Promise<{ pc: typeof Pc; agy: AgyAccounts }> {
+		// Latency boundary: a start of `omp remote stdio` is felt at every connection of a desktop app.
+		this.#pc ??= Promise.all([import("./pc"), import("./agy")]).then(([pc, { AgyAccounts }]) => ({
+			pc,
+			agy: new AgyAccounts(),
+		}));
+		return this.#pc;
+	}
+
 	async #run(request: Record<string, unknown>, client: HubClient): Promise<unknown> {
 		switch (request.op) {
 			case "terminals":
 				return this.#windows.follow(client);
 			case "terminal":
 				return this.#windows.act(request);
-			case "usage":
-				return usageSummary(this.#agy);
-			case "stats":
-				return statsSummary(typeof request.range === "string" ? request.range : undefined);
-			case "recent":
-				return recentWork();
-			case "start":
-				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
-				return startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
 			case "end": {
 				const pid = Number(request.pid);
 				const peer = this.#peers.get(pid);
@@ -836,15 +831,38 @@ export class Hub {
 				await Bun.write(path.join(getLogsDir(), `phone-${name}.json`), value);
 				return {};
 			}
+			case "answer": {
+				const watch = this.#watches.get(Number(request.pid));
+				if (!isRecord(request.response) || !watch?.answer(request.response))
+					throw new Error("This question is already answered");
+				return {};
+			}
+			default:
+				return this.#runPc(request);
+		}
+	}
+
+	async #runPc(request: Record<string, unknown>): Promise<unknown> {
+		const { pc, agy } = await this.#loadPc();
+		switch (request.op) {
+			case "usage":
+				return pc.usageSummary(agy);
+			case "stats":
+				return pc.statsSummary(typeof request.range === "string" ? request.range : undefined);
+			case "recent":
+				return pc.recentWork();
+			case "start":
+				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
+				return pc.startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
 			case "settings":
-				return listSettings();
+				return pc.listSettings();
 			case "set":
 				if (typeof request.setting !== "string") throw new Error("Name a setting");
-				await changeSetting(request.setting, request.value);
+				await pc.changeSetting(request.setting, request.value);
 				return {};
 			case "hold":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
-				await holdAccount(request.provider, Number(request.credentialId), {
+				await pc.holdAccount(request.provider, Number(request.credentialId), {
 					held: request.held === true,
 					until: typeof request.until === "number" ? request.until : undefined,
 					family: typeof request.family === "string" ? request.family : undefined,
@@ -852,26 +870,20 @@ export class Hub {
 				return {};
 			case "use":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
-				await useOnly(request.provider, Number(request.credentialId));
+				await pc.useOnly(request.provider, Number(request.credentialId));
 				return {};
 			case "signIn":
-				return this.#agy.signIn({ add: request.add === true, accepted: request.accepted === true });
+				return agy.signIn({ add: request.add === true, accepted: request.accepted === true });
 			case "signInCode":
-				return this.#agy.enterCode(String(request.signIn), String(request.code));
+				return agy.enterCode(String(request.signIn), String(request.code));
 			case "signOut":
 				if (request.provider !== AGY_PROVIDER) throw new Error("Sign out of this account on your PC");
-				await this.#agy.signOut(Number(request.credentialId));
+				await agy.signOut(Number(request.credentialId));
 				return {};
 			case "unblock":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
-				await unblockAccount(request.provider, Number(request.credentialId));
+				await pc.unblockAccount(request.provider, Number(request.credentialId));
 				return {};
-			case "answer": {
-				const watch = this.#watches.get(Number(request.pid));
-				if (!isRecord(request.response) || !watch?.answer(request.response))
-					throw new Error("This question is already answered");
-				return {};
-			}
 			default:
 				throw new Error(`Unknown request: ${String(request.op)}`);
 		}

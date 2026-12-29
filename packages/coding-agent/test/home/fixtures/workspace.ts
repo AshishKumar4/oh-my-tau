@@ -1,7 +1,7 @@
 /**
  * Runs one call of the tmux workspace as Home would, in a process whose environment the test chose.
  *
- *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> [pane…] | terminals <pid>…
+ *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> [panes JSON] | terminals <pid>…
  *     | session <cwd> [session id] | tidy
  *     prints `{"value": result}` as one line of JSON, or `{"error": message}`; `session` is the phone's start
  *   workspace.ts open <pane> <events> [columns rows]
@@ -48,7 +48,7 @@ async function call(): Promise<unknown> {
 		case "rename":
 			return workspace.rename(args[0]!, args[1]!);
 		case "close":
-			return workspace.close(args[0]!, args.length > 1 ? args.slice(1) : undefined);
+			return workspace.close(args[0]!, args[1] === undefined ? undefined : JSON.parse(args[1]));
 		case "tidy":
 			return workspace.tidy();
 		case "terminals":

@@ -8,7 +8,6 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { type DeviceStatus, askService, connectService, type PairOffer, serveRemote } from "../remote/service";
 import { cfgRemoteHost } from "../remote/settings";
-import { serveStdio } from "../remote/stdio";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 import { encodeQr, qrHalfBlocks } from "../ui/transcript/figures/qr";
 
@@ -19,7 +18,6 @@ class RemoteError extends Error {}
 export async function runRemoteCommand(action: string, id: string | undefined): Promise<void> {
 	try {
 		if (action === "serve") await serve();
-		else if (action === "stdio") await stdio();
 		else if (action === "install") await install();
 		else if (action === "uninstall") await uninstall();
 		else if (action === "pair") await pair();
@@ -39,12 +37,6 @@ async function serve(): Promise<void> {
 		throw hasFsCode(error, "EADDRINUSE") ? new RemoteError("omp remote is already running.") : error;
 	});
 	// Reports still running must not hold the service open.
-	process.exit(0);
-}
-
-async function stdio(): Promise<void> {
-	await serveStdio();
-	// The client is gone: nothing that still runs, as a report, holds the process open.
 	process.exit(0);
 }
 

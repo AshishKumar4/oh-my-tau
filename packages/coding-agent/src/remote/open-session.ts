@@ -2,7 +2,7 @@
  * A session one phone has open. Its conversation comes from its transcript; what it does this second, and every
  * command, goes over its own socket. A session of a build without that socket can still be read.
  */
-import { assertPromptSession } from "../modes/rpc/rpc-session-commands";
+import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
 import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -42,13 +42,17 @@ export class OpenSession {
 	/** Sends a frame of the session; false while more than the network takes is waiting. */
 	readonly #send: (json: string) => boolean;
 	readonly #closed: () => void;
+	/** The session's socket once it connected: what it does this second, and every command. */
 	#socket: Socket | undefined;
+	/** One on its way: closing destroys it too, or a connection made after would stay with the session. */
+	#connecting: Socket | undefined;
 	/** Settles once it is known whether the session serves its socket. */
 	#connected: Promise<void>;
 	#transcript: Transcript | undefined;
 	/** The last line of the transcript that the phone has. */
 	#leaf: string | null = null;
-	#following: ((snapshot: RpcFollowSnapshot) => void) | undefined;
+	/** Who waits for the answer to the follow on its way: the snapshot, or nothing once the socket closed. */
+	#following: ((snapshot: RpcFollowSnapshot | undefined) => void) | undefined;
 	#isFollowed = false;
 	/** JSON of the status a session without a socket has, as the phone has it. */
 	#status = "";
@@ -69,7 +73,9 @@ export class OpenSession {
 	#connect(): Promise<void> {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const socket = createConnection(sessionEndpoint(this.#pid));
+		this.#connecting = socket;
 		socket.on("connect", () => {
+			this.#connecting = undefined;
 			this.#socket = socket;
 			resolve();
 		});
@@ -78,14 +84,17 @@ export class OpenSession {
 			lineReader(frame => {
 				if (!isRecord(frame)) return;
 				// The answer to our own request: what waits for it holds up the frames after it.
-				if (frame.type === "response" && frame.id === FOLLOW) this.#following?.(frame.data as RpcFollowSnapshot);
+				if (frame.type === "response" && frame.id === FOLLOW) this.#followed(frame.data as RpcFollowSnapshot);
 				else this.#later(() => this.#onFrame(frame));
 			}),
 		);
 		socket.on("error", () => {});
 		socket.on("close", () => {
+			if (this.#connecting === socket) this.#connecting = undefined;
 			resolve();
-			if (this.#socket === socket) this.close();
+			if (this.#socket !== socket) return;
+			this.#followed(undefined);
+			this.close();
 		});
 		return promise;
 	}
@@ -104,10 +113,7 @@ export class OpenSession {
 			// What the transcript told comes from the session from now on.
 			this.#transcript?.close();
 			const live = await this.#followSocket();
-			if (!live) return;
-			// Nothing written yet: the session's own entries.
-			if (this.#current()) await this.#sendAll(live.status, live);
-			else this.#emit({ type: "snapshot", snapshot: live });
+			if (live) await this.#sendAll(live.status, live);
 		});
 	}
 
@@ -143,6 +149,7 @@ export class OpenSession {
 		if (this.#isClosed) return;
 		this.#isClosed = true;
 		this.#socket?.destroy();
+		this.#connecting?.destroy();
 		this.#transcript?.close();
 		for (const { transcript } of this.#agents.values()) transcript.close();
 		this.#closed();
@@ -165,14 +172,26 @@ export class OpenSession {
 		});
 	}
 
-	/** The transcript the session writes now. */
+	/** The transcript the session writes now; none while it names no file. */
 	#current(): Transcript | undefined {
-		const file = this.#peer()?.sessionFile;
-		if (file && this.#transcript?.file !== file) {
+		const file = this.#peer()?.sessionFile ?? undefined;
+		if (this.#transcript?.file !== file) {
 			this.#transcript?.close();
-			this.#transcript = new Transcript(file);
+			this.#transcript = file === undefined ? undefined : new Transcript(file);
 		}
 		return this.#transcript;
+	}
+
+	/**
+	 * The transcript, once it tells the conversation `live` is of: written, and named by the room for that very
+	 * conversation. Before, the session's own entries do, or the first prompt of a new session would vanish, or one
+	 * conversation would show with another's status.
+	 */
+	async #told(live: Pick<RpcFollowSnapshot, "status"> | undefined): Promise<Transcript | undefined> {
+		const transcript = this.#current();
+		if (!transcript || !(await transcript.isWritten())) return undefined;
+		const conversation = live?.status.sessionId;
+		return conversation === undefined || conversation === this.#peer()?.sessionId ? transcript : undefined;
 	}
 
 	/** Answers what the transcript knows; false for what only the session itself can do. */
@@ -183,7 +202,8 @@ export class OpenSession {
 				return true;
 			case "get_history_page": {
 				const before = typeof frame.before === "string" ? frame.before : undefined;
-				const page = await this.#current()?.page({ before });
+				// Not written yet: the session answers itself.
+				const page = await (await this.#told(undefined))?.page({ before });
 				if (!page) return false;
 				this.#respond(frame, { entries: page.entries, hasMore: page.hasMore, leafId: page.leaf });
 				return true;
@@ -205,7 +225,7 @@ export class OpenSession {
 
 	async #follow(frame: Json, after: string | undefined): Promise<void> {
 		const live = await this.#followSocket();
-		const page = await this.#current()?.page({ after });
+		const page = await (await this.#told(live))?.page({ after });
 		if (!page) {
 			// Nothing is written yet, or it is kept elsewhere.
 			this.#respond(frame, live ?? { entries: [], reset: true, hasMore: false, status: this.#peerStatus() });
@@ -221,7 +241,7 @@ export class OpenSession {
 			});
 		}
 		this.#isFollowed = true;
-		if (!live && !this.#isClosed) this.#transcript?.watch(() => this.#later(() => this.#sendAdded()));
+		if (!live && !this.#isClosed) this.#current()?.watch(() => this.#later(() => this.#sendAdded()));
 	}
 
 	/** Asks the session for what it does now; it goes on telling. */
@@ -229,9 +249,14 @@ export class OpenSession {
 		if (!this.#socket) return undefined;
 		const { promise, resolve } = Promise.withResolvers<RpcFollowSnapshot | undefined>();
 		this.#following = resolve;
-		this.#socket.once("close", () => resolve(undefined));
 		this.#socket.write(`${JSON.stringify({ id: FOLLOW, type: "follow", limit: 1 })}\n`);
 		return promise;
+	}
+
+	#followed(snapshot: RpcFollowSnapshot | undefined): void {
+		const following = this.#following;
+		this.#following = undefined;
+		following?.(snapshot);
 	}
 
 	/** What the transcript gained; all of it again when the conversation went on from an earlier entry. */
@@ -244,9 +269,13 @@ export class OpenSession {
 		for (const entry of added) this.#emit({ type: "entry", entry });
 	}
 
-	async #sendAll(status: RpcFollowStatus, live?: Partial<RpcFollowSnapshot>): Promise<void> {
-		const page = await this.#current()?.page();
-		if (!page) return;
+	/** All of the conversation again: from the transcript once it tells it, else as the session itself has it. */
+	async #sendAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<void> {
+		const page = await (await this.#told(live))?.page();
+		if (!page) {
+			if (live) this.#emit({ type: "snapshot", snapshot: live });
+			return;
+		}
 		this.#leaf = page.leaf;
 		const { entries, hasMore, leaf } = page;
 		this.#emit({
