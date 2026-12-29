@@ -33,8 +33,10 @@ Then start it in your project:
 
 ```sh
 cd /path/to/your/project
-omoi
+omp
 ```
+
+Or type `omoi` for [Home](docs/home.md): every session and terminal of your PC on one screen, also over SSH.
 
 Inside OMP, use `/login` to connect a provider and `/model` to choose a model. Or choose the model when you start:
 
