@@ -278,6 +278,26 @@ describe("an open pane shows what tmux shows", () => {
 	);
 
 	it(
+		"for output that comes right behind pictures, as the room changes size again and again",
+		async () => {
+			const steps: Step[] = Array.from({ length: 6 }, (_, at) => [
+				`batch ${at + 1} while resized`,
+				async pane => {
+					pane.key(key("enter"));
+					// Each size takes a new picture, while the batch is still being written.
+					for (let size = 0; size < 12; size++) {
+						pane.resize(COLUMNS - (size % 4) * 3, ROWS - (size % 3));
+						await Bun.sleep(3);
+					}
+					pane.resize(COLUMNS, ROWS);
+				},
+			]);
+			await program("resized", [process.execPath, SEQUENCES, "5", "40"], steps);
+		},
+		TEST_MS,
+	);
+
+	it(
 		"for a shell whose long prompt is edited",
 		async () => {
 			const prompt = `\\[\\e[1;32m\\]${"long-prompt-".repeat(4)}\\[\\e[0m\\] \\w \\$ `;

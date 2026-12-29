@@ -7,7 +7,8 @@ import { quotePosixArgument as quote } from "../utils/shell-quote";
 
 export { quote };
 
-const TIMEOUT_MS = 5_000;
+/** How long tmux may take to answer a command: one that does not answer is no longer one Home can work with. */
+export const TIMEOUT_MS = 5_000;
 export const MISSING =
 	"Terminals here need tmux, which is not installed: install the tmux package, such as with `apt install tmux` or `brew install tmux`";
 export const CHANGED = "This window has closed or changed since Home showed it";

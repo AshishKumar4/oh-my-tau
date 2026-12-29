@@ -7,10 +7,11 @@
 import { type Accessor, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
-import { $which, logger } from "@oh-my-pi/pi-utils";
-import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { $which, getDaemonDir, logger } from "@oh-my-pi/pi-utils";
 import { cellSgr, type SgrOptions, styledRow, Terminal, tmuxWidth, VS16 } from "@oh-my-pi/pi-utils/vterm";
-import { commands, TmuxControl } from "./tmux-control";
+import { commands, type Reply, TmuxControl } from "./tmux-control";
 import {
 	CHANGED,
 	checkVersion,
@@ -33,8 +34,13 @@ const FRAME_MS = 16;
 const PAUSE_AFTER = 1;
 /** What tmux says in place of passing on what was typed, when the pane runs another program than the one opened. */
 const CHANGED_SIGN = "omoi-changed";
+/** What tmux says in place of sizing a window that is no longer one Home may size. */
+const UNSIZED = "omoi-unsized";
 const SUBSCRIPTION = "omoi-pane";
 const RESET = "\x1b[0m";
+/** Shift out to the line drawing of G1, and in again. */
+const SO = "\x0e";
+const SI = "\x0f";
 
 /** What Home learns of a pane before it connects, in this order. */
 const FACTS = ["pid", "session_id", "window_id", "pane_id", "pane_pid", "window_panes", "pane_synchronized"] as const;
@@ -68,6 +74,7 @@ const PICTURE = [
 	"mouse_all_flag",
 	"mouse_sgr_flag",
 	"mouse_utf8_flag",
+	"pane_dead",
 ] as const;
 
 export type Picture = Record<(typeof PICTURE)[number], string>;
@@ -116,12 +123,20 @@ export function columnsOf(text: string): number {
  * Writes rows of `capture-pane -e` onto `terminal`, one under another from where its cursor is. capture-pane writes
  * line drawing between SO and SI; overline as `5:3`, which reads as blink; and a tab tmux keeps over blank cells as
  * `\t`: those cells show as blanks in the colors before it, up to the tab stop it had, which `tabs` holds unless they
- * changed since; each row fills the width, and one that would take more stays on its line.
+ * changed since; each row fills the width, and one that would take more stays on its line. The rendition and line
+ * drawing go on from one row to the next, as capture-pane carries them; `carried` is what they were after rows of the
+ * same capture before these, and comes back as they are after these. A row scrolled in comes blank.
  */
-export function writeCapture(terminal: Terminal, rows: readonly string[], tabs: readonly number[]): void {
-	terminal.write("\x1b)0\x1b[?7l");
+export function writeCapture(
+	terminal: Terminal,
+	rows: readonly string[],
+	tabs: readonly number[],
+	carried = "",
+): string {
+	terminal.write(`\x1b)0\x1b[?7l${carried}`);
+	let shifted = carried.endsWith(SO);
 	for (const [at, captured] of rows.entries()) {
-		if (at > 0) terminal.write("\r\n");
+		if (at > 0) terminal.write(`${RESET}\r\n${terminal.rendition}`);
 		const row = captured.replace(
 			/\x1b\[([0-9;:]*)m/g,
 			(_, params: string) =>
@@ -141,8 +156,12 @@ export function writeCapture(terminal: Terminal, rows: readonly string[], tabs: 
 			}
 			terminal.write(part);
 		}
+		const shift = Math.max(row.lastIndexOf(SO), row.lastIndexOf(SI));
+		if (shift >= 0) shifted = row[shift] === SO;
 	}
-	terminal.write(`${RESET}\x0f\x1b)B\x1b[?7h`);
+	const after = `${terminal.rendition}${shifted ? SO : ""}`;
+	terminal.write(`${RESET}${SI}\x1b)B\x1b[?7h`);
+	return after;
 }
 
 /** Tab stops as tmux lists them: their columns, from 0. */
@@ -167,11 +186,14 @@ export function screenOf(picture: Picture, main: readonly string[], saved: reado
 	terminal.write(`\x1b[3g${tabs.map(column => `\x1b[${column + 1}G\x1bH`).join("")}\x1b[H`);
 	const history = number("history_size");
 	const alternate = on("alternate_on");
-	writeCapture(terminal, alternate ? [...main.slice(0, history), ...saved] : main, tabs);
 	if (alternate) {
+		// One capture of the history and the alternate screen; another of the normal screen, between them.
+		const carried = writeCapture(terminal, main.slice(0, history), tabs);
+		if (history > 0) terminal.write(`${RESET}\r\n`);
+		writeCapture(terminal, saved, tabs);
 		terminal.write(`${moveTo(number("alternate_saved_y"), number("alternate_saved_x"))}\x1b[?1049h\x1b[H`);
-		writeCapture(terminal, main.slice(history), tabs);
-	}
+		writeCapture(terminal, main.slice(history), tabs, carried);
+	} else writeCapture(terminal, main, tabs);
 	const upper = number("scroll_region_upper");
 	let modes = `\x1b[${upper + 1};${number("scroll_region_lower") + 1}r`;
 	if (on("origin_flag")) modes += "\x1b[?6h";
@@ -226,13 +248,11 @@ const KEY_NAMES: Readonly<Record<string, string>> = {
 };
 
 /**
- * A key as `send-keys` names it: characters as they are, one each, and the other keys by tmux's names with `C-`, `M-`
- * and `S-`, which tmux encodes the way the program asked. None for what tmux has no name for.
+ * A key without text as `send-keys` names it: by tmux's names with `C-`, `M-` and `S-`, which tmux encodes the way
+ * the program asked. None for what tmux has no name for.
  */
-export function keyNames(event: Pick<KeyEvent, "id" | "text" | "kind">): string[] {
-	if (event.kind === "release") return [];
-	if (event.text !== undefined) return [...segmentGraphemes(event.text)].map(part => part.segment);
-	let rest = event.id;
+function keyName(id: string): string | undefined {
+	let rest = id;
 	const modifiers = new Set<string>();
 	for (const modifier of ["ctrl", "alt", "shift", "super"]) {
 		if (rest.startsWith(`${modifier}+`) && rest.length > modifier.length + 1) {
@@ -241,7 +261,7 @@ export function keyNames(event: Pick<KeyEvent, "id" | "text" | "kind">): string[
 		}
 	}
 	// tmux knows no Super.
-	if (modifiers.has("super")) return [];
+	if (modifiers.has("super")) return undefined;
 	if (rest === "tab" && modifiers.has("shift")) {
 		modifiers.delete("shift");
 		rest = "btab";
@@ -251,21 +271,9 @@ export function keyNames(event: Pick<KeyEvent, "id" | "text" | "kind">): string[
 			? "BTab"
 			: (KEY_NAMES[rest] ??
 				(/^f([1-9]|1[0-2])$/.test(rest) ? rest.toUpperCase() : [...rest].length === 1 ? rest : ""));
-	if (!name) return [];
+	if (!name) return undefined;
 	const prefix = `${modifiers.has("ctrl") ? "C-" : ""}${modifiers.has("alt") ? "M-" : ""}${modifiers.has("shift") ? "S-" : ""}`;
-	return [prefix + name];
-}
-
-/** `text` in double quotes as tmux reads them: no character of it is taken for anything else. */
-function doubleQuoted(text: string): string {
-	let quoted = '"';
-	for (const char of text) {
-		const code = char.charCodeAt(0);
-		if (char === "\\" || char === '"' || char === "$") quoted += `\\${char}`;
-		else if (code < 0x20 || code === 0x7f) quoted += `\\${code.toString(8).padStart(3, "0")}`;
-		else quoted += char;
-	}
-	return `${quoted}"`;
+	return prefix + name;
 }
 
 /** A mouse event in the bytes the program asked for, at `x`, `y` of the pane; none when it did not ask for it. */
@@ -302,8 +310,74 @@ interface Ids {
 	pane: string;
 	/** The pid of the program the pane ran when Home opened it. */
 	pid: string;
-	/** The pane as `send-keys` names it: session, window and pane together. */
+	/** The pane as commands name it: session, window and pane together. */
 	target: string;
+}
+
+/** What the user did for the pane, in the order it came: keys by tmux's names, bytes as they are, and pastes. */
+type Input =
+	| { readonly kind: "keys"; names: string[] }
+	| { readonly kind: "bytes"; bytes: Uint8Array }
+	| { readonly kind: "paste"; readonly text: string };
+
+let inputDirectory: string | undefined;
+
+/**
+ * Where Home puts what is typed, for tmux to read: text given to a command would stand in tmux's message log, which
+ * `show-messages` shows. A directory of the user's own.
+ */
+function inputFolder(): string {
+	if (inputDirectory) return inputDirectory;
+	const base = Bun.env.XDG_RUNTIME_DIR ? path.join(Bun.env.XDG_RUNTIME_DIR, "omp") : path.dirname(getDaemonDir());
+	inputDirectory = path.join(base, "home");
+	fs.mkdirSync(inputDirectory, { recursive: true, mode: 0o700 });
+	return inputDirectory;
+}
+
+/** Replies to `if-shell` and the `count` commands it runs, or to its other branch, which says `sign`. */
+function guarded(count: number, sign: string): (replies: readonly Reply[]) => boolean {
+	return replies => {
+		if (replies.length === 1) return replies[0]!.ok;
+		const answer = replies[1]!;
+		return answer.ok && answer.lines[0] !== sign && replies.length < count + 1 && replies.at(-1)!.ok;
+	};
+}
+
+/** Whether the replies of {@link guarded} say every command ran. */
+function ran(replies: readonly Reply[], count: number, sign: string): boolean {
+	return replies.length === count + 1 && replies.every(reply => reply.ok) && replies[1]?.lines[0] !== sign;
+}
+
+/**
+ * The commands that give a window a Home sized, by the mark `mark` (`<pid> <size before> <size of Home's>`), its own
+ * size back: when the mark, the manual size and the dimensions are still Home's, the size before and the window's own
+ * policy come back; when anything of it changed since, only the mark of that Home goes.
+ */
+export function unsizing(window: string, serverPid: string, mark: string): string[] {
+	const [pid = "", before = "", ours = ""] = mark.split(" ");
+	const [width = "", height = ""] = before.split("x");
+	const [columns = "", rows = ""] = ours.split("x");
+	const same = [
+		`#{==:#{pid},${serverPid}}`,
+		`#{==:#{${SIZED_BY}},${mark}}`,
+		"#{==:#{window-size},manual}",
+		`#{==:#{window_width},${columns}}`,
+		`#{==:#{window_height},${rows}}`,
+	].reduce((all, one) => `#{&&:${all},${one}}`);
+	const unmark = ["set-option", "-wu", "-t", window, SIZED_BY];
+	const back = commandText(
+		["resize-window", "-t", window, "-x", width, "-y", height],
+		["set-option", "-wu", "-t", window, "window-size"],
+		unmark,
+	);
+	const onlyMark = commandText(["if-shell", "-F", "-t", window, `#{m:${pid} *,#{${SIZED_BY}}}`, commandText(unmark)]);
+	return ["if-shell", "-F", "-t", window, same, back, onlyMark];
+}
+
+/** The replies of a picture, and whether it lets the pane go on after a pause. */
+interface Asked {
+	count: number;
+	resumes: boolean;
 }
 
 export class TmuxPane implements OpenPane {
@@ -316,13 +390,26 @@ export class TmuxPane implements OpenPane {
 	#ids: Ids | undefined;
 	#control: TmuxControl | undefined;
 	#terminal: Terminal | undefined;
-	/** Whether this Home set the window's size, and puts it back. */
+	/** From the user's way back on, everything is Home's, also the rest of what one read brought. */
+	#closed = false;
+	/** Whether a window of this pane alone takes Home's size. */
 	#sizing = false;
+	/** What this Home wrote last into the window's mark, which it takes away again. */
+	#mark: string | undefined;
+	/** The last sizing sent, which leaving waits for: a size tmux sets after it would stay. */
+	#sized: Promise<void> = Promise.resolve();
 	/** A new picture is on its way; what the pane writes meanwhile is in it, and what is typed waits for it. */
 	#picturing = false;
 	#again = false;
-	#keys: string[] = [];
+	/** tmux paused the pane while a picture was on its way: the next picture lets it go on. */
+	#pausedLately = false;
+	/** What the first picture also does, whatever asks for it first. */
+	#setup: string[] = [];
+	readonly #queue: Input[] = [];
+	#queued = false;
 	#sending = false;
+	/** Names this pane's files of input and tmux buffers apart from those of any other. */
+	readonly #name = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
 	#paused = new Set<string>();
 	#redraw: Timer | undefined;
 	#drawn = 0;
@@ -385,37 +472,22 @@ export class TmuxPane implements OpenPane {
 	}
 
 	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
-		const names = keyNames(event);
-		if (names.length === 0) return;
-		this.#follow();
-		// What one read of the terminal brought goes in one command.
-		if (this.#keys.length === 0) queueMicrotask(() => this.#flush());
-		this.#keys.push(...names);
+		if (event.kind === "release") return;
+		// Text goes as it is; the other keys by name.
+		if (event.text !== undefined) return this.#enqueue({ kind: "bytes", bytes: Buffer.from(event.text) });
+		const name = keyName(event.id);
+		if (name) this.#enqueue({ kind: "keys", names: [name] });
 	}
 
 	paste(text: string): void {
-		const ids = this.#ids;
-		if (!ids || !text) return;
-		this.#follow();
-		// tmux marks it as a paste if the program asked for that, and writes its line ends as carriage returns.
-		const buffer = `omoi-paste-${process.pid}`;
-		void this.#typed(
-			`set-buffer -b ${buffer} ${doubleQuoted(text)} ; paste-buffer -p -d -b ${buffer} -t ${quote(ids.target)}`,
-			2,
-		);
+		if (text) this.#enqueue({ kind: "paste", text });
 	}
 
 	mouse(event: MouseEvent, row: number, col: number): void {
 		const terminal = this.#terminal;
-		const ids = this.#ids;
-		if (!terminal || !ids) return;
-		const report = mouseReport(event, col + this.#left, row + this.#top, terminal.modes);
-		if (report !== undefined) {
-			const bytes = [...report].map(byte => byte.toString(16).padStart(2, "0"));
-			void this.#typed(`send-keys -H -t ${quote(ids.target)} ${bytes.join(" ")}`, 1);
-			return;
-		}
-		if (event.button !== "wheel-up" && event.button !== "wheel-down") return;
+		const report = terminal && mouseReport(event, col + this.#left, row + this.#top, terminal.modes);
+		if (report) return this.#enqueue({ kind: "bytes", bytes: report });
+		if (!terminal || (event.button !== "wheel-up" && event.button !== "wheel-down")) return;
 		// The program did not ask for the mouse: the wheel goes through what the pane showed before.
 		const history = terminal.buffer.active.baseY;
 		this.#scroll = Math.max(0, Math.min(history, this.#scroll + (event.button === "wheel-up" ? 3 : -3)));
@@ -423,16 +495,18 @@ export class TmuxPane implements OpenPane {
 	}
 
 	resize(columns: number, rows: number): void {
+		if (this.#closed || (columns === this.#room.columns && rows === this.#room.rows)) return;
 		this.#room = { columns, rows };
-		if (this.#sizing) void this.#size();
+		if (this.#sizing && this.#control) void this.#size().catch(() => undefined);
 	}
 
 	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#queue.length = 0;
+		this.#terminal = undefined;
+		this.#draw();
 		this.#leave.resolve();
-	}
-
-	get #open(): boolean {
-		return this.#control !== undefined && this.#terminal !== undefined;
 	}
 
 	/**
@@ -456,28 +530,22 @@ export class TmuxPane implements OpenPane {
 		this.#version.set(this.#version.peek() + 1);
 	}
 
-	/** Typing brings the view back to the live screen. */
-	#follow(): void {
-		if (this.#scroll === 0) return;
-		this.#scroll = 0;
-		this.#changed();
-	}
-
 	async #run(): Promise<void> {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
 		await checkVersion(binary);
 		const target = this.#target;
-		const [facts = "", ...rest] = (
+		const [facts = "", listed = ""] = (
 			await tmux(
 				target.server,
 				commandLine(
 					["display-message", "-p", "-t", tmuxTarget(target), formatOf(FACTS)],
-					["show-options", "-wqv", "-t", target.window, "window-size"],
-					["display-message", "-p", "-t", target.window, `#{${SIZED_BY}}`],
+					["list-panes", "-s", "-t", tmuxTarget(target), "-F", "#{pane_id}"],
 				),
 			)
-		).split("\n");
+		).split(/\n(.*)/s);
+		// The user went back meanwhile.
+		if (this.#closed) return;
 		const known = fieldsOf(FACTS, facts);
 		if (
 			known.pid !== target.pid ||
@@ -489,7 +557,6 @@ export class TmuxPane implements OpenPane {
 			throw new Error(
 				"This window sends what is typed to all its panes (synchronize-panes), which Home would not show: open it in tmux",
 			);
-		const [ownSize = "", sizedBy = ""] = rest;
 		const ids: Ids = {
 			session: known.session_id,
 			window: known.window_id,
@@ -519,105 +586,135 @@ export class TmuxPane implements OpenPane {
 			throw new Error(why);
 		});
 		ended.catch(() => undefined);
+		// The user may go back while it opens: it opens no further.
+		const left = this.#leave.promise.then(() => true);
+		const step = <T>(work: Promise<T>) => Promise.race([work.then(() => false), ended, left]);
 		try {
+			// The session's other panes pause: tmux would keep their output for Home; paused, they run on unhindered. A
+			// subscription of all panes tells of one held by remain-on-exit, dead, too.
+			const others = listed.split("\n").filter(pane => pane && pane !== ids.pane);
+			for (const pane of others) this.#paused.add(pane);
+			this.#setup = [
+				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:#{pane_dead} #{pane_pid}`)}`,
+				...others.map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
+			];
 			// A window of this pane alone takes Home's size, unless the user gave it one of their own.
-			this.#sizing = known.window_panes === "1" && (ownSize === "" || sizedBy !== "");
-			if (this.#sizing) await Promise.race([this.#size(), ended]);
-			await Promise.race([this.#picture(true), ended]);
-			await Promise.race([this.#leave.promise, ended]);
+			this.#sizing = known.window_panes === "1";
+			if (this.#sizing && (await step(this.#size()))) return;
+			if (await step(this.#picture())) return;
+			await Promise.race([left, ended]);
 		} catch (error) {
 			if (this.#terminal) return;
 			throw error;
 		} finally {
-			this.#leave.resolve();
-			this.#terminal = undefined;
-			this.#keys = [];
+			this.close();
 			await this.#end(control);
 		}
 	}
 
-	/** Puts back the size of the window, if this Home set it, and ends the client. */
+	/** Gives the window its size back, if this Home set it, and ends the client. */
 	async #end(control: TmuxControl): Promise<void> {
 		const ids = this.#ids;
-		if (this.#sizing && ids) {
-			const window = ids.window;
-			const unsize = commandText(
-				["set-option", "-wu", "-t", window, "window-size"],
-				["set-option", "-wu", "-t", window, SIZED_BY],
+		await this.#sized;
+		if (this.#mark && ids)
+			await tmux(this.#target.server, unsizing(ids.window, this.#target.pid, this.#mark)).catch(error =>
+				logger.debug("Could not give a tmux window its size back", { error: String(error) }),
 			);
-			await tmux(this.#target.server, [
-				"if-shell",
-				"-F",
-				"-t",
-				window,
-				`#{==:#{${SIZED_BY}},${process.pid}}`,
-				unsize,
-			]).catch(error => logger.debug("Could not put back the size of a tmux window", { error: String(error) }));
-		}
 		await control.close();
 	}
 
-	/** The window of this pane alone, at Home's size, marked as sized by this Home. */
-	async #size(): Promise<void> {
+	/**
+	 * The window at Home's size, in one guarded command: on the server Home connected to, of this pane alone, and of
+	 * no manual size but the one a Home gave it, which its mark names last. The mark keeps the size the window had
+	 * before the first Home and names this Home; a window split or sized by its owner meanwhile is not sized any more.
+	 */
+	#size(): Promise<void> {
+		const sized = this.#sizeNow();
+		this.#sized = sized.catch(() => undefined);
+		return sized;
+	}
+
+	async #sizeNow(): Promise<void> {
 		const { window } = this.#ids!;
 		const { columns, rows } = this.#room;
-		await this.#control!.send(
-			commandText(
-				["resize-window", "-t", window, "-x", String(columns), "-y", String(rows)],
-				["set-option", "-w", "-t", window, SIZED_BY, String(process.pid)],
-			),
-			commands(2),
+		const ours = `#{&&:#{!=:#{${SIZED_BY}},},#{==:#{window_width}x#{window_height},#{s/^.* //:${SIZED_BY}}}}`;
+		const sizable = [
+			`#{==:#{pid},${this.#target.pid}}`,
+			"#{==:#{window_panes},1}",
+			`#{||:#{!=:#{window-size},manual},${ours}}`,
+		].reduce((all, one) => `#{&&:${all},${one}}`);
+		const before = `#{?#{${SIZED_BY}},#{s/^[0-9]+ ([0-9]+x[0-9]+) .*/\\1/:${SIZED_BY}},#{window_width}x#{window_height}}`;
+		const resizing = commandText(
+			["set-option", "-w", "-F", "-t", window, SIZED_BY, `${process.pid} ${before} ${columns}x${rows}`],
+			["resize-window", "-t", window, "-x", String(columns), "-y", String(rows)],
+			["display-message", "-p", "-t", window, `#{${SIZED_BY}}`],
 		);
+		const replies = await this.#control!.send(
+			commandText(["if-shell", "-F", "-t", window, sizable, resizing, `display-message -p ${UNSIZED}`]),
+			guarded(3, UNSIZED),
+		);
+		if (!ran(replies, 3, UNSIZED)) {
+			this.#sizing = false;
+			return;
+		}
+		this.#mark = replies[3]!.lines[0];
 	}
 
 	/**
 	 * A new picture of the pane, in one command line: what the pane wrote before tmux ran it is in the picture, what it
-	 * writes after comes as output. The first one also pauses the session's other panes and subscribes to whether this
-	 * one still runs its program; one after a pause lets the pane go on.
+	 * writes after comes as output; the parser tells which, at its last reply. The first one also does the setup; one
+	 * after a pause lets the pane go on.
 	 */
-	async #picture(first = false): Promise<void> {
+	#picture(): Promise<void> {
+		if (this.#closed) return Promise.resolve();
 		if (this.#picturing) {
 			this.#again = true;
-			return;
+			return Promise.resolve();
 		}
-		const control = this.#control!;
 		const ids = this.#ids!;
-		this.#picturing = true;
 		const target = quote(ids.target);
 		const lines = [
 			`display-message -p -t ${target} ${quote(formatOf(PICTURE))}`,
 			`capture-pane -p -e -N -S - -E - -t ${target}`,
 			`capture-pane -p -e -N -a -q -t ${target}`,
 		];
-		if (first) {
-			lines.push(`refresh-client -B ${quote(`${SUBSCRIPTION}:${ids.pane}:#{pane_dead} #{pane_pid}`)}`);
-			const panes = await tmux(this.#target.server, ["list-panes", "-s", "-t", ids.session, "-F", "#{pane_id}"]);
-			const others = panes.split("\n").filter(pane => pane && pane !== ids.pane);
-			for (const pane of others) this.#paused.add(pane);
-			if (others.length > 0)
-				lines.push(`refresh-client ${others.map(pane => `-A ${quote(`${pane}:pause`)}`).join(" ")}`);
+		lines.push(...this.#setup.splice(0));
+		const asked: Asked = { count: lines.length, resumes: this.#paused.has(ids.pane) };
+		if (asked.resumes) {
+			lines.push(`refresh-client -A ${quote(`${ids.pane}:continue`)}`);
+			asked.count++;
 		}
-		if (this.#paused.has(ids.pane)) lines.push(`refresh-client -A ${quote(`${ids.pane}:continue`)}`);
-		const replies = await control.send(lines.join(" ; "), commands(lines.length));
-		try {
-			if (replies.length < lines.length || replies.some(reply => !reply.ok)) throw new Error(CHANGED);
-			const [facts, main, saved] = replies;
-			const picture = fieldsOf(PICTURE, facts!.lines[0] ?? "");
-			if (picture.pid !== this.#target.pid || picture.pane_pid !== ids.pid) throw new Error(CHANGED);
-			this.#paused.delete(ids.pane);
-			this.#terminal = screenOf(picture, main!.lines, saved!.lines);
-			this.#changed();
-		} catch (error) {
-			this.#leave.reject(error);
-			throw error;
-		} finally {
-			this.#picturing = false;
+		this.#picturing = true;
+		this.#pausedLately = false;
+		return this.#control!.send(lines.join(" ; "), commands(asked.count), replies =>
+			this.#pictured(replies, asked),
+		).then(() => undefined);
+	}
+
+	/** The replies of a picture, at once as the parser reads the last of them. */
+	#pictured(replies: readonly Reply[], asked: Asked): void {
+		this.#picturing = false;
+		if (this.#closed) return;
+		const ids = this.#ids!;
+		const [facts, main, saved] = replies;
+		const picture = fieldsOf(PICTURE, facts?.lines[0] ?? "");
+		const intact = replies.length === asked.count && replies.every(reply => reply.ok);
+		// The pane is gone, runs another program, or remain-on-exit holds it dead: Home goes back.
+		if (!intact || picture.pid !== this.#target.pid || picture.pane_pid !== ids.pid || picture.pane_dead === "1") {
+			this.#leave.reject(new Error(CHANGED));
+			return;
 		}
+		if (asked.resumes && !this.#pausedLately) this.#paused.delete(ids.pane);
+		const next = screenOf(picture, main!.lines, saved!.lines);
+		// The screen it takes the place of read the pane up to the picture: what no picture shows comes from there,
+		// but for what tmux dropped while the pane was paused.
+		if (this.#terminal) next.continueFrom(this.#terminal, asked.resumes);
+		this.#terminal = next;
+		this.#changed();
 		if (this.#again) {
 			this.#again = false;
-			await this.#picture();
-		}
-		this.#flush();
+			void this.#picture().catch(() => undefined);
+		} else this.#pump();
 	}
 
 	#output(pane: string, data: Uint8Array): void {
@@ -627,70 +724,111 @@ export class TmuxPane implements OpenPane {
 			// Another pane of the session: tmux would keep its output for Home; paused, it runs on unhindered.
 			if (this.#paused.has(pane)) return;
 			this.#paused.add(pane);
-			void this.#control?.send(`refresh-client -A ${quote(`${pane}:pause`)}`, commands(1));
+			void this.#control?.send(`refresh-client -A ${quote(`${pane}:pause`)}`, commands(1)).catch(() => undefined);
 			return;
 		}
-		if (this.#picturing || !this.#terminal) return;
-		this.#terminal.write(data);
+		const terminal = this.#terminal;
+		if (!terminal) return;
+		// What the pane writes while a picture is on its way is in the picture; the screen it takes the place of reads it
+		// for what no picture shows.
+		if (this.#picturing) return terminal.write(data);
+		const alternate = terminal.buffer.active === terminal.buffer.alternate;
+		terminal.write(data);
 		this.#changed();
+		// tmux gives the normal screen back as it kept it, reflowed to a size that may have changed since.
+		if (alternate && terminal.buffer.active !== terminal.buffer.alternate)
+			void this.#picture().catch(() => undefined);
 	}
 
 	#notice(line: string): void {
 		const ids = this.#ids;
 		if (!ids) return;
-		const [kind = "", first = ""] = line.split(" ");
+		const [kind = "", first = "", , , , pane] = line.split(" ");
 		if (kind === "%pause" && first === ids.pane) {
 			// Home fell behind: tmux dropped what it had not sent, and a new picture takes its place.
 			this.#paused.add(ids.pane);
+			if (this.#picturing) this.#pausedLately = true;
 			void this.#picture().catch(() => undefined);
 		} else if (kind === "%layout-change" && first === ids.window) void this.#picture().catch(() => undefined);
 		else if ((kind === "%window-close" || kind === "%unlinked-window-close") && first === ids.window)
 			this.#leave.resolve();
 		// detach-on-destroy off moves a client whose session ended to another session.
 		else if (kind === "%session-changed" && first !== ids.session) this.#leave.resolve();
-		else if (kind === "%subscription-changed" && first === SUBSCRIPTION) {
+		else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
 			const [dead = "", pid = ""] = line.slice(line.indexOf(" : ") + 3).split(" ");
 			if (dead === "1" || pid !== ids.pid) this.#leave.resolve();
 		} else if (kind === "%exit") this.#leave.resolve();
 	}
 
-	/** Sends what was typed, as one command, while the pane still runs the program that was opened. */
-	#flush(): void {
-		if (this.#sending || this.#picturing || this.#keys.length === 0 || !this.#ids) return;
-		const keys = this.#keys.splice(0);
-		const ids = this.#ids;
+	/** Takes what the user did, in order: what one read of the terminal brought goes in one batch. */
+	#enqueue(input: Input): void {
+		if (this.#closed) return;
+		if (this.#scroll !== 0) {
+			// Typing brings the view back to the live screen.
+			this.#scroll = 0;
+			this.#changed();
+		}
+		const last = this.#queue.at(-1);
+		if (last?.kind === "keys" && input.kind === "keys") last.names.push(...input.names);
+		else if (last?.kind === "bytes" && input.kind === "bytes") last.bytes = Buffer.concat([last.bytes, input.bytes]);
+		else this.#queue.push(input);
+		if (this.#queued) return;
+		this.#queued = true;
+		queueMicrotask(() => {
+			this.#queued = false;
+			this.#pump();
+		});
+	}
+
+	/** One batch at a time, once the pane shows and while no picture is on its way: nothing overtakes, nothing is lost. */
+	#pump(): void {
+		if (this.#sending || this.#picturing || this.#closed || !this.#terminal || this.#queue.length === 0) return;
+		const batch = this.#queue.splice(0);
 		this.#sending = true;
-		void this.#typed(`send-keys -t ${quote(ids.target)} ${keys.map(quote).join(" ")}`, 1).finally(() => {
+		void this.#send(batch).finally(() => {
 			this.#sending = false;
-			this.#flush();
+			this.#pump();
 		});
 	}
 
 	/**
-	 * Runs `command`, of `count` commands, if the pane at the same place still runs the program Home opened; else, and
-	 * when it fails, Home goes back. What was typed for the pane never reaches another.
+	 * Sends a batch as one guarded command: while the pane at the same place still runs the program Home opened, is not
+	 * dead, and takes no keys for other panes. Keys go by name, for tmux to encode as the program asked; bytes and
+	 * pastes through a file and a buffer of their own, which paste-buffer writes to this pane alone and deletes. Else,
+	 * and when it fails, Home goes back: what was typed for the pane never reaches another.
 	 */
-	async #typed(command: string, count: number): Promise<void> {
-		const ids = this.#ids;
-		const control = this.#control;
-		if (!ids || !control || !this.#open) return;
-		const guard = [
+	async #send(batch: readonly Input[]): Promise<void> {
+		const ids = this.#ids!;
+		const parts: string[][] = [];
+		const files: string[] = [];
+		for (const input of batch) {
+			if (input.kind === "keys") {
+				parts.push(["send-keys", "-t", ids.target, ...input.names]);
+				continue;
+			}
+			const file = path.join(inputFolder(), `${this.#name}-${files.length}`);
+			fs.writeFileSync(file, input.kind === "bytes" ? input.bytes : input.text, { mode: 0o600 });
+			files.push(file);
+			const buffer = `omoi-input-${this.#name}-${files.length}`;
+			parts.push(["load-buffer", "-b", buffer, file]);
+			// A paste in marks if the program asked for them, and its line ends as carriage returns; else as it is.
+			parts.push(["paste-buffer", input.kind === "paste" ? "-p" : "-r", "-d", "-b", buffer, "-t", ids.target]);
+		}
+		const condition = [`#{==:#{pane_pid},${ids.pid}}`, "#{==:#{pane_dead},0}", "#{==:#{pane_synchronized},0}"].reduce(
+			(all, one) => `#{&&:${all},${one}}`,
+		);
+		const command = commandText([
 			"if-shell",
 			"-F",
 			"-t",
 			ids.target,
-			`#{==:#{pane_pid},${ids.pid}}`,
-			command,
+			condition,
+			commandText(...parts),
 			`display-message -p ${CHANGED_SIGN}`,
-		];
-		const replies = await control
-			.send(commandText(guard), replies => {
-				if (replies.length === 1) return replies[0]!.ok;
-				const [, answer] = replies;
-				return answer!.ok && answer!.lines[0] !== CHANGED_SIGN && replies.length < count + 1 && replies.at(-1)!.ok;
-			})
-			.catch(() => []);
-		const failed = replies.length === 0 || replies.some(reply => !reply.ok) || replies[1]?.lines[0] === CHANGED_SIGN;
-		if (failed) this.#leave.resolve();
+		]);
+		const replies = await this.#control!.send(command, guarded(parts.length, CHANGED_SIGN)).catch(() => []);
+		// What was typed stays nowhere.
+		for (const file of files) fs.rmSync(file, { force: true });
+		if (!ran(replies, parts.length, CHANGED_SIGN)) this.#leave.resolve();
 	}
 }

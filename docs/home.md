@@ -48,6 +48,6 @@ Home shows one pane of tmux, below a line of its own. This line tells you when a
 - When the program ends, Home comes back by itself.
 - Images do not show here. To see them, attach with tmux.
 
-Home changes one thing in your tmux: a window with one pane takes the size of Home while it is open. Your sessions, your other windows, keys and settings stay as they are, and so do windows that you split or gave a size yourself. Home cannot open a window with `synchronize-panes`.
+Home changes one thing in your tmux: a window with one pane takes the size of Home while it is open, and gets its old size back when you leave. Your sessions, your other windows, keys and settings stay as they are, and so do windows that you split or gave a size yourself. Home cannot open a window with `synchronize-panes`.
 
 Each session or terminal that you start in Home has a tmux session of its own, such as `omoi-website-3f2a1c`. To open one without Home, use `tmux attach -t omoi-website-3f2a1c`.

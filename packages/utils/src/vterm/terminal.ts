@@ -1,6 +1,7 @@
 import { segmentGraphemes } from "../graphemes";
 import { HANGUL_FILLER, joining, tmuxWidth } from "./tmux-text";
 import {
+	BufferCell,
 	BufferLine,
 	type BufferState,
 	BufferView,
@@ -9,6 +10,7 @@ import {
 	DEFAULT_CELL_ATTRIBUTES,
 	sharedBlankCell,
 } from "./buffer";
+import { cellSgr } from "./sgr";
 
 /** Construction options supported by the headless virtual terminal. */
 export interface TerminalOptions {
@@ -273,6 +275,33 @@ export class Terminal {
 		const text = typeof data === "string" ? data : this.#decoder.decode(data, { stream: true });
 		this.#parse(text);
 		if (callback) queueMicrotask(callback);
+	}
+
+	/** The SGR that gives text written now its rendition, after a reset; "" for the plain one. */
+	get rendition(): string {
+		return cellSgr(new BufferCell().setFrom({ chars: "", width: 1, attrs: this.#attrs }), { styledUnderlines: true });
+	}
+
+	/**
+	 * Goes on from `previous`, a terminal of the same output that this one shows a picture of: takes what no screen
+	 * shows, the rendition, character sets and saved cursors, and, unless output went missing between the two, the
+	 * character REP repeats and a sequence or character only part of which came. `previous` reads no further.
+	 */
+	continueFrom(previous: Terminal, gap = false): void {
+		this.#attrs = previous.#attrs;
+		this.#charsets = [...previous.#charsets];
+		this.#shifted = previous.#shifted;
+		this.#saved = previous.#saved;
+		this.#alternateAttrs = previous.#alternateAttrs;
+		// A picture of the alternate screen tells where the cursor of the normal one is saved.
+		if (!this.#usingAlternate) this.#alternateSaved = previous.#alternateSaved;
+		previous.dispose();
+		if (gap) return;
+		this.#last = previous.#last;
+		this.#state = previous.#state;
+		this.#sequence = previous.#sequence;
+		this.#stringEscape = previous.#stringEscape;
+		this.#decoder = previous.#decoder;
 	}
 
 	/**
@@ -1075,23 +1104,34 @@ export class Terminal {
 		this.#pendingWrap = false;
 	}
 
-	/** The cursor stays where it is, and the margins as they are; 1049 saves the cursor first. */
+	/**
+	 * 1049 saves the cursor first. As tmux has it, the cursor stays where it is, the margins as they are, and any switch
+	 * saves the rendition; as xterm has it, the alternate screen starts at its top left, without margins.
+	 */
 	#enterAlternate(saveCursor: boolean): void {
 		if (this.#usingAlternate) return;
 		if (saveCursor) this.#alternateSaved = { x: this.#normal.cursorX, y: this.#normal.cursorY };
-		this.#alternateAttrs = this.#attrs;
+		if (saveCursor || this.#tmux) this.#alternateAttrs = this.#attrs;
 		this.#alternate = createState(this.cols, this.rows);
-		this.#alternate.cursorX = this.#normal.cursorX;
-		this.#alternate.cursorY = this.#normal.cursorY;
+		if (this.#tmux) {
+			this.#alternate.cursorX = this.#normal.cursorX;
+			this.#alternate.cursorY = this.#normal.cursorY;
+		} else this.#unsetMargins();
 		this.#active = this.#alternate;
 		this.#usingAlternate = true;
 	}
 
-	/** 1049 restores the saved cursor, also when the alternate screen was not on; else the cursor stays. */
+	/**
+	 * 1049 restores the saved cursor. As tmux has it, also when the alternate screen was not on, and else the cursor
+	 * stays where it is; as xterm has it, the normal screen's cursor comes back, without margins.
+	 */
 	#leaveAlternate(restoreCursor: boolean): void {
+		if (!this.#tmux && !this.#usingAlternate) return;
 		if (this.#usingAlternate) {
-			this.#normal.cursorX = this.#alternate.cursorX;
-			this.#normal.cursorY = this.#alternate.cursorY;
+			if (this.#tmux) {
+				this.#normal.cursorX = this.#alternate.cursorX;
+				this.#normal.cursorY = this.#alternate.cursorY;
+			} else this.#unsetMargins();
 			this.#active = this.#normal;
 			this.#usingAlternate = false;
 		}
@@ -1103,6 +1143,11 @@ export class Terminal {
 		this.#active.cursorX = Math.min(this.cols - 1, saved.x);
 		this.#active.cursorY = Math.min(this.rows - 1, saved.y);
 		this.#attrs = this.#alternateAttrs;
+	}
+
+	#unsetMargins(): void {
+		this.#scrollTop = 0;
+		this.#scrollBottom = this.rows - 1;
 		this.#pendingWrap = false;
 	}
 
