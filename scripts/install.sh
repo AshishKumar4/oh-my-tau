@@ -25,7 +25,7 @@ Run it again to update. Omoi also updates itself in the background (omoi update 
 turn that off). It never writes over a program it did not install.
 
 Options:
-  --app             also install the Omoi app (macOS 26 on Apple silicon, or Linux with GTK 4.22), without asking
+  --app             also install the Omoi app (macOS 26, or Linux with GTK 4.22), without asking
   --no-app          leave the app out
   --version <v>     install release <v> instead of the newest
   --rollback        go back to the version installed before this one, without the network
@@ -418,11 +418,7 @@ app_wanted() {
 			;;
 	esac
 	if [ "$OS" = darwin ]; then
-		# The app is built for Apple silicon, for macOS 26 and later (its deployment target in omoi-ios).
-		if [ "$ARCH" != arm64 ]; then
-			info "The app is for Macs with Apple silicon, and this one has an Intel processor. Omoi itself works here."
-			return 1
-		fi
+		# The app is built for both kinds of Mac, for macOS 26 and later (its deployment target in omoi-ios).
 		macos="$(sw_vers -productVersion)"
 		if [ "${macos%%.*}" -lt 26 ]; then
 			info "The app needs macOS 26 or newer, and this Mac has $macos. Omoi itself works here."

@@ -198,10 +198,10 @@ if [ "$os" = linux ] && [ -n "${2:-}" ]; then
 	pass "--uninstall takes the app's entry, icon and command away too"
 fi
 
-# The Mac app, on Apple silicon with macOS 26 and later, with a stand-in for Omoi.app: a bundle whose program is a
-# copy of sleep that names its version. Installed into ~/Applications, never over one the installer did not put there,
-# never while it runs, and placed after it quits.
-if [ "$os" = darwin ] && [ "$arch" = arm64 ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ]; then
+# The Mac app, on macOS 26 and later, with a stand-in for Omoi.app: a bundle whose program is a copy of sleep that
+# names its version. Installed into ~/Applications, never over one the installer did not put there, never while it
+# runs, and placed after it quits.
+if [ "$os" = darwin ] && [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ]; then
 	mac_app="$home/Applications/Omoi.app"
 	stand_in() {
 		local dir="$work/app-$1"
