@@ -11,7 +11,7 @@ const TEST_MS = 60_000;
 /** A program that says each line it reads. */
 const LINES = ["sh", "-c", 'while read line; do echo "got:$line"; done'];
 
-/** The tmux processes `pid` started. */
+/** The tmux processes `pid` started; an attached client names itself `tmux: client`. */
 function tmuxChildren(pid: number): number[] {
 	return fs.readdirSync("/proc").flatMap(name => {
 		let stat: string;
@@ -23,7 +23,7 @@ function tmuxChildren(pid: number): number[] {
 		}
 		const command = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
 		const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-		return command === "tmux" && parent === pid ? [Number(name)] : [];
+		return /^tmux\b/.test(command) && parent === pid ? [Number(name)] : [];
 	});
 }
 
@@ -487,6 +487,8 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using home = new Home(lab, pty);
 			await home.listing("stopped");
 			await home.open();
+			const clients = tmuxChildren(home.child.pid);
+			expect(clients.length).toBeGreaterThan(0);
 			process.kill(server, "SIGSTOP");
 			try {
 				pty.type("unanswered\r");
@@ -497,7 +499,11 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 				pty.type("\r");
 				await until(() => pty.sees("tmux did not answer"), "Home saying that tmux did not answer", 25_000);
 				expect(home.inSidebar()).toBe(true);
-				await until(() => tmuxChildren(home.child.pid).length === 0, "Home's clients of tmux ended", 15_000);
+				await until(
+					() => !tmuxChildren(home.child.pid).some(pid => clients.includes(pid)),
+					"the client of the first time put away",
+					15_000,
+				);
 				expect(home.child.exitCode).toBeNull();
 			} finally {
 				process.kill(server, "SIGCONT");
@@ -507,6 +513,40 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await home.open();
 			pty.type("after\r");
 			await until(() => showing(lab, "=work:", "got:after"), "the pane, open again");
+		},
+		TEST_MS,
+	);
+
+	it.each(["another session stays", "the server stays without one"])(
+		"leaves the server running when the session of an open pane ends while Home is held up, and %s",
+		async rest => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "ending", "--", "cat"]);
+			const server = (await lab.tmux(["display-message", "-p", "#{pid}"])).trim();
+			await using pty = new Pty(66, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("ending");
+			await home.open();
+			if (rest === "another session stays")
+				await lab.tmux(["new-session", "-d", "-s", "other", "-n", "staying", "--", "cat"]);
+			else await lab.tmux(["set-option", "-s", "exit-empty", "off"]);
+			const clients = tmuxChildren(home.child.pid);
+			expect(clients.length).toBeGreaterThan(0);
+			for (const client of clients) process.kill(client, "SIGSTOP");
+			try {
+				await lab.tmux(["kill-session", "-t", "=work"]);
+				// tmux looks at what its clients subscribed to once a second.
+				await Bun.sleep(2_500);
+			} finally {
+				// Home may have put away a client that did not answer.
+				for (const client of tmuxChildren(home.child.pid)) process.kill(client, "SIGCONT");
+			}
+			// A server that crashed would have been started anew by this.
+			await lab.tmux(["new-session", "-d", "-s", "after", "--", "cat"]);
+			expect((await lab.tmux(["display-message", "-p", "#{pid}"])).trim()).toBe(server);
+			await until(() => home.inSidebar(), "Home back in its sidebar");
+			await until(() => !tmuxChildren(home.child.pid).some(pid => clients.includes(pid)), "the client put away");
+			expect(home.child.exitCode).toBeNull();
 		},
 		TEST_MS,
 	);

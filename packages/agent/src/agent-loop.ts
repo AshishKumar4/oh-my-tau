@@ -70,6 +70,7 @@ import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi
 import { type HarnessProfile, isAgentClient, resolveHarnessProfile } from "@oh-my-pi/pi-catalog/compat/harness";
 import { cloneJsonTree, isRecord, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
@@ -721,14 +722,6 @@ export function agentLoop(
 	})();
 
 	return stream;
-}
-
-/**
- * Whether `message` is kept out of model context: drawn and saved, never sent (a `!!` bash run, a
- * custom row sent with `excludeFromContext`).
- */
-export function isExcludedFromContext(message: AgentMessage): boolean {
-	return "excludeFromContext" in message && message.excludeFromContext === true;
 }
 
 /** Index of the last message the model sees, or -1; rows kept out of context after it do not change the request tail. */

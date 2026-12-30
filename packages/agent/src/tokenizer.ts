@@ -17,6 +17,7 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { messageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
@@ -24,8 +25,9 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
+import { isEstimateCacheable } from "./compaction/message-cache";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
+import { isExcludedFromContext } from "./message-context";
 import type { AgentMessage } from "./types";
 
 const testEnv = Bun.env.NODE_ENV === "test";
@@ -328,7 +330,7 @@ export interface TokenBudgetCheck {
 /**
  * Memoized estimates for one message under this tokenizer's encoding, split by
  * the {@link MessageCountOptions.excludeEncryptedReasoning} option so the two
- * variants never collide. `version` snapshots {@link messageEstimateVersion} at
+ * variants never collide. `version` snapshots {@link messageVersion} at
  * write time; an owner mutation (prune/shake/strip-images) bumps the version,
  * which invalidates the entry in every live Tokenizer at once.
  */
@@ -464,7 +466,7 @@ export class Tokenizer {
 	countMessage(message: AgentMessage, options?: MessageCountOptions): number {
 		const floored = options?.excludeEncryptedReasoning === true;
 		if (!isEstimateCacheable(message)) return this.#measureMessage(message, floored, false);
-		const version = messageEstimateVersion(message);
+		const version = messageVersion(message);
 		let entry = this.#estimates.get(message);
 		if (entry === undefined || entry.version !== version) {
 			entry = { version };
@@ -558,6 +560,10 @@ export class Tokenizer {
 	}
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+		// A row kept out of context (a `!!` run, an excluded custom message) is in no
+		// request, so it costs nothing however large it is; the native counter's own
+		// execution guard covers `!!`/`$$` only.
+		if (isExcludedFromContext(message)) return 0;
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
 		const measured = this.#withPayloadSignatures(message, plan);

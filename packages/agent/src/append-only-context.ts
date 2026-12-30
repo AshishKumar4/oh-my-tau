@@ -19,8 +19,8 @@ import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { normalizeTools } from "./agent-loop";
 import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
-import { messageEstimateVersion } from "./compaction/message-cache";
-import type { AgentContext, AgentMessage } from "./types";
+import { messageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
+import type { AgentContext } from "./types";
 
 // ---------------------------------------------------------------------------
 // StablePrefix (formerly ImmutablePrefix)
@@ -322,7 +322,7 @@ export class AppendOnlyContextManager {
 	#messageDigests: number[] = [];
 	/**
 	 * Digests memoized by message object identity, validated by the message's
-	 * estimate version ({@link messageEstimateVersion}). Synced message objects
+	 * estimate version ({@link messageVersion}). Synced message objects
 	 * are stable between calls: converted fragments are cached per session
 	 * message identity and handed back unchanged on every call, so an unchanged
 	 * history re-hits this memo instead of re-serializing every previously-
@@ -453,7 +453,7 @@ export class AppendOnlyContextManager {
 	#messageDigest(msg: unknown): number {
 		if (!msg || typeof msg !== "object") return 0;
 		const m = msg as Record<string, unknown>;
-		const version = messageEstimateVersion(msg as AgentMessage);
+		const version = messageVersion(msg);
 		const cached = this.#digestMemo.get(m);
 		if (cached !== undefined && cached.version === version) return cached.digest;
 		const payload = JSON.stringify({

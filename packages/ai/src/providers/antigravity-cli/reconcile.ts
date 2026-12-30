@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import type { DeveloperMessage, ImageContent, Message, TextContent, ToolResultMessage, UserMessage } from "../../types";
+import { messageVersion } from "../../utils/message-version";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import updateTemplate from "./update.md" with { type: "text" };
@@ -94,7 +95,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (isCutOffReply(message, native) || (message.role === "toolResult" && native.has(message.toolCallId)))
 			return false;
 		if (!isInputMessage(message) || steered.size === 0) return true;
-		const digest = transcriptDigest([message]);
+		const digest = messageDigest(message);
 		const left = steered.get(digest);
 		if (left === undefined) return true;
 		if (left > 1) steered.set(digest, left - 1);
@@ -225,25 +226,50 @@ function blockChanges(before: readonly string[], after: readonly string[]): stri
 	return changes;
 }
 
-/** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
-export function transcriptDigest(messages: readonly Message[]): string {
-	const hash = createHash("sha256");
-	for (const message of messages) {
-		hash.update(stableStringifyJson(messageContent(message)));
-		hash.update("\n");
-	}
-	return hash.digest("hex");
-}
+/**
+ * Ledger entries of transcript messages, by message and its version. A step records the whole transcript, so
+ * without them every tool call and steer of a long lane hashed all of it again. Context messages do not change in
+ * place unless their owner bumps the version (`invalidateMessageCache`), and a message rebuilt from a changed source
+ * is a new object.
+ */
+const recorded = new WeakMap<Message, { version: number; entry: LedgerEntry }>();
 
-/** Record `messages` as the transcript the live conversation now holds. */
-export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map((message, index) => ({
-		digest: transcriptDigest([message]),
+function measure(message: Message): LedgerEntry {
+	return {
+		digest: createHash("sha256")
+			.update(stableStringifyJson(messageContent(message)))
+			.update("\n")
+			.digest("hex"),
 		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
 		identity: messageIdentity(message),
 		timestamp: message.timestamp,
-		blocks: index === messages.length - 1 ? blockFingerprints(message) : undefined,
-	}));
+	};
+}
+
+function ledgerEntry(message: Message): LedgerEntry {
+	const version = messageVersion(message);
+	const known = recorded.get(message);
+	if (known?.version === version) return known.entry;
+	const entry = measure(message);
+	recorded.set(message, { version, entry });
+	return entry;
+}
+
+/** Fingerprint of a message's model-visible content, excluding timestamps, usage and presentation metadata. */
+export function messageDigest(message: Message): string {
+	return ledgerEntry(message).digest;
+}
+
+/**
+ * Record `messages` as the transcript the live conversation now holds. The last message is measured anew with its
+ * blocks: it is the step's own reply, which its writer may still change after the step.
+ */
+export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
+	return messages.map((message, index) =>
+		index === messages.length - 1
+			? { ...measure(message), blocks: blockFingerprints(message) }
+			: ledgerEntry(message),
+	);
 }
 
 /**
@@ -253,7 +279,7 @@ export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
 function holds(entry: LedgerEntry, message: Message): boolean {
 	if (message.role === "toolResult" && message.prunedAt !== undefined && message.toolCallId === entry.toolCallId)
 		return true;
-	return entry.digest === transcriptDigest([message]);
+	return entry.digest === messageDigest(message);
 }
 
 /**

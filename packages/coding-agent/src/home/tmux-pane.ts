@@ -41,8 +41,10 @@ const PAUSE_AFTER = 1;
 /** What tmux says in place of running the commands of a guarded line, whose condition it found false. */
 const REFUSED = "omoi-refused";
 /**
- * Subscriptions of the client: of each pane, whether it still runs its program, what tmux passes on of what it writes
- * for the terminal outside, and its title, last as it may hold spaces; of the window, its mark.
+ * Subscriptions of the client: whether the pane still runs its program, what tmux passes on of what it writes for the
+ * terminal outside, and its title, last as it may hold spaces; and the mark of its window. Both are of the window: tmux
+ * looks at one of all panes (`%*`) even when the session has ended and the client is slow to leave, and crashes with
+ * every session it has (3.6, `control_check_subs_all_panes`).
  */
 const SUBSCRIPTION = "omoi-pane";
 const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_title}";
@@ -1053,12 +1055,12 @@ export class TmuxPane implements OpenPane {
 		ended.catch(() => undefined);
 		const step = (work: Promise<void>) => Promise.race([work.then(() => false), left, ended]);
 		try {
-			// The session's other panes pause: tmux would keep their output for Home; paused, they run on unhindered. A
-			// subscription of all panes tells of one held by remain-on-exit, dead, too, and of what tmux passes on.
+			// The session's other panes pause: tmux would keep their output for Home; paused, they run on unhindered.
+			// Read by way of the window, a pane that remain-on-exit holds dead is told of, too.
 			const others = panes.split("\n").filter(pane => pane && pane !== ids.pane);
 			for (const pane of others) this.#paused.add(pane);
 			this.#setup = [
-				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:${SUBSCRIBED}`)}`,
+				`refresh-client -B ${quote(`${SUBSCRIPTION}:${ids.window}:#{P:#{?#{==:#{pane_id},${ids.pane}},${SUBSCRIBED},}}`)}`,
 				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${ids.window}:#{${SIZER}} #{${SIZED_BY}}`)}`,
 				...others.map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
 			];
@@ -1194,7 +1196,7 @@ export class TmuxPane implements OpenPane {
 	#notice(line: string): void {
 		const ids = this.#ids;
 		if (!ids) return;
-		const [kind = "", first = "", , , , pane] = line.split(" ");
+		const [kind = "", first = ""] = line.split(" ");
 		if (kind === "%pause" && first === ids.pane) {
 			// Home fell behind: tmux dropped what it had not sent, and a new picture takes its place.
 			this.#paused.add(ids.pane);
@@ -1209,7 +1211,7 @@ export class TmuxPane implements OpenPane {
 			const value = line.slice(line.indexOf(" : ") + 3);
 			const space = value.indexOf(" ");
 			this.#size?.marked(value.slice(0, space), value.slice(space + 1));
-		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION && pane === ids.pane) {
+		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION) {
 			const [dead = "", pid = "", clipboard, passthrough, scrollOnClear, ...title] = line
 				.slice(line.indexOf(" : ") + 3)
 				.split(" ");

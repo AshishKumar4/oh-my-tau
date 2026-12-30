@@ -7,13 +7,13 @@
 ```
 omp config set remote.host <address>   # where the phone reaches this PC, such as its Tailscale address
 omp remote install                     # run the service now and at every start (Linux, systemd)
-omp remote pair                        # show a QR code for the app
+omp remote pair                        # show a QR code and a link for the app
 ```
 
 | Command                  | Effect                                             |
 | ------------------------ | -------------------------------------------------- |
 | `omp remote`             | List paired phones                                 |
-| `omp remote pair`        | Pair one phone. The code works once, for 2 minutes |
+| `omp remote pair`        | Pair one phone or Mac. The code works once, for 2 minutes |
 | `omp remote remove <id>` | Remove a phone and close its connections           |
 | `omp remote uninstall`   | Stop the service. Paired phones are kept           |
 | `omp remote serve`       | Run the service in the foreground                  |

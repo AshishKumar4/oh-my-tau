@@ -1,8 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
+import {
+	type CompactionSummaryMessage,
+	convertToLlm,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	wrapSteeringForModel,
+} from "../../src/session/messages";
 import {
 	buildSessionContext,
 	type BuildSessionContextOptions,
@@ -73,6 +80,146 @@ function shape(messages: AgentMessage[]): string[] {
 }
 
 const transcript: BuildSessionContextOptions = { transcript: true };
+
+describe("buildSessionContext experimental rollover", () => {
+	const model = buildModel({
+		id: "rollover-responses-model",
+		name: "Rollover Responses Model",
+		provider: "openai",
+		api: "openai-responses",
+		baseUrl: "https://api.openai.com/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 256_000,
+		maxTokens: 16_000,
+	});
+	const steer = (content: string) => ({ role: "user", content, timestamp: 1, steering: true }) as const;
+	const rollover = (firstKeptEntryId: string) => ({
+		entry: {
+			type: "compaction",
+			summary: "Context rollover",
+			firstKeptEntryId,
+			tokensBefore: 100,
+			details: { kind: "experimental-context-rollover", version: 1 },
+		},
+	});
+	/** The provider's input for the rebuilt context, and its user items serialized. */
+	function providerInput(entries: SessionEntry[]) {
+		const { params } = buildParams(
+			model,
+			{ messages: convertToLlm(wrapSteeringForModel(buildSessionContext(entries).messages), model) },
+			undefined,
+			undefined,
+		);
+		const input = Array.isArray(params.input) ? params.input : [];
+		const users = input.filter(item => "role" in item && item.role === "user").map(item => JSON.stringify(item));
+		return { input, users };
+	}
+	const mentioned = (users: string[], instructions: string[]) =>
+		users.flatMap(text => instructions.filter(instruction => text.includes(instruction)));
+
+	it.each(["keep both steers", "cut both steers", "cancel B", "blocked B"])(
+		"preserves active instructions in chronological order across a split turn: %s",
+		scenario => {
+			const request = "Complete A and B.";
+			const permission = "You have permission to perform B.";
+			const method = "For A, use the test fixture.";
+			const cancellation = "Cancel B. Do not perform it.";
+			const blocked = "B cannot proceed: the required fixture is missing (ENOENT).";
+			const notes = {
+				entry: {
+					type: "custom",
+					customType: "experimental_context_notes",
+					data: { version: 1, text: "B is waiting for permission." },
+				},
+			};
+			const blockerResults: AgentMessage[] =
+				scenario === "blocked B"
+					? [
+							{
+								role: "toolResult",
+								toolCallId: "probe-b",
+								toolName: "write",
+								content: [{ type: "text", text: blocked }],
+								isError: true,
+								timestamp: 3,
+							},
+						]
+					: [];
+			const entries = chain(
+				user("Unrelated completed request."),
+				assistant("stop", [{ type: "text", text: "Completed." }]),
+				user(request),
+				notes,
+				steer(permission),
+				steer(method),
+				...(scenario === "cancel B" ? [steer(cancellation)] : [assistant("stop", [])]),
+				assistant("toolUse", [toolCall("probe-b")]),
+				...blockerResults,
+				rollover(scenario === "keep both steers" ? "e4" : "e7"),
+			);
+			const { input, users } = providerInput(entries);
+			const expected = [request, permission, method, ...(scenario === "cancel B" ? [cancellation] : [])];
+			expect(mentioned(users, [...expected, "Unrelated completed request."])).toEqual(expected);
+			const noteIndex = users.findIndex(text => text.includes("B is waiting for permission."));
+			expect(noteIndex).toBeGreaterThanOrEqual(0);
+			expect(noteIndex).toBeLessThan(users.findIndex(text => text.includes(permission)));
+			if (scenario === "cancel B") {
+				expect(users.find(text => text.includes(cancellation))).toContain(
+					"supersedes conflicting prior instructions",
+				);
+			}
+			if (scenario === "blocked B") {
+				expect(JSON.stringify(input.filter(item => item.type === "function_call_output"))).toContain(blocked);
+			}
+		},
+	);
+
+	it("keeps the initiating request when a background result sits between two in-tail steers", () => {
+		const request = "Complete A and B.";
+		const permission = "You have permission to perform B.";
+		const method = "For A, use the test fixture.";
+		const job = "Background job finished.";
+		const entries = chain(
+			user("Unrelated completed request."),
+			assistant("stop", [{ type: "text", text: "Completed." }]),
+			user(request),
+			steer(permission),
+			{
+				entry: {
+					type: "custom_message",
+					customType: "async-result",
+					content: job,
+					attribution: "agent",
+					details: { jobs: [{ label: "fixture job", jobId: "j1" }] },
+				},
+			},
+			steer(method),
+			rollover("e3"),
+		);
+		const { input, users } = providerInput(entries);
+		const serialized = JSON.stringify(input);
+		const expected = [request, permission, method];
+		expect(mentioned(users, expected)).toEqual(expected);
+		expect(serialized).not.toContain("Unrelated completed request.");
+		expect(serialized.split(job).length - 1).toBe(1);
+		for (const instruction of expected) expect(serialized.split(instruction).length - 1).toBe(1);
+	});
+
+	it("keeps an agent-attributed steer as its own assignment instead of the older human request", () => {
+		const older = "Do the old human task.";
+		const assignment = "Parent assignment: do only C.";
+		const note = "Use the fixture name C-1.";
+		const entries = chain(
+			user(older),
+			{ role: "user", content: assignment, timestamp: 1, steering: true, attribution: "agent" },
+			{ role: "user", content: note, timestamp: 1, steering: true },
+			rollover("e2"),
+		);
+		expect(mentioned(providerInput(entries).users, [older, assignment, note])).toEqual([assignment, note]);
+	});
+});
 
 describe("buildSessionContext snapcompact archives", () => {
 	const entries = chain(

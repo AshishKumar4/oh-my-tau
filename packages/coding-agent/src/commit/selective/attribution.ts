@@ -161,8 +161,33 @@ function firstUncommitted(head: readonly string[], edits: readonly RecordedEdit[
 }
 
 /** Changed regions between two line lists, in order (equal runs omitted). */
+/**
+ * Added plus removed lines up to which {@link changedRegions} diffs exactly. Myers takes
+ * `O((N + M) · D)` synchronously on the JS thread, so an unbounded diff of a rewritten
+ * generated file (≈190k lines) blocks input and timers for minutes.
+ */
+const MAX_DIFF_EDITS = 4096;
+
+/**
+ * Changed regions between two line lists, in order (equal runs omitted). A rewrite needing more
+ * than {@link MAX_DIFF_EDITS} added or removed lines is one region: the lines between the
+ * common prefix and suffix.
+ */
 export function changedRegions(a: readonly string[], b: readonly string[]): Region[] {
-	return emptySideRegions(a, b) ?? runRegions(diffLineRuns(a.join("\n"), b.join("\n")));
+	return changedRegionsWithin(a, b, MAX_DIFF_EDITS) ?? [differingMiddle(a, b)];
+}
+
+/** The one region between the lists' common prefix and suffix. */
+export function differingMiddle(a: readonly string[], b: readonly string[]): Region {
+	let start = 0;
+	while (start < a.length && start < b.length && a[start] === b[start]) start++;
+	let i2 = a.length;
+	let j2 = b.length;
+	while (i2 > start && j2 > start && a[i2 - 1] === b[j2 - 1]) {
+		i2--;
+		j2--;
+	}
+	return { i1: start, i2, j1: start, j2 };
 }
 
 /**

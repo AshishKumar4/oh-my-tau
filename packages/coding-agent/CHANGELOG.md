@@ -36,6 +36,23 @@
 - Confirmations raised by extensions, a reached plan reserve, `/goal drop` and leaving plan mode can be answered by a remote user of the session, as its questions already could
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- On Linux, when memory runs out, the kernel kills the commands, eval kernels and debug adapters omp started rather than omp itself (their `oom_score_adj` is raised to 1000)
+- The shared omp daemon runs in a systemd user scope of its own where a user manager is running, so systemd-oomd or a closed terminal ending the session that started it no longer ends the daemon every session uses
+- A tool that kills a session's process tree no longer takes down the shared omp daemon that other sessions use: the daemon starts outside the tree of the session that started it
+- A session file deleted while the session runs is written again at the next save, instead of every later turn going into the deleted file and vanishing
+- Eval's `read()`, `write()` and `output()` work in the Claude Code and Gemini CLI tool modes, where they failed with `file_path must be absolute path to the file to read` for internal URLs and agents' results
+- Sessions on Antigravity CLI no longer keep their whole history in memory: once omp's copy passes the compaction threshold it is cut at a boundary that calls no model and that only agy reads (agy keeps the conversation itself); a model switched in later still reads and compacts the whole history as before
+- A model fallback chain takes over once the quota retries of a model run out, instead of waiting for another credential of the same model
+- An MCP server signed in from another omp process connects with that login in sessions that were already running, instead of without credentials until a restart
+- `read` of a SQLite database shows INTEGER values past 2^53 exactly instead of rounded
+- The browser tool attaches to the tab a full URL from `browser.targets()` names, not to an earlier tab whose longer URL contains it
+- Ctrl+R history search stays responsive while you type in a long history: it searches after a short pause, in slices, and drops a search the next keystroke replaces
+- A pasted text that starts with `!` or `$ ` (such as Markdown opening with an image) goes out as a message instead of running every line in the shell or Python; a typed multi-line `!` or `$` command runs on a second Enter
+- A rewrite of a very large file no longer freezes the session for minutes while selective commit and edit auto-repair diff it: past a few thousand changed lines the rewrite counts as one replaced block
+- Edit auto-repair no longer writes over a file that was saved or removed while the repair model ran, and edit-repair and magic-edit calls no longer store file excerpts in the usage journal
+- `/clear` also ends what came before it for resume recovery, checkpoints, `/retry` and a subagent's remaining steps: a resumed session no longer restores pending tool calls, background jobs or a checkpoint from before the clear, and no longer offers to retry a turn from before it
+- A Codex turn cut by a gateway's `upstream_stream_truncated` frame after streamed reasoning retries the same model once before the fallback chain
+- Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 
 ## [19.4.5] - 2026-12-05
 

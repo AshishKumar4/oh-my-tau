@@ -57,10 +57,10 @@ import {
 	generateBranchSummary,
 	getMessageFromEntry,
 	ManualCompactionNoOpError,
-	messageEstimateVersion,
 	NativeCompactionError,
 	type ShakeConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { messageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
@@ -597,6 +597,7 @@ import {
 	type SamplingParameter,
 	type SessionEntry,
 	type SessionForkTrigger,
+	sinceLastReset,
 } from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
@@ -908,7 +909,7 @@ interface PromptCacheShape {
  */
 function historyRevision(messages: readonly AgentMessage[], length: number): number {
 	let revision = 0;
-	for (let index = 0; index < length; index++) revision += messageEstimateVersion(messages[index]);
+	for (let index = 0; index < length; index++) revision += messageVersion(messages[index]);
 	return revision;
 }
 
@@ -9579,7 +9580,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let completed: CompletedRewindState | undefined;
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
-		for (const entry of this.sessionManager.getBranch()) {
+		// /clear cancels checkpoints as well as clearing messages, including on resume.
+		for (const entry of sinceLastReset(this.sessionManager.getBranchView())) {
 			if (entry.type === "message") messageCount++;
 			// Cold history holds no checkpoint state (see holdsCheckpointState); reading it would only warm it.
 			if (isColdEntry(entry)) continue;

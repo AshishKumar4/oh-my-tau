@@ -370,6 +370,12 @@ export interface ResetBoundaryEntry extends SessionEntryBase {
 	type: "reset_boundary";
 }
 
+/** The part of a branch the model still has: the entries after its last {@link ResetBoundaryEntry}. */
+export function sinceLastReset<T extends { type: string }>(branch: readonly T[]): readonly T[] {
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	return start === 0 ? branch : branch.slice(start);
+}
+
 /**
  * Custom entry for extensions to store extension-specific data in the session.
  * Use customType to identify your extension's entries.

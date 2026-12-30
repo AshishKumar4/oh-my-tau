@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,9 +9,12 @@ import {
 	EVAL_TIMEOUT_RESUME_OP,
 	isEvalTimeoutControlEvent,
 } from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
-import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { callSessionTool, EVAL_NATIVE_TOOL_BRIDGE_NAME } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { type TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
-import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { TodoTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
@@ -484,5 +489,27 @@ describe("callSessionTool", () => {
 			"registered but not available in this session",
 		);
 		expect(rawExecute).not.toHaveBeenCalled();
+	});
+});
+
+describe("eval helpers in a tool mode", () => {
+	it("read with omp's own arguments where the session serves the read tool under Claude Code's", async () => {
+		using dir = TempDir.createSync("@eval-native-read-");
+		const file = path.join(dir.path(), "notes.md");
+		await fs.writeFile(file, "first line\nsecond line\n");
+		const session: ToolSession = {
+			...createSession([]),
+			cwd: dir.path(),
+			settings: Settings.isolated({ "harness.mode": "claude-code" }),
+			getActiveModel: () => getBundledModel("anthropic", "claude-opus-5"),
+		};
+		const read: Tool = new ReadTool(session);
+		session.getToolByName = name => (name === "read" ? read : undefined);
+		const call = (name: string, args: unknown) => callSessionTool(name, args, { session });
+
+		// The model's surface takes `file_path`: omp's `path` is refused there.
+		await expect(call("read", { path: `${file}:raw` })).rejects.toThrow("file_path");
+		const value = await call(EVAL_NATIVE_TOOL_BRIDGE_NAME, { name: "read", args: { path: `${file}:raw` } });
+		expect(typeof value === "string" || !("text" in value) ? value : value.text).toBe("first line\nsecond line\n");
 	});
 });

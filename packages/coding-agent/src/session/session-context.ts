@@ -65,6 +65,19 @@ function isRolloverRequestEntry(entry: SessionEntry): boolean {
 	);
 }
 
+function isRolloverInterjection(entry: SessionEntry): boolean {
+	if (entry.type === "message" && entry.message.role === "user") {
+		// Parent-agent steers can be standalone assignments, not edits to a human request.
+		return entry.message.steering === true && entry.message.attribution !== "agent";
+	}
+	// A user-invoked skill can also be queued as a steer. Unmarked custom
+	// requests (including idle parent IRC and collab) still open a turn.
+	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
+	return (
+		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
+	);
+}
+
 function hasLegacySnapcompactFrames(archive: snapcompact.Archive): boolean {
 	return archive.frames.some(frame => frame.font === undefined && frame.variant === undefined);
 }
@@ -346,23 +359,29 @@ export function keptTailStart(
 }
 
 /**
- * The request an experimental context rollover replays from before its kept
- * tail: the latest authoritative request below `compactionIdx` and after
- * `resetBoundaryIdx`, when it precedes `firstKeptEntryId`; `-1` otherwise
- * (another compaction, or a request the kept tail already replays).
+ * The requests an experimental context rollover replays from before its kept
+ * tail, in journal order. A notebook does not summarize the discarded prefix
+ * of the current request, so these are the request that opened it and its user
+ * interjections (amendments, cancellations) after `resetBoundaryIdx`, less those
+ * the kept tail replays itself. Empty for any other compaction.
  */
-export function rolloverRequestIndex(
+export function rolloverRequestIndices(
 	path: readonly SessionEntry[],
 	compaction: CompactionEntry,
 	compactionIdx: number,
 	resetBoundaryIdx: number,
-): number {
-	if (!isRecord(compaction.details) || compaction.details.kind !== "experimental-context-rollover") return -1;
-	const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+): number[] {
+	if (!isRecord(compaction.details) || compaction.details.kind !== "experimental-context-rollover") return [];
+	const kept = keptTailStart(path, compaction, compactionIdx);
+	const retainedStart = kept >= 0 ? kept : compactionIdx;
+	const indices: number[] = [];
 	for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
-		if (isRolloverRequestEntry(path[i])) return i < firstKeptIdx ? i : -1;
+		const entry = path[i];
+		if (!isRolloverRequestEntry(entry)) continue;
+		if (i < retainedStart) indices.push(i);
+		if (!isRolloverInterjection(entry)) break;
 	}
-	return -1;
+	return indices.reverse();
 }
 
 /**
@@ -372,7 +391,7 @@ export function rolloverRequestIndex(
  * below itself. A remote replacement history replays its own items for the
  * history it covers, and the entries after its replay-through boundary; any
  * other compaction its kept tail ({@link keptTailStart}) and a rollover's
- * restored request ({@link rolloverRequestIndex}). Entries between are not
+ * restored requests ({@link rolloverRequestIndices}). Entries between are not
  * replayed, so this is membership, not a range.
  */
 export function replaysInContext(path: readonly SessionEntry[]): (index: number) => boolean {
@@ -380,7 +399,7 @@ export function replaysInContext(path: readonly SessionEntry[]): (index: number)
 	const compaction = getLatestCompactionEntry(path);
 	const compactionIdx = compaction ? path.lastIndexOf(compaction) : -1;
 	if (!compaction || resetBoundaryIdx > compactionIdx) return index => index > resetBoundaryIdx;
-	const request = rolloverRequestIndex(path, compaction, compactionIdx, resetBoundaryIdx);
+	const requests = new Set(rolloverRequestIndices(path, compaction, compactionIdx, resetBoundaryIdx));
 	let from = compactionIdx + 1;
 	if (getOpenAiRemoteCompactionPayload(compaction) !== undefined) {
 		const replayThrough = compaction.providerReplayThroughEntryId;
@@ -390,7 +409,7 @@ export function replaysInContext(path: readonly SessionEntry[]): (index: number)
 		const kept = keptTailStart(path, compaction, compactionIdx);
 		if (kept >= 0) from = kept;
 	}
-	return index => index >= from || index === request;
+	return index => index >= from || requests.has(index);
 }
 
 /**
@@ -855,26 +874,14 @@ export function buildSessionContext(
 			pushMessage(compactionSummaryMsg);
 		}
 
-		// Notes-backed windows do not summarize a discarded turn prefix. Recover
-		// its latest authoritative request verbatim, independently of the
-		// disposable tail. Parent IRC delivered while idle is persisted as a
-		// custom message, while a mid-stream parent steer is a user message; both
-		// are request candidates, but peer IRC remains ordinary agent context.
-		// Resolve from the branch journal so repeated rollovers and resume retain
-		// it too, without copying messages into compaction metadata or transcripts.
-		// Attribution follows the shared turn-initiator semantics so a
-		// user-invoked skill or writable-collab request is retained like an
-		// ordinary one instead of being skipped for an older plain user message.
-		if (
-			!options?.transcript &&
-			isRecord(compaction.details) &&
-			compaction.details.kind === "experimental-context-rollover"
-		) {
-			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
-				const entry = path[i];
-				if (!isRolloverRequestEntry(entry)) continue;
-				if (i < firstKeptIdx) appendMessage(entry);
-				break;
+		// Parent IRC delivered while idle is persisted as a custom message, while a
+		// mid-stream parent steer is a user message; both are request candidates,
+		// but peer IRC remains ordinary agent context. Resolved from the branch
+		// journal so repeated rollovers and resume retain them too, without
+		// copying messages into compaction metadata or transcripts.
+		if (!options?.transcript) {
+			for (const i of rolloverRequestIndices(path, compaction, compactionIdx, resetBoundaryIdx)) {
+				appendMessage(path[i]);
 			}
 		}
 

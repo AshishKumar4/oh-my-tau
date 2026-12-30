@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	attribute,
 	buildContent,
+	changedRegions,
 	classify,
 	fromLines,
 	historySteps,
@@ -88,6 +89,15 @@ describe("selective commit attribution", () => {
 			expect(remaining.content).toBe(work);
 		});
 	}
+
+	it("replaces a rewrite past the diff budget with one region instead of diffing it exactly", () => {
+		// Shared `}` lines would make the exact diff one region per changed line: thousands of
+		// Myers steps per line, which froze the session for minutes on a rewritten 190k-line file.
+		const rewrite = (tag: string, length: number) => Array.from({ length }, (_, i) => (i % 2 ? "}" : `${tag} ${i}`));
+		const before = ["header", ...rewrite("old", 6_000), "footer"];
+		const after = ["header", ...rewrite("new", 6_001), "footer"];
+		expect(changedRegions(before, after)).toEqual([{ i1: 1, i2: 6_001, j1: 1, j2: 6_002 }]);
+	});
 
 	it("places the rest of an insertion around a line already committed at the boundary", () => {
 		const original = "begin\nold\nend";
