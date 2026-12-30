@@ -1890,6 +1890,24 @@ describe("following agy's sign-in", () => {
 		expect(run.writer.output.stopReason).toBe("stop");
 	});
 
+	it("continues on the new account also when the old process does not confirm that its retries stopped", async () => {
+		const state = await signedIn("u-alice");
+		const run = step(state.host, [user("check the runs")]);
+		const alice = await state.started.next();
+		await alice.prompts.next();
+		alice.cancelMode = "reject";
+		state.account.scope = "u-bob";
+		alice.text("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 127h.\n");
+		const bob = await state.started.next();
+		const resumed = await bob.prompts.next();
+		expect(alice.closed).toBe(true);
+		expect(bob.loads).toEqual([alice.created[0]]);
+		bob.text("All runs passed.");
+		resumed.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(replyText(run.writer.output)).toBe("All runs passed.");
+	});
+
 	it("stops an idle process on the account agy signed out of, and continues its conversation on the new one", async () => {
 		const state = await signedIn("u-alice");
 		const first = step(state.host, [user("hello")]);

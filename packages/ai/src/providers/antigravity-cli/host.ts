@@ -1478,7 +1478,8 @@ export class AgyHost implements ProviderSessionState {
 			settle();
 			return;
 		}
-		this.#cancelTurn().then(settle, () => this.#fail(error));
+		// A turn that does not confirm ends with its process, which the next account's process replaces.
+		this.#cancelTurn().then(settle, settle);
 	}
 
 	/** Whether agy has signed in to another account since `agy` started; `agy` keeps the old one. */
