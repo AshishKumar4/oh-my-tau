@@ -304,6 +304,8 @@ interface Busy {
 
 /** What Home says of what the user did that went nowhere. */
 const LOST = "What was typed there went nowhere: its pane ended, or a command before it failed.";
+/** What the user left behind, out of the window while what they typed waited there. */
+const LEFT = "What was typed while Home waited for the window went nowhere.";
 
 function isInside(rect: Rect, { row, col }: { row: number; col: number }): boolean {
 	return row >= rect.row && row < rect.row + rect.rows && col >= rect.col && col < rect.col + rect.columns;
@@ -1471,7 +1473,7 @@ export class HomeModel {
 
 	/** Home's own way out of the window, or into it, which never waits: what waited goes nowhere, and Home says so. */
 	#wayOut(): void {
-		if (this.#letGo()) this.say(LOST, true);
+		if (this.#letGo()) this.say(LEFT, true);
 	}
 
 	/** What Home waited for failed, or cannot be: what waits goes nowhere, never to the window before; Home says why. */

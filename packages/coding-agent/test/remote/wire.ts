@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { quotePosixArgument } from "../../src/utils/shell-quote";
+import { labEnv, socketOf } from "../home/lab-env";
 import { sizedSession } from "../home/sized-session";
 import { ServerWatch } from "../home/server-watch";
 
@@ -22,17 +23,8 @@ export class Home implements AsyncDisposable {
 
 	constructor() {
 		const home = this.#dir.path();
-		this.env = {
-			PATH: Bun.env.PATH ?? "",
-			HOME: home,
-			XDG_CONFIG_HOME: home,
-			TMUX_TMPDIR: home,
-			TMPDIR: home,
-			TERM: "xterm-256color",
-			LANG: "C.UTF-8",
-			SHELL: "/bin/sh",
-		};
-		this.#watch = new ServerWatch(label => ["tmux", "-L", label], this.env);
+		this.env = { ...labEnv(home), TMPDIR: home };
+		this.#watch = new ServerWatch(label => ["tmux", "-S", this.socket(label)], this.env);
 		fs.writeFileSync(this.path(".tmux.conf"), "");
 	}
 
@@ -40,10 +32,15 @@ export class Home implements AsyncDisposable {
 		return path.join(this.#dir.path(), name);
 	}
 
+	/** The socket of the server `label` of this home, by which alone it is reached. */
+	socket(label = "default"): string {
+		return socketOf(this.#dir.path(), label);
+	}
+
 	/** tmux on the server `label` of this home, as the user would run it. */
 	async tmux(args: readonly string[], label = "default"): Promise<string> {
 		this.#labels.add(label);
-		const child = Bun.spawn(["tmux", "-L", label, ...sizedSession(args)], {
+		const child = Bun.spawn(["tmux", "-S", this.socket(label), ...sizedSession(args)], {
 			env: this.env,
 			stdout: "pipe",
 			stderr: "pipe",
@@ -89,10 +86,8 @@ export class Home implements AsyncDisposable {
 
 	/** Ends the servers of the test, which must not have crashed meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
-		for (const label of this.#labels) await this.#watch.watch(label);
-		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
 		try {
-			await this.#watch.check();
+			await this.#watch.end(this.#labels);
 		} finally {
 			// The daemon the hub started ends once nothing holds it.
 			await this.#dir.remove();

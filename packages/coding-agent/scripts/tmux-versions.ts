@@ -46,14 +46,17 @@ async function binOf(version: string): Promise<string> {
 	return bin;
 }
 
+// Nothing of these runs reaches the tmux server this one runs in, as the tests' own preload sees to as well.
+const { TMUX: _server, TMUX_PANE: _pane, ...outside } = Bun.env;
 const failed: string[] = [];
 for (const version of versions) {
 	const bin = await binOf(version);
-	const running = (await $`tmux -V`.env({ ...Bun.env, PATH: `${bin}:${Bun.env.PATH}` }).text()).trim();
+	const env = { ...outside, PATH: `${bin}:${Bun.env.PATH}` };
+	const running = (await $`tmux -V`.env(env).text()).trim();
 	console.log(`\n=== ${running}`);
 	const run = Bun.spawn(["bun", "test", ...tests], {
 		cwd: path.join(import.meta.dir, ".."),
-		env: { ...Bun.env, PATH: `${bin}:${Bun.env.PATH}` },
+		env,
 		stdout: "inherit",
 		stderr: "inherit",
 	});

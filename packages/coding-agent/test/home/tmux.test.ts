@@ -7,8 +7,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { inUserService, tmuxWorkspace } from "../../src/home/tmux";
 import type { TerminalWindow } from "../../src/home/workspace";
 import { type Called, FIXTURE, Lab, tmuxId, until, windowState } from "./lab";
+import { socketOf } from "./lab-env";
 
 const TEST_MS = 40_000;
 
@@ -229,6 +231,106 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
+		"reaches a server started by label at the same socket, as one a Home before or the user started",
+		async () => {
+			await using lab = new Lab();
+			// As the user, or a Home that reached its servers by label, started it: tmux names the socket alike.
+			const started = Bun.spawn(["tmux", "-f", "/dev/null", "-L", "default", "new-session", "-d", "cat"], {
+				env: lab.env,
+			});
+			expect(await started.exited).toBe(0);
+			const pid = (await lab.tmux(["display-message", "-p", "#{pid}"])).trim();
+			const [window] = await lab.windows();
+			expect(window?.id).toStartWith(`default.${pid}@`);
+			expect((await lab.call("picture", [window!.id])).error).toBeUndefined();
+		},
+		TEST_MS,
+	);
+
+	it(
+		"starts its server in a folder of the user's alone, as tmux makes it, and in none open to others",
+		async () => {
+			await using lab = new Lab();
+			const folder = path.join(fs.realpathSync(lab.path(".")), `tmux-${process.getuid?.()}`);
+			expect(fs.existsSync(folder)).toBe(false);
+			expect((await lab.call("start", [lab.path(".")])).error).toBeUndefined();
+			expect(fs.statSync(folder).mode & 0o777).toBe(0o700);
+			fs.chmodSync(folder, 0o707);
+			expect((await lab.call("start", [lab.path(".")])).error).toBe(`directory ${folder} has unsafe permissions`);
+			expect(await lab.sessions()).toHaveLength(1);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"starts nothing, and reaches no other server, once the folder of TMUX_TMPDIR is gone",
+		async () => {
+			await using lab = new Lab();
+			// tmux by label would look in /tmp then: this one only runs what names its socket.
+			fs.mkdirSync(lab.path("bin"));
+			fs.writeFileSync(
+				lab.path("bin/tmux"),
+				`#!/bin/sh\ncase " $* " in *" -S "*) exec ${Bun.which("tmux")} "$@" ;; esac\necho "named no socket: $*" >&2\nexit 1\n`,
+				{ mode: 0o755 },
+			);
+			const gone = lab.path("gone");
+			const env = { ...lab.env, PATH: `${lab.path("bin")}:${lab.env.PATH}`, TMUX_TMPDIR: gone };
+			const started = await lab.call("start", [lab.path(".")], env);
+			expect(started.error).toContain(path.join(gone, `tmux-${process.getuid?.()}`));
+			expect(started.error).not.toContain("named no socket");
+			expect((await lab.call("windows", [], env)).value).toEqual([]);
+		},
+		TEST_MS,
+	);
+
+	it("a tmux command of a test that names no server of its own fails, and reaches none of the user's", () => {
+		const listed = Bun.spawnSync(["tmux", "-L", "default", "list-sessions"], { stderr: "pipe" });
+		expect(listed.exitCode).not.toBe(0);
+		expect(listed.stdout.toString()).toBe("");
+		// Each tmux says so in words of its own, of the folder of the test process.
+		expect(listed.stderr.toString()).toContain(path.join(Bun.env.TMUX_TMPDIR!, `tmux-${process.getuid?.()}`));
+	});
+
+	it(
+		"asks a socket that no server serves no more, until a server makes it anew",
+		async () => {
+			await using lab = new Lab();
+			const socket = lab.path("left");
+			const real = Bun.which("tmux")!;
+			const server = async (...args: string[]) => {
+				const child = Bun.spawn([real, "-f", "/dev/null", "-S", socket, ...args], { env: lab.env, stdout: "pipe" });
+				const said = await new Response(child.stdout).text();
+				expect(await child.exited).toBe(0);
+				return said.trim();
+			};
+			const searched = Bun.env.PATH;
+			try {
+				await server("new-session", "-d", "cat");
+				// Killed, a server leaves its socket.
+				const pid = Number(await server("display-message", "-p", "#{pid}"));
+				process.kill(pid, "SIGKILL");
+				await until(() => !fs.existsSync(`/proc/${pid}`), "the server's end");
+				expect(fs.existsSync(socket)).toBe(true);
+				const asked = lab.path("asked");
+				fs.mkdirSync(lab.path("bin"));
+				fs.writeFileSync(lab.path("bin/tmux"), `#!/bin/sh\necho "$*" >> '${asked}'\nexec ${real} "$@"\n`, {
+					mode: 0o755,
+				});
+				Bun.env.PATH = `${lab.path("bin")}:${searched}`;
+				const workspace = tmuxWorkspace({ servers: [socket] });
+				for (let at = 0; at < 3; at++) expect(await workspace.windows()).toEqual([]);
+				expect(fs.readFileSync(asked, "utf8").trim().split("\n")).toHaveLength(1);
+				await server("new-session", "-d", "cat");
+				expect(await workspace.windows()).toHaveLength(1);
+			} finally {
+				Bun.env.PATH = searched;
+				await Bun.spawn([real, "-S", socket, "kill-server"], { env: lab.env, stderr: "ignore" }).exited;
+			}
+		},
+		TEST_MS,
+	);
+
+	it(
 		"starts a phone's session with `launch`, so that an omp started as omoi does not open Home there",
 		async () => {
 			await using lab = new Lab();
@@ -289,7 +391,9 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			// A saved session whose name begins the names of Home's: tmux-resurrect finds sessions by such beginnings.
 			const saving = { ...env, TMUX_TMPDIR: lab.path("saving") };
 			fs.mkdirSync(saving.TMUX_TMPDIR);
-			const old = (...args: string[]) => Bun.spawn(["tmux", "-f", "/dev/null", ...args], { env: saving }).exited;
+			const socket = socketOf(saving.TMUX_TMPDIR, "default");
+			const old = (...args: string[]) =>
+				Bun.spawn(["tmux", "-f", "/dev/null", "-S", socket, ...args], { env: saving }).exited;
 			await old("new-session", "-d", "-s", "omoi", "-n", "saved", "-c", lab.path("."), "--", "sh");
 			await old("set-option", "-g", "@resurrect-dir", saved);
 			await Bun.spawn(["bash", lab.path("tmux-resurrect/scripts/save.sh"), "quiet"], { env: saving }).exited;
@@ -325,6 +429,19 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 		},
 		TEST_MS,
 	);
+});
+
+it("leaves the control group for the server it starts only in a service of the user's own systemd", () => {
+	const user = (unit: string) => `0::/user.slice/user-1000.slice/user@1000.service/${unit}`;
+	expect(inUserService(user("app.slice/omoi.service"), 1000)).toBe(true);
+	// A service of the system's, such as a CI runner: there is no systemd of the user's to start a scope in.
+	expect(inUserService("0::/system.slice/actions.runner.omoi.service", 1000)).toBe(false);
+	// A terminal of the user's, and the user's systemd itself.
+	expect(inUserService("0::/user.slice/user-1000.slice/session-3.scope", 1000)).toBe(false);
+	expect(inUserService(user("init.scope"), 1000)).toBe(false);
+	expect(inUserService(user("app.slice/omoi.service"), 1001)).toBe(false);
+	// cgroup v1 lists the hierarchy of systemd among others.
+	expect(inUserService(`12:pids:/user.slice\n1:name=systemd:${user("omoi.service").slice(3)}`, 1000)).toBe(true);
 });
 
 it("without tmux lists no window, and says what to install to open or start one", async () => {
