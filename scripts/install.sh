@@ -265,7 +265,9 @@ fetch_manifest() {
 	[ "$(head -1 "$DL_DIR/manifest.txt")" = "omoi-release 1" ] ||
 		die "This installer does not know the manifest's format. Run the newest one: curl -fsSL https://omoi.sh/install | bash"
 	VERSION="$(awk '$1 == "version" { print $2; exit }' "$DL_DIR/manifest.txt")"
-	[ -n "$VERSION" ] || die "The release manifest names no version."
+	# A version names a folder here: a semantic version, nothing else.
+	printf '%s' "$VERSION" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?' ||
+		die "The release manifest names no version Omoi releases have (it says '$VERSION')."
 	[ -z "$WANT_VERSION" ] || [ "$VERSION" = "$WANT_VERSION" ] || die "Asked for $WANT_VERSION, but the manifest is of $VERSION."
 	return 0
 }
