@@ -196,12 +196,22 @@ function rowsOf(captured: string): string[] {
 	});
 }
 
-/** Whether this process runs in a systemd service, whose stop would end a tmux server it starts. */
-function inService(): boolean {
+/**
+ * Whether a process of the control groups `cgroup`, as /proc/self/cgroup lists them, runs in a service of the user's
+ * own systemd, `uid`'s: its stop would end a tmux server the process starts, which a scope of that systemd keeps.
+ * A service of the system's, such as a CI runner, has no systemd of the user's to start a scope in.
+ */
+export function inUserService(cgroup: string, uid: number): boolean {
+	const unit = new RegExp(`/user@${uid}\\.service/(.+/)?[^/]+\\.service$`);
+	return cgroup.split("\n").some(line => unit.test(line));
+}
+
+/** The control groups of this process; none where there are none to read, as on macOS. */
+function ownCgroup(): string {
 	try {
-		return fs.readFileSync("/proc/self/cgroup", "utf8").trimEnd().endsWith(".service");
+		return fs.readFileSync("/proc/self/cgroup", "utf8").trimEnd();
 	} catch (error) {
-		if (isEnoent(error)) return false;
+		if (isEnoent(error)) return "";
 		throw error;
 	}
 }
@@ -383,7 +393,7 @@ export class TmuxWorkspace implements Workspace {
 			throw new Error(`${cwd} is not a folder on this PC`);
 		const server = this.#servers[0]!;
 		await socketFolder(server);
-		const scope = inService() ? $which("systemd-run") : null;
+		const scope = inUserService(ownCgroup(), process.getuid?.() ?? -1) ? $which("systemd-run") : null;
 		// Outside the service's control group, or stopping the service would end a server this starts.
 		const wrap = scope ? [scope, "--user", "--scope", "--quiet", "--collect", "--"] : [];
 		const session = sessionName(cwd);

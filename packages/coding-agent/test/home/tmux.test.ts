@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { tmuxWorkspace } from "../../src/home/tmux";
+import { inUserService, tmuxWorkspace } from "../../src/home/tmux";
 import type { TerminalWindow } from "../../src/home/workspace";
 import { type Called, FIXTURE, Lab, tmuxId, until, windowState } from "./lab";
 import { socketOf } from "./lab-env";
@@ -425,6 +425,19 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 		},
 		TEST_MS,
 	);
+});
+
+it("leaves the control group for the server it starts only in a service of the user's own systemd", () => {
+	const user = (unit: string) => `0::/user.slice/user-1000.slice/user@1000.service/${unit}`;
+	expect(inUserService(user("app.slice/omoi.service"), 1000)).toBe(true);
+	// A service of the system's, such as a CI runner: there is no systemd of the user's to start a scope in.
+	expect(inUserService("0::/system.slice/actions.runner.omoi.service", 1000)).toBe(false);
+	// A terminal of the user's, and the user's systemd itself.
+	expect(inUserService("0::/user.slice/user-1000.slice/session-3.scope", 1000)).toBe(false);
+	expect(inUserService(user("init.scope"), 1000)).toBe(false);
+	expect(inUserService(user("app.slice/omoi.service"), 1001)).toBe(false);
+	// cgroup v1 lists the hierarchy of systemd among others.
+	expect(inUserService(`12:pids:/user.slice\n1:name=systemd:${user("omoi.service").slice(3)}`, 1000)).toBe(true);
 });
 
 it("without tmux lists no window, and says what to install to open or start one", async () => {
