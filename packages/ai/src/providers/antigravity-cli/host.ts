@@ -77,6 +77,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+// An idle process can always be started again: the next step reloads agy's saved conversation.
+const IDLE_STOP_MS = 10 * 60_000;
 /**
  * Pauses before agy's conversation continues past agy's own error in a step that already has output. Seen on
  * 2026-12-18: a 403 asking to verify the account cleared within a minute, and the model catalog agy refreshes every
@@ -323,6 +325,7 @@ export class AgyHost implements ProviderSessionState {
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
+	#idleStop: AgyTimer | undefined;
 
 	/**
 	 * geminiDir is agy's configuration and conversation directory: its normal home, shared with the user's agy. Every
@@ -363,6 +366,7 @@ export class AgyHost implements ProviderSessionState {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
 		// A request aborted before it starts changes nothing.
 		if (options.signal?.aborted) throw new Error("Request was aborted");
+		this.#cancelIdleStop();
 		assertAdmitted();
 		const step: ActiveStep = {
 			writer,
@@ -542,6 +546,7 @@ export class AgyHost implements ProviderSessionState {
 			step.pause?.cancel();
 			options.signal?.removeEventListener("abort", onAbort);
 			if (this.#step === step) this.#step = undefined;
+			this.#armIdleStop();
 		}
 	}
 
@@ -658,15 +663,37 @@ export class AgyHost implements ProviderSessionState {
 	 * Left running, its hourly token refresh writes the old account over the new sign-in.
 	 */
 	leaveOldAccount(): void {
-		const idle = !this.#step && !this.#turn && !this.#bridge && !this.#cancelling;
-		if (!idle || (this.#pending && this.#pending.state !== "detached")) return;
-		if (!this.#process || !this.#signedInElsewhere(this.#process)) return;
+		if (!this.#idle || !this.#process || !this.#signedInElsewhere(this.#process)) return;
 		logger.debug("Antigravity CLI stops an idle process on the account agy signed out of");
 		this.#retireProcess();
 	}
 
+	/** No step, turn or cancellation runs, and no tool call holds agy: its process may stop and start again. */
+	get #idle(): boolean {
+		const idle = !this.#step && !this.#turn && !this.#bridge && !this.#cancelling;
+		return idle && (!this.#pending || this.#pending.state === "detached");
+	}
+
+	#cancelIdleStop(): void {
+		this.#idleStop?.cancel();
+		this.#idleStop = undefined;
+	}
+
+	/** Stop the process once it has run no step for a while; an idle agy holds hundreds of MB for nothing. */
+	#armIdleStop(): void {
+		this.#cancelIdleStop();
+		if (!this.#process) return;
+		this.#idleStop = this.#options.schedule(IDLE_STOP_MS, () => {
+			this.#idleStop = undefined;
+			if (!this.#idle || !this.#process) return;
+			logger.debug("Antigravity CLI stops an idle process");
+			this.#retireProcess();
+		});
+	}
+
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
 	close(reason: Error = new Error("Antigravity CLI session closed")): void {
+		this.#cancelIdleStop();
 		removeLiveHost(this);
 		this.#fail(reason);
 	}

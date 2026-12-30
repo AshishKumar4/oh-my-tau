@@ -60,6 +60,8 @@ const model = buildModel({
 });
 const tools: Tool[] = [{ name: "lsp", description: "Read a file", parameters: type({ path: "string" }) }];
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
+/** The host's default idle stop, armed after every step. */
+const IDLE_STOP_MS = 10 * 60_000;
 
 class Queue<T> {
 	#items: T[] = [];
@@ -749,7 +751,7 @@ describe("AgyHost stateful steps", () => {
 		state.clock.fire(10);
 		await state.fake.cancellations.next();
 		expect((await state.output).isError).toBe(true);
-		expect(state.clock.timers.size).toBe(0);
+		expect([...state.clock.timers.values()].map(timer => timer.ms)).toEqual([IDLE_STOP_MS]);
 		expect(state.fake.promptHistory).toHaveLength(1);
 
 		const late = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
@@ -990,6 +992,39 @@ describe("AgyHost stateful steps", () => {
 		restarted.text("Image received.");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await next.done;
+	});
+
+	it("stops an idle process and continues the same conversation in a new one, but never under a parked call", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const id = state.host.conversationId;
+		state.clock.fire(IDLE_STOP_MS);
+		expect(fake.closed).toBe(true);
+		expect(state.host.conversationId).toBe(id);
+
+		const messages = [user("hello"), first.writer.output, user("read a.txt")];
+		const second = step(state.host, messages);
+		const restarted = await state.started.next();
+		const continuation = await restarted.prompts.next();
+		expect(restarted.loads).toEqual([id!]);
+		expect(continuation.request.prompt).toEqual([{ type: "text", text: "read a.txt" }]);
+		restarted.text("Reading.");
+		const output = restarted.call();
+		await second.done;
+		// A call agy waits on keeps its process however long OMP takes to answer it.
+		state.clock.fire(IDLE_STOP_MS);
+		expect(restarted.closed).toBe(false);
+		const third = step(state.host, [...messages, second.writer.output, result(second.writer.output)]);
+		await output;
+		restarted.text("Done.");
+		continuation.response.resolve({ stopReason: "end_turn" });
+		await third.done;
+		expect(replyText(third.writer.output)).toBe("Done.");
 	});
 
 	it("reloads completed conversation state on a tool-set change without leaking replay chunks", async () => {
@@ -1597,7 +1632,7 @@ describe("agy's own errors", () => {
 	}
 
 	function pauses(clock: { timers: Map<object, { ms: number }> }): number[] {
-		return [...clock.timers.values()].map(timer => timer.ms).filter(ms => ms >= 30_000);
+		return [...clock.timers.values()].map(timer => timer.ms).filter(ms => ms >= 30_000 && ms !== IDLE_STOP_MS);
 	}
 
 	it("continues the same conversation after a pause when the step already has output", async () => {
@@ -2567,7 +2602,9 @@ describe("steering a running agy turn", () => {
 		expect(steering.settled).toEqual(["accepted"]);
 		expect(replyText(run.writer.output)).not.toContain("Verify your account");
 		// The input took the pause's place: no continue prompt follows.
-		expect([...state.clock.timers.values()].filter(timer => timer.ms >= 30_000)).toEqual([]);
+		expect([...state.clock.timers.values()].filter(timer => timer.ms >= 30_000 && timer.ms !== IDLE_STOP_MS)).toEqual(
+			[],
+		);
 		expect(fake.promptHistory).toHaveLength(2);
 	});
 });

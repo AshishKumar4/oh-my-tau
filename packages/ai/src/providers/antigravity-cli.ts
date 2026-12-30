@@ -24,10 +24,14 @@ export interface AntigravityCliOptions extends StreamOptions {
 interface RetainedHost {
 	host: AgyHost;
 	idle?: NodeJS.Timeout;
+	/** When the host first waited with an unresolved turn; bounded by MAX_PENDING_MS. */
+	idleSince?: number;
 }
 
 const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
+// An abandoned tool boundary would otherwise renew retirement forever.
+const MAX_PENDING_MS = 30 * 60_000;
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -103,6 +107,7 @@ async function runStep(
 	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
 	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
 	const host = retained?.host ?? new AgyHost(directory);
 	const entry = retained ?? { host };
 	// Register before publishing any terminal event: callers can immediately
@@ -120,10 +125,16 @@ async function runStep(
 	}
 }
 
+/**
+ * Close and forget an implicit host once its idle deadline passes. A parked tool renews that deadline until
+ * MAX_PENDING_MS, then the host is closed even if the tool is still unanswered. A stale timer does not retire a
+ * replacement session.
+ */
 function retireWhenIdle(key: string, entry: RetainedHost): void {
+	const idleSince = (entry.idleSince ??= Date.now());
 	entry.idle = setTimeout(() => {
 		if (implicitSessions.get(key) !== entry) return;
-		if (entry.host.hasPendingTurn) {
+		if (entry.host.hasPendingTurn && Date.now() - idleSince < MAX_PENDING_MS) {
 			retireWhenIdle(key, entry);
 			return;
 		}
