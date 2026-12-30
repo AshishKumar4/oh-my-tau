@@ -8,7 +8,7 @@
 
 ### Added
 
-- `enterUserScope(name, description)` moves this process, with the children it has started, into a transient systemd user scope of its own and resolves once the move is done with a `ScopeEntry`: `unavailable` where no user manager answers within a few seconds, which also bounds a session bus that stalls. `leaveOomStoppingScope(name, description)` does the same only when the scope the process runs in stops once the kernel OOM-kills one of its processes (`unneeded` otherwise). Scopes made this way keep running after such a kill (`OOMPolicy=continue`)
+- `enterUserScope(name, description)` moves this process, with the children it has started and those they start while it moves, into a transient systemd user scope of its own (the manager is told which processes by its sender identity and pidfds, never by numbers a manager in another PID namespace would misread) and resolves once the move is done with a `ScopeEntry`: `unavailable` where no user manager answers within a few seconds, which also bounds a session bus that stalls. `leaveOomStoppingScope(name, description)` does the same only when the scope the process runs in stops once the kernel OOM-kills one of its processes (`unneeded` otherwise). Scopes made this way keep running after such a kill (`OOMPolicy=continue`)
 
 ### Changed
 

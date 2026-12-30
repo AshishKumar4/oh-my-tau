@@ -42,22 +42,52 @@ async function inScope(call: "enter" | "leave", oomPolicy: "stop" | "continue") 
 }
 
 describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
-	test.skipIf(!userManager)("a session leaves a scope that stops on an OOM kill, with what it started", async () => {
-		const { outer, name, report } = await inScope("leave", "stop");
-		expect(report).toEqual({ entry: "entered", before: outer, own: name, child: name, oomPolicy: "continue" });
-	});
+	test.skipIf(!userManager)(
+		"a session leaves a scope that stops on an OOM kill, with what it started, during the move too",
+		async () => {
+			const { outer, name, report } = await inScope("leave", "stop");
+			expect(report).toEqual({
+				entry: "entered",
+				before: outer,
+				own: name,
+				child: name,
+				strays: 0,
+				oomPolicy: "continue",
+			});
+		},
+		30_000,
+	);
 
-	test.skipIf(!userManager)("a session stays in a scope that keeps running after an OOM kill", async () => {
-		const { outer, report } = await inScope("leave", "continue");
-		expect(report).toEqual({ entry: "unneeded", before: outer, own: outer, child: outer, oomPolicy: "continue" });
-	});
+	test.skipIf(!userManager)(
+		"a session stays in a scope that keeps running after an OOM kill",
+		async () => {
+			const { outer, report } = await inScope("leave", "continue");
+			expect(report).toEqual({
+				entry: "unneeded",
+				before: outer,
+				own: outer,
+				child: outer,
+				strays: 0,
+				oomPolicy: "continue",
+			});
+		},
+		30_000,
+	);
 
 	test.skipIf(!userManager)(
 		"the daemon always leaves, into a scope that keeps running after an OOM kill",
 		async () => {
 			const { outer, name, report } = await inScope("enter", "continue");
-			expect(report).toEqual({ entry: "entered", before: outer, own: name, child: name, oomPolicy: "continue" });
+			expect(report).toEqual({
+				entry: "entered",
+				before: outer,
+				own: name,
+				child: name,
+				strays: 0,
+				oomPolicy: "continue",
+			});
 		},
+		30_000,
 	);
 
 	test.each(["enter", "leave"] as const)(

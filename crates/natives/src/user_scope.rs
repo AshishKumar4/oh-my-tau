@@ -9,15 +9,19 @@
 //!   [`enter_user_scope`] always moves it.
 //! - An interactive session in a scope that stops once the kernel OOM-kills one
 //!   of its processes: tmux puts each pane in a `tmux-spawn-*.scope` with the
-//!   default `OOMPolicy=stop`. omp makes the commands it runs the kernel's
-//!   first choice, and killing one would then stop the scope with omp in it.
-//!   [`leave_oom_stopping_scope`] moves it out of such a scope only.
+//!   default `OOMPolicy=stop`, so the kernel's kill of a command omp runs would
+//!   stop the scope with omp in it. [`leave_oom_stopping_scope`] moves it out
+//!   of such a scope only.
 //!
-//! The process takes the children it has started along (the units it
-//! restored, a re-executed image's); children it starts later are born in the
-//! new scope. A scope made here keeps running when the kernel kills one of its
-//! processes (`OOMPolicy=continue`), so the kernel's choice costs only the
-//! process it chose.
+//! The manager is told only of the caller, as the request's sender, never by a
+//! number from this process's PID namespace, which a manager in another one
+//! (a container sharing the user bus) would read as another process. Once the
+//! caller runs in the new scope, its descendants still in the old one follow
+//! it (the units it restored, a re-executed image's, and those they started
+//! meanwhile); children it starts later are born in the new scope. A scope made
+//! here keeps running when the kernel kills one of its processes
+//! (`OOMPolicy=continue`), so the kernel's choice costs only the process it
+//! chose.
 
 use napi_derive::napi;
 
@@ -111,19 +115,21 @@ mod platform {
 	const DEADLINE: Duration = Duration::from_secs(5);
 
 	pub fn enter(name: &str, description: &str, need: Need) -> Result<ScopeEntry> {
-		let membership = std::fs::read_to_string("/proc/self/cgroup")
-			.map_err(|error| Error::from_reason(format!("read /proc/self/cgroup: {error}")))?;
-		// The unified hierarchy's line; a host without it has no scope to move
-		// into.
-		let Some(cgroup) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
+		// The unified hierarchy's; a host without it has no scope to move into.
+		let Some(cgroup) = own_cgroup()? else {
 			return Ok(ScopeEntry::Unavailable);
 		};
 		if cgroup.rsplit('/').next() == Some(name) {
 			return Ok(ScopeEntry::Entered);
 		}
+		// The caller alone: a child named here that is reaped before the manager
+		// attaches it would make the manager refuse the whole scope. The
+		// children follow once the caller is in it (`follow`).
 		let properties: Vec<(&str, Value<'_>)> = vec![
 			("Description", Value::from(description)),
-			("PIDs", Value::from(own_tree(cgroup)?)),
+			// The caller: the manager reads 0 as the process that sent the
+			// request.
+			("PIDs", Value::from(vec![0u32])),
 			// Forget the scope once its processes are gone, failed or not.
 			("CollectMode", Value::from("inactive-or-failed")),
 			// The kernel's OOM choice costs the process it chose, not the scope.
@@ -135,8 +141,58 @@ mod platform {
 				Err(_) => Ok(ScopeEntry::Unavailable),
 			}
 		};
-		run(attempt)
-			.map_err(|error| Error::from_reason(format!("StartTransientUnit {name}: {error}")))
+		let entry = run(attempt)
+			.map_err(|error| Error::from_reason(format!("StartTransientUnit {name}: {error}")))?;
+		if entry == ScopeEntry::Entered {
+			follow(&cgroup)?;
+		}
+		Ok(entry)
+	}
+
+	/// This process's cgroup in the unified hierarchy.
+	fn own_cgroup() -> Result<Option<String>> {
+		let membership = std::fs::read_to_string("/proc/self/cgroup")
+			.map_err(|error| Error::from_reason(format!("read /proc/self/cgroup: {error}")))?;
+		Ok(membership
+			.lines()
+			.find_map(|line| line.strip_prefix("0::"))
+			.map(str::to_owned))
+	}
+
+	/// Move the descendants that `source` still holds after this process left
+	/// it to the cgroup this process runs in now. The kernel reads the numbers
+	/// written to `cgroup.procs` in this process's namespace. Each pass moves
+	/// every one there is, and a process moved no longer starts children in
+	/// `source`.
+	fn follow(source: &str) -> Result<()> {
+		let Some(target) = own_cgroup()? else {
+			return Ok(());
+		};
+		if target == source {
+			return Ok(());
+		}
+		let procs = format!("/sys/fs/cgroup{target}/cgroup.procs");
+		loop {
+			let left = match descendants_in(source) {
+				Ok(left) => left,
+				// A scope this process was the last one in is gone with it.
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+				Err(error) => return Err(Error::from_reason(format!("read {source}: {error}"))),
+			};
+			if left.is_empty() {
+				return Ok(());
+			}
+			for pid in left {
+				match std::fs::write(&procs, pid.to_string()) {
+					Ok(()) => {},
+					// It exited meanwhile.
+					Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {},
+					Err(error) => {
+						return Err(Error::from_reason(format!("move {pid} to {procs}: {error}")));
+					},
+				}
+			}
+		}
 	}
 
 	/// Connect to the session bus and start the scope where `need` asks for
@@ -189,7 +245,8 @@ mod platform {
 				SYSTEMD_PATH,
 				Some(SYSTEMD_MANAGER),
 				"GetUnitByPID",
-				&(std::process::id(),),
+				// The caller: see `PIDs`.
+				&(0u32,),
 			)
 			.await?
 			.body()
@@ -256,21 +313,15 @@ mod platform {
 		Err(zbus::Error::Failure("the bus closed before the scope started".to_owned()))
 	}
 
-	/// This process and its descendants in `cgroup`: what it started before
-	/// it moves goes with it. A child that starts while the move is under way
-	/// stays behind.
-	fn own_tree(cgroup: &str) -> Result<Vec<u32>> {
+	/// This process's descendants in `cgroup`, by their numbers in its PID
+	/// namespace.
+	fn descendants_in(cgroup: &str) -> std::io::Result<Vec<u32>> {
 		let me = std::process::id();
-		let procs = format!("/sys/fs/cgroup{cgroup}/cgroup.procs");
-		let members = std::fs::read_to_string(&procs)
-			.map_err(|error| Error::from_reason(format!("read {procs}: {error}")))?;
-		Ok(std::iter::once(me)
-			.chain(
-				members
-					.lines()
-					.filter_map(|line| line.trim().parse::<u32>().ok())
-					.filter(|&pid| pid != me && descends_from(pid, me)),
-			)
+		let members = std::fs::read_to_string(format!("/sys/fs/cgroup{cgroup}/cgroup.procs"))?;
+		Ok(members
+			.lines()
+			.filter_map(|line| line.trim().parse::<u32>().ok())
+			.filter(|&pid| pid != me && descends_from(pid, me))
 			.collect())
 	}
 
