@@ -556,6 +556,44 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		30_000,
 	);
 
+	it("reads an agent's own child that the room no longer names, from where its parent writes it", async () => {
+		const main = home.join("main.jsonl");
+		await longConversation(main, 2);
+		// A child of `Parent` is `Parent.Child`, written in its parent's transcript path without `.jsonl`.
+		const childFile = home.join("main", "Parent", "Parent.Child.jsonl");
+		await Bun.write(
+			childFile,
+			`${JSON.stringify({
+				type: "message",
+				id: "c1",
+				parentId: null,
+				timestamp: "2026-12-28T00:00:00.000Z",
+				message: { role: "user", content: "the child's task" },
+			})}\n`,
+		);
+		const pid = 2 ** 22 + 4326;
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: main,
+			sessionId: "conversation-a",
+			status: "running",
+			agents: [],
+		};
+		const frames: Frame[] = [];
+		const open = new OpenSession(
+			pid,
+			() => room,
+			json => (frames.push(JSON.parse(json)), true),
+			() => {},
+		);
+		open.receive({ type: "get_subagent_messages", id: "child", subagentId: "Parent.Child" });
+		const answer = await until(() => frames.find(frame => frame.id === "child"), "the child's page");
+		expect(answer).toMatchObject({ success: true, data: { sessionFile: childFile } });
+		expect(JSON.stringify(answer)).toContain("the child's task");
+		open.close();
+	});
+
 	it("pages the branch the session is on after a step back, also when opened anew", async () => {
 		const { sessionManager } = session;
 		const start = sessionManager.appendMessage({ role: "user", content: "Start", timestamp: 1 });

@@ -4,9 +4,8 @@
  */
 import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
 import { createConnection, type Socket } from "node:net";
-import * as path from "node:path";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { lineReader, type MeshPeer } from "../irc/mesh-protocol";
+import { lineReader, type MeshPeer, subagentTranscriptPath } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import { sessionEndpoint } from "./session-endpoint";
 import { Transcript, type TranscriptPage } from "./transcript";
@@ -527,10 +526,7 @@ export class OpenSession {
 	async #readAgent(frame: Json): Promise<boolean> {
 		const id = String(frame.subagentId);
 		const peer = this.#peer();
-		const root = peer?.sessionFile?.replace(/\.jsonl$/, "");
-		const file =
-			peer?.agents.find(agent => agent.id === id)?.sessionFile ??
-			(root && /^[\w.-]+$/.test(id) ? path.join(root, `${id}.jsonl`) : undefined);
+		const file = peer?.sessionFile ? subagentTranscriptPath(peer.sessionFile, id) : undefined;
 		if (!file) return false;
 		const agent = this.#agent(id, file);
 		const { transcript } = agent;

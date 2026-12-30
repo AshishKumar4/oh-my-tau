@@ -11,6 +11,7 @@
  *
  * Implementations: `daemon/modules/agents.ts` (room), `irc/mesh.ts` (instance).
  */
+import * as path from "node:path";
 import type { AgentStatus } from "../registry/agent-hub-types";
 import type { IrcDeliveryReceipt } from "./irc-types";
 
@@ -20,6 +21,21 @@ export const AGENT_MESH_KIND = "agents";
 export const AGENT_MESH_VERSION = 3;
 /** Key of the one room unit, in the global scope. */
 export const AGENT_MESH_ROOM_KEY = "room";
+
+/** An agent id: a name, and `<parent id>.<name>` for an agent's own child (`task/output-manager.ts`). */
+const AGENT_ID = /^[\w-]+(?:\.[\w-]+)*$/;
+
+/**
+ * Where agent `id` of the session whose root transcript is `rootSessionFile` writes its transcript, whether the
+ * session still names it or not; undefined for what is no agent id. An agent's children are written in its own
+ * transcript's path without `.jsonl`, so `A.B.C` is `<root>/A/A.B/A.B.C.jsonl`.
+ */
+export function subagentTranscriptPath(rootSessionFile: string, id: string): string | undefined {
+	if (!AGENT_ID.test(id) || !rootSessionFile.endsWith(".jsonl")) return undefined;
+	const names = id.split(".");
+	const folders = names.slice(1).map((_, index) => names.slice(0, index + 1).join("."));
+	return path.join(rootSessionFile.slice(0, -".jsonl".length), ...folders, `${id}.jsonl`);
+}
 
 /** Status and transcript location published by a subagent's owning process. */
 export interface MeshSubagent {
