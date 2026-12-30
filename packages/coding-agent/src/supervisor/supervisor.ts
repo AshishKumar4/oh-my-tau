@@ -422,7 +422,11 @@ export class Supervisor {
 			const now = supervisionOf(this.#session.sessionManager.getEntriesView(), supervisor)?.owns ?? [];
 			const others = now
 				.filter(each => each.sessionId !== conversation)
-				.filter(each => (this.#peerOf(each)?.supervisedBy?.supervisor ?? supervisor) === supervisor)
+				.filter(each => {
+					// The room can tell of a moment before this one took it.
+					const by = this.#peerOf(each)?.supervisedBy;
+					return !by || by.supervisor === supervisor || by.since <= each.since;
+				})
 				.map(each => ({ ...each, keeps: true }));
 			if (!owned) return now.some(each => each.sessionId === conversation) ? this.own(others) : undefined;
 			const candidates = this.candidates();

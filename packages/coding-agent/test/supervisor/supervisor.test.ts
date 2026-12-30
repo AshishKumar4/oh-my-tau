@@ -1777,7 +1777,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		it("takes a session in beside those it owns, and lets go of that one alone", async () => {
 			const session = scripted([]);
 			const { session: agent, authStorage } = supervisorSession(home);
-			let taken: string | undefined;
+			let taken: { conversation: string; since: number } | undefined;
 			// As the room tells it: a session that took a supervisor shows it.
 			const room = (): MeshPeer[] =>
 				session.room().flatMap(peer =>
@@ -1785,10 +1785,10 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 						session.assigned.some(({ conversation }) => conversation === each.sessionId)
 							? {
 									...each,
-									supervisedBy: {
-										supervisor: each.sessionId === taken ? "boss" : agent.sessionManager.getSessionId(),
-										since: 1,
-									},
+									supervisedBy:
+										taken && each.sessionId === taken.conversation
+											? { supervisor: "boss", since: taken.since }
+											: { supervisor: agent.sessionManager.getSessionId(), since: 1 },
 								}
 							: each,
 					),
@@ -1820,12 +1820,17 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				// Chosen while another conversation was open here: this one takes nothing.
 				const elsewhere = { supervisor: "elsewhere", conversation: "other", owned: false, prior: null };
 				await expect(supervisor.change(elsewhere)).rejects.toThrow("Another conversation");
-				// Another supervisor took one of them meanwhile: a change of the other does not take it back.
-				taken = "other";
 				const asked = session.assigned.length;
+				// The room still tells of the supervisor this one took it from: it stays.
+				taken = { conversation: "other", since: 0 };
+				await change("child", false, self);
+				expect(owns()).toEqual(["other"]);
+				await change("child", true, self);
+				// Another supervisor took it since: a change of the other does not take it back.
+				taken = { conversation: "other", since: Date.now() };
 				await change("child", false, self);
 				expect(owns()).toEqual([]);
-				expect(session.assigned).toHaveLength(asked);
+				expect(session.assigned.slice(asked).map(each => each.conversation)).toEqual(["child"]);
 			} finally {
 				supervisor.close();
 				await agent.dispose();
