@@ -246,10 +246,13 @@ export class SessionClient {
 				return this.#removeNumbered(id, command.submission);
 
 			case "supervise_assign": {
-				const room = agentMesh()?.peers({ allProjects: true }) ?? [];
+				// The room as it is at each check, before and after the file is there.
 				const held = await this.#supervised(command).assign(
 					command,
-					conversation => room.find(peer => peer.sessionId === conversation)?.supervisedBy?.supervisor,
+					conversation =>
+						agentMesh()
+							?.peers({ allProjects: true })
+							.find(peer => peer.sessionId === conversation)?.supervisedBy?.supervisor,
 				);
 				agentMesh()?.republish();
 				this.#ctx.showStatus(`Supervised by ${this.#supervisorName(command.supervisor)} from now on.`);

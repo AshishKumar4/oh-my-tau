@@ -129,6 +129,8 @@ interface Owned extends Held {
 	answersTold: Set<string>;
 	/** Each item as the supervisor was last shown it whole, by how it last moved: a wake shows what moved since. */
 	shown: Map<string, number>;
+	/** Findings that wait for the beat, of items the owner did not ask for in the last day, and risky steps; kept with the ledger. */
+	held: Wake[];
 }
 
 /** A message the session refused for what passes by itself: what it was about, when, and how it passes. */
@@ -149,8 +151,6 @@ interface Epoch {
 	releasing: Supervision["releasing"];
 	readonly stop: AbortController;
 	readonly timers: NodeJS.Timeout[];
-	/** Findings that wait for the beat: of items the owner did not ask for in the last day, and risky steps. */
-	held: Wake[];
 }
 
 /** The owner's words of one message: its entry, and when it was said. */
@@ -217,8 +217,11 @@ export class Supervisor {
 	#hasTool = false;
 	/** Its model refused what it was to read: the owner heard so, once, until a reply comes through again. */
 	#isRefused = false;
-	/** The turn under way was woken by the beat, with no finding of the ledger. */
-	#isBeatTurn = false;
+	/**
+	 * Whether a message to the session counts against the beat's few a day: in a turn the beat opened, unless a finding
+	 * of that session's ledger came with it.
+	 */
+	#beatCounts: (sessionId: string) => boolean = () => false;
 	/** Looks run one at a time. */
 	#looking: Promise<void> = Promise.resolve();
 	/** What changes its ledgers or writes into a session runs one at a time. */
@@ -289,7 +292,6 @@ export class Supervisor {
 			releasing: [],
 			stop: new AbortController(),
 			timers: [],
-			held: [],
 		};
 	}
 
@@ -476,7 +478,15 @@ export class Supervisor {
 				refusals: [],
 				answersTold: new Set(),
 				shown: new Map(),
+				held: [],
 			};
+			owned.held = (ledger?.waiting ?? []).map(each => ({
+				text: each.text,
+				at: each.at,
+				sessionId: held.sessionId,
+				item: owned.ledger.find(item => item.name === each.item),
+				isFinding: true,
+			}));
 			await this.#attach(owned, this.#peerOf(owned)?.sessionFile ?? owned.file);
 			if (!this.#isCurrent(epoch)) return;
 			epoch.owned.set(owned.sessionId, owned);
@@ -666,7 +676,12 @@ export class Supervisor {
 	async #wakeOrHold(epoch: Epoch, wakes: readonly Wake[]): Promise<void> {
 		const now = this.#now();
 		const waits = (wake: Wake) => wake.isFinding === true && !(wake.item && now - wake.item.request.at < DAY_MS);
-		epoch.held.push(...wakes.filter(waits));
+		for (const wake of wakes.filter(waits)) {
+			const owned = wake.sessionId === undefined ? undefined : epoch.owned.get(wake.sessionId);
+			if (!owned) continue;
+			owned.held.push(wake);
+			this.#record(epoch, owned);
+		}
 		const urgent = wakes.filter(wake => !waits(wake));
 		if (urgent.length > 0) await this.#wake(epoch, urgent, false);
 	}
@@ -748,7 +763,7 @@ export class Supervisor {
 			wakes.push(...(await this.#readAgainstLedger(epoch, owned, name)));
 		}
 		wakes.push(...this.#overdue(epoch, owned, name));
-		return wakes;
+		return wakes.map(wake => ({ ...wake, sessionId: owned.sessionId }));
 	}
 
 	/** The supervisor `holder` holds `owned` now: it is let go of here, and the owner hears so. */
@@ -917,6 +932,13 @@ export class Supervisor {
 			items: owned.ledger,
 			...(owned.readTo && { read: owned.readTo }),
 			...(owned.partial && { partial: owned.partial }),
+			...(owned.held.length > 0 && {
+				waiting: owned.held.map(wake => ({
+					text: wake.text,
+					at: wake.at,
+					...(wake.item && { item: wake.item.name }),
+				})),
+			}),
 		};
 		this.#session.sessionManager.appendCustomEntry(LEDGER_TYPE, structuredClone(ledger));
 	}
@@ -935,11 +957,21 @@ export class Supervisor {
 				(said !== undefined && (!last || said.at > last.at)) || last?.kind === "user" || last?.ending === "ask";
 			if (!open || owned.stillAt === last) return [];
 			owned.stillAt = last;
-			return [{ text: `${this.#name(owned)} stands still with work open.`, at: this.#now() }];
+			return [
+				{ text: `${this.#name(owned)} stands still with work open.`, at: this.#now(), sessionId: owned.sessionId },
+			];
 		});
-		const held = epoch.held.splice(0);
+		const held = [...epoch.owned.values()].flatMap(owned => owned.held);
 		const collected = [...epoch.owned.values()].some(owned => owned.collected.length > 0);
-		if (still.length > 0 || held.length > 0 || collected) await this.#wake(epoch, [...held, ...still], true);
+		if (still.length === 0 && held.length === 0 && !collected) return;
+		await this.#wake(epoch, [...held, ...still], true);
+		// Told: they wait no more, also not over a restart.
+		if (!this.#isCurrent(epoch)) return;
+		for (const owned of epoch.owned.values()) {
+			if (!owned.held.some(wake => held.includes(wake))) continue;
+			owned.held = owned.held.filter(wake => !held.includes(wake));
+			this.#record(epoch, owned);
+		}
 	}
 
 	/**
@@ -994,11 +1026,13 @@ export class Supervisor {
 		await this.#keepSmall();
 		if (!this.#isCurrent(epoch)) return;
 		// A finding of the ledger opens a turn that is not the beat's, even when the beat brings it.
-		this.#isBeatTurn = fromBeat && !wakes.some(wake => wake.isFinding);
+		// The beat's few messages a day, per session: a finding of one session's ledger opens that session's alone.
+		const found = new Set(wakes.flatMap(wake => (wake.isFinding && wake.sessionId ? [wake.sessionId] : [])));
+		this.#beatCounts = fromBeat ? sessionId => !found.has(sessionId) : () => false;
 		try {
 			await this.#tell(epoch, `You woke. ${DATA_NOTE}\n${blocks.join("\n")}`, true);
 		} finally {
-			this.#isBeatTurn = false;
+			this.#beatCounts = () => false;
 		}
 		await this.#keepSmall();
 	}
@@ -1219,7 +1253,7 @@ export class Supervisor {
 					`You wrote to ${name} ${said.length} times in a day: no more until ${localMinute(said[0]!.at + DAY_MS)}. Bring what cannot wait to the owner.`,
 				);
 			}
-			const fromBeat = this.#isBeatTurn;
+			const fromBeat = this.#beatCounts(owned.sessionId);
 			if (fromBeat && said.filter(each => each.fromBeat).length >= BEAT_SAYS_PER_DAY) {
 				throw new ToolError(
 					`The beat opened ${BEAT_SAYS_PER_DAY} messages to ${name} today: more only for a finding of the ledger.`,
@@ -1383,14 +1417,22 @@ function noteItem(
 	const before = ledger.find(item => item.name === change.item);
 	if (change.close !== undefined || change.merge !== undefined) {
 		if (!before) throw new ToolError(`No item "${change.item}" in the ledger of ${name()}. Nothing was noted.`);
-		before.moved = now;
 		if (change.merge === undefined) {
+			before.moved = now;
 			before.closed = { text: change.close?.trim() || "closed", at: now };
 			return [before.name];
 		}
 		const into = ledger.find(item => item.name === change.merge && item !== before);
 		if (!into)
 			throw new ToolError(`No other item "${change.merge}" to merge "${change.item}" into. Nothing was noted.`);
+		// Open into open only: the owner's asks move once, and an item merged away merges nothing more.
+		const closed = [before, into].find(item => item.closed);
+		if (closed) {
+			throw new ToolError(
+				`"${closed.name}" is closed (${closed.closed!.text}): only open items merge. Nothing was noted.`,
+			);
+		}
+		before.moved = now;
 		into.asked = (into.asked ?? 1) + (before.asked ?? 1);
 		if (before.request.at > into.request.at) into.request = before.request;
 		into.closed = undefined;
@@ -1500,6 +1542,8 @@ function askedAgain(item: LedgerItem, request: LedgerItem["request"]): void {
 interface Wake {
 	text: string;
 	at: number;
+	/** The owned session it is of. */
+	sessionId?: string;
 	item?: LedgerItem;
 	/** A finding of the ledger (a claim without proof, the same figure, …): it opens no beat turn. */
 	isFinding?: boolean;

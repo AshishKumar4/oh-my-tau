@@ -741,6 +741,10 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			await expect(
 				supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null }, above),
 			).rejects.toThrow("supervise itself");
+			// Whom it owns, its own journal tells, before any room shows it.
+			await expect(
+				supervisedSide.assign({ supervisor: "child", conversation: conversation(), prior: null }, above),
+			).rejects.toThrow("supervise itself");
 			room.delete("supervisor-c");
 			await supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null }, above);
 			expect(supervisedSide.held?.supervisor).toBe("supervisor-b");
@@ -1249,6 +1253,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				expect(second).toContain("- tail: closed");
 				expect(second).toContain("- docs: asked 2 times");
 				expect(second).not.toContain("1 closed.");
+				// Open into open only: what was merged away merges nothing more, and the asks move once.
+				await expect(
+					supervisor.note("Child", [
+						{ item: "tabs", merge: "docs" },
+						{ item: "docs", merge: "tabs" },
+					]),
+				).rejects.toThrow("only open items merge");
 				// One change that does not hold: nothing of the call is noted.
 				await expect(
 					supervisor.note("Child", [
@@ -1351,9 +1362,26 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				expect(woke("docs: claimed done")).toBe(true);
 				expect(woke("tabs: claimed done")).toBe(false);
 				expect(woke("begins to delete")).toBe(false);
-				await supervisor.beat();
+				// What waits outlasts a restart: the next supervisor of this conversation tells it with the beat.
+				supervisor.close();
+				const second = new Supervisor(agent, {
+					model: () => undefined,
+					readClaims,
+					room: session.room,
+					source: async () => session.source,
+					courier: session.courier,
+					timers: false,
+				});
+				await second.start();
+				await second.beat();
+				second.close();
 				expect(woke("tabs: claimed done")).toBe(true);
 				expect(woke("begins to delete")).toBe(true);
+				// Told, it waits no more.
+				const waiting = agent.sessionManager
+					.getEntries()
+					.findLast(entry => entry.type === "custom" && entry.customType === LEDGER_TYPE);
+				expect(waiting?.type === "custom" && isRecord(waiting.data) && waiting.data.waiting).toBeFalsy();
 			} finally {
 				supervisor.close();
 				await agent.dispose();

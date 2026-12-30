@@ -56,6 +56,8 @@ export interface Ledger {
 	read?: { entry: string; at: number };
 	/** The message after it, read in part: how many of its characters. */
 	partial?: { entry: string; chars: number };
+	/** Findings that wait for the beat, of the item they are of: they outlast a restart until they were told. */
+	waiting?: { text: string; at: number; item?: string }[];
 }
 
 function isSaid(value: unknown): value is Said {
@@ -94,7 +96,12 @@ export function isLedger(value: unknown): value is Ledger {
 		(value.partial === undefined ||
 			(isRecord(value.partial) &&
 				typeof value.partial.entry === "string" &&
-				typeof value.partial.chars === "number"))
+				typeof value.partial.chars === "number")) &&
+		(value.waiting === undefined ||
+			(Array.isArray(value.waiting) &&
+				value.waiting.every(
+					each => isSaid(each) && isRecord(each) && (each.item === undefined || typeof each.item === "string"),
+				)))
 	);
 }
 

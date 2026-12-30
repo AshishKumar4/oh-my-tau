@@ -16,6 +16,7 @@ import type { AgentSession } from "../session/agent-session";
 import { conversationEntryMessage, userWordsOf } from "../session/conversation";
 import type { SupervisorSayPasses } from "../modes/rpc/wire/rpc-wire.generated";
 import type { SessionEntry } from "../session/session-entries";
+import { supervisionOf } from "./supervision";
 
 /** Custom entry: who supervises the conversation `supervised` from `since`; `supervisor: null` ends it. */
 export const SUPERVISED_BY_TYPE = "supervised-by";
@@ -200,11 +201,14 @@ export class Supervised {
 		const check = () => {
 			const { supervisor, conversation, prior } = request;
 			if (conversation !== this.#conversation) throw new Error("Another conversation is open there now.");
-			// Nobody supervises itself, also not through the supervisors above its supervisor.
+			// Nobody supervises itself, also not through the supervisors above its supervisor: whom this session owns it
+			// knows from its own journal, the rest the room tells.
+			const owns = supervisionOf(this.#session.sessionManager.getEntriesView(), conversation)?.owns ?? [];
+			const above = (id: string) => (owns.some(each => each.sessionId === id) ? conversation : supervisorOf(id));
 			const seen = new Set<string>();
-			for (let above: string | undefined = supervisor; above && !seen.has(above); above = supervisorOf(above)) {
-				if (above === conversation) throw new Error("It would supervise itself: it stands above that supervisor.");
-				seen.add(above);
+			for (let at: string | undefined = supervisor; at && !seen.has(at); at = above(at)) {
+				if (at === conversation) throw new Error("It would supervise itself: it stands above that supervisor.");
+				seen.add(at);
 			}
 			const holder = this.#record()?.supervisor ?? null;
 			if (holder !== prior) {
