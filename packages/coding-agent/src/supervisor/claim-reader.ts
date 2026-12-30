@@ -6,11 +6,12 @@
  */
 import { completeSimple, type Model } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { auxiliaryModels } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import readerPrompt from "../prompts/system/supervisor-claims.md" with { type: "text" };
-import type { ConversationRecord } from "../session/conversation";
+import { type ConversationRecord, ownWords } from "../session/conversation";
 import type { LedgerItem } from "./ledger";
 
 /**
@@ -37,13 +38,21 @@ export type ReadClaims = (
 const READ_TIMEOUT_MS = 60_000;
 const MAX_TOKENS = 2_000;
 
-/** The reader on the `smol` role's model; none flags anything when that role resolves to no model. */
-export function smallModelReader(settings: Settings, registry: ModelRegistry, sessionId: () => string): ReadClaims {
+/**
+ * The reader on the `smol` role's model, within the auxiliary-model policy of the session whose model is `active`
+ * (`models.offline`); none flags anything when that role resolves to no model.
+ */
+export function smallModelReader(
+	settings: Settings,
+	registry: ModelRegistry,
+	session: { id: () => string; activeProvider: () => string | undefined },
+): ReadClaims {
 	return async (ledger, records, now, signal) => {
-		const model = resolveRoleSelection(["smol"], settings, registry.getAvailable())?.model;
+		const pool = auxiliaryModels(settings, registry.getAvailable(), session.activeProvider());
+		const model = resolveRoleSelection(["smol"], settings, pool)?.model;
 		if (!model) return [];
 		try {
-			const text = await complete(model, registry, sessionId(), request(ledger, records, now), signal);
+			const text = await complete(model, registry, session.id(), request(ledger, records, now), signal);
 			return keptFlags(parseFlags(text), ledger, records);
 		} catch (error) {
 			logger.debug("supervisor: the small model read no claims", { error: String(error) });
@@ -124,10 +133,9 @@ export function keptFlags(
 	ledger: readonly LedgerItem[],
 	records: readonly ConversationRecord[],
 ): Flag[] {
-	const said = (kind: ConversationRecord["kind"]) =>
-		records.filter(record => record.kind === kind).map(record => plain(record.text));
-	const owner = said("user");
-	const session = said("answer");
+	// The owner's quotes only from what they wrote themselves, never a question or an option they answered.
+	const owner = records.filter(record => record.kind === "user").flatMap(record => ownWords(record).map(plain));
+	const session = records.filter(record => record.kind === "answer").map(record => plain(record.text));
 	return flags.filter(flag => {
 		const quote = plain(flag.quote);
 		if (!quote || !(flag.kind === "asked" ? owner : session).some(text => text.includes(quote))) return false;

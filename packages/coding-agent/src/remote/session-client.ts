@@ -31,6 +31,7 @@ import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
+import { type Supervised, supervisedOf, type Terminal } from "../supervisor/supervised";
 import { Follower } from "./follower";
 
 type StreamingBehavior = "steer" | "followUp";
@@ -57,6 +58,8 @@ export class SessionClient {
 	readonly #gate = new RpcUserInputGate();
 	readonly #unsubscribe: (() => void)[];
 	readonly #onClose: () => void;
+	/** What the terminal tells of its owner, for a supervisor's message. */
+	readonly #terminal: Terminal;
 	#formFormat: RpcFormFormat = "html";
 	#closed = false;
 	/**
@@ -71,10 +74,12 @@ export class SessionClient {
 		ctx: InteractiveModeContext,
 		connection: IpcConnection,
 		running: RpcSubagentRegistry | undefined,
+		terminal: Terminal,
 		onClose: () => void,
 	) {
 		this.#ctx = ctx;
 		this.#connection = connection;
+		this.#terminal = terminal;
 		this.#onClose = onClose;
 		this.#writer = new RpcOutputWriter(connectionSink(connection), () => this.close());
 		const events = new RpcSessionEventForwarder(this.#output);
@@ -94,7 +99,7 @@ export class SessionClient {
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
-			supportsSentBy: true,
+			supportsSupervision: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),
@@ -215,6 +220,22 @@ export class SessionClient {
 			case "follow_up":
 				return this.#submit(command, "followUp");
 
+			case "supervise_assign": {
+				const token = await this.#supervised(command).assign(command.supervisor);
+				agentMesh()?.republish();
+				const by = agentMesh()
+					?.peers({ allProjects: true })
+					.find(peer => peer.sessionId === command.supervisor);
+				this.#ctx.showStatus(`Supervised by ${by?.title ?? command.supervisor.slice(0, 8)} from now on.`);
+				return rpcSuccess(id, command.type, { token });
+			}
+			case "supervise_release":
+				await this.#supervised(command).release(command.token);
+				agentMesh()?.republish();
+				return rpcSuccess(id, command.type);
+			case "supervisor_say":
+				return this.#supervisorSay(command);
+
 			case "abort":
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				return rpcSuccess(id, command.type);
@@ -264,6 +285,36 @@ export class SessionClient {
 		}
 	}
 
+	#supervised(command: RpcCommand): Supervised {
+		const supervised = supervisedOf(this.#ctx.session);
+		if (!supervised) throw new Error(`${command.type}: this session takes no supervisor`);
+		return supervised;
+	}
+
+	/**
+	 * A supervisor's message: let in by the session in one step with its going in, as plain words that never run as a
+	 * command or a skill, marked as the supervisor's (`sentBy`) by the session itself.
+	 */
+	#supervisorSay(command: Extract<RpcCommand, { type: "supervisor_say" }>): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const { id, type, message, submission } = command;
+			if (!message.trim()) return rpcError(id, type, "An empty message has nothing to say");
+			const admitted = this.#supervised(command).admit(command, this.#terminal);
+			if ("refused" in admitted) return rpcError(id, type, admitted.refused);
+			// Taken as a numbered message is (CONTRACT 3c): on its way until its entry is written, or it is dropped.
+			const release = this.#ctx.session.taken.take(submission, message);
+			let answer: RpcResponse;
+			try {
+				await this.#deliver(message, undefined, "steer", { submission, sentBy: admitted.supervisor });
+				answer = rpcSuccess(id, type);
+			} catch (error) {
+				answer = rpcError(id, type, toError(error).message);
+			}
+			this.#letGoOnAnswer(answer, release);
+			return answer;
+		});
+	}
+
 	/** Run a session change as the terminal's own command. It reports a refusal on screen and keeps its session. */
 	async #changeSession(
 		command: Extract<RpcCommand, { type: "new_session" | "switch_session" | "fork" }>,
@@ -282,7 +333,7 @@ export class SessionClient {
 		behavior: StreamingBehavior,
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
-			const { id, type, message, images, submission, sentBy } = command;
+			const { id, type, message, images, submission } = command;
 			if (submission !== undefined) return this.#take(command, submission, behavior);
 			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
@@ -297,7 +348,7 @@ export class SessionClient {
 			const result = builtin && (await this.#runBuiltin(message));
 			if (result && !("prompt" in result))
 				return rpcSuccess(id, type, { agentInvoked: result.agentInvoked === true });
-			await this.#deliver(result ? result.prompt : message, images, behavior, { sentBy });
+			await this.#deliver(result ? result.prompt : message, images, behavior);
 			return rpcSuccess(id, type);
 		});
 	}
@@ -326,7 +377,7 @@ export class SessionClient {
 		const release = taken.take(submission, message);
 		let answer: RpcResponse;
 		try {
-			await this.#deliver(message, images, behavior, { submission, sentBy: command.sentBy });
+			await this.#deliver(message, images, behavior, { submission });
 			answer = rpcSuccess(id, type);
 		} catch (error) {
 			answer = rpcError(id, type, toError(error).message);
@@ -359,7 +410,10 @@ export class SessionClient {
 		});
 	}
 
-	/** `from`: the client's number of the message, and the supervisor that writes it in the user's voice. */
+	/**
+	 * `from`: the client's number of the message, and the supervisor that writes it in the user's voice; what a
+	 * supervisor writes is plain words, never a skill or a command.
+	 */
 	async #deliver(
 		text: string,
 		images: ImageContent[] | undefined,
@@ -368,7 +422,7 @@ export class SessionClient {
 	): Promise<void> {
 		const { submission, sentBy } = from;
 		const ctx = this.#ctx;
-		if (isKnownSkillCommand(ctx, text)) {
+		if (sentBy === undefined && isKnownSkillCommand(ctx, text)) {
 			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true });
 			return;
 		}

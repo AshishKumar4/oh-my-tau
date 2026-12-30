@@ -9109,12 +9109,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#deferredExtensionLoad ?? Promise.resolve();
 	}
 
-	/** Replaces host-owned RPC tools before the next model call. */
 	/** Adds a tool a feature of this session owns (a supervisor's `supervise`), active at once; none removes it. */
 	setFeatureTool(name: string, tool: Tool | undefined): Promise<void> {
 		return this.#tools.setFeatureTool(name, tool);
 	}
 
+	/** Replaces host-owned RPC tools before the next model call. */
 	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<void> {
 		return this.#tools.refreshRpcHostTools(rpcTools);
 	}
@@ -10257,7 +10257,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
-		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		// What another session writes in the user's voice (a supervisor) is plain words: never a command or a template.
+		const expandPromptTemplates = options?.sentBy === undefined && (options?.expandPromptTemplates ?? true);
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;

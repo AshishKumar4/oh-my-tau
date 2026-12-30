@@ -1,9 +1,13 @@
 /**
  * A terminal session in a process of its own, for a supervisor to own: the real InteractiveMode on an in-memory
- * terminal, its socket, and its file in `HOME`. Its model answers every message with "Understood: <message>". Once it
- * serves its socket it prints `{file, sessionId}`, then takes one JSON command a line on stdin:
- * - `{do:"type", text}`: the owner types `text` at its terminal, as they would; answers `{}` at once.
+ * terminal, its socket, and its file in `HOME`. Its model answers every message with "Understood: <message>". The
+ * owner's quiet time for a supervisor's message is the first argument, and how long its model takes for an answer the
+ * second, both in milliseconds. Once it serves its socket it
+ * prints `{file, sessionId}`, then takes one JSON command a line on stdin:
+ * - `{do:"type", text}`: the owner sends `text` from its terminal, as they would; answers `{}` at once.
+ * - `{do:"draft", text}`: the owner types `text` into its composer, key by key, and leaves it there; answers `{}`.
  * - `{do:"ask", text}`: its agent asks the owner `text` with the `ask` tool; answers `{}`.
+ * - `{do:"answer", answers, notes}`: the owner answers an `ask` with these fields; answers `{}`.
  * - `{do:"compact"}`: it compacts; answers `{}` once it did.
  * What it prints goes out at once.
  */
@@ -32,7 +36,8 @@ const model = getTestModel("anthropic", candidate => candidate.id === "claude-so
 const mock = createMockModel({
 	id: model.id,
 	provider: model.provider,
-	handler: context => {
+	handler: async context => {
+		await Bun.sleep(Number(process.argv[3]));
 		const last = context.messages.findLast(message => message.role === "user");
 		const text =
 			typeof last?.content === "string"
@@ -57,7 +62,7 @@ const session = new AgentSession({
 const terminal = createModeTerminal();
 const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 await mode.init();
-const server = new SessionServer(mode);
+const server = new SessionServer(mode, { ownerQuietMs: Number(process.argv[2]) });
 mode.sessionServer = server;
 await server.start();
 void (async () => {
@@ -76,9 +81,22 @@ for await (const chunk of process.stdin) {
 	const lines = buffered.split("\n");
 	buffered = lines.pop()!;
 	for (const line of lines) {
-		const command = JSON.parse(line) as { do: string; text: string };
+		const command = JSON.parse(line) as { do: string; text: string; answers: object[]; notes: object[] };
 		if (command.do === "type") {
 			mode.onInputCallback?.(mode.startPendingSubmission({ text: command.text }));
+		} else if (command.do === "draft") {
+			terminal.type(command.text);
+			await terminal.settle();
+		} else if (command.do === "answer") {
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "ask-1",
+				toolName: "ask",
+				content: [{ type: "text", text: "answered" }],
+				details: { answers: command.answers, notes: command.notes },
+				isError: false,
+				timestamp: Date.now(),
+			});
 		} else if (command.do === "ask") {
 			sessionManager.appendMessage({
 				...createAssistantMessage(command.text),

@@ -2124,9 +2124,12 @@ export function steeringQueueState(messages: readonly AgentMessage[], count = me
 		const message = messages[i];
 		const role = "role" in message ? message.role : undefined;
 		const attribution = "attribution" in message ? message.attribution : undefined;
-		if (attribution === "user") return { queued: true, source: "user" };
+		// Another session wrote it in the user's voice (a supervisor): no steer of the user's, so it closes no
+		// dialog the user is answering.
+		const sentBy = role === "user" && "sentBy" in message ? message.sentBy : undefined;
+		if (attribution === "user" && sentBy === undefined) return { queued: true, source: "user" };
 		if (role !== "user") continue;
-		if (attribution !== "agent") return { queued: true, source: "user" };
+		if (attribution !== "agent" && sentBy === undefined) return { queued: true, source: "user" };
 		hasAgentSteering = true;
 	}
 	return { queued: true, source: hasAgentSteering ? "agent" : "system" };

@@ -34,6 +34,8 @@ export interface LedgerItem {
 	figures?: Said[];
 	/** What the session announced for it, and by when (`at`). */
 	due?: Said;
+	/** The time of `due` the supervisor was told is over: it is told once. */
+	overdueTold?: number;
 	/** When anything of it last changed. */
 	moved: number;
 }
@@ -58,6 +60,7 @@ function isLedgerItem(value: unknown): value is LedgerItem {
 		(value.proof === undefined || isSaid(value.proof)) &&
 		(value.figures === undefined || (Array.isArray(value.figures) && value.figures.every(isSaid))) &&
 		(value.due === undefined || isSaid(value.due)) &&
+		(value.overdueTold === undefined || typeof value.overdueTold === "number") &&
 		typeof value.moved === "number"
 	);
 }

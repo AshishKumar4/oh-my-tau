@@ -44,6 +44,8 @@ export interface ConversationRecord {
 	text: string;
 	/** The question a user's answer replies to, or the questions an answer asks. */
 	question?: string;
+	/** Set on the user's words when `text` holds more than they wrote; see {@link UserWords.own}. */
+	own?: string[];
 	/** Set on answers. */
 	ending?: AnswerEnding;
 	/**
@@ -57,6 +59,16 @@ export interface ConversationRecord {
 export interface UserWords {
 	text: string;
 	question?: string;
+	/**
+	 * What the user wrote themselves, when `text` holds more: an answer's own words without the question before them,
+	 * a note without the option it is on. A quote of the user's is checked against these alone.
+	 */
+	own?: string[];
+}
+
+/** What the user wrote themselves in `words`. */
+export function ownWords(words: UserWords): string[] {
+	return words.own ?? [words.text];
 }
 
 /**
@@ -90,24 +102,30 @@ function askAnswerOf(message: ToolResultMessage): UserWords | undefined {
 	if (!isRecord(details) || details.timedOut === true || !Array.isArray(details.answers)) return undefined;
 	const questions: string[] = [];
 	const answers: string[] = [];
+	const own: string[] = [];
 	for (const answer of details.answers) {
 		if (!isRecord(answer) || typeof answer.answer !== "string" || !answer.answer.trim()) continue;
 		const question = typeof answer.question === "string" ? answer.question.trim() : "";
 		questions.push(question);
-		answers.push(
-			details.answers.length > 1 && question ? `${question}: ${answer.answer.trim()}` : answer.answer.trim(),
-		);
+		own.push(answer.answer.trim());
+		answers.push(details.answers.length > 1 && question ? `${question}: ${own.at(-1)}` : own.at(-1)!);
 	}
 	if (Array.isArray(details.notes)) {
 		for (const note of details.notes) {
 			if (isRecord(note) && typeof note.text === "string" && note.text.trim()) {
-				answers.push(`${typeof note.option === "string" ? `${note.option}: ` : ""}${note.text.trim()}`);
+				own.push(note.text.trim());
+				answers.push(`${typeof note.option === "string" ? `${note.option}: ` : ""}${own.at(-1)}`);
 			}
 		}
 	}
 	if (answers.length === 0) return undefined;
 	const asked = questions.filter(Boolean);
-	return { text: answers.join("\n"), ...(asked.length > 0 ? { question: asked.join("\n") } : {}) };
+	const text = answers.join("\n");
+	return {
+		text,
+		...(asked.length > 0 ? { question: asked.join("\n") } : {}),
+		...(own.join("\n") !== text ? { own } : {}),
+	};
 }
 
 /** The text of an assistant message, without thinking. */
@@ -320,20 +338,20 @@ export async function readConversationEntry(
 }
 
 /**
- * The newest record of `kind` on the branch of `file` whose text `matches`: the user's own words, or an answer; none
- * when no such record does. Reads from the end, only as far back as it must.
+ * The newest record of `kind` on the branch of `file` that `matches`: the user's own words, or an answer; none when no
+ * such record does. Reads from the end, only as far back as it must.
  */
 export async function findConversation(
 	file: string,
 	kind: ConversationKind,
-	matches: (text: string) => boolean,
+	matches: (record: ConversationRecord) => boolean,
 	signal?: AbortSignal,
 ): Promise<ConversationRecord | undefined> {
 	const sorter = new ConversationSorter();
 	for await (const line of branchLines(file, signal)) {
 		const message = conversationLineMessage(line);
 		const record = message && sorter.add(line.id, message);
-		if (record?.kind === kind && matches(record.text)) return record;
+		if (record?.kind === kind && matches(record)) return record;
 	}
 	return undefined;
 }

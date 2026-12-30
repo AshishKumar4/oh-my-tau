@@ -1327,8 +1327,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
-	/** `prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true. */
-	supportsSentBy?: boolean;
+	/** `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true. */
+	supportsSupervision?: boolean;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";
@@ -1970,8 +1970,6 @@ export interface PromptParams {
 	sessionId?: string;
 	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
-	/** Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`. */
-	sentBy?: string;
 }
 
 export interface SteerParams {
@@ -1980,8 +1978,6 @@ export interface SteerParams {
 	images?: ImageContent[];
 	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
-	/** Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`. */
-	sentBy?: string;
 }
 
 export interface FollowUpParams {
@@ -1990,8 +1986,27 @@ export interface FollowUpParams {
 	images?: ImageContent[];
 	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
-	/** Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`. */
-	sentBy?: string;
+}
+
+export interface SuperviseAssignParams {
+	supervisor: string;
+}
+
+export interface SuperviseAssignResult {
+	token: string;
+}
+
+export interface SuperviseReleaseParams {
+	token: string;
+}
+
+export interface SupervisorSayParams {
+	token: string;
+	conversation: string;
+	message: string;
+	submission: string;
+	read?: string;
+	item?: string;
 }
 
 export interface RemoveQueuedMessageParams {
@@ -2401,6 +2416,9 @@ export interface RpcWireCommands {
 	prompt: { params: PromptParams; result: PromptAck };
 	steer: { params: SteerParams; result: PromptAck };
 	follow_up: { params: FollowUpParams; result: PromptAck };
+	supervise_assign: { params: SuperviseAssignParams; result: SuperviseAssignResult };
+	supervise_release: { params: SuperviseReleaseParams; result: undefined };
+	supervisor_say: { params: SupervisorSayParams; result: undefined };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };

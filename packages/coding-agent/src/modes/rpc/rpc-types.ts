@@ -64,11 +64,21 @@ export type RpcCommand =
 			sessionId?: string;
 			/** The client's id of this message, sent with every try: the session takes it once. */
 			submission?: string;
-			/** The session that writes it in the user's voice (a supervisor); see `UserMessage.sentBy`. */
-			sentBy?: string;
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string; sentBy?: string }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string; sentBy?: string }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "supervise_assign"; supervisor: string }
+	| { id?: string; type: "supervise_release"; token: string }
+	| {
+			id?: string;
+			type: "supervisor_say";
+			token: string;
+			conversation: string;
+			read?: string;
+			item?: string;
+			message: string;
+			submission: string;
+	  }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
@@ -551,8 +561,8 @@ export interface RpcReadyFrame {
 	maxReassembledFrameBytes: number;
 	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
 	supportsBashExcludeFromContext?: boolean;
-	/** `prompt`, `steer` and `follow_up` take `sentBy` (a terminal session's socket). Require exactly `true`. */
-	supportsSentBy?: boolean;
+	/** `supervise_assign`, `supervise_release` and `supervisor_say` are served (a terminal session's socket). Require exactly `true`. */
+	supportsSupervision?: boolean;
 }
 
 export interface RpcChunkFrame {
@@ -673,6 +683,9 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "get_entry"; success: true; data: { entry: object } }
 	| { id?: string; type: "response"; command: "follow"; success: true; data: RpcFollowSnapshot }
+	| { id?: string; type: "response"; command: "supervise_assign"; success: true; data: { token: string } }
+	| { id?: string; type: "response"; command: "supervise_release"; success: true }
+	| { id?: string; type: "response"; command: "supervisor_say"; success: true }
 	| {
 			id?: string;
 			type: "response";

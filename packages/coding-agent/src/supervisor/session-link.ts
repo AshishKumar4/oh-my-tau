@@ -1,13 +1,15 @@
 /**
  * A supervisor's line to one session's own socket (`remote/session-server.ts`), for one exchange: `ready` tells
- * whether the session takes `sentBy`; each command is answered by its id. The session sends its events too, which
+ * whether the session serves supervision; each command is answered by its id. The session sends its events too, which
  * nobody here reads.
  */
 import { createConnection, type Socket } from "node:net";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { lineReader } from "../irc/mesh-protocol";
+import type { MeshPeer } from "../irc/mesh-protocol";
 import { sessionEndpoint } from "../remote/session-endpoint";
 import { ToolError } from "../tools/tool-errors";
+import type { Admission } from "./supervised";
 
 type Frame = Record<string, unknown>;
 
@@ -20,7 +22,7 @@ export interface LinkAnswer {
 
 export class SessionLink implements Disposable {
 	readonly #socket: Socket;
-	readonly #ready = Promise.withResolvers<{ supportsSentBy: boolean }>();
+	readonly #ready = Promise.withResolvers<{ supportsSupervision: boolean }>();
 	readonly #waiting = new Map<string, PromiseWithResolvers<LinkAnswer>>();
 	#calls = 0;
 
@@ -33,7 +35,8 @@ export class SessionLink implements Disposable {
 			"data",
 			lineReader(frame => {
 				if (!isRecord(frame)) return;
-				if (frame.type === "ready") this.#ready.resolve({ supportsSentBy: frame.supportsSentBy === true });
+				if (frame.type === "ready")
+					this.#ready.resolve({ supportsSupervision: frame.supportsSupervision === true });
 				else if (frame.type === "response" && typeof frame.id === "string") this.#answered(frame.id, frame);
 			}),
 		);
@@ -47,8 +50,8 @@ export class SessionLink implements Disposable {
 		});
 	}
 
-	/** What the session's `ready` tells: whether it takes `sentBy`. */
-	ready(): Promise<{ supportsSentBy: boolean }> {
+	/** What the session's `ready` tells: whether it serves supervision. */
+	ready(): Promise<{ supportsSupervision: boolean }> {
 		return this.#ready.promise;
 	}
 
@@ -77,23 +80,50 @@ export class SessionLink implements Disposable {
 	}
 }
 
-/** How a supervisor's words reach an owned session. */
-export interface Courier {
-	/** Writes `message` into the session of process `pid`, called `name`, as the owner would, marked `sentBy`. */
-	send(pid: number, name: string, message: string, sentBy: string): Promise<void>;
+/** A supervisor's message, as the supervised session lets it in (`supervisor_say`). */
+export interface SayRequest extends Admission {
+	token: string;
+	message: string;
+	/** Its number: the supervised session keeps it, and an answer to it is known by it. */
+	submission: string;
 }
 
-/** Through the session's own socket, as a prompt that steers a running turn; refused where `sentBy` is not kept. */
+/** How a supervisor reaches the sessions it owns. Each refusal of theirs is a {@link ToolError} with their reason. */
+export interface Courier {
+	/** Asks `peer` to take the conversation `supervisor` as its supervisor; its token comes back. */
+	assign(peer: MeshPeer, supervisor: string): Promise<string>;
+	/** Lets go of `peer`, whose token is `token`. */
+	release(peer: MeshPeer, token: string): Promise<void>;
+	/** Writes a message into `peer`, as the owner would, marked as the supervisor's by `peer` itself. */
+	say(peer: MeshPeer, request: SayRequest): Promise<void>;
+}
+
+/** Through each session's own socket. */
 export const socketCourier: Courier = {
-	async send(pid, name, message, sentBy) {
-		using link = new SessionLink(pid);
-		const { supportsSentBy } = await link.ready();
-		if (!supportsSentBy) {
-			throw new ToolError(
-				`${name} runs an omp that cannot tell your messages from the owner's: it is read only for you.`,
-			);
-		}
-		const answer = await link.call({ type: "prompt", message, streamingBehavior: "steer", sentBy });
-		if (!answer.success) throw new ToolError(`${name} did not take it: ${answer.error}`);
+	async assign(peer, supervisor) {
+		const data = await exchange(peer, { type: "supervise_assign", supervisor });
+		if (!isRecord(data) || typeof data.token !== "string") throw new ToolError(`${nameOf(peer)} gave no token.`);
+		return data.token;
+	},
+	async release(peer, token) {
+		await exchange(peer, { type: "supervise_release", token });
+	},
+	async say(peer, request) {
+		await exchange(peer, { type: "supervisor_say", ...request });
 	},
 };
+
+async function exchange(peer: MeshPeer, command: Frame & { type: string }): Promise<unknown> {
+	using link = new SessionLink(peer.pid);
+	const { supportsSupervision } = await link.ready();
+	if (!supportsSupervision) {
+		throw new ToolError(`${nameOf(peer)} runs an omp that takes no supervisor: it is read only for you.`);
+	}
+	const answer = await link.call(command);
+	if (!answer.success) throw new ToolError(`${nameOf(peer)} did not take it: ${answer.error}`);
+	return answer.data;
+}
+
+function nameOf(peer: MeshPeer): string {
+	return peer.title ?? peer.sessionId?.slice(0, 8) ?? `process ${peer.pid}`;
+}

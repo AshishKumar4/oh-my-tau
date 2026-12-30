@@ -3750,7 +3750,7 @@ export class SessionTools {
 				if (this.#toolRegistry.has(name) && !this.#featureToolNames.has(name)) {
 					throw new Error(`The tool "${name}" conflicts with an existing tool`);
 				}
-				this.#toolRegistry.set(name, wrapToolWithMetaNotice(tool));
+				this.#toolRegistry.set(name, this.#wrapRuntimeTool(tool));
 				this.#featureToolNames.add(name);
 				await this.#applyActiveToolsByName([...new Set([...active, name])]);
 			} else if (this.#featureToolNames.delete(name)) {

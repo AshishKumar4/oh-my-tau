@@ -4553,9 +4553,9 @@ pub struct ReadyEvent {
 	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
 	pub supports_bash_exclude_from_context: Option<bool>,
-	/// `prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true.
-	#[serde(rename = "supportsSentBy", default, skip_serializing_if = "Option::is_none")]
-	pub supports_sent_by: Option<bool>,
+	/// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
+	#[serde(rename = "supportsSupervision", default, skip_serializing_if = "Option::is_none")]
+	pub supports_supervision: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5941,9 +5941,6 @@ pub struct PromptParams {
 	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
-	/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	#[serde(rename = "sentBy", default, skip_serializing_if = "Option::is_none")]
-	pub sent_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5955,9 +5952,6 @@ pub struct SteerParams {
 	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
-	/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	#[serde(rename = "sentBy", default, skip_serializing_if = "Option::is_none")]
-	pub sent_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5969,9 +5963,33 @@ pub struct FollowUpParams {
 	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
-	/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	#[serde(rename = "sentBy", default, skip_serializing_if = "Option::is_none")]
-	pub sent_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignParams {
+	pub supervisor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignResult {
+	pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseReleaseParams {
+	pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayParams {
+	pub token: String,
+	pub conversation: String,
+	pub message: String,
+	pub submission: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub read: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7094,9 +7112,6 @@ pub struct PromptCommand {
 	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
-	/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	#[serde(rename = "sentBy", default, skip_serializing_if = "Option::is_none")]
-	pub sent_by: Option<String>,
 }
 
 impl Command for PromptCommand {
@@ -7119,9 +7134,6 @@ pub struct SteerCommand {
 	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
-	/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	#[serde(rename = "sentBy", default, skip_serializing_if = "Option::is_none")]
-	pub sent_by: Option<String>,
 }
 
 impl Command for SteerCommand {
@@ -7144,9 +7156,6 @@ pub struct FollowUpCommand {
 	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
-	/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	#[serde(rename = "sentBy", default, skip_serializing_if = "Option::is_none")]
-	pub sent_by: Option<String>,
 }
 
 impl Command for FollowUpCommand {
@@ -7156,6 +7165,63 @@ impl Command for FollowUpCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignCommand {
+	pub supervisor: String,
+}
+
+impl Command for SuperviseAssignCommand {
+	const NAME: &'static str = "supervise_assign";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = String;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SuperviseAssignResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.token)
+	}
+}
+
+/// End the supervision `token` belongs to; nothing when another supervisor holds the session now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseReleaseCommand {
+	pub token: String,
+}
+
+impl Command for SuperviseReleaseCommand {
+	const NAME: &'static str = "supervise_release";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayCommand {
+	pub token: String,
+	pub conversation: String,
+	pub message: String,
+	pub submission: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub read: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item: Option<String>,
+}
+
+impl Command for SupervisorSayCommand {
+	const NAME: &'static str = "supervisor_say";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
 	}
 }
 

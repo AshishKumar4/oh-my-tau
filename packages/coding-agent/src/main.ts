@@ -435,7 +435,7 @@ export async function submitInteractiveInput(
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
-		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
+		} else if (input.sentBy === undefined && isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Otherwise the model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
 				...(input.richText && { richText: input.richText }),

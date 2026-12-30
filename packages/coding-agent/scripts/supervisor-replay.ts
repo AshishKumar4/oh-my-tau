@@ -28,7 +28,9 @@ import { SessionManager } from "../src/session/session-manager";
 import { inWindow } from "../src/session/time-window";
 import { smallModelReader } from "../src/supervisor/claim-reader";
 import type { OwnedSource, Seen } from "../src/supervisor/owned-watch";
+import { admission, type ReceiverFacts } from "../src/supervisor/supervised";
 import { Supervisor } from "../src/supervisor/supervisor";
+import { ToolError } from "../src/tools/tool-errors";
 
 const STEP_MS = 5 * 60_000;
 const BEAT_MS = 30 * 60_000;
@@ -168,17 +170,48 @@ async function run(): Promise<void> {
 		const peer = { pid: 0, project: out, sessionFile: null, sessionId: SESSION_ID, agents: [], title: values.title };
 		return [{ ...peer, status: working ? "running" : "idle" }];
 	};
+	/** What the supervisor's messages were about, and when each went: the session's own record of them. */
+	const sent: { at: number; item?: string }[] = [];
+	/** The replayed session as it would let a message in: what it showed at the replay's clock. */
+	const facts = (item: string | undefined): ReceiverFacts => {
+		const past = visible.filter(record => record.at <= clock);
+		const owner = past.findLast(record => record.kind === "user");
+		const last = past.at(-1);
+		const previous = sent.findLast(each => each.item === item);
+		return {
+			conversation: SESSION_ID,
+			supervisor: session.sessionId,
+			now: clock,
+			typing: false,
+			waiting: false,
+			owner: owner && { entry: owner.entry, at: owner.at },
+			asking: last?.kind === "answer" && last.ending === "ask",
+			outstanding:
+				previous !== undefined &&
+				!past.some(record => record.kind === "answer" && record.ending === "turn" && record.at > previous.at),
+		};
+	};
 	const supervisor = new Supervisor(session, {
 		room,
 		now: () => clock,
 		source: async () => source,
 		courier: {
-			async send(_pid, _name, message) {
-				said.push({ at: clock, message, ...saying });
-				note({ type: "said", message });
+			async assign() {
+				return "replayed";
+			},
+			async release() {},
+			async say(_peer, request) {
+				const decision = admission(request, facts(request.item));
+				if ("refused" in decision) throw new ToolError(`${values.title} did not take it: ${decision.refused}`);
+				sent.push({ at: clock, ...(request.item !== undefined && { item: request.item }) });
+				said.push({ at: clock, message: request.message, ...saying });
+				note({ type: "said", message: request.message });
 			},
 		},
-		readClaims: smallModelReader(settings, registry, () => SESSION_ID),
+		readClaims: smallModelReader(settings, registry, {
+			id: () => SESSION_ID,
+			activeProvider: () => session.model?.provider,
+		}),
 		timers: false,
 		beatMs: BEAT_MS,
 		// The model asked for; else the supervisor's own role, as a session that supervises has it.
@@ -293,7 +326,10 @@ class ReplaySource implements OwnedSource {
 		return read.limit === undefined ? selected : selected.slice(-read.limit);
 	}
 
-	async find(kind: ConversationKind, matches: (text: string) => boolean): Promise<ConversationRecord | undefined> {
-		return this.#past().findLast(record => record.kind === kind && matches(record.text));
+	async find(
+		kind: ConversationKind,
+		matches: (record: ConversationRecord) => boolean,
+	): Promise<ConversationRecord | undefined> {
+		return this.#past().findLast(record => record.kind === kind && matches(record));
 	}
 }

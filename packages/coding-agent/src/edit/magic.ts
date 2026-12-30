@@ -26,7 +26,7 @@ import type { EditToolDetails, EditToolPerFileResult } from "../tools/details/ed
 import { splitMagicSections } from "./magic-sections";
 import { ToolError } from "../tools/tool-errors";
 import { isEnoent, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import { cfgOffline } from "../config/auxiliary-model-policy";
+import { auxiliaryModels } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import { journalCompletion } from "../session/model-usage-journal";
 import type { ToolSession } from "../tools";
@@ -334,10 +334,7 @@ interface Applier {
  */
 async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promise<Applier> {
 	const registry = session.modelRegistry;
-	const offline = cfgOffline.get(session.settings);
-	const activeProvider = session.getActiveModel?.()?.provider;
-	const available = registry?.getAvailable() ?? [];
-	const pool = offline ? available.filter(candidate => candidate.provider === activeProvider) : available;
+	const pool = auxiliaryModels(session.settings, registry?.getAvailable() ?? [], session.getActiveModel?.()?.provider);
 	const selector = cfgEditMagicModel.get(session.settings);
 	const resolved = selector
 		? resolveModelRoleValue(selector, pool, {

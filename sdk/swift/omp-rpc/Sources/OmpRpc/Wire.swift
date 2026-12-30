@@ -5504,16 +5504,16 @@ extension Wire {
 		public var maxReassembledFrameBytes: Int?
 		/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 		public var supportsBashExcludeFromContext: Bool?
-		/// `prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true.
-		public var supportsSentBy: Bool?
+		/// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
+		public var supportsSupervision: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSentBy: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
 			self.maxReassembledFrameBytes = maxReassembledFrameBytes
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
-			self.supportsSentBy = supportsSentBy
+			self.supportsSupervision = supportsSupervision
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -5523,7 +5523,7 @@ extension Wire {
 			self.maxFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxFrameBytes")
 			self.maxReassembledFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxReassembledFrameBytes")
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
-			self.supportsSentBy = try object.decodeIfPresent(Bool.self, forKey: "supportsSentBy")
+			self.supportsSupervision = try object.decodeIfPresent(Bool.self, forKey: "supportsSupervision")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -5534,7 +5534,7 @@ extension Wire {
 			try object.encodeIfPresent(maxFrameBytes, forKey: "maxFrameBytes")
 			try object.encodeIfPresent(maxReassembledFrameBytes, forKey: "maxReassembledFrameBytes")
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
-			try object.encodeIfPresent(supportsSentBy, forKey: "supportsSentBy")
+			try object.encodeIfPresent(supportsSupervision, forKey: "supportsSupervision")
 		}
 	}
 }
@@ -7838,6 +7838,26 @@ extension Wire {
 }
 
 extension Wire {
+	public struct SuperviseAssignResult: Codable, Hashable, Sendable {
+		public var token: String
+
+		public init(token: String) {
+			self.token = token
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.token = try object.decode(String.self, forKey: "token")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(token, forKey: "token")
+		}
+	}
+}
+
+extension Wire {
 	public struct AbortAndDeliverQueueResult: Codable, Hashable, Sendable {
 		public var aborted: Bool
 
@@ -8550,16 +8570,13 @@ extension Wire {
 			public var sessionId: String?
 			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
-			/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-			public var sentBy: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil, submission: String? = nil, sentBy: String? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil, submission: String? = nil) {
 				self.message = message
 				self.images = images
 				self.streamingBehavior = streamingBehavior
 				self.sessionId = sessionId
 				self.submission = submission
-				self.sentBy = sentBy
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8570,7 +8587,6 @@ extension Wire {
 				try object.encodeIfPresent(streamingBehavior, forKey: "streamingBehavior")
 				try object.encodeIfPresent(sessionId, forKey: "sessionId")
 				try object.encodeIfPresent(submission, forKey: "submission")
-				try object.encodeIfPresent(sentBy, forKey: "sentBy")
 			}
 		}
 
@@ -8583,14 +8599,11 @@ extension Wire {
 			public var images: [Wire.ImageContent]?
 			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
-			/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-			public var sentBy: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil, sentBy: String? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {
 				self.message = message
 				self.images = images
 				self.submission = submission
-				self.sentBy = sentBy
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8599,7 +8612,6 @@ extension Wire {
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(submission, forKey: "submission")
-				try object.encodeIfPresent(sentBy, forKey: "sentBy")
 			}
 		}
 
@@ -8612,14 +8624,11 @@ extension Wire {
 			public var images: [Wire.ImageContent]?
 			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
-			/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-			public var sentBy: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil, sentBy: String? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {
 				self.message = message
 				self.images = images
 				self.submission = submission
-				self.sentBy = sentBy
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8628,7 +8637,72 @@ extension Wire {
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(submission, forKey: "submission")
-				try object.encodeIfPresent(sentBy, forKey: "sentBy")
+			}
+		}
+
+		/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.
+		public struct SuperviseAssign: WireCommand {
+			public typealias Response = Wire.SuperviseAssignResult
+			public static let name = "supervise_assign"
+			public var supervisor: String
+
+			public init(supervisor: String) {
+				self.supervisor = supervisor
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(supervisor, forKey: "supervisor")
+			}
+		}
+
+		/// End the supervision `token` belongs to; nothing when another supervisor holds the session now.
+		public struct SuperviseRelease: WireCommand {
+			public typealias Response = NoData
+			public static let name = "supervise_release"
+			public var token: String
+
+			public init(token: String) {
+				self.token = token
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(token, forKey: "token")
+			}
+		}
+
+		/// A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+		public struct SupervisorSay: WireCommand {
+			public typealias Response = NoData
+			public static let name = "supervisor_say"
+			public var token: String
+			public var conversation: String
+			public var message: String
+			public var submission: String
+			public var read: String?
+			public var item: String?
+
+			public init(token: String, conversation: String, message: String, submission: String, read: String? = nil, item: String? = nil) {
+				self.token = token
+				self.conversation = conversation
+				self.message = message
+				self.submission = submission
+				self.read = read
+				self.item = item
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(token, forKey: "token")
+				try object.encode(conversation, forKey: "conversation")
+				try object.encode(message, forKey: "message")
+				try object.encode(submission, forKey: "submission")
+				try object.encodeIfPresent(read, forKey: "read")
+				try object.encodeIfPresent(item, forKey: "item")
 			}
 		}
 

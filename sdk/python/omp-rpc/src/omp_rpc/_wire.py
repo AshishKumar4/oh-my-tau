@@ -1553,8 +1553,8 @@ class ReadyEvent:
     max_reassembled_frame_bytes: int | None = None
     supports_bash_exclude_from_context: bool | None = None
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
-    supports_sent_by: bool | None = None
-    """`prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true."""
+    supports_supervision: bool | None = None
+    """`supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -3429,7 +3429,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
-        supports_sent_by=optional(payload, "supportsSentBy", decode_bool, path),
+        supports_supervision=optional(payload, "supportsSupervision", decode_bool, path),
     )
 
 
@@ -4268,7 +4268,7 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None, sent_by: str | None = None) -> PromptAck:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
@@ -4276,11 +4276,9 @@ class WireClient:
             params["images"] = list(images)
         if submission is not None:
             params["submission"] = submission
-        if sent_by is not None:
-            params["sentBy"] = sent_by
         return parse_prompt_ack(self._command("steer", params), "steer")
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None, sent_by: str | None = None) -> PromptAck:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
@@ -4288,9 +4286,32 @@ class WireClient:
             params["images"] = list(images)
         if submission is not None:
             params["submission"] = submission
-        if sent_by is not None:
-            params["sentBy"] = sent_by
         return parse_prompt_ack(self._command("follow_up", params), "follow_up")
+
+    def supervise_assign(self, supervisor: str) -> str:
+        """Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act."""
+        params: dict[str, object] = {}
+        params["supervisor"] = supervisor
+        return required(expect_object(self._command("supervise_assign", params), "supervise_assign"), "token", decode_str, "supervise_assign")
+
+    def supervise_release(self, token: str) -> None:
+        """End the supervision `token` belongs to; nothing when another supervisor holds the session now."""
+        params: dict[str, object] = {}
+        params["token"] = token
+        self._command("supervise_release", params)
+
+    def supervisor_say(self, token: str, conversation: str, message: str, submission: str, *, read: str | None = None, item: str | None = None) -> None:
+        """A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out."""
+        params: dict[str, object] = {}
+        params["token"] = token
+        params["conversation"] = conversation
+        params["message"] = message
+        params["submission"] = submission
+        if read is not None:
+            params["read"] = read
+        if item is not None:
+            params["item"] = item
+        self._command("supervisor_say", params)
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:
         """Remove one pending queued message by its queue-chip text."""

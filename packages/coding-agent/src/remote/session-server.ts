@@ -10,8 +10,10 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft } from "@oh-my-pi/pi-wire";
 import type { CollabGuestUiResult, GuestDialogHost } from "../collab/host";
 import type { ExtensionFormDialogResult } from "../extensibility/extensions";
+import { agentMesh } from "../irc/mesh";
 import type { InteractiveModeContext } from "../modes/types";
 import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
+import { bindSupervised, type Terminal, unbindSupervised } from "../supervisor/supervised";
 import type { SessionClient } from "./session-client";
 import { sessionEndpoint } from "./session-endpoint";
 
@@ -31,10 +33,33 @@ export class SessionServer implements GuestDialogHost {
 	readonly #subagents: RpcSubagentRegistry | undefined;
 	#server: IpcServer | undefined;
 	#stopped = false;
+	/** When the owner last changed their draft. */
+	#typedAt = Number.NEGATIVE_INFINITY;
+	/** What the terminal tells of its owner: a supervisor's message waits while they write. */
+	readonly #terminal: Terminal;
+	readonly #unbind: (() => void)[];
 
-	constructor(ctx: InteractiveModeContext) {
+	/** `ownerQuietMs`: how long nothing of a supervisor's goes in after the owner wrote or typed here. */
+	constructor(ctx: InteractiveModeContext, options: { ownerQuietMs?: number } = {}) {
 		this.#ctx = ctx;
 		this.#subagents = ctx.subagentEventBus && new RpcSubagentRegistry(ctx.subagentEventBus, () => {});
+		const { quietMs } = bindSupervised(
+			ctx.session,
+			() => agentMesh()?.peers({ allProjects: true }) ?? [],
+			options.ownerQuietMs,
+		);
+		// A draft left alone for the owner's quiet time is no longer writing.
+		this.#terminal = {
+			typing: () => ctx.composer.text().trim() !== "" && Date.now() - this.#typedAt < quietMs,
+			// A submission of the terminal stays pending through the turn it starts: only before that turn does it wait.
+			pending: () => ctx.hasPendingSubmission() && !ctx.session.isStreaming,
+		};
+		this.#unbind = [
+			ctx.composer.addEditListener(() => {
+				this.#typedAt = Date.now();
+			}),
+			() => unbindSupervised(ctx.session),
+		];
 	}
 
 	/** Accept clients. A session without its socket works as before, so a failure is only logged. */
@@ -43,7 +68,7 @@ export class SessionServer implements GuestDialogHost {
 			const server = await IpcServer.listen(sessionEndpoint(process.pid), { framing: "raw" }, connection => {
 				void import("./session-client").then(({ SessionClient }) => {
 					if (this.#stopped) return connection.destroy();
-					const client = new SessionClient(this.#ctx, connection, this.#subagents, () =>
+					const client = new SessionClient(this.#ctx, connection, this.#subagents, this.#terminal, () =>
 						this.#clients.delete(client),
 					);
 					this.#clients.add(client);
@@ -60,6 +85,7 @@ export class SessionServer implements GuestDialogHost {
 
 	stop(): void {
 		this.#stopped = true;
+		for (const unbind of this.#unbind.splice(0)) unbind();
 		for (const client of this.#clients) client.close();
 		this.#subagents?.dispose();
 		void this.#server?.close();

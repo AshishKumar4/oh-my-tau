@@ -5477,8 +5477,8 @@ type ReadyEvent struct {
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
-	// `prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true.
-	SupportsSentBy *bool `json:"supportsSentBy,omitempty"`
+	// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
+	SupportsSupervision *bool `json:"supportsSupervision,omitempty"`
 }
 
 func (v *ReadyEvent) UnmarshalJSON(data []byte) error {
@@ -5494,7 +5494,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
-	d.optional("supportsSentBy", &out.SupportsSentBy)
+	d.optional("supportsSupervision", &out.SupportsSupervision)
 	if d.err != nil {
 		return d.err
 	}
@@ -8632,6 +8632,25 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 	return nil
 }
 
+type SuperviseAssignResult struct {
+	Token string `json:"token"`
+}
+
+func (v *SuperviseAssignResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SuperviseAssignResult", v.decodeFrom)
+}
+
+func (v *SuperviseAssignResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SuperviseAssignResult
+	d := fieldDecoder{raw: raw, owner: "SuperviseAssignResult"}
+	d.required("token", &out.Token)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type AbortAndDeliverQueueResult struct {
 	Aborted bool `json:"aborted"`
 }
@@ -9308,8 +9327,6 @@ type PromptCommand struct {
 	SessionID         *string            `json:"sessionId,omitempty"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
-	// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	SentBy *string `json:"sentBy,omitempty"`
 }
 
 // Prompt sends "prompt": Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.
@@ -9327,8 +9344,6 @@ type SteerCommand struct {
 	Images []ImageContent `json:"images,omitempty"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
-	// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	SentBy *string `json:"sentBy,omitempty"`
 }
 
 // Steer sends "steer": Queue a steering message.
@@ -9345,8 +9360,6 @@ type FollowUpCommand struct {
 	Images []ImageContent `json:"images,omitempty"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
-	// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
-	SentBy *string `json:"sentBy,omitempty"`
 }
 
 // FollowUp sends "follow_up": Queue a follow-up message.
@@ -9354,6 +9367,43 @@ func (c Commands) FollowUp(ctx context.Context, p FollowUpCommand) (PromptAck, e
 	var out PromptAck
 	err := c.call(ctx, "follow_up", p, 0, &out)
 	return out, err
+}
+
+// SuperviseAssignCommand holds the parameters of "supervise_assign".
+type SuperviseAssignCommand struct {
+	Supervisor string `json:"supervisor"`
+}
+
+// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.
+func (c Commands) SuperviseAssign(ctx context.Context, p SuperviseAssignCommand) (string, error) {
+	var out SuperviseAssignResult
+	err := c.call(ctx, "supervise_assign", p, 0, &out)
+	return out.Token, err
+}
+
+// SuperviseReleaseCommand holds the parameters of "supervise_release".
+type SuperviseReleaseCommand struct {
+	Token string `json:"token"`
+}
+
+// SuperviseRelease sends "supervise_release": End the supervision `token` belongs to; nothing when another supervisor holds the session now.
+func (c Commands) SuperviseRelease(ctx context.Context, p SuperviseReleaseCommand) error {
+	return c.call(ctx, "supervise_release", p, 0, nil)
+}
+
+// SupervisorSayCommand holds the parameters of "supervisor_say".
+type SupervisorSayCommand struct {
+	Token        string  `json:"token"`
+	Conversation string  `json:"conversation"`
+	Message      string  `json:"message"`
+	Submission   string  `json:"submission"`
+	Read         *string `json:"read,omitempty"`
+	Item         *string `json:"item,omitempty"`
+}
+
+// SupervisorSay sends "supervisor_say": A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+func (c Commands) SupervisorSay(ctx context.Context, p SupervisorSayCommand) error {
+	return c.call(ctx, "supervisor_say", p, 0, nil)
 }
 
 // RemoveQueuedMessageCommand holds the parameters of "remove_queued_message".

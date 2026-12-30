@@ -30,10 +30,6 @@ export interface RpcCommandSpec {
 }
 
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
-const SENT_BY = doc(
-	"string",
-	"Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.",
-);
 const SUBMISSION = doc(
 	"string",
 	"The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.",
@@ -55,7 +51,6 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"streamingBehavior?": "StreamingBehavior",
 			"sessionId?": "string",
 			"submission?": SUBMISSION,
-			"sentBy?": SENT_BY,
 		},
 		result: "PromptAck",
 		completion: "prompt_result",
@@ -63,14 +58,38 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "steer",
 		doc: "Queue a steering message.",
-		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION, "sentBy?": SENT_BY },
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
 		result: "PromptAck",
 	},
 	{
 		name: "follow_up",
 		doc: "Queue a follow-up message.",
-		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION, "sentBy?": SENT_BY },
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
 		result: "PromptAck",
+	},
+	{
+		name: "supervise_assign",
+		doc: "Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.",
+		params: { supervisor: "string" },
+		result: { token: "string" },
+		unwrap: "token",
+	},
+	{
+		name: "supervise_release",
+		doc: "End the supervision `token` belongs to; nothing when another supervisor holds the session now.",
+		params: { token: "string" },
+	},
+	{
+		name: "supervisor_say",
+		doc: "A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.",
+		params: {
+			token: "string",
+			conversation: "string",
+			"read?": "string",
+			"item?": "string",
+			message: "string",
+			submission: "string",
+		},
 	},
 	{
 		name: "remove_queued_message",

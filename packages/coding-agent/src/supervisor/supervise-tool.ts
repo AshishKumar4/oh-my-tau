@@ -1,6 +1,7 @@
 /**
  * The one tool of a supervisor (SUPERVISOR-BUILD.md 4): look at the owned sessions, read their conversation, keep the
- * ledger of what each was asked and claims, and say something into one as if the owner had typed it.
+ * ledger of what each was asked and claims, and say something into one as if the owner had typed it, which the session
+ * lets in or refuses.
  */
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
@@ -20,8 +21,11 @@ const superviseSchema = type({
 	"proof?": type("string").describe("what you saw yourself that bears the claim out (note)"),
 	"drop?": type("boolean").describe("remove the item (note)"),
 	"kind?": type("'status' | 'reground' | 'continue' | 'proof' | 'correct'").describe("what you say (say)"),
-	"text?": type("string").describe("the message, in the owner's manner (say; not for reground)"),
+	"text?": type("string").describe("the message, in your own words and the owner's manner (say)"),
 	"quote?": type("string").describe("the owner's own words, exactly, that a correction rests on (say correct)"),
+	"checked?": type("boolean").describe(
+		"the correction still holds against the owner's later words the tool showed you (say correct)",
+	),
 	"since?": type("string").describe("from when: an age (90m, 36h, 8d) or an ISO date (read)"),
 	"until?": type("string").describe("until when, as since (read)"),
 	"limit?": type("number").describe("the newest this many messages (read; default 20 without a time)"),
@@ -62,6 +66,7 @@ export class SuperviseTool implements AgentTool<typeof superviseSchema> {
 		}
 		if (!params.kind)
 			throw new ToolError("Say what kind of message it is: status, reground, continue, proof or correct.");
-		return this.#supervisor.say(session, params.kind, params.text, params.quote, params.item);
+		const { quote, item, checked } = params;
+		return this.#supervisor.say(session, params.kind, params.text, { quote, item, checked });
 	}
 }

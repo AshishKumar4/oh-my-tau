@@ -1,8 +1,9 @@
 /**
  * `/supervise` (SUPERVISOR-BUILD.md 1): which running sessions this one owns. Alone it lists them; with names or
- * numbers of that list, separated by commas, it owns those in place of the ones before; `off` owns none. Taking a
- * session another supervisor owns says so and asks.
+ * numbers of that list, separated by commas, it owns those in place of the ones before, each session taking it as its
+ * supervisor; `off` owns none. Taking a session another supervisor holds says so and asks.
  */
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { MeshPeer } from "../irc/mesh-protocol";
 import { clearSubmittedText } from "../slash-commands/helpers/draft";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../slash-commands/types";
@@ -14,24 +15,31 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	const supervisor = supervisorOf(ctx.session);
 	if (!supervisor) return ctx.showWarning("This session cannot supervise.");
 	const candidates = supervisor.candidates();
-	const owners = (peer: MeshPeer) =>
-		candidates.find(other => other !== peer && peer.sessionId && other.owns?.includes(peer.sessionId));
-	const owned = new Set(supervisor.owned.map(each => each.sessionId));
+	const self = supervisor.sessionId;
+	/** The session that supervises `peer`, as its own record says; none for itself or nobody. */
+	const holder = (peer: MeshPeer) =>
+		peer.supervisedBy === undefined || peer.supervisedBy === self
+			? undefined
+			: (candidates.find(other => other.sessionId === peer.supervisedBy) ?? { title: "a session not running now" });
 	const args = command.args.trim();
 	if (!args) {
 		if (candidates.length === 0) return ctx.showStatus("No other session runs now.");
 		const rows = candidates.map((peer, index) => {
-			const owner = owners(peer);
+			const by = holder(peer);
 			const facts = [
 				peer.status === "running" ? "working" : "idle",
-				peer.sessionId && owned.has(peer.sessionId) ? "yours" : owner && `owned by ${titleOf(owner)}`,
+				peer.supervisedBy === self ? "yours" : by && `supervised by ${by.title ?? "another session"}`,
 			].filter(Boolean);
 			return `${index + 1}. ${titleOf(peer)} (${facts.join(", ")})`;
 		});
 		return ctx.showStatus(`${rows.join("\n")}\n/supervise 1, 3 or by name owns those; /supervise off owns none.`);
 	}
 	if (args === "off") {
-		await supervisor.own([]);
+		try {
+			await supervisor.own([]);
+		} catch (error) {
+			return ctx.showWarning(errorMessage(error));
+		}
 		return ctx.showStatus("This session supervises nothing now.");
 	}
 	const chosen: MeshPeer[] = [];
@@ -43,14 +51,18 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 		if (!peer) return ctx.showWarning(`No running session is "${wanted}". /supervise alone lists them.`);
 		if (!chosen.includes(peer)) chosen.push(peer);
 	}
-	const taken = chosen.filter(peer => owners(peer));
+	const taken = chosen.filter(peer => holder(peer));
 	if (taken.length > 0) {
-		const which = taken.map(peer => `${titleOf(peer)} (owned by ${titleOf(owners(peer)!)})`).join(", ");
-		if (!(await ctx.showHookConfirm("Take over?", `${which}: another supervisor owns it. Take it over?`))) return;
+		const which = taken.map(peer => `${titleOf(peer)} (supervised by ${holder(peer)?.title})`).join(", ");
+		if (!(await ctx.showHookConfirm("Take over?", `${which}: another supervisor holds it. Take it over?`))) return;
 	}
-	await supervisor.own(
-		chosen.map(peer => ({ sessionId: peer.sessionId!, title: peer.title, file: peer.sessionFile ?? undefined })),
-	);
+	try {
+		await supervisor.own(
+			chosen.map(peer => ({ sessionId: peer.sessionId!, title: peer.title, file: peer.sessionFile ?? undefined })),
+		);
+	} catch (error) {
+		return ctx.showWarning(errorMessage(error));
+	}
 	ctx.showStatus(`Supervising ${chosen.map(titleOf).join(", ")}.`);
 }
 
