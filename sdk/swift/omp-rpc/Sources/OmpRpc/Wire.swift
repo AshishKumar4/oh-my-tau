@@ -1733,8 +1733,8 @@ extension Wire {
 			try object.encode(reasoning, forKey: "reasoning")
 			try object.encode(input, forKey: "input")
 			try object.encode(cost, forKey: "cost")
-			try object.encodeIfPresent(contextWindow, forKey: "contextWindow")
-			try object.encodeIfPresent(maxTokens, forKey: "maxTokens")
+			try object.encode(contextWindow, forKey: "contextWindow")
+			try object.encode(maxTokens, forKey: "maxTokens")
 			try object.encodeIfPresent(headers, forKey: "headers")
 			try object.encodeIfPresent(premiumMultiplier, forKey: "premiumMultiplier")
 			try object.encodeIfPresent(preferWebsockets, forKey: "preferWebsockets")
@@ -2136,8 +2136,8 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(goal, forKey: "goal")
-			try object.encodeIfPresent(state, forKey: "state")
+			try object.encode(goal, forKey: "goal")
+			try object.encode(state, forKey: "state")
 		}
 	}
 }
@@ -3988,7 +3988,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(entries, forKey: "entries")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 			try object.encode(hasMore, forKey: "hasMore")
 		}
 	}
@@ -4014,7 +4014,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(entries, forKey: "entries")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 		}
 	}
 }
@@ -4039,7 +4039,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(tree, forKey: "tree")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 		}
 	}
 }
@@ -4261,7 +4261,7 @@ extension Wire {
 			try object.encode(createdAt, forKey: "createdAt")
 			try object.encode(updatedAt, forKey: "updatedAt")
 			try object.encode(id, forKey: "id")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 			try object.encodeIfPresent(images, forKey: "images")
 			try object.encodeIfPresent(error, forKey: "error")
 			try object.encodeIfPresent(followUps, forKey: "followUps")
@@ -5411,7 +5411,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode("goal_updated", forKey: "type")
-			try object.encodeIfPresent(goal, forKey: "goal")
+			try object.encode(goal, forKey: "goal")
 			try object.encodeIfPresent(state, forKey: "state")
 		}
 	}
@@ -5576,17 +5576,20 @@ extension Wire {
 		public var maxReassembledFrameBytes: Int?
 		/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 		public var supportsBashExcludeFromContext: Bool?
+		/// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
+		public var supportsSupervision: Bool?
 		/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 		public var supportsRemoveWaitingMessage: Bool?
 		/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 		public var supportsEditQueuedMessage: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
 			self.maxReassembledFrameBytes = maxReassembledFrameBytes
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
+			self.supportsSupervision = supportsSupervision
 			self.supportsRemoveWaitingMessage = supportsRemoveWaitingMessage
 			self.supportsEditQueuedMessage = supportsEditQueuedMessage
 		}
@@ -5598,6 +5601,7 @@ extension Wire {
 			self.maxFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxFrameBytes")
 			self.maxReassembledFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxReassembledFrameBytes")
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
+			self.supportsSupervision = try object.decodeIfPresent(Bool.self, forKey: "supportsSupervision")
 			self.supportsRemoveWaitingMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsRemoveWaitingMessage")
 			self.supportsEditQueuedMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsEditQueuedMessage")
 		}
@@ -5610,6 +5614,7 @@ extension Wire {
 			try object.encodeIfPresent(maxFrameBytes, forKey: "maxFrameBytes")
 			try object.encodeIfPresent(maxReassembledFrameBytes, forKey: "maxReassembledFrameBytes")
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
+			try object.encodeIfPresent(supportsSupervision, forKey: "supportsSupervision")
 			try object.encodeIfPresent(supportsRemoveWaitingMessage, forKey: "supportsRemoveWaitingMessage")
 			try object.encodeIfPresent(supportsEditQueuedMessage, forKey: "supportsEditQueuedMessage")
 		}
@@ -7915,6 +7920,30 @@ extension Wire {
 }
 
 extension Wire {
+	public struct SuperviseAssignResult: Codable, Hashable, Sendable {
+		public var token: String
+		public var since: Double
+
+		public init(token: String, since: Double) {
+			self.token = token
+			self.since = since
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.token = try object.decode(String.self, forKey: "token")
+			self.since = try object.decode(Double.self, forKey: "since")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(token, forKey: "token")
+			try object.encode(since, forKey: "since")
+		}
+	}
+}
+
+extension Wire {
 	public struct EditQueuedMessageResult: Codable, Hashable, Sendable {
 		public var edited: Bool
 
@@ -8158,7 +8187,7 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(events, forKey: "events")
+			try object.encode(events, forKey: "events")
 			try object.encodeIfPresent(messageUpdates, forKey: "messageUpdates")
 		}
 	}
@@ -8427,7 +8456,7 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(text, forKey: "text")
+			try object.encode(text, forKey: "text")
 		}
 	}
 }
@@ -8551,7 +8580,7 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(suffix, forKey: "suffix")
+			try object.encode(suffix, forKey: "suffix")
 		}
 	}
 }
@@ -8714,6 +8743,87 @@ extension Wire {
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(submission, forKey: "submission")
+			}
+		}
+
+		/// Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
+		public struct SuperviseAssign: WireCommand {
+			public typealias Response = Wire.SuperviseAssignResult
+			public static let name = "supervise_assign"
+			public var supervisor: String
+			public var conversation: String
+			public var prior: String?
+
+			public init(supervisor: String, conversation: String, prior: String? = nil) {
+				self.supervisor = supervisor
+				self.conversation = conversation
+				self.prior = prior
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(supervisor, forKey: "supervisor")
+				try object.encode(conversation, forKey: "conversation")
+				try object.encode(prior, forKey: "prior")
+			}
+		}
+
+		/// End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.
+		public struct SuperviseRelease: WireCommand {
+			public typealias Response = NoData
+			public static let name = "supervise_release"
+			public var supervisor: String
+			public var conversation: String
+			public var token: String
+
+			public init(supervisor: String, conversation: String, token: String) {
+				self.supervisor = supervisor
+				self.conversation = conversation
+				self.token = token
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(supervisor, forKey: "supervisor")
+				try object.encode(conversation, forKey: "conversation")
+				try object.encode(token, forKey: "token")
+			}
+		}
+
+		/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+		public struct SupervisorSay: WireCommand {
+			public typealias Response = NoData
+			public static let name = "supervisor_say"
+			public var supervisor: String
+			public var token: String
+			public var conversation: String
+			public var message: String
+			public var submission: String
+			public var read: String?
+			public var item: String?
+
+			public init(supervisor: String, token: String, conversation: String, message: String, submission: String, read: String? = nil, item: String? = nil) {
+				self.supervisor = supervisor
+				self.token = token
+				self.conversation = conversation
+				self.message = message
+				self.submission = submission
+				self.read = read
+				self.item = item
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(supervisor, forKey: "supervisor")
+				try object.encode(token, forKey: "token")
+				try object.encode(conversation, forKey: "conversation")
+				try object.encode(message, forKey: "message")
+				try object.encode(submission, forKey: "submission")
+				try object.encodeIfPresent(read, forKey: "read")
+				try object.encodeIfPresent(item, forKey: "item")
 			}
 		}
 
@@ -9252,7 +9362,7 @@ extension Wire {
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
-				try object.encodeIfPresent(events, forKey: "events")
+				try object.encode(events, forKey: "events")
 				try object.encodeIfPresent(messageUpdates, forKey: "messageUpdates")
 			}
 		}

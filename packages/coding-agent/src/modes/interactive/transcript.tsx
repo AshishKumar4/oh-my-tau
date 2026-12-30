@@ -473,7 +473,7 @@ export class TranscriptPresenter {
 		const compact = presented ? (own ? () => packed() || own() : packed) : own;
 		const block = this.#mount(factory, {
 			before: options?.before,
-			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
+			prompt: message.role === "user" && !message.synthetic && !message.parentIrc && message.sentBy === undefined,
 			...(compact ? { compact } : {}),
 		});
 		this.register(block, { kind: "message", message });

@@ -301,6 +301,13 @@ function promptFace(
 			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
 		};
 	}
+	// A supervisor's message in the owner's voice: shown as the supervisor's, never as the owner's own prompt.
+	if (message.sentBy !== undefined) {
+		const supervisor = { from: "supervisor", body: textContent(message.content) };
+		return {
+			face: () => <ParentIrcMessage parentIrc={supervisor} timestamp={message.timestamp} expanded={env.expanded} />,
+		};
+	}
 	const images = imageContent(message.content);
 	const richText =
 		message.richText ?? legacyTextToRichText(textContent(message.content), { skillPath: env.skillPath });

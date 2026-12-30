@@ -77,3 +77,8 @@ private func roundTrips<Value: Codable & Equatable>(_ value: Value) throws -> Bo
 	let page = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(Wire.Command.GetHistoryPage(limit: 50)))
 	#expect(page == .object(["type": .string("get_history_page"), "limit": .number(50)]))
 }
+
+@Test func `a required parameter that may be null is sent as null, not left out`() throws {
+	let filter = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(Wire.Command.SetEventFilter(events: nil)))
+	#expect(filter == .object(["type": .string("set_event_filter"), "events": .null]))
+}

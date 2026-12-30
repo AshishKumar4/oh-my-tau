@@ -14,6 +14,7 @@ import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { supervisedOf } from "../supervisor/supervised";
 import { RegistryProjection } from "../registry/registry-projection";
 import { IrcBus } from "./bus";
 import {
@@ -208,6 +209,11 @@ export class AgentMesh {
 		return promise;
 	}
 
+	/** Tells the room this instance's state anew: who supervises it changed. */
+	republish(): void {
+		this.#schedulePublish();
+	}
+
 	/** A person submitted input to this instance; see {@link WakeBudget.attended}. */
 	noteUserInput(): void {
 		this.#wakes.attended();
@@ -333,6 +339,7 @@ export class AgentMesh {
 				lastActivity: main?.lastActivity,
 				agents: sessionFile ? this.#advertisedSubagents(sessionFile) : [],
 				title: sessionManager.getSessionName(),
+				supervisedBy: supervisedOf(this.#session)?.held,
 			},
 		});
 	}

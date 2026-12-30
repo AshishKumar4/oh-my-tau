@@ -296,7 +296,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
-import type { ImageAttachmentEntry, ToolSession } from "../tools";
+import type { ImageAttachmentEntry, Tool, ToolSession } from "../tools";
 import type { EventBus } from "../utils/event-bus";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
@@ -1211,7 +1211,7 @@ type ModelSwitchRun<T> = { kept?: undefined; value: T; compactionError?: string 
  * What a user message keeps of how it was sent, set once where the session admits it and carried through its queues
  * to its entry; never sent to a model (`convertMessageToLlm`).
  */
-type AdmittedUserFields = Pick<UserMessage, "submission" | "authored">;
+type AdmittedUserFields = Pick<UserMessage, "submission" | "authored" | "sentBy">;
 
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
@@ -9182,6 +9182,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#deferredExtensionLoad ?? Promise.resolve();
 	}
 
+	/** Adds a tool a feature of this session owns (a supervisor's `supervise`), active at once; none removes it. */
+	setFeatureTool(name: string, tool: Tool | undefined): Promise<void> {
+		return this.#tools.setFeatureTool(name, tool);
+	}
+
 	/** Replaces host-owned RPC tools before the next model call. */
 	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<void> {
 		return this.#tools.refreshRpcHostTools(rpcTools);
@@ -10351,7 +10356,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
-		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		// What another session writes in the user's voice (a supervisor) is plain words: never a command or a template.
+		const expandPromptTemplates = options?.sentBy === undefined && (options?.expandPromptTemplates ?? true);
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
@@ -10418,6 +10424,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const admitted: AdmittedUserFields = {
 			...(options?.submission !== undefined && { submission: options.submission }),
 			...(authored !== undefined && { authored }),
+			...(options?.sentBy !== undefined && { sentBy: options.sentBy }),
 		};
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(

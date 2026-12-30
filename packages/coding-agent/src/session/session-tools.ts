@@ -41,7 +41,7 @@ import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./contex
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentDefinition } from "../task/types";
-import type { ToolSession } from "../tools";
+import type { Tool, ToolSession } from "../tools";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
@@ -573,6 +573,8 @@ export class SessionTools {
 	#builtInToolNames: Set<string>;
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
 	#rpcHostToolNames = new Set<string>();
+	/** Tools a feature of the session adds while it runs, as a supervisor its `supervise`. */
+	readonly #featureToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
@@ -3735,6 +3737,27 @@ export class SessionTools {
 			restorePreviousMcpTools();
 			throw error;
 		}
+	}
+
+	/**
+	 * Adds `tool` under `name`, owned by a feature of the session (a supervisor's), and makes it active; with no tool,
+	 * removes the one it added under that name.
+	 */
+	setFeatureTool(name: string, tool: Tool | undefined): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			const active = this.getEnabledToolNames();
+			if (tool) {
+				if (this.#toolRegistry.has(name) && !this.#featureToolNames.has(name)) {
+					throw new Error(`The tool "${name}" conflicts with an existing tool`);
+				}
+				this.#toolRegistry.set(name, this.#wrapRuntimeTool(tool));
+				this.#featureToolNames.add(name);
+				await this.#applyActiveToolsByName([...new Set([...active, name])]);
+			} else if (this.#featureToolNames.delete(name)) {
+				this.#toolRegistry.delete(name);
+				await this.#applyActiveToolsByName(active.filter(each => each !== name));
+			}
+		});
 	}
 
 	/** Replaces RPC host-owned tools and refreshes the active set before the next model call. */

@@ -38,6 +38,7 @@ import { EMPTY_MESSAGE_REFUSAL } from "../session/queued-messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
+import { type Supervised, supervisedOf, type Terminal } from "../supervisor/supervised";
 import { Follower } from "./follower";
 
 type StreamingBehavior = "steer" | "followUp";
@@ -74,6 +75,8 @@ export class SessionClient {
 	readonly #gate = new RpcUserInputGate();
 	readonly #unsubscribe: (() => void)[];
 	readonly #onClose: () => void;
+	/** What the terminal tells of its owner, for a supervisor's message. */
+	readonly #terminal: Terminal;
 	#formFormat: RpcFormFormat = "html";
 	#closed = false;
 	/**
@@ -88,10 +91,12 @@ export class SessionClient {
 		ctx: InteractiveModeContext,
 		connection: IpcConnection,
 		running: RpcSubagentRegistry | undefined,
+		terminal: Terminal,
 		onClose: () => void,
 	) {
 		this.#ctx = ctx;
 		this.#connection = connection;
+		this.#terminal = terminal;
 		this.#onClose = onClose;
 		this.#writer = new RpcOutputWriter(connectionSink(connection), () => this.close());
 		const events = new RpcSessionEventForwarder(this.#output);
@@ -111,6 +116,7 @@ export class SessionClient {
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
+			supportsSupervision: true,
 			supportsEditQueuedMessage: true,
 			supportsRemoveWaitingMessage: true,
 		});
@@ -238,6 +244,22 @@ export class SessionClient {
 				if (!isSubmission(command.submission)) return rpcError(id, command.type, NO_SUBMISSION);
 				return this.#removeNumbered(id, command.submission);
 
+			case "supervise_assign": {
+				const held = await this.#supervised(command).assign(command);
+				agentMesh()?.republish();
+				const by = agentMesh()
+					?.peers({ allProjects: true })
+					.find(peer => peer.sessionId === command.supervisor);
+				this.#ctx.showStatus(`Supervised by ${by?.title ?? command.supervisor.slice(0, 8)} from now on.`);
+				return rpcSuccess(id, command.type, held);
+			}
+			case "supervise_release":
+				await this.#supervised(command).release(command);
+				agentMesh()?.republish();
+				return rpcSuccess(id, command.type);
+			case "supervisor_say":
+				return this.#supervisorSay(command);
+
 			case "abort":
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				return rpcSuccess(id, command.type);
@@ -285,6 +307,40 @@ export class SessionClient {
 			default:
 				return rpcError(id, command.type, `${command.type} is not available in a terminal session`);
 		}
+	}
+
+	#supervised(command: RpcCommand): Supervised {
+		const supervised = supervisedOf(this.#ctx.session);
+		if (!supervised) throw new Error(`${command.type}: this session takes no supervisor`);
+		return supervised;
+	}
+
+	/**
+	 * A supervisor's message: let in by the session in one step with its going in, as plain words that never run as a
+	 * command or a skill, marked as the supervisor's (`sentBy`) by the session itself.
+	 */
+	#supervisorSay(command: Extract<RpcCommand, { type: "supervisor_say" }>): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const { id, type, message, submission } = command;
+			if (!message.trim()) return rpcError(id, type, "An empty message has nothing to say");
+			const supervised = this.#supervised(command);
+			// One the session took, on its way or written: the same answer, and nothing more (CONTRACT 3c). One let in
+			// whose delivery failed is neither, and is let in anew.
+			if (this.#ctx.session.taken.knows(submission)) return rpcSuccess(id, type);
+			const admitted = supervised.admit(command, this.#terminal);
+			if ("refused" in admitted) return rpcError(id, type, admitted.refused);
+			// Taken as a numbered message is (CONTRACT 3c): on its way until its entry is written, or it is dropped.
+			const release = this.#ctx.session.taken.take(submission, message);
+			let answer: RpcResponse;
+			try {
+				await this.#deliver(message, undefined, "steer", { submission, sentBy: admitted.supervisor });
+				answer = rpcSuccess(id, type);
+			} catch (error) {
+				answer = rpcError(id, type, toError(error).message);
+			}
+			this.#letGoOnAnswer(answer, release);
+			return answer;
+		});
 	}
 
 	/** Run a session change as the terminal's own command. It reports a refusal on screen and keeps its session. */
@@ -349,7 +405,7 @@ export class SessionClient {
 		const release = taken.take(submission, message);
 		let answer: RpcResponse;
 		try {
-			await this.#deliver(message, images, behavior, submission);
+			await this.#deliver(message, images, behavior, { submission });
 			answer = rpcSuccess(id, type);
 		} catch (error) {
 			answer = rpcError(id, type, toError(error).message);
@@ -423,20 +479,30 @@ export class SessionClient {
 		});
 	}
 
+	/**
+	 * `from`: the client's number of the message, and the supervisor that writes it in the user's voice; what a
+	 * supervisor writes is plain words, never a skill or a command.
+	 */
 	async #deliver(
 		text: string,
 		images: ImageContent[] | undefined,
 		behavior: StreamingBehavior,
-		submission?: string,
+		from: { submission?: string; sentBy?: string } = {},
 	): Promise<void> {
+		const { submission, sentBy } = from;
 		const ctx = this.#ctx;
-		if (isKnownSkillCommand(ctx, text)) {
+		if (sentBy === undefined && isKnownSkillCommand(ctx, text)) {
 			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true });
 			return;
 		}
 		// An idle terminal waits for input: hand it over as a submission that leaves the draft in its composer alone.
 		if (!ctx.session.isStreaming && ctx.onInputCallback) {
-			ctx.onInputCallback(ctx.startPendingSubmission({ text, images, submission }, { preserveDraft: true }));
+			ctx.onInputCallback(
+				ctx.startPendingSubmission(
+					{ text, images, submission, ...(sentBy !== undefined && { sentBy }) },
+					{ preserveDraft: true },
+				),
+			);
 			return;
 		}
 		const admitted = Promise.withResolvers<void>();
@@ -448,6 +514,7 @@ export class SessionClient {
 					streamingBehavior: behavior,
 					onPromptAdmitted: admitted.resolve,
 					submission,
+					sentBy,
 				}),
 			{ imageCount: images?.length },
 		);

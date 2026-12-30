@@ -1350,6 +1350,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true. */
+	supportsSupervision?: boolean;
 	/** `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it. */
 	supportsRemoveWaitingMessage?: boolean;
 	/** `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit. */
@@ -2013,6 +2015,33 @@ export interface FollowUpParams {
 	submission?: string;
 }
 
+export interface SuperviseAssignParams {
+	supervisor: string;
+	conversation: string;
+	prior: string | null;
+}
+
+export interface SuperviseAssignResult {
+	token: string;
+	since: number;
+}
+
+export interface SuperviseReleaseParams {
+	supervisor: string;
+	conversation: string;
+	token: string;
+}
+
+export interface SupervisorSayParams {
+	supervisor: string;
+	token: string;
+	conversation: string;
+	message: string;
+	submission: string;
+	read?: string;
+	item?: string;
+}
+
 export interface EditQueuedMessageParams {
 	/** The number the client sent the message with. */
 	submission: string;
@@ -2439,6 +2468,9 @@ export interface RpcWireCommands {
 	prompt: { params: PromptParams; result: PromptAck };
 	steer: { params: SteerParams; result: PromptAck };
 	follow_up: { params: FollowUpParams; result: PromptAck };
+	supervise_assign: { params: SuperviseAssignParams; result: SuperviseAssignResult };
+	supervise_release: { params: SuperviseReleaseParams; result: undefined };
+	supervisor_say: { params: SupervisorSayParams; result: undefined };
 	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	remove_waiting_message: { params: RemoveWaitingMessageParams; result: RemoveQueuedMessageResult };

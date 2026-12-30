@@ -67,6 +67,19 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "supervise_assign"; supervisor: string; conversation: string; prior: string | null }
+	| { id?: string; type: "supervise_release"; supervisor: string; conversation: string; token: string }
+	| {
+			id?: string;
+			type: "supervisor_say";
+			supervisor: string;
+			token: string;
+			conversation: string;
+			read?: string;
+			item?: string;
+			message: string;
+			submission: string;
+	  }
 	| {
 			id?: string;
 			type: "edit_queued_message";
@@ -587,6 +600,8 @@ export interface RpcReadyFrame {
 	maxReassembledFrameBytes: number;
 	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `supervise_assign`, `supervise_release` and `supervisor_say` are served (a terminal session's socket). Require exactly `true`. */
+	supportsSupervision?: boolean;
 	/**
 	 * `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where
 	 * the command is refused (`omp --mode rpc`) or unknown (an older session). Require exactly `true`.
@@ -725,6 +740,15 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "get_entry"; success: true; data: { entry: object } }
 	| { id?: string; type: "response"; command: "follow"; success: true; data: RpcFollowSnapshot }
+	| {
+			id?: string;
+			type: "response";
+			command: "supervise_assign";
+			success: true;
+			data: { token: string; since: number };
+	  }
+	| { id?: string; type: "response"; command: "supervise_release"; success: true }
+	| { id?: string; type: "response"; command: "supervisor_say"; success: true }
 	| {
 			id?: string;
 			type: "response";
