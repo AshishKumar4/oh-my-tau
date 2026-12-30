@@ -113,6 +113,7 @@ import {
 	resolveMethodSettings,
 	resolveSpeculationMethod,
 } from "./compaction-methods";
+import { PRUNE_ENTRY_TYPE, type PruneEntryData } from "./entry-marks";
 import {
 	assistantTurnDelivered,
 	convertToLlm,
@@ -966,18 +967,13 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Durably commit a prune pass, restoring the blanked results when the rewrite
-	 * fails so live context never diverges from the history its derived state
-	 * (advisor prefix, todo phases, provider sessions) was built from.
+	 * Saves a prune pass as one appended line naming the results it blanked (see `entry-marks.ts`), not a rewrite of
+	 * the whole file, then rebuilds the live context. An append that fails is saved with the next write, which then
+	 * replaces the whole file from memory, as for any entry.
 	 */
-	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
 	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
-		try {
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			result.undo();
-			throw error;
-		}
+		const data: PruneEntryData = { marks: [...result.pruned] };
+		this.#host.sessionManager.appendCustomEntry(PRUNE_ENTRY_TYPE, data);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
@@ -1018,14 +1014,13 @@ export class SessionMaintenance {
 	 * contextually useless. Cache-aware (only fires when the suffix after a
 	 * candidate is small or the session has been idle long enough that the
 	 * provider prompt cache is cold), so it is cheap to run every turn; while the
-	 * cache is warm it also waits until what it frees is worth rewriting the
-	 * history. Gated on the `compaction.supersedeReads` and
+	 * cache is warm it also waits until what it frees is worth changing the
+	 * sent history. Gated on the `compaction.supersedeReads` and
 	 * `compaction.dropUseless` settings.
 	 *
-	 * Persists via `rewriteEntries` like every other history rewrite — the
-	 * session file must match the live (pruned) context or file-based forks
-	 * (`/fork`, `/tan`) and resume rebuild a divergent prefix and cold-miss the
-	 * provider prompt cache.
+	 * Persists as an appended prune line ({@link #persistPrune}): a resume and a
+	 * branch read the pruned results as the live context has them, so they rebuild
+	 * the same prefix and keep the provider prompt cache.
 	 */
 	async #pruneStaleToolResults(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
@@ -1045,7 +1040,7 @@ export class SessionMaintenance {
 				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
 				keepBoundaryId,
 				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
-				// The same bar as the overflow pass: a prune rewrites the whole history on disk.
+				// The same bar as the overflow pass: a prune changes the history the provider has cached.
 				minimumSavings: DEFAULT_PRUNE_CONFIG.minimumSavings,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,

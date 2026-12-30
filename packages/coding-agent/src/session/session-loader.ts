@@ -25,7 +25,7 @@ import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { applyRetryMarks } from "./retry-marks";
+import { applyMarks } from "./entry-marks";
 import { FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
@@ -777,7 +777,7 @@ export async function loadSessionMessagesReadOnly(filePath: string): Promise<Age
 	const blobs = new BlobStore(getBlobsDir());
 	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
 	const byId = new Map(sessionEntries.map(entry => [entry.id, entry]));
-	for (const entry of sessionEntries) applyRetryMarks(entry, id => byId.get(id));
+	for (const entry of sessionEntries) applyMarks(entry, id => byId.get(id));
 	const { messages } = buildSessionContext(sessionEntries, undefined, byId, {
 		transcript: true,
 		collapseCompactedHistory: true,

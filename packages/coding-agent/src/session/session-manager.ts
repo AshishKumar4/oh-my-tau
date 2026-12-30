@@ -136,7 +136,7 @@ import {
 	visitEntriesFromFile,
 } from "./session-loader";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
-import { applyRetryMarks, RETRY_RECOVERY_ENTRY_TYPE, type RetryRecoveryEntryData, retryMarksOf } from "./retry-marks";
+import { applyMarks, marksToCarry } from "./entry-marks";
 import {
 	computeDefaultSessionDir,
 	computeDefaultSessionDirAsync,
@@ -2606,8 +2606,13 @@ export class SessionManager {
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
 		this.#index.rebuild(entries);
-		for (const entry of entries) applyRetryMarks(entry, id => this.#index.get(id));
+		this.#applyJournalMarks(entries);
 		this.#memoryOnlyChanges.clear();
+	}
+
+	/** Put the marks of `entries` (see `entry-marks.ts`) on the indexed entries they name. */
+	#applyJournalMarks(entries: readonly SessionEntry[]): void {
+		for (const entry of entries) applyMarks(entry, id => this.#index.get(id));
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -2638,8 +2643,8 @@ export class SessionManager {
 		}
 		this.#entries.push(entry);
 		this.#index.insert(entry);
-		// The marked replies changed in memory only: watchers of this session take them from there.
-		for (const reply of applyRetryMarks(entry, id => this.#index.get(id))) this.noteMemoryOnlyChange(reply);
+		// The marked entries changed in memory only: watchers of this session take them from there.
+		for (const marked of applyMarks(entry, id => this.#index.get(id))) this.noteMemoryOnlyChange(marked);
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -4974,15 +4979,11 @@ export class SessionManager {
 			carried.push(labelEntry);
 			parentId = labelEntry.id;
 		}
-		// Retry marks of kept replies whose entry stays behind (a fork at the retried reply) go along as one entry.
-		const marks = this.#entries.flatMap(entry =>
-			keptIds.has(entry.id) ? [] : retryMarksOf(entry).filter(mark => keptIds.has(mark.entryId)),
-		);
-		if (marks.length > 0) {
-			const data: RetryRecoveryEntryData = { marks };
+		// Marks of kept entries whose mark entry stays behind (a branch between an entry and its mark) go along.
+		for (const { customType, data } of marksToCarry(this.#entries, keptIds)) {
 			const marksEntry: CustomEntry = {
 				type: "custom",
-				customType: RETRY_RECOVERY_ENTRY_TYPE,
+				customType,
 				data,
 				id: generateId(new Set([...keptIds, ...carried.map(entry => entry.id)])),
 				parentId,
@@ -5159,6 +5160,7 @@ export class SessionManager {
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
 		manager.#index.rebuild(history);
+		manager.#applyJournalMarks(history);
 		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
 		if (options?.repairInterruptedTail) {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());

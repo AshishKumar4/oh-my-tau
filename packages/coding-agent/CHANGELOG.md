@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A prune of old tool outputs no longer rewrites the whole session file: it appends one line naming the results it blanked, which the session applies when it is opened, so the history a resumed session sends is byte for byte the one before (1.7 GB session: 5 ms instead of 5.6 s and 8 GB). An older omp ignores that line and shows those outputs unpruned
 - A turn that failed and was retried no longer rewrites the whole session file to mark the failed reply: the mark is appended as an entry of its own, put back on the reply when the session is opened, and carried into a branch made from it (1.7 GB session: 5 ms instead of 5.4 s and 8 GB)
 - In a Chrome relay tab, `tab.waitForDownload()` no longer misses a download that finished while Chrome had detached omp, for example a PDF Chrome showed in its viewer and omp saved as the tab's download ([#23760](https://github.com/can1357/oh-my-pi/pull/23760) by [@H4vC](https://github.com/H4vC)).
 - A Node or Bun program omp runs no longer occasionally leaves a file it writes out of the session's change tracking.

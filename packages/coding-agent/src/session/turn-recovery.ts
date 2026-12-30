@@ -89,7 +89,7 @@ import {
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
-import { RETRY_RECOVERY_ENTRY_TYPE, type RetryRecoveryEntryData } from "./retry-marks";
+import { RETRY_RECOVERY_ENTRY_TYPE, type RetryRecoveryEntryData } from "./entry-marks";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";

@@ -3,13 +3,18 @@
  * fork/resume rebuilt a divergent prefix and cold-missed the prompt cache. A from-disk rebuild must match live state.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { PRUNE_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/entry-marks";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -62,7 +67,7 @@ function setup(text = BIG_TEXT) {
 		say("Nothing relevant found; moving on."),
 	].forEach(message => sessionManager.appendMessage(message));
 	const advisorModel = createMockModel({ provider: "anthropic", handler: { content: [ADVISOR_REPLY] } });
-	const { session } = createTestSession({
+	const { session, mock } = createTestSession({
 		sessionManager,
 		messages: [],
 		mock: { provider: "anthropic", handler: { content: ["Primary step done."] } },
@@ -74,7 +79,16 @@ function setup(text = BIG_TEXT) {
 		},
 	});
 	session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-	return { session, sessionManager, advisorModel };
+	return { session, sessionManager, advisorModel, mock };
+}
+
+/** The history the session's next request sends, as Anthropic's wire carries it, without the new prompt. */
+async function historySentNext(session: AgentSession, mock: MockModel): Promise<string> {
+	await session.agent.prompt("next");
+	await session.waitForIdle();
+	const wire = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5")!;
+	const sent = convertAnthropicMessages(mock.calls.at(-1)!.context.messages, wire, false);
+	return JSON.stringify(sent.slice(0, -1));
 }
 
 /** Commits a turn outside the agent loop (no advisor review); its agent end runs the prune pass. */
@@ -111,6 +125,32 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
 	});
 
+	it("sends the same history after a reopen as after the prune, which only appended to the file", async () => {
+		const { session, sessionManager, mock } = setup();
+		const file = sessionManager.getSessionFile()!;
+		await sessionManager.flush();
+		const before = fs.readFileSync(file);
+		const inode = fs.statSync(file).ino;
+		await commitTurn(session);
+		await sessionManager.flush();
+		expect(fs.statSync(file).ino).toBe(inode);
+		expect(fs.readFileSync(file).subarray(0, before.length).equals(before)).toBe(true);
+
+		// A resume of the file as the prune left it.
+		const copy = `${file}.resumed.jsonl`;
+		fs.copyFileSync(file, copy);
+		const live = await historySentNext(session, mock);
+		const { session: resumed, mock: resumedMock } = createTestSession({
+			sessionManager: await SessionManager.open(copy, harnessDir().path()),
+			messages: [],
+			mock: { provider: "anthropic", handler: { content: ["Primary step done."] } },
+			settings: { "compaction.dropUseless": true, "compaction.supersedeReads": true },
+		});
+		resumed.agent.replaceMessages(resumed.buildDisplaySessionContext().messages);
+		expect(live).toContain(USELESS_NOTICE);
+		expect(await historySentNext(resumed, resumedMock)).toBe(live);
+	});
+
 	it("leaves a small useless result in place, history unwritten, while the cache is warm", async () => {
 		// A wait poll's size: freeing it would not repay writing the cache suffix and the history again.
 		const small = "match line\n".repeat(150);
@@ -121,26 +161,45 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(rewrites).not.toHaveBeenCalled();
 	});
 
-	it("settles the run and restores the result when persisting the prune fails", async () => {
+	it("settles the run when the prune's line fails to reach the disk, and saves the prune with the next write", async () => {
+		// The disk is full when the prune's line is written.
+		const openWriter = FileSessionStorage.prototype.openWriter;
+		const full = vi.spyOn(FileSessionStorage.prototype, "openWriter").mockImplementation(function (
+			this: FileSessionStorage,
+			path,
+			options,
+		) {
+			const writer = openWriter.call(this, path, options);
+			const appendSync = writer.appendSync?.bind(writer);
+			writer.appendSync = text => {
+				if (text.includes(`"customType":"${PRUNE_ENTRY_TYPE}"`)) {
+					throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+				}
+				appendSync?.(text);
+			};
+			return writer;
+		});
 		const { session, sessionManager } = setup();
-		const rewrite = vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("rewrite failed"));
+		const failures: Error[] = [];
+		sessionManager.onPersistenceError(error => failures.push(error));
 		const settles: string[] = [];
-		const notices: string[] = [];
 		session.subscribeRunState(state => settles.push(state));
 		session.subscribe(event => {
 			if (event.type === "agent_end" || event.type === "agent_pause") settles.push(event.type);
-			if (event.type === "notice") notices.push(event.message);
 		});
 		await commitTurn(session);
 
 		// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
-		expect(rewrite).toHaveBeenCalledTimes(1);
 		expect(settles).toEqual(["running", "idle", "agent_end"]);
-		expect(notices.some(message => message.includes("rewrite failed"))).toBe(true);
-		// The blanked result was restored: live context matches durable history.
-		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
-		const entry = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
-		expect(entry).toMatchObject({ message: { content: [{ type: "text", text: BIG_TEXT }], prunedAt: undefined } });
+		expect(failures.map(error => error.message)).toEqual([expect.stringContaining("ENOSPC")]);
+		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
+		full.mockRestore();
+
+		// The next entry saves the whole session from memory, the prune with it.
+		sessionManager.appendMessage(user("after the disk had room again"));
+		await sessionManager.flush();
+		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
+		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
 	});
 
 	/** Advisor enabled; `reviewedTurn` runs a real primary turn (advisor delta + prune pass). */

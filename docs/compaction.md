@@ -284,7 +284,7 @@ Pruned tool results are replaced with:
 
 - `[Output truncated - N tokens]`
 
-If pruning changes entries, session storage is rewritten and agent message state is refreshed before compaction decisions.
+If pruning changes entries, the session appends one `prune` entry naming the blanked results (each entry's id, its notice and `prunedAt`) instead of rewriting the session file, and agent message state is refreshed before compaction decisions. Opening the session blanks those results again, a branch made from them carries the entry along, and an older omp ignores it and shows the outputs unpruned.
 
 ### Useless-result elision
 

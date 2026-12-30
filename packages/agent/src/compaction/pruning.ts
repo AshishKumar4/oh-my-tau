@@ -81,37 +81,27 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	pruneUseless: true,
 };
 
+/** One tool result a prune blanked: which entry, to what notice, when. */
+export interface PrunedResult {
+	entryId: string;
+	notice: string;
+	prunedAt: number;
+}
+
 export interface PruneResult {
 	prunedCount: number;
 	tokensSaved: number;
-	/**
-	 * Restore every result this pass blanked. Pruning mutates entries in place,
-	 * so a caller whose persistence of the pruned history fails calls this to keep
-	 * memory matching what is durable.
-	 */
-	undo(): void;
+	/** Every result this pass blanked in place, for the session to record. */
+	pruned: readonly PrunedResult[];
 }
 
-const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
+const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, pruned: [] };
 
-/** Blank `message` to `notice`, returning the step that restores it. */
-function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
-	const { content, prunedAt: previousPrunedAt } = message;
+/** Blank `message` to `notice` as a prune does: the same whether the prune runs now or is read back from a record. */
+export function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): void {
 	message.content = [{ type: "text", text: notice }];
 	message.prunedAt = prunedAt;
 	invalidateMessageCache(message as AgentMessage);
-	return () => {
-		message.content = content;
-		message.prunedAt = previousPrunedAt;
-		invalidateMessageCache(message as AgentMessage);
-	};
-}
-
-/** Combine per-message restore steps into one {@link PruneResult.undo}. */
-function undoAll(steps: Array<() => void>): () => void {
-	return () => {
-		for (const step of steps) step();
-	};
 }
 
 /** Exact placeholder written over a superseded tool result. */
@@ -538,8 +528,11 @@ export function pruneSupersededToolResults(
 	if (!idle && tokensSaved < (config.minimumSavings ?? 0)) return NOTHING_PRUNED;
 
 	const prunedAt = Date.now();
-	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));
-	return { prunedCount: toPrune.length, tokensSaved, undo: undoAll(steps) };
+	const pruned = toPrune.map(({ entry, message, notice }) => {
+		blankToolResult(message, notice, prunedAt);
+		return { entryId: entry.id, notice, prunedAt };
+	});
+	return { prunedCount: toPrune.length, tokensSaved, pruned };
 }
 
 export function pruneToolOutputs(
@@ -661,16 +654,17 @@ export function pruneToolOutputs(
 	}
 
 	const prunedAt = Date.now();
-	const steps = candidates.map(candidate => {
+	const pruned = candidates.map(candidate => {
 		const notice = candidate.superseded
 			? SUPERSEDED_NOTICE
 			: candidate.useless
 				? USELESS_NOTICE
 				: createPrunedNotice(candidate.tokens);
-		return blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		return { entryId: candidate.entry.id, notice, prunedAt };
 	});
 
-	return { prunedCount: candidates.length, tokensSaved, undo: undoAll(steps) };
+	return { prunedCount: candidates.length, tokensSaved, pruned };
 }
 
 /**

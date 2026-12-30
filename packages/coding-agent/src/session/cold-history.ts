@@ -28,6 +28,12 @@ const COLD_MESSAGE_ROLES: Record<string, true> = { assistant: true, toolResult: 
 const MESSAGE_FIELDS = ["content", "details", "providerPayload"];
 /** Subagent results carry their usage in `details`, which every index rebuild reads. */
 const TASK_RESULT_FIELDS = ["content", "providerPayload"];
+/**
+ * A pruned result keeps its notice in memory: its line may still hold the output that a prune entry blanked (see
+ * `entry-marks.ts`), so reading the line back would bring the output back.
+ */
+const PRUNED_RESULT_FIELDS = ["details", "providerPayload"];
+const PRUNED_TASK_RESULT_FIELDS = ["providerPayload"];
 const CUSTOM_MESSAGE_FIELDS = ["content", "details"];
 const CUSTOM_FIELDS = ["data"];
 
@@ -41,9 +47,11 @@ function coldFieldsOf(entry: SessionEntry): ColdFields | undefined {
 		case "message": {
 			const message = entry.message;
 			if (!COLD_MESSAGE_ROLES[message.role]) return undefined;
-			const keys =
-				message.role === "toolResult" && message.toolName === "task" ? TASK_RESULT_FIELDS : MESSAGE_FIELDS;
-			return { holder: message, keys };
+			if (message.role !== "toolResult") return { holder: message, keys: MESSAGE_FIELDS };
+			const task = message.toolName === "task";
+			if (message.prunedAt === undefined)
+				return { holder: message, keys: task ? TASK_RESULT_FIELDS : MESSAGE_FIELDS };
+			return { holder: message, keys: task ? PRUNED_TASK_RESULT_FIELDS : PRUNED_RESULT_FIELDS };
 		}
 		case "custom_message":
 			return { holder: entry, keys: CUSTOM_MESSAGE_FIELDS };
