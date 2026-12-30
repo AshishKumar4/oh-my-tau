@@ -144,7 +144,7 @@ pass "a version that does not start: refused, nothing changed, nothing left"
 
 # No network: the manifest cannot be fetched.
 installer_from "file://$work/nowhere" >"$work/log" 2>&1 && fail "no manifest"
-grep -q "Could not fetch the release manifest" "$work/log" && [ "$(current)" = 0.0.2 ] || fail "no network"
+grep -q "Could not fetch file://$work/nowhere/manifest.txt. Check the network" "$work/log" && [ "$(current)" = 0.0.2 ] || fail "no network"
 pass "no network: says so, nothing changed"
 
 # Programs it did not install keep their names.
