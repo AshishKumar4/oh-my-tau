@@ -134,7 +134,9 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 	if (files.some(name => /^(manifest\.txt|appcast\.xml)/.test(name))) fail(`${tag} has a manifest already`);
 	for (const name of files) {
 		if (sums.get(name) !== sha256(path.join(work, name))) fail(`${name} does not match SHA256SUMS`);
-		await $`gh attestation verify ${path.join(work, name)} --repo ${REPO} --source-ref refs/tags/${tag} --deny-self-hosted-runners`.quiet();
+		// The signing certificate names the workflow and the ref it ran at: this repository's release workflow, at the tag.
+		const identity = `https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${tag}`;
+		await $`gh attestation verify ${path.join(work, name)} --repo ${REPO} --cert-identity ${identity} --deny-self-hosted-runners`.quiet();
 		process.stdout.write(`  ${name}: built by ${REPO} at ${tag} on GitHub's runners, checksum matches\n`);
 	}
 
