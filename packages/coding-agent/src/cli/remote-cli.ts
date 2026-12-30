@@ -90,17 +90,18 @@ async function pair(): Promise<void> {
 	let prompt: readline.Interface | undefined;
 	const onFrame = async (frame: Record<string, unknown>): Promise<void> => {
 		if (isRecord(frame.offer)) {
-			process.stdout.write(`${qr(host, frame.offer as unknown as PairOffer)}\n\nScan this with the OMP app. `);
-			process.stdout.write("It works once, for 2 minutes.\n");
+			const link = pairLink(host, frame.offer as unknown as PairOffer);
+			process.stdout.write(`${qr(link)}\n\nScan this with Omoi on your iPhone, or paste this link in Omoi on your Mac:\n\n`);
+			process.stdout.write(`${link}\n\nIt works once, for 2 minutes.\n`);
 		} else if (isRecord(frame.phone)) {
 			const code = String(frame.phone.code);
 			process.stdout.write(`\n${frame.phone.name} wants to pair.\n\n   ${chalk.bold(code.slice(0, 3))} `);
 			process.stdout.write(`${chalk.bold(code.slice(3))}\n\n`);
 			prompt = readline.createInterface({ input: process.stdin, output: process.stdout });
-			const answer = await prompt.question("Does the phone show the same code? [y/N] ");
+			const answer = await prompt.question("Does the app show the same code? [y/N] ");
 			service.send(JSON.stringify({ confirm: /^y(es)?$/i.test(answer.trim()) }));
 		} else if ("paired" in frame) {
-			process.stdout.write(isRecord(frame.paired) ? `Paired ${frame.paired.name}.\n` : "No phone was paired.\n");
+			process.stdout.write(isRecord(frame.paired) ? `Paired ${frame.paired.name}.\n` : "Nothing was paired.\n");
 			finished.resolve();
 		}
 	};
@@ -116,8 +117,8 @@ async function pair(): Promise<void> {
 	prompt?.close();
 }
 
-function qr(host: string, offer: PairOffer): string {
-	const rows = qrHalfBlocks(encodeQr(pairLink(host, offer)), "dark");
+function qr(link: string): string {
+	const rows = qrHalfBlocks(encodeQr(link), "dark");
 	return rows.map(row => ` \x1b[47m\x1b[30m${row}\x1b[0m`).join("\n");
 }
 
