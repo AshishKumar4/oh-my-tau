@@ -1,6 +1,6 @@
 [package]
 name = "omoi-core"
-description = "What the Linux app knows of a computer: its sessions, conversations and screens, without a window"
+description = "What every omoi app knows of a computer: its sessions, conversations and screens. It draws nothing and touches no file, socket or clock"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,6 @@ publish = false
 omp-rpc = { path = "../../sdk/rust/omp-rpc" }
 serde.workspace = true
 serde_json.workspace = true
-futures-channel = "0.3"
 
-[dev-dependencies]
-futures-executor = "0.3"
+# The workspace's clippy policy is not applied yet: the crate came with the style of the app it was written for.
+[lints]

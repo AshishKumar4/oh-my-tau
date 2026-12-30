@@ -3,6 +3,7 @@
 mod chat;
 mod computer;
 mod conversation;
+mod copy;
 mod deck;
 mod early;
 mod link;

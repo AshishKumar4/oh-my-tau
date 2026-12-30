@@ -70,14 +70,13 @@ mod tests {
 
 	use super::*;
 	use crate::conversation::Conversation;
-	use crate::copy::LocalCopy;
+	use crate::copy::Found;
 
 	/// A follow is answered, and an entry the computer sent after that answer comes in the same read. The entry
 	/// stays: the answer was applied first, as it came first.
 	#[test]
 	fn an_answer_lands_before_what_came_after_it() {
-		let folder = std::env::temp_dir().join(format!("omoi-test-{}", crate::copy::new_id()));
-		let conversation = Rc::new(RefCell::new(Conversation::new(7, Some("s".into()), LocalCopy::new(folder.clone()))));
+		let conversation = Rc::new(RefCell::new(Conversation::new(7, Some("s".into()), Found::Nothing)));
 		let mut calls = Calls::default();
 		let id = calls.next_id();
 		let target = conversation.clone();
@@ -98,6 +97,5 @@ mod tests {
 		conversation.borrow_mut().receive(RpcNotification::from_value(newer).expect("an entry frame"));
 		let ids: Vec<String> = conversation.borrow().entries().iter().map(|entry| entry.id.clone()).collect();
 		assert_eq!(ids, ["a", "b"]);
-		let _ = std::fs::remove_dir_all(folder);
 	}
 }
