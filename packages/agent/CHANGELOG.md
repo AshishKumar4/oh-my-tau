@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Compaction no longer cuts at or counts messages the model never sees, and a `$` Python run can start a kept turn as a `!` run does
 - Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing
 
 ## [19.4.4] - 2026-12-04
