@@ -674,6 +674,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			expect(said.at(-1)).toBe("1. Api no longer runs: /supervise alone lists them anew.");
 			await supervise("3");
 			expect(said.at(-1)).toContain("The list shows no 3");
+			// Another conversation of this session saw no list: the number of the one before is none of its.
+			await supervise("");
+			await session.newSession();
+			await supervise("1");
+			expect(said.at(-1)).toContain("The list shows no 1");
 		} finally {
 			unbind();
 			await session.dispose();

@@ -290,6 +290,10 @@ describe("conversation layer of a session file", () => {
 		manager.appendMessage(assistant([{ type: "text", text: "Both are in." }], "stop", T0 + 4));
 		manager.appendMessage(user("Tests?", T0 + 5, { sentBy: "sup", submission: "s-3" }));
 		manager.appendMessage(assistant([{ type: "text", text: "They pass." }], "stop", T0 + 6));
+		// The user's words between the supervisor's message and the answer do not part them.
+		manager.appendMessage(user("Lint?", T0 + 7, { sentBy: "sup", submission: "s-4" }));
+		manager.appendMessage(user("Also format it.", T0 + 8));
+		manager.appendMessage(assistant([{ type: "text", text: "Linted and formatted." }], "stop", T0 + 9));
 		await manager.ensureOnDisk();
 		const records = await readConversation(manager.getSessionFile()!);
 		expect(records.map(record => [record.kind, record.text, record.submissions])).toEqual([
@@ -297,6 +301,8 @@ describe("conversation layer of a session file", () => {
 			["answer", "On it.", undefined],
 			["answer", "Both are in.", ["s-1", "s-2"]],
 			["answer", "They pass.", ["s-3"]],
+			["user", "Also format it.", undefined],
+			["answer", "Linted and formatted.", ["s-4"]],
 		]);
 	});
 

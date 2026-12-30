@@ -231,15 +231,18 @@ export class ConversationSorter {
 	#upcoming: Upcoming = "open";
 	/** The oldest answer made since the newest user's words read: the first answer after the words before it. */
 	#unclaimed: ConversationRecord | undefined;
+	/** The oldest answer made so far, whatever words came after it: the first answer after the message being sorted. */
+	#next: ConversationRecord | undefined;
 
 	/** Takes the next older message of the branch; the record it makes, if any. */
 	add(entry: string, message: AgentMessage): ConversationRecord | undefined {
 		if (message.role === "assistant") return this.#reply(entry, message);
 		// A supervisor's message is none of the user's words: the first answer after it is the one to it.
 		if (message.role === "user" && message.sentBy !== undefined) {
-			// Read newest first: an older one goes before those already there.
-			if (this.#unclaimed && message.submission !== undefined) {
-				this.#unclaimed.submissions = [message.submission, ...(this.#unclaimed.submissions ?? [])];
+			// Read newest first: an older one goes before those already there. The user's words between them do not
+			// part it from its answer.
+			if (this.#next && message.submission !== undefined) {
+				this.#next.submissions = [message.submission, ...(this.#next.submissions ?? [])];
 			}
 			return undefined;
 		}
@@ -290,6 +293,7 @@ export class ConversationSorter {
 	#answer(record: Omit<ConversationRecord, "kind">): ConversationRecord {
 		const answer: ConversationRecord = { kind: "answer", ...record };
 		this.#unclaimed = answer;
+		this.#next = answer;
 		return answer;
 	}
 }

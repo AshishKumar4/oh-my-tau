@@ -10,8 +10,11 @@ import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../slash-comman
 import { supervisorOf } from ".";
 import { sessionName } from "./names";
 
-/** What each supervisor's last list showed: its numbers are those sessions, by their conversation, as they were named. */
-const listed = new WeakMap<object, { sessionId: string; name: string }[]>();
+/**
+ * What each supervisor's last list showed, in which of its conversations: its numbers are those sessions, by their
+ * conversation, as they were named; for that conversation only.
+ */
+const listed = new WeakMap<object, { conversation: string; sessions: { sessionId: string; name: string }[] }>();
 
 export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
 	const { ctx } = runtime;
@@ -30,10 +33,10 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	};
 	const args = command.args.trim();
 	if (!args) {
-		listed.set(
-			supervisor,
-			candidates.map(peer => ({ sessionId: peer.sessionId!, name: titleOf(peer) })),
-		);
+		listed.set(supervisor, {
+			conversation: self,
+			sessions: candidates.map(peer => ({ sessionId: peer.sessionId!, name: titleOf(peer) })),
+		});
 		if (candidates.length === 0) return ctx.showStatus("No other session runs now.");
 		const rows = candidates.map((peer, index) => {
 			const by = holder(peer);
@@ -61,7 +64,8 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 		const number = Number(wanted);
 		if (Number.isInteger(number) && number >= 1) {
 			// A number is one of the list the owner saw, and the session it showed, or nothing.
-			const shown = listed.get(supervisor)?.[number - 1];
+			const list = listed.get(supervisor);
+			const shown = list?.conversation === self ? list.sessions[number - 1] : undefined;
 			if (!shown) return ctx.showWarning(`The list shows no ${number}: /supervise alone lists the sessions.`);
 			const peer = candidates.find(each => each.sessionId === shown.sessionId);
 			if (!peer)
@@ -84,6 +88,10 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	if (taken.length > 0) {
 		const which = taken.map(peer => `${titleOf(peer)} (supervised by ${holder(peer)})`).join(", ");
 		if (!(await ctx.showHookConfirm("Take over?", `${which}: another supervisor holds it. Take it over?`))) return;
+		// Confirmed for the conversation that asked: another one since takes nothing of it.
+		if (supervisor.sessionId !== self) {
+			return ctx.showWarning("This session went on in another conversation meanwhile: nothing was assigned.");
+		}
 	}
 	try {
 		// Each with the holder the owner saw here, and confirmed taking it over from.
