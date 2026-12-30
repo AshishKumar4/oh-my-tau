@@ -8,7 +8,7 @@ import Testing
 	let core = Core(pid: 1, sessionId: "a", found: .nothing)
 	let snapshot = #"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a"},"reply":[{"type":"live","phase":"start"},{"type":"live","text":"Hel"}]}}"#
 	_ = try core.read(frame: Data(snapshot.utf8))
-	let view = core.view()
+	let view = core.atOpen()
 	#expect(view.entries.map(\.id) == ["e1"])
 	#expect(view.reply?.blocks.map(\.text) == ["Hel"])
 	let word = try core.read(frame: Data(#"{"type":"live","text":"lo"}"#.utf8))
@@ -73,6 +73,6 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	#expect(conversation.turns.map(\.bounds) == once.map(\.bounds) && conversation.turns.map(\.revision) != once.map(\.revision))
 
 	conversation.send("look")
-	try await until("it is taken") { conversation.outbox.first?.taken == true }
+	try await until("it is taken") { conversation.outbox.first?.isTaken == true }
 	#expect(memory.files["a"] != nil && memory.commands.contains { $0.contains(#""message":"look""#) })
 }

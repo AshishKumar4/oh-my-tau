@@ -106,7 +106,7 @@ func fingerprint(_ words: [String]) -> String {
 	let coreOpen = try times(rounds) {
 		// As the layer opens it: the copy whole, once; then the first snapshot, as what it changed.
 		let shared = OmoiCore.Core(pid: 1, sessionId: session, found: .bytes(try Data(contentsOf: copyFile)))
-		var entries = shared.view().entries
+		var entries = shared.atOpen().entries
 		for change in try shared.read(frame: open).changes {
 			if case .put(let put) = change { entries += put.filter { entry in !entries.contains { $0.id == entry.id } } }
 			if case .entries(let all) = change { entries = all }
@@ -126,14 +126,14 @@ func fingerprint(_ words: [String]) -> String {
 	}
 	let coreLong = try times(5) {
 		let next = OmoiCore.Core(pid: 1, sessionId: session, found: .nothing)
-		_ = next.view()
+		_ = next.atOpen()
 		_ = try next.read(frame: long)
 		lastShared = next
 	}
 	guard let today = lastToday, let shared = lastShared else { fatalError("no round ran") }
 	rows.append(Row(what: "open: all \(today.entries.count) entries at once, \(long.count / 1024) KB", swift: swiftLong, core: coreLong))
 
-	shown.append(Shown(what: "entries, all at once", today: today.entries.map(\.id), shared: shared.view().entries.map(\.id)))
+	shown.append(Shown(what: "entries, all at once", today: today.entries.map(\.id), shared: shared.atOpen().entries.map(\.id)))
 
 	// A reply, frame by frame, while all of it is open; what each shows just before its end.
 	var swiftReply: [Duration] = []
@@ -144,7 +144,7 @@ func fingerprint(_ words: [String]) -> String {
 		coreReply.append(try clock.measure { _ = try shared.read(frame: frame) })
 		if index == reply.count - 2 {
 			written.today = today.reply?.blocks.map(\.text) ?? []
-			written.shared = shared.view().reply?.blocks.map(\.text) ?? []
+			written.shared = shared.atOpen().reply?.blocks.map(\.text) ?? []
 		}
 	}
 	shown.append(written)
@@ -152,7 +152,7 @@ func fingerprint(_ words: [String]) -> String {
 
 	// An entry written, the first time and again: today all turns are built anew; with the shared core, only those it
 	// tells changed, in the turns the app keeps.
-	var bounds = shared.view().turns
+	var bounds = shared.atOpen().turns
 	var kept = built(bounds[...], entries: today.entries)
 	let swiftEntry = try times(rounds) { today.receive(try decoded(entry)) }
 	let coreEntry = try times(rounds) {
@@ -176,7 +176,7 @@ func fingerprint(_ words: [String]) -> String {
 	// A status in which one agent changed.
 	rows.append(Row(what: "a status, one of all agents changed, \(status.count / 1024) KB", swift: try times(rounds) { today.receive(try decoded(status)) }, core: try times(rounds) { _ = try shared.read(frame: status) }))
 
-	shown.append(Shown(what: "entries, at the end", today: today.entries.map(\.id), shared: shared.view().entries.map(\.id)))
+	shown.append(Shown(what: "entries, at the end", today: today.entries.map(\.id), shared: shared.atOpen().entries.map(\.id)))
 
 	// What the app still does in Swift with the shared core until slice 3 moves it: the turns, built again from all entries
 	// when they change.
@@ -188,7 +188,7 @@ func fingerprint(_ words: [String]) -> String {
 	let field = try bytes("field.json")
 	rows.append(Row(what: "a status, one field changed", swift: try times(rounds) { today.receive(try decoded(field)) }, core: try times(rounds) { _ = try shared.read(frame: field) }))
 	let early = OmoiCore.Core(pid: 1, sessionId: session, found: .nothing)
-	_ = early.view()
+	_ = early.atOpen()
 	_ = try early.read(frame: try bytes("long-early.json"))
 	let statusEarly = try bytes("status-early.json")
 	rows.append(Row(what: "one agent changed: today all named, \(status.count / 1024) KB; shared, early, that one", swift: try times(rounds) { today.receive(try decoded(status)) }, core: try times(rounds) { _ = try early.read(frame: statusEarly) }))

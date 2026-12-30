@@ -196,6 +196,12 @@ struct Pc {
 	written: HashSet<String>,
 	prompts: Vec<PromptCommand>,
 	lost: Lost,
+	/// What the agent began to read: still taken, out of the line, and changed or taken back no more.
+	reading: HashSet<String>,
+	/// Entries as they are whole, by their ids.
+	whole: HashMap<String, Value>,
+	/// Asked for a whole entry, it does not answer.
+	withholds_whole: bool,
 }
 
 impl Pc {
@@ -208,7 +214,14 @@ impl Pc {
 		if self.numbers {
 			let taken: Vec<Value> = self.line.iter().filter_map(|(number, text)| Some(json!({"submission": number.as_ref()?, "text": text}))).collect();
 			status["taken"] = Value::from(taken.clone());
-			status["waiting"] = Value::from(self.line.iter().map(|(number, text)| json!({"text": text, "kind": "steering", "submission": number})).collect::<Vec<_>>());
+			let waiting: Vec<Value> = self
+				.line
+				.iter()
+				.filter(|(number, _)| number.as_ref().is_none_or(|number| !self.reading.contains(number)))
+				.map(|(number, text)| json!({"text": text, "kind": "steering", "submission": number}))
+				.collect();
+			// Absent when nothing waits.
+			status["waiting"] = if waiting.is_empty() { Value::Null } else { Value::from(waiting) };
 		}
 		status
 	}
@@ -234,13 +247,13 @@ impl Pc {
 				(frames, (self.lost == Lost::Nothing).then_some(Ok(answer)))
 			}
 			Command::Edit(edit) => match self.line.iter_mut().find(|(number, _)| number.as_ref() == Some(&edit.submission)) {
-				Some((_, text)) if self.edits => {
+				Some((_, text)) if self.edits && !self.reading.contains(&edit.submission) => {
 					*text = edit.message.clone();
 					(vec![status(self.status())], Some(Ok(json!({"edited": true}))))
 				}
 				_ => (vec![], Some(Ok(json!({"edited": false})))),
 			},
-			Command::Remove(remove) => match self.line.iter().position(|(number, _)| number.as_ref() == Some(&remove.submission)) {
+			Command::Remove(remove) => match self.line.iter().position(|(number, _)| number.as_ref() == Some(&remove.submission) && !self.reading.contains(&remove.submission)) {
 				// Out of the line: the status that drops it comes before the answer.
 				Some(at) => {
 					self.line.remove(at);
@@ -249,13 +262,28 @@ impl Pc {
 				None => (vec![], Some(Ok(json!({"removed": false})))),
 			},
 			Command::History(_) => (vec![], Some(Ok(json!({"entries": [], "leafId": null, "hasMore": false})))),
+			Command::Entry(asked) => match self.whole.get(&asked.entry_id).filter(|_| !self.withholds_whole) {
+				Some(whole) => (vec![], Some(Ok(json!({"entry": whole})))),
+				None => (vec![], None),
+			},
 		}
 	}
 
 	/// The session writes down what it took with these words: its entry first, then the status without it.
 	fn writes(&mut self, at: usize, words: &str, id: &str) -> Vec<Value> {
+		self.writes_cut(at, words, id, None)
+	}
+
+	/// The same, for a long message that comes cut after `cut` UTF-16 units, with how much was left out, as the computer
+	/// sends it; its whole entry is there to be asked for.
+	fn writes_cut(&mut self, at: usize, words: &str, id: &str, cut: Option<usize>) -> Vec<Value> {
 		let (number, _) = self.line.remove(at);
-		let written = user(id, words, number.as_deref());
+		let mut written = user(id, words, number.as_deref());
+		self.whole.insert(id.to_owned(), written.clone());
+		if let Some(cut) = cut {
+			let units: Vec<u16> = words.encode_utf16().collect();
+			written["message"]["content"][0] = json!({"type": "text", "text": String::from_utf16_lossy(&units[..cut]), "elided": units.len() - cut});
+		}
 		if let Some(number) = number {
 			self.written.insert(number);
 		}
@@ -276,6 +304,11 @@ fn texts(conversation: &Conversation) -> Vec<&str> {
 
 fn ack() -> Result<Value, Failure> {
 	Ok(json!({}))
+}
+
+/// How the app's requests ended, as told since this was asked last.
+fn answers(conversation: &mut Conversation) -> Vec<(String, Outcome)> {
+	conversation.changes().into_iter().filter_map(|change| if let Change::Answered { request, outcome } = change { Some((request, outcome)) } else { None }).collect()
 }
 
 // MARK: What crosses to the views
@@ -371,7 +404,7 @@ fn what_changed_keeps_a_copy_that_is_the_conversation() {
 		kept.take(&mut conversation);
 		kept.is(&conversation);
 	}
-	conversation.load_older();
+	conversation.load_older(None);
 	app.run(&mut conversation);
 	app.answer(&mut conversation, Ok(json!({"entries": [message("e0", "user", "before")], "leafId": null, "hasMore": false})));
 	app.receive(&mut conversation, live(json!({"phase": "start", "text": "late"})));
@@ -821,15 +854,21 @@ fn while_the_computer_asks_what_comes_is_kept_unseen() {
 	assert!(conversation.is_asking() && conversation.status().title.as_deref() == Some("Busy"));
 	assert!(conversation.entries().iter().map(|entry| entry.id.as_str()).eq(["e1"]) && conversation.session_id() == Some("a"));
 	assert!(conversation.outbox()[0].taken && app.disk.get("a") == copy_of_a.as_ref() && !app.disk.contains_key("b"));
+	// Meanwhile the file tells more, and a status from it names the fork and a line without our message: kept unseen, and
+	// nothing concluded; the title and state show.
+	app.receive(&mut conversation, entry(said("e2b")));
+	app.receive(&mut conversation, status(json!({"sessionId": "b", "title": "From the file", "asking": true, "taken": []})));
+	assert!(conversation.entries().iter().map(|entry| entry.id.as_str()).eq(["e1"]) && conversation.session_id() == Some("a"));
+	assert!(conversation.status().title.as_deref() == Some("From the file") && conversation.outbox()[0].taken && !conversation.outbox()[0].taken_back);
 	// What is written meanwhile waits; no older page is read.
 	app.send(&mut conversation, "written while it asks");
-	conversation.load_older();
+	conversation.load_older(None);
 	app.run(&mut conversation);
 	assert!(app.calls.is_empty());
 
 	// The session's own snapshot, an increment on that page: the fork keeps the line, number and all.
 	app.receive(&mut conversation, snapshot(vec![said("e3")], false, false, json!({"sessionId": "b", "taken": [{"submission": number, "text": "waits in line"}]})));
-	assert_eq!(conversation.entries().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e1", "e2", "e3"]);
+	assert_eq!(conversation.entries().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e1", "e2", "e2b", "e3"]);
 	assert!(conversation.session_id() == Some("b") && conversation.outbox()[0].taken);
 	assert!(app.kept("b").is_some_and(|kept| kept.entries.iter().any(|entry| entry.id == "e3")));
 	// What waited to be sent stays with the conversation it was written for.
@@ -892,7 +931,12 @@ fn editing_is_offered_where_the_session_says_so() {
 	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true}));
 	assert!(conversation.can_edit(&ours) && !conversation.can_edit("another"));
 	assert!(conversation.line().iter().any(|item| item.message.as_deref() == Some(ours.as_str()) && item.editable));
-	assert!(conversation.shown_outbox().is_empty());
+	assert!(conversation.ours().iter().all(|message| message.message.id == ours && message.editable));
+	// Only while it stands in the computer's line: one the agent has is out of it, though not written down yet.
+	app.receive(&mut conversation, status(json!({"waiting": null})));
+	assert!(!conversation.can_edit(&ours) && !conversation.ours()[0].editable);
+	app.receive(&mut conversation, status(pc.status()));
+	assert!(conversation.can_edit(&ours));
 	conversation.follow();
 	app.run(&mut conversation);
 	assert!(!conversation.can_edit(&ours));
@@ -910,13 +954,14 @@ fn a_change_is_kept_until_its_outcome_is_known() {
 	let mut conversation = app.open(1, Some("a"));
 	app.follow(&mut conversation, &mut pc);
 	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true}));
-	assert_eq!(conversation.edit("not ours", "x".into(), None), Err(EditError::NotEditable));
+	conversation.edit("c0", "not ours", "x".into(), None);
+	assert_eq!(answers(&mut conversation), [("c0".to_owned(), Outcome::Failed(EditError::NotEditable.to_string()))]);
 	let number = app.send(&mut conversation, "old words");
 	app.exchange(&mut conversation, &mut pc);
 
 	// Taken: the new words, where it stands.
 	app.holds_saves = true;
-	conversation.edit(&number, "new words".into(), None).expect("a change of ours");
+	conversation.edit(&id(), &number, "new words".into(), None);
 	app.run(&mut conversation);
 	assert!(app.calls.is_empty() && !conversation.can_edit(&number));
 	assert!(Kept::read(&app.held[0].2).is_some_and(|kept| kept.outbox[0].editing.as_ref().is_some_and(|edit| edit.text == "new words")));
@@ -927,7 +972,7 @@ fn a_change_is_kept_until_its_outcome_is_known() {
 
 	// The agent had it already: the words come back.
 	pc.edits = false;
-	conversation.edit(&number, "too late".into(), None).expect("a change");
+	conversation.edit(&id(), &number, "too late".into(), None);
 	app.run(&mut conversation);
 	app.exchange(&mut conversation, &mut pc);
 	assert_eq!(conversation.edits_not_taken().iter().map(|change| (change.edit.text.as_str(), change.why)).collect::<Vec<_>>(), [("too late", Why::Late)]);
@@ -937,14 +982,14 @@ fn a_change_is_kept_until_its_outcome_is_known() {
 	assert!(conversation.edits_not_taken().is_empty() && app.kept("a").is_some_and(|kept| kept.edits_not_taken.is_empty()));
 
 	// Refused: nothing changed, the change ends, and the words come back.
-	conversation.edit(&number, "refused".into(), None).expect("a change");
+	conversation.edit(&id(), &number, "refused".into(), None);
 	app.run(&mut conversation);
 	app.answer(&mut conversation, Err(Failure::Refused("no".into())));
 	assert!(conversation.outbox()[0].editing.is_none() && conversation.edits_not_taken().len() == 1);
 	conversation.gave_back(&number);
 
 	// No answer, and its entry in the old words: it did not take.
-	conversation.edit(&number, "lost".into(), None).expect("a change");
+	conversation.edit(&id(), &number, "lost".into(), None);
 	app.run(&mut conversation);
 	pc.lost = Lost::Answer;
 	app.breaks(&mut conversation);
@@ -966,10 +1011,11 @@ fn a_message_taken_back_by_its_number_goes_back_to_the_field() {
 	conversation.send(number.clone(), "take me back".into(), vec![picture.clone()], false);
 	app.run(&mut conversation);
 	app.exchange(&mut conversation, &mut pc);
-	assert_eq!(conversation.take_back(&number), Err(EditError::NotEditable));
+	conversation.take_back("t0", &number);
+	assert_eq!(answers(&mut conversation), [("t0".to_owned(), Outcome::Failed(EditError::NotEditable.to_string()))]);
 	app.receive(&mut conversation, json!({"type": "ready", "supportsRemoveWaitingMessage": true}));
 	assert!(conversation.can_take_back(&number) && conversation.line()[0].can_take_back && !conversation.can_take_back("another"));
-	conversation.take_back(&number).expect("ours, in line");
+	conversation.take_back(&id(), &number);
 	app.run(&mut conversation);
 	assert!(!conversation.can_take_back(&number) && !conversation.can_edit(&number));
 	let (call, command) = app.calls.pop_front().expect("the take back");
@@ -991,7 +1037,7 @@ fn a_message_taken_back_by_its_number_goes_back_to_the_field() {
 	let late = app.send(&mut conversation, "too late");
 	app.exchange(&mut conversation, &mut pc);
 	let written = pc.writes(0, "too late", "u1");
-	conversation.take_back(&late).expect("still listed here");
+	conversation.take_back(&id(), &late);
 	app.run(&mut conversation);
 	app.exchange(&mut conversation, &mut pc);
 	assert!(conversation.outbox()[0].problem.is_none() && conversation.edits_not_taken().is_empty());
@@ -1003,7 +1049,7 @@ fn a_message_taken_back_by_its_number_goes_back_to_the_field() {
 	// The answer is lost, and the app ends: opened again, the message shows as taken back, its words with it.
 	let lost = app.send(&mut conversation, "lost on the way");
 	app.exchange(&mut conversation, &mut pc);
-	conversation.take_back(&lost).expect("ours, in line");
+	conversation.take_back(&id(), &lost);
 	app.run(&mut conversation);
 	app.calls.clear();
 	pc.line.clear();
@@ -1012,8 +1058,8 @@ fn a_message_taken_back_by_its_number_goes_back_to_the_field() {
 	assert!(opened.outbox()[0].taken_back && opened.outbox()[0].text == "lost on the way");
 }
 
-/// The line tells each waiting message once, in the agent's order: ours with all their words, the others by a label;
-/// the outbox shows what the line does not.
+/// The line tells each waiting message once, in the agent's order: ours with all their words and their number, the
+/// others by a label.
 #[test]
 fn the_line_shows_each_message_once() {
 	let mut app = App::default();
@@ -1027,7 +1073,213 @@ fn the_line_shows_each_message_once() {
 	let other = app.send(&mut conversation, "not yet taken");
 	let line = conversation.line();
 	assert_eq!(line.iter().map(|item| (item.text.as_str(), item.message.as_deref())).collect::<Vec<_>>(), [("from the terminal", None), (long.as_str(), Some(ours.as_str()))]);
-	assert_eq!(conversation.shown_outbox().iter().map(|ours| ours.message.id.as_str()).collect::<Vec<_>>(), [other.as_str()]);
+	assert_eq!(conversation.ours().iter().map(|ours| ours.message.id.as_str()).collect::<Vec<_>>(), [ours.as_str(), other.as_str()]);
+}
+
+/// A session whose own `ready` takes changes and taking back, followed, with a message of ours in its line.
+fn changing(pc: &mut Pc, text: &str) -> (App, Conversation, String) {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.follow(&mut conversation, pc);
+	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true, "supportsRemoveWaitingMessage": true}));
+	let number = app.send(&mut conversation, text);
+	app.exchange(&mut conversation, pc);
+	assert!(conversation.outbox()[0].taken && conversation.can_edit(&number));
+	conversation.changes();
+	(app, conversation, number)
+}
+
+/// Asks for a change and holds its call: the computer makes the change, or not, and its answer waits for the test.
+fn held_change(app: &mut App, conversation: &mut Conversation, pc: &mut Pc, number: &str, text: &str) -> (String, u64, Result<Value, Failure>) {
+	let change = id();
+	conversation.edit(&change, number, text.into(), None);
+	app.run(conversation);
+	let (call, command) = app.calls.pop_front().expect("the change goes out");
+	let (_, answer) = pc.take(&command);
+	(change, call, answer.expect("an answer"))
+}
+
+/// A change whose answer is lost, of a message then taken back at the terminal: the message shows the new words, and
+/// Send Again sends those; the answer that comes after settles nothing again (review of the Swift twin, P0).
+#[test]
+fn a_changed_message_taken_back_at_the_terminal_goes_again_as_shown() {
+	let mut pc = Pc { edits: true, ..Pc::knowing_numbers() };
+	let (mut app, mut conversation, number) = changing(&mut pc, "old words");
+	let (change, call, answer) = held_change(&mut app, &mut conversation, &mut pc, &number, "new words");
+	for frame in pc.takes_back(0) {
+		app.receive(&mut conversation, frame);
+	}
+	let message = &conversation.outbox()[0];
+	assert!(message.taken_back && message.text == "new words" && message.editing.is_none() && conversation.edits_not_taken().is_empty());
+	conversation.retry(&number);
+	app.run(&mut conversation);
+	assert!(app.prompts().last().is_some_and(|prompt| prompt.message == "new words" && prompt.submission.as_deref() == Some(number.as_str())));
+	conversation.answered(call, answer.map(Some));
+	app.run(&mut conversation);
+	assert!(conversation.outbox()[0].text == "new words" && conversation.edits_not_taken().is_empty());
+	assert!(answers(&mut conversation).contains(&(change, Outcome::Done(true))));
+}
+
+/// The entry tells first that a change did not take, and the words are given back; the answer that comes after does not
+/// give them again (review of the Swift twin, P0).
+#[test]
+fn a_change_is_settled_once() {
+	let mut pc = Pc::knowing_numbers();
+	let (mut app, mut conversation, number) = changing(&mut pc, "old words");
+	let (change, call, answer) = held_change(&mut app, &mut conversation, &mut pc, &number, "new words");
+	for frame in pc.writes(0, "old words", "u1") {
+		app.receive(&mut conversation, frame);
+	}
+	assert!(conversation.outbox().is_empty() && conversation.edits_not_taken().iter().map(|words| words.submission.as_str()).eq([number.as_str()]));
+	conversation.gave_back(&number);
+	conversation.answered(call, answer.map(Some));
+	app.run(&mut conversation);
+	assert!(conversation.edits_not_taken().is_empty());
+	assert!(answers(&mut conversation).contains(&(change, Outcome::Done(false))));
+}
+
+/// A long message comes into the conversation cut, as the computer sends it: its start and how much was left out. A
+/// change that took is not taken for one that did not (review of the Swift twin, P1).
+#[test]
+fn a_long_change_that_took_is_not_given_back() {
+	let mut pc = Pc { edits: true, ..Pc::knowing_numbers() };
+	let (mut app, mut conversation, number) = changing(&mut pc, "old words");
+	let long = "new words, many of them ".repeat(40);
+	let (_, call, answer) = held_change(&mut app, &mut conversation, &mut pc, &number, &long);
+	for frame in pc.writes_cut(0, &long, "u1", Some(100)) {
+		app.receive(&mut conversation, frame);
+	}
+	assert!(conversation.outbox().is_empty() && conversation.edits_not_taken().is_empty());
+	assert!(app.calls.is_empty(), "nothing to ask: the cut entry tells");
+	conversation.answered(call, answer.map(Some));
+	assert!(conversation.edits_not_taken().is_empty());
+}
+
+/// A long message whose change alters only its last letter comes in cut, where old and new words look the same: the
+/// entry tells nothing, and the change is kept, on disk together with the message gone, until its answer tells: here,
+/// that the agent had it (review of the Swift twin, P0).
+#[test]
+fn a_cut_entry_that_cannot_tell_leaves_the_change_to_its_answer() {
+	let mut pc = Pc { edits: true, withholds_whole: true, ..Pc::knowing_numbers() };
+	let old = format!("{}A", "words of a long message ".repeat(20));
+	let new = format!("{}B", &old[..old.len() - 1]);
+	let (mut app, mut conversation, number) = changing(&mut pc, &old);
+	pc.reading.insert(number.clone());
+	let (change, call, answer) = held_change(&mut app, &mut conversation, &mut pc, &number, &new);
+	for frame in pc.writes_cut(0, &old, "u1", Some(100)) {
+		app.receive(&mut conversation, frame);
+	}
+	assert!(conversation.outbox().is_empty() && conversation.edits_not_taken().is_empty());
+	let kept = app.kept("a").expect("the copy");
+	assert!(kept.outbox.is_empty() && kept.edits_unsettled.iter().map(|open| open.edit.text.as_str()).eq([new.as_str()]));
+	conversation.answered(call, answer.map(Some));
+	app.run(&mut conversation);
+	assert!(conversation.edits_not_taken().iter().map(|words| words.edit.text.as_str()).eq([new.as_str()]));
+	assert!(app.kept("a").is_some_and(|kept| kept.edits_unsettled.is_empty() && kept.edits_not_taken.len() == 1));
+	assert!(answers(&mut conversation).contains(&(change, Outcome::Done(false))));
+}
+
+/// The same, with the answer lost: the whole entry tells.
+#[test]
+fn a_cut_entry_that_cannot_tell_is_asked_for_whole() {
+	let mut pc = Pc { edits: true, ..Pc::knowing_numbers() };
+	let old = format!("{}A", "words of a long message ".repeat(20));
+	let new = format!("{}B", &old[..old.len() - 1]);
+	let (mut app, mut conversation, number) = changing(&mut pc, &old);
+	pc.reading.insert(number.clone());
+	// Its answer is lost.
+	let _lost = held_change(&mut app, &mut conversation, &mut pc, &number, &new);
+	for frame in pc.writes_cut(0, &old, "u1", Some(100)) {
+		app.receive(&mut conversation, frame);
+	}
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.edits_not_taken().iter().map(|words| words.edit.text.as_str()).eq([new.as_str()]));
+	assert!(app.kept("a").is_some_and(|kept| kept.edits_unsettled.is_empty()));
+}
+
+/// After Send Again under the same number, a newer change is open: the first change's late answer does not settle it
+/// (review of the Swift twin, P1).
+#[test]
+fn a_late_answer_settles_its_own_change_only() {
+	let mut pc = Pc { edits: true, ..Pc::knowing_numbers() };
+	let (mut app, mut conversation, number) = changing(&mut pc, "old words");
+	let (first, first_call, first_answer) = held_change(&mut app, &mut conversation, &mut pc, &number, "first change");
+	for frame in pc.takes_back(0) {
+		app.receive(&mut conversation, frame);
+	}
+	conversation.retry(&number);
+	app.run(&mut conversation);
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.outbox()[0].taken);
+	let (second, second_call, second_answer) = held_change(&mut app, &mut conversation, &mut pc, &number, "second change");
+	conversation.answered(first_call, first_answer.map(Some));
+	assert_eq!(conversation.outbox()[0].editing.as_ref().map(|edit| edit.text.as_str()), Some("second change"));
+	conversation.answered(second_call, second_answer.map(Some));
+	let message = &conversation.outbox()[0];
+	assert!(message.text == "second change" && message.editing.is_none() && conversation.edits_not_taken().is_empty());
+	assert_eq!(answers(&mut conversation), [(first, Outcome::Done(true)), (second, Outcome::Done(true))]);
+}
+
+/// A change whose outcome is still open when the app ends is asked for again once the session answers a follow after
+/// the restart, also one that brings nothing new (review of the Swift twin, P0).
+#[test]
+fn an_open_change_is_asked_for_after_a_restart() {
+	let mut pc = Pc { edits: true, withholds_whole: true, ..Pc::knowing_numbers() };
+	let old = format!("{}A", "words of a long message ".repeat(20));
+	let new = format!("{}B", &old[..old.len() - 1]);
+	let (mut app, mut conversation, number) = changing(&mut pc, &old);
+	pc.reading.insert(number.clone());
+	let _lost = held_change(&mut app, &mut conversation, &mut pc, &number, &new);
+	for frame in pc.writes_cut(0, &old, "u1", Some(100)) {
+		app.receive(&mut conversation, frame);
+	}
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.edits_not_taken().is_empty());
+	drop(conversation);
+	app.calls.clear();
+	app.lost.clear();
+	// The next start: the computer gives whole entries again.
+	pc.withholds_whole = false;
+	let mut opened = app.open(1, Some("a"));
+	app.follow(&mut opened, &mut pc);
+	assert!(opened.edits_not_taken().iter().map(|words| words.edit.text.as_str()).eq([new.as_str()]));
+}
+
+/// Edit and Take Back each answer the request they were asked under once: at once when they cannot go, and a change
+/// that could not be written down neither goes nor gives its words back.
+#[test]
+fn a_change_that_cannot_go_says_why() {
+	let mut pc = Pc { edits: true, ..Pc::knowing_numbers() };
+	let (mut app, mut conversation, number) = changing(&mut pc, "old words");
+	app.refuses = Some("the disk is full".into());
+	let change = id();
+	conversation.edit(&change, &number, "new words".into(), None);
+	app.run(&mut conversation);
+	assert!(app.calls.is_empty() && conversation.outbox()[0].editing.is_none() && conversation.edits_not_taken().is_empty());
+	assert!(matches!(answers(&mut conversation).as_slice(), [(request, Outcome::Failed(why))] if *request == change && why.contains("the disk is full")));
+	app.refuses = None;
+	pc.reading.insert(number.clone());
+	app.receive(&mut conversation, status(pc.status()));
+	conversation.take_back("t1", &number);
+	assert_eq!(answers(&mut conversation), [("t1".to_owned(), Outcome::Failed(EditError::NotEditable.to_string()))]);
+}
+
+/// A page above answers every request that came while it was on its way, once; with none to load, a request is
+/// answered at once.
+#[test]
+fn a_page_above_answers_every_request_once() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, true, json!({"sessionId": "a"})));
+	conversation.changes();
+	conversation.load_older(Some("one".into()));
+	conversation.load_older(Some("two".into()));
+	app.run(&mut conversation);
+	assert_eq!(app.calls.len(), 1);
+	app.answer(&mut conversation, Ok(json!({"entries": [said("e0")], "leafId": null, "hasMore": false})));
+	assert_eq!(answers(&mut conversation), [("one".to_owned(), Outcome::Done(true)), ("two".to_owned(), Outcome::Done(true))]);
+	conversation.load_older(Some("three".into()));
+	assert_eq!(answers(&mut conversation), [("three".to_owned(), Outcome::Done(false))]);
 }
 
 // MARK: Keeping

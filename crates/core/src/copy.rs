@@ -59,6 +59,10 @@ impl<'de> Deserialize<'de> for Image {
 /// New words for a message that waits in the computer's line, and pictures where they change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Edit {
+	/// This change among the others of the same message, made by the app as it makes a UUID: an answer settles its own
+	/// only. Those kept before changes had one read as "".
+	#[serde(default)]
+	pub id: String,
 	pub text: String,
 	/// None keeps its pictures, an empty list takes them away, a list puts these in their place.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +78,25 @@ pub struct NotTaken {
 	/// Kept before the reason was: those were all changes that came too late.
 	#[serde(default)]
 	pub why: Why,
+}
+
+/// A change whose message came into the conversation so cut that its entry could not tell whether it took: its answer
+/// tells, or the whole entry, asked for while the session is followed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Unsettled {
+	pub submission: String,
+	pub edit: Edit,
+	/// The message's entry.
+	pub entry: String,
+}
+
+/// What a message's entry tells of a change of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+	Took,
+	NotTaken,
+	/// The entry came cut where the old words and the new would both come so.
+	Unknown,
 }
 
 /// Why words come back, which the message field tells.
@@ -195,8 +218,16 @@ impl Pending {
 		self.problem = None;
 	}
 
-	/// It left what the computer took without coming into the conversation: the user took it back at the terminal.
+	/// It left what the computer took without coming into the conversation: the user took it back at the terminal. A
+	/// change of it whose answer was lost is settled here: its words are the user's last on it, so they show, and they
+	/// are what goes if it goes again.
 	pub(crate) fn taken_back(&mut self) {
+		if let Some(edit) = self.editing.take() {
+			self.text = edit.text;
+			if let Some(images) = edit.images {
+				self.images = images;
+			}
+		}
 		(self.sent, self.taken, self.listed, self.followed, self.taken_back) = (false, false, false, false, true);
 		self.problem = Some("Taken back at the terminal.".to_owned());
 	}
@@ -213,9 +244,34 @@ impl Pending {
 		if self.images.len() != pictures || words.is_empty() && pictures == 0 {
 			return false;
 		}
-		let (text, words): (Vec<u16>, Vec<u16>) = (self.text.encode_utf16().collect(), words.encode_utf16().collect());
-		text.starts_with(&words) && i64::try_from(text.len() - words.len()).is_ok_and(|cut| cut == left)
+		says(&self.text, words, left)
 	}
+
+	/// What its entry tells of `change`, a change of it: the entry comes cut where the message is long, and tells nothing
+	/// when the old words and the new would come the same.
+	pub(crate) fn outcome(&self, change: &Edit, entry: &Entry) -> Outcome {
+		let (words, left) = (entry.text(), cut(entry));
+		if left == 0 {
+			return if words == change.text { Outcome::Took } else { Outcome::NotTaken };
+		}
+		match (says(&change.text, &words, left), says(&self.text, &words, left)) {
+			(false, _) => Outcome::NotTaken,
+			(true, true) => Outcome::Unknown,
+			(true, false) => Outcome::Took,
+		}
+	}
+}
+
+/// How much of the text of a user entry the computer left out, in UTF-16 units.
+pub(crate) fn cut(entry: &Entry) -> i64 {
+	entry.blocks().iter().filter(|block| block.kind == "text").map(|block| block.elided.unwrap_or(0)).sum()
+}
+
+/// `words` are the start of `text`, of which `left` UTF-16 units were left out: the computer counts so, also within a
+/// character.
+fn says(text: &str, words: &str, left: i64) -> bool {
+	let (text, words): (Vec<u16>, Vec<u16>) = (text.encode_utf16().collect(), words.encode_utf16().collect());
+	text.starts_with(&words) && i64::try_from(text.len() - words.len()).is_ok_and(|cut| cut == left)
 }
 
 /// What was written in a session that did not know its conversation yet, by its process and folder: after a restart it
@@ -261,6 +317,9 @@ pub struct Kept {
 	pub gap: Option<String>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub edits_not_taken: Vec<NotTaken>,
+	/// Changes their entries could not tell of, until their answer or their whole entry does.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub edits_unsettled: Vec<Unsettled>,
 }
 
 impl Kept {
@@ -296,12 +355,14 @@ mod tests {
 	fn the_swift_apps_copies_read() {
 		let swift = br#"{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"hasMore":true,"leaf":"e1","gap":"e0",
 			"outbox":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","text":"look","images":["/9j/AA=="],"sent":true,"isNumbered":true,"isTaken":true,"isListed":true,"isTakenBack":false,"isInDoubt":false,"editing":{"text":"look here"},"isBeforeGap":true}],
-			"editsNotTaken":[{"submission":"A","edit":{"text":"other words","images":[]}},{"submission":"B","edit":{"text":"mine"},"why":"takenBack"}]}"#;
+			"editsNotTaken":[{"submission":"A","edit":{"text":"other words","images":[]}},{"submission":"B","edit":{"id":"C1","text":"mine"},"why":"takenBack"}],
+			"editsUnsettled":[{"submission":"D","edit":{"id":"C2","text":"cut"},"entry":"u4"}]}"#;
 		let kept = Kept::read(swift).expect("the Swift app's copy");
 		let message = &kept.outbox[0];
 		assert_eq!(message.images, [Image { data: vec![0xFF, 0xD8, 0xFF, 0].into(), mime_type: "image/jpeg".into() }]);
 		assert!(message.sent && message.numbered && message.taken && message.listed && message.before_gap && !message.asks());
-		assert_eq!(message.editing, Some(Edit { text: "look here".into(), images: None }));
+		assert_eq!(message.editing, Some(Edit { id: String::new(), text: "look here".into(), images: None }));
+		assert_eq!((kept.edits_not_taken[1].edit.id.as_str(), kept.edits_unsettled[0].edit.id.as_str(), kept.edits_unsettled[0].entry.as_str()), ("C1", "C2", "u4"));
 		assert_eq!((kept.gap.as_deref(), kept.edits_not_taken[0].edit.images.as_deref()), (Some("e0"), Some(&[][..])));
 		assert_eq!(kept.edits_not_taken.iter().map(|words| words.why).collect::<Vec<_>>(), [Why::Late, Why::TakenBack]);
 		let first = br#"{"entries":[],"hasMore":false,"outbox":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","text":"old","images":[],"sent":true}]}"#;

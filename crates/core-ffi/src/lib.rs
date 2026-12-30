@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
-use omoi_core::conversation::{self, BlockKind, EditError, Failure, FrameError, InLine, Notice, Reply, ReplyBlock, RunningTool};
+use omoi_core::conversation::{self, BlockKind, Failure, FrameError, InLine, Notice, Outcome, Reply, ReplyBlock, RunningTool};
 use omoi_core::copy::{self, Found, Why};
 use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, NoticeNote, Phase, Source, TodoTask};
 use omp_rpc::{
@@ -32,7 +32,7 @@ uniffi::custom_type!(JsonObject, String, {
 });
 
 type EntryNotice = omoi_core::entry::Notice;
-type FileChange = omoi_core::entry::Change;
+type FileEdit = omoi_core::entry::Change;
 type QuestionAnswer = omoi_core::entry::Answer;
 
 #[uniffi::remote(Record)]
@@ -80,7 +80,7 @@ pub struct Block {
 	pub name: Option<String>,
 	pub arguments: Option<JsonObject>,
 	pub lines: Option<i64>,
-	pub changes: Option<Vec<FileChange>>,
+	pub changes: Option<Vec<FileEdit>>,
 	pub mime_type: Option<String>,
 	pub data: Option<String>,
 }
@@ -109,7 +109,7 @@ pub struct NoticeFile {
 }
 
 #[uniffi::remote(Record)]
-pub struct FileChange {
+pub struct FileEdit {
 	pub path: Option<String>,
 	pub diff: String,
 	pub added: i64,
@@ -175,7 +175,7 @@ pub struct Facts {
 	pub match_count: Option<i64>,
 	pub job: Option<Job>,
 	pub to: Option<String>,
-	pub changes: Option<Vec<FileChange>>,
+	pub changes: Option<Vec<FileEdit>>,
 	pub diff: Option<String>,
 	pub added: Option<i64>,
 	pub removed: Option<i64>,
@@ -217,6 +217,7 @@ pub struct RunningTool {
 
 #[uniffi::remote(Record)]
 pub struct Notice {
+	pub id: u64,
 	pub is_problem: bool,
 	pub text: String,
 }
@@ -250,10 +251,10 @@ pub enum FrameError {
 	Malformed(String),
 }
 
-#[uniffi::remote(Error)]
-pub enum EditError {
-	NotFollowed,
-	NotEditable,
+#[uniffi::remote(Enum)]
+pub enum Outcome {
+	Done(bool),
+	Failed(String),
 }
 
 // MARK: What the session does now, as its status tells it
@@ -436,13 +437,15 @@ fn pictures(images: Vec<copy::Image>) -> Vec<Picture> {
 /// New words for a waiting message, and pictures where they change: none keeps them, an empty list takes them away.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Edit {
+	/// This change, as the app named it when it asked for it.
+	pub id: String,
 	pub text: String,
 	pub images: Option<Vec<Picture>>,
 }
 
 impl From<copy::Edit> for Edit {
 	fn from(edit: copy::Edit) -> Self {
-		Self { text: edit.text, images: edit.images.map(pictures) }
+		Self { id: edit.id, text: edit.text, images: edit.images.map(pictures) }
 	}
 }
 
@@ -466,9 +469,9 @@ impl From<copy::NotTaken> for NotTaken {
 	}
 }
 
-/// A message the conversation does not show yet, as an app shows it.
+/// A message of ours the conversation does not show yet, as an app shows it.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct Waiting {
+pub struct Pending {
 	/// Also its number for the computer.
 	pub id: String,
 	pub text: String,
@@ -476,38 +479,38 @@ pub struct Waiting {
 	/// It went out, and its answer did not come.
 	pub sent: bool,
 	/// The computer took it, and has not written it down yet.
-	pub taken: bool,
+	pub is_taken: bool,
 	/// The owner decides whether it goes again: taken back at the terminal, or nothing tells whether it arrived.
 	pub asks: bool,
 	/// Of `asks`: it was taken back at the terminal.
-	pub taken_back: bool,
+	pub is_taken_back: bool,
 	pub problem: Option<String>,
 	/// A change of it whose outcome is not known yet.
 	pub editing: Option<Edit>,
 	/// Why it waits, after "Not sent yet:", while it does.
 	pub waits: Option<String>,
 	/// Of `waits`: only for its session to start, which is no problem.
-	pub starting: bool,
+	pub is_starting: bool,
 	/// It can be changed where it stands, and taken back into the message field, now.
 	pub editable: bool,
 	pub can_take_back: bool,
 }
 
-impl From<conversation::Ours> for Waiting {
+impl From<conversation::Ours> for Pending {
 	fn from(ours: conversation::Ours) -> Self {
 		let message = ours.message;
 		Self {
 			editable: ours.editable,
 			can_take_back: ours.can_take_back,
 			asks: message.asks(),
-			taken_back: message.taken_back,
+			is_taken_back: message.taken_back,
 			waits: message.waits.as_ref().map(copy::Waits::sentence),
-			starting: message.waits == Some(copy::Waits::Starting),
+			is_starting: message.waits == Some(copy::Waits::Starting),
 			id: message.id,
 			text: message.text,
 			images: pictures(message.images),
 			sent: message.sent,
-			taken: message.taken,
+			is_taken: message.taken,
 			problem: message.problem,
 			editing: message.editing.map(Edit::from),
 		}
@@ -516,7 +519,7 @@ impl From<conversation::Ours> for Waiting {
 
 /// Where the conversation stands, around its entries.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct State {
+pub struct ConversationState {
 	pub session_id: Option<String>,
 	pub is_current: bool,
 	pub is_asking: bool,
@@ -530,7 +533,7 @@ pub struct State {
 	pub can_remove_waiting: bool,
 }
 
-impl From<conversation::State> for State {
+impl From<conversation::State> for ConversationState {
 	fn from(state: conversation::State) -> Self {
 		Self {
 			session_id: state.session_id,
@@ -590,14 +593,16 @@ pub enum Change {
 	Agents { put: Vec<FollowAgent>, gone: Vec<String> },
 	/// The agents anew, when their order changed otherwise.
 	AllAgents { agents: Vec<FollowAgent> },
-	/// Ours that the computer's line does not show, and that line, each message once.
-	Waiting { outbox: Vec<Waiting>, line: Vec<InLine> },
+	/// Every message of ours, and the computer's line, each message once, ours by their number.
+	Waiting { outbox: Vec<Pending>, line: Vec<InLine> },
 	Tool { call: String, tool: RunningTool },
 	Notices { notices: Vec<Notice> },
-	State { state: State },
+	State { state: ConversationState },
 	NotTaken { changes: Vec<NotTaken> },
 	/// The turns from `from` on, in place of those there were; only these are built again.
 	Turns { from: u64, turns: Vec<TurnBounds> },
+	/// What the app asked for under `request` ended so: told once for each request.
+	Answered { request: String, outcome: Outcome },
 }
 
 impl From<conversation::Change> for Change {
@@ -614,12 +619,13 @@ impl From<conversation::Change> for Change {
 			Core::Status(status) => Self::Status { status: *status },
 			Core::Agents { put, gone } => Self::Agents { put, gone },
 			Core::AllAgents(agents) => Self::AllAgents { agents },
-			Core::Waiting { outbox, line } => Self::Waiting { outbox: outbox.into_iter().map(Waiting::from).collect(), line },
+			Core::Waiting { outbox, line } => Self::Waiting { outbox: outbox.into_iter().map(Pending::from).collect(), line },
 			Core::Tool { call, tool } => Self::Tool { call, tool },
 			Core::Notices(notices) => Self::Notices { notices },
 			Core::State(state) => Self::State { state: state.into() },
 			Core::NotTaken(changes) => Self::NotTaken { changes: changes.into_iter().map(NotTaken::from).collect() },
 			Core::Turns { from, turns } => Self::Turns { from: index(from), turns: turns.into_iter().map(TurnBounds::from).collect() },
+			Core::Answered { request, outcome } => Self::Answered { request, outcome },
 		}
 	}
 }
@@ -677,16 +683,16 @@ pub struct Update {
 	pub effects: Vec<Effect>,
 }
 
-/// The conversation as it is, once: what an app shows before what changes comes.
+/// The conversation as it is when the app opens it: what it shows before what changes comes.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct View {
-	pub state: State,
+pub struct Opened {
+	pub state: ConversationState,
 	pub entries: Vec<Entry>,
 	pub turns: Vec<TurnBounds>,
 	pub reply: Option<Reply>,
 	pub status: FollowStatus,
-	/// Ours that the computer's line does not show.
-	pub outbox: Vec<Waiting>,
+	/// Every message of ours the conversation does not show yet.
+	pub outbox: Vec<Pending>,
 	pub line: Vec<InLine>,
 	pub tools: HashMap<String, RunningTool>,
 	pub notices: Vec<Notice>,
@@ -729,15 +735,15 @@ impl Core {
 		Self(Mutex::new(conversation::Conversation::new(pid, session_id, found)))
 	}
 
-	pub fn view(&self) -> View {
+	pub fn at_open(&self) -> Opened {
 		let core = self.core();
-		View {
+		Opened {
 			state: core.state().into(),
 			entries: core.entries().to_vec(),
 			turns: core.turn_bounds().iter().cloned().map(TurnBounds::from).collect(),
 			reply: core.reply().cloned(),
 			status: core.status().clone(),
-			outbox: core.shown_outbox().into_iter().map(Waiting::from).collect(),
+			outbox: core.ours().into_iter().map(Pending::from).collect(),
 			line: core.line(),
 			tools: core.tools().clone(),
 			notices: core.notices().to_vec(),
@@ -792,8 +798,10 @@ impl Core {
 		self.update(|core| core.woke(wake))
 	}
 
-	pub fn load_older(&self) -> Update {
-		self.update(conversation::Conversation::load_older)
+	/// Loads the page above the first entry; `request`, the app's, is answered once it came, or at once when there is none
+	/// to load now.
+	pub fn load_older(&self, request: String) -> Update {
+		self.update(|core| core.load_older(Some(request)))
 	}
 
 	// MARK: Keeping
@@ -857,19 +865,17 @@ impl Core {
 		self.update(|core| core.retry(&id))
 	}
 
-	/// Changes a message of ours that waits in the computer's line, where it stands.
-	pub fn edit(&self, id: String, text: String, images: Option<Vec<Picture>>) -> Result<Update, EditError> {
-		let mut edited = Ok(());
+	/// Changes our message `id` where it waits in the computer's line. `change` names the change, made by the app as a
+	/// UUID, and is the request its outcome is told under: at once when it cannot go now.
+	pub fn edit(&self, change: String, id: String, text: String, images: Option<Vec<Picture>>) -> Update {
 		let images = images.map(|images| images.into_iter().map(copy::Image::from).collect());
-		let update = self.update(|core| edited = core.edit(&id, text, images));
-		edited.map(|()| update)
+		self.update(|core| core.edit(&change, &id, text, images))
 	}
 
-	/// Takes a message of ours out of the computer's line by its number: its words come back in `edits_not_taken`.
-	pub fn take_back(&self, id: String) -> Result<Update, EditError> {
-		let mut taken = Ok(());
-		let update = self.update(|core| taken = core.take_back(&id));
-		taken.map(|()| update)
+	/// Takes our message `id` out of the computer's line by its number: its words come back in `edits_not_taken`. The
+	/// outcome is told under `request`: at once when it cannot go now.
+	pub fn take_back(&self, request: String, id: String) -> Update {
+		self.update(|core| core.take_back(&request, &id))
 	}
 
 	/// The words of a change that did not take were given back to the user.
@@ -909,7 +915,8 @@ pub fn read_note(bytes: Vec<u8>) -> Option<StartingNote> {
 	Some(StartingNote { pid: note.pid, folder: note.folder, text, images, messages })
 }
 
-/// What a conversation's copy holds that is nowhere else: messages that wait to be sent, and words to give back.
+/// What a conversation's copy holds that is nowhere else: messages that wait to be sent, and words to give back or that
+/// may come back.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Held {
 	pub messages: u32,
@@ -921,7 +928,7 @@ pub struct Held {
 pub fn held(copy: Vec<u8>) -> Option<Held> {
 	let kept = copy::Kept::read(&copy)?;
 	let count = |count: usize| u32::try_from(count).expect("a copy's messages are counted in 32 bits");
-	Some(Held { messages: count(kept.outbox.len()), words: count(kept.edits_not_taken.len()) })
+	Some(Held { messages: count(kept.outbox.len()), words: count(kept.edits_not_taken.len() + kept.edits_unsettled.len()) })
 }
 
 /// An entry as the computer writes it, read as the core reads those of a conversation: for what the app asks for itself,
@@ -963,7 +970,7 @@ mod tests {
 		let conversation = Core::new(1, Some("a".into()), Found::Nothing);
 		let snapshot = br#"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a","title":"Fix it"},"reply":[{"type":"live","phase":"start"},{"type":"live","text":"Hel"}]}}"#;
 		conversation.read(snapshot.to_vec()).expect("a snapshot");
-		let view = conversation.view();
+		let view = conversation.at_open();
 		assert_eq!(view.entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e1"]);
 		assert_eq!(view.reply.map(|reply| reply.blocks.into_iter().map(|block| block.text).collect::<Vec<_>>()), Some(vec!["Hel".to_owned()]));
 		assert!(view.state.is_current && view.status.title.as_deref() == Some("Fix it"));
@@ -981,8 +988,9 @@ mod tests {
 		assert_eq!((command["type"].as_str(), command["message"].as_str(), command["submission"].as_str()), (Some("prompt"), Some("hello"), Some("m1")));
 		assert_eq!(command["images"][0]["data"].as_str(), Some("AQI="));
 		let answered = conversation.answered(*call, CallAnswer::Answered { message: br#"{"s":1,"f":{"type":"response","command":"prompt","success":true,"data":{}}}"#.to_vec() });
-		assert!(answered.changes.iter().any(|change| matches!(change, Change::Waiting { outbox, .. } if outbox[0].taken && outbox[0].images == [picture.clone()])));
-		assert_eq!(conversation.edit("m1".into(), "new".into(), None), Err(EditError::NotEditable));
+		assert!(answered.changes.iter().any(|change| matches!(change, Change::Waiting { outbox, .. } if outbox[0].is_taken && outbox[0].images == [picture.clone()])));
+		let refused = conversation.edit("c1".into(), "m1".into(), "new".into(), None);
+		assert!(matches!(refused.changes.as_slice(), [Change::Answered { request, outcome: Outcome::Failed(_) }] if request == "c1"));
 
 		// As the hub carries them: a frame in its message, and an answer that says no, in its own words.
 		let carried = conversation.read_message(br#"{"s":1,"f":{"type":"live","text":"!"}}"#.to_vec()).expect("a frame in its message");

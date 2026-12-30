@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use omp_rpc::{EditQueuedMessageCommand, FollowWaitingKind, ImageContent, LitImage, PromptAck, PromptCommand, RemoveWaitingMessageCommand, StreamingBehavior};
 
-use super::{Command, Conversation, Delivery, Failure, Outgoing, Purpose};
-use crate::copy::{Edit, Image, Note, NotTaken, Pending, Waits, Why};
+use super::{Command, Conversation, Delivery, Failure, Outcome, Outgoing, Purpose};
+use crate::copy::{self, Edit, Image, Note, NotTaken, Pending, Unsettled, Waits, Why};
 use crate::entry::Entry;
 
 /// What a message that went out before a break and was not answered is, in an older session: the owner decides.
@@ -134,53 +134,62 @@ impl Conversation {
 		self.removes_allowed && self.is_current && !self.is_asking() && self.is_ours_unchanging(id) && self.outbox.iter().any(|message| message.id == id && message.listed)
 	}
 
+	/// Ours, in the computer's line, and neither being changed nor taken back. The line is the one a session that changes
+	/// or takes back by number tells whole (`waiting`, absent when nothing waits): one the agent has already is out of it,
+	/// though it may not be written down yet.
 	fn is_ours_unchanging(&self, id: &str) -> bool {
-		!self.taking_back.contains(id) && self.outbox.iter().any(|message| message.id == id && message.editing.is_none())
+		self.status.waiting.iter().flatten().any(|item| item.submission.as_deref() == Some(id))
+			&& !self.taking_back.contains(id)
+			&& self.outbox.iter().any(|message| message.id == id && message.editing.is_none())
 	}
 
 	/// Takes a message of ours out of the computer's line by its number (CONTRACT 3e): its whole words and pictures come
 	/// back for the message field, from the same place as a change that did not take. The agent may have it already;
-	/// then its entry comes.
-	pub fn take_back(&mut self, id: &str) -> Result<(), EditError> {
+	/// then its entry comes. `request`, the app's, is answered `Done(true)` once it is out, `Done(false)` when the agent
+	/// had it, and at once, with why, when it cannot go now.
+	pub fn take_back(&mut self, request: &str, id: &str) {
+		self.input(|this| {
+			if let Err(error) = this.changeable(id, Self::can_take_back) {
+				return this.answer_request(request.to_owned(), Outcome::Failed(error.to_string()));
+			}
+			this.taking_back.insert(id.to_owned());
+			let command = RemoveWaitingMessageCommand { submission: id.to_owned() };
+			this.call(Purpose::Remove { submission: id.to_owned(), request: request.to_owned() }, Command::Remove(command));
+		});
+	}
+
+	/// Whether our message `id` can be changed or taken back now, as `can` tells, and why not.
+	fn changeable(&self, id: &str, can: fn(&Self, &str) -> bool) -> Result<(), EditError> {
 		if !self.is_current || self.is_asking() {
 			return Err(EditError::NotFollowed);
 		}
-		if !self.can_take_back(id) {
-			return Err(EditError::NotEditable);
-		}
-		self.input(|this| {
-			this.taking_back.insert(id.to_owned());
-			let command = RemoveWaitingMessageCommand { submission: id.to_owned() };
-			this.call(Purpose::Remove { submission: id.to_owned() }, Command::Remove(command));
-		});
-		Ok(())
+		if can(self, id) { Ok(()) } else { Err(EditError::NotEditable) }
 	}
 
 	/// Changes a message of ours that waits in the computer's line, where it stands: the same number, the same place
-	/// (CONTRACT 3e). The change is on disk before it goes, and stays there until its outcome is known: an answer, or the
-	/// message's own entry. One that does not take gives its words back ([`Conversation::edits_not_taken`]), never sent
-	/// by themselves. `images`: none keeps the pictures, an empty list takes them away, a list puts these in their place.
-	pub fn edit(&mut self, id: &str, text: String, images: Option<Vec<Image>>) -> Result<(), EditError> {
-		if !self.is_current || self.is_asking() {
-			return Err(EditError::NotFollowed);
-		}
-		if !self.can_edit(id) {
-			return Err(EditError::NotEditable);
-		}
+	/// (CONTRACT 3e). The change is on disk before it goes, and stays there until its outcome is known: its answer, the
+	/// message's own entry, or the message taken back at the terminal, whichever tells first, once. One that does not
+	/// take gives its words back ([`Conversation::edits_not_taken`]), never sent by themselves. `change` names it, made by
+	/// the app as a UUID, and is the request its answer is told under: `Done(true)` when it took, `Done(false)` when the
+	/// agent had the message already, and at once, with why, when it cannot go now. `images`: none keeps the pictures, an
+	/// empty list takes them away, a list puts these in their place.
+	pub fn edit(&mut self, change: &str, id: &str, text: String, images: Option<Vec<Image>>) {
 		self.input(|this| {
-			let edit = Edit { text, images };
+			if let Err(error) = this.changeable(id, Self::can_edit) {
+				return this.answer_request(change.to_owned(), Outcome::Failed(error.to_string()));
+			}
+			let edit = Edit { id: change.to_owned(), text, images };
 			if let Some(message) = this.outbox.iter_mut().find(|message| message.id == id) {
-				message.editing = Some(edit.clone());
+				message.editing = Some(edit);
 			}
 			match this.keep() {
 				Some(save) => {
-					this.edits_saving.insert(save, id.to_owned());
+					this.edits_saving.insert(save, (id.to_owned(), change.to_owned()));
 				}
-				// Not written down: it does not go.
-				None => this.settle_edit(id, edit, false),
+				// Not written down: it does not go, and the words are still in the field they were changed in.
+				None => this.unwritten_edit(id, change, "the file of this conversation here cannot be read"),
 			}
 		});
-		Ok(())
 	}
 
 	/// The words of a change that did not take were given back to the user: they are not offered again.
@@ -266,14 +275,10 @@ impl Conversation {
 			.collect()
 	}
 
-	/// What waits for the conversation, less what the computer's line shows: that shows there.
-	pub fn shown_outbox(&self) -> Vec<Ours> {
-		let in_line: HashSet<String> = self.line().into_iter().filter_map(|item| item.message).collect();
-		self.outbox
-			.iter()
-			.filter(|message| !in_line.contains(&message.id))
-			.map(|message| Ours { message: message.clone(), editable: self.can_edit(&message.id), can_take_back: self.can_take_back(&message.id) })
-			.collect()
+	/// Every message of ours the conversation does not show yet, oldest first, with what can be done with it now; those
+	/// the computer's line shows are named there too, by their number.
+	pub fn ours(&self) -> Vec<Ours> {
+		self.outbox.iter().map(|message| Ours { message: message.clone(), editable: self.can_edit(&message.id), can_take_back: self.can_take_back(&message.id) }).collect()
 	}
 
 	// MARK: Going out
@@ -311,13 +316,24 @@ impl Conversation {
 			let outgoing = outgoing.clone();
 			self.release(outgoing);
 		}
-		let ready: Vec<(u64, String)> = self.edits_saving.iter().filter(|(save, _)| !self.unsaved.contains_key(save)).map(|(save, id)| (*save, id.clone())).collect();
-		for (save, id) in ready {
+		let ready: Vec<(u64, (String, String))> = self.edits_saving.iter().filter(|(save, _)| !self.unsaved.contains_key(save)).map(|(save, edit)| (*save, edit.clone())).collect();
+		for (save, (id, change)) in ready {
 			self.edits_saving.remove(&save);
-			let Some(edit) = self.outbox.iter().find(|message| message.id == id).and_then(|message| message.editing.clone()) else { continue };
+			let Some(edit) = self.open_change(&id, &change) else {
+				// Its entry came meanwhile: it never went, and what the entry could not tell is known now.
+				self.finish(&change, true);
+				self.save();
+				self.answer_request(change, Outcome::Done(false));
+				continue;
+			};
 			let command = EditQueuedMessageCommand { submission: id.clone(), message: edit.text.clone(), images: edit.images.as_deref().map(content) };
 			self.call(Purpose::Edit { submission: id, edit }, Command::Edit(command));
 		}
+	}
+
+	/// The change `change` of our message `id`, while it is still open.
+	fn open_change(&self, id: &str, change: &str) -> Option<Edit> {
+		self.outbox.iter().find(|message| message.id == id).and_then(|message| message.editing.clone()).filter(|edit| edit.id == change)
 	}
 
 	/// Save `save` failed: the message it marked sent does not go out and is tried again in a while, and a change of a
@@ -334,14 +350,20 @@ impl Conversation {
 			self.delivery = Delivery::Idle;
 			self.retry = Some(self.wake(5_000));
 		}
-		let failed: Vec<(u64, String)> = self.edits_saving.iter().filter(|(save, _)| !self.unsaved.contains_key(save)).map(|(save, id)| (*save, id.clone())).collect();
-		for (save, id) in failed {
+		let failed: Vec<(u64, (String, String))> = self.edits_saving.iter().filter(|(save, _)| !self.unsaved.contains_key(save)).map(|(save, edit)| (*save, edit.clone())).collect();
+		for (save, (id, change)) in failed {
 			self.edits_saving.remove(&save);
-			let edit = self.outbox.iter().find(|message| message.id == id).and_then(|message| message.editing.clone());
-			if let Some(edit) = edit {
-				self.settle_edit(&id, edit, false);
-			}
+			self.unwritten_edit(&id, &change, why);
 		}
+	}
+
+	/// A change could not be written down: it does not go, and its words are still in the field they were changed in.
+	fn unwritten_edit(&mut self, id: &str, change: &str, why: &str) {
+		if let Some(message) = self.outbox.iter_mut().find(|message| message.id == id && message.editing.as_ref().is_some_and(|edit| edit.id == change)) {
+			message.editing = None;
+		}
+		self.save();
+		self.answer_request(change.to_owned(), Outcome::Failed(format!("It could not be saved ({why}).")));
 	}
 
 	/// It is written down: it goes out, unless the conversation changed or the message went meanwhile.
@@ -426,10 +448,7 @@ impl Conversation {
 			if let Some(number) = entry.message.as_ref().and_then(|message| message.submission.clone()) {
 				if let Some(at) = self.outbox.iter().position(|message| message.id == number) {
 					let message = self.outbox.remove(at);
-					// A change whose answer never came: the entry tells whether it took. One that did not gives its words back.
-					if let Some(edit) = message.editing.filter(|edit| entry.text() != edit.text) {
-						self.not_taken(&number, edit, Why::Late);
-					}
+					self.settle_by(&message, entry);
 					if !message.images.is_empty() {
 						self.pictures.insert(entry.id.clone(), message.images);
 					}
@@ -445,9 +464,58 @@ impl Conversation {
 				_ => {}
 			}
 		}
-		// A message the conversation shows now is kept on disk no longer, and its entry is.
+		// A message the conversation shows now is kept on disk no longer, and its entry is; what its entry settled is
+		// written down with it, at once.
 		if self.outbox.len() < waiting {
 			self.save();
+			self.resolve_unsettled();
+		}
+	}
+
+	/// A message with a change whose answer has not come is in the conversation, taken out of what waits by the caller,
+	/// who writes both down together: its entry tells whether the change took, unless it came so cut that the old words
+	/// would come the same; then the answer tells, or the whole entry.
+	fn settle_by(&mut self, message: &Pending, entry: &Entry) {
+		let Some(change) = &message.editing else { return };
+		match message.outcome(change, entry) {
+			copy::Outcome::Took => {}
+			copy::Outcome::NotTaken => self.not_taken(&message.id, change.clone(), Why::Late),
+			copy::Outcome::Unknown => {
+				if !self.edits_unsettled.iter().any(|open| open.edit.id == change.id) {
+					self.edits_unsettled.push(Unsettled { submission: message.id.clone(), edit: change.clone(), entry: entry.id.clone() });
+				}
+			}
+		}
+	}
+
+	/// The whole entries of changes their cut ones could not tell of, asked for once each while the session is followed
+	/// and the computer does not ask it; one not had now is asked for after the next follow.
+	pub(super) fn resolve_unsettled(&mut self) {
+		if !self.is_current || self.is_asking() {
+			return;
+		}
+		let asked: Vec<(String, String)> =
+			self.edits_unsettled.iter().filter(|open| !self.resolving.contains(&open.edit.id)).map(|open| (open.edit.id.clone(), open.entry.clone())).collect();
+		for (change, entry) in asked {
+			self.resolving.insert(change.clone());
+			self.call(Purpose::Whole { change }, Command::Entry(omp_rpc::GetEntryCommand { entry_id: entry }));
+		}
+	}
+
+	/// The whole entry of the open change `change` came: it tells.
+	pub(super) fn resolved(&mut self, change: &str, whole: &serde_json::Map<String, serde_json::Value>) {
+		let Some(entry) = Entry::from_json(whole) else { return };
+		let took = self.edits_unsettled.iter().find(|open| open.edit.id == change).is_some_and(|open| entry.text() == open.edit.text);
+		self.finish(change, !took);
+		self.save();
+	}
+
+	/// The outcome of a change its entry could not tell of is known now; the caller writes it down.
+	pub(super) fn finish(&mut self, change: &str, gives_back: bool) {
+		let Some(at) = self.edits_unsettled.iter().position(|open| open.edit.id == change) else { return };
+		let open = self.edits_unsettled.remove(at);
+		if gives_back {
+			self.not_taken(&open.submission, open.edit, Why::Late);
 		}
 	}
 
@@ -547,9 +615,17 @@ impl Conversation {
 	/// What went out of a copy just read, against what the computer tells now, as after a follow.
 	pub(super) fn reconcile(&mut self) {
 		if self.knows_numbers() {
-			let there: HashSet<String> = self.entries.iter().filter_map(|entry| entry.message.as_ref()?.submission.clone()).collect();
-			self.outbox.retain(|message| !there.contains(&message.id));
+			// The last entry of each number tells of its message's open change, as when it came.
+			let there: std::collections::HashMap<String, Entry> =
+				self.entries.iter().filter_map(|entry| Some((entry.message.as_ref()?.submission.clone()?, entry.clone()))).collect();
+			let (arrived, waiting): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.outbox).into_iter().partition(|message| there.contains_key(&message.id));
+			self.outbox = waiting;
+			for message in &arrived {
+				self.settle_by(message, &there[&message.id]);
+			}
 			self.listed(true);
+			self.save();
+			self.resolve_unsettled();
 		} else {
 			self.settle();
 		}
@@ -557,60 +633,77 @@ impl Conversation {
 
 	// MARK: Changes of a waiting message
 
-	pub(super) fn answered_take_back(&mut self, submission: &str, result: Result<bool, Failure>) {
+	/// The answer to taking back our message `submission`: `Done(true)` once it is out of the line and its words are given
+	/// back, `Done(false)` when the agent had it or its entry came meanwhile.
+	pub(super) fn answered_take_back(&mut self, submission: &str, result: Result<bool, Failure>) -> Outcome {
 		self.taking_back.remove(submission);
+		if result == Ok(true)
+			&& let Some(at) = self.outbox.iter().position(|message| message.id == submission)
+		{
+			// Out of the line: its words and pictures go back to the user, from the one place they come from. Words of a
+			// change of it that came back before are its own words now.
+			let message = self.outbox.remove(at);
+			self.edits_not_taken.retain(|words| words.submission != submission);
+			self.not_taken(submission, Edit { id: String::new(), text: message.text, images: Some(message.images) }, Why::TakenBack);
+			self.save();
+			return Outcome::Done(true);
+		}
+		// Still here: a status that dropped it meanwhile, while the computer still had it, is read now.
+		self.listed(false);
 		match result {
-			// Out of the line: its words and pictures go back to the user, from the one place they come from.
-			Ok(true) => {
-				let Some(at) = self.outbox.iter().position(|message| message.id == submission) else { return };
-				let message = self.outbox.remove(at);
-				// Words of a change of it that came back before are its own words now.
-				self.edits_not_taken.retain(|words| words.submission != submission);
-				self.not_taken(submission, Edit { text: message.text, images: Some(message.images) }, Why::TakenBack);
-			}
-			// The agent has it: its entry comes. Refused: nothing changed.
-			Ok(false) | Err(Failure::Refused(_)) => {}
-			// The answer was lost: the status, read again, tells whether it is still in line.
-			Err(Failure::Disconnected) => self.listed(false),
+			Ok(_) => Outcome::Done(false),
+			Err(failure) => Outcome::Failed(failure.to_string()),
 		}
 	}
 
+	/// The answer to a change: it settles that change, unless the message's entry or its withdrawal at the terminal did
+	/// first. A lost answer leaves it to those.
 	pub(super) fn answered_edit(&mut self, submission: &str, edit: Edit, result: Result<bool, Failure>) {
-		match result {
-			Ok(edited) => self.settle_edit(submission, edit, edited),
+		let change = edit.id.clone();
+		let outcome = match result {
+			Ok(edited) => {
+				self.settle_edit(submission, edit, edited);
+				Outcome::Done(edited)
+			}
 			// The computer said no: nothing changed.
-			Err(Failure::Refused(_)) => self.settle_edit(submission, edit, false),
+			Err(Failure::Refused(reason)) => {
+				self.settle_edit(submission, edit, false);
+				Outcome::Failed(reason)
+			}
 			// The answer was lost: the message's entry tells whether it took.
-			Err(Failure::Disconnected) => {}
-		}
+			Err(Failure::Disconnected) => Outcome::Failed(Failure::Disconnected.to_string()),
+		};
+		self.answer_request(change, outcome);
 	}
 
-	/// The change ends for sure: the message takes its words where it took, and a change that did not take gives its
-	/// words back.
+	/// The answer tells how the change ended: the message takes its words where it took, and a change that did not take
+	/// gives its words back. Only while this change is still open, in whatever conversation its message is now: one
+	/// settled already is not settled again, and a later change of the same message, after Send Again, is not this one's.
 	fn settle_edit(&mut self, submission: &str, edit: Edit, edited: bool) {
-		if let Some(message) = self.outbox.iter_mut().find(|message| message.id == submission) {
-			if edited {
-				message.text = edit.text.clone();
-				if let Some(images) = edit.images.clone() {
-					message.images = images;
+		match self.outbox.iter_mut().find(|message| message.id == submission && message.editing.as_ref().is_some_and(|open| open.id == edit.id)) {
+			Some(message) => {
+				message.editing = None;
+				if edited {
+					message.text = edit.text;
+					if let Some(images) = edit.images {
+						message.images = images;
+					}
+				} else {
+					self.not_taken(submission, edit, Why::Late);
 				}
 			}
-			message.editing = None;
+			// Its cut entry could not tell: the answer does.
+			None => self.finish(&edit.id, !edited),
 		}
-		if edited {
-			self.save();
-		} else {
-			self.not_taken(submission, edit, Why::Late);
-		}
+		self.save();
 	}
 
-	/// The words of a change that did not take, by its message's number, on disk with the conversation: the one place a
-	/// view takes them from, once.
+	/// The words of a change that did not take, by its message's number, on disk with the conversation once the caller
+	/// writes it down: the one place a view takes them from, once.
 	fn not_taken(&mut self, submission: &str, edit: Edit, why: Why) {
 		if !self.edits_not_taken.iter().any(|change| change.submission == submission) {
 			self.edits_not_taken.push(NotTaken { submission: submission.to_owned(), edit, why });
 			self.changes.push(super::Change::NotTaken(self.edits_not_taken.clone()));
 		}
-		self.save();
 	}
 }
