@@ -1,5 +1,7 @@
 # Supervisor sessions
 
+For what a supervisor does for you, how to begin and what it costs, see [Supervising your sessions](./supervising.md).
+
 A supervisor is an ordinary terminal session that owns other sessions and keeps them on what the user asked, as the user would by hand: it asks for status, has them reread the user's words, tells them to go on, and corrects their course with the user's own words. There are no chains: a session that supervises is supervised by nobody, and one that is supervised supervises nobody.
 
 ## Who supervises whom
