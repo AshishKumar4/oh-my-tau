@@ -181,7 +181,20 @@ public final class Conversation {
 			if let at = reply?.blocks.firstIndex(where: { $0.id == block }) { reply?.blocks[at].text += text }
 		case .code(let block):
 			if let at = reply?.blocks.firstIndex(where: { $0.id == block.id }) { reply?.blocks[at] = block }
-		case .status(let status): self.status = status
+		case .status(let status):
+			let agents = self.status.agents
+			self.status = status
+			self.status.agents = agents
+		case .agents(let put, let gone):
+			if status.agents == nil { status.agents = [] }
+			for agent in put {
+				if let at = status.agents?.firstIndex(where: { $0.id == agent.id }) { status.agents?[at] = agent } else { status.agents?.append(agent) }
+			}
+			if !gone.isEmpty {
+				let gone = Set(gone)
+				status.agents?.removeAll { gone.contains($0.id) }
+			}
+		case .allAgents(let agents): status.agents = agents
 		case .waiting(let outbox, let line): (self.outbox, self.line) = (outbox, line)
 		case .tool(let call, let tool): tools[call] = tool
 		case .notices(let notices): self.notices = notices
