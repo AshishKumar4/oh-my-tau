@@ -21,7 +21,9 @@
 //! meanwhile); children it starts later are born in the new scope. A scope made
 //! here keeps running when the kernel kills one of its processes
 //! (`OOMPolicy=continue`), so the kernel's choice costs only the process it
-//! chose.
+//! chose. A manager older than systemd 253 knows no `OOMPolicy` for a scope:
+//! its scopes keep running after such a kill, so a session stays where it is,
+//! and the daemon's scope starts without the property.
 
 use napi_derive::napi;
 
@@ -110,6 +112,10 @@ mod platform {
 	/// The manager's answer for a process outside every unit it loaded.
 	const NO_UNIT_FOR_PID: &str = "org.freedesktop.systemd1.NoUnitForPID";
 	const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+	/// A manager's answer to reading a property its interface does not have.
+	const UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
+	/// A manager's answer to a new unit with a property it does not take.
+	const PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
 	/// Bounds the whole move: connecting, authenticating, subscribing,
 	/// starting the unit and its job. A bus that stalls costs this, once.
 	const DEADLINE: Duration = Duration::from_secs(5);
@@ -122,21 +128,8 @@ mod platform {
 		if cgroup.rsplit('/').next() == Some(name) {
 			return Ok(ScopeEntry::Entered);
 		}
-		// The caller alone: a child named here that is reaped before the manager
-		// attaches it would make the manager refuse the whole scope. The
-		// children follow once the caller is in it (`follow`).
-		let properties: Vec<(&str, Value<'_>)> = vec![
-			("Description", Value::from(description)),
-			// The caller: the manager reads 0 as the process that sent the
-			// request.
-			("PIDs", Value::from(vec![0u32])),
-			// Forget the scope once its processes are gone, failed or not.
-			("CollectMode", Value::from("inactive-or-failed")),
-			// The kernel's OOM choice costs the process it chose, not the scope.
-			("OOMPolicy", Value::from("continue")),
-		];
 		let attempt = async {
-			match tokio::time::timeout(DEADLINE, start(name, properties, need)).await {
+			match tokio::time::timeout(DEADLINE, start(name, description, need)).await {
 				Ok(entry) => entry,
 				Err(_) => Ok(ScopeEntry::Unavailable),
 			}
@@ -195,13 +188,28 @@ mod platform {
 		}
 	}
 
+	/// The scope's properties. The caller alone: a child named here that is
+	/// reaped before the manager attaches it would make the manager refuse the
+	/// whole scope. The children follow once the caller is in it (`follow`).
+	fn properties(description: &str, oom_policy: bool) -> Vec<(&'static str, Value<'_>)> {
+		let mut properties: Vec<(&str, Value<'_>)> = vec![
+			("Description", Value::from(description)),
+			// The caller: the manager reads 0 as the process that sent the
+			// request.
+			("PIDs", Value::from(vec![0u32])),
+			// Forget the scope once its processes are gone, failed or not.
+			("CollectMode", Value::from("inactive-or-failed")),
+		];
+		if oom_policy {
+			// The kernel's OOM choice costs the process it chose, not the scope.
+			properties.push(("OOMPolicy", Value::from("continue")));
+		}
+		properties
+	}
+
 	/// Connect to the session bus and start the scope where `need` asks for
 	/// it.
-	async fn start(
-		name: &str,
-		properties: Vec<(&str, Value<'_>)>,
-		need: Need,
-	) -> zbus::Result<ScopeEntry> {
+	async fn start(name: &str, description: &str, need: Need) -> zbus::Result<ScopeEntry> {
 		let connect = async { Builder::session()?.build().await };
 		let connection = match connect.await {
 			Ok(connection) => connection,
@@ -221,7 +229,7 @@ mod platform {
 				Err(error) => return Err(error),
 			}
 		}
-		match start_scope(&connection, name, properties).await {
+		match start_scope(&connection, name, description).await {
 			Ok(result) if result == "done" => Ok(ScopeEntry::Entered),
 			Ok(result) => Err(zbus::Error::Failure(format!("the scope's start job ended {result}"))),
 			Err(error) if answers_absent(&error) => Ok(ScopeEntry::Unavailable),
@@ -231,8 +239,12 @@ mod platform {
 
 	/// The manager is not on the bus, or does not manage this process.
 	fn answers_absent(error: &zbus::Error) -> bool {
-		matches!(error, zbus::Error::MethodError(name, ..)
-			if name.as_str() == SERVICE_UNKNOWN || name.as_str() == NO_UNIT_FOR_PID)
+		answers(error, SERVICE_UNKNOWN) || answers(error, NO_UNIT_FOR_PID)
+	}
+
+	/// The call ended with the D-Bus error `name`.
+	fn answers(error: &zbus::Error, name: &str) -> bool {
+		matches!(error, zbus::Error::MethodError(error_name, ..) if error_name.as_str() == name)
 	}
 
 	/// Whether this process runs in a scope that stops when the kernel
@@ -255,9 +267,13 @@ mod platform {
 		if !id.ends_with(".scope") {
 			return Ok(false);
 		}
-		let policy =
-			string_property(connection, &unit, "org.freedesktop.systemd1.Scope", "OOMPolicy").await?;
-		Ok(policy == "stop")
+		match string_property(connection, &unit, "org.freedesktop.systemd1.Scope", "OOMPolicy").await
+		{
+			Ok(policy) => Ok(policy == "stop"),
+			// Before systemd 253 a scope has no OOM policy and keeps running.
+			Err(error) if answers(&error, UNKNOWN_PROPERTY) => Ok(false),
+			Err(error) => Err(error),
+		}
 	}
 
 	async fn string_property(
@@ -277,7 +293,7 @@ mod platform {
 	async fn start_scope(
 		connection: &Connection,
 		name: &str,
-		properties: Vec<(&str, Value<'_>)>,
+		description: &str,
 	) -> zbus::Result<String> {
 		let rule = MatchRule::builder()
 			.msg_type(Type::Signal)
@@ -291,8 +307,31 @@ mod platform {
 		connection
 			.call_method(Some(SYSTEMD), SYSTEMD_PATH, Some(SYSTEMD_MANAGER), "Subscribe", &())
 			.await?;
+		let job = match start_transient(connection, name, properties(description, true)).await {
+			// The one property a manager before systemd 253 does not take for a
+			// scope, whose scopes keep running after an OOM kill anyway.
+			Err(error) if answers(&error, PROPERTY_READ_ONLY) => {
+				start_transient(connection, name, properties(description, false)).await?
+			},
+			job => job?,
+		};
+		while let Some(signal) = removed.next().await {
+			let (_, path, _, result): (u32, OwnedObjectPath, String, String) =
+				signal?.body().deserialize()?;
+			if path == job {
+				return Ok(result);
+			}
+		}
+		Err(zbus::Error::Failure("the bus closed before the scope started".to_owned()))
+	}
+
+	async fn start_transient(
+		connection: &Connection,
+		name: &str,
+		properties: Vec<(&str, Value<'_>)>,
+	) -> zbus::Result<OwnedObjectPath> {
 		let auxiliary: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
-		let job: OwnedObjectPath = connection
+		connection
 			.call_method(
 				Some(SYSTEMD),
 				SYSTEMD_PATH,
@@ -302,15 +341,7 @@ mod platform {
 			)
 			.await?
 			.body()
-			.deserialize()?;
-		while let Some(signal) = removed.next().await {
-			let (_, path, _, result): (u32, OwnedObjectPath, String, String) =
-				signal?.body().deserialize()?;
-			if path == job {
-				return Ok(result);
-			}
-		}
-		Err(zbus::Error::Failure("the bus closed before the scope started".to_owned()))
+			.deserialize()
 	}
 
 	/// This process's descendants in `cgroup`, by their numbers in its PID
