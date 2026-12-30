@@ -116,8 +116,8 @@ interface Owned extends Held {
 	stillAt?: ConversationRecord;
 	/** Its messages the session refused for what passes by itself, one per item: the supervisor is woken once it passed. */
 	refusals: Refusal[];
-	/** The message of the supervisor's whose answer it was woken for. */
-	answerTold?: string;
+	/** The supervisor's messages whose answers it was woken for, by number. */
+	answersTold: Set<string>;
 }
 
 /** A message the session refused for what passes by itself: what it was about, when, and how it passes. */
@@ -465,6 +465,7 @@ export class Supervisor {
 				collected: [],
 				unread: [],
 				refusals: [],
+				answersTold: new Set(),
 			};
 			await this.#attach(owned, this.#peerOf(owned)?.sessionFile ?? owned.file);
 			if (!this.#isCurrent(epoch)) return;
@@ -816,23 +817,26 @@ export class Supervisor {
 	}
 
 	/**
-	 * What `records`, just seen, answer of the supervisor's: its last message about an item, once; and what passed of
-	 * the refusals it waits out, by the session's answer or by their time. Woken, it decides anew on what it sees.
+	 * What `records`, just seen, answer of the supervisor's: its messages about an item of this assignment, each once;
+	 * and what passed of the refusals it waits out, by the session's answer or by their time. Woken, it decides anew on
+	 * what it sees.
 	 */
 	#answered(epoch: Epoch, owned: Owned, name: string, records: readonly ConversationRecord[]): Wake[] {
 		const now = this.#now();
 		const answer = records.findLast(record => record.kind === "answer");
 		const wakes: Wake[] = [];
-		// Its own message of this assignment, by its number: the answer that ended the turn it went into.
-		const said = this.#said(epoch, owned).findLast(each => each.assignment === owned.since);
-		const reply = said && records.find(record => record.kind === "answer" && record.submission === said.submission);
-		if (said?.item && reply && owned.answerTold !== said.submission) {
-			owned.answerTold = said.submission;
-			const item = owned.ledger.find(each => each.name === said.item);
+		// Its own messages of this assignment, by their number: the answer that ended the turn each went into.
+		for (const said of this.#said(epoch, owned)) {
+			if (!said.item || said.assignment !== owned.since || owned.answersTold.has(said.submission)) continue;
+			const reply = records.find(
+				record => record.kind === "answer" && record.submissions?.includes(said.submission),
+			);
+			if (!reply) continue;
+			owned.answersTold.add(said.submission);
 			wakes.push({
 				text: `${name} answered your message about "${said.item}" of ${localMinute(said.at)}.`,
 				at: reply.at,
-				item,
+				item: owned.ledger.find(each => each.name === said.item),
 			});
 		}
 		const passed = owned.refusals.filter(refusal =>

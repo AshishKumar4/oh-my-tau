@@ -4,7 +4,7 @@ A supervisor is an ordinary terminal session that owns other sessions and keeps 
 
 ## Who supervises whom
 
-Sessions go by their title, else by their folder; two of one name go by it with the end of their id (the start of an id is its time, the same for sessions started together). A name picks a session only when it names exactly one; an id the supervisor no longer owns names no other.
+Sessions go by their title, else by their folder; two of one name go by it with the end of their id (the start of an id is its time, the same for sessions started together). A name picks a session only when it names exactly one; a number of `/supervise` is the session its last list showed by it, refused once that one no longer runs; an id the supervisor no longer owns names no other.
 
 The supervised session knows; nobody else decides. `/supervise` in the supervisor lists the running sessions; `/supervise 1, 3` or `/supervise api, web` asks each of those, through its own socket (`supervise_assign`), to take this conversation as its supervisor, naming the conversation it means and the supervisor it takes over from, as the user saw them; `/supervise off` lets go of all (`supervise_release`). The session checks both, and again once its file is there, then writes a `supervised-by` entry naming its own conversation id, the supervisor's, and since when, and gives the supervisor a token. That record holds:
 
@@ -53,7 +53,7 @@ The session lets a message in only now, in one step with its going in (`supervis
 - not while its agent waits for the user's answer to a question; a supervisor's queued message never closes such a dialog;
 - not while the supervisor's last message about the same ledger item has had no answer: a turn that ended after it.
 
-A refusal of these kinds passes by itself, and the session says how: with its next answer, or at a time (the quiet time, a draft left alone). The supervisor remembers it with its item and is woken once it passed, with what it sees then, to decide anew; code never sends it. It is told so, and neither sleeps nor polls. The session's answer to a supervisor's message about an item wakes it as well: the answer that ended the turn the message went into, which the conversation marks with the message's number. A refusal because the user's newest words are unread passes by nothing of the session's: the supervisor reads them.
+A refusal of these kinds passes by itself, and the session says how: with its next answer, or at a time (the quiet time, a draft left alone). The supervisor remembers it with its item and is woken once it passed, with what it sees then, to decide anew; code never sends it. It is told so, and neither sleeps nor polls. The session's answer to a supervisor's message about an item wakes it as well: the answer that ended the turn the message went into, which the conversation marks with the numbers of every supervisor's message before it. A refusal because the user's newest words are unread passes by nothing of the session's: the supervisor reads them.
 
 Its terminal shows a supervisor's message as the supervisor's from its first row on, live and resumed, under "supervisor" and whole, as the user's own prompt is, and says quietly when a supervision begins and when it ends. A suggested next message in an empty composer is no draft of the user's.
 

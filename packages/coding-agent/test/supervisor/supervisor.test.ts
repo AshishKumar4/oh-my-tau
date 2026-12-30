@@ -30,6 +30,8 @@ import { type OwnedSource, OwnedWatch } from "@oh-my-pi/pi-coding-agent/supervis
 import { type Courier, Refused, type SayRequest } from "@oh-my-pi/pi-coding-agent/supervisor/session-link";
 import { inWindow } from "@oh-my-pi/pi-coding-agent/session/time-window";
 import { Supervised, SUPERVISED_BY_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/supervised";
+import { bindSupervisor } from "@oh-my-pi/pi-coding-agent/supervisor/index";
+import { handleSuperviseTui } from "@oh-my-pi/pi-coding-agent/supervisor/supervise-command";
 import { Supervisor } from "@oh-my-pi/pi-coding-agent/supervisor/supervisor";
 import { SUPERVISION_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/supervision";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -419,7 +421,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		expect((await owned.users()).filter(user => user.text === "Status?")).toHaveLength(1);
 		// The answer that ended the turn it went into carries its number.
 		const reply = (await readConversation(owned.file)).find(record => record.text === "Understood: Status?");
-		expect(reply?.submission).toBe("s-3");
+		expect(reply?.submissions).toEqual(["s-3"]);
 		// Its terminal shows it as the supervisor's, never as the owner's own prompt: live after the turn, and resumed.
 		const shownAsSupervisors = (screen: string[]) => {
 			const body = screen.findIndex(row => row.trimEnd().endsWith("Status?"));
@@ -634,6 +636,50 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			second.authStorage.close();
 		}
 	}, 30_000);
+
+	it("takes a number of /supervise for the session the list showed by it, and none that no longer runs", async () => {
+		const { session, authStorage } = supervisorSession(home);
+		const peer = (pid: number, sessionId: string, title: string): MeshPeer => ({
+			pid,
+			project: home.path(),
+			sessionFile: null,
+			sessionId,
+			status: "idle",
+			agents: [],
+			title,
+		});
+		let room = [peer(11, "a", "Api"), peer(12, "b", "Web")];
+		const unbind = bindSupervisor(session, () => room);
+		const said: string[] = [];
+		const ctx = {
+			session,
+			composer: { clearDraft() {} },
+			showStatus: (text: string) => said.push(text),
+			showWarning: (text: string) => said.push(text),
+			showHookConfirm: async () => false,
+		};
+		const supervise = (args: string) =>
+			handleSuperviseTui({ name: "supervise", args, text: `/supervise ${args}` }, {
+				ctx,
+				draftDetached: true,
+			} as never);
+		try {
+			await supervise("1");
+			expect(said.at(-1)).toContain("/supervise alone lists");
+			await supervise("");
+			expect(said.at(-1)).toContain("1. Api");
+			// The first of the list ends: its number is no other session's.
+			room = [peer(12, "b", "Web")];
+			await supervise("1");
+			expect(said.at(-1)).toBe("1. Api no longer runs: /supervise alone lists them anew.");
+			await supervise("3");
+			expect(said.at(-1)).toContain("The list shows no 3");
+		} finally {
+			unbind();
+			await session.dispose();
+			authStorage.close();
+		}
+	});
 
 	it("keeps who supervises a session in the session itself: not in a fork, not back on an older branch, no chains", async () => {
 		const cwd = home.join("supervised");
@@ -1024,13 +1070,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				expect(woken).toContain("is free again");
 				expect(woken).not.toContain("answered your message");
 				expect(session.said.map(each => each.item)).toEqual(["tabs", "docs"]);
-				// The answer to the turn its message about the docs went into, by its number, wakes it too.
-				records.push({
-					...answer("a2", "Docs are in.", Date.now() + 2_000),
-					submission: session.said[1]!.submission,
-				});
+				// One answer ends the turn both its messages went into: each is answered, and wakes it once.
+				const both = session.said.map(each => each.submission);
+				records.push({ ...answer("a2", "Tabs and docs are in.", Date.now() + 2_000), submissions: both });
 				await supervisor.look();
-				expect(JSON.stringify(agent.agent.state.messages)).toContain('answered your message about \\"docs\\"');
+				const answered = JSON.stringify(agent.agent.state.messages);
+				expect(answered).toContain('answered your message about \\"docs\\"');
+				expect(answered).toContain('answered your message about \\"tabs\\"');
 			} finally {
 				supervisor.close();
 				await agent.dispose();

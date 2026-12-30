@@ -10,6 +10,9 @@ import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../slash-comman
 import { supervisorOf } from ".";
 import { sessionName } from "./names";
 
+/** What each supervisor's last list showed: its numbers are those sessions, by their conversation, as they were named. */
+const listed = new WeakMap<object, { sessionId: string; name: string }[]>();
+
 export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
 	const { ctx } = runtime;
 	clearSubmittedText(runtime);
@@ -27,6 +30,10 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	};
 	const args = command.args.trim();
 	if (!args) {
+		listed.set(
+			supervisor,
+			candidates.map(peer => ({ sessionId: peer.sessionId!, name: titleOf(peer) })),
+		);
 		if (candidates.length === 0) return ctx.showStatus("No other session runs now.");
 		const rows = candidates.map((peer, index) => {
 			const by = holder(peer);
@@ -51,6 +58,17 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 		.split(",")
 		.map(part => part.trim())
 		.filter(Boolean)) {
+		const number = Number(wanted);
+		if (Number.isInteger(number) && number >= 1) {
+			// A number is one of the list the owner saw, and the session it showed, or nothing.
+			const shown = listed.get(supervisor)?.[number - 1];
+			if (!shown) return ctx.showWarning(`The list shows no ${number}: /supervise alone lists the sessions.`);
+			const peer = candidates.find(each => each.sessionId === shown.sessionId);
+			if (!peer)
+				return ctx.showWarning(`${number}. ${shown.name} no longer runs: /supervise alone lists them anew.`);
+			if (!chosen.includes(peer)) chosen.push(peer);
+			continue;
+		}
 		const found = pick(candidates, wanted, titleOf);
 		if (found.length !== 1) {
 			return ctx.showWarning(
@@ -84,10 +102,8 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	ctx.showStatus(`Supervising ${chosen.map(titleOf).join(", ")}.`);
 }
 
-/** The sessions of the list `wanted` names: by its number, its name or id, else the names that contain it. One is a pick. */
+/** The running sessions `wanted` names: by their name or id, else the names that contain it. One is a pick. */
 function pick(candidates: readonly MeshPeer[], wanted: string, titleOf: (peer: MeshPeer) => string): MeshPeer[] {
-	const number = Number(wanted);
-	if (Number.isInteger(number) && number >= 1) return candidates.slice(number - 1, number);
 	const lower = wanted.toLowerCase();
 	const exact = candidates.filter(peer => titleOf(peer).toLowerCase() === lower || peer.sessionId === wanted);
 	if (exact.length > 0) return exact;

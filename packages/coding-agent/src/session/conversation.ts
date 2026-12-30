@@ -54,8 +54,8 @@ export interface ConversationRecord {
 	 * answer to something else that started a turn (a background job's result, a message of another agent).
 	 */
 	to?: "user" | "notice";
-	/** Set on the first answer after a message a supervisor wrote in the user's voice: that message's number. */
-	submission?: string;
+	/** Set on an answer that is the first after messages a supervisor wrote in the user's voice: their numbers, oldest first. */
+	submissions?: string[];
 }
 
 /** The user's own words in one message: their text, and the question they answered when they answered one. */
@@ -237,7 +237,10 @@ export class ConversationSorter {
 		if (message.role === "assistant") return this.#reply(entry, message);
 		// A supervisor's message is none of the user's words: the first answer after it is the one to it.
 		if (message.role === "user" && message.sentBy !== undefined) {
-			if (this.#unclaimed && message.submission !== undefined) this.#unclaimed.submission = message.submission;
+			// Read newest first: an older one goes before those already there.
+			if (this.#unclaimed && message.submission !== undefined) {
+				this.#unclaimed.submissions = [message.submission, ...(this.#unclaimed.submissions ?? [])];
+			}
 			return undefined;
 		}
 		const words = userWordsOf(message);

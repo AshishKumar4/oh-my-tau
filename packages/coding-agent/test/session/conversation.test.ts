@@ -279,6 +279,27 @@ describe("conversation layer of a session file", () => {
 		);
 	});
 
+	it("marks the answer after a supervisor's messages with all their numbers, none of them the user's words", async () => {
+		using dir = TempDir.createSync("@omp-conversation-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		manager.appendMessage(user("Use tabs and write the docs.", T0));
+		manager.appendMessage(assistant([{ type: "text", text: "On it." }], "stop", T0 + 1));
+		// Two of the supervisor's messages before one answer, and one before the next.
+		manager.appendMessage(user("Tabs?", T0 + 2, { sentBy: "sup", submission: "s-1" }));
+		manager.appendMessage(user("Docs?", T0 + 3, { sentBy: "sup", submission: "s-2" }));
+		manager.appendMessage(assistant([{ type: "text", text: "Both are in." }], "stop", T0 + 4));
+		manager.appendMessage(user("Tests?", T0 + 5, { sentBy: "sup", submission: "s-3" }));
+		manager.appendMessage(assistant([{ type: "text", text: "They pass." }], "stop", T0 + 6));
+		await manager.ensureOnDisk();
+		const records = await readConversation(manager.getSessionFile()!);
+		expect(records.map(record => [record.kind, record.text, record.submissions])).toEqual([
+			["user", "Use tabs and write the docs.", undefined],
+			["answer", "On it.", undefined],
+			["answer", "Both are in.", ["s-1", "s-2"]],
+			["answer", "They pass.", ["s-3"]],
+		]);
+	});
+
 	it("reads what the user typed in place of what a hook wrote, and nothing of a message none of which is theirs", () => {
 		const skill = (authored?: "") => ({
 			role: "custom" as const,
