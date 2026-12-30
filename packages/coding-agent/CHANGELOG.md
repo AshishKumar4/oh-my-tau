@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The daemon's agent room writes each state out once for all members, not once per member, and a member that reads more slowly than another advertises gets only the newest of each state once it drained: one member advertising megabytes of state many times a second no longer keeps the daemon's main thread busy and its memory growing until no one else can join
 - The phone's and apps' list of sessions no longer waits for the daemon: the service lists every running session whose socket answers, with its title and where it works told over that socket, and the daemon's room only adds sessions of older builds and tells of ends sooner. A daemon too busy to answer is asked again after 1 s, doubling to a minute, by the service and by every session, which now also joins later when its first attempt failed
 - A Mnemopi retain reads only the messages after what it retained before, not the whole transcript: a fork of a long session no longer stands still for seconds to store its last turns
 - A forked or moved session no longer retains to Mnemopi the whole history it carried over as one memory of tens of megabytes: with no memory of its own yet, it starts 64 turns back from its end, so what its first conversation left unretained is kept and at most those turns are stored again. A failed store keeps the cursor for the next retain
