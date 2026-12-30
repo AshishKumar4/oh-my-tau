@@ -11,14 +11,26 @@ const MINUTE = 60_000;
 const count = (text: string) => Math.ceil(text.length / 4);
 
 /** A conversation, each message `at` minutes before {@link NOW}. */
-function conversation(steps: ({ user: string } | { answer: string } | { ask: string })[]): SessionManager {
+type Step = { user: string } | { answer: string } | { ask: string } | { answered: string; question: string };
+
+function conversation(steps: Step[]): SessionManager {
 	const manager = SessionManager.inMemory();
 	steps.forEach((step, index) => {
 		const at = NOW - (steps.length - index) * MINUTE;
 		setSystemTime(new Date(at));
 		if ("user" in step) manager.appendMessage({ role: "user", content: step.user, timestamp: at });
 		else if ("answer" in step) manager.appendMessage({ ...assistant(MODEL, step.answer), timestamp: at });
-		else {
+		else if ("answered" in step) {
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: `ask-${index - 1}`,
+				toolName: "ask",
+				content: [{ type: "text", text: step.answered }],
+				details: { answers: [{ question: step.question, answer: step.answered }] },
+				isError: false,
+				timestamp: at,
+			});
+		} else {
 			const asking: AssistantMessage = {
 				...assistant(MODEL, ""),
 				content: [
@@ -100,5 +112,38 @@ describe("the agent's own answers in the block", () => {
 
 		expect(reground.kind).toBe("message");
 		expect(reground.kind === "message" && reground.message.content).toContain("CLAIM: shipped");
+	});
+
+	it("give the words back what whole answers leave of their floor", () => {
+		// The floor holds the newest short answer; the long one before it does not fit what is left of it.
+		const manager = conversation([
+			...Array.from({ length: 80 }, (_, index) => ({ user: `WORDS-${index} ${"keep this rule ".repeat(8)}` })),
+			{ answer: `CLAIM-LONG ${"did it ".repeat(300)}` },
+			{ user: "and the docs?" },
+			{ answer: "CLAIM-SHORT: done" },
+		]);
+		const withAnswers = block(manager, 1_500, true);
+		const wordsOnly = block(manager, 1_500, false);
+
+		expect(withAnswers).toContain("CLAIM-SHORT: done");
+		expect(occurrences(withAnswers, "WORDS-")).toBeGreaterThanOrEqual(occurrences(wordsOnly, "WORDS-") - 2);
+	});
+
+	it("keep a message with the link of what it cut within its quarter of the block", () => {
+		const question = `QUESTION ${"which cluster takes the run ".repeat(40)}`;
+		const manager = conversation([
+			{ user: "RULE: ask before you deploy" },
+			{ ask: question },
+			// The user's answer nearly fills a quarter on its own; the question beside it must give way, link included.
+			{ answered: `ANSWERED ${"the second cluster, as before ".repeat(98)}`, question },
+		]);
+		const tokens = 3_000;
+		const shown = block(manager, tokens, false);
+		const start = shown.indexOf("\n\n[", shown.indexOf("RULE:"));
+		const message = shown.slice(start, shown.indexOf("\n</user-words>"));
+
+		expect(message).toContain("ANSWERED");
+		expect(message).toContain("conversation?entry=");
+		expect(count(message)).toBeLessThanOrEqual(tokens / 4 + 1);
 	});
 });

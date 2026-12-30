@@ -403,13 +403,14 @@ export class UserWordsCollector {
 	}
 
 	/**
-	 * The block as the model reads it, "" when it holds no message. The answers keep their floor as far as they need
-	 * it; the user's words take what is left, newest first, and the answers what the words leave. The whole block is
+	 * The block as the model reads it, "" when it holds no message. The answers keep their floor as far as their newest
+	 * whole answers fill it; the user's words take what is left, newest first, and the answers what the words leave. The whole block is
 	 * counted once more, and while it is over its tokens the oldest message goes of the side past its share.
 	 */
 	render(): string {
 		this.#settle();
-		const answersFloor = Math.min(this.#options.answers?.floor ?? 0, this.#answersTokens);
+		// The floor holds the newest whole answers that fit it; what they leave of it goes back to the words.
+		const answersFloor = tokensOf(newestWithin(this.#answers, this.#options.answers?.floor ?? 0));
 		const words = newestWithin(this.#words, this.#budget - answersFloor);
 		const answers = newestWithin(this.#answers, this.#budget - tokensOf(words));
 		let wordsOlder = this.#full || words.length < this.#words.length;
@@ -478,8 +479,9 @@ export class UserWordsCollector {
 		const share = this.#options.tokens / MESSAGE_SHARE;
 		const whole = priced(text, question);
 		if (whole.tokens <= share) return whole;
-		// The question shares the message's room with what was said and is cut first; then the rest.
-		const noQuestion: Shown = { text: "", cuts: [] };
+		// The question shares the message's room with what was said and is cut first; then the rest. A question cut
+		// away still counts toward the link to the whole message, which is priced with it.
+		const noQuestion = keepChars(question, 0);
 		if (question.text && priced(text, noQuestion).tokens <= share) {
 			return mostWithin(question.text.length, chars => priced(text, keepChars(question, chars)), share);
 		}
