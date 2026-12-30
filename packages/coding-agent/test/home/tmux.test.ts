@@ -101,6 +101,19 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
+		"lists the folder of a window as it is, with a newline, control characters, backslashes, $ and |",
+		async () => {
+			await using lab = new Lab();
+			const folder = lab.path("a\nb\x01c\\1 $HOME;d\x1fe|f");
+			fs.mkdirSync(folder);
+			await lab.tmux(["new-session", "-d", "-s", "work", "-c", folder, "--", "cat"]);
+			const [window] = await lab.windows();
+			expect(window?.cwd).toBe(folder);
+		},
+		TEST_MS,
+	);
+
+	it(
 		"pictures the active pane in true color and wide characters, every row on its own, or the pane asked for",
 		async () => {
 			await using lab = new Lab();

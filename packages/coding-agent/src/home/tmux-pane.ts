@@ -17,10 +17,11 @@ import {
 	checkVersion,
 	commandLine,
 	commandText,
-	FIELD,
 	idOf,
 	MISSING,
 	quote,
+	recordFormat,
+	recordsOf,
 	type Target,
 	tmux,
 	tmuxTarget,
@@ -106,14 +107,10 @@ const PICTURE = [
 
 export type Picture = Record<(typeof PICTURE)[number], string>;
 
-function fieldsOf<const K extends readonly string[]>(keys: K, line: string): Record<K[number], string> {
-	const values = line.split(FIELD);
+/** `keys` as tmux printed them of a {@link recordFormat} of them in `text`; none it did not print, empty. */
+function fieldsOf<const K extends readonly string[]>(keys: K, text: string): Record<K[number], string> {
+	const values = recordsOf(text)[0] ?? [];
 	return Object.fromEntries(keys.map((key, at) => [key, values[at] ?? ""])) as Record<K[number], string>;
-}
-
-/** The format that prints `keys` as one line. */
-function formatOf(keys: readonly string[]): string {
-	return keys.map(key => `#{${key}}`).join(FIELD);
 }
 
 function moveTo(row: number, column: number): string {
@@ -733,14 +730,14 @@ class WindowSize {
 	 * its own, since the one of the pane may be gone. The sizer's name is this process's and this sizer's alone.
 	 */
 	async #markOfOwn(): Promise<string | undefined> {
-		const format = `#{pid}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_BY}}`;
+		const format = recordFormat(["pid", SIZER, SIZED_BY]);
 		const shown = await tmux(this.#target.server, ["display-message", "-p", "-t", this.#window, format]).catch(
 			error => {
 				logger.debug("Could not read the marks of a tmux window", { error: String(error) });
 				return "";
 			},
 		);
-		const [pid, sizer, mark] = shown.trimEnd().split(FIELD);
+		const [pid, sizer, mark] = recordsOf(shown)[0] ?? [];
 		return pid === this.#target.pid && sizer === this.owner && mark ? mark : undefined;
 	}
 
@@ -998,7 +995,7 @@ export class TmuxPane implements OpenPane {
 			tmux(
 				target.server,
 				commandLine(
-					["display-message", "-p", "-t", tmuxTarget(target), formatOf(FACTS)],
+					["display-message", "-p", "-t", tmuxTarget(target), recordFormat(FACTS)],
 					["list-panes", "-s", "-t", tmuxTarget(target), "-F", "#{pane_id}"],
 				),
 			),
@@ -1103,7 +1100,7 @@ export class TmuxPane implements OpenPane {
 		}
 		const target = quote(ids.target);
 		const lines = [
-			`display-message -p -t ${target} ${quote(formatOf(PICTURE))}`,
+			`display-message -p -t ${target} ${quote(recordFormat(PICTURE))}`,
 			`capture-pane -p -e -N -S - -E - -t ${target}`,
 			`capture-pane -p -e -N -a -q -t ${target}`,
 			// Of the same rows, a line of each line the program wrote: which rows a wrap goes on in.
@@ -1128,7 +1125,7 @@ export class TmuxPane implements OpenPane {
 		const ids = this.#ids;
 		if (!ids) return;
 		const [facts, main, saved, joined] = replies;
-		const picture = fieldsOf(PICTURE, facts?.lines[0] ?? "");
+		const picture = fieldsOf(PICTURE, facts?.lines.join("\n") ?? "");
 		const intact = replies.length === asked.count && replies.every(reply => reply.ok);
 		// The pane is gone, runs another program, or remain-on-exit holds it dead: Home goes back, and says so if the
 		// pane never showed.
