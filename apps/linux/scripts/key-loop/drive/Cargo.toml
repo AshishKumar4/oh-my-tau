@@ -1,0 +1,18 @@
+[package]
+name = "drive"
+description = "Keys, the pointer and pictures on a headless wlroots desktop, for the key loop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Its own workspace: the app's build does not need it.
+[workspace]
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+xkbcommon = "0.8"
+png = "0.17"
+memfd = "0.6"

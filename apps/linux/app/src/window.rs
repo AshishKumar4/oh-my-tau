@@ -1,0 +1,660 @@
+//! The window: the sidebar at the left, always there, full or as tiles, and the parts beside it. Below a width a
+//! phone would have, the full sidebar covers the parts while it is open.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::glib::{self, ControlFlow};
+use gtk::{gdk, gio};
+
+use crate::computer::{Change, Computer};
+use crate::deck::{Deck, Part};
+use crate::look;
+use crate::settings::Settings;
+use crate::sidebar::{Entry, Sidebar};
+use crate::{new_session, palette, prefs};
+
+pub struct Window {
+	pub window: adw::ApplicationWindow,
+	split: adw::OverlaySplitView,
+	sidebar: Rc<Sidebar>,
+	deck: Rc<Deck>,
+	toasts: adw::ToastOverlay,
+	/// The computers, in the order the owner gave them; the owner can change them while the app runs.
+	computers: RefCell<Vec<Rc<Computer>>>,
+	settings: Rc<RefCell<Settings>>,
+	/// When the usage was last asked for.
+	usage_at: std::cell::Cell<Option<std::time::Instant>>,
+	/// The owner chose to quit although something they wrote is not kept.
+	leaving: std::cell::Cell<bool>,
+	/// Sessions started from here; only the newest is waited for.
+	starts: std::cell::Cell<u64>,
+}
+
+/// The keys of the app, as in the contract's table for Linux.
+pub const KEYS: &[(&str, &[&str])] = &[
+	("win.new-session", &["<Control><Shift>n"]),
+	("win.new-terminal", &["<Control><Shift>t"]),
+	("win.switch", &["<Control><Shift>j"]),
+	("win.find", &["<Control><Shift>k"]),
+	("win.next-entry", &["<Control>Page_Down"]),
+	("win.previous-entry", &["<Control>Page_Up"]),
+	("win.next-attention", &["<Control><Shift>u"]),
+	("win.split-right", &["<Control><Shift>d"]),
+	("win.split-down", &["<Control><Shift>e"]),
+	("win.focus-left", &["<Control><Alt>Left"]),
+	("win.focus-right", &["<Control><Alt>Right"]),
+	("win.focus-up", &["<Control><Alt>Up"]),
+	("win.focus-down", &["<Control><Alt>Down"]),
+	("win.only", &["<Control><Shift>Return"]),
+	("win.close-part", &["<Control><Shift>w"]),
+	("app.preferences", &["<Control>comma"]),
+	("app.shortcuts", &["<Control>question"]),
+	("app.quit", &["<Control>q"]),
+];
+
+impl Window {
+	pub fn new(app: &adw::Application, computers: Vec<Rc<Computer>>, settings: Rc<RefCell<Settings>>) -> Rc<Window> {
+		let toasts = adw::ToastOverlay::new();
+		let toaster: Rc<dyn Fn(String)> = {
+			let toasts = toasts.clone();
+			Rc::new(move |text: String| toasts.add_toast(adw::Toast::builder().title(glib::markup_escape_text(&text)).timeout(6).build()))
+		};
+		let deck = Deck::new(settings.borrow().detail, toaster.clone());
+		let split = adw::OverlaySplitView::builder().min_sidebar_width(270.0).max_sidebar_width(340.0).sidebar_width_fraction(0.24).build();
+		let window = adw::ApplicationWindow::builder().application(app).title("Omoi").default_width(1320).default_height(860).build();
+		window.add_css_class("omoi");
+		let window_holder: Rc<RefCell<Option<std::rc::Weak<Window>>>> = Rc::default();
+		let on_open: Rc<dyn Fn(&Entry)> = {
+			let holder = window_holder.clone();
+			Rc::new(move |entry: &Entry| {
+				if let Some(window) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+					window.open(entry);
+				}
+			})
+		};
+		let on_new: Rc<dyn Fn()> = {
+			let holder = window_holder.clone();
+			Rc::new(move || {
+				if let Some(window) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+					window.new_session();
+				}
+			})
+		};
+		let show_full: Rc<dyn Fn()> = {
+			let split = split.clone();
+			Rc::new(move || split.set_show_sidebar(true))
+		};
+		let sidebar = Sidebar::new(on_open, on_new, show_full);
+		let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+		content.append(&sidebar.slim);
+		content.append(&deck.root);
+		split.set_sidebar(Some(&sidebar.root));
+		split.set_content(Some(&content));
+		toasts.set_child(Some(&split));
+		window.set_content(Some(&toasts));
+		window.set_size_request(360, 300);
+		let narrow = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 760sp").expect("a breakpoint"));
+		narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+		window.add_breakpoint(narrow);
+
+		let this = Rc::new(Window { window, split, sidebar, deck, toasts, computers: RefCell::new(computers.clone()), settings, usage_at: std::cell::Cell::new(None), leaving: std::cell::Cell::new(false), starts: std::cell::Cell::new(0) });
+		*window_holder.borrow_mut() = Some(Rc::downgrade(&this));
+		this.sidebar.set_computers(&computers);
+		for computer in &computers {
+			this.watch(computer);
+		}
+		let sidebar = Rc::downgrade(&this.sidebar);
+		let shows = Rc::downgrade(&this);
+		this.deck.set_window(crate::deck::Window {
+			focused: Rc::new(move |key| {
+				if let Some(sidebar) = sidebar.upgrade() {
+					sidebar.set_open(key);
+				}
+			}),
+			show_sidebar: Rc::new(move || {
+				if let Some(window) = shows.upgrade() {
+					window.split.set_show_sidebar(true);
+					window.sidebar.focus();
+				}
+			}),
+		});
+		this.split.set_show_sidebar(!this.settings.borrow().slim);
+		this.connect_slim();
+		this.install_actions();
+		this.connect_keys();
+		this.connect_usage();
+		this.connect_closing();
+		this
+	}
+
+	/// The app ends once everything written is on disk; when something cannot be kept, the owner hears it and chooses.
+	fn connect_closing(self: &Rc<Self>) {
+		let weak = Rc::downgrade(self);
+		self.window.connect_close_request(move |window| {
+			let Some(this) = weak.upgrade() else { return glib::Propagation::Proceed };
+			if this.leaving.get() {
+				return glib::Propagation::Proceed;
+			}
+			// The window waits, without holding up the app, until everything written is on disk. It takes nothing new
+			// meanwhile, so that what it waits for is all there is; staying gives the keys back where they were.
+			let focused = gtk::prelude::GtkWindowExt::focus(window);
+			this.split.set_sensitive(false);
+			let kept: Vec<_> = this.computers().iter().map(|computer| computer.keep_all()).collect();
+			let (weak, window) = (Rc::downgrade(&this), window.clone());
+			glib::spawn_future_local(async move {
+				let mut lost = Vec::new();
+				for kept in kept {
+					lost.extend(kept.await);
+				}
+				let Some(this) = weak.upgrade() else { return };
+				if lost.is_empty() {
+					this.leaving.set(true);
+					window.close();
+				} else {
+					this.ask_to_leave(&window, &lost, focused);
+				}
+			});
+			glib::Propagation::Stop
+		});
+	}
+
+	/// Something written would be lost: the owner hears what, and chooses.
+	fn ask_to_leave(self: &Rc<Self>, window: &adw::ApplicationWindow, lost: &[crate::computer::Loss], focused: Option<gtk::Widget>) {
+		use crate::computer::Loss;
+		let unsent: Vec<String> = lost.iter().filter_map(|loss| if let Loss::Unsent(name) = loss { Some(format!("<i>{}</i>", glib::markup_escape_text(name))) } else { None }).collect();
+		let mut said = Vec::new();
+		match unsent.as_slice() {
+			[] => {}
+			[one] => said.push(format!("Your message to {one} has not been sent, and it cannot be saved on this computer.")),
+			[rest @ .., last] => said.push(format!("Your messages to {} and {last} have not been sent, and they cannot be saved on this computer.", rest.join(", "))),
+		}
+		for loss in lost {
+			if let Loss::Unsaved(why) = loss {
+				said.push(format!("What you wrote could not be saved on this computer: {}", glib::markup_escape_text(why)));
+			}
+		}
+		let alert = adw::AlertDialog::builder()
+			.heading(if unsent.len() > 1 { "Quit and lose messages?" } else { "Quit and lose a message?" })
+			.body(said.join("\n\n"))
+			.body_use_markup(true)
+			.default_response("stay")
+			.close_response("stay")
+			.build();
+		alert.add_responses(&[("stay", "Stay"), ("quit", "Quit anyway")]);
+		alert.set_response_appearance("quit", adw::ResponseAppearance::Destructive);
+		let leaving = Rc::downgrade(self);
+		let target = window.clone();
+		alert.connect_response(None, move |_, response| {
+			let Some(this) = leaving.upgrade() else { return };
+			if response == "quit" {
+				this.leaving.set(true);
+				target.close();
+			} else {
+				this.split.set_sensitive(true);
+				if let Some(focused) = &focused {
+					focused.grab_focus();
+				}
+			}
+		});
+		alert.present(Some(window));
+	}
+
+	/// The usage of the first computer is asked for when it comes, and when the owner comes back after a while; never
+	/// by a timer.
+	fn connect_usage(self: &Rc<Self>) {
+		let weak = Rc::downgrade(self);
+		self.window.connect_is_active_notify(move |window| {
+			let Some(this) = weak.upgrade() else { return };
+			let stale = this.usage_at.get().is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
+			if window.is_active() && stale {
+				this.ask_usage();
+			}
+		});
+	}
+
+	pub fn computers(&self) -> Vec<Rc<Computer>> {
+		self.computers.borrow().clone()
+	}
+
+	fn is_first(&self, computer: &Rc<Computer>) -> bool {
+		self.computers.borrow().first().is_some_and(|first| Rc::ptr_eq(first, computer))
+	}
+
+	/// The computers the owner chose now: those that stay go on as they are, new ones connect, and the ones taken away
+	/// let go of their parts and their connection.
+	pub fn set_computers(self: &Rc<Self>, configs: &[crate::settings::ComputerConfig]) {
+		let old = self.computers();
+		let next: Vec<Rc<Computer>> = configs
+			.iter()
+			.map(|config| {
+				old.iter().find(|known| known.config == *config).cloned().unwrap_or_else(|| {
+					let computer = Computer::new(config.clone());
+					self.watch(&computer);
+					computer.start();
+					computer
+				})
+			})
+			.collect();
+		for gone in old.iter().filter(|known| !next.iter().any(|kept| Rc::ptr_eq(kept, known))) {
+			self.deck.forget(gone);
+		}
+		*self.computers.borrow_mut() = next.clone();
+		self.sidebar.set_computers(&next);
+		self.apply_look();
+	}
+
+	/// What the window follows of a computer: its lists, its theme and usage when it is the first, and why it cannot be
+	/// reached, said once.
+	fn watch(self: &Rc<Self>, computer: &Rc<Computer>) {
+		self.sidebar.watch(computer);
+		self.deck.watch(computer);
+		let weak = Rc::downgrade(self);
+		let me = Rc::downgrade(computer);
+		let told: RefCell<Option<String>> = RefCell::default();
+		let was = RefCell::new(computer.state());
+		computer.listen(move |change| {
+			let (Some(window), Some(computer)) = (weak.upgrade(), me.upgrade()) else { return ControlFlow::Break };
+			match change {
+				Change::Theme if window.is_first(&computer) => window.apply_look(),
+				Change::State => {
+					let now = computer.state();
+					// A lost connection is told at once, also one that comes back soon.
+					if *was.borrow() == crate::computer::State::Live && now == crate::computer::State::Reconnecting {
+						window.toast(&format!("Connection to {} lost. Reconnecting.", computer.name()));
+					}
+					*was.borrow_mut() = now;
+					if computer.state() == crate::computer::State::Live && window.is_first(&computer) {
+						window.ask_usage();
+					}
+					// Each reason once, not again at every try that ends the same way; once live, anew.
+					match computer.state() {
+						crate::computer::State::Live => *told.borrow_mut() = None,
+						crate::computer::State::Away(why) | crate::computer::State::Refused(why) if told.borrow().as_ref() != Some(&why) => {
+							window.toast(&format!("{}: {}", computer.name(), why.lines().last().unwrap_or(&why)));
+							*told.borrow_mut() = Some(why);
+						}
+						_ => {}
+					}
+				}
+				_ => {}
+			}
+			ControlFlow::Continue
+		});
+	}
+
+	/// The usage of the first computer: an answer of one that is not first any more by then is dropped.
+	fn ask_usage(self: &Rc<Self>) {
+		self.usage_at.set(Some(std::time::Instant::now()));
+		let Some(first) = self.computers.borrow().first().cloned() else { return };
+		let call = first.ask::<omoi_core::hub::Usage>(&omoi_core::hub::Request::Usage);
+		let weak = Rc::downgrade(self);
+		glib::spawn_future_local(async move {
+			let (Ok(usage), Some(window)) = (call.await, weak.upgrade()) else { return };
+			if window.is_first(&first) {
+				window.sidebar.show_usage(&usage);
+			}
+		});
+	}
+
+	pub fn present(&self) {
+		self.window.present();
+	}
+
+	fn toast(&self, text: &str) {
+		self.toasts.add_toast(adw::Toast::builder().title(glib::markup_escape_text(text)).timeout(6).build());
+	}
+
+	/// The tiles stand in for the sidebar whenever it is not beside the parts.
+	fn connect_slim(self: &Rc<Self>) {
+		let update = {
+			let weak = Rc::downgrade(self);
+			move || {
+				if let Some(window) = weak.upgrade() {
+					let beside = window.split.shows_sidebar() && !window.split.is_collapsed();
+					window.sidebar.slim.set_visible(!beside);
+					window.deck.set_sidebar_beside(beside);
+				}
+			}
+		};
+		update();
+		let again = update.clone();
+		self.split.connect_show_sidebar_notify(move |_| again());
+		self.split.connect_collapsed_notify(move |_| update());
+	}
+
+	pub fn open(&self, entry: &Entry) {
+		self.deck.open(entry);
+		if self.split.is_collapsed() {
+			self.split.set_show_sidebar(false);
+		}
+	}
+
+	fn toggle_sidebar(&self) {
+		let show = !self.split.shows_sidebar();
+		self.split.set_show_sidebar(show);
+		if !self.split.is_collapsed() {
+			self.settings.borrow_mut().slim = !show;
+			self.settings.borrow().save();
+		}
+	}
+
+	fn focused_computer(&self) -> usize {
+		let focused = self.deck.focused().computer();
+		focused.and_then(|computer| self.computers.borrow().iter().position(|other| Rc::ptr_eq(other, &computer))).unwrap_or(0)
+	}
+
+	pub fn new_session(self: &Rc<Self>) {
+		// The part it opens in is the one that had the keys when it was asked for, while it shows what it showed then.
+		let part = Rc::downgrade(&self.deck.focused());
+		let showed = self.deck.focused().key();
+		let weak = Rc::downgrade(self);
+		let started: Rc<dyn Fn(Rc<Computer>, i64)> = Rc::new(move |computer, pid| {
+			if let (Some(window), Some(part)) = (weak.upgrade(), part.upgrade()) {
+				window.open_started(computer, pid, &part, showed.clone());
+			}
+		});
+		let toast = self.toaster();
+		new_session::present(&self.window, &self.computers(), self.focused_computer(), started, toast);
+	}
+
+	/// The folder of what the focused part shows, where a new terminal or session starts.
+	fn focused_folder(&self) -> Option<(Rc<Computer>, String)> {
+		let part = self.deck.focused();
+		let entry = part.entry()?;
+		let cwd = match (&entry.row.session, &entry.row.terminal) {
+			(Some(session), _) => session.cwd.clone().unwrap_or_else(|| session.project.clone()),
+			(None, Some(terminal)) => terminal.cwd.clone(),
+			_ => return None,
+		};
+		Some((entry.computer, cwd))
+	}
+
+	/// A shell in the folder of what is open, or at home, in a tmux session of its own, in the focused part.
+	pub fn new_terminal(self: &Rc<Self>) {
+		let (computer, cwd) = match self.focused_folder() {
+			Some(found) => found,
+			None => {
+				let Some(computer) = self.computers.borrow().get(self.focused_computer()).cloned() else { return };
+				let Some(home) = computer.home() else {
+					self.toast("Open a session or terminal first: a new terminal starts in its folder.");
+					return;
+				};
+				(computer, home)
+			}
+		};
+		if !computer.has_terminals() {
+			self.toast(&format!("Update omp on {} to use its terminals here.", computer.name()));
+			return;
+		}
+		self.start_terminal(&self.deck.focused(), computer, cwd);
+	}
+
+	/// Starts a terminal for a part, which keeps what is typed until it is there.
+	fn start_terminal(self: &Rc<Self>, part: &Rc<Part>, computer: Rc<Computer>, cwd: String) {
+		let starting = self.deck.starting(part, &computer);
+		let call = computer.ask::<omoi_core::hub::StartedTerminal>(&omoi_core::hub::Request::Terminal(omoi_core::hub::TerminalAct::Start { cwd }));
+		let weak = Rc::downgrade(self);
+		let part = Rc::downgrade(part);
+		glib::spawn_future_local(async move {
+			let started = call.await;
+			let Some(window) = weak.upgrade() else { return };
+			let Some(part) = part.upgrade() else { return };
+			match started {
+				Ok(started) => {
+					computer.read_terminals().await;
+					window.deck.started(&part, &starting, &computer, &started.terminal.id);
+				}
+				Err(failure) => {
+					window.toast(&failure.to_string());
+					window.deck.started_not(&part, &starting);
+				}
+			}
+		});
+	}
+
+	/// A new part beside the focused one, with a new terminal in the same folder where the computer has them.
+	fn split(self: &Rc<Self>, orientation: gtk::Orientation) {
+		let folder = self.focused_folder().filter(|(computer, _)| computer.has_terminals());
+		let part = self.deck.split(orientation);
+		if let Some((computer, cwd)) = folder {
+			self.start_terminal(&part, computer, cwd);
+		}
+	}
+
+	/// Opens a session that was just started, once the list has it.
+	/// A session that was just started opens in the part that asked for it, once the list has it, while that part
+	/// still shows what it showed then. A newer start, a lost connection, another view in that part, or a minute
+	/// without the session ends the wait.
+	fn open_started(self: &Rc<Self>, computer: Rc<Computer>, pid: i64, part: &Rc<Part>, showed: Option<String>) {
+		let key = format!("{}/s{pid}", computer.config.id);
+		self.starts.set(self.starts.get() + 1);
+		let this = self.starts.get();
+		let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+		let part = Rc::downgrade(part);
+		let opens = move |window: &Rc<Window>| -> ControlFlow {
+			let Some(part) = part.upgrade() else { return ControlFlow::Break };
+			if window.starts.get() != this || part.key() != showed || std::time::Instant::now() > until {
+				return ControlFlow::Break;
+			}
+			match window.sidebar.entries().into_iter().find(|entry| entry.key() == key) {
+				Some(entry) => {
+					window.deck.open_in(&part, &entry);
+					ControlFlow::Break
+				}
+				None => ControlFlow::Continue,
+			}
+		};
+		if opens(self) == ControlFlow::Break {
+			return;
+		}
+		let weak = Rc::downgrade(self);
+		let me = Rc::downgrade(&computer);
+		let listening = computer.listen(move |change| {
+			let (Some(window), Some(computer)) = (weak.upgrade(), me.upgrade()) else { return ControlFlow::Break };
+			match change {
+				Change::State if computer.state() != crate::computer::State::Live => ControlFlow::Break,
+				Change::Sessions => opens(&window),
+				_ => ControlFlow::Continue,
+			}
+		});
+		// At the deadline it ends, also when nothing happens on the computer that would tell it to.
+		let me = Rc::downgrade(&computer);
+		glib::timeout_add_local_once(until.saturating_duration_since(std::time::Instant::now()), move || {
+			if let Some(computer) = me.upgrade() {
+				computer.stop_listening(&listening);
+			}
+		});
+	}
+
+	fn toaster(&self) -> Rc<dyn Fn(String)> {
+		let toasts = self.toasts.clone();
+		Rc::new(move |text: String| toasts.add_toast(adw::Toast::builder().title(glib::markup_escape_text(&text)).timeout(6).build()))
+	}
+
+	fn find(self: &Rc<Self>) {
+		let weak = Rc::downgrade(self);
+		let open: Rc<dyn Fn(&Entry)> = Rc::new(move |entry| {
+			if let Some(window) = weak.upgrade() {
+				window.open(entry);
+			}
+		});
+		let weak = Rc::downgrade(self);
+		let new: Rc<dyn Fn()> = Rc::new(move || {
+			if let Some(window) = weak.upgrade() {
+				window.new_session();
+			}
+		});
+		palette::present(&self.window, self.sidebar.entries(), vec![("New session".to_owned(), new)], open);
+	}
+
+	/// The entry `by` places after the one open, or the first.
+	fn step_entry(&self, by: isize) {
+		let entries = self.sidebar.entries();
+		if entries.is_empty() {
+			return;
+		}
+		let open = self.deck.focused().key();
+		let at = open.and_then(|key| entries.iter().position(|entry| entry.key() == key));
+		let next = match at {
+			Some(at) => (at as isize + by).rem_euclid(entries.len() as isize) as usize,
+			None => 0,
+		};
+		self.open(&entries[next]);
+	}
+
+	fn next_attention(&self) {
+		let entries = self.sidebar.entries();
+		let open = self.deck.focused().key();
+		let at = open.and_then(|key| entries.iter().position(|entry| entry.key() == key)).map_or(0, |at| at + 1);
+		let found = entries.iter().skip(at).chain(entries.iter().take(at)).find(|entry| entry.needs_you()).cloned();
+		match found {
+			Some(entry) => self.open(&entry),
+			None => self.toast("Nothing needs you now."),
+		}
+	}
+
+	fn install_actions(self: &Rc<Self>) {
+		let actions: Vec<(&str, Box<dyn Fn(&Rc<Window>)>)> = vec![
+			("new-session", Box::new(|window: &Rc<Window>| window.new_session())),
+			("find", Box::new(|window: &Rc<Window>| window.find())),
+			("new-terminal", Box::new(|window: &Rc<Window>| window.new_terminal())),
+			("switch", Box::new(|window: &Rc<Window>| window.deck.switch())),
+			("next-entry", Box::new(|window: &Rc<Window>| window.step_entry(1))),
+			("previous-entry", Box::new(|window: &Rc<Window>| window.step_entry(-1))),
+			("next-attention", Box::new(|window: &Rc<Window>| window.next_attention())),
+			("split-right", Box::new(|window: &Rc<Window>| window.split(gtk::Orientation::Horizontal))),
+			("split-down", Box::new(|window: &Rc<Window>| window.split(gtk::Orientation::Vertical))),
+			("focus-left", Box::new(|window: &Rc<Window>| window.deck.focus_toward(-1, 0))),
+			("focus-right", Box::new(|window: &Rc<Window>| window.deck.focus_toward(1, 0))),
+			("focus-up", Box::new(|window: &Rc<Window>| window.deck.focus_toward(0, -1))),
+			("focus-down", Box::new(|window: &Rc<Window>| window.deck.focus_toward(0, 1))),
+			("only", Box::new(|window: &Rc<Window>| window.deck.toggle_zoom())),
+			("close-part", Box::new(|window: &Rc<Window>| window.deck.close_focused())),
+			("sidebar", Box::new(|window: &Rc<Window>| window.toggle_sidebar())),
+		];
+		for (name, run) in actions {
+			let action = gio::SimpleAction::new(name, None);
+			let weak = Rc::downgrade(self);
+			action.connect_activate(move |_, _| {
+				if let Some(window) = weak.upgrade() {
+					run(&window);
+				}
+			});
+			self.window.add_action(&action);
+		}
+	}
+
+	/// Keys that a terminal keeps for its program, and so are the app's only outside one: Ctrl+B and Ctrl+K.
+	fn connect_keys(self: &Rc<Self>) {
+		let keys = gtk::EventControllerKey::new();
+		keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+		let weak = Rc::downgrade(self);
+		keys.connect_key_pressed(move |_, key, _, modifiers| {
+			let Some(window) = weak.upgrade() else { return glib::Propagation::Proceed };
+			let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+			// A terminal, also one on its way, takes Ctrl and a letter itself, as the tmux prefix.
+			let in_terminal = gtk::prelude::GtkWindowExt::focus(&window.window).is_some_and(|focus| focus.is::<crate::pane::PaneWidget>() || focus.has_css_class(crate::deck::STARTING));
+			if modifiers == gdk::ModifierType::CONTROL_MASK && !in_terminal {
+				match key.to_lower() {
+					gdk::Key::b => {
+						window.toggle_sidebar();
+						return glib::Propagation::Stop;
+					}
+					gdk::Key::k => {
+						window.find();
+						return glib::Propagation::Stop;
+					}
+					_ => {}
+				}
+			}
+			if modifiers == gdk::ModifierType::ALT_MASK
+				&& let Some(digit) = key.to_unicode().and_then(|c| c.to_digit(10)).filter(|digit| (1..=9).contains(digit)) {
+					if let Some(entry) = window.sidebar.entries().get(digit as usize - 1) {
+						window.open(entry);
+					}
+					return glib::Propagation::Stop;
+				}
+			glib::Propagation::Proceed
+		});
+		self.window.add_controller(keys);
+	}
+
+	pub fn show_preferences(self: &Rc<Self>) {
+		let weak = Rc::downgrade(self);
+		let changed: Rc<dyn Fn(Box<dyn Fn(&mut Settings)>)> = Rc::new(move |change| {
+			let Some(window) = weak.upgrade() else { return };
+			let (detail_before, computers_before) = (window.settings.borrow().detail, window.settings.borrow().computers.clone());
+			change(&mut window.settings.borrow_mut());
+			window.settings.borrow().save();
+			window.apply_look();
+			let (detail, computers) = (window.settings.borrow().detail, window.settings.borrow().computers.clone());
+			if detail != detail_before {
+				window.deck.set_detail(detail);
+			}
+			if computers != computers_before {
+				window.set_computers(&computers);
+			}
+		});
+		prefs::present(&self.window, &self.settings, changed);
+	}
+
+	/// The look the settings and the first computer's theme ask for.
+	pub fn apply_look(&self) {
+		let theme = self.computers.borrow().first().map(|computer| computer.theme()).unwrap_or_default();
+		look::apply(&self.settings.borrow(), (theme.dark, theme.light));
+		self.deck.redraw();
+	}
+}
+
+pub fn shortcuts_dialog() -> adw::ShortcutsDialog {
+	let dialog = adw::ShortcutsDialog::new();
+	let sections: [(&str, &[(&str, &str)]); 4] = [
+		(
+			"Sessions and terminals",
+			&[
+				("New session", "<Control><Shift>n"),
+				("New terminal", "<Control><Shift>t"),
+				("Find and go to anything", "<Control>k"),
+				("Entry 1 to 9", "<Alt>1...<Alt>9"),
+				("Next entry", "<Control>Page_Down"),
+				("Previous entry", "<Control>Page_Up"),
+				("Next one that needs you", "<Control><Shift>u"),
+			],
+		),
+		(
+			"Parts",
+			&[
+				("Split right", "<Control><Shift>d"),
+				("Split down", "<Control><Shift>e"),
+				("Go to a part", "<Control><Alt>Left <Control><Alt>Right <Control><Alt>Up <Control><Alt>Down"),
+				("Only this part, and back", "<Control><Shift>Return"),
+				("Close the part", "<Control><Shift>w"),
+				("Sidebar or tiles", "<Control>b"),
+				("Conversation or terminal", "<Control><Shift>j"),
+			],
+		),
+		(
+			"In a terminal",
+			&[
+				("Find and go to anything", "<Control><Shift>k"),
+				("Copy", "<Control><Shift>c"),
+				("Paste", "<Control><Shift>v"),
+				("History up, down", "<Shift>Page_Up <Shift>Page_Down"),
+			],
+		),
+		(
+			"The app",
+			&[("Preferences", "<Control>comma"), ("Keyboard shortcuts", "<Control>question"), ("Quit", "<Control>q")],
+		),
+	];
+	for (title, items) in sections {
+		let section = adw::ShortcutsSection::new(Some(title));
+		for (name, accelerator) in items {
+			section.add(adw::ShortcutsItem::new(name, accelerator));
+		}
+		dialog.add(section);
+	}
+	dialog
+}

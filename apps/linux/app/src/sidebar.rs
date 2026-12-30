@@ -1,0 +1,571 @@
+//! The sidebar, always there: the computers when there is more than one, then Needs you, Working, Ready and Terminals.
+//! A row is a tile with the letter in its color, the name, a sign, the age, and one quiet line below. The slim form
+//! shows the tiles only.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::glib::{self, ControlFlow};
+use omoi_core::hub::{HubSession, Limit, Usage};
+use omoi_core::list::{ListRow, Section, Sign, merged, rows};
+use omoi_core::text::age;
+
+use crate::computer::{Change, Computer, State};
+use crate::look::hue_class;
+use crate::place::Place;
+use crate::markdown::{escape, line_label, text_label};
+use crate::rows::now;
+
+/// What a row opens.
+#[derive(Clone)]
+pub struct Entry {
+	pub computer: Rc<Computer>,
+	pub row: ListRow,
+}
+
+impl Entry {
+	/// Unique across computers.
+	pub fn key(&self) -> String {
+		format!("{}/{}", self.computer.config.id, self.row.key)
+	}
+
+	pub fn needs_you(&self) -> bool {
+		self.row.section == Section::Asks
+	}
+}
+
+/// The name a session has in the list, for its color everywhere.
+pub fn row_name(computer: &Rc<Computer>, session: &HubSession) -> String {
+	rows([session], &computer.terminals(), None).first().map(|row| row.name.clone()).unwrap_or_else(|| session.folder().to_owned())
+}
+
+/// The mark and the name in the colors of the logo.
+pub fn brand_markup() -> String {
+	let letters = [("◉ ", "#ffc06a"), ("o", "#ff9564"), ("m", "#ff6a5e"), ("o", "#c763ab"), ("i", "#8f5cf7")];
+	letters.iter().map(|(text, color)| format!("<span foreground=\"{color}\">{text}</span>")).collect()
+}
+
+struct RowWidgets {
+	row: gtk::ListBoxRow,
+	tile: gtk::Label,
+	name: gtk::Label,
+	sign: gtk::Stack,
+	age: gtk::Label,
+	/// The computer, on rows of every computer but the first.
+	tag: gtk::Label,
+	line: gtk::Label,
+	/// The folder, cut before a folder so that its last folder stays.
+	place: Place,
+	entry: RefCell<Entry>,
+}
+
+/// The width of a terminal's name, so that what follows it starts at one edge: room for the usual names, as `zsh`,
+/// `nvim` or `cargo`; a longer one is cut.
+const TERMINAL_NAME: i32 = 9;
+
+pub struct Sidebar {
+	pub root: gtk::Box,
+	usage: gtk::Box,
+	pub slim: gtk::Box,
+	slim_tiles: gtk::Box,
+	list: gtk::ListBox,
+	/// The computers and how each is reached, when there are several.
+	computers_box: gtk::Box,
+	/// Computers whose omp is too old for this app to show their terminals, said under the list.
+	updates: gtk::Box,
+	computer_name: gtk::Label,
+	edge: gtk::Button,
+	computers: RefCell<Vec<Rc<Computer>>>,
+	widgets: RefCell<HashMap<String, Rc<RowWidgets>>>,
+	entries: RefCell<Vec<Entry>>,
+	/// The entry shown in the part that has the focus.
+	open: RefCell<Option<String>>,
+	on_open: Rc<dyn Fn(&Entry)>,
+	selecting: Cell<bool>,
+}
+
+impl Sidebar {
+	pub fn new(on_open: Rc<dyn Fn(&Entry)>, on_new: Rc<dyn Fn()>, show_full: Rc<dyn Fn()>) -> Rc<Sidebar> {
+		let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["sidebar-pane"]).width_request(260).build();
+		let header = adw::HeaderBar::builder().show_title(false).build();
+		let brand = gtk::Label::builder().use_markup(true).css_classes(["brand"]).build();
+		brand.set_markup(&brand_markup());
+		header.pack_start(&brand);
+		let computer_name = line_label("", &["computer-name"]);
+		header.pack_end(&computer_name);
+		root.append(&header);
+
+		let new_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+		new_row.append(&gtk::Label::builder().label("+").css_classes(["plus"]).build());
+		let title = line_label("New session", &[]);
+		title.set_hexpand(true);
+		new_row.append(&title);
+		new_row.append(&line_label("Ctrl+Shift+N", &["keyhint"]));
+		let new_button = gtk::Button::builder().child(&new_row).css_classes(["flat", "new-session"]).build();
+		new_button.connect_clicked(move |_| on_new());
+		root.append(&new_button);
+
+		let list = gtk::ListBox::builder().css_classes(["entries", "navigation-sidebar"]).activate_on_single_click(true).selection_mode(gtk::SelectionMode::Single).build();
+		let computers_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).css_classes(["computers"]).visible(false).build();
+		let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+		content.append(&computers_box);
+		content.append(&list);
+		let updates = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).css_classes(["updates"]).visible(false).build();
+		content.append(&updates);
+		let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&content).build();
+		let overlay = gtk::Overlay::builder().child(&scroller).vexpand(true).build();
+		let edge = gtk::Button::builder().css_classes(["edge-note", "flat"]).halign(gtk::Align::Center).valign(gtk::Align::Start).visible(false).build();
+		overlay.add_overlay(&edge);
+		root.append(&overlay);
+		let usage = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).css_classes(["usage"]).visible(false).build();
+		root.append(&usage);
+
+		let slim_tiles = gtk::Box::new(gtk::Orientation::Vertical, 2);
+		let slim = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["slim"]).width_request(56).build();
+		let mark = gtk::Button::builder().css_classes(["flat", "tile-button"]).tooltip_text("Show the sidebar").build();
+		let mark_label = gtk::Label::builder().use_markup(true).build();
+		mark_label.set_markup("<span foreground=\"#ff9564\" weight=\"bold\">◉</span>");
+		mark.set_child(Some(&mark_label));
+		mark.connect_clicked(move |_| show_full());
+		let handle = gtk::WindowHandle::builder().child(&mark).build();
+		slim.append(&handle);
+		slim.append(&gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&slim_tiles).build());
+
+		let sidebar = Rc::new(Sidebar {
+			root,
+			usage,
+			slim,
+			slim_tiles,
+			list,
+			computers_box,
+			updates,
+			computer_name,
+			edge,
+			computers: RefCell::new(Vec::new()),
+			widgets: RefCell::new(HashMap::new()),
+			entries: RefCell::new(Vec::new()),
+			open: RefCell::new(None),
+			on_open,
+			selecting: Cell::new(false),
+		});
+		sidebar.connect_list(&scroller);
+		sidebar.tick();
+		sidebar
+	}
+
+	/// The computers it lists, in order; it follows each one given to `watch`.
+	pub fn set_computers(self: &Rc<Self>, computers: &[Rc<Computer>]) {
+		*self.computers.borrow_mut() = computers.to_vec();
+		self.refresh();
+	}
+
+	/// Follows what a computer tells, for as long as it is listed.
+	pub fn watch(self: &Rc<Self>, computer: &Rc<Computer>) {
+		let weak = Rc::downgrade(self);
+		let me = Rc::downgrade(computer);
+		computer.listen(move |change| {
+			let (Some(sidebar), Some(computer)) = (weak.upgrade(), me.upgrade()) else { return ControlFlow::Break };
+			if !sidebar.computers.borrow().iter().any(|listed| Rc::ptr_eq(listed, &computer)) {
+				return ControlFlow::Break;
+			}
+			if matches!(change, Change::Sessions | Change::Terminals | Change::State) {
+				sidebar.refresh();
+			}
+			ControlFlow::Continue
+		});
+	}
+
+	fn connect_list(self: &Rc<Self>, scroller: &gtk::ScrolledWindow) {
+		self.list.set_sort_func(|a, b| {
+			let order = |row: &gtk::ListBoxRow| row.widget_name().parse::<usize>().unwrap_or(usize::MAX);
+			order(a).cmp(&order(b)).into()
+		});
+		let weak = Rc::downgrade(self);
+		self.list.set_header_func(move |row, before| {
+			let Some(sidebar) = weak.upgrade() else { return };
+			let entry = |row: &gtk::ListBoxRow| row.widget_name().parse::<usize>().ok().and_then(|order| sidebar.entries.borrow().get(order).cloned());
+			let Some(this) = entry(row) else { return };
+			if before.and_then(entry).is_some_and(|previous| previous.row.section == this.row.section) {
+				row.set_header(None::<&gtk::Widget>);
+				return;
+			}
+			let header = gtk::Box::new(gtk::Orientation::Vertical, 0);
+			let count = sidebar.entries.borrow().iter().filter(|other| other.row.section == this.row.section).count();
+			let title = gtk::Label::builder().use_markup(true).xalign(0.0).css_classes(["section-title"]).build();
+			title.set_markup(&format!("{} <span size=\"small\" alpha=\"60%\">{count}</span>", escape(this.row.section.title())));
+			header.append(&title);
+			row.set_header(Some(&header));
+		});
+		let weak = Rc::downgrade(self);
+		self.list.connect_row_activated(move |_, row| {
+			let Some(sidebar) = weak.upgrade() else { return };
+			let entry = sidebar.widgets.borrow().values().find(|widgets| &widgets.row == row).map(|widgets| widgets.entry.borrow().clone());
+			if let Some(entry) = entry {
+				(sidebar.on_open)(&entry);
+			}
+		});
+		// What needs the user is never hidden: out of view, the edge of the list says so.
+		let weak = Rc::downgrade(self);
+		scroller.vadjustment().connect_value_changed(move |_| {
+			if let Some(sidebar) = weak.upgrade() {
+				sidebar.update_edge();
+			}
+		});
+		let weak = Rc::downgrade(self);
+		let target = scroller.clone();
+		self.edge.connect_clicked(move |_| {
+			let Some(sidebar) = weak.upgrade() else { return };
+			target.vadjustment().set_value(0.0);
+			sidebar.update_edge();
+		});
+	}
+
+	/// The ages, once a minute while the window shows them.
+	fn tick(self: &Rc<Self>) {
+		let weak = Rc::downgrade(self);
+		glib::timeout_add_seconds_local(30, move || {
+			let Some(sidebar) = weak.upgrade() else { return ControlFlow::Break };
+			if sidebar.root.is_mapped() || sidebar.slim.is_mapped() {
+				for widgets in sidebar.widgets.borrow().values() {
+					widgets.age.set_label(&age(now() - widgets.entry.borrow().row.since / 1000.0));
+				}
+			}
+			ControlFlow::Continue
+		});
+	}
+
+	/// What is left of the first account with limits, at the foot of the list.
+	pub fn show_usage(&self, usage: &Usage) {
+		while let Some(child) = self.usage.first_child() {
+			self.usage.remove(&child);
+		}
+		let limits: Vec<&Limit> = usage.accounts.iter().find(|account| account.limits.iter().any(|limit| limit.left.is_some())).map_or_else(Vec::new, |account| {
+			account.limits.iter().filter(|limit| limit.left.is_some() && limit.family.is_none()).take(2).collect()
+		});
+		self.usage.set_visible(!limits.is_empty());
+		for limit in limits {
+			let left = limit.left.unwrap_or(0.0);
+			let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+			let label = line_label(&limit.label, &["label"]);
+			label.set_width_chars(5);
+			row.append(&label);
+			let bar = gtk::LevelBar::builder().min_value(0.0).max_value(100.0).value(left).hexpand(true).valign(gtk::Align::Center).build();
+			bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_LOW));
+			bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_HIGH));
+			bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_FULL));
+			if left < 20.0 {
+				bar.add_css_class("low");
+			}
+			bar.set_tooltip_text(Some(&format!("{left:.0}% left")));
+			row.append(&bar);
+			row.append(&line_label(&limit.resets_at.map(resets).unwrap_or_default(), &["left"]));
+			self.usage.append(&row);
+		}
+	}
+
+	/// The keys go to the list, at the entry that is open.
+	pub fn focus(&self) {
+		match self.list.selected_row() {
+			Some(row) => row.grab_focus(),
+			None => self.list.grab_focus(),
+		};
+	}
+
+	/// All entries, in the order of the list.
+	pub fn entries(&self) -> Vec<Entry> {
+		self.entries.borrow().clone()
+	}
+
+	/// Marks the entry the focused part shows.
+	pub fn set_open(&self, key: Option<String>) {
+		*self.open.borrow_mut() = key.clone();
+		self.selecting.set(true);
+		let widgets = key.and_then(|key| self.widgets.borrow().get(&key).cloned());
+		match widgets {
+			Some(widgets) => self.list.select_row(Some(&widgets.row)),
+			None => self.list.unselect_all(),
+		}
+		self.selecting.set(false);
+		self.update_slim();
+	}
+
+	pub fn refresh(&self) {
+		let computers = self.computers.borrow().clone();
+		let per_computer = computers.iter().map(|computer| rows(&computer.sessions(), &computer.terminals(), computer.home().as_deref())).collect();
+		let entries: Vec<Entry> = merged(per_computer).into_iter().map(|(at, row)| Entry { computer: computers[at].clone(), row }).collect();
+		self.update_computers(&computers);
+		self.update_updates(&computers);
+		let name = match computers.as_slice() {
+			[computer] => match computer.state() {
+				State::Live | State::Connecting => computer.name(),
+				State::Reconnecting => format!("{} · reconnecting", computer.name()),
+				State::Away(_) | State::Refused(_) => format!("{} · away", computer.name()),
+			},
+			_ => String::new(),
+		};
+		self.computer_name.set_label(&name);
+		// The list asks for headers while rows are added, and reads the entries then.
+		*self.entries.borrow_mut() = entries.clone();
+		let keys: Vec<String> = entries.iter().map(Entry::key).collect();
+		let gone: Vec<Rc<RowWidgets>> = {
+			let mut widgets = self.widgets.borrow_mut();
+			let gone = widgets.iter().filter(|(key, _)| !keys.contains(key)).map(|(_, row)| row.clone()).collect();
+			widgets.retain(|key, _| keys.contains(key));
+			gone
+		};
+		for row in gone {
+			self.list.remove(&row.row);
+		}
+		for (order, entry) in entries.iter().enumerate() {
+			let key = entry.key();
+			let known = self.widgets.borrow().get(&key).cloned();
+			let row = match known {
+				Some(row) => row,
+				None => {
+					let row = Rc::new(row_widgets(entry));
+					row.row.set_widget_name(&order.to_string());
+					self.widgets.borrow_mut().insert(key.clone(), row.clone());
+					self.list.append(&row.row);
+					row
+				}
+			};
+			row.row.set_widget_name(&order.to_string());
+			let first = computers.first().is_some_and(|first| Rc::ptr_eq(first, &entry.computer));
+			let tag = (!first).then(|| entry.computer.name());
+			update_row(&row, entry, tag.as_deref());
+		}
+		self.list.invalidate_sort();
+		self.list.invalidate_headers();
+		let open = self.open.borrow().clone();
+		self.set_open(open);
+		self.update_edge();
+	}
+
+	/// The computers, at the top, only when there is more than one.
+	fn update_computers(&self, computers: &[Rc<Computer>]) {
+		while let Some(child) = self.computers_box.first_child() {
+			self.computers_box.remove(&child);
+		}
+		self.computers_box.set_visible(computers.len() > 1);
+		if computers.len() < 2 {
+			return;
+		}
+		self.computers_box.append(&gtk::Label::builder().label("Computers").xalign(0.0).css_classes(["section-title"]).build());
+		for computer in computers {
+			self.computers_box.append(&computer_row(computer));
+		}
+	}
+
+	fn update_updates(&self, computers: &[Rc<Computer>]) {
+		while let Some(child) = self.updates.first_child() {
+			self.updates.remove(&child);
+		}
+		let old: Vec<&Rc<Computer>> = computers.iter().filter(|computer| computer.terminals_need_update()).collect();
+		for computer in &old {
+			self.updates.append(&text_label(&format!("Update omp on {} to see its terminals here.", escape(&computer.name())), &["quiet", "small"]));
+		}
+		self.updates.set_visible(!old.is_empty());
+	}
+
+	fn update_edge(&self) {
+		let asks = self.entries.borrow().iter().filter(|entry| entry.needs_you()).count();
+		let Some(first) = self.entries.borrow().iter().find(|entry| entry.needs_you()).and_then(|entry| self.widgets.borrow().get(&entry.key()).cloned()) else {
+			self.edge.set_visible(false);
+			return;
+		};
+		let hidden = first.row.compute_bounds(&self.list).is_some_and(|bounds| {
+			let Some(scroller) = self.list.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() else { return false };
+			let top = scroller.vadjustment().value() as f32;
+			bounds.y() + bounds.height() < top + 4.0
+		});
+		self.edge.set_label(&if asks == 1 { "↑ 1 needs you".to_owned() } else { format!("↑ {asks} need you") });
+		self.edge.set_visible(hidden);
+	}
+
+	fn update_slim(&self) {
+		while let Some(child) = self.slim_tiles.first_child() {
+			self.slim_tiles.remove(&child);
+		}
+		let open = self.open.borrow().clone();
+		for entry in self.entries.borrow().iter() {
+			let tile = tile_label(entry);
+			let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+			row.append(&tile);
+			let sign = match entry.row.sign(&entry.computer.seen()) {
+				Sign::Asks => Some(("?", "sign-asks")),
+				Sign::Failed => Some(("!", "sign-failed")),
+				Sign::New => Some(("●", "sign-new")),
+				_ => None,
+			};
+			let mark = gtk::Label::builder().label(sign.map_or(" ", |(text, _)| text)).width_chars(1).build();
+			if let Some((_, class)) = sign {
+				mark.add_css_class(class);
+			}
+			row.append(&mark);
+			let button = gtk::Button::builder().child(&row).css_classes(["tile-button"]).tooltip_text(format!("{} — {}", entry.row.name, entry.row.quiet_line())).build();
+			button.add_css_class(&hue_class(&entry.row.name));
+			if open.as_deref() == Some(entry.key().as_str()) {
+				button.add_css_class("open");
+			}
+			let on_open = self.on_open.clone();
+			let entry = entry.clone();
+			button.connect_clicked(move |_| on_open(&entry));
+			self.slim_tiles.append(&button);
+		}
+	}
+}
+
+/// When a limit is full again: in a span within a day, else the day.
+fn resets(at: f64) -> String {
+	let seconds = at / 1000.0 - now();
+	if seconds < 86_400.0 {
+		return omoi_core::text::span(seconds.max(0.0) as i64);
+	}
+	glib::DateTime::from_unix_local(at as i64 / 1000).and_then(|time| time.format("%a")).map(|day| day.to_string()).unwrap_or_default()
+}
+
+/// A computer as the sidebar lists it when there are several: how it is reached, and why not when it is away, with a
+/// way to try again at once.
+fn computer_row(computer: &Rc<Computer>) -> gtk::Widget {
+	let row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).css_classes(["computer-row"]).build();
+	let icon = if computer.config.ssh.is_some() { "network-server-symbolic" } else { "computer-symbolic" };
+	row.append(&gtk::Image::builder().icon_name(icon).css_classes(["quiet"]).valign(gtk::Align::Start).build());
+	let column = gtk::Box::new(gtk::Orientation::Vertical, 1);
+	column.set_hexpand(true);
+	column.append(&line_label(&computer.name(), &["entry-name"]));
+	let state = computer.state();
+	if let State::Away(why) | State::Refused(why) = &state {
+		let reason = gtk::Label::builder().label(why.lines().last().unwrap_or(why)).xalign(0.0).wrap(true).css_classes(["entry-line"]).build();
+		column.append(&reason);
+		let again = gtk::Button::builder().label("Try again").css_classes(["flat", "accent", "try-again"]).halign(gtk::Align::Start).build();
+		let target = Rc::downgrade(computer);
+		again.connect_clicked(move |_| {
+			if let Some(computer) = target.upgrade() {
+				computer.retry_now();
+			}
+		});
+		column.append(&again);
+	}
+	row.append(&column);
+	let dot = gtk::Label::builder().label("●").valign(gtk::Align::Start).css_classes(["condition"]).build();
+	dot.add_css_class(match state {
+		State::Live => "live",
+		State::Connecting | State::Reconnecting => "coming",
+		State::Away(_) | State::Refused(_) => "away",
+	});
+	row.append(&dot);
+	row.upcast()
+}
+
+fn tile_label(entry: &Entry) -> gtk::Label {
+	let letter: String = entry.row.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "·".into());
+	let tile = gtk::Label::builder().label(letter).css_classes(["tile"]).valign(gtk::Align::Center).build();
+	if entry.row.session.is_some() {
+		tile.add_css_class(&hue_class(&entry.row.name));
+	} else {
+		tile.add_css_class("hue-quiet");
+	}
+	tile
+}
+
+fn row_widgets(entry: &Entry) -> RowWidgets {
+	let row = gtk::ListBoxRow::new();
+	let grid = gtk::Grid::builder().column_spacing(9).row_spacing(1).build();
+	let tile = tile_label(entry);
+	let name = line_label("", &["entry-name"]);
+	let sign = gtk::Stack::new();
+	sign.add_named(&gtk::Label::new(None), Some("nothing"));
+	sign.add_named(&gtk::Label::builder().label("?").css_classes(["sign-asks"]).build(), Some("asks"));
+	sign.add_named(&gtk::Label::builder().label("!").css_classes(["sign-failed"]).build(), Some("failed"));
+	sign.add_named(&gtk::Label::builder().label("●").css_classes(["sign-new"]).build(), Some("new"));
+	sign.add_named(&adw::Spinner::builder().width_request(11).height_request(11).css_classes(["spinner-hue"]).build(), Some("works"));
+	let age_label = line_label("", &["age"]);
+	age_label.set_xalign(1.0);
+	let tag = line_label("", &["computer-tag"]);
+	tag.set_visible(false);
+	let line = line_label("", &["entry-line"]);
+	let place = Place::new(&["entry-line", "place"]);
+	place.set_hexpand(true);
+	let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+	top.append(&name);
+	top.append(&sign);
+	if entry.row.session.is_some() {
+		let spacer = gtk::Box::builder().hexpand(true).build();
+		top.append(&spacer);
+		top.append(&age_label);
+		let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+		bottom.append(&tag);
+		bottom.append(&line);
+		bottom.append(&place);
+		line.set_hexpand(true);
+		grid.attach(&tile, 0, 0, 1, 1);
+		grid.attach(&top, 1, 0, 1, 1);
+		grid.attach(&bottom, 1, 1, 1, 1);
+	} else {
+		let mark = gtk::Label::builder().label("›").css_classes(["terminal-mark"]).width_chars(2).build();
+		name.set_width_chars(TERMINAL_NAME);
+		name.set_max_width_chars(TERMINAL_NAME);
+		sign.set_visible(false);
+		for part in [tag.upcast_ref::<gtk::Widget>(), line.upcast_ref(), place.upcast_ref(), age_label.upcast_ref()] {
+			top.append(part);
+		}
+		grid.attach(&mark, 0, 0, 1, 1);
+		grid.attach(&top, 1, 0, 1, 1);
+	}
+	row.set_child(Some(&grid));
+	RowWidgets { row, tile, name, sign, age: age_label, tag, line, place, entry: RefCell::new(entry.clone()) }
+}
+
+/// `tag` names the computer on rows of every computer but the first.
+fn update_row(widgets: &RowWidgets, entry: &Entry, tag: Option<&str>) {
+	*widgets.entry.borrow_mut() = entry.clone();
+	let row = &entry.row;
+	for class in widgets.row.css_classes() {
+		if class.starts_with("hue-") || class == "asks" {
+			widgets.row.remove_css_class(&class);
+		}
+	}
+	widgets.row.add_css_class(&hue_class(&row.name));
+	if row.section == Section::Asks {
+		widgets.row.add_css_class("asks");
+	}
+	let letter: String = row.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "·".into());
+	widgets.tile.set_label(&letter);
+	for class in widgets.tile.css_classes() {
+		if class.starts_with("hue-") {
+			widgets.tile.remove_css_class(&class);
+		}
+	}
+	widgets.tile.add_css_class(&if row.session.is_some() { hue_class(&row.name) } else { "hue-quiet".into() });
+	widgets.name.set_label(&row.name);
+	widgets.name.set_tooltip_text(Some(&row.name));
+	widgets.age.set_label(&age(now() - row.since / 1000.0));
+	widgets.tag.set_label(tag.unwrap_or_default());
+	widgets.tag.set_visible(tag.is_some());
+	// A session says what it does, or else where it is; a terminal says what runs, and where.
+	let line = if row.session.is_some() { row.quiet_line() } else { row.topic.clone() };
+	widgets.line.set_label(&line);
+	widgets.line.set_tooltip_text(Some(&line));
+	widgets.line.set_visible(!line.is_empty());
+	widgets.place.set_path(&row.place);
+	widgets.place.set_visible(row.session.is_none() || line.is_empty());
+	widgets.line.remove_css_class("asks");
+	widgets.line.remove_css_class("failed");
+	let sign = row.sign(&entry.computer.seen());
+	match sign {
+		Sign::Asks => widgets.line.add_css_class("asks"),
+		Sign::Failed => widgets.line.add_css_class("failed"),
+		_ => {}
+	}
+	widgets.sign.set_visible_child_name(match sign {
+		Sign::Asks => "asks",
+		Sign::Failed => "failed",
+		Sign::New => "new",
+		Sign::Works => "works",
+		Sign::Nothing => "nothing",
+	});
+	let dim = !matches!(entry.computer.state(), State::Live | State::Connecting);
+	widgets.row.set_opacity(if dim { 0.6 } else { 1.0 });
+}
