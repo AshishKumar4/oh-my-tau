@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Omoi
+GenericName=Coding agents and terminals
+Comment=Every session and terminal of your computers in one window
+Exec=omoi-desktop
+Icon=dev.omp_remote.Omoi
+Terminal=false
+Categories=Development;GTK;GNOME;
+Keywords=omp;agent;session;terminal;tmux;ssh;
+StartupNotify=true
+StartupWMClass=dev.omp_remote.Omoi

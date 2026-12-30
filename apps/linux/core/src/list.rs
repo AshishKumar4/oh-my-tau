@@ -1,0 +1,245 @@
+//! The sessions and terminals of a computer as one list, those that need the user first, as Home lists them.
+
+use std::collections::HashMap;
+
+use crate::hub::{HubSession, Pane, Status, Terminal, Title};
+use crate::question::Question;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Section {
+	Asks,
+	Working,
+	Ready,
+	Terminals,
+}
+
+impl Section {
+	pub const ALL: [Section; 4] = [Section::Asks, Section::Working, Section::Ready, Section::Terminals];
+
+	pub fn title(self) -> &'static str {
+		match self {
+			Section::Asks => "Needs you",
+			Section::Working => "Working",
+			Section::Ready => "Ready",
+			Section::Terminals => "Terminals",
+		}
+	}
+}
+
+/// A line of the list: a session, the window it runs in, or both.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListRow {
+	/// `s<pid>` for a session, the window's id for a terminal.
+	pub key: String,
+	pub section: Section,
+	pub name: String,
+	/// What it is about, in words; empty when only its folder tells.
+	pub topic: String,
+	/// Its folder, as `~/…` under the computer's home.
+	pub place: String,
+	/// Epoch ms since when it is as it is.
+	pub since: f64,
+	pub session: Option<HubSession>,
+	pub terminal: Option<Terminal>,
+	/// What opens of it: the pane of the session, or the one that was active in the window.
+	pub pane: Option<Pane>,
+}
+
+/// What stands after a session's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sign {
+	Failed,
+	Asks,
+	Works,
+	/// It finished, and nobody has looked at it since.
+	New,
+	Nothing,
+}
+
+impl ListRow {
+	pub fn sign(&self, seen: &HashMap<String, f64>) -> Sign {
+		let Some(session) = &self.session else { return Sign::Nothing };
+		if session.problem.is_some() {
+			Sign::Failed
+		} else if self.section == Section::Asks {
+			Sign::Asks
+		} else if self.section == Section::Working {
+			Sign::Works
+		} else if is_new(session, seen) {
+			Sign::New
+		} else {
+			Sign::Nothing
+		}
+	}
+
+	/// The quiet line under a session: what it asks, what it does now, or what it is about.
+	pub fn quiet_line(&self) -> String {
+		let Some(session) = &self.session else { return self.topic.clone() };
+		let line = match self.section {
+			Section::Asks => session.problem.clone().or_else(|| Question::of(session).map(|question| question.title)).or(session.asks.clone()),
+			Section::Working => session.line.clone().or(session.todo.clone()),
+			_ => None,
+		};
+		line.unwrap_or_else(|| self.topic.clone())
+	}
+
+	/// What it is about, or else its folder.
+	pub fn about(&self) -> &str {
+		if self.topic.is_empty() { &self.place } else { &self.topic }
+	}
+}
+
+/// Something came of it since the owner last looked.
+pub fn is_new(session: &HubSession, seen: &HashMap<String, f64>) -> bool {
+	session.status == Status::Idle && session.session_id.as_ref().is_some_and(|id| session.since > seen.get(id).copied().unwrap_or(0.0))
+}
+
+/// A path as the owner reads it, with `~` for the home folder.
+pub fn shortened(path: &str, home: Option<&str>) -> String {
+	match home.filter(|home| !home.is_empty()).and_then(|home| path.strip_prefix(home)) {
+		Some("") => "~".to_owned(),
+		Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+		_ => path.to_owned(),
+	}
+}
+
+/// One line of text from elsewhere: titles, names and paths may hold control characters.
+fn plain(text: &str) -> String {
+	text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
+}
+
+pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &[Terminal], home: Option<&str>) -> Vec<ListRow> {
+	let mut taken: Vec<&str> = Vec::new();
+	let mut rows: Vec<ListRow> = Vec::new();
+	// Sessions whose topic is only their folder, by key.
+	let mut only_folder: Vec<String> = Vec::new();
+	for session in sessions {
+		let window = session.tty.as_ref().and_then(|tty| terminals.iter().find(|terminal| terminal.panes.iter().any(|pane| &pane.tty == tty)));
+		if let Some(window) = window {
+			taken.push(&window.id);
+		}
+		let cwd = session.cwd.as_deref().unwrap_or(&session.project);
+		let folder = cwd.rsplit('/').find(|part| !part.is_empty()).unwrap_or(cwd);
+		// Only a title with an icon names the session; a plain one is what it is about.
+		let title = Title::new(session.title.as_deref(), None, folder);
+		let card = title.topic.is_some().then_some(&title);
+		let section = if session.status == Status::Asking || session.problem.is_some() {
+			Section::Asks
+		} else if session.status == Status::Working {
+			Section::Working
+		} else {
+			Section::Ready
+		};
+		if card.is_none() && session.title.is_none() {
+			only_folder.push(format!("s{}", session.pid));
+		}
+		rows.push(ListRow {
+			key: format!("s{}", session.pid),
+			section,
+			name: plain(window.and_then(|window| window.name.as_deref()).or(session.name.as_deref()).or(card.map(|card| card.name.as_str())).unwrap_or(folder)),
+			topic: plain(&card.and_then(|card| card.topic.clone()).or(session.title.clone()).unwrap_or_default()),
+			place: plain(&shortened(cwd, home)),
+			since: session.since,
+			session: Some(session.clone()),
+			terminal: window.cloned(),
+			pane: window.and_then(|window| window.panes.iter().find(|pane| Some(&pane.tty) == session.tty.as_ref())).cloned(),
+		});
+	}
+	// Two that would read the same are told apart by what they said last, rather than by their folder.
+	let alike: Vec<bool> = rows.iter().map(|row| rows.iter().filter(|other| other.name == row.name && other.topic == row.topic && other.place == row.place).count() > 1).collect();
+	for (row, alike) in rows.iter_mut().zip(alike) {
+		let line = row.session.as_ref().and_then(|session| session.line.clone()).filter(|line| !line.trim().is_empty());
+		if let (true, true, Some(line)) = (alike, only_folder.contains(&row.key), line) {
+			row.topic = plain(&line);
+		}
+	}
+	for window in terminals.iter().filter(|terminal| !taken.contains(&terminal.id.as_str())) {
+		// A window named apart from what runs in it says what runs; else its name is that already.
+		let topic = match (&window.name, &window.command) {
+			(Some(_), Some(command)) => command.clone(),
+			_ => String::new(),
+		};
+		rows.push(ListRow {
+			key: window.id.clone(),
+			section: Section::Terminals,
+			name: plain(window.name.as_deref().or(window.command.as_deref()).unwrap_or("shell")),
+			topic: plain(&topic),
+			place: plain(&shortened(&window.cwd, home)),
+			since: window.active_at,
+			session: None,
+			terminal: Some(window.clone()),
+			pane: window.panes.iter().find(|pane| pane.active).cloned(),
+		});
+	}
+	rows.sort_by(|a, b| {
+		a.section.cmp(&b.section).then_with(|| match (&a.terminal, &b.terminal) {
+			(Some(left), Some(right)) if a.section == Section::Terminals => left.group.cmp(&right.group).then(left.index.cmp(&right.index)),
+			_ => b.since.total_cmp(&a.since),
+		})
+	});
+	rows
+}
+
+/// The rows of several computers in one list, as the sidebar shows them: section by section; within a section the
+/// newest first, terminals by computer and then as each computer orders them. Each row comes with its computer's
+/// place in `per_computer`.
+pub fn merged(per_computer: Vec<Vec<ListRow>>) -> Vec<(usize, ListRow)> {
+	let mut all: Vec<(usize, usize, ListRow)> = per_computer.into_iter().enumerate().flat_map(|(computer, rows)| rows.into_iter().enumerate().map(move |(at, row)| (computer, at, row))).collect();
+	let rank = |section: Section| Section::ALL.iter().position(|known| *known == section).unwrap_or(Section::ALL.len());
+	all.sort_by(|(a_computer, a_at, a), (b_computer, b_at, b)| {
+		rank(a.section).cmp(&rank(b.section)).then_with(|| {
+			if a.section == Section::Terminals {
+				(a_computer, a_at).cmp(&(b_computer, b_at))
+			} else {
+				b.since.total_cmp(&a.since)
+			}
+		})
+	});
+	all.into_iter().map(|(computer, _, row)| (computer, row)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn session(pid: i64, title: Option<&str>, line: Option<&str>, status: &str) -> HubSession {
+		serde_json::from_value(serde_json::json!({
+			"pid": pid, "sessionId": format!("s{pid}"), "project": "/home/me/work", "cwd": "/home/me/work", "status": status,
+			"title": title, "line": line, "since": pid as f64, "runningAgents": 0, "controllable": true,
+		}))
+		.expect("a session")
+	}
+
+	#[test]
+	fn rows_are_named_sorted_and_told_apart() {
+		let sessions = [
+			session(1, None, Some("Looking at the pool"), "idle"),
+			session(2, None, Some("Fixed the build"), "idle"),
+			session(3, Some("🏎️ media: Speed up images"), None, "working"),
+			session(4, Some("Rate limits per customer"), None, "asking"),
+		];
+		let rows = rows(&sessions, &[], Some("/home/me"));
+		let shown: Vec<(&str, &str, Section)> = rows.iter().map(|row| (row.name.as_str(), row.topic.as_str(), row.section)).collect();
+		assert_eq!(
+			shown,
+			[
+				("work", "Rate limits per customer", Section::Asks),
+				("media", "Speed up images", Section::Working),
+				("work", "Fixed the build", Section::Ready),
+				("work", "Looking at the pool", Section::Ready),
+			]
+		);
+		// One alone tells by its folder, kept apart from words.
+		let alone = super::rows(&sessions[..1], &[], Some("/home/me"));
+		assert_eq!((alone[0].topic.as_str(), alone[0].place.as_str(), alone[0].about()), ("", "~/work", "~/work"));
+	}
+
+	/// Two computers in one list: what needs the user first, whichever computer it is on, newest first.
+	#[test]
+	fn computers_share_the_sections() {
+		let here = rows(&[session(5, None, Some("Here"), "idle"), session(1, Some("Which one?"), None, "asking")], &[], None);
+		let there = rows(&[session(3, Some("There"), None, "asking"), session(9, None, Some("Done there"), "idle")], &[], None);
+		let order: Vec<(usize, i64)> = merged(vec![here, there]).into_iter().map(|(computer, row)| (computer, row.session.map_or(0, |session| session.pid))).collect();
+		assert_eq!(order, [(1, 3), (0, 1), (1, 9), (0, 5)]);
+	}
+}
