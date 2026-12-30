@@ -273,7 +273,14 @@ export interface RpcFollowStatus {
 	taken?: RpcTakenMessage[];
 }
 
-/** A message a session took, by the client's id of it, and its text as sent: empty for images alone. */
+/** The answer to a message: `agentInvoked: false` for a command done at once; `cancelled` for a numbered one not taken. */
+export interface RpcPromptAck {
+	agentInvoked?: boolean;
+	/** A numbered message that an interrupt or a session change sent after it reached first: never taken. */
+	cancelled?: boolean;
+}
+
+/** A message a session took, by the client's id of it, and a label: its first line, cut short; empty for images alone. */
 export interface RpcTakenMessage {
 	submission: string;
 	text: string;
@@ -599,9 +606,9 @@ export type RpcResponse =
 	  }
 
 	// Prompting (async - events follow)
-	| { id?: string; type: "response"; command: "prompt"; success: true; data?: { agentInvoked: boolean } }
-	| { id?: string; type: "response"; command: "steer"; success: true }
-	| { id?: string; type: "response"; command: "follow_up"; success: true }
+	| { id?: string; type: "response"; command: "prompt"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "steer"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "follow_up"; success: true; data?: RpcPromptAck }
 	| {
 			id?: string;
 			type: "response";

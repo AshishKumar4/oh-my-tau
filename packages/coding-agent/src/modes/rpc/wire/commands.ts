@@ -32,7 +32,7 @@ export interface RpcCommandSpec {
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
 const SUBMISSION = doc(
 	"string",
-	"The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.",
+	"The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.",
 );
 
 export const rpcCommands: readonly RpcCommandSpec[] = [
@@ -59,11 +59,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		name: "steer",
 		doc: "Queue a steering message.",
 		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		result: "PromptAck",
 	},
 	{
 		name: "follow_up",
 		doc: "Queue a follow-up message.",
 		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		result: "PromptAck",
 	},
 	{
 		name: "remove_queued_message",

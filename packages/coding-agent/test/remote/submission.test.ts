@@ -51,8 +51,9 @@ class Client {
 		});
 	}
 
-	send(frame: Frame): void {
-		this.#socket.write(`${JSON.stringify(frame)}\n`);
+	/** Sends `frames` in one write, as a client's backlog after a break goes out. */
+	send(...frames: Frame[]): void {
+		this.#socket.write(frames.map(frame => `${JSON.stringify(frame)}\n`).join(""));
 	}
 
 	async next(matches: (frame: Frame) => boolean, from = 0): Promise<Frame> {
@@ -125,7 +126,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 	const running: { mode: InteractiveMode; session: AgentSession; terminal: ModeTerminal }[] = [];
 
 	/** A terminal session on `sessionManager`, serving its socket, answered by `script`. */
-	async function start(sessionManager: SessionManager, script: Script) {
+	async function start(sessionManager: SessionManager, script: Script, settings: Record<string, unknown> = {}) {
 		const skillFile = home.join("skills", "wave", "SKILL.md");
 		await Bun.write(skillFile, "---\nname: wave\ndescription: Waves\n---\nWave at the user.\n");
 		const skill = {
@@ -149,8 +150,10 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 				// What a provider gets, as `sdk.ts` builds it.
 				convertToLlm: (messages, reader) => convertToLlm(messages, reader),
 			}),
+			// A compaction's summary asks the same model.
+			sideStreamFn: mock.stream,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
 			modelRegistry: new ModelRegistry(authStorage),
 			promptTemplates: [{ name: "greet", description: "Greets", content: "Say hello to $1", source: "(test)" }],
 			skills: [skill],
@@ -185,6 +188,15 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		return { client, snapshot: answer.data as Frame };
 	}
 
+	/** Enough of a conversation that a compaction has something to do. */
+	async function converse(client: Client, session: AgentSession): Promise<void> {
+		for (const n of [0, 1, 2, 3]) {
+			await client.call({ type: "prompt", message: `${n} ${"word ".repeat(20_000)}`, submission: `c0${n}` });
+			await client.next(entryOf(`c0${n}`));
+			await until(() => !session.isStreaming, "the end of the turn");
+		}
+	}
+
 	async function setUp() {
 		initTheme();
 		resetSettingsForTest();
@@ -215,6 +227,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		await until(() => session.isStreaming, "the turn");
 		const { answer, at } = await client.call({ type: "steer", message: "Hello", submission: "s1" });
 		expect(answer).toMatchObject({ success: true });
+		expect(answer.data).toBeUndefined();
 		const told = client.indexOf(tells("s1"));
 		expect(told).toBeGreaterThan(-1);
 		expect(told).toBeLessThan(at);
@@ -225,10 +238,19 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		expect(again.answer).toMatchObject({ success: true });
 		expect(client.frames.slice(again.at).some(tells("s1"))).toBe(false);
 
+		// A long one is told by its first line, cut short: the number is what counts.
+		const long = `${"x".repeat(300)}\nThe second line`;
+		await client.call({ type: "follow_up", message: long, submission: "s2" });
+		expect(takenOf(client.frames[client.indexOf(tells("s2"))]!)).toContainEqual({
+			submission: "s2",
+			text: "x".repeat(200),
+		});
+
 		open();
 		const entry = await client.next(entryOf("s1"));
 		const gone = await client.next(dropped("s1"), told + 1);
 		expect(client.frames.indexOf(entry)).toBeLessThan(client.frames.indexOf(gone));
+		await client.next(entryOf("s2"));
 		await until(() => !session.isStreaming, "the end of the turn");
 
 		// Once written, a resend is still known.
@@ -242,7 +264,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		client.close();
 	}, 30_000);
 
-	it("tells apart the same text twice, a photo alone, and a template", async () => {
+	it("tells apart the same text twice and a photo alone; what begins with a slash goes without a number", async () => {
 		await setUp();
 		const script = new Script();
 		const { session, mock } = await start(SessionManager.create(home.path(), home.path()), script);
@@ -259,25 +281,36 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		await send({ message: "Again", submission: "a" });
 		await send({ message: "Again", submission: "b" });
 		await send({ message: "", images: [{ type: "image", data: PIXEL, mimeType: "image/png" }], submission: "p" });
-		await send({ message: "/greet Bob", submission: "t" });
-		await send({ message: "/skill:wave now", submission: "k" });
+
+		// A command, a template or a skill has no number: a numbered one is refused, and nothing of it runs.
+		for (const message of ["/greet Bob", "/skill:wave now", "/new"]) {
+			const refused = await client.call({ type: "prompt", message, submission: "slash" });
+			expect(refused.answer).toMatchObject({ success: false });
+		}
+		expect(client.frames.some(tells("slash"))).toBe(false);
+		// Without a number it works as it always did.
+		const before = client.frames.length;
+		await client.call({ type: "prompt", message: "/greet Bob" });
+		await client.next(frame => frame.type === "entry", before);
+		await until(() => !session.isStreaming, "the end of the turn");
+		await client.call({ type: "prompt", message: "/skill:wave now" });
+		await until(
+			() => session.sessionManager.getEntries().some(each => each.type === "custom_message"),
+			"the skill's entry",
+		);
+		await until(() => !session.isStreaming, "the end of the turn");
 
 		const users = session.sessionManager
 			.getEntries()
 			.flatMap(each => (each.type === "message" && each.message.role === "user" ? [each.message] : []));
-		expect(users.map(user => user.submission)).toEqual(["a", "b", "p", "t"]);
+		expect(users.map(user => user.submission)).toEqual(["a", "b", "p", undefined]);
 		expect(JSON.stringify(users[3]!.content)).toContain("Say hello to Bob");
-		// A skill is a custom message: its entry carries the number itself.
-		const invoked = session.sessionManager.getEntries().find(each => each.type === "custom_message");
-		expect(invoked).toMatchObject({ type: "custom_message", submission: "k" });
+		expect(session.sessionManager.getEntries().find(each => each.type === "custom_message")).not.toHaveProperty(
+			"submission",
+		);
 		// What was taken is what the client sent; a photo alone has no text.
 		const items = client.frames.flatMap(frame => takenOf(frame) ?? []);
 		expect(items).toContainEqual({ submission: "p", text: "" });
-		expect(items).toContainEqual({ submission: "t", text: "/greet Bob" });
-		expect(items).toContainEqual({ submission: "k", text: "/skill:wave now" });
-		expect(client.frames.find(entryOf("k"))).toMatchObject({
-			entry: { customType: "skill-prompt", submission: "k" },
-		});
 		// No provider sees the number.
 		const sent = JSON.stringify(mock.calls.map(call => call.context.messages));
 		expect(sent).toContain("Say hello to Bob");
@@ -285,16 +318,83 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		client.close();
 	}, 30_000);
 
+	it("writes two equal messages that came in the same millisecond, each once", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "Busy", submission: "m0" });
+		await until(() => session.isStreaming, "the turn");
+
+		// A client's backlog after a break: two equal messages, taken in the same millisecond.
+		const now = spyOn(Date, "now").mockReturnValue(Date.now());
+		try {
+			client.send(
+				{ id: "m1", type: "steer", message: "Same", submission: "m1" },
+				{ id: "m2", type: "steer", message: "Same", submission: "m2" },
+			);
+			await client.next(frame => frame.type === "response" && frame.id === "m2");
+		} finally {
+			now.mockRestore();
+		}
+		open();
+		await client.next(entryOf("m1"));
+		await client.next(entryOf("m2"));
+		await until(() => !session.isStreaming, "the end of the turn");
+		const same = session.sessionManager
+			.getEntries()
+			.flatMap(each =>
+				each.type === "message" && each.message.role === "user" && each.message.submission !== "m0"
+					? [each.message.submission]
+					: [],
+			);
+		expect(same).toEqual(["m1", "m2"]);
+		client.close();
+	}, 30_000);
+
+	it("answers a message an interrupt sent after it reached first as cancelled, and never takes it", async () => {
+		await setUp();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), new Script());
+		const { client } = await follower();
+		client.send({ id: "late", type: "prompt", message: "Too late", submission: "x" }, { id: "stop", type: "abort" });
+		const answer = await client.next(frame => frame.type === "response" && frame.id === "late");
+		expect(answer).toMatchObject({ success: true, data: { cancelled: true } });
+		await client.next(frame => frame.type === "response" && frame.id === "stop");
+		await Bun.sleep(300);
+		expect(client.frames.some(tells("x"))).toBe(false);
+		expect(client.frames.some(entryOf("x"))).toBe(false);
+
+		// Never taken, so it can go again, and is taken then.
+		await client.call({ type: "prompt", message: "Too late", submission: "x" });
+		await client.next(entryOf("x"));
+		await until(() => !session.isStreaming, "the end of the turn");
+		client.close();
+	}, 30_000);
+
+	it("has a new session's first message on disk before it tells the client", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		// The agent does not answer yet: nothing but the message makes the session's file.
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "Keep me", submission: "d" });
+		await client.next(entryOf("d"));
+		await client.next(dropped("d"), client.indexOf(tells("d")) + 1);
+		const file = session.sessionManager.getSessionFile()!;
+		expect(await Bun.file(file).exists()).toBe(true);
+		expect(await Bun.file(file).text()).toContain('"submission":"d"');
+		open();
+		await until(() => !session.isStreaming, "the end of the turn");
+		client.close();
+	}, 30_000);
+
 	it("holds a message through a compaction before its turn", async () => {
 		await setUp();
 		const { session } = await start(SessionManager.create(home.path(), home.path()), new Script());
 		const { client } = await follower();
-		// Enough of a conversation that a compaction has something to do.
-		for (const n of [0, 1, 2, 3]) {
-			await client.call({ type: "prompt", message: `${n} ${"word ".repeat(20_000)}`, submission: `c0${n}` });
-			await client.next(entryOf(`c0${n}`));
-			await until(() => !session.isStreaming, "the end of the turn");
-		}
+		await converse(client, session);
 
 		// The session compacts; a message comes meanwhile and waits for it.
 		const compacting = session.compact();
@@ -306,6 +406,37 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		const gone = await client.next(dropped("c1"), client.indexOf(tells("c1")) + 1);
 		expect(client.frames.indexOf(entry)).toBeLessThan(client.frames.indexOf(gone));
 		expect(session.sessionManager.getEntries().some(each => each.type === "compaction")).toBe(true);
+		client.close();
+	}, 30_000);
+
+	it("gives a message back to the terminal whose user stopped the compaction it waited for", async () => {
+		await setUp();
+		const script = new Script();
+		// A compaction that asks the model for its summary, which does not come yet.
+		const { session, mode, terminal, mock } = await start(SessionManager.create(home.path(), home.path()), script, {
+			"compaction.methodOrder": ["soft"],
+		});
+		const { client } = await follower();
+		await converse(client, session);
+
+		// Each summary the compaction asks for takes a minute, unless it is stopped.
+		const slow = () => ({ content: ["Summary"], delayMs: 60_000 });
+		script.replies.push(slow, slow);
+		const calls = mock.calls.length;
+		const compacting = session.compact().catch(() => undefined);
+		await until(() => mock.calls.length > calls, "the compaction's summary");
+		const { at } = await client.call({ type: "prompt", message: "Not after all", submission: "c2" });
+		expect(client.indexOf(tells("c2"))).toBeLessThan(at);
+
+		// Esc at the terminal stops the compaction, and the message that waited for it goes to the editor.
+		terminal.press("escape");
+		await compacting;
+		const gone = await client.next(dropped("c2"), client.indexOf(tells("c2")) + 1);
+		expect(client.frames.indexOf(gone)).toBeGreaterThan(at);
+		await until(() => mode.composer.text().includes("Not after all"), "the message in the terminal's editor");
+		await Bun.sleep(300);
+		expect(client.frames.some(entryOf("c2"))).toBe(false);
+		expect(JSON.stringify(mock.calls.slice(calls).map(call => call.context.messages))).not.toContain("Not after all");
 		client.close();
 	}, 30_000);
 
@@ -343,6 +474,71 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		second.client.close();
 	}, 30_000);
 
+	it("keeps a follow-up taken while it waits aside for a turn of another agent's message", async () => {
+		await setUp();
+		const script = new Script();
+		const { session, mock } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		script.gate();
+		await client.call({ type: "prompt", message: "Busy", submission: "h0" });
+		await until(() => session.isStreaming, "the turn");
+		const { at } = await client.call({ type: "follow_up", message: "Then this", submission: "h1" });
+		await session.deliverIrcMessage({ id: "i1", from: "peer", to: "me", body: "ping", ts: Date.now() });
+
+		// The user stops the turn: the follow-up is held, and a turn answers the other agent with it put aside.
+		const calls = mock.calls.length;
+		await client.call({ type: "abort" });
+		await until(() => mock.calls.length > calls, "the turn for the other agent");
+		await until(() => !session.isStreaming, "the end of the turn for the other agent");
+		await Bun.sleep(200);
+		expect(client.frames.slice(at).some(dropped("h1"))).toBe(false);
+		expect(session.taken.list().map(item => item.submission)).toEqual(["h1"]);
+
+		// The next message lets it go on: written once, and only then out of the list.
+		await client.call({ type: "prompt", message: "Go on", submission: "h2" });
+		const entry = await client.next(entryOf("h1"));
+		const gone = await client.next(dropped("h1"), at);
+		expect(client.frames.indexOf(entry)).toBeLessThan(client.frames.indexOf(gone));
+		client.close();
+	}, 30_000);
+
+	it("leaves out of a new conversation what the one before took and never wrote", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		const first = session.sessionManager.getSessionFile()!;
+
+		// A follow-up waits on the line when the user starts a new conversation.
+		script.gate();
+		await client.call({ type: "prompt", message: "Busy", submission: "n0" });
+		await until(() => session.isStreaming, "the turn");
+		await client.call({ type: "follow_up", message: "Left behind", submission: "n1" });
+		const renewed = client.frames.length;
+		expect((await client.call({ type: "new_session" })).answer).toMatchObject({ success: true });
+		const fresh = await client.next(frame => frame.type === "snapshot", renewed);
+		expect(fresh).toMatchObject({ snapshot: { status: { taken: [] } } });
+		await Bun.sleep(200);
+		expect(client.frames.slice(renewed).some(tells("n1"))).toBe(false);
+
+		// The same as the user goes back to the first conversation.
+		script.gate();
+		await client.call({ type: "prompt", message: "Busy again", submission: "r0" });
+		await until(() => session.isStreaming, "the turn");
+		await client.call({ type: "follow_up", message: "Left behind too", submission: "r1" });
+		const resumed = client.frames.length;
+		expect((await client.call({ type: "switch_session", sessionPath: first })).answer).toMatchObject({
+			success: true,
+			data: { cancelled: false },
+		});
+		const back = await client.next(frame => frame.type === "snapshot", resumed);
+		expect(back).toMatchObject({ snapshot: { status: { taken: [] } } });
+		await Bun.sleep(200);
+		expect(client.frames.slice(resumed).some(tells("r1"))).toBe(false);
+		expect(session.taken.list()).toEqual([]);
+		client.close();
+	}, 30_000);
+
 	it("lets a message go that the user takes back at the terminal, after its answer, and takes it again", async () => {
 		await setUp();
 		const script = new Script();
@@ -369,25 +565,12 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		client.close();
 	}, 30_000);
 
-	it("runs a command once, and knows a written message after the session started again", async () => {
+	it("knows a written message after the session started again", async () => {
 		await setUp();
 		const script = new Script();
 		const manager = SessionManager.create(home.path(), home.path());
 		const { session } = await start(manager, script);
 		const { client } = await follower();
-
-		// A command makes no entry and is never taken; sent again, it does not run again.
-		const before = session.sessionManager.getSessionId();
-		const command = await client.call({ type: "prompt", message: "/new", submission: "n" });
-		expect(command.answer).toMatchObject({ success: true, data: { agentInvoked: false } });
-		const after = session.sessionManager.getSessionId();
-		expect(after).not.toBe(before);
-		expect((await client.call({ type: "prompt", message: "/new", submission: "n" })).answer).toMatchObject({
-			data: { agentInvoked: false },
-		});
-		expect(session.sessionManager.getSessionId()).toBe(after);
-		expect(client.frames.some(tells("n"))).toBe(false);
-
 		await client.call({ type: "prompt", message: "Written", submission: "r" });
 		await client.next(entryOf("r"));
 		await until(() => !session.isStreaming, "the end of the turn");

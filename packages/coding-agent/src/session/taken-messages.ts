@@ -2,17 +2,21 @@
  * Messages a remote client sent to this session, known by the client's id for each, its `submission` (CONTRACT 3c):
  * what the session took and is not in its conversation yet, in the order it took them, whatever each waits for: the
  * terminal's input, a compaction or a hook before the agent starts, the line of queued messages, the writing of its
- * entry.
+ * entry. Only messages have numbers: a command, a skill or a template goes without one.
  *
  * A message is held by whatever has it at the moment: the request that took it until its answer went out, the
  * terminal's pending input, a prompt on its way to the agent, the writing of its entry. Each of those lets go when it
- * is done; the agent's queues, which hand a message on in many ways, are looked into. Once nothing has it, the message
- * is in the conversation, which its entry told, or the user took it back at the terminal: either way it leaves.
+ * is done; the agent's queues and what the session parked from them, which hand a message on in many ways, are looked
+ * into. Once nothing has it, the message is in the conversation, which its entry told, or the user took it back at the
+ * terminal: either way it leaves.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SessionEntry } from "./session-entries";
 
-/** A message the session took, by the client's id of it, and its text as the client sent it. */
+/** How much of a message `taken` tells: a label for the app, which knows the message by its number. */
+const LABEL_CHARS = 200;
+
+/** A message the session took, by the client's id of it, and the first line of its text as a label. */
 export interface TakenMessage {
 	readonly submission: string;
 	readonly text: string;
@@ -23,21 +27,24 @@ interface Item {
 	holds: number;
 }
 
-/** The client's id of the submission a message came of; none for one no client numbered. */
+/** The client's id of the message a user message came of; none for one no client numbered. */
 export function submissionOf(message: AgentMessage): string | undefined {
-	return message.role === "user" || message.role === "custom" ? message.submission : undefined;
+	return message.role === "user" ? message.submission : undefined;
 }
 
-/** The client's id of the submission an entry was written for. */
 function submissionOfEntry(entry: SessionEntry): string | undefined {
-	if (entry.type === "message") return submissionOf(entry.message);
-	return entry.type === "custom_message" ? entry.submission : undefined;
+	return entry.type === "message" ? submissionOf(entry.message) : undefined;
+}
+
+/** The first line of `text`, of {@link LABEL_CHARS} characters at most. */
+function labelOf(text: string): string {
+	const line = text.trimStart().split("\n", 1)[0]!;
+	const chars = Array.from(line);
+	return chars.length > LABEL_CHARS ? chars.slice(0, LABEL_CHARS).join("") : line;
 }
 
 export class TakenMessages {
 	readonly #items = new Map<string, Item>();
-	/** What a submission that ran as a command answered: it makes no entry, and a resend hears the same. */
-	readonly #commands = new Map<string, object | undefined>();
 	/** The submissions of the conversation's entries, read once for each conversation. */
 	#written: { sessionId: string; submissions: Set<string> } | undefined;
 	readonly #listeners = new Set<() => void>();
@@ -47,8 +54,8 @@ export class TakenMessages {
 	readonly #queued: () => Iterable<AgentMessage>;
 
 	/**
-	 * Of the conversation `sessionId` names, with its `entries`; `queued` are the messages in the agent's queues and on
-	 * their way from there into the conversation.
+	 * Of the conversation `sessionId` names, with its `entries`; `queued` are the messages in the agent's queues, on
+	 * their way from there into the conversation, and parked by the session to be put back.
 	 */
 	constructor(deps: {
 		sessionId: () => string;
@@ -66,18 +73,16 @@ export class TakenMessages {
 	}
 
 	/**
-	 * Whether the session has `submission` already: taken, in the conversation, or run as a command, with what that
-	 * command answered. One taken back at the terminal is not: it can be sent again.
+	 * Whether the session has `submission` already: taken, or in the conversation. One taken back at the terminal is
+	 * not: it can be sent again.
 	 */
-	known(submission: string): { answer: object | undefined } | undefined {
-		if (this.#commands.has(submission)) return { answer: this.#commands.get(submission) };
-		if (this.#items.has(submission) || this.#writtenNow().has(submission)) return { answer: undefined };
-		return undefined;
+	knows(submission: string): boolean {
+		return this.#items.has(submission) || this.#writtenNow().has(submission);
 	}
 
 	/** Takes a message: it is in the list from now on, and the listeners hear so at once. The caller holds it. */
 	take(submission: string, text: string): () => void {
-		this.#items.set(submission, { text, holds: 0 });
+		this.#items.set(submission, { text: labelOf(text), holds: 0 });
 		const release = this.hold(submission);
 		this.#changed();
 		return release;
@@ -95,11 +100,6 @@ export class TakenMessages {
 			item.holds--;
 			this.check();
 		};
-	}
-
-	/** `submission` ran as a command, which answered `answer`. */
-	ran(submission: string, answer: object | undefined): void {
-		this.#commands.set(submission, answer);
 	}
 
 	/**
@@ -122,19 +122,32 @@ export class TakenMessages {
 		this.#isChecking = true;
 		queueMicrotask(() => {
 			this.#isChecking = false;
-			const queued = new Set<string>();
-			for (const message of this.#queued()) {
-				const submission = submissionOf(message);
-				if (submission !== undefined) queued.add(submission);
-			}
-			let isChanged = false;
-			for (const [submission, item] of this.#items) {
-				if (item.holds > 0 || queued.has(submission)) continue;
-				this.#items.delete(submission);
-				isChanged = true;
-			}
-			if (isChanged) this.#changed();
+			if (this.#letGo()) this.#changed();
 		});
+	}
+
+	/**
+	 * The session goes on in another conversation: what nothing holds leaves now, without a word, as the snapshot of
+	 * that conversation tells the list whole. A message still on its way keeps its place until it lets go.
+	 */
+	settle(): void {
+		this.#letGo();
+	}
+
+	/** Drops what nothing holds; whether anything left. */
+	#letGo(): boolean {
+		const queued = new Set<string>();
+		for (const message of this.#queued()) {
+			const submission = submissionOf(message);
+			if (submission !== undefined) queued.add(submission);
+		}
+		let isChanged = false;
+		for (const [submission, item] of this.#items) {
+			if (item.holds > 0 || queued.has(submission)) continue;
+			this.#items.delete(submission);
+			isChanged = true;
+		}
+		return isChanged;
 	}
 
 	onChange(listener: () => void): () => void {

@@ -196,8 +196,6 @@ export interface CustomMessage {
 	details?: unknown;
 	attribution?: Attribution;
 	excludeFromContext?: boolean;
-	/** The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`). */
-	submission?: string;
 }
 
 export interface HookMessage {
@@ -842,7 +840,7 @@ export interface FollowGoal {
 /** A message the session took and that is not in the conversation yet. */
 export interface FollowTaken {
 	submission: string;
-	/** As the client sent it; empty for images alone. */
+	/** A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts. */
 	text: string;
 }
 
@@ -1052,6 +1050,8 @@ export interface HandoffResult {
 /** `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows. */
 export interface PromptAck {
 	agentInvoked?: boolean;
+	/** A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will. */
+	cancelled?: boolean;
 }
 
 export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
@@ -1966,7 +1966,7 @@ export interface PromptParams {
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
 	sessionId?: string;
-	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
 }
 
@@ -1974,7 +1974,7 @@ export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
-	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
 }
 
@@ -1982,7 +1982,7 @@ export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
-	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
 }
 
@@ -2391,8 +2391,8 @@ export interface GetBtwHistoryResult {
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
-	steer: { params: SteerParams; result: undefined };
-	follow_up: { params: FollowUpParams; result: undefined };
+	steer: { params: SteerParams; result: PromptAck };
+	follow_up: { params: FollowUpParams; result: PromptAck };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };

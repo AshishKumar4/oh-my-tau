@@ -723,11 +723,21 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
+/**
+ * A manual compaction that blocks prompts: `promise` resolves after it reconnected the agent subscription;
+ * `interrupted` says by then that an interrupt (not a model switch) stopped it.
+ */
+interface ManualPass {
+	readonly promise: Promise<void>;
+	readonly resolve: () => void;
+	interrupted: boolean;
+}
+
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
-	/** Resolves after an active manual compaction has reconnected the agent subscription. */
-	#manualCompactionCleanup: Promise<void> | undefined;
+	/** The manual pass that blocks prompts. */
+	#manualCompaction: ManualPass | undefined;
 	#readyCompaction: ReadyCompaction | undefined;
 	#watchingForIdleCompaction = false;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
@@ -895,12 +905,12 @@ export class SessionMaintenance {
 
 	/** Whether blocking compaction owns prompt admission. */
 	get isCompacting(): boolean {
-		return this.#autoCompactionAbortController !== undefined || this.#manualCompactionCleanup !== undefined;
+		return this.#autoCompactionAbortController !== undefined || this.#manualCompaction !== undefined;
 	}
 
 	/** Whether a manual compaction is preparing or waiting to apply without blocking turns. */
 	get isBackgroundCompacting(): boolean {
-		return this.#compactionAbortController !== undefined && this.#manualCompactionCleanup === undefined;
+		return this.#compactionAbortController !== undefined && this.#manualCompaction === undefined;
 	}
 
 	/** Background speculative-compaction state, for UI indicators. */
@@ -1579,13 +1589,13 @@ export class SessionMaintenance {
 			? AbortSignal.any([compactionAbortController.signal, options.signal])
 			: compactionAbortController.signal;
 		if (compactionSignal.aborted) throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
-		const manualCompactionCleanup =
-			ownsCompactionController && !background ? Promise.withResolvers<void>() : undefined;
+		const manualCompaction: ManualPass | undefined =
+			ownsCompactionController && !background ? { ...Promise.withResolvers<void>(), interrupted: false } : undefined;
 		if (ownsCompactionController) {
 			this.#compactionAbortController = compactionAbortController;
 		}
-		if (manualCompactionCleanup) {
-			this.#manualCompactionCleanup = manualCompactionCleanup.promise;
+		if (manualCompaction) {
+			this.#manualCompaction = manualCompaction;
 			// A resume still withheld from an earlier pass belongs to this pass now:
 			// the earlier pass's abort already bumped the generation it captured, so
 			// re-decide with this pass's generation instead of stranding the turn.
@@ -1597,7 +1607,7 @@ export class SessionMaintenance {
 		this.cancelSpeculation();
 
 		try {
-			if (manualCompactionCleanup) {
+			if (manualCompaction) {
 				// Foreground compaction aborts the live turn, tool loop included. Without a
 				// resume the agent sits idle on a half-finished loop (an autoresearch run,
 				// a pending tool result) until the user types "continue" by hand.
@@ -2112,11 +2122,11 @@ export class SessionMaintenance {
 					this.#compactionAbortController = undefined;
 				}
 			}
-			if (manualCompactionCleanup) {
+			if (manualCompaction) {
 				this.#host.reconnectToAgent();
 				// `isCompacting` reads this barrier; drop it before the drain below or the
 				// scheduled continue sees a compaction still in progress and skips.
-				this.#manualCompactionCleanup = undefined;
+				this.#manualCompaction = undefined;
 				// Compaction disconnected before `await abort()`, so abort's finally drain
 				// (and any steer/follow-up that arrived mid-compaction — async IRC, a
 				// tool-command mount notice, an SDK/RPC steer) was suppressed while disconnected
@@ -2124,7 +2134,11 @@ export class SessionMaintenance {
 				// queues, so nothing else resumes them: re-drain now that the listener is back
 				// and `isCompacting` is false, or the queued turn hangs until the next prompt.
 				this.#host.drainStrandedQueuedMessages();
-				manualCompactionCleanup.resolve();
+				// What waits for the pass hears whether the user stopped it: a prompt goes back to them then.
+				manualCompaction.interrupted =
+					compactionAbortController.signal.aborted &&
+					compactionAbortController.signal.reason !== MODEL_SWITCH_SUPERSEDED;
+				manualCompaction.resolve();
 				// An inherited resume was earned by the pass that committed it; this
 				// pass's own outcome (hook cancel, summarizer failure) only decides the
 				// turn it interrupted itself, so the inherited one stays owed.
@@ -2573,7 +2587,7 @@ export class SessionMaintenance {
 		this.#compactionAbortController?.abort(reason);
 		this.#autoCompactionAbortController?.abort(reason);
 		this.cancelSpeculation();
-		return this.#manualCompactionCleanup;
+		return this.#manualCompaction?.promise;
 	}
 
 	/**
@@ -2597,19 +2611,23 @@ export class SessionMaintenance {
 	 * interrupted-turn resume; local commands and failed dispatches release that
 	 * claim so the interrupted turn is not stranded.
 	 *
-	 * Returns `undefined` when neither maintenance pass nor a resume decision is
-	 * open. Otherwise the caller MUST invoke the returned `release` after dispatch.
+	 * `release` is `undefined` when neither maintenance pass nor a resume decision
+	 * is open. Otherwise the caller MUST invoke it after dispatch. `interrupted`:
+	 * the user stopped the manual pass this waited for, and so the prompt too.
 	 */
-	async waitForMaintenanceCleanup(): Promise<((startedTurn: boolean) => void) | undefined> {
+	async waitForMaintenanceCleanup(): Promise<{
+		release: ((startedTurn: boolean) => void) | undefined;
+		interrupted: boolean;
+	}> {
 		while (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
-		const cleanup = this.#manualCompactionCleanup;
+		const pass = this.#manualCompaction;
 		// No compaction to wait for, but an earlier parked prompt is still settling:
 		// this prompt competes for the same session, so it takes part in the
 		// resume decision (a turn it starts must not be followed by the stale nudge).
-		if (!cleanup) return this.claimPendingResume();
+		if (!pass) return { release: this.claimPendingResume(), interrupted: false };
 		const release = this.#claimResume();
-		await cleanup;
-		return release;
+		await pass.promise;
+		return { release, interrupted: pass.interrupted };
 	}
 
 	/**
@@ -2619,7 +2637,7 @@ export class SessionMaintenance {
 	 * the persistence subscription.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#idleCompactionCleanup;
+		return this.#manualCompaction?.promise ?? this.#idleCompactionCleanup;
 	}
 
 	/**

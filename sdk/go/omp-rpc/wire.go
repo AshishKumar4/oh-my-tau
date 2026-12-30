@@ -864,8 +864,6 @@ type CustomMessage struct {
 	Details            json.RawMessage `json:"details,omitempty"`
 	Attribution        *Attribution    `json:"attribution,omitempty"`
 	ExcludeFromContext *bool           `json:"excludeFromContext,omitempty"`
-	// The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`).
-	Submission *string `json:"submission,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -886,7 +884,6 @@ func (v *CustomMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("details", &out.Details)
 	d.optional("attribution", &out.Attribution)
 	d.optional("excludeFromContext", &out.ExcludeFromContext)
-	d.optional("submission", &out.Submission)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -3532,7 +3529,7 @@ func (v *FollowGoal) decodeFrom(raw map[string]json.RawMessage) error {
 // A message the session took and that is not in the conversation yet.
 type FollowTaken struct {
 	Submission string `json:"submission"`
-	// As the client sent it; empty for images alone.
+	// A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts.
 	Text string `json:"text"`
 }
 
@@ -4223,6 +4220,8 @@ func (v *HandoffResult) decodeFrom(raw map[string]json.RawMessage) error {
 // `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows.
 type PromptAck struct {
 	AgentInvoked *bool `json:"agentInvoked,omitempty"`
+	// A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will.
+	Cancelled *bool `json:"cancelled,omitempty"`
 }
 
 func (v *PromptAck) UnmarshalJSON(data []byte) error {
@@ -4233,6 +4232,7 @@ func (v *PromptAck) decodeFrom(raw map[string]json.RawMessage) error {
 	var out PromptAck
 	d := fieldDecoder{raw: raw, owner: "PromptAck"}
 	d.optional("agentInvoked", &out.AgentInvoked)
+	d.optional("cancelled", &out.Cancelled)
 	if d.err != nil {
 		return d.err
 	}
@@ -9303,7 +9303,7 @@ type PromptCommand struct {
 	Images            []ImageContent     `json:"images,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
 	SessionID         *string            `json:"sessionId,omitempty"`
-	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
 
@@ -9320,13 +9320,15 @@ type SteerCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
-	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
 
 // Steer sends "steer": Queue a steering message.
-func (c Commands) Steer(ctx context.Context, p SteerCommand) error {
-	return c.call(ctx, "steer", p, 0, nil)
+func (c Commands) Steer(ctx context.Context, p SteerCommand) (PromptAck, error) {
+	var out PromptAck
+	err := c.call(ctx, "steer", p, 0, &out)
+	return out, err
 }
 
 // FollowUpCommand holds the parameters of "follow_up".
@@ -9334,13 +9336,15 @@ type FollowUpCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
-	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
 
 // FollowUp sends "follow_up": Queue a follow-up message.
-func (c Commands) FollowUp(ctx context.Context, p FollowUpCommand) error {
-	return c.call(ctx, "follow_up", p, 0, nil)
+func (c Commands) FollowUp(ctx context.Context, p FollowUpCommand) (PromptAck, error) {
+	var out PromptAck
+	err := c.call(ctx, "follow_up", p, 0, &out)
+	return out, err
 }
 
 // RemoveQueuedMessageCommand holds the parameters of "remove_queued_message".

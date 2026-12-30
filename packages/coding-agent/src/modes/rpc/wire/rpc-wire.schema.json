@@ -35,7 +35,7 @@
 				"name": "steer",
 				"doc": "Queue a steering message.",
 				"params": "SteerParams",
-				"result": null,
+				"result": "PromptAck",
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
@@ -46,7 +46,7 @@
 				"name": "follow_up",
 				"doc": "Queue a follow-up message.",
 				"params": "FollowUpParams",
-				"result": null,
+				"result": "PromptAck",
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
@@ -1617,10 +1617,6 @@
 				},
 				"excludeFromContext": {
 					"type": "boolean"
-				},
-				"submission": {
-					"type": "string",
-					"description": "The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`)."
 				}
 			},
 			"required": [
@@ -3767,7 +3763,7 @@
 				},
 				"text": {
 					"type": "string",
-					"description": "As the client sent it; empty for images alone."
+					"description": "A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts."
 				}
 			},
 			"required": [
@@ -4438,6 +4434,10 @@
 			"properties": {
 				"agentInvoked": {
 					"type": "boolean"
+				},
+				"cancelled": {
+					"type": "boolean",
+					"description": "A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will."
 				}
 			},
 			"description": "`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows."
@@ -7529,7 +7529,7 @@
 				},
 				"submission": {
 					"type": "string",
-					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [
@@ -7551,7 +7551,7 @@
 				},
 				"submission": {
 					"type": "string",
-					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [
@@ -7573,7 +7573,7 @@
 				},
 				"submission": {
 					"type": "string",
-					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [

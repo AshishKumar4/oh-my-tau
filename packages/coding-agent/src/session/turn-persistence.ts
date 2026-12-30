@@ -53,8 +53,10 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
 		case "toolResult":
 			return `toolResult:${message.timestamp}:${message.toolCallId}:${message.toolName}`;
 		case "user":
+			// Two messages a client numbered apart are two, whenever they came and whatever they say (CONTRACT 3c).
+			return `user:${message.timestamp}:${message.attribution ?? ""}:${message.submission ?? ""}`;
 		case "developer":
-			return `${message.role}:${message.timestamp}:${message.attribution ?? ""}`;
+			return `developer:${message.timestamp}:${message.attribution ?? ""}`;
 		case "fileMention":
 			return `fileMention:${message.timestamp}`;
 		default:

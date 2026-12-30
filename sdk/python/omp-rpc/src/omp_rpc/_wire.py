@@ -388,8 +388,6 @@ class CustomMessage(TypedDict):
     details: NotRequired[JsonValue]
     attribution: NotRequired[Attribution]
     excludeFromContext: NotRequired[bool]
-    submission: NotRequired[str]
-    """The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`)."""
 
 
 class HookMessage(TypedDict):
@@ -1039,7 +1037,7 @@ class FollowTaken:
     """A message the session took and that is not in the conversation yet."""
     submission: str
     text: str
-    """As the client sent it; empty for images alone."""
+    """A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1259,6 +1257,8 @@ class HandoffResult:
 class PromptAck:
     """`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows."""
     agent_invoked: bool | None = None
+    cancelled: bool | None = None
+    """A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -3095,6 +3095,7 @@ def parse_prompt_ack(value: object, path: str = "PromptAck") -> PromptAck:
     payload = expect_object(value, path)
     return PromptAck(
         agent_invoked=optional(payload, "agentInvoked", decode_bool, path),
+        cancelled=optional(payload, "cancelled", decode_bool, path),
     )
 
 
@@ -4264,7 +4265,7 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> None:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
@@ -4272,9 +4273,9 @@ class WireClient:
             params["images"] = list(images)
         if submission is not None:
             params["submission"] = submission
-        self._command("steer", params)
+        return parse_prompt_ack(self._command("steer", params), "steer")
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> None:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
@@ -4282,7 +4283,7 @@ class WireClient:
             params["images"] = list(images)
         if submission is not None:
             params["submission"] = submission
-        self._command("follow_up", params)
+        return parse_prompt_ack(self._command("follow_up", params), "follow_up")
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:
         """Remove one pending queued message by its queue-chip text."""

@@ -38,8 +38,6 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
-	/** The id a remote client gave this invocation (CONTRACT 3c), which its message and entry carry. */
-	submission?: string;
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
@@ -198,11 +196,7 @@ export async function invokeSkillCommandFromText(
 			);
 		}
 		reachedSession = true;
-		const submission = options?.submission;
-		await ctx.session.promptCustomMessage(
-			submission === undefined ? built.message : { ...built.message, submission },
-			promptOptions,
-		);
+		await ctx.session.promptCustomMessage(built.message, promptOptions);
 		return true;
 	} catch (err) {
 		if (optimistic) ctx.clearOptimisticSkillMessage();

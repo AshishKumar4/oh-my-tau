@@ -1157,17 +1157,18 @@ After a lost connection, pass the `id` of the last entry the client has as `afte
 
 #### Numbered messages
 
-A client may number a message it sends with `prompt`, `steer` or `follow_up`: `submission`, an id it makes once for the message and sends with every try. The session takes it once. A resend of one it has, in the conversation or on its way there, is answered as success and not taken again, so sending again after a break is safe. A command that makes no entry (a built-in such as `/new`, an extension's command) answers `agentInvoked` as usual; a resend is answered the same and does not run again while the same process of the session lives.
+A client may number a message it sends with `prompt`, `steer` or `follow_up`: `submission`, an id it makes once for the message and sends with every try. The session takes it once. A resend of one it has, in the conversation or on its way there, is answered as success and not taken again, so sending again after a break is safe. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one and works as before; a numbered one is refused. A numbered message that an interrupt or a session change sent after it reached before the session took it is answered `{ cancelled: true }`: it was not taken, and never will be.
 
-The entry that comes of a numbered message has it as `message.submission`; a `/skill:` invocation is a custom message, and its entry has `submission` itself. No provider sees it.
+The entry that comes of a numbered message has it as `message.submission`, and is on disk before any client hears of it, in a new session too. No provider sees it.
 
-`status.taken` is `[{ submission, text }]`: what the session took and is not in the conversation yet, in order, whatever it waits for (the line of queued messages, a compaction, a hook, the start of the agent). `text` is the message as the client sent it, empty for images alone. The snapshot's status always holds it, empty when nothing waits; a status frame holds it whole whenever it changes. For the client that sent a message:
+`status.taken` is `[{ submission, text }]`: what the session took and is not in the conversation yet, in order, whatever it waits for (the line of queued messages, a compaction, a hook, the start of the agent). `text` is a label: the first line of the message, of 200 characters at most, empty for images alone; the number is what counts. The snapshot's status always holds it, empty when nothing waits; a status frame holds it whole whenever it changes. For the client that sent a message:
 
 - the status frame whose `taken` first holds it comes before the answer to its `prompt`;
 - its `entry` frame comes before the status frame that drops it;
-- a message that leaves without an entry (the user took it back at the terminal: Esc, Alt+Up, an interrupt while the session compacted, `/new`) leaves after the answer.
+- a message that leaves without an entry (the user took it back at the terminal: Esc, Alt+Up, an interrupt while the session compacted) leaves after the answer;
+- after `/new` or `/resume`, what the conversation before took and nothing holds any more is not in the snapshot of the next one.
 
-So at the answer, a number not in `taken` is in the conversation already, and one that leaves `taken` without its entry was taken back. Only a terminal session's own socket takes numbered messages: `omp --mode rpc` refuses them.
+So at an answer without `cancelled`, a number not in `taken` is in the conversation already, and one that leaves `taken` without its entry was taken back. Only a terminal session's own socket takes numbered messages: `omp --mode rpc` refuses them. A message from the socket does not pass the extensions' `input` hooks, numbered or not.
 
 `status.agents` lists every running subagent and the last ten that ended: what each does now and with which tool, its tool calls, its context in percent, and in `call` the tool call that started it. It changes at most once a second. `status.retry` is set while a failed provider waits to be asked again. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
 

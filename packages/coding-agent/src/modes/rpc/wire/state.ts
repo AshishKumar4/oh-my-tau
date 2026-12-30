@@ -397,7 +397,13 @@ export const stateDefs = {
 	),
 	FollowGoal: { objective: "string", status: "GoalStatus" },
 	FollowTaken: doc(
-		{ submission: "string", text: doc("string", "As the client sent it; empty for images alone.") },
+		{
+			submission: "string",
+			text: doc(
+				"string",
+				"A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts.",
+			),
+		},
 		"A message the session took and that is not in the conversation yet.",
 	),
 	FollowStatus: doc(
@@ -558,7 +564,13 @@ export const stateDefs = {
 	LogoutAccountLink: { label: "string", url: "string" },
 	HandoffResult: { "savedPath?": "string" },
 	PromptAck: doc(
-		{ "agentInvoked?": "boolean" },
+		{
+			"agentInvoked?": "boolean",
+			"cancelled?": doc(
+				"boolean",
+				"A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will.",
+			),
+		},
 		"`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows.",
 	),
 } satisfies WireDefs;

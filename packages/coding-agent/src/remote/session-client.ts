@@ -275,54 +275,60 @@ export class SessionClient {
 		return rpcSuccess(command.id, command.type, { cancelled });
 	}
 
-	/**
-	 * Answers once the message is in the session or its queue. One the client numbered (`submission`) the session takes
-	 * once: a resend of one it has, in the conversation or on its way there, gets the same answer and nothing more. A
-	 * message is in `taken` before its answer goes out; a command, which makes no entry, never is.
-	 */
+	/** Answers once the message is in the session or its queue. One the client numbered goes by {@link #take}. */
 	#submit(
 		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
 		behavior: StreamingBehavior,
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
 			const { id, type, message, images, submission } = command;
-			const { session } = this.#ctx;
 			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
+			if (submission !== undefined) return this.#take(command, submission, behavior);
 			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
-			const known = submission === undefined ? undefined : session.taken.known(submission);
-			if (known) return rpcSuccess(id, type, known.answer);
 			agentMesh()?.noteUserInput();
-			const ran = (answer: { agentInvoked: boolean }) => {
-				if (submission !== undefined) session.taken.ran(submission, answer);
-				return rpcSuccess(id, type, answer);
-			};
 			const parsed = parseSlashCommand(message);
 			const builtin = parsed && lookupBuiltinSlashCommand(parsed.name);
 			if (builtin && !builtin.handle) {
 				if (!builtin.handleRemote) return rpcError(id, type, `/${builtin.name} works only in the terminal`);
 				await builtin.handleRemote(parsed, this.#ctx);
-				return ran({ agentInvoked: session.isStreaming });
+				return rpcSuccess(id, type, { agentInvoked: this.#ctx.session.isStreaming });
 			}
 			const result = builtin && (await this.#runBuiltin(message));
-			if (result && !("prompt" in result)) return ran({ agentInvoked: result.agentInvoked === true });
-			const text = result ? result.prompt : message;
-			// An extension's command runs as the terminal's own, and makes no entry.
-			const extension = parseSlashCommand(text);
-			if (extension && session.extensionRunner?.getCommand(extension.name)) {
-				await this.#deliver(text, images, behavior, undefined);
-				return ran({ agentInvoked: session.isStreaming });
-			}
-			const release = submission === undefined ? undefined : session.taken.take(submission, message);
-			let answer: RpcResponse;
-			try {
-				await this.#deliver(text, images, behavior, submission);
-				answer = rpcSuccess(id, type);
-			} catch (error) {
-				answer = rpcError(id, type, toError(error).message);
-			}
-			if (release) this.#letGoOnAnswer(answer, release);
-			return answer;
+			if (result && !("prompt" in result))
+				return rpcSuccess(id, type, { agentInvoked: result.agentInvoked === true });
+			await this.#deliver(result ? result.prompt : message, images, behavior);
+			return rpcSuccess(id, type);
 		});
+	}
+
+	/**
+	 * A message the client numbered (CONTRACT 3c), which the session takes once: a resend of one it has, in the
+	 * conversation or on its way there, gets the same answer and nothing more. It is in `taken` before its answer goes
+	 * out. Only messages have numbers: what begins with "/" goes without one.
+	 */
+	async #take(
+		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
+		submission: string,
+		behavior: StreamingBehavior,
+	): Promise<RpcResponse> {
+		const { id, type, message, images } = command;
+		const { taken } = this.#ctx.session;
+		if (message.startsWith("/")) return rpcError(id, type, 'What begins with "/" goes without a number');
+		if (!message.trim() && !images?.length) return rpcError(id, type, "An empty message has nothing to take");
+		if (taken.knows(submission)) return rpcSuccess(id, type);
+		// An interrupt or a session change sent after it came first: it is not taken, and never will be.
+		if (!this.#gate.isCurrent(command)) return rpcSuccess(id, type, { cancelled: true });
+		agentMesh()?.noteUserInput();
+		const release = taken.take(submission, message);
+		let answer: RpcResponse;
+		try {
+			await this.#deliver(message, images, behavior, submission);
+			answer = rpcSuccess(id, type);
+		} catch (error) {
+			answer = rpcError(id, type, toError(error).message);
+		}
+		this.#letGoOnAnswer(answer, release);
+		return answer;
 	}
 
 	/** Lets go of a taken message once `answer` went out, or the client left before. */
@@ -353,11 +359,11 @@ export class SessionClient {
 		text: string,
 		images: ImageContent[] | undefined,
 		behavior: StreamingBehavior,
-		submission: string | undefined,
+		submission?: string,
 	): Promise<void> {
 		const ctx = this.#ctx;
 		if (isKnownSkillCommand(ctx, text)) {
-			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true, submission });
+			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true });
 			return;
 		}
 		// An idle terminal waits for input: hand it over as a submission that leaves the draft in its composer alone.

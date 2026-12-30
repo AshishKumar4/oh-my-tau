@@ -23,8 +23,6 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
-	/** The id a remote client gave the message it sent as this one, a `/skill:` invocation. Never sent to the model. */
-	submission?: string;
 	timestamp: number;
 }
 

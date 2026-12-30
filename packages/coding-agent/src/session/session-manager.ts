@@ -2290,7 +2290,12 @@ export class SessionManager {
 
 		// Lazy gate: a brand-new session is not written until it has an assistant
 		// message (or someone forced creation), so sessions that never produce
-		// output never create a file.
+		// output never create a file. A message a remote client numbered crosses it:
+		// the client lets go of its own copy once it hears of the entry, which must
+		// be on disk by then (CONTRACT 3c).
+		if (entry.type === "message" && entry.message.role === "user" && entry.message.submission !== undefined) {
+			this.#forceFileCreation = true;
+		}
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;
@@ -4408,7 +4413,6 @@ export class SessionManager {
 	 * @param attribution Who initiated this message for billing/attribution semantics
 	 * @param timestamp The message's own timestamp; defaults to now
 	 * @param excludeFromContext Render and save the message but never send it to the model
-	 * @param submission The id a remote client gave the message it sent as this one
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
@@ -4418,7 +4422,6 @@ export class SessionManager {
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
 		excludeFromContext?: boolean,
-		submission?: string,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -4438,7 +4441,6 @@ export class SessionManager {
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
-			...(submission !== undefined && { submission }),
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider

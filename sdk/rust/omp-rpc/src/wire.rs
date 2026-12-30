@@ -1404,8 +1404,6 @@ pub struct CustomMessage {
 	pub details: Option<Value>,
 	pub attribution: Option<Attribution>,
 	pub exclude_from_context: Option<bool>,
-	/// The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`).
-	pub submission: Option<String>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -1437,9 +1435,6 @@ impl Serialize for CustomMessage {
 		if let Some(value) = &self.exclude_from_context {
 			map.serialize_entry("excludeFromContext", value)?;
 		}
-		if let Some(value) = &self.submission {
-			map.serialize_entry("submission", value)?;
-		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"role" if self.role.is_some() => continue,
@@ -1450,7 +1445,6 @@ impl Serialize for CustomMessage {
 				"details" if self.details.is_some() => continue,
 				"attribution" if self.attribution.is_some() => continue,
 				"excludeFromContext" if self.exclude_from_context.is_some() => continue,
-				"submission" if self.submission.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -1471,7 +1465,6 @@ impl<'de> Deserialize<'de> for CustomMessage {
 			details: take(&mut extra, "details"),
 			attribution: take(&mut extra, "attribution"),
 			exclude_from_context: take(&mut extra, "excludeFromContext"),
-			submission: take(&mut extra, "submission"),
 			extra,
 		})
 	}
@@ -3631,7 +3624,7 @@ pub struct FollowGoal {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowTaken {
 	pub submission: String,
-	/// As the client sent it; empty for images alone.
+	/// A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts.
 	pub text: String,
 }
 
@@ -3972,6 +3965,9 @@ pub struct HandoffResult {
 pub struct PromptAck {
 	#[serde(rename = "agentInvoked", default, skip_serializing_if = "Option::is_none")]
 	pub agent_invoked: Option<bool>,
+	/// A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cancelled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5939,7 +5935,7 @@ pub struct PromptParams {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
-	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
 }
@@ -5950,7 +5946,7 @@ pub struct SteerParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
-	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
 }
@@ -5961,7 +5957,7 @@ pub struct FollowUpParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
-	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
 }
@@ -7083,7 +7079,7 @@ pub struct PromptCommand {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
-	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
 }
@@ -7105,7 +7101,7 @@ pub struct SteerCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
-	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
 }
@@ -7113,11 +7109,10 @@ pub struct SteerCommand {
 impl Command for SteerCommand {
 	const NAME: &'static str = "steer";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = ();
+	type Output = PromptAck;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		let _ = data;
-		Ok(())
+		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 
@@ -7128,7 +7123,7 @@ pub struct FollowUpCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
-	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
 }
@@ -7136,11 +7131,10 @@ pub struct FollowUpCommand {
 impl Command for FollowUpCommand {
 	const NAME: &'static str = "follow_up";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = ();
+	type Output = PromptAck;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		let _ = data;
-		Ok(())
+		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

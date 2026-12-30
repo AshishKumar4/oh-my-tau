@@ -1199,6 +1199,12 @@ interface ModelSwitchPlan<T> {
 /** A queued switch's result: the applied value, or why the current model was kept. */
 type ModelSwitchRun<T> = { kept?: undefined; value: T; compactionError?: string } | { kept: KeptModelSwitch };
 
+/**
+ * What a user message keeps of how it was sent, set once where the session admits it and carried through its queues
+ * to its entry; never sent to a model (`convertMessageToLlm`).
+ */
+type AdmittedUserFields = Pick<UserMessage, "submission">;
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -3651,11 +3657,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.taken = new TakenMessages({
 			sessionId: () => this.sessionManager.getSessionId(),
-			entries: () => this.sessionManager.getEntries(),
+			entries: () => this.sessionManager.getEntriesView(),
 			queued: () => [
 				...this.agent.peekSteeringQueue(),
 				...this.agent.peekFollowUpQueue(),
 				...this.agent.peekUndeliveredQueuedMessages(),
+				...this.#heldQueuedMessages,
 			],
 		});
 		this.addDisposer(this.sessionManager.onEntryAppended(entry => this.taken.written(entry)));
@@ -5309,7 +5316,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// provider preparation / hook time from the prompt→yield anchor.
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
-					message.role === "custom" ? message.submission : undefined,
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -7527,6 +7533,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disconnectedMessageCount = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
+		// The queues may have changed while nobody listened.
+		this.taken.check();
 		this.#scheduleRunCheck();
 	}
 
@@ -7599,6 +7607,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifySessionChangeCallbacks(): void {
+		// What the conversation before took and nothing holds any more is not this one's: gone before its snapshot.
+		this.taken.settle();
 		for (const callback of Array.from(this.#sessionChangeCallbacks)) {
 			try {
 				callback();
@@ -10064,7 +10074,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// parked by a manual pass supersedes its interrupted-turn resume only if
 			// it claims the session.
 			// Locally handled commands and failed dispatches release that claim.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
+			const { release, interrupted } = await this.#maintenance.waitForMaintenanceCleanup();
+			if (interrupted) {
+				// The user stopped the compaction this waited for, and this prompt with it: it goes back to them.
+				release?.(false);
+				this.#reportDroppedPrompt(text, options, followUps);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			}
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
 			try {
@@ -10180,6 +10197,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
+		// What the user message keeps of how it was sent, whichever way it reaches the agent.
+		const admitted: AdmittedUserFields = {
+			...(options?.submission !== undefined && { submission: options.submission }),
+		};
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -10300,7 +10321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
-				submission: options?.submission,
+				admitted,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10377,7 +10398,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				submission: options?.submission,
+				admitted,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10407,7 +10428,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
 					attribution: promptAttribution,
-					...(options?.submission !== undefined && { submission: options.submission }),
+					...admitted,
 					timestamp: submittedAt,
 				};
 
@@ -10484,7 +10505,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * stop instead of hanging.
 	 */
 	async promptCustomMessage<T = unknown>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "submission">,
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -10495,22 +10516,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #promptCustomMessage<T = unknown>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "submission">,
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 		},
 	): Promise<boolean> {
-		// A taken `/skill:` invocation is on its way while this runs, as a prompt is.
-		const letGo = this.taken.hold(message.submission);
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			if (followUps) await this.#preparePromptFollowUps(followUps);
 			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
 			// prompts and the CLI initial message must not start during a blocking compaction.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
+			// One the user stopped a compaction under goes on as one typed then would, after it: only a message that
+			// waited for it goes back to them (prompt()).
+			const { release } = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			try {
@@ -10522,8 +10543,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Setup threw before the prompt went live: its follow-ups go back with it.
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			throw error;
-		} finally {
-			letGo();
 		}
 	}
 
@@ -10553,7 +10572,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #dispatchCustomPrompt<T = unknown>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "submission">,
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options:
 			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
 					queueChipText?: string;
@@ -10619,7 +10638,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			display: message.display,
 			details: message.details,
 			attribution: message.attribution ?? "agent",
-			...(message.submission !== undefined && { submission: message.submission }),
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
@@ -11749,8 +11767,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
-			/** The id a remote client gave the message (CONTRACT 3c), which the queued user message carries. */
-			submission?: string;
+			/** What the queued user message keeps of how it was sent, as {@link #dispatchPrompt} admitted it. */
+			admitted?: AdmittedUserFields;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11821,7 +11839,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				content,
 				...(richText && { richText }),
 				attribution,
-				...(options?.submission !== undefined && { submission: options.submission }),
+				...options?.admitted,
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -11846,7 +11864,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
-			options?.submission,
+			options?.admitted,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -11871,7 +11889,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
-		submission?: string,
+		admitted?: AdmittedUserFields,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -11880,7 +11898,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
 			attribution,
-			...(submission !== undefined && { submission }),
+			...admitted,
 			timestamp,
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -12411,7 +12429,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Queue a custom message without starting a turn, matching steer/follow-up/aside delivery. */
 	async #queueCustomMessage<T = unknown>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "submission">,
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		deliverAs: "steer" | "followUp" | "aside",
 		options?: {
 			queueChipText?: string;
@@ -12444,7 +12462,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			display: message.display,
 			details,
 			attribution: message.attribution ?? "agent",
-			...(message.submission !== undefined && { submission: message.submission }),
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
@@ -13106,6 +13123,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#heldQueuedMessages.delete(held[i]);
 			this.#withdrawnHeldMessages.add(held[i]);
 		}
+		// The editor took it back: a taken message leaves.
+		this.taken.check();
 		return true;
 	}
 
@@ -13117,6 +13136,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** End the hold on `messages`; returns those the editor did not take back meanwhile. */
 	#releaseHeldQueuedMessages(messages: readonly AgentMessage[]): AgentMessage[] {
 		for (const message of messages) this.#heldQueuedMessages.delete(message);
+		// Put back in a queue, or gone with the conversation they were held for.
+		this.taken.check();
 		return messages.filter(message => !this.#withdrawnHeldMessages.has(message));
 	}
 
