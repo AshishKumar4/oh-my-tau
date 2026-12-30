@@ -67,15 +67,15 @@ jobs:
          runner: ${{ matrix.runner }}
          version: ${{ needs.version.outputs.version }}
 
-   # Apple silicon Macs are few and shared with the apps' own runs: the arm64 build holds one at a time, and a re-run
-   # of a job no runner took tries the other image that has them.
+   # Apple silicon Macs are few and shared with the apps' own runs: the arm64 build holds one at a time. macOS 27, the
+   # one the Mac app needs, so that the installer's test puts an app into ~/Applications too.
    mac-arm64:
       name: macOS arm64
       needs: version
       uses: ./.github/workflows/build-omoi.yml
       with:
          target: darwin-arm64
-         runner: ${{ fromJSON('{"1":"macos-26","2":"xcode-27","3":"macos-26","4":"xcode-27","5":"macos-26","6":"xcode-27","7":"macos-26","8":"xcode-27","9":"macos-26","10":"xcode-27"}')[github.run_attempt] }}
+         runner: xcode-27
          version: ${{ needs.version.outputs.version }}
 
    # Intel Macs have a pool of their own, slower; its native addon is kept between runs.
@@ -124,7 +124,8 @@ jobs:
               retention-days: 14
 
    # The installer on the Linux systems people have, each in a container of its own with only what the installer
-   # asks for: curl, tar and ssh-keygen. Every one installs the build made above and starts it.
+   # asks for: curl, tar and ssh-keygen. Every one installs the build made above and starts it, run by the system's own
+   # sh as `curl … | sh` runs it: dash on Debian and Ubuntu, bash on Fedora and Arch.
    distros:
       name: "install on ${{ matrix.image }} ${{ matrix.target }}${{ matrix.app && ' with the app' || '' }}"
       needs: [linux, linux-app]
@@ -219,7 +220,7 @@ jobs:
          - name: Draft
            shell: bash
            run: |
-              notes="Omoi $VERSION. Install or update: curl -fsSL https://omoi.sh/install | bash"
+              notes="Omoi $VERSION. Install or update: curl -fsSL https://omoi.sh/install | sh"
               flags=(--draft --verify-tag)
               [ "$PRERELEASE" = true ] && flags+=(--prerelease --latest=false)
               gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
