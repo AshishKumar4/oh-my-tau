@@ -1115,7 +1115,8 @@ test("a digit answers the question on screen, also when another one has moved ab
 	await home.read();
 	home.send({
 		t: "sessions",
-		changed: [{ ...asks(2, "api", "Drop the table?", ["Yes", "No"]), since: Date.now() + 1e3 }],
+		// Asking longer: questions are listed oldest first, as in every client.
+		changed: [{ ...asks(2, "api", "Drop the table?", ["Yes", "No"]), since: Date.now() - 60e3 }],
 	});
 	expect(home.screen().indexOf("api")).toBeLessThan(home.screen().indexOf("shop"));
 	await home.press("2");
