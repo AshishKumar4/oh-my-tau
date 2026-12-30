@@ -9,6 +9,7 @@
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
  *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
+ *          {id, op:"folders", path}                  the folders that continue a path typed so far, to start in
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held, until?, family?}
  *                                                    {id, op:"unblock" | "use" | "signOut", provider, credentialId}
  *          {id, op:"signIn", add?, accepted?} answers {warning} until the user accepts it, then {id, url}: the phone
@@ -29,6 +30,7 @@ import { getLogsDir, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
+import { foldersAt } from "../home/folders";
 import { tmuxWorkspace } from "../home/tmux";
 import { CHANGED } from "../home/tmux-server";
 import {
@@ -61,7 +63,10 @@ import { Transcript } from "./transcript";
 import { PaneView, type ViewName } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
-const FEATURES: readonly string[] = ["terminals"];
+const FEATURES: readonly string[] = ["terminals", "folders"];
+
+/** More folders than these are not looked through on a small screen: typing on narrows them. */
+const FOLDERS_LIMIT = 200;
 
 /** The longest name a client may give a view: what frames carry beside a paste stays small. */
 const VIEW_NAME_CHARS = 256;
@@ -1047,6 +1052,9 @@ export class Hub {
 				return pc.statsSummary(typeof request.range === "string" ? request.range : undefined);
 			case "recent":
 				return pc.recentWork();
+			case "folders":
+				if (typeof request.path !== "string") throw new Error("Name a folder");
+				return { folders: (await foldersAt(request.path)).slice(0, FOLDERS_LIMIT) };
 			case "start":
 				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
 				return pc.startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);

@@ -9,7 +9,7 @@ async function speaksTheHub(wire: Wire): Promise<void> {
 		t: "ready",
 		name: expect.any(String),
 		v: 1,
-		features: ["terminals"],
+		features: ["terminals", "folders"],
 		home: expect.stringMatching(/^\//),
 	});
 	expect(await wire.next()).toEqual({ t: "sessions", sessions: [] });
@@ -32,6 +32,21 @@ describe("omp remote stdio", () => {
 	it("speaks the hub's frames, and ends with its input", async () => {
 		await using home = new Home();
 		await speaksTheHub(new Wire([process.execPath, CLI, "remote", "stdio"], home.env));
+	}, 30_000);
+
+	it("tells the folders that continue a path as it is typed, to start something in", async () => {
+		await using home = new Home();
+		for (const folder of ["work/shop/src", "work/shelf", "work/.hidden", "elsewhere"])
+			fs.mkdirSync(home.path(folder), { recursive: true });
+		fs.writeFileSync(home.path("work/shopping.txt"), "");
+		fs.symlinkSync(home.path("elsewhere"), home.path("work/shared"));
+		const wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const folders = async (path: string) => (await wire.ask("folders", { path })).data;
+		const work = ["shared", "shelf", "shop"].map(name => home.path(`work/${name}`));
+		expect(await folders("~/work/sh")).toEqual({ folders: work });
+		expect(await folders("~/work/")).toEqual({ folders: [home.path("work"), ...work] });
+		expect(await folders("~/work/.h")).toEqual({ folders: [home.path("work/.hidden")] });
+		expect(await folders("~/nowhere/")).toEqual({ folders: [] });
 	}, 30_000);
 
 	it("serves on when the settings cannot be read, without the theme", async () => {

@@ -49,6 +49,7 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 | `{op:"ping"}` | `{}` at once, after everything sent before it on the connection was taken: the connection is read |
 | `{op:"usage"}`, `{op:"recent"}`, `{op:"settings"}` | Usage, recent folders and sessions, settings |
 | `{op:"stats", range?}` | Statistics of `24h`, `7d`, `30d` or `all` |
+| `{op:"folders", path}` | `{folders}`: whole paths of the folders that continue `path` as typed so far (`~/wo`, or `~/work/` for that folder and those in it), at most 200, hidden ones once their dot is typed. Only with the feature `folders` |
 | `{op:"start", cwd, sessionId?}` | A new session in `cwd`, or the saved one resumed: `{pid, window}` |
 | `{op:"end", pid}` | `{}`; the session saves and ends |
 | `{op:"answer", pid, response}` | `{}`; the answer to the question the session asks |

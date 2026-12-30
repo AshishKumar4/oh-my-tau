@@ -2,14 +2,13 @@
  * State of Home: the sessions and terminals of this PC as one list in a sidebar, the window of the selected one beside
  * it, and what the keys do. The window shows as it is while the user looks; going in, what they type goes to it.
  */
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { type Accessor, batch, computed, createRoot, effect, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { KeyEvent } from "@oh-my-pi/pi-tui/events";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
+import { foldersAt } from "../../../home/folders";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
 import {
@@ -236,23 +235,6 @@ function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow
 				? a.window.group.localeCompare(b.window.group) || a.window.index - b.window.index
 				: b.since - a.since),
 	);
-}
-
-/** The folders below what was typed so far of a path. */
-async function foldersAt(typed: string): Promise<string[]> {
-	const full = path.resolve(typed.replace(/^~(?=\/|$)/, os.homedir()));
-	const isWhole = typed.endsWith("/") || typed === "~";
-	const parent = isWhole ? full : path.dirname(full);
-	const start = isWhole ? "" : path.basename(full).toLowerCase();
-	const entries = await fs.readdir(parent, { withFileTypes: true }).catch(() => undefined);
-	if (!entries) return [];
-	const below = entries.filter(
-		entry =>
-			entry.isDirectory() &&
-			entry.name.toLowerCase().startsWith(start) &&
-			(start.startsWith(".") || !entry.name.startsWith(".")),
-	);
-	return [...(isWhole ? [full] : []), ...below.map(entry => path.join(parent, entry.name)).sort()];
 }
 
 /** A key, a paste or the mouse for the window's program. */
