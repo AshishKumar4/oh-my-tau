@@ -1,0 +1,115 @@
+name: Core
+
+# The core the apps share, for the iPhone and the Mac: its tests, the XCFramework with the Swift that calls it, and a
+# call from Swift, on GitHub's own Mac. On request, once and not on every push, the measure of what crossing to it costs
+# against what the Swift core of the apps does today with the same frames, on the Mac app's own Xcode. The frames are of
+# a generated conversation of a long one's shape; nothing of anyone's own sessions.
+
+on:
+   push:
+      branches: ["build/core-*"]
+      paths:
+         - crates/core/**
+         - crates/core-ffi/**
+         - sdk/rust/omp-rpc/**
+         - Cargo.toml
+         - Cargo.lock
+         - rust-toolchain.toml
+         - .github/workflows/core.yml
+   workflow_dispatch:
+      inputs:
+         measure:
+            description: Also measure against the Swift core of the apps, on Xcode 27
+            type: boolean
+            default: false
+
+concurrency:
+   group: core-${{ github.ref }}
+   cancel-in-progress: true
+
+permissions:
+   contents: read
+
+env:
+   # The Swift core of the apps that is measured against: the Mac app the release builds.
+   OMPKIT: 6998f7bfbbc7f79c6214125bde41d2062b955f4c
+   IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+   MACOSX_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+   library:
+      runs-on: macos-26
+      timeout-minutes: 60
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              persist-credentials: false
+         - name: Rust toolchain (rust-toolchain.toml)
+           run: rustup toolchain install --profile minimal
+         - name: The core's tests
+           run: cargo test --locked -p omoi-core -p omoi-core-ffi
+         - name: The XCFramework and its Swift
+           run: bash crates/core-ffi/apple.sh "$RUNNER_TEMP/OmoiCore"
+         - name: A call from Swift
+           working-directory: ${{ runner.temp }}/OmoiCore
+           run: swift test
+         - name: Frames of a long conversation, and what the core alone takes for them
+           run: |
+              cargo run --locked --release -p omoi-core-ffi --example conversation -- "$RUNNER_TEMP/frames"
+              { echo '```'; cargo run --locked --release -p omoi-core-ffi --example measure -- "$RUNNER_TEMP/frames"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: OmoiCore
+              path: ${{ runner.temp }}/OmoiCore
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: frames
+              path: ${{ runner.temp }}/frames
+
+   measure:
+      needs: library
+      if: github.event_name == 'workflow_dispatch' && inputs.measure
+      runs-on: xcode-27
+      timeout-minutes: 60
+      steps:
+         - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: OmoiCore
+              path: ${{ runner.temp }}/side/OmoiCore
+         - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: frames
+              path: ${{ runner.temp }}/frames
+         - name: The Swift core of the apps, and its wire types at the revision it names
+           env:
+              GH_TOKEN: ${{ github.token }}
+           run: |
+              side="$RUNNER_TEMP/side"
+              git init -q "$side/omoi-ios" && cd "$side/omoi-ios"
+              git remote add origin "https://github.com/${{ github.repository_owner }}/omoi-ios.git"
+              git sparse-checkout set --no-cone /Core /scripts/omoi-revision
+              git fetch -q --depth 1 --filter=blob:none origin "$OMPKIT"
+              git checkout -q FETCH_HEAD
+              # GitHub gives a commit by its whole name only.
+              revision=$(gh api "repos/${{ github.repository }}/commits/$(cat scripts/omoi-revision)" --jq .sha)
+              git init -q "$side/omoi" && cd "$side/omoi"
+              git remote add origin "https://github.com/${{ github.repository }}.git"
+              git sparse-checkout set --no-cone /sdk/swift/omp-rpc
+              git fetch -q --depth 1 --filter=blob:none origin "$revision"
+              git checkout -q FETCH_HEAD
+              mkdir -p "$side/omp-sync/sdk/swift"
+              cp -R sdk/swift/omp-rpc "$side/omp-sync/sdk/swift/"
+         - name: The machine
+           run: |
+              sw_vers
+              xcodebuild -version
+              sysctl -n machdep.cpu.brand_string
+         - name: A call from Swift, on this Xcode
+           working-directory: ${{ runner.temp }}/side/OmoiCore
+           run: swift test
+         - name: The measure
+           working-directory: ${{ runner.temp }}/side/OmoiCore/Bench
+           run: |
+              # The Swift core is reached as its tests reach it, so it is built with testing on, in release.
+              swift build -c release -Xswiftc -enable-testing
+              "$(swift build -c release -Xswiftc -enable-testing --show-bin-path)/bench" "$RUNNER_TEMP/frames" | tee -a "$GITHUB_STEP_SUMMARY"
