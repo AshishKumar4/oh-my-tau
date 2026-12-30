@@ -8,7 +8,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { sessionEntryLeafId } from "../session/session-entries";
-import { messageLabel } from "../session/taken-messages";
+import { MAX_RPC_FRAME_BYTES } from "../modes/rpc/rpc-frame";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
 import type { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type {
@@ -38,6 +38,8 @@ const CODE_KEYS = ["command", "code", "content", "new_string", "input", "message
 const REPLY_BLOCKS = 40;
 /** Two or three screens of a phone, and most often under 15 KB on the wire. */
 const DEFAULT_LIMIT = 16;
+/** What a frame's envelope takes beside what it carries: the answer's id and kind. */
+const ENVELOPE_BYTES = 1024;
 
 /** What the phone shows of the session around its transcript. */
 function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
@@ -53,9 +55,8 @@ function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
 		compacting: status.isCompacting,
 		contextWindow: contextUsage?.contextWindow,
 		contextPercent: contextUsage?.percent == null ? undefined : Math.round(contextUsage.percent),
-		// Labels, as `taken` tells: however long the messages in line, the frame stays small.
-		steering: queuedMessages.steering.length ? queuedMessages.steering.map(messageLabel) : undefined,
-		followUp: queuedMessages.followUp.length ? queuedMessages.followUp.map(messageLabel) : undefined,
+		steering: queuedMessages.steering.length ? queuedMessages.steering : undefined,
+		followUp: queuedMessages.followUp.length ? queuedMessages.followUp : undefined,
 		todos: status.todoPhases.length ? status.todoPhases : undefined,
 		goal: goal ? { objective: goal.goal.objective, status: goal.goal.status } : undefined,
 		usageLimit: status.usageLimit,
@@ -116,7 +117,7 @@ export class Follower {
 				// One written to another branch, as the late result of a command started there, is no part of this
 				// conversation: it keeps the leaf where it was, and the session shows it only on that branch.
 				if (isHistoryEntry(entry) && sessionEntryLeafId(entry) === entry.id)
-					this.#output({ type: "entry", entry: compactEntry(entry, { numbers: this.#tellsNumbers }) });
+					this.#output({ type: "entry", entry: compactEntry(session.taken.published(entry)) });
 				if (entry.type === "message" && entry.message.role === "assistant") this.#readCost();
 				this.#statusLater();
 			}),
@@ -157,21 +158,13 @@ export class Follower {
 		const reply: LiveFrame[] = [];
 		this.#tellReply(frame => reply.push(frame));
 		this.#tellCode(frame => reply.push(frame));
-		return {
-			entries: entries.map(entry => compactEntry(entry, { numbers: this.#tellsNumbers })),
+		return this.#fitted({
+			entries: entries.map(entry => compactEntry(this.#session.taken.published(entry))),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
 			reply: running && reply,
-		};
-	}
-
-	/**
-	 * Whether the client hears of numbered messages (CONTRACT 3c): only while the session writes its file, as a number
-	 * it hears lets it forget its own copy. Without, the session is an older one to it: no `taken`, no numbers.
-	 */
-	get #tellsNumbers(): boolean {
-		return this.#session.sessionManager.isWritingFile;
+		});
 	}
 
 	#restart(): void {
@@ -216,7 +209,7 @@ export class Follower {
 			agents: this.#agentRows(),
 			cost: this.#cost,
 			retry: this.#retry,
-			taken: this.#tellsNumbers ? this.#session.taken.list() : undefined,
+			taken: this.#session.taken.isTold ? this.#session.taken.list() : undefined,
 		};
 		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
 			const json = JSON.stringify(value) ?? "null";
@@ -238,7 +231,18 @@ export class Follower {
 		// `/tree` and a rewind move to another branch without appending there.
 		if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
 		const status = this.#changedStatus();
-		if (Object.keys(status).length > 0) this.#output({ type: "status", status });
+		if (Object.keys(status).length > 0) this.#output(this.#fitted({ type: "status" as const, status }));
+	}
+
+	/**
+	 * `frame` as the transport takes it whole. One that would not fit leaves out the messages in line, which the release
+	 * could not send then either, and keeps `taken`, small by its labels (CONTRACT 3c).
+	 */
+	#fitted<T extends { status: Record<string, unknown> }>(frame: T): T {
+		if (Buffer.byteLength(JSON.stringify(frame)) + ENVELOPE_BYTES <= MAX_RPC_FRAME_BYTES) return frame;
+		// Counted as told, so the next frames do not try it again: the next change of the line goes out.
+		const { steering: _steering, followUp: _followUp, ...status } = frame.status;
+		return { ...frame, status };
 	}
 
 	/**

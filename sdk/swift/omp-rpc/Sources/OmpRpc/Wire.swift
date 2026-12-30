@@ -3582,9 +3582,7 @@ extension Wire {
 		public var contextWindow: Double?
 		/// Rounded, so that it changes seldom.
 		public var contextPercent: Int?
-		/// Steering messages in line, each by a label: its first line, of 200 characters at most.
 		public var steering: [String]?
-		/// Follow-ups in line, each by a label: its first line, of 200 characters at most.
 		public var followUp: [String]?
 		public var todos: [Wire.TodoPhase]?
 		public var goal: Wire.FollowGoal?

@@ -1055,9 +1055,7 @@ class FollowStatus:
     context_percent: int | None = None
     """Rounded, so that it changes seldom."""
     steering: tuple[str, ...] | None = None
-    """Steering messages in line, each by a label: its first line, of 200 characters at most."""
     follow_up: tuple[str, ...] | None = None
-    """Follow-ups in line, each by a label: its first line, of 200 characters at most."""
     todos: tuple[TodoPhase, ...] | None = None
     goal: FollowGoal | None = None
     agents: tuple[FollowAgent, ...] | None = None

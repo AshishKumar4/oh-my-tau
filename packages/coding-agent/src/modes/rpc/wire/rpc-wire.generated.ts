@@ -857,9 +857,7 @@ export interface FollowStatus {
 	contextWindow?: number;
 	/** Rounded, so that it changes seldom. */
 	contextPercent?: number;
-	/** Steering messages in line, each by a label: its first line, of 200 characters at most. */
 	steering?: string[];
-	/** Follow-ups in line, each by a label: its first line, of 200 characters at most. */
 	followUp?: string[];
 	todos?: TodoPhase[];
 	goal?: FollowGoal;

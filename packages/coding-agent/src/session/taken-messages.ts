@@ -24,8 +24,8 @@ export interface TakenMessage {
 
 interface Item {
 	readonly text: string;
-	/** The conversation that took it: what holds it holds it there. */
-	readonly sessionId: string;
+	/** The conversation it is on its way into: what holds it holds it there. */
+	sessionId: string;
 	holds: number;
 }
 
@@ -57,19 +57,47 @@ export class TakenMessages {
 	readonly #sessionId: () => string;
 	readonly #entries: () => readonly SessionEntry[];
 	readonly #queued: () => Iterable<AgentMessage>;
+	readonly #isWritingFile: () => boolean;
 
 	/**
 	 * Of the conversation `sessionId` names, with its `entries`; `queued` are the messages in the agent's queues, on
-	 * their way from there into the conversation, and parked by the session to be put back.
+	 * their way from there into the conversation, and parked by the session to be put back; `isWritingFile`, whether
+	 * the session's file takes what it holds as it comes.
 	 */
 	constructor(deps: {
 		sessionId: () => string;
 		entries: () => readonly SessionEntry[];
 		queued: () => Iterable<AgentMessage>;
+		isWritingFile: () => boolean;
 	}) {
 		this.#sessionId = deps.sessionId;
 		this.#entries = deps.entries;
 		this.#queued = deps.queued;
+		this.#isWritingFile = deps.isWritingFile;
+	}
+
+	/**
+	 * Whether a reader outside the session hears of numbers: `taken`, and the numbers of messages in what it reads.
+	 * Only while the session writes its file, as a client lets go of its own copy of a message once it hears its number
+	 * on an entry. Without, the session is an older one to the client.
+	 */
+	get isTold(): boolean {
+		return this.#isWritingFile();
+	}
+
+	/** `entry` as a reader outside the session gets it: its message without its number while numbers are not told. */
+	published(entry: SessionEntry): SessionEntry {
+		if (this.isTold || entry.type !== "message" || entry.message.role !== "user") return entry;
+		if (entry.message.submission === undefined) return entry;
+		const { submission: _submission, ...message } = entry.message;
+		return { ...entry, message };
+	}
+
+	/** `message` as a reader outside the session gets it: without its number while numbers are not told. */
+	publishedMessage(message: AgentMessage): AgentMessage {
+		if (this.isTold || message.role !== "user" || message.submission === undefined) return message;
+		const { submission: _submission, ...user } = message;
+		return user;
 	}
 
 	/** In the order taken. */
@@ -131,23 +159,33 @@ export class TakenMessages {
 	}
 
 	/**
-	 * The session goes on in another conversation: what the one before took leaves now, held or not, and what nothing
-	 * holds; without a word, as the snapshot of the new one tells the list whole. A hold of the one before that ends
-	 * later lets go of nothing.
+	 * The session goes on in another conversation: what the one before took leaves now, held or not, unless the queues
+	 * carried it over (a fork keeps them): that is the new one's now. What nothing holds leaves too; all without a word,
+	 * as the snapshot of the new one tells the list whole. A hold of the one before that ends later lets go of nothing.
 	 */
 	settle(): void {
 		const sessionId = this.#sessionId();
-		for (const [submission, item] of this.#items) if (item.sessionId !== sessionId) this.#items.delete(submission);
+		const queued = this.#queuedSubmissions();
+		for (const [submission, item] of this.#items) {
+			if (item.sessionId === sessionId) continue;
+			if (queued.has(submission)) item.sessionId = sessionId;
+			else this.#items.delete(submission);
+		}
 		this.#letGo();
 	}
 
-	/** Drops what nothing holds; whether anything left. */
-	#letGo(): boolean {
+	#queuedSubmissions(): Set<string> {
 		const queued = new Set<string>();
 		for (const message of this.#queued()) {
 			const submission = submissionOf(message);
 			if (submission !== undefined) queued.add(submission);
 		}
+		return queued;
+	}
+
+	/** Drops what nothing holds; whether anything left. */
+	#letGo(): boolean {
+		const queued = this.#queuedSubmissions();
 		let isChanged = false;
 		for (const [submission, item] of this.#items) {
 			if (item.holds > 0 || queued.has(submission)) continue;

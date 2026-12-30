@@ -3561,13 +3561,11 @@ type FollowStatus struct {
 	Compacting     *bool                     `json:"compacting,omitempty"`
 	ContextWindow  *float64                  `json:"contextWindow,omitempty"`
 	// Rounded, so that it changes seldom.
-	ContextPercent *int64 `json:"contextPercent,omitempty"`
-	// Steering messages in line, each by a label: its first line, of 200 characters at most.
-	Steering []string `json:"steering,omitempty"`
-	// Follow-ups in line, each by a label: its first line, of 200 characters at most.
-	FollowUp []string    `json:"followUp,omitempty"`
-	Todos    []TodoPhase `json:"todos,omitempty"`
-	Goal     *FollowGoal `json:"goal,omitempty"`
+	ContextPercent *int64      `json:"contextPercent,omitempty"`
+	Steering       []string    `json:"steering,omitempty"`
+	FollowUp       []string    `json:"followUp,omitempty"`
+	Todos          []TodoPhase `json:"todos,omitempty"`
+	Goal           *FollowGoal `json:"goal,omitempty"`
 	// Every running agent and the last ones that ended.
 	Agents     []FollowAgent    `json:"agents,omitempty"`
 	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`

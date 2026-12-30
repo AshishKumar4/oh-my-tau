@@ -320,7 +320,7 @@ function compactNotice(customType: string, details: unknown, content: string, li
 	}
 }
 
-function compactMessage(message: object, limits: Limits, numbers: boolean): Json {
+function compactMessage(message: object, limits: Limits): Json {
 	const source = message as Json;
 	const { role, timestamp, content } = source;
 	const body = typeof content === "string" || Array.isArray(content) ? content : [];
@@ -367,9 +367,8 @@ function compactMessage(message: object, limits: Limits, numbers: boolean): Json
 			return { role, files: files.map(file => ({ path: isRecord(file) ? file.path : undefined })) };
 		}
 		default: {
-			// `submission`: the number a client gave a user message (CONTRACT 3c), where numbers are told.
-			const { customType, display, summary, attribution } = source;
-			const submission = numbers ? source.submission : undefined;
+			// `submission`: the number a client gave a user message (CONTRACT 3c).
+			const { customType, display, summary, attribution, submission } = source;
 			return {
 				role,
 				timestamp,
@@ -384,13 +383,13 @@ function compactMessage(message: object, limits: Limits, numbers: boolean): Json
 	}
 }
 
-export function compactEntry(entry: SessionEntry, { isWhole = false, numbers = true } = {}): Json {
+export function compactEntry(entry: SessionEntry, { isWhole = false } = {}): Json {
 	const limits = isWhole ? WHOLE : PAGE;
 	const { type, id, parentId, timestamp } = entry;
 	const head = { type, id, parentId, timestamp };
 	switch (entry.type) {
 		case "message":
-			return { ...head, message: compactMessage(entry.message, limits, numbers) };
+			return { ...head, message: compactMessage(entry.message, limits) };
 		case "custom_message": {
 			const { customType, content } = entry;
 			const text =

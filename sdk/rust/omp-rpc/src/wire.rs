@@ -3652,10 +3652,8 @@ pub struct FollowStatus {
 	/// Rounded, so that it changes seldom.
 	#[serde(rename = "contextPercent", default, skip_serializing_if = "Option::is_none")]
 	pub context_percent: Option<i64>,
-	/// Steering messages in line, each by a label: its first line, of 200 characters at most.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub steering: Option<Vec<String>>,
-	/// Follow-ups in line, each by a label: its first line, of 200 characters at most.
 	#[serde(rename = "followUp", default, skip_serializing_if = "Option::is_none")]
 	pub follow_up: Option<Vec<String>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

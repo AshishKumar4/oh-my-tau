@@ -418,14 +418,8 @@ export const stateDefs = {
 			"compacting?": "boolean",
 			"contextWindow?": "number",
 			"contextPercent?": doc("number.integer", "Rounded, so that it changes seldom."),
-			"steering?": doc(
-				"string[]",
-				"Steering messages in line, each by a label: its first line, of 200 characters at most.",
-			),
-			"followUp?": doc(
-				"string[]",
-				"Follow-ups in line, each by a label: its first line, of 200 characters at most.",
-			),
+			"steering?": "string[]",
+			"followUp?": "string[]",
 			"todos?": "TodoPhase[]",
 			"goal?": "FollowGoal",
 			"agents?": doc("FollowAgent[]", "Every running agent and the last ones that ended."),
