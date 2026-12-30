@@ -10,6 +10,8 @@ work="$(mktemp -d)"
 home="$work/home"
 mkdir -p "$work/bin" "$home/.omp/agent"
 tar -xzf "$archive" -C "$work/bin"
+# Run by its path everywhere, so that what it leaves running names it too, and stop_left finds that.
+omoi="$work/bin/omoi"
 # End what the builds under test left running, and wait until it has: it writes into the folder this removes.
 stop_left() {
 	pkill -f "$1" 2>/dev/null || true
@@ -22,7 +24,7 @@ cleanup() {
 	[ -n "$service" ] && kill "$service" 2>/dev/null
 	[ -n "$server" ] && kill "$server" 2>/dev/null
 	# What the sessions started and left running, the shared daemon above all.
-	stop_left "$work/bin/omoi"
+	stop_left "$omoi"
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -73,16 +75,16 @@ fresh() { "${clean[@]}" "$@"; }
 # `timeout` is not on a Mac; perl's alarm is, as everywhere.
 within() { local seconds="$1"; shift; perl -e 'alarm shift; exec @ARGV or die "$!\n"' "$seconds" "$@"; }
 
-within 180 "${clean[@]}" omoi -p "Say hello" --model standin/echo >"$work/session.out" 2>&1 || { cat "$work/session.out"; fail "the session"; }
+within 180 "${clean[@]}" "$omoi" -p "Say hello" --model standin/echo >"$work/session.out" 2>&1 || { cat "$work/session.out"; fail "the session"; }
 grep -q "The stand-in says hello." "$work/session.out" || fail "the session printed: $(cat "$work/session.out")"
 grep -q "Say hello" "$work/prompt.json" || fail "the stand-in was not asked what was typed"
 pass "a session asks the stand-in model what was typed and prints its answer"
 
-fresh omoi config set remote.host 127.0.0.1 >/dev/null
-fresh omoi remote serve >"$work/serve.out" 2>&1 &
+fresh "$omoi" config set remote.host 127.0.0.1 >/dev/null
+fresh "$omoi" remote serve >"$work/serve.out" 2>&1 &
 service=$!
 for _ in $(seq 1 50); do
-	within 5 "${clean[@]}" omoi remote pair >"$work/pair.out" 2>&1 </dev/null || true
+	within 5 "${clean[@]}" "$omoi" remote pair >"$work/pair.out" 2>&1 </dev/null || true
 	grep -q "omp-remote://pair?" "$work/pair.out" && break
 	sleep 0.3
 done
@@ -93,7 +95,7 @@ pass "the phone service runs and offers a pairing"
 # session bus kept): it starts, takes what is typed, and shows the stand-in's answer. Where systemd-run is, the tmux
 # server runs in a user scope of its own, as a terminal's does, so the session's way out of such a scope runs too.
 if command -v tmux >/dev/null; then
-	fresh omoi config set startup.setupWizard false >/dev/null
+	fresh "$omoi" config set startup.setupWizard false >/dev/null
 	user_bus=()
 	[ -n "${XDG_RUNTIME_DIR:-}" ] && user_bus+=(XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR")
 	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && user_bus+=(DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS")
@@ -103,7 +105,7 @@ if command -v tmux >/dev/null; then
 		echo "     (systemd $(systemctl --user show --property=Version --value) user manager; the tmux server in a scope of its own)"
 	fi
 	pane() { "${clean[@]}" "${user_bus[@]}" tmux -S "$work/tmux.sock" "$@"; }
-	"${clean[@]}" "${user_bus[@]}" "${scope[@]}" tmux -S "$work/tmux.sock" -f /dev/null new-session -d -x 140 -y 40 "omoi --model standin/echo"
+	"${clean[@]}" "${user_bus[@]}" "${scope[@]}" tmux -S "$work/tmux.sock" -f /dev/null new-session -d -x 140 -y 40 "$omoi --model standin/echo"
 	for _ in $(seq 1 60); do pane capture-pane -p -t 0 | grep -q "standin\|Stand-in\|echo" && break; sleep 0.5; done
 	pane send-keys -t 0 "Say hello from tmux" Enter
 	for _ in $(seq 1 120); do pane capture-pane -p -t 0 | grep -q "The stand-in says hello." && break; sleep 0.5; done
