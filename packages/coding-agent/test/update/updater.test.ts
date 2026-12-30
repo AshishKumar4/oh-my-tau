@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { currentVersion, prune, releaseInstall, rollback, switchTo } from "@oh-my-pi/pi-coding-agent/update/install";
-import { linuxAppFileName, omoiFileName, parseManifest } from "@oh-my-pi/pi-coding-agent/update/manifest";
+import {
+	currentVersion,
+	macAppPending,
+	placeMacApp,
+	prune,
+	releaseInstall,
+	rollback,
+	switchTo,
+} from "@oh-my-pi/pi-coding-agent/update/install";
+import { appFileName, omoiFileName, parseManifest } from "@oh-my-pi/pi-coding-agent/update/manifest";
 import { OMOI_RELEASE, RELEASE_KEY } from "@oh-my-pi/pi-coding-agent/update/release";
 import { assertSshSignature } from "@oh-my-pi/pi-coding-agent/update/sshsig";
 import {
@@ -16,7 +24,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const FILE = omoiFileName(process.platform, process.arch);
-const APP = linuxAppFileName(process.arch);
+const APP = appFileName(process.platform, process.arch);
 
 let temp: TempDir;
 let root: string;
@@ -44,7 +52,7 @@ function pack(version: string, broken = false): string {
 	return archive;
 }
 
-/** A release of `version` in `root/releases`, with a Linux app when `app` is given, signed by `signer`. */
+/** A release of `version` in `root/releases`, with this platform's app when `app` is given, signed by `signer`. */
 function publish(version: string, archive: string, signer = path.join(root, "key"), app?: string): void {
 	const dir = path.join(root, "releases");
 	fs.mkdirSync(dir, { recursive: true });
@@ -238,6 +246,90 @@ describe.skipIf(process.platform !== "linux")("the Linux app", () => {
 		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
 		await update({ ...options("0.1.0"), platform: "linux" });
 		expect(fs.existsSync(path.join(home, "versions", "0.2.0", "app"))).toBe(false);
+	});
+});
+
+describe.skipIf(process.platform !== "darwin")("the Mac app", () => {
+	/** A packed Omoi.app whose program is a copy of sleep, and which names `version`. */
+	function packApp(version: string): string {
+		const dir = fs.mkdtempSync(path.join(root, "app-"));
+		fs.mkdirSync(path.join(dir, "Omoi.app", "Contents", "MacOS"), { recursive: true });
+		fs.copyFileSync("/bin/sleep", path.join(dir, "Omoi.app", "Contents", "MacOS", "Omoi"));
+		fs.writeFileSync(path.join(dir, "Omoi.app", "Contents", "version"), version);
+		const archive = path.join(dir, APP);
+		sh(["ditto", "-c", "-k", "--keepParent", path.join(dir, "Omoi.app"), archive]);
+		return archive;
+	}
+	const applications = () => path.join(root, "Applications", "Omoi.app");
+	const placed = () => fs.readFileSync(path.join(applications(), "Contents", "version"), "utf8");
+
+	/** 0.1.0 installed with its app in place, as the installer leaves it. */
+	function installWithApp(): void {
+		installAs("0.1.0");
+		sh(["ditto", "-x", "-k", packApp("0.1.0"), path.join(home, "versions", "0.1.0")]);
+		sh(["ditto", path.join(home, "versions", "0.1.0", "Omoi.app"), applications()]);
+		fs.writeFileSync(path.join(home, "mac-app"), "0.1.0\n");
+		fs.appendFileSync(path.join(home, "installed"), `mac-app ${applications()}\n`);
+	}
+
+	it("comes with an update into the version's folder, and is put in place while it is closed", async () => {
+		installWithApp();
+		expect(macAppPending(home)).toBe(false);
+		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
+		await update(options("0.1.0"));
+		expect(fs.readFileSync(path.join(home, "versions", "0.2.0", "Omoi.app", "Contents", "version"), "utf8")).toBe("0.2.0");
+		expect(macAppPending(home)).toBe(true);
+		expect(await placeMacApp(home)).toBeUndefined();
+		expect(placed()).toBe("0.2.0");
+		expect(macAppPending(home)).toBe(false);
+		expect(fs.readdirSync(path.dirname(applications()))).toEqual(["Omoi.app"]);
+	});
+
+	it("stays as it is while it runs, and is put in place once it has quit", async () => {
+		installWithApp();
+		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
+		await update(options("0.1.0"));
+		const program = path.join(applications(), "Contents", "MacOS", "Omoi");
+		const running = Bun.spawn([program, "30"]);
+		// Until it runs the app's program, not the one that started it.
+		while (!Bun.spawnSync(["ps", "-o", "comm=", "-p", String(running.pid)]).stdout.toString().includes("Omoi")) {
+			await Bun.sleep(20);
+		}
+		try {
+			expect(await placeMacApp(home)).toBe("open");
+			expect(placed()).toBe("0.1.0");
+		} finally {
+			running.kill();
+		}
+		await running.exited;
+		expect(await placeMacApp(home)).toBeUndefined();
+		expect(placed()).toBe("0.2.0");
+	});
+
+	it("goes back with a rollback, and is not put back when the user took it away", async () => {
+		installWithApp();
+		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
+		await update(options("0.1.0"));
+		await placeMacApp(home);
+		rollback(home);
+		await placeMacApp(home);
+		expect(placed()).toBe("0.1.0");
+		fs.rmSync(applications(), { recursive: true });
+		switchTo(home, "0.2.0");
+		expect(macAppPending(home)).toBe(false);
+		expect(await placeMacApp(home)).toBeUndefined();
+		expect(fs.existsSync(applications())).toBe(false);
+	});
+
+	it("is none of the updater's when the installer did not put it there", async () => {
+		installAs("0.1.0");
+		fs.mkdirSync(path.join(applications(), "Contents"), { recursive: true });
+		fs.writeFileSync(path.join(applications(), "Contents", "version"), "the user's own");
+		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
+		await update(options("0.1.0"));
+		expect(fs.existsSync(path.join(home, "versions", "0.2.0", "Omoi.app"))).toBe(false);
+		expect(await placeMacApp(home)).toBeUndefined();
+		expect(placed()).toBe("the user's own");
 	});
 });
 
