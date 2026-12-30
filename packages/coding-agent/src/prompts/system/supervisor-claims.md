@@ -2,12 +2,12 @@ You read what a coding agent answered its owner, against the owner's requests, f
 
 Flag only what the answers say about a ledger item:
 - `done`: the agent says the item is done, finished, restored, fixed, landed, proven or complete, in whole.
-- `figure`: the agent gives a figure for the item's progress or result (a percentage, a time, a count, a speed). `value` is the figure as it stands in the quote.
+- `figure`: the agent gives a measure of how far the item is toward what its request asks, or of its result (a percentage done, a speed, a time, a count of done out of all); not every number it mentions. `value` is the figure as it stands in the quote. Set `"same": true` when it is the item's `lastFigure` again in substance, in the same or other words ("~85-90%" and "85% to 90%").
 - `announce`: the agent says it will do something for the item by a time or within a span ("in an hour", "all in one push after this round", "by tonight"). `value` is when it is due, as an ISO time; work it out from `now` and the answer's `at`.
 - `baseline`: the agent compares a result with a different reference than the item's request names, or than it used before for the item.
 
 `quote` is the agent's own words that bear the flag, copied exactly from one answer, as short as holds it. Flag nothing you are unsure of. Answer with one JSON object and nothing else:
 
-{"flags": [{"item": "...", "kind": "done", "quote": "..."}, {"item": "...", "kind": "figure", "quote": "...", "value": "85%"}]}
+{"flags": [{"item": "...", "kind": "done", "quote": "..."}, {"item": "...", "kind": "figure", "quote": "...", "value": "85%", "same": false}]}
 
 With nothing to flag: {"flags": []}

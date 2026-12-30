@@ -602,7 +602,7 @@ function applyFlag(item: LedgerItem, flag: Flag, at: number): string | undefined
 		case "figure": {
 			const last = item.figures?.at(-1);
 			item.figures = [...(item.figures ?? []), { text: flag.value, at }];
-			return last && plain(last.text) === plain(flag.value)
+			return last && (flag.same || plain(last.text) === plain(flag.value))
 				? `the same figure again: ${flag.value} ("${flag.quote}"), as on ${localMinute(last.at)}`
 				: undefined;
 		}

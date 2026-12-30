@@ -39,7 +39,7 @@ describe("the flags of the small model", () => {
 		);
 		expect(keptFlags(flags, ledger, answers)).toEqual([
 			{ item: "tabs", kind: "done", quote: "Tabs are finished." },
-			{ item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%" },
+			{ item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%", same: false },
 		]);
 	});
 });

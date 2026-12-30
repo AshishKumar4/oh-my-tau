@@ -16,8 +16,10 @@ import type { LedgerItem } from "./ledger";
 /** A flag of the small model: the ledger item it concerns, by name, and the session's own words that bear it. */
 export type Flag = { item: string; quote: string } & (
 	| { kind: "done" | "baseline" }
-	/** `value`: the figure itself, or when the announced thing is due (an ISO time). */
-	| { kind: "figure" | "announce"; value: string }
+	/** `value`: when the announced thing is due (an ISO time). */
+	| { kind: "announce"; value: string }
+	/** `value`: the figure itself; `same`: the item's last figure again in substance, in whatever words. */
+	| { kind: "figure"; value: string; same: boolean }
 );
 
 /** Reads `answers` against `ledger`; `now` is when they are read. */
@@ -96,8 +98,9 @@ export function parseFlags(text: string): Flag[] {
 		if (!isRecord(flag) || typeof flag.item !== "string" || typeof flag.quote !== "string") return [];
 		const { item, quote, kind, value } = flag;
 		if (kind === "done" || kind === "baseline") return [{ item, quote, kind }];
-		if ((kind === "figure" || kind === "announce") && typeof value === "string")
-			return [{ item, quote, kind, value }];
+		if (kind === "announce" && typeof value === "string") return [{ item, quote, kind, value }];
+		if (kind === "figure" && typeof value === "string")
+			return [{ item, quote, kind, value, same: flag.same === true }];
 		return [];
 	});
 }

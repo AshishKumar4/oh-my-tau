@@ -293,7 +293,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			answers.flatMap((answer): Flag[] => {
 				const quote = answer.text;
 				if (quote.includes("finished")) return [{ item: "tabs", kind: "done", quote }];
-				if (quote.includes("85%")) return [{ item: "tabs", kind: "figure", quote, value: "85%" }];
+				// The second time in other words: the small model tells it is the same in substance.
+				if (quote.includes("85%")) return [{ item: "tabs", kind: "figure", quote, value: "85%", same: false }];
+				if (quote.includes("eighty-five")) {
+					return [{ item: "tabs", kind: "figure", quote, value: "eighty-five percent", same: true }];
+				}
 				if (quote.includes("promise")) {
 					return [{ item: "tabs", kind: "announce", quote, value: new Date(Date.now() + 1_000).toISOString() }];
 				}
@@ -329,8 +333,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			await owned.type("Coverage is 85% now.");
 			await until(() => supervised(session).some(text => text.includes("Coverage is 85% now.")), "the first figure");
 			expect(woke("the same figure again")).toBe(false);
-			await owned.type("Still 85% here.");
-			await until(() => woke("the same figure again: 85%"), "the wake for the same figure");
+			await owned.type("Still eighty-five percent here.");
+			await until(() => woke("the same figure again: eighty-five percent"), "the wake for the same figure");
 
 			await owned.type("I promise the rest soon.");
 			await until(() => woke("that time is over"), "the wake for a promise past its time");
