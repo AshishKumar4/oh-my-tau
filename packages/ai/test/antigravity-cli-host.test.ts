@@ -1,12 +1,14 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { appendFile, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { setDisabledProviders } from "@oh-my-pi/pi-ai/oauth";
+import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { conversationCallLogPath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/call-usage";
+import * as agyHostModule from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import {
 	AgyHost,
 	describeToolArguments,
@@ -314,6 +316,8 @@ class FakeAgy implements AgyTransport {
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
@@ -404,6 +408,31 @@ function replyText(message: AssistantMessage): string {
 function textOf(blocks: ContentBlock[]): string {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
+
+describe("implicit host retention", () => {
+	it("does not let a rejected overlapping request retire the running one", async () => {
+		const state = await fixture();
+		// Without a session-state map the provider makes its own host: hand it the fixture's.
+		vi.spyOn(agyHostModule, "AgyHost").mockImplementation(function () {
+			return state.host;
+		});
+		vi.useFakeTimers();
+		const sessionId = crypto.randomUUID();
+		const ask = (text: string) =>
+			streamAntigravityCli(model, { messages: [user(text)], tools }, { apiKey: "test", sessionId });
+		const first = ask("first");
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const rejected = await ask("second").result();
+		expect(rejected.errorMessage).toContain("already running");
+
+		vi.advanceTimersByTime(60 * 60_000);
+		expect(fake.closed).toBe(false);
+		fake.text("Done.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		expect(replyText(await first.result())).toBe("Done.");
+	});
+});
 
 describe("AgyHost stateful steps", () => {
 	it("rejects an ACP end that contains no usable model response", async () => {

@@ -106,10 +106,15 @@ async function runStep(
 	}
 	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
-	clearTimeout(retained?.idle);
-	delete retained?.idleSince;
 	const host = retained?.host ?? new AgyHost(directory);
 	const entry = retained ?? { host };
+	// The host refuses an overlapping step, which must not touch the running request's idle deadline.
+	if (host.hasActiveStep) {
+		await host.step(model, context, stepOptions, writer);
+		return;
+	}
+	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);
