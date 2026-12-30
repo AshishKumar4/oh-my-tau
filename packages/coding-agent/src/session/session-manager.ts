@@ -1199,8 +1199,11 @@ export class SessionManager {
 	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
-	/** Entries changed in memory only, by id; see {@link noteMemoryOnlyChange}. */
-	readonly #memoryOnlyChanges = new Map<string, { entry: SessionEntry; revision: number }>();
+	/**
+	 * The revision of each entry's last change in memory only, by id; see {@link noteMemoryOnlyChange}. Holds ids,
+	 * not entries: released or replaced history must not stay alive through it.
+	 */
+	readonly #memoryOnlyChanges = new Map<string, number>();
 	#memoryOnlyRevision = 0;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
@@ -2565,6 +2568,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#memoryOnlyChanges.clear();
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#loadedMalformedRecords = 0;
@@ -2601,6 +2605,7 @@ export class SessionManager {
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
 		this.#index.rebuild(entries);
+		this.#memoryOnlyChanges.clear();
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -3656,6 +3661,7 @@ export class SessionManager {
 		this.seal();
 		this.#entries = [];
 		this.#index.clear();
+		this.#memoryOnlyChanges.clear();
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
 		this.#cold = undefined;
@@ -4007,7 +4013,7 @@ export class SessionManager {
 	 * the whole file. Watchers of this session take it from {@link memoryOnlyChangesSince}.
 	 */
 	noteMemoryOnlyChange(entry: SessionEntry): void {
-		this.#memoryOnlyChanges.set(entry.id, { entry, revision: ++this.#memoryOnlyRevision });
+		this.#memoryOnlyChanges.set(entry.id, ++this.#memoryOnlyRevision);
 	}
 
 	/** Bumped by each {@link noteMemoryOnlyChange}. */
@@ -4018,7 +4024,10 @@ export class SessionManager {
 	/** The entries {@link noteMemoryOnlyChange} recorded after `revision`, as they are now. */
 	memoryOnlyChangesSince(revision: number): SessionEntry[] {
 		const changed: SessionEntry[] = [];
-		for (const change of this.#memoryOnlyChanges.values()) if (change.revision > revision) changed.push(change.entry);
+		for (const [id, at] of this.#memoryOnlyChanges) {
+			const entry = at > revision ? this.#index.get(id) : undefined;
+			if (entry) changed.push(entry);
+		}
 		return changed;
 	}
 
