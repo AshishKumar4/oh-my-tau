@@ -5149,14 +5149,35 @@ export class SessionMaintenance {
 		// A V1 replacement history keeps the user's messages on the server itself.
 		const latest = getLatestCompactionEntry(path);
 		if (getOpenAiRemoteCompactionPayload(latest) && !isCompactionV2PreserveData(latest?.preserveData)) return "";
-		const inContext = replaysInContext(path);
+		return this.#collectUserWords(path, path.length - 2, tokens, tokenizer, replaysInContext(path));
+	}
+
+	/**
+	 * The block of the user's words for a provider that compacted its context on its own (agy's checkpoint): every word
+	 * of theirs on the branch, none of which it holds any more, within the block's budget; "" in a subagent.
+	 */
+	providerCompactionWords(): string {
+		if (this.#host.agentKind() === "sub") return "";
+		const path = this.#host.sessionManager.getBranch();
+		const tokens = userWordsTokens(this.#host.settings, this.#model);
+		return this.#collectUserWords(path, path.length - 1, tokens, this.#tokenizer, () => false);
+	}
+
+	/** The block of `path` read backwards from entry `last`, within `tokens`; `inContext` tells what it never repeats. */
+	#collectUserWords(
+		path: readonly SessionEntry[],
+		last: number,
+		tokens: number,
+		tokenizer: Tokenizer,
+		inContext: (index: number) => boolean,
+	): string {
 		const collector = new UserWordsCollector({
 			tokens,
 			count: text => tokenizer.countTokens(text),
 			sessionId: this.#host.sessionManager.getSessionId(),
 			redact: text => this.#host.obfuscateTextForProvider(text) ?? text,
 		});
-		for (let index = path.length - 2; index >= 0 && collector.add(path[index], inContext(index)); index--);
+		for (let index = last; index >= 0 && collector.add(path[index], inContext(index)); index--);
 		return collector.render();
 	}
 

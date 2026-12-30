@@ -313,4 +313,29 @@ describe("/reground", () => {
 		// And none of it stayed in memory.
 		expect(coldCount()).toBe(cold);
 	});
+
+	it("refuses a focus longer than one message of the block may be, and sends nothing", async () => {
+		const manager = SessionManager.inMemory();
+		conversation(manager, [{ at: NOW - DAY, user: "RULE-ONE: never push to main", answer: "noted" }]);
+		const mock = createMockModel({ handler: { content: ["unused"] }, id: OPUS.id, provider: OPUS.provider });
+		const session = harness.create(OPUS, {}, { sessionManager: manager, streamFn: mock.stream, convertToLlm });
+		const output: string[] = [];
+		await executeAcpBuiltinSlashCommand(`/reground ${"look at every detail of the plan again ".repeat(2_000)}`, {
+			session,
+			sessionManager: manager,
+			settings: session.settings,
+			cwd: process.cwd(),
+			output: text => {
+				output.push(text);
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		});
+
+		await session.waitForIdle();
+		// One line says so; nothing reaches the model or the journal.
+		expect(output).toHaveLength(1);
+		expect(mock.calls).toHaveLength(0);
+		expect(manager.getBranch().some(entry => entry.type === "custom_message")).toBe(false);
+	});
 });

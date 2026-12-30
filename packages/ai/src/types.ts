@@ -1462,6 +1462,11 @@ export interface AntigravityCliPayload {
 	textBlocks?: number;
 	/** Digests of the input agy took while the step ran; the transcript records that input after the step. */
 	steered?: string[];
+	/**
+	 * agy compacted the conversation on its own during the step (a `CHECKPOINT` in its call log): from here it holds
+	 * its summary of what came before, not the conversation itself.
+	 */
+	compacted?: true;
 	/** Written by OMP builds that rewound agy's conversation store; read by none. */
 	checkpoint?: AntigravityCliCheckpoint;
 }

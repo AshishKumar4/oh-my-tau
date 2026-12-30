@@ -54,6 +54,7 @@ import {
 	type CompactionOutcome,
 	type CompactionPreparation,
 	type CompactionResult,
+	createUserWordsMessage,
 	generateBranchSummary,
 	getMessageFromEntry,
 	ManualCompactionNoOpError,
@@ -715,7 +716,7 @@ import {
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
-import { USER_WORDS_VERDICT_TYPE, userWordsTokens } from "./user-words";
+import { USER_WORDS_VERDICT_TYPE, userWordsOwed, userWordsTokens } from "./user-words";
 import { UserWordsJudge } from "./user-words-judge";
 import {
 	cfgTitleGenerator,
@@ -1859,6 +1860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeDispatchLiveWaiters();
 		this.#wakeInFlightDrainWaiters();
 		this.#flushExcludedRows();
+		this.#recordOwedUserWords();
 		this.#settleInFlight();
 	}
 
@@ -2056,6 +2058,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
 		}
+	}
+
+	/**
+	 * The block of the user's words owed after the provider compacted its own context ({@link userWordsOwed}), for the
+	 * context `messages` ends; undefined when none is owed, or in a subagent, whose requests come from its parent.
+	 */
+	#owedUserWords(messages: readonly AgentMessage[]): CustomMessage | undefined {
+		if (this.#agentKind === "sub" || !userWordsOwed(messages)) return undefined;
+		const words = this.#maintenance.providerCompactionWords();
+		return words ? createUserWordsMessage(words, new Date().toISOString()) : undefined;
+	}
+
+	/**
+	 * Before a model call: the owed block goes into the request and the transcript at one place, ahead of the input
+	 * this request brings (its events follow), so the journal reads as the request was sent.
+	 */
+	#bringOwedUserWords(context: AgentMessage[]): void {
+		// A transition has let go of the transcript: nothing could record the block where it is sent.
+		if (this.#unsubscribeAgent === undefined) return;
+		const block = this.#owedUserWords(context);
+		if (!block) return;
+		// The input not yet recorded trails the context; a reply or a tool result never is such input.
+		const recorded = new Set(this.agent.state.messages);
+		let at = context.length;
+		for (; at > 0; at--) {
+			const message = context[at - 1];
+			if (recorded.has(message) || message.role === "assistant" || message.role === "toolResult") break;
+		}
+		context.splice(at, 0, block);
+		this.#recordWithoutTurn([block]);
+	}
+
+	/** Records the owed block once a run ended, where the provider compacted: no turn starts for it. */
+	#recordOwedUserWords(): void {
+		if (this.#unsubscribeAgent === undefined || this.agent.state.isStreaming) return;
+		const block = this.#owedUserWords(this.agent.state.messages);
+		if (block) this.#recordWithoutTurn([block]);
 	}
 
 	/** Draw and save the rows kept out of context that a live run queued (see {@link #pendingExcludedRows}). */
@@ -3134,6 +3173,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The queues the provider below drains at a work boundary, whatever their kind (advisor notes,
 		// MCP notices, late diagnostics). An agent client's live steering waits on it.
 		this.agent.hasAsideMessages = () => this.#irc.hasDrainable() || this.yieldQueue.hasDeliverable();
+		// Every model call, whatever starts it, carries the user's words a provider's own compaction lost.
+		this.agent.addBeforeModelCallHook((_signal, context) => this.#bringOwedUserWords(context.messages));
 		this.agent.setAsideMessageProvider(boundary => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
@@ -11052,6 +11093,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#bash.flushPending();
 			this.#eval.flushPending();
 			this.#flushExcludedRows();
+			this.#recordOwedUserWords();
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
 			this.#ircAwaitingAssignment = false;
 			this.#foldIdleDeliveriesIntoPrompt();

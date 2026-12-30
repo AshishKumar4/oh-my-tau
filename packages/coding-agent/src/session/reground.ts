@@ -12,7 +12,7 @@ import type { CustomMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import { instantAt, localMinute, type TimeWindow } from "./time-window";
 import { REGROUND_MESSAGE_TYPE } from "./transcript/messages";
-import { UserWordsCollector } from "./user-words";
+import { MESSAGE_SHARE, UserWordsCollector } from "./user-words";
 
 /** The most tokens what a reground brings may take, and its share of the model's window. */
 const REGROUND_TOKENS = 30_000;
@@ -55,7 +55,7 @@ export interface RegroundDetails {
 
 /**
  * What `/reground` makes of a request: the message it sends, `empty` when the branch holds no word of the user's and no
- * focus was given, or `focus` when the focus alone takes more than the cap.
+ * focus was given, or `focus` when the focus takes more than a message of the block may ({@link MESSAGE_SHARE}).
  */
 export type Reground =
 	| {
@@ -67,7 +67,7 @@ export type Reground =
 			details: RegroundDetails;
 	  }
 	| { kind: "empty" }
-	| { kind: "focus"; tokens: number; cap: number };
+	| { kind: "focus"; tokens: number; most: number };
 
 /**
  * The reground message for `request`: the branch read backwards from its leaf, the user's words and the agent's
@@ -85,10 +85,13 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
 		since: since === undefined ? undefined : localMinute(since),
 		focus: request.focus === undefined ? undefined : source.redact(request.focus),
 	};
-	// The message with no record in it: what goes when none fits, and what the focus must leave room for.
+	// The focus may take what one message of the block may, so the history keeps its room.
+	const focusTokens = context.focus === undefined ? 0 : source.count(context.focus);
+	const most = Math.floor(cap / MESSAGE_SHARE);
+	if (focusTokens > most) return { kind: "focus", tokens: focusTokens, most };
+	// The message with no record in it: what goes when none fits.
 	const bare = prompt.render(regroundTemplate, { ...context, session: source.sessionId, messages: [], left: 0 });
 	const bareTokens = source.count(bare);
-	if (context.focus !== undefined && bareTokens > cap) return { kind: "focus", tokens: bareTokens, cap };
 	const collector = new UserWordsCollector({
 		tokens: cap,
 		count: source.count,

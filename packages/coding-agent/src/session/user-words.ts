@@ -8,7 +8,8 @@
  * pointer to the whole message. Messages a small model found to hold nothing to keep (a status request, a nudge to
  * go on) stay out ({@link USER_WORDS_VERDICT_TYPE}); a message without a verdict stays in.
  */
-import { resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isUserWordsMessage, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import type { Settings } from "../config/settings";
@@ -48,6 +49,22 @@ export function userWordsTokens(settings: Settings, model: Model | undefined): n
 	return Math.min(configured, Math.floor(window * WINDOW_SHARE), Math.floor(trigger * TRIGGER_SHARE));
 }
 
+/**
+ * Whether the provider compacted its own context after the last block of the user's words in `messages`: the newest
+ * reply says so (agy's `compacted`, from the checkpoint in its log) and no block follows it. The journal holds both, so
+ * a resumed session knows it as the live one does. Each block stays where it was recorded, as it was sent.
+ */
+export function userWordsOwed(messages: readonly AgentMessage[]): boolean {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (isUserWordsMessage(message)) return false;
+		if (message.role === "assistant") {
+			return message.providerPayload?.type === "antigravityCli" && message.providerPayload.compacted === true;
+		}
+	}
+	return false;
+}
+
 /** A message of the user's the block holds with no verdict on it yet. */
 export interface UnjudgedWords {
 	entry: string;
@@ -65,7 +82,7 @@ const QUOTE_TAIL_CHARS = 100;
 const HEAD_CHARS = 2000;
 const TAIL_CHARS = 1000;
 /** The share of the block's tokens one message may take at most: no message empties the block. */
-const MESSAGE_SHARE = 4;
+export const MESSAGE_SHARE = 4;
 /** A ``` mark, or a longer run of backticks that fences a quote holding one. */
 const FENCE = /`{3,}/g;
 

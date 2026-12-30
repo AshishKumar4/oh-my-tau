@@ -306,7 +306,10 @@ export class AgyHost implements ProviderSessionState {
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
-	/** Per-call usage of the attached conversation; see {@link CallUsageLog}. */
+	/**
+	 * Per-call usage of the conversation; see {@link CallUsageLog}. A reload of the same conversation (another account,
+	 * a restore after a failure) keeps it, so what agy logged meanwhile still reaches the next step.
+	 */
 	#callUsage: CallUsageLog | undefined;
 	#ledger: Ledger | undefined;
 	#pending: PendingCall | undefined;
@@ -914,7 +917,7 @@ export class AgyHost implements ProviderSessionState {
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
 			};
-			this.#callUsage = new CallUsageLog(this.#geminiDir, id);
+			if (this.#callUsage?.conversationId !== id) this.#callUsage = new CallUsageLog(this.#geminiDir, id);
 			this.#contextTokens = 0;
 			return loading;
 		} finally {
@@ -1297,7 +1300,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#releaseHeld(step.writer);
 		this.#settleNative(step, "running");
 		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
-		this.#finishStep(step, conversationId, "toolUse", this.#callUsage?.take(), id);
+		this.#finishStep(step, conversationId, "toolUse", undefined, id);
 		return result.promise;
 	}
 
@@ -1549,7 +1552,7 @@ export class AgyHost implements ProviderSessionState {
 			step,
 			turn.conversationId,
 			response.stopReason === "max_tokens" ? "length" : "stop",
-			this.#callUsage?.take() ?? response.usage,
+			response.usage,
 		);
 	}
 
@@ -1613,24 +1616,30 @@ export class AgyHost implements ProviderSessionState {
 		this.#settleNative(step, "running");
 		this.#bridge = { updates: [], offered: step.offered, attached: Promise.withResolvers() };
 		this.#bridge.attached.promise.catch(() => undefined);
-		this.#finishStep(step, turn.conversationId, "stop", this.#callUsage?.take());
+		this.#finishStep(step, turn.conversationId, "stop");
 	}
 
-	/** Close the step's message with the conversation's state, and record the transcript agy now holds. */
+	/**
+	 * Close the step's message with the conversation's state, and record the transcript agy now holds. The usage is
+	 * what agy's call log counted since the last step; `turnUsage`, agy's own report of its turn, only without a log.
+	 */
 	#finishStep(
 		step: ActiveStep,
 		conversationId: string,
 		reason: "stop" | "length" | "toolUse",
-		usage: PromptResponse["usage"],
+		turnUsage?: PromptResponse["usage"],
 		pendingToolCallId?: string,
 	): void {
-		step.writer.usage(this.#contextTokens, usage);
+		const reading = this.#callUsage?.take();
+		step.writer.usage(this.#contextTokens, reading?.usage ?? turnUsage);
+		const compacted = reading?.compacted === true;
 		const transcript = [...step.messages, step.writer.output];
 		step.writer.finish(reason, {
 			type: "antigravityCli",
 			conversationId,
 			textBlocks: this.#conversation?.textBlocks,
 			steered: step.steered.length > 0 ? step.steered : undefined,
+			...(compacted && { compacted: true }),
 		});
 		this.#ledger = {
 			entries: ledgerEntries(transcript),
@@ -1648,7 +1657,6 @@ export class AgyHost implements ProviderSessionState {
 	#fail(error: unknown): void {
 		this.#ledger = undefined;
 		this.#conversation = undefined;
-		this.#callUsage = undefined;
 		this.#closeReply();
 		const step = this.#step;
 		if (step) {

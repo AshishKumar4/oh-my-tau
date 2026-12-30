@@ -402,7 +402,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			if (reground.kind === "focus") {
 				return usage(
-					`What to look at is too long for /reground: ${reground.tokens.toLocaleString("en-US")} of at most ${reground.cap.toLocaleString("en-US")} tokens.`,
+					`What to look at is too long for /reground: ${reground.tokens.toLocaleString("en-US")} of at most ${reground.most.toLocaleString("en-US")} tokens.`,
 					runtime,
 				);
 			}
