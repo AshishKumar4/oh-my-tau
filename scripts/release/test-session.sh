@@ -105,5 +105,7 @@ if command -v tmux >/dev/null; then
 	grep -q "The stand-in says hello." "$work/pane.txt" || { cat "$work/pane.txt"; fail "the terminal session did not show the answer"; }
 	grep -q "Say hello from tmux" "$work/prompt.json" || fail "the terminal session did not send what was typed"
 	pass "a terminal session in tmux starts, takes what is typed and shows the stand-in's answer"
+	# What it logged about its scope, to read where systemd is older or newer.
+	grep -rhi "scope" "$home/.omp/logs" 2>/dev/null | tail -5 | sed 's/^/     log: /' || true
 fi
 echo "session: all passed"
