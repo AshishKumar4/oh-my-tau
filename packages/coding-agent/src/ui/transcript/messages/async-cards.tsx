@@ -435,6 +435,11 @@ export function IrcMessageBlock(props: {
 	);
 }
 
+/** A supervisor's message in the user's voice (a user message's `sentBy`): its card, whole, under "supervisor". */
+export function SupervisorMessage(props: { body: string; timestamp: number }): JSXNode {
+	return <IrcMessageCard message={{ kind: "supervisor", body: props.body, timestamp: props.timestamp }} />;
+}
+
 /** A parent's steer the session consumed (a user message's `parentIrc`): an incoming IRC card, shown with tool activity off too. */
 export function ParentIrcMessage(props: {
 	parentIrc: { readonly from: string; readonly body: string };

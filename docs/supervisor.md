@@ -55,7 +55,7 @@ The session lets a message in only now, in one step with its going in (`supervis
 
 A refusal of these kinds passes by itself, and the session says how: with its next answer, or at a time (the quiet time, a draft left alone). The supervisor remembers it with its item and is woken once it passed, with what it sees then, to decide anew; code never sends it. It is told so, and neither sleeps nor polls. The session's answer to a supervisor's message about an item wakes it as well: the answer that ended the turn the message went into, which the conversation marks with the message's number. A refusal because the user's newest words are unread passes by nothing of the session's: the supervisor reads them.
 
-Its terminal shows a supervisor's message as the supervisor's from its first row on, live and resumed, and says quietly when a supervision begins and when it ends. A suggested next message in an empty composer is no draft of the user's.
+Its terminal shows a supervisor's message as the supervisor's from its first row on, live and resumed, under "supervisor" and whole, as the user's own prompt is, and says quietly when a supervision begins and when it ends. A suggested next message in an empty composer is no draft of the user's.
 
 A message has its number on every try: one the session took, on its way or written, is answered as taken, once; one let in whose delivery failed is let in anew. One whose answer was lost goes again with its number before anything new, with the user's words it was written against: if they wrote since, it is refused, not delivered late. It belongs to its assignment: after one that ended, it is dead.
 

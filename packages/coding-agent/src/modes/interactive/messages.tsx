@@ -42,6 +42,7 @@ import {
 	LaunchCompletion,
 	type LaunchCompletionDetails,
 	ParentIrcMessage,
+	SupervisorMessage,
 } from "../../ui/transcript/messages/async-cards";
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
@@ -303,10 +304,8 @@ function promptFace(
 	}
 	// A supervisor's message in the owner's voice: shown as the supervisor's, never as the owner's own prompt.
 	if (message.sentBy !== undefined) {
-		const supervisor = { from: "supervisor", body: textContent(message.content) };
-		return {
-			face: () => <ParentIrcMessage parentIrc={supervisor} timestamp={message.timestamp} expanded={env.expanded} />,
-		};
+		const body = textContent(message.content);
+		return { face: () => <SupervisorMessage body={body} timestamp={message.timestamp} /> };
 	}
 	const images = imageContent(message.content);
 	const richText =

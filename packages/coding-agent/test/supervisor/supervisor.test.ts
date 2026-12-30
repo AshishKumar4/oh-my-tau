@@ -423,7 +423,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		// Its terminal shows it as the supervisor's, never as the owner's own prompt: live after the turn, and resumed.
 		const shownAsSupervisors = (screen: string[]) => {
 			const body = screen.findIndex(row => row.trimEnd().endsWith("Status?"));
-			return body > 0 && screen[body]!.trim() !== "Status?" && screen[body - 1]!.includes("supervisor");
+			const head = screen[body - 1] ?? "";
+			return body > 0 && screen[body]!.trim() !== "Status?" && head.includes("supervisor") && !head.includes("IRC");
 		};
 		expect(shownAsSupervisors(await owned.screen())).toBe(true);
 		await owned.resume();
@@ -457,6 +458,24 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		const users = await owned.users();
 		expect(users.find(user => user.text === "/compact")?.sentBy).toBe("the-supervisor");
 		expect((await owned.entries()).some(entry => entry.type === "compaction")).toBe(false);
+
+		// A correction in the owner's name is read whole, as their own prompt is: no line of it folded or cut.
+		await until(
+			async () => (await readConversation(owned.file)).some(record => record.text === "Understood: /compact"),
+			"the answer",
+		);
+		const long = [
+			"First line of a longer correction.",
+			"Second line.",
+			"Third line.",
+			"Fourth line, which a folded card would hide.",
+			"A last line longer than any row of its terminal, so that it wraps onto the next row and keeps its final words: the-very-end",
+		].join("\n");
+		expect(error(await client.call({ ...said, read: newest, message: long, submission: "s-8" }))).toBe("");
+		await until(async () => (await owned.screen()).join("\n").includes("the-very-end"), "the whole correction");
+		const screen = (await owned.screen()).join("\n");
+		expect(screen).toContain("Fourth line, which a folded card would hide.");
+		expect(screen).not.toContain("more lines");
 
 		// Its terminal said when the supervision began; as quietly, when it ends, and once.
 		const release = { type: "supervise_release", supervisor: "the-supervisor", conversation: owned.sessionId, token };
