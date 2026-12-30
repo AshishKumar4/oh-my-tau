@@ -258,6 +258,8 @@ export interface RpcFollowAgent {
 export interface RpcFollowStatus {
 	sessionId?: string;
 	title?: string;
+	/** Where it works now: a `/move` changes it. */
+	cwd?: string;
 	model?: { provider: string; id: string; name: string };
 	thinkingLevel?: ConfiguredThinkingLevel;
 	thinkingLevels?: ConfiguredThinkingLevel[];
@@ -381,6 +383,8 @@ export interface RpcSessionState {
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;
+	/** Where the session works now; older sessions leave it out. */
+	cwd?: string;
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;

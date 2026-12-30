@@ -48,6 +48,7 @@ function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
 	return {
 		sessionId: status.sessionId,
 		title: status.sessionName,
+		cwd: status.cwd,
 		model: model && { provider: model.provider, id: model.id, name: model.name },
 		thinkingLevel: status.configuredThinkingLevel ?? status.thinkingLevel,
 		thinkingLevels: status.thinkingLevels,
@@ -127,6 +128,8 @@ export class Follower {
 			// At once: a client hears a message was taken before the answer to its prompt, and that it left after its entry.
 			session.taken.onChange(() => this.#statusNow()),
 			sessionManager.onSessionNameChanged(() => this.#statusLater()),
+			// A `/move` while idle changes where it works and no event says so.
+			sessionManager.onLocationChanged(() => this.#statusLater()),
 		];
 	}
 

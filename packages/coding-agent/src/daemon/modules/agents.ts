@@ -29,7 +29,21 @@ interface Member {
 	pid: number;
 	/** Last advertised state; the member joins the roster with its first. */
 	peer?: MeshPeer;
+	/**
+	 * While its tunnel takes no more, what waits for it, in the order it came: deliveries and receipts each, of rosters
+	 * and states only the newest. One loud member must not queue gigabytes behind a slow reader.
+	 */
+	pending?: Waiting[];
 }
+
+/** A line that waits for a member's tunnel: `of` the member whose state it is, {@link ROSTER}, or none for the rest. */
+interface Waiting {
+	of?: number;
+	line: string;
+}
+
+/** {@link Waiting.of} for a roster, which no member's pid is. */
+const ROSTER = 0;
 
 /** A send forwarded to `toPid`, awaiting its receipt for `originPid`'s request `originId`. */
 interface Forward {
@@ -38,10 +52,6 @@ interface Forward {
 	toPid: number;
 	to: string;
 	timer: NodeJS.Timeout;
-}
-
-function emit(tunnel: ModuleTunnel, message: MeshDown): void {
-	tunnel.send(`${JSON.stringify(message)}\n`);
 }
 
 class RoomUnit implements ModuleUnit {
@@ -93,15 +103,13 @@ class RoomUnit implements ModuleUnit {
 		switch (message.t) {
 			case "state":
 				member.peer = { ...message.state, pid: member.pid };
-				for (const other of this.#members.values()) {
-					if (other !== member) emit(other.tunnel, { t: "peer", peer: member.peer });
-				}
+				this.#tellOthers(member.pid, { t: "peer", peer: member.peer });
 				return;
 			case "send": {
 				const target = this.#members.get(message.toPid);
 				const to = message.to;
 				if (!target) {
-					emit(member.tunnel, {
+					this.#send(member, {
 						t: "receipt",
 						id: message.id,
 						receipt: {
@@ -125,7 +133,7 @@ class RoomUnit implements ModuleUnit {
 					to,
 					timer,
 				});
-				emit(target.tunnel, {
+				this.#send(target, {
 					t: "deliver",
 					id,
 					fromPid: member.pid,
@@ -151,7 +159,7 @@ class RoomUnit implements ModuleUnit {
 		const forward = this.#drop(id);
 		if (!forward) return;
 		const origin = this.#members.get(forward.originPid);
-		if (origin) emit(origin.tunnel, { t: "receipt", id: forward.originId, receipt });
+		if (origin) this.#send(origin, { t: "receipt", id: forward.originId, receipt });
 	}
 
 	#drop(id: string): Forward | undefined {
@@ -164,7 +172,48 @@ class RoomUnit implements ModuleUnit {
 
 	#broadcastRoster(): void {
 		const peers = [...this.#members.values()].flatMap(member => (member.peer ? [member.peer] : []));
-		for (const member of this.#members.values()) emit(member.tunnel, { t: "roster", peers });
+		this.#tellOthers(ROSTER, { t: "roster", peers });
+	}
+
+	/** Tells every member but `from` the state `message`, written out once for all of them. */
+	#tellOthers(from: number, message: Extract<MeshDown, { t: "peer" | "roster" }>): void {
+		const line = `${JSON.stringify(message)}\n`;
+		for (const member of this.#members.values()) if (member.pid !== from) this.#tell(member, line, from);
+	}
+
+	/**
+	 * Sends `line` to `member`: a state of `of`, a roster, or with neither a delivery or receipt. A member whose tunnel
+	 * is full gets, once it drained, everything in the order it came, but only the newest of each state: a newer one
+	 * takes the place of the older, and a roster, which holds every state, the place of the first state waiting. So a
+	 * delivery never comes before the state of its sender that came before it.
+	 */
+	#tell(member: Member, line: string, of?: number): void {
+		const pending = member.pending;
+		if (pending) {
+			// Where the newest takes the place of what it replaces: the same member's state, or for a roster every state.
+			const replaced = (each: Waiting) => each.of === of || (of === ROSTER && each.of !== undefined);
+			const states = of === undefined ? [] : pending.flatMap((each, at) => (replaced(each) ? [at] : []));
+			const [first] = states;
+			if (first === undefined) pending.push({ of, line });
+			else {
+				pending[first] = { of, line };
+				for (const at of states.slice(1).reverse()) pending.splice(at, 1);
+			}
+			return;
+		}
+		if (member.tunnel.send(line)) return;
+		member.pending = [];
+		void member.tunnel.drained().then(() => {
+			const waiting = member.pending;
+			member.pending = undefined;
+			if (!waiting || this.#members.get(member.pid) !== member) return;
+			for (const each of waiting) this.#tell(member, each.line, each.of);
+		});
+	}
+
+	/** {@link #tell} for a message that is no state. */
+	#send(member: Member, message: MeshDown): void {
+		this.#tell(member, `${JSON.stringify(message)}\n`);
 	}
 
 	async stop(reason: string): Promise<void> {

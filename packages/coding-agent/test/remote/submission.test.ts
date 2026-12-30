@@ -4,6 +4,7 @@
  * on an in-memory terminal, its real input loop, a scripted model, and an RPC client on the session's own socket.
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import { createConnection, type Socket } from "node:net";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -829,6 +830,18 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 			return [[submission, text]];
 		});
 	}
+
+	it("tells where it works in its status, a move while it waits too", async () => {
+		await setUp();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), new Script());
+		const { client, snapshot } = await follower();
+		expect(isRecord(snapshot.status) && snapshot.status.cwd).toBe(home.path());
+		const elsewhere = home.join("elsewhere");
+		fs.mkdirSync(elsewhere);
+		await session.sessionManager.moveTo(elsewhere);
+		await client.next(frame => frame.type === "status" && isRecord(frame.status) && frame.status.cwd === elsewhere);
+		client.close();
+	}, 30_000);
 
 	it("says in its ready frame that it changes and removes waiting messages by their numbers", async () => {
 		await setUp();

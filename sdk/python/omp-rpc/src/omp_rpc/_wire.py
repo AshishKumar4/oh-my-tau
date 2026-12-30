@@ -673,6 +673,8 @@ class SessionState:
     interrupt_mode: InterruptMode = "immediate"
     session_file: str | None = None
     session_name: str | None = None
+    cwd: str | None = None
+    """Where the session works now; older sessions leave it out."""
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
@@ -1055,6 +1057,8 @@ class FollowStatus:
     """What a phone shows of a session around its transcript; a field without a value is absent."""
     session_id: str | None = None
     title: str | None = None
+    cwd: str | None = None
+    """Where it works now: a `/move` changes it."""
     model: FollowModel | None = None
     thinking_level: ConfiguredThinkingLevel | None = None
     thinking_levels: tuple[ConfiguredThinkingLevel, ...] | None = None
@@ -2534,6 +2538,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         interrupt_mode=defaulted(payload, "interruptMode", _decode_interrupt_mode, path, "immediate"),
         session_file=optional(payload, "sessionFile", decode_str, path),
         session_name=optional(payload, "sessionName", decode_str, path),
+        cwd=optional(payload, "cwd", decode_str, path),
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
@@ -2918,6 +2923,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
     return FollowStatus(
         session_id=optional(payload, "sessionId", decode_str, path),
         title=optional(payload, "title", decode_str, path),
+        cwd=optional(payload, "cwd", decode_str, path),
         model=optional(payload, "model", parse_follow_model, path),
         thinking_level=optional(payload, "thinkingLevel", _decode_configured_thinking_level, path),
         thinking_levels=optional(payload, "thinkingLevels", array(_decode_configured_thinking_level), path),

@@ -341,6 +341,7 @@ export class RpcSessionCommands {
 			sessionFile: session.sessionFile,
 			sessionId: session.sessionManager.getSessionId(),
 			sessionName: session.sessionName,
+			cwd: session.sessionManager.getCwd(),
 			autoCompactionEnabled: session.autoCompactionEnabled,
 			queuedMessageCount: session.queuedMessageCount,
 			hasPendingAsyncWork: session.wakeSources !== undefined,

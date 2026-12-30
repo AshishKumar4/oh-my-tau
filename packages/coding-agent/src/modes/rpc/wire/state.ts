@@ -120,6 +120,7 @@ export const stateDefs = {
 		"sessionFile?": "string",
 		sessionId: "string",
 		"sessionName?": "string",
+		"cwd?": doc("string", "Where the session works now; older sessions leave it out."),
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),
 		fastModeActive: absentAs("boolean", false),
@@ -421,6 +422,7 @@ export const stateDefs = {
 		{
 			"sessionId?": "string",
 			"title?": "string",
+			"cwd?": doc("string", "Where it works now: a `/move` changes it."),
 			"model?": "FollowModel",
 			"thinkingLevel?": "ConfiguredThinkingLevel",
 			"thinkingLevels?": "ConfiguredThinkingLevel[]",
