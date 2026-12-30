@@ -134,6 +134,9 @@ pub struct AgentRun {
 	pub agent: Option<String>,
 	pub task: Option<String>,
 	pub status: Option<String>,
+	pub tools: Option<i64>,
+	pub ms: Option<f64>,
+	pub cost: Option<f64>,
 	pub output: Option<String>,
 	pub error: Option<String>,
 }
@@ -153,7 +156,7 @@ pub struct QuestionAnswer {
 #[uniffi::remote(Record)]
 pub struct TodoTask {
 	pub content: String,
-	pub status: String,
+	pub status: TodoStatus,
 }
 
 #[uniffi::remote(Record)]
@@ -476,18 +479,24 @@ pub struct Waiting {
 	pub taken: bool,
 	/// The owner decides whether it goes again: taken back at the terminal, or nothing tells whether it arrived.
 	pub asks: bool,
+	/// Of `asks`: it was taken back at the terminal.
+	pub taken_back: bool,
 	pub problem: Option<String>,
 	/// A change of it whose outcome is not known yet.
 	pub editing: Option<Edit>,
 	/// Why it waits, after "Not sent yet:", while it does.
 	pub waits: Option<String>,
+	/// Of `waits`: only for its session to start, which is no problem.
+	pub starting: bool,
 }
 
 impl From<copy::Pending> for Waiting {
 	fn from(message: copy::Pending) -> Self {
 		Self {
 			asks: message.asks(),
+			taken_back: message.taken_back,
 			waits: message.waits.as_ref().map(copy::Waits::sentence),
+			starting: message.waits == Some(copy::Waits::Starting),
 			id: message.id,
 			text: message.text,
 			images: pictures(message.images),
@@ -508,6 +517,8 @@ pub struct State {
 	pub has_more: bool,
 	pub has_ended: bool,
 	pub held_messages: u64,
+	/// Nothing is on its way out, and nothing waits to go: the app may close the session when it is not shown.
+	pub is_settled: bool,
 }
 
 impl From<conversation::State> for State {
@@ -519,6 +530,7 @@ impl From<conversation::State> for State {
 			has_more: state.has_more,
 			has_ended: state.has_ended,
 			held_messages: u64::try_from(state.held_messages).expect("a count fits 64 bits"),
+			is_settled: state.is_settled,
 		}
 	}
 }
@@ -641,11 +653,9 @@ impl From<conversation::Effect> for Effect {
 /// The answer to a call.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum CallAnswer {
-	/// The session answered: the bytes of its `data`, when it has some.
-	Answered { data: Option<Vec<u8>> },
-	/// The computer said no, in its own words.
-	Refused { reason: String },
-	/// The connection was lost before the answer came.
+	/// The hub's message with the session's answer, as the connection read it: `{"s": …, "f": {"type": "response", …}}`.
+	Answered { message: Vec<u8> },
+	/// The connection was lost before the answer came, or the call could not go now.
 	Disconnected,
 }
 
@@ -733,14 +743,18 @@ impl Core {
 		read.map(|()| update)
 	}
 
+	/// A message of the computer's hub for this session, as the connection read it: `{"s": …, "f": frame}`.
+	pub fn read_message(&self, message: Vec<u8>) -> Result<Update, FrameError> {
+		let mut read = Ok(());
+		let update = self.update(|core| read = core.read_message(&message));
+		read.map(|()| update)
+	}
+
 	pub fn answered(&self, call: u64, answer: CallAnswer) -> Update {
-		let result = match answer {
-			CallAnswer::Answered { data: None } => Ok(None),
-			CallAnswer::Answered { data: Some(data) } => serde_json::from_slice(&data).map(Some).map_err(|error| Failure::Refused(format!("An answer that is no JSON: {error}"))),
-			CallAnswer::Refused { reason } => Err(Failure::Refused(reason)),
-			CallAnswer::Disconnected => Err(Failure::Disconnected),
-		};
-		self.update(|core| core.answered(call, result))
+		match answer {
+			CallAnswer::Answered { message } => self.update(|core| core.answered_message(call, &message)),
+			CallAnswer::Disconnected => self.update(|core| core.answered(call, Err(Failure::Disconnected))),
+		}
 	}
 
 	pub fn lost_connection(&self) -> Update {
@@ -807,6 +821,11 @@ impl Core {
 		self.core().take_draft().map(|(text, images)| Draft { text, images: pictures(images) })
 	}
 
+	/// The conversation goes on in another process, which its session was resumed in.
+	pub fn moved(&self, pid: i64) {
+		self.core().pid = pid;
+	}
+
 	pub fn settle_draft(&self) -> Update {
 		self.update(conversation::Conversation::settle_draft)
 	}
@@ -857,16 +876,65 @@ impl Core {
 	}
 }
 
+/// What was written in a session before it knew its conversation, kept by its process and folder: after a restart it
+/// comes back as a draft of that session, or of a new one.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StartingNote {
+	pub pid: i64,
+	pub folder: Option<String>,
+	/// What the user wrote, as one text, and its pictures.
+	pub text: String,
+	pub images: Vec<Picture>,
+	pub messages: u32,
+}
+
+/// The note in `bytes`, as the platform kept it; none when they hold none.
+#[uniffi::export]
+pub fn read_note(bytes: Vec<u8>) -> Option<StartingNote> {
+	let note = copy::Note::read(&bytes)?;
+	let messages = u32::try_from(note.messages.len()).expect("a note's messages are counted in 32 bits");
+	let text = note.text();
+	let images = pictures(note.messages.into_iter().flat_map(|message| message.images).collect());
+	Some(StartingNote { pid: note.pid, folder: note.folder, text, images, messages })
+}
+
+/// What a conversation's copy holds that is nowhere else: messages that wait to be sent, and words to give back.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Held {
+	pub messages: u32,
+	pub words: u32,
+}
+
+/// What the copy in `bytes` holds that is nowhere else; none when they hold no copy.
+#[uniffi::export]
+pub fn held(copy: Vec<u8>) -> Option<Held> {
+	let kept = copy::Kept::read(&copy)?;
+	let count = |count: usize| u32::try_from(count).expect("a copy's messages are counted in 32 bits");
+	Some(Held { messages: count(kept.outbox.len()), words: count(kept.edits_not_taken.len()) })
+}
+
 /// An entry as the computer writes it, read as the core reads those of a conversation: for what the app asks for itself,
 /// a whole entry (`get_entry`) or an agent's transcript (`get_subagent_messages`).
 #[uniffi::export]
 pub fn read_entry(json: Vec<u8>) -> Result<Entry, FrameError> {
-	serde_json::from_slice(&json).map_err(|error| if error.is_data() { FrameError::Malformed(error.to_string()) } else { FrameError::NotJson(error.to_string()) })
+	serde_json::from_slice(&json).map_err(FrameError::of)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A note and a copy read as the core keeps them: what the app lists of a note, and what a copy holds that is nowhere
+	/// else; bytes that hold neither, nothing.
+	#[test]
+	fn notes_and_copies_say_what_they_hold() {
+		let note = br#"{"pid":7,"folder":"/w","messages":[{"id":"A","text":"one","images":["/9j/AA=="]},{"id":"B","text":"two","images":[]}]}"#;
+		let read = read_note(note.to_vec()).expect("a note");
+		assert_eq!((read.pid, read.folder.as_deref(), read.text.as_str(), read.images.len(), read.messages), (7, Some("/w"), "one\n\ntwo", 1, 2));
+		let copy = br#"{"entries":[],"hasMore":false,"outbox":[{"id":"A","text":"one","images":[]}],"editsNotTaken":[{"submission":"B","edit":{"text":"x"}}]}"#;
+		assert_eq!(held(copy.to_vec()), Some(Held { messages: 1, words: 1 }));
+		assert_eq!((read_note(b"{}".to_vec()), held(b"[]".to_vec())), (None, None));
+	}
 
 	/// An entry the app asked for itself reads as the conversation's do; what is no entry says why.
 	#[test]
@@ -901,8 +969,19 @@ mod tests {
 		let command: Value = serde_json::from_str(command).expect("the command is JSON");
 		assert_eq!((command["type"].as_str(), command["message"].as_str(), command["submission"].as_str()), (Some("prompt"), Some("hello"), Some("m1")));
 		assert_eq!(command["images"][0]["data"].as_str(), Some("AQI="));
-		let answered = conversation.answered(*call, CallAnswer::Answered { data: Some(b"{}".to_vec()) });
+		let answered = conversation.answered(*call, CallAnswer::Answered { message: br#"{"s":1,"f":{"type":"response","command":"prompt","success":true,"data":{}}}"#.to_vec() });
 		assert!(answered.changes.iter().any(|change| matches!(change, Change::Waiting { outbox, .. } if outbox[0].taken && outbox[0].images == [picture.clone()])));
 		assert_eq!(conversation.edit("m1".into(), "new".into(), None), Err(EditError::NotEditable));
+
+		// As the hub carries them: a frame in its message, and an answer that says no, in its own words.
+		let carried = conversation.read_message(br#"{"s":1,"f":{"type":"live","text":"!"}}"#.to_vec()).expect("a frame in its message");
+		assert_eq!(carried.changes, [Change::Appended { block: 0, text: "!".into() }]);
+		assert!(matches!(conversation.read_message(br#"{"s":1}"#.to_vec()), Err(FrameError::Malformed(_))));
+		let kept = conversation.send("m2".into(), "again".into(), vec![], false);
+		let Some(Effect::Save { save, .. }) = kept.effects.last() else { panic!("kept first: {kept:?}") };
+		let sent = conversation.saved(*save);
+		let [Effect::Call { call, .. }] = sent.effects.as_slice() else { panic!("then it goes: {sent:?}") };
+		let refused = conversation.answered(*call, CallAnswer::Answered { message: br#"{"s":1,"f":{"type":"response","command":"prompt","success":false,"error":"busy"}}"#.to_vec() });
+		assert!(refused.changes.iter().any(|change| matches!(change, Change::Waiting { outbox, .. } if outbox.iter().any(|message| message.id == "m2" && message.problem.as_deref() == Some("busy")))));
 	}
 }

@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use omp_rpc::{
 	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowSnapshot, FollowStatus, GetHistoryPageCommand, HistoryPage,
-	LiveFrame, NotifyType, PromptCommand, RemoveWaitingMessageCommand, ReplyPhase, RpcAgentEvent, RpcNotification, encode_command,
+	LiveFrame, NotifyType, PromptCommand, RemoveWaitingMessageCommand, ReplyPhase, RpcAgentEvent, RpcNotification, RpcResponse,
+	encode_command,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub use self::sending::{EditError, InLine};
@@ -162,6 +164,8 @@ pub struct State {
 	pub has_ended: bool,
 	/// Messages of before a restart that are a draft now, or still to be one.
 	pub held_messages: usize,
+	/// Nothing is on its way out, and nothing waits to go: the app may close the session when it is not shown.
+	pub is_settled: bool,
 }
 
 /// What changed for the views, by kind: only this crosses to an app that keeps its own copy, never the whole
@@ -573,6 +577,7 @@ impl Conversation {
 			has_more: self.has_more,
 			has_ended: self.has_ended,
 			held_messages: self.held_messages(),
+			is_settled: self.is_settled(),
 		}
 	}
 
@@ -635,12 +640,32 @@ impl Conversation {
 		result
 	}
 
-	/// A frame as the connection read it: its bytes, which the core reads itself.
+	/// A frame of the session: its bytes, which the core reads itself.
 	pub fn read(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
 		let value: Value = serde_json::from_slice(bytes).map_err(|error| FrameError::NotJson(error.to_string()))?;
+		self.read_value(value)
+	}
+
+	/// A message of the computer's hub for this session, as the connection read it: the frame it carries.
+	pub fn read_message(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
+		let carried: Carried<Value> = serde_json::from_slice(bytes).map_err(FrameError::of)?;
+		self.read_value(carried.f)
+	}
+
+	fn read_value(&mut self, value: Value) -> Result<(), FrameError> {
 		let frame = RpcNotification::from_value(value).map_err(|error| FrameError::Malformed(error.to_string()))?;
 		self.receive(frame);
 		Ok(())
+	}
+
+	/// The hub's message with the session's answer to `call`, as the connection read it: its `data`, or why it said no.
+	pub fn answered_message(&mut self, call: u64, bytes: &[u8]) {
+		let result = match serde_json::from_slice::<Carried<RpcResponse>>(bytes) {
+			Ok(Carried { f: RpcResponse { success: true, data, .. } }) => Ok(data.filter(|data| !data.is_null())),
+			Ok(Carried { f: RpcResponse { error, command, .. } }) => Err(Failure::Refused(error.unwrap_or_else(|| format!("{command} failed")))),
+			Err(error) => Err(Failure::Refused(format!("An answer not of its shape: {error}"))),
+		};
+		self.answered(call, result);
 	}
 
 	pub fn receive(&mut self, frame: RpcNotification) {
@@ -1260,6 +1285,19 @@ impl Conversation {
 }
 
 /// The answer to a command, read as the command's own.
+/// What the computer's hub carries for a session: a frame, or an answer, in `f`.
+#[derive(Deserialize)]
+struct Carried<T> {
+	f: T,
+}
+
+impl FrameError {
+	/// Bytes that are no JSON, or JSON not of the shape asked for.
+	pub fn of(error: serde_json::Error) -> FrameError {
+		if error.is_data() { FrameError::Malformed(error.to_string()) } else { FrameError::NotJson(error.to_string()) }
+	}
+}
+
 fn decoded<C: omp_rpc::Command>(data: Option<Value>) -> Result<C::Output, Failure> {
 	C::decode(data).map_err(|error| Failure::Refused(format!("An answer that could not be read: {error}")))
 }

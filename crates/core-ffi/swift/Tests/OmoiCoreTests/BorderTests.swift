@@ -34,9 +34,12 @@ import Testing
 	func forgetNote(of pid: Int64) { files["note-\(pid)"] = nil }
 	func call(_ command: Data, in pid: Int64, opens: Bool, answer: @escaping @MainActor (CallAnswer) -> Void) {
 		commands.append(String(decoding: command, as: UTF8.self))
-		answer(.answered(data: Data("{}".utf8)))
+		answer(.answered(message: Data(#"{"s":1,"f":{"type":"response","command":"prompt","success":true,"data":{}}}"#.utf8)))
 	}
 }
+
+/// A frame as the computer's hub carries it to the session's connection.
+private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.utf8) }
 
 @MainActor private func until(_ what: String, _ condition: () -> Bool) async throws {
 	let end = Date.now.addingTimeInterval(5)
@@ -52,20 +55,20 @@ import Testing
 	let memory = Memory()
 	let conversation = Conversation(pid: 1, sessionId: "a", found: .nothing, platform: memory)
 	conversation.setTakesMessages(true)
-	conversation.read(Data(#"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a","title":"Fix it"}}}"#.utf8))
-	conversation.read(Data(#"{"type":"live","phase":"start","text":"Hel"}"#.utf8))
-	conversation.read(Data(#"{"type":"live","text":"lo"}"#.utf8))
+	conversation.read(carried(#"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a","title":"Fix it"}}}"#))
+	conversation.read(carried(#"{"type":"live","phase":"start","text":"Hel"}"#))
+	conversation.read(carried(#"{"type":"live","text":"lo"}"#))
 	try await until("the frames") { conversation.reply?.blocks.first?.text == "Hello" }
 	#expect(conversation.entries.map(\.id) == ["e1"] && conversation.status.title == "Fix it" && conversation.isCurrent)
 	let revision = conversation.entriesRevision
-	conversation.read(Data(#"{"type":"live","text":"!"}"#.utf8))
+	conversation.read(carried(#"{"type":"live","text":"!"}"#))
 	try await until("a word") { conversation.reply?.blocks.first?.text == "Hello!" }
 	#expect(conversation.entriesRevision == revision)
 	// An entry written again changes no turn's place, yet its turn has a new revision.
-	conversation.read(Data(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"a"}]}}}"#.utf8))
+	conversation.read(carried(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"a"}]}}}"#))
 	try await until("an entry") { conversation.entries.count == 2 }
 	let (once, written) = (conversation.turns, conversation.entriesRevision)
-	conversation.read(Data(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"ab"}]}}}"#.utf8))
+	conversation.read(carried(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"ab"}]}}}"#))
 	try await until("the entry written again") { conversation.entriesRevision > written }
 	#expect(conversation.turns.map(\.bounds) == once.map(\.bounds) && conversation.turns.map(\.revision) != once.map(\.revision))
 
