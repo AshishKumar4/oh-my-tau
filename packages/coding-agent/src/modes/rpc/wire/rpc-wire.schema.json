@@ -1617,6 +1617,10 @@
 				},
 				"excludeFromContext": {
 					"type": "boolean"
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`)."
 				}
 			},
 			"required": [
@@ -7525,7 +7529,7 @@
 				},
 				"submission": {
 					"type": "string",
-					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`."
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [
@@ -7547,7 +7551,7 @@
 				},
 				"submission": {
 					"type": "string",
-					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`."
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [
@@ -7569,7 +7573,7 @@
 				},
 				"submission": {
 					"type": "string",
-					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`."
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [

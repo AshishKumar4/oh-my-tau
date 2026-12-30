@@ -141,6 +141,8 @@ export type SubmittedUserInput = {
 	streamingBehavior?: "steer" | "followUp";
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: PromptFollowUp[];
+	/** The id a remote client gave this message (CONTRACT 3c): the session holds it as taken while it waits here. */
+	submission?: string;
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -929,6 +931,7 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			submission?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;

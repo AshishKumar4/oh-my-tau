@@ -864,6 +864,8 @@ type CustomMessage struct {
 	Details            json.RawMessage `json:"details,omitempty"`
 	Attribution        *Attribution    `json:"attribution,omitempty"`
 	ExcludeFromContext *bool           `json:"excludeFromContext,omitempty"`
+	// The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`).
+	Submission *string `json:"submission,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -884,6 +886,7 @@ func (v *CustomMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("details", &out.Details)
 	d.optional("attribution", &out.Attribution)
 	d.optional("excludeFromContext", &out.ExcludeFromContext)
+	d.optional("submission", &out.Submission)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -9300,7 +9303,7 @@ type PromptCommand struct {
 	Images            []ImageContent     `json:"images,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
 	SessionID         *string            `json:"sessionId,omitempty"`
-	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
 
@@ -9317,7 +9320,7 @@ type SteerCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
-	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
 
@@ -9331,7 +9334,7 @@ type FollowUpCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
-	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
 

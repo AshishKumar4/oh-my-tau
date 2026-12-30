@@ -59,6 +59,13 @@ export class SessionClient {
 	readonly #onClose: () => void;
 	#formFormat: RpcFormFormat = "html";
 	#closed = false;
+	/**
+	 * Answers to a message this client sent that the session took, and what lets go of it once the answer went out:
+	 * a message dropped before that leaves `taken` only after the answer (CONTRACT 3c).
+	 */
+	readonly #answers = new WeakMap<object, () => void>();
+	/** What lets go of the messages whose answers did not go out yet: all of it, when the client leaves. */
+	readonly #unanswered = new Set<() => void>();
 
 	constructor(
 		ctx: InteractiveModeContext,
@@ -131,6 +138,8 @@ export class SessionClient {
 		this.#closed = true;
 		for (const unsubscribe of this.#unsubscribe) unsubscribe();
 		this.#follower?.stop();
+		for (const release of this.#unanswered) release();
+		this.#unanswered.clear();
 		this.#subagents?.dispose();
 		this.#dialogs.rejectAll("Remote client disconnected");
 		this.#connection.destroy();
@@ -163,6 +172,7 @@ export class SessionClient {
 		const delta = streamDeltaOf(frame, encode);
 		if (delta) this.#writer.writeDelta(delta);
 		else this.#writer.write(encode(frame));
+		this.#answers.get(frame)?.();
 		if (isRecord(frame) && frame.type === "response" && frame.command === "negotiate_protocol" && frame.success)
 			this.#encoder.setProtocolVersion(2);
 	};
@@ -265,29 +275,64 @@ export class SessionClient {
 		return rpcSuccess(command.id, command.type, { cancelled });
 	}
 
-	/** Answers once the message is in the session or its queue. */
+	/**
+	 * Answers once the message is in the session or its queue. One the client numbered (`submission`) the session takes
+	 * once: a resend of one it has, in the conversation or on its way there, gets the same answer and nothing more. A
+	 * message is in `taken` before its answer goes out; a command, which makes no entry, never is.
+	 */
 	#submit(
 		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
 		behavior: StreamingBehavior,
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
-			const { id, type, message, images } = command;
+			const { id, type, message, images, submission } = command;
+			const { session } = this.#ctx;
 			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
+			const known = submission === undefined ? undefined : session.taken.known(submission);
+			if (known) return rpcSuccess(id, type, known.answer);
 			agentMesh()?.noteUserInput();
+			const ran = (answer: { agentInvoked: boolean }) => {
+				if (submission !== undefined) session.taken.ran(submission, answer);
+				return rpcSuccess(id, type, answer);
+			};
 			const parsed = parseSlashCommand(message);
 			const builtin = parsed && lookupBuiltinSlashCommand(parsed.name);
 			if (builtin && !builtin.handle) {
 				if (!builtin.handleRemote) return rpcError(id, type, `/${builtin.name} works only in the terminal`);
 				await builtin.handleRemote(parsed, this.#ctx);
-				return rpcSuccess(id, type, { agentInvoked: this.#ctx.session.isStreaming });
+				return ran({ agentInvoked: session.isStreaming });
 			}
 			const result = builtin && (await this.#runBuiltin(message));
-			if (result && !("prompt" in result))
-				return rpcSuccess(id, type, { agentInvoked: result.agentInvoked === true });
-			await this.#deliver(result ? result.prompt : message, images, behavior);
-			return rpcSuccess(id, type);
+			if (result && !("prompt" in result)) return ran({ agentInvoked: result.agentInvoked === true });
+			const text = result ? result.prompt : message;
+			// An extension's command runs as the terminal's own, and makes no entry.
+			const extension = parseSlashCommand(text);
+			if (extension && session.extensionRunner?.getCommand(extension.name)) {
+				await this.#deliver(text, images, behavior, undefined);
+				return ran({ agentInvoked: session.isStreaming });
+			}
+			const release = submission === undefined ? undefined : session.taken.take(submission, message);
+			let answer: RpcResponse;
+			try {
+				await this.#deliver(text, images, behavior, submission);
+				answer = rpcSuccess(id, type);
+			} catch (error) {
+				answer = rpcError(id, type, toError(error).message);
+			}
+			if (release) this.#letGoOnAnswer(answer, release);
+			return answer;
 		});
+	}
+
+	/** Lets go of a taken message once `answer` went out, or the client left before. */
+	#letGoOnAnswer(answer: object, release: () => void): void {
+		const once = () => {
+			this.#unanswered.delete(once);
+			release();
+		};
+		this.#unanswered.add(once);
+		this.#answers.set(answer, once);
 	}
 
 	#runBuiltin(text: string) {
@@ -304,21 +349,32 @@ export class SessionClient {
 		});
 	}
 
-	async #deliver(text: string, images: ImageContent[] | undefined, behavior: StreamingBehavior): Promise<void> {
+	async #deliver(
+		text: string,
+		images: ImageContent[] | undefined,
+		behavior: StreamingBehavior,
+		submission: string | undefined,
+	): Promise<void> {
 		const ctx = this.#ctx;
 		if (isKnownSkillCommand(ctx, text)) {
-			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true });
+			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true, submission });
 			return;
 		}
 		// An idle terminal waits for input: hand it over as a submission that leaves the draft in its composer alone.
 		if (!ctx.session.isStreaming && ctx.onInputCallback) {
-			ctx.onInputCallback(ctx.startPendingSubmission({ text, images }, { preserveDraft: true }));
+			ctx.onInputCallback(ctx.startPendingSubmission({ text, images, submission }, { preserveDraft: true }));
 			return;
 		}
 		const admitted = Promise.withResolvers<void>();
 		const prompting = ctx.withLocalSubmission(
 			text,
-			() => ctx.session.prompt(text, { images, streamingBehavior: behavior, onPromptAdmitted: admitted.resolve }),
+			() =>
+				ctx.session.prompt(text, {
+					images,
+					streamingBehavior: behavior,
+					onPromptAdmitted: admitted.resolve,
+					submission,
+				}),
 			{ imageCount: images?.length },
 		);
 		await Promise.race([prompting, admitted.promise]);

@@ -4408,6 +4408,7 @@ export class SessionManager {
 	 * @param attribution Who initiated this message for billing/attribution semantics
 	 * @param timestamp The message's own timestamp; defaults to now
 	 * @param excludeFromContext Render and save the message but never send it to the model
+	 * @param submission The id a remote client gave the message it sent as this one
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
@@ -4417,6 +4418,7 @@ export class SessionManager {
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
 		excludeFromContext?: boolean,
+		submission?: string,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -4436,6 +4438,7 @@ export class SessionManager {
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
+			...(submission !== undefined && { submission }),
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider

@@ -443,6 +443,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				submission: input.submission,
 			});
 		} else {
 			let forwarded = false;
@@ -453,6 +454,7 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					submission: input.submission,
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));

@@ -1949,6 +1949,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
 			assertPromptSession(command, sessionId);
+			// Numbered messages are taken by a terminal session's own socket (`remote/session-client.ts`), not here.
+			if ("submission" in command && command.submission !== undefined)
+				throw new Error("This session does not take numbered messages: send it without `submission`");
 			const isCurrent = async () =>
 				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
 			if (!(await isCurrent())) return "cancelled";

@@ -196,6 +196,8 @@ export interface CustomMessage {
 	details?: unknown;
 	attribution?: Attribution;
 	excludeFromContext?: boolean;
+	/** The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`). */
+	submission?: string;
 }
 
 export interface HookMessage {
@@ -1964,7 +1966,7 @@ export interface PromptParams {
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
 	sessionId?: string;
-	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. */
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
 }
 
@@ -1972,7 +1974,7 @@ export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
-	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. */
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
 }
 
@@ -1980,7 +1982,7 @@ export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
-	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. */
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
 }
 

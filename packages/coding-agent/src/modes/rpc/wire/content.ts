@@ -177,6 +177,10 @@ export const messageDefs = {
 		"attribution?": "Attribution",
 		timestamp: "number",
 		"excludeFromContext?": "boolean",
+		"submission?": doc(
+			"string",
+			"The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`).",
+		),
 	},
 	HookMessage: {
 		role: "'hookMessage'",

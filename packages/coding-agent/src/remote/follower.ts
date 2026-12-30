@@ -119,6 +119,8 @@ export class Follower {
 				this.#statusLater();
 			}),
 			session.registerSessionChangeCallback(() => this.#restart()),
+			// At once: a client hears a message was taken before the answer to its prompt, and that it left after its entry.
+			session.taken.onChange(() => this.#statusNow()),
 			sessionManager.onSessionNameChanged(() => this.#statusLater()),
 		];
 	}
@@ -198,7 +200,12 @@ export class Follower {
 
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
-		const own = { agents: this.#agentRows(), cost: this.#cost, retry: this.#retry };
+		const own = {
+			agents: this.#agentRows(),
+			cost: this.#cost,
+			retry: this.#retry,
+			taken: this.#session.taken.list(),
+		};
 		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
 			const json = JSON.stringify(value) ?? "null";
 			if ((this.#sent.get(key) ?? "null") === json) continue;
@@ -209,13 +216,17 @@ export class Follower {
 	}
 
 	#statusLater(delay = STATUS_DELAY_MS): void {
-		this.#statusTimer ??= setTimeout(() => {
-			this.#statusTimer = undefined;
-			// `/tree` and a rewind move to another branch without appending there.
-			if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
-			const status = this.#changedStatus();
-			if (Object.keys(status).length > 0) this.#output({ type: "status", status });
-		}, delay);
+		this.#statusTimer ??= setTimeout(() => this.#statusNow(), delay);
+	}
+
+	/** What changed of the status, now. */
+	#statusNow(): void {
+		clearTimeout(this.#statusTimer);
+		this.#statusTimer = undefined;
+		// `/tree` and a rewind move to another branch without appending there.
+		if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
+		const status = this.#changedStatus();
+		if (Object.keys(status).length > 0) this.#output({ type: "status", status });
 	}
 
 	/**

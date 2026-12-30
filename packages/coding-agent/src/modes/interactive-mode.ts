@@ -1282,6 +1282,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	optimisticUserMessageSignature: string | undefined = undefined;
 	locallySubmittedUserSignatures: Set<string> = new Set();
 	#pendingSubmittedInput: (SubmittedUserInput & { submittedAt: number }) | undefined;
+	/** Lets go of the remote message a pending input holds as taken (`AgentSession.taken`), once it is done with it. */
+	readonly #takenHolds = new WeakMap<SubmittedUserInput, () => void>();
 	#pendingSubmissionDispose: (() => void) | undefined;
 	#pendingSubmissionPreservesDraft = false;
 	#disposeImageBlobWriter: (() => void) | undefined;
@@ -3344,10 +3346,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			submission?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
-		const submission = {
+		const submission: SubmittedUserInput & { submittedAt: number } = {
 			submittedAt: Date.now(),
 			text: input.text,
 			richText: input.richText,
@@ -3357,9 +3360,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
 			followUps: input.followUps,
+			submission: input.submission,
 			cancelled: false,
 			started: false,
 		};
+		// A remote client's message waits here as taken, until it was handed on or taken back.
+		this.#takenHolds.set(submission, this.session.taken.hold(input.submission));
 		if (submission.customType !== "goal-continuation") {
 			this.#pendingGoalContinuationTurns = 0;
 			this.syncIdleMaintenanceView();
@@ -3390,6 +3396,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const preserveDraft = this.#pendingSubmissionPreservesDraft;
 
 		submission.cancelled = true;
+		this.#takenHolds.get(submission)?.();
 		this.#pendingSubmittedInput = undefined;
 		this.#pendingSubmissionPreservesDraft = false;
 		this.clearOptimisticUserMessage();
@@ -3446,6 +3453,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	finishPendingSubmission(input: SubmittedUserInput): void {
+		this.#takenHolds.get(input)?.();
 		// A started continuation the session refused or dropped gets no `agent_end` to release its reservation.
 		if (input.customType === "goal-continuation" && input.started && !input.dispatched) {
 			this.#releaseGoalContinuationTurn();

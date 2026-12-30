@@ -367,8 +367,17 @@ function compactMessage(message: object, limits: Limits): Json {
 			return { role, files: files.map(file => ({ path: isRecord(file) ? file.path : undefined })) };
 		}
 		default: {
-			const { customType, display, summary, attribution } = source;
-			return { role, timestamp, customType, display, attribution, summary, content: compactContent(body, limits) };
+			const { customType, display, summary, attribution, submission } = source;
+			return {
+				role,
+				timestamp,
+				customType,
+				display,
+				attribution,
+				submission,
+				summary,
+				content: compactContent(body, limits),
+			};
 		}
 	}
 }
@@ -390,6 +399,8 @@ export function compactEntry(entry: SessionEntry, { isWhole = false } = {}): Jso
 			return {
 				...head,
 				customType,
+				// A `/skill:` invocation a client numbered (CONTRACT 3c).
+				submission: entry.submission,
 				// A notice says the same in parts.
 				content: notice ? undefined : compactContent(content, limits),
 				notice,

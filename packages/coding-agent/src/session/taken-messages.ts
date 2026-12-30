@@ -1,0 +1,161 @@
+/**
+ * Messages a remote client sent to this session, known by the client's id for each, its `submission` (CONTRACT 3c):
+ * what the session took and is not in its conversation yet, in the order it took them, whatever each waits for: the
+ * terminal's input, a compaction or a hook before the agent starts, the line of queued messages, the writing of its
+ * entry.
+ *
+ * A message is held by whatever has it at the moment: the request that took it until its answer went out, the
+ * terminal's pending input, a prompt on its way to the agent, the writing of its entry. Each of those lets go when it
+ * is done; the agent's queues, which hand a message on in many ways, are looked into. Once nothing has it, the message
+ * is in the conversation, which its entry told, or the user took it back at the terminal: either way it leaves.
+ */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { SessionEntry } from "./session-entries";
+
+/** A message the session took, by the client's id of it, and its text as the client sent it. */
+export interface TakenMessage {
+	readonly submission: string;
+	readonly text: string;
+}
+
+interface Item {
+	readonly text: string;
+	holds: number;
+}
+
+/** The client's id of the submission a message came of; none for one no client numbered. */
+export function submissionOf(message: AgentMessage): string | undefined {
+	return message.role === "user" || message.role === "custom" ? message.submission : undefined;
+}
+
+/** The client's id of the submission an entry was written for. */
+function submissionOfEntry(entry: SessionEntry): string | undefined {
+	if (entry.type === "message") return submissionOf(entry.message);
+	return entry.type === "custom_message" ? entry.submission : undefined;
+}
+
+export class TakenMessages {
+	readonly #items = new Map<string, Item>();
+	/** What a submission that ran as a command answered: it makes no entry, and a resend hears the same. */
+	readonly #commands = new Map<string, object | undefined>();
+	/** The submissions of the conversation's entries, read once for each conversation. */
+	#written: { sessionId: string; submissions: Set<string> } | undefined;
+	readonly #listeners = new Set<() => void>();
+	#isChecking = false;
+	readonly #sessionId: () => string;
+	readonly #entries: () => readonly SessionEntry[];
+	readonly #queued: () => Iterable<AgentMessage>;
+
+	/**
+	 * Of the conversation `sessionId` names, with its `entries`; `queued` are the messages in the agent's queues and on
+	 * their way from there into the conversation.
+	 */
+	constructor(deps: {
+		sessionId: () => string;
+		entries: () => readonly SessionEntry[];
+		queued: () => Iterable<AgentMessage>;
+	}) {
+		this.#sessionId = deps.sessionId;
+		this.#entries = deps.entries;
+		this.#queued = deps.queued;
+	}
+
+	/** In the order taken. */
+	list(): TakenMessage[] {
+		return Array.from(this.#items, ([submission, { text }]) => ({ submission, text }));
+	}
+
+	/**
+	 * Whether the session has `submission` already: taken, in the conversation, or run as a command, with what that
+	 * command answered. One taken back at the terminal is not: it can be sent again.
+	 */
+	known(submission: string): { answer: object | undefined } | undefined {
+		if (this.#commands.has(submission)) return { answer: this.#commands.get(submission) };
+		if (this.#items.has(submission) || this.#writtenNow().has(submission)) return { answer: undefined };
+		return undefined;
+	}
+
+	/** Takes a message: it is in the list from now on, and the listeners hear so at once. The caller holds it. */
+	take(submission: string, text: string): () => void {
+		this.#items.set(submission, { text, holds: 0 });
+		const release = this.hold(submission);
+		this.#changed();
+		return release;
+	}
+
+	/** Holds a taken message while a step of its way has it, until it lets go, once. Nothing for one not taken. */
+	hold(submission: string | undefined): () => void {
+		const item = submission === undefined ? undefined : this.#items.get(submission);
+		if (!item) return () => {};
+		item.holds++;
+		let isHeld = true;
+		return () => {
+			if (!isHeld) return;
+			isHeld = false;
+			item.holds--;
+			this.check();
+		};
+	}
+
+	/** `submission` ran as a command, which answered `answer`. */
+	ran(submission: string, answer: object | undefined): void {
+		this.#commands.set(submission, answer);
+	}
+
+	/**
+	 * The session wrote `entry`. Its message leaves the list, and the listeners hear so after every listener of the
+	 * entry itself: a client gets the entry before the list without it.
+	 */
+	written(entry: SessionEntry): void {
+		const submission = submissionOfEntry(entry);
+		if (submission === undefined) return;
+		this.#writtenNow().add(submission);
+		if (this.#items.delete(submission)) queueMicrotask(() => this.#changed());
+	}
+
+	/**
+	 * Something may have let go of a message. Looked at once what runs now is done: a message the agent records leaves
+	 * its queue a moment before the writing of its entry holds it.
+	 */
+	check(): void {
+		if (this.#isChecking || this.#items.size === 0) return;
+		this.#isChecking = true;
+		queueMicrotask(() => {
+			this.#isChecking = false;
+			const queued = new Set<string>();
+			for (const message of this.#queued()) {
+				const submission = submissionOf(message);
+				if (submission !== undefined) queued.add(submission);
+			}
+			let isChanged = false;
+			for (const [submission, item] of this.#items) {
+				if (item.holds > 0 || queued.has(submission)) continue;
+				this.#items.delete(submission);
+				isChanged = true;
+			}
+			if (isChanged) this.#changed();
+		});
+	}
+
+	onChange(listener: () => void): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
+	}
+
+	#changed(): void {
+		for (const listener of this.#listeners) listener();
+	}
+
+	#writtenNow(): Set<string> {
+		const sessionId = this.#sessionId();
+		if (this.#written?.sessionId !== sessionId) {
+			const submissions = new Set<string>();
+			for (const entry of this.#entries()) {
+				const submission = submissionOfEntry(entry);
+				if (submission !== undefined) submissions.add(submission);
+			}
+			this.#written = { sessionId, submissions };
+		}
+		return this.#written.submissions;
+	}
+}

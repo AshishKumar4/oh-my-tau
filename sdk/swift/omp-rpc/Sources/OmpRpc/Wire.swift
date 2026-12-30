@@ -827,8 +827,10 @@ extension Wire {
 		public var details: JSONValue?
 		public var attribution: Wire.Attribution?
 		public var excludeFromContext: Bool?
+		/// The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`).
+		public var submission: String?
 
-		public init(customType: String? = nil, content: Wire.MessageContent? = nil, display: Bool? = nil, timestamp: Double? = nil, details: JSONValue? = nil, attribution: Wire.Attribution? = nil, excludeFromContext: Bool? = nil) {
+		public init(customType: String? = nil, content: Wire.MessageContent? = nil, display: Bool? = nil, timestamp: Double? = nil, details: JSONValue? = nil, attribution: Wire.Attribution? = nil, excludeFromContext: Bool? = nil, submission: String? = nil) {
 			self.customType = customType
 			self.content = content
 			self.display = display
@@ -836,6 +838,7 @@ extension Wire {
 			self.details = details
 			self.attribution = attribution
 			self.excludeFromContext = excludeFromContext
+			self.submission = submission
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -847,6 +850,7 @@ extension Wire {
 			self.details = try? object.decodeIfPresent(JSONValue.self, forKey: "details")
 			self.attribution = try? object.decodeIfPresent(Wire.Attribution.self, forKey: "attribution")
 			self.excludeFromContext = try? object.decodeIfPresent(Bool.self, forKey: "excludeFromContext")
+			self.submission = try? object.decodeIfPresent(String.self, forKey: "submission")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -859,6 +863,7 @@ extension Wire {
 			try object.encodeIfPresent(details, forKey: "details")
 			try object.encodeIfPresent(attribution, forKey: "attribution")
 			try object.encodeIfPresent(excludeFromContext, forKey: "excludeFromContext")
+			try object.encodeIfPresent(submission, forKey: "submission")
 		}
 	}
 }
@@ -8538,7 +8543,7 @@ extension Wire {
 			public var images: [Wire.ImageContent]?
 			public var streamingBehavior: Wire.StreamingBehavior?
 			public var sessionId: String?
-			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
 
 			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil, submission: String? = nil) {
@@ -8567,7 +8572,7 @@ extension Wire {
 			public var message: String
 			/// Images attached to the message.
 			public var images: [Wire.ImageContent]?
-			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
 
 			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {
@@ -8592,7 +8597,7 @@ extension Wire {
 			public var message: String
 			/// Images attached to the message.
 			public var images: [Wire.ImageContent]?
-			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
 
 			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {

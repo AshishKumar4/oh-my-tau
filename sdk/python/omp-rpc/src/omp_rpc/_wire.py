@@ -388,6 +388,8 @@ class CustomMessage(TypedDict):
     details: NotRequired[JsonValue]
     attribution: NotRequired[Attribution]
     excludeFromContext: NotRequired[bool]
+    submission: NotRequired[str]
+    """The client's id of the `/skill:` invocation it sent as this one (`prompt`'s `submission`)."""
 
 
 class HookMessage(TypedDict):
