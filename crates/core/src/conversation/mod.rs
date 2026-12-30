@@ -208,7 +208,7 @@ pub enum Change {
 	/// The agents anew, when their order changed otherwise.
 	AllAgents(Vec<FollowAgent>),
 	/// What waits: every message of ours, and the computer's line, each message once, ours by their number.
-	Waiting { outbox: Vec<Ours>, line: Vec<InLine> },
+	Waiting { outbox: Vec<Ours>, line: Vec<InLine>, had: Vec<String> },
 	/// A tool's output so far.
 	Tool { call: String, tool: RunningTool },
 	/// Tools whose result is an entry now, or that a new page of the conversation left behind.
@@ -668,11 +668,11 @@ impl Conversation {
 	/// Each thing the app hands in goes through here: what the views read around the entries is compared before and
 	/// after, and told when it changed.
 	fn input<R>(&mut self, act: impl FnOnce(&mut Self) -> R) -> R {
-		let (state, outbox, line) = (self.state(), self.ours(), self.line());
+		let (state, outbox, line, had) = (self.state(), self.ours(), self.line(), self.numbers_had());
 		let result = act(self);
-		let (now_outbox, now_line) = (self.ours(), self.line());
-		if now_outbox != outbox || now_line != line {
-			self.changes.push(Change::Waiting { outbox: now_outbox, line: now_line });
+		let (now_outbox, now_line, now_had) = (self.ours(), self.line(), self.numbers_had());
+		if now_outbox != outbox || now_line != line || now_had != had {
+			self.changes.push(Change::Waiting { outbox: now_outbox, line: now_line, had: now_had });
 		}
 		let now = self.state();
 		if now != state {

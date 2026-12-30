@@ -595,7 +595,9 @@ pub enum Change {
 	/// The agents anew, when their order changed otherwise.
 	AllAgents { agents: Vec<FollowAgent> },
 	/// Every message of ours, and the computer's line, each message once, ours by their number.
-	Waiting { outbox: Vec<Pending>, line: Vec<InLine> },
+	/// `had`: the numbers of the messages the conversation has, among its last entries, where one still named as waiting
+	/// comes.
+	Waiting { outbox: Vec<Pending>, line: Vec<InLine>, had: Vec<String> },
 	Tool { call: String, tool: RunningTool },
 	/// Tools whose result is an entry now, or that a new page of the conversation left behind.
 	ToolsGone { calls: Vec<String> },
@@ -622,7 +624,7 @@ impl From<conversation::Change> for Change {
 			Core::Status(status) => Self::Status { status: *status },
 			Core::Agents { put, gone } => Self::Agents { put, gone },
 			Core::AllAgents(agents) => Self::AllAgents { agents },
-			Core::Waiting { outbox, line } => Self::Waiting { outbox: outbox.into_iter().map(Pending::from).collect(), line },
+			Core::Waiting { outbox, line, had } => Self::Waiting { outbox: outbox.into_iter().map(Pending::from).collect(), line, had },
 			Core::Tool { call, tool } => Self::Tool { call, tool },
 			Core::ToolsGone(calls) => Self::ToolsGone { calls },
 			Core::Notices(notices) => Self::Notices { notices },
@@ -698,6 +700,7 @@ pub struct Opened {
 	/// Every message of ours the conversation does not show yet.
 	pub outbox: Vec<Pending>,
 	pub line: Vec<InLine>,
+	pub had: Vec<String>,
 	pub tools: HashMap<String, RunningTool>,
 	pub notices: Vec<Notice>,
 	pub edits_not_taken: Vec<NotTaken>,
@@ -760,6 +763,7 @@ impl Core {
 			status: core.status().clone(),
 			outbox: core.ours().into_iter().map(Pending::from).collect(),
 			line: core.line(),
+			had: core.numbers_had(),
 			tools: core.tools().clone(),
 			notices: core.notices().to_vec(),
 			edits_not_taken: core.edits_not_taken().iter().cloned().map(NotTaken::from).collect(),

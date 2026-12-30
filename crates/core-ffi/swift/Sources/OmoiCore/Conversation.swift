@@ -46,6 +46,9 @@ public final class Conversation {
 	public private(set) var outbox: [Pending]
 	/// The computer's line, each message once, in the order the agent takes them.
 	public private(set) var line: [InLine]
+	/// The numbers of the messages the conversation has, among its last entries: one the computer still names as waiting
+	/// waits no more, which it tells a moment after its entry.
+	public private(set) var numbersHad: [String]
 	public private(set) var tools: [String: RunningTool]
 	/// Things to know that no entry keeps, newest last.
 	public private(set) var notices: [Notice]
@@ -78,7 +81,7 @@ public final class Conversation {
 		core = Core(pid: pid, sessionId: sessionId, found: found)
 		queue = DispatchQueue(label: "omoi.conversation.\(pid)")
 		let opened = core.atOpen()
-		(entries, reply, status, outbox, line) = (opened.entries, opened.reply, opened.status, opened.outbox, opened.line)
+		(entries, reply, status, outbox, line, numbersHad) = (opened.entries, opened.reply, opened.status, opened.outbox, opened.line, opened.had)
 		turns = opened.turns.map { TurnPlace(bounds: $0, revision: 0) }
 		(tools, notices, editsNotTaken, state) = (opened.tools, opened.notices, opened.editsNotTaken, opened.state)
 	}
@@ -248,7 +251,7 @@ public final class Conversation {
 				status.agents?.removeAll { gone.contains($0.id) }
 			}
 		case .allAgents(let agents): status.agents = agents
-		case .waiting(let outbox, let line): (self.outbox, self.line) = (outbox, line)
+		case .waiting(let outbox, let line, let had): (self.outbox, self.line, numbersHad) = (outbox, line, had)
 		case .tool(let call, let tool): tools[call] = tool
 		case .toolsGone(let calls): for call in calls { tools[call] = nil }
 		case .notices(let notices): self.notices = notices

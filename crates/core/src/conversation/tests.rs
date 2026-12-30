@@ -1421,6 +1421,23 @@ fn a_change_saved_after_the_session_closed_does_not_go() {
 	assert!(conversation.is_settled());
 }
 
+/// A message in the computer's line that the conversation has already is not in the line: the computer tells that it
+/// waits no more a moment after its entry, and the views know it for one that is shown.
+#[test]
+fn the_line_leaves_out_what_the_conversation_has() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let waiting = json!({"waiting": [{"submission": "n1", "text": "from the terminal", "kind": "steering"}, {"submission": "n2", "text": "after it", "kind": "followUp"}]});
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	app.receive(&mut conversation, status(waiting));
+	assert_eq!(conversation.line().len(), 2);
+	conversation.changes();
+	app.receive(&mut conversation, entry(user("u1", "from the terminal", Some("n1"))));
+	assert_eq!(conversation.line().iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["after it"]);
+	let changes = conversation.changes();
+	assert!(changes.iter().any(|change| matches!(change, Change::Waiting { line, had, .. } if line.len() == 1 && had == &["n1".to_owned()])));
+}
+
 /// While the computer asks the session, a copy unlocked meanwhile concludes nothing of what went out: the session's
 /// own snapshot does (review, P1).
 #[test]

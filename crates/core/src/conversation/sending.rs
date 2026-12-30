@@ -246,13 +246,16 @@ impl Conversation {
 	// MARK: The line
 
 	/// The computer's line, each message once, in the order the agent takes them: ours with all their words and their
-	/// number, the others by a label. Before `waiting` (an older computer), the line is its whole texts.
+	/// number, the others by a label. One the conversation has already is not in it: the computer tells that it waits
+	/// no more a moment after its entry. Before `waiting` (an older computer), the line is its whole texts.
 	pub fn line(&self) -> Vec<InLine> {
 		let ours = |number: &str| self.outbox.iter().find(|message| message.id == number);
 		let shown = |message: &Pending| message.editing.as_ref().map_or_else(|| message.text.clone(), |edit| edit.text.clone());
 		if let Some(waiting) = &self.status.waiting {
+			let had = self.numbers_had();
 			return waiting
 				.iter()
+				.filter(|item| item.submission.as_ref().is_none_or(|number| !had.contains(number)))
 				.map(|item| {
 					let message = item.submission.as_deref().and_then(ours);
 					InLine {
@@ -282,6 +285,14 @@ impl Conversation {
 				}
 			})
 			.collect()
+	}
+
+	/// The numbers of the messages the conversation has, among its last entries, where one the computer still names as
+	/// waiting comes: it tells that one waits no more a moment after its entry.
+	pub fn numbers_had(&self) -> Vec<String> {
+		/// As many entries as a turn's worth of work can take after a message, and few enough to read at every frame.
+		const RECENT: usize = 60;
+		self.entries.iter().rev().take(RECENT).filter_map(|entry| entry.message.as_ref()?.submission.clone()).collect()
 	}
 
 	/// Every message of ours the conversation does not show yet, oldest first, with what can be done with it now; those
