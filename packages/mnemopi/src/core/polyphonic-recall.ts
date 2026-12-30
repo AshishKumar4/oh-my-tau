@@ -7,6 +7,7 @@ import type { BeamMemoryState, JsonValue, Metadata, RecallResult, RecallTierLabe
 import { EpisodicGraph, extractProperNouns } from "./episodic-graph";
 import { currentEmbeddingModel } from "./embeddings";
 import { STOP_WORDS } from "./synonyms";
+import { analyzedText } from "./text-window";
 import { VeracityConsolidator } from "./veracity-consolidation";
 
 export type PolyphonicVoice = "hybrid" | "vector" | "graph" | "fact" | "temporal";
@@ -583,7 +584,7 @@ export class PolyphonicRecallEngine {
 			if (selected.length >= limit) break;
 			const hydrated = hydrate(candidate);
 			if (hydrated === null) continue;
-			const tokens = contentTokens(hydrated.content);
+			const tokens = contentTokens(analyzedText(hydrated.content));
 			if (selectedTokens.some(prior => tokenJaccard(tokens, prior) > NEAR_DUPLICATE_JACCARD)) continue;
 			selected.push(hydrated);
 			selectedTokens.push(tokens);

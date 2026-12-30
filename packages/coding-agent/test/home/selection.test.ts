@@ -311,6 +311,8 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			pty.type("\r");
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual(["from the program"]);
+			// A tmux before 3.3 has no such option, and passes on every passthrough, as Home does there.
+			if (!(await lab.tmux(["show-options", "-g", "allow-passthrough"]).catch(() => ""))) return;
 			// Turned off while the pane is open, tmux passes nothing on from then, and Home neither once tmux told it.
 			await lab.tmux(["set-option", "-g", "allow-passthrough", "off"]);
 			await Bun.sleep(2_500);

@@ -51,7 +51,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import { SubagentTreeSpend, sessionTreeAiu } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
@@ -286,6 +286,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#state: PublishedSessionState;
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
 	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
+	readonly #subagentTreeSpend = new SubagentTreeSpend();
 	#pendingToolCalls: Set<string>;
 	readonly #messages: AgentMessage[];
 	#view: SessionViewState = emptyViewState();
@@ -538,8 +539,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	getSessionStats(): SessionStats {
 		const stats = this.#state.ownSessionStats;
-		const tree = sumSubagentTreeCost({
-			refs: AgentRegistry.global().list(),
+		const tree = this.#subagentTreeSpend.read(AgentRegistry.global(), {
 			rootSessionFile: this.#state.sessionFile,
 			sessionCosts: this.#subagentSpend,
 		});
@@ -941,7 +941,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
-		if (delta.kind === "append" && this.#provisional.size === 0) {
+		if (delta.kind === "append" && this.#provisional.size === 0 && delta.changed.length === 0) {
 			for (const entry of delta.entries) {
 				this.#entries.push(entry);
 				this.#entryIndex.insert(entry);
@@ -950,7 +950,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		}
 		const kept = delta.kind === "replace" ? [] : this.#entries.filter(entry => !this.#provisional.has(entry));
 		this.#provisional.clear();
-		this.#entries = [...kept, ...delta.entries];
+		const entries = [...kept, ...delta.entries];
+		if (delta.kind === "append" && delta.changed.length > 0) {
+			const changed = new Map(delta.changed.map(entry => [entry.id, entry]));
+			for (const [index, entry] of entries.entries()) entries[index] = changed.get(entry.id) ?? entry;
+		}
+		this.#entries = entries;
 		this.#entryIndex.rebuild(this.#entries);
 		this.#entryIndex.setLeaf(this.#view.leafId);
 	}
@@ -1010,6 +1015,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
+		this.#subagentTreeSpend.dispose();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */

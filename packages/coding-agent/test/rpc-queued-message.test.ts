@@ -362,7 +362,18 @@ describe("RPC queued-message editing", () => {
 			const isResponse = (id: string) => (frame: Record<string, unknown>) =>
 				frame.type === "response" && frame.id === id;
 			try {
-				await next(frame => frame.type === "ready", "Fixture never became ready");
+				const ready = await next(frame => frame.type === "ready", "Fixture never became ready");
+				// RPC mode refuses edits of numbered messages, and its ready frame does not offer them.
+				expect(ready).not.toHaveProperty("supportsEditQueuedMessage");
+				expect(ready).not.toHaveProperty("supportsRemoveWaitingMessage");
+				await send({ id: "edit", type: "edit_queued_message", submission: "s1", message: "changed" });
+				expect(await next(isResponse("edit"), "edit_queued_message never responded")).toMatchObject({
+					success: false,
+				});
+				await send({ id: "remove", type: "remove_waiting_message", submission: "s1" });
+				expect(await next(isResponse("remove"), "remove_waiting_message never responded")).toMatchObject({
+					success: false,
+				});
 				await send({ id: "start", type: "prompt", message: "start a long turn" });
 				await next(frame => frame.type === "agent_start", "First turn never started streaming");
 				// Each steer fits one v1 frame; together they exceed it. Undecodable image bytes skip

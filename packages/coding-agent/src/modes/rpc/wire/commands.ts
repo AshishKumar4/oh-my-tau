@@ -30,6 +30,10 @@ export interface RpcCommandSpec {
 }
 
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
+const SUBMISSION = doc(
+	"string",
+	"The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.",
+);
 
 export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
@@ -46,16 +50,43 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"images?": IMAGES,
 			"streamingBehavior?": "StreamingBehavior",
 			"sessionId?": "string",
+			"submission?": SUBMISSION,
 		},
 		result: "PromptAck",
 		completion: "prompt_result",
 	},
-	{ name: "steer", doc: "Queue a steering message.", params: { message: "string", "images?": IMAGES } },
-	{ name: "follow_up", doc: "Queue a follow-up message.", params: { message: "string", "images?": IMAGES } },
+	{
+		name: "steer",
+		doc: "Queue a steering message.",
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		result: "PromptAck",
+	},
+	{
+		name: "follow_up",
+		doc: "Queue a follow-up message.",
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		result: "PromptAck",
+	},
+	{
+		name: "edit_queued_message",
+		doc: "Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+		params: {
+			submission: doc("string", "The number the client sent the message with."),
+			message: "string",
+			"images?": doc("ImageContent[]", "Its pictures from now on: absent keeps those it has, `[]` removes them."),
+		},
+		result: { edited: "boolean" },
+	},
 	{
 		name: "remove_queued_message",
 		doc: "Remove one pending queued message by its queue-chip text.",
 		params: { message: "string", queue: "QueuedMessageQueue" },
+		result: "RemoveQueuedMessageResult",
+	},
+	{
+		name: "remove_waiting_message",
+		doc: "Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+		params: { submission: doc("string", "The number the client sent the message with.") },
 		result: "RemoveQueuedMessageResult",
 	},
 	{
@@ -174,7 +205,14 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "follow",
 		doc: "Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.",
-		params: { "after?": "string", "limit?": "number.integer" },
+		params: {
+			"after?": "string",
+			"limit?": "number.integer",
+			"early?": doc(
+				"boolean",
+				"Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.",
+			),
+		},
 		result: "FollowSnapshot",
 	},
 	{ name: "get_tree", doc: "Read the raw session tree.", result: "SessionTree" },

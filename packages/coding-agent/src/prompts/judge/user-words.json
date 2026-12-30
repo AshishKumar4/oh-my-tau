@@ -1,0 +1,9 @@
+{
+	"keep": {
+		"instructions": "The state holds one `message` a user sent to their coding agent during a long session. Decide whether it holds anything the agent must still know days later: a request for work or an action, a project, task or role handed over, a rule, a fact the agent may not know, a decision or an answer to a choice, a correction of the agent, or a preference, a worry about cost included. A message that only asks how things are going or for a number, asks the agent to re-read or re-ground itself, tells it to go on, or says the user is away holds nothing to keep. A question that also does any of the above holds something.",
+		"criteria": {
+			"true": "Holds something to keep:\n- \"ship the fix to main tonight, the release can wait\"\n- \"I rotated the API key, check the deploy again\"\n- \"stop pinging me for approval, just land it\"\n- \"how is the migration going? and use postgres 17 for it, not 16\"\n- \"you are taking over the billing service; read its history first\"\n- \"is the cluster idle? I don't want to pay for idle machines\"\n- a pasted error log or a pasted finding\n- \"from now on keep every test under a minute\"",
+			"false": "Holds nothing to keep:\n- \"how are things going?\"\n- \"status?\"\n- \"continue\"\n- \"please re-read all my messages and ground yourself before you answer\"\n- \"back in an hour\"\n- \"what's the error rate right now?\""
+		}
+	}
+}

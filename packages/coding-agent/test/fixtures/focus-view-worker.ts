@@ -51,6 +51,10 @@ export interface FocusProbe {
 	report(id: string): Promise<FocusSessionReport>;
 	/** Drop every queued follow-up for good, as queue editing does. */
 	dropFollowUps(id: string): Promise<void>;
+	/** Compact the session's history down to its last turn, recording `tokensAfter` as the context it leaves. */
+	compact(id: string, tokensAfter: number): Promise<void>;
+	/** Set the latest compaction's size in memory only, as a rescue after the commit does. */
+	resizeCompaction(id: string, tokensAfter: number): Promise<void>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -176,6 +180,19 @@ const probe: FocusProbe = {
 	dropFollowUps: async id => {
 		const session = local(id);
 		session.dropQueuedMessages(session.agent.peekFollowUpQueue());
+	},
+	compact: async (id, tokensAfter) => {
+		const manager = local(id).sessionManager;
+		const kept = manager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "user");
+		if (!kept) throw new Error("nothing to compact");
+		manager.appendCompaction("Earlier turns", undefined, kept.id, 1000, { tokensAfter });
+	},
+	resizeCompaction: async (id, tokensAfter) => {
+		const manager = local(id).sessionManager;
+		const compaction = manager.getBranch().findLast(entry => entry.type === "compaction");
+		if (compaction?.type !== "compaction") throw new Error("no compaction");
+		compaction.tokensAfter = tokensAfter;
+		manager.noteMemoryOnlyChange(compaction);
 	},
 };
 

@@ -11,6 +11,7 @@
  *
  * Implementations: `daemon/modules/agents.ts` (room), `irc/mesh.ts` (instance).
  */
+import * as path from "node:path";
 import type { AgentStatus } from "../registry/agent-hub-types";
 import type { IrcDeliveryReceipt } from "./irc-types";
 
@@ -20,6 +21,23 @@ export const AGENT_MESH_KIND = "agents";
 export const AGENT_MESH_VERSION = 3;
 /** Key of the one room unit, in the global scope. */
 export const AGENT_MESH_ROOM_KEY = "room";
+/** How many of its ended subagents an instance advertises besides the live ones: the last to end. */
+export const MESH_ENDED_AGENTS = 10;
+
+/** An agent id: a name, and `<parent id>.<name>` for an agent's own child (`task/output-manager.ts`). */
+const AGENT_ID = /^[\w-]+(?:\.[\w-]+)*$/;
+
+/**
+ * Where agent `id` of the session whose root transcript is `rootSessionFile` writes its transcript, whether the
+ * session still names it or not; undefined for what is no agent id. An agent's children are written in its own
+ * transcript's path without `.jsonl`, so `A.B.C` is `<root>/A/A.B/A.B.C.jsonl`.
+ */
+export function subagentTranscriptPath(rootSessionFile: string, id: string): string | undefined {
+	if (!AGENT_ID.test(id) || !rootSessionFile.endsWith(".jsonl")) return undefined;
+	const names = id.split(".");
+	const folders = names.slice(1).map((_, index) => names.slice(0, index + 1).join("."));
+	return path.join(rootSessionFile.slice(0, -".jsonl".length), ...folders, `${id}.jsonl`);
+}
 
 /** Status and transcript location published by a subagent's owning process. */
 export interface MeshSubagent {
@@ -44,6 +62,7 @@ export interface MeshState {
 	 * publish. Republished on status transitions, not per event. Optional: older builds omit it.
 	 */
 	lastActivity?: number;
+	/** Its live subagents and the last {@link MESH_ENDED_AGENTS} that ended, in the order they came. */
 	agents: MeshSubagent[];
 	/** Title of the root session; peers show it in place of the pid. */
 	title?: string;
@@ -66,6 +85,28 @@ export type MeshDown =
 	| { t: "peer"; peer: MeshPeer }
 	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
+
+/**
+ * How long a member waits before it joins the room again: a second, doubling while attempts fail, at most a minute.
+ * A daemon too busy to answer is not asked again every second by every member.
+ */
+export class RejoinBackoff {
+	static readonly FIRST_MS = 1_000;
+	static readonly LAST_MS = 60_000;
+	#delay = RejoinBackoff.FIRST_MS;
+
+	/** The wait before the next attempt; each one waits twice as long as the one before. */
+	next(): number {
+		const delay = this.#delay;
+		this.#delay = Math.min(delay * 2, RejoinBackoff.LAST_MS);
+		return delay;
+	}
+
+	/** The room answered. */
+	reset(): void {
+		this.#delay = RejoinBackoff.FIRST_MS;
+	}
+}
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */
 export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8Array) => void {

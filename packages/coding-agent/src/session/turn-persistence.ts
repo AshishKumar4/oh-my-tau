@@ -53,8 +53,10 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
 		case "toolResult":
 			return `toolResult:${message.timestamp}:${message.toolCallId}:${message.toolName}`;
 		case "user":
+			// Two messages a client numbered apart are two, whenever they came and whatever they say (CONTRACT 3c).
+			return `user:${message.timestamp}:${message.attribution ?? ""}:${message.submission ?? ""}`;
 		case "developer":
-			return `${message.role}:${message.timestamp}:${message.attribution ?? ""}`;
+			return `developer:${message.timestamp}:${message.attribution ?? ""}`;
 		case "fileMention":
 			return `fileMention:${message.timestamp}`;
 		default:
@@ -66,7 +68,7 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
  * Slow-path content equality check used when two messages collide on
  * {@link sessionMessagePersistenceKey}. Only the role's content fields are
  * compared (no timestamps, no metadata) because the key already pinned all of
- * those down.
+ * those down, and what the user typed for a user message.
  *
  * Most calls into the persistence path never reach this — keys are unique
  * enough in production that the snapshot lookup short-circuits at the key
@@ -85,6 +87,8 @@ export function sameMessageContent(left: AgentMessage, right: AgentMessage): boo
 		(left.role === "custom" || left.role === "hookMessage") &&
 		(right.role === "custom" || right.role === "hookMessage");
 	if (left.role !== right.role && !bothCustom) return false;
+	// Two invocations a template renders alike are two messages: what the user typed tells them apart.
+	if (left.role === "user" && right.role === "user" && left.authored !== right.authored) return false;
 	// `JSON.stringify` is the slow-path serializer here on purpose: nothing on
 	// the hot persistence-check path reaches it (key lookup short-circuits
 	// first), so a stable lexicographic compare beats hand-rolling structural

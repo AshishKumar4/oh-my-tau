@@ -8,9 +8,11 @@
  *
  * Lines are read through a descriptor opened when the in-memory entries matched the file. Full rewrites publish a
  * new file by rename and title updates rewrite a fixed-width slot, so bytes behind that descriptor never move; a
- * rewrite re-points cold entries to the new file and the old descriptor closes once nothing reads it.
+ * rewrite re-points cold entries to the new file and the old descriptor closes once nothing reads it. A rewrite also
+ * copies a cold entry's line as it stands instead of reading the payload back (see {@link persistedLine}).
  */
 import * as fs from "node:fs";
+import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import type { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";
 import { resolveBlobRefsInEntriesSync } from "./session-loader";
@@ -63,6 +65,11 @@ const closeOnCollect = new FinalizationRegistry<number>(fd => {
 /** One published version of a session file, readable for as long as an entry still points into it. */
 class SourceFile {
 	readonly fd: number;
+	/**
+	 * Whether every line paired so far is one whole record. A writer may split a record over lines, and a piece that
+	 * names an entry is not its record: neither read back nor copied, it would lose the entry.
+	 */
+	wholeRecords = true;
 
 	constructor(readonly path: string) {
 		this.fd = fs.openSync(path, "r");
@@ -75,13 +82,18 @@ class SourceFile {
 
 	read(offset: number, length: number): Buffer {
 		const bytes = Buffer.allocUnsafe(length);
+		this.readInto(bytes, 0, offset, length);
+		return bytes;
+	}
+
+	/** Fill `bytes` from `at` with the `length` bytes the file holds from `offset`. */
+	readInto(bytes: Buffer, at: number, offset: number, length: number): void {
 		let done = 0;
 		while (done < length) {
-			const read = fs.readSync(this.fd, bytes, done, length - done, offset + done);
+			const read = fs.readSync(this.fd, bytes, at + done, length - done, offset + done);
 			if (read === 0) throw new Error(`Session file ${this.path} ended before a cold entry's line`);
 			done += read;
 		}
-		return bytes;
 	}
 }
 
@@ -96,6 +108,8 @@ interface ColdRef extends LineRef {
 	id: string;
 	keys: readonly string[];
 	blobs: BlobStore;
+	/** {@link warmFingerprint} of the fields beside the payload that the line holds. */
+	warm: number | bigint;
 }
 
 const coldRefs = new WeakMap<object, ColdRef>();
@@ -108,6 +122,38 @@ function readEntry(ref: ColdRef): SessionEntry {
 	}
 	resolveBlobRefsInEntriesSync([parsed], ref.blobs);
 	return parsed;
+}
+
+/** `holder`'s own fields but `cold`, read without touching an accessor. */
+function warmFields(holder: object, cold: readonly string[]): Record<string, unknown> {
+	const fields: Record<string, unknown> = {};
+	for (const key of Object.keys(holder)) if (!cold.includes(key)) fields[key] = Reflect.get(holder, key);
+	return fields;
+}
+
+/** A hash of every field of `entry` but its cold payload `keys` on `holder`. */
+function warmFingerprint(entry: SessionEntry, holder: object, keys: readonly string[]): number | bigint {
+	const fields =
+		holder === entry
+			? warmFields(entry, keys)
+			: { ...warmFields(entry, ["message"]), message: warmFields(holder, keys) };
+	return Bun.hash(stringifyJson(fields) ?? "");
+}
+
+/**
+ * The line `entry`'s file holds for it, newline included, when writing that line again writes the entry: it is cold,
+ * so its payload is as the line holds it, and its other fields are as they were when it went cold. A full rewrite
+ * copies it instead of reading the payload back and serializing it again, which for a long session is nearly all of
+ * the work.
+ */
+export function persistedLine(entry: SessionEntry): { text: string; bytes: number } | undefined {
+	const fields = coldFieldsOf(entry);
+	const ref = fields && coldRefs.get(fields.holder);
+	if (!fields || !ref || warmFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
+	const line = ref.file.read(ref.offset, ref.length).toString("utf8");
+	// As the pairing that recorded the position matched it.
+	if (!line.includes(`"id":"${ref.id}"`)) return undefined;
+	return { text: `${line}\n`, bytes: ref.length + 1 };
 }
 
 /** Turn a cold holder back into a plain object holding its own fields. */
@@ -179,10 +225,27 @@ export function materializeEntry(entry: SessionEntry): SessionEntry {
 	return parsed;
 }
 
+/** JSON's whitespace: a record may carry it around its value, as a line ending in CRLF does. */
+function isJsonSpace(byte: number): boolean {
+	return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
+}
+
+/** Whether `line` is a session file's title slot or header, the lines ahead of its entries. */
+function isFilePrefix(line: Buffer): boolean {
+	let value: unknown;
+	try {
+		value = JSON.parse(line.toString("utf8"));
+	} catch {
+		return false;
+	}
+	return isRecord(value) && (value.type === "title" || value.type === "session");
+}
+
 /** Pairs a source file's lines with the entries they were written from, in file order. */
 class LinePairing {
 	#bytes = 0;
 	#next = 0;
+	#paired = false;
 	#carry = Buffer.alloc(0);
 	readonly #positions = new WeakMap<SessionEntry, LineRef>();
 
@@ -201,9 +264,12 @@ class LinePairing {
 		const end = this.file.size();
 		while (this.#bytes < end) {
 			const length = Math.min(READ_CHUNK_BYTES, end - this.#bytes);
-			const chunk = this.file.read(this.#bytes, length);
-			const base = this.#bytes - this.#carry.length;
-			const bytes = this.#carry.length > 0 ? Buffer.concat([this.#carry, chunk]) : chunk;
+			// The chunk is read in after the line the last one left open, so no chunk is copied twice.
+			const carry = this.#carry.length;
+			const bytes = Buffer.allocUnsafe(carry + length);
+			this.#carry.copy(bytes);
+			this.file.readInto(bytes, carry, this.#bytes, length);
+			const base = this.#bytes - carry;
 			this.#bytes += length;
 			let lineStart = 0;
 			for (let newline = bytes.indexOf(0x0a); newline !== -1; newline = bytes.indexOf(0x0a, lineStart)) {
@@ -221,9 +287,17 @@ class LinePairing {
 			if (line.indexOf(`"id":"${entry.id}"`) === -1) continue;
 			this.#positions.set(entry, { file: this.file, offset, length: line.length });
 			this.#next = index + 1;
+			this.#paired = true;
+			// A whole record opens and closes the line. One split over lines cannot pass this and the rule below: a
+			// line closing a value followed by one opening a value only happens between records.
+			const start = line.findIndex(byte => !isJsonSpace(byte));
+			const end = line.findLastIndex(byte => !isJsonSpace(byte));
+			if (line[start] !== 0x7b || line[end] !== 0x7d) this.file.wholeRecords = false;
 			return;
 		}
-		// Title slot, header, blank or foreign lines pair with nothing.
+		// Blank lines, and the title slot and header ahead of the entries, pair with nothing; any other line is a
+		// record the entries do not hold as it stands, or a piece of one.
+		if (!line.every(isJsonSpace) && (this.#paired || !isFilePrefix(line))) this.file.wholeRecords = false;
 	}
 }
 
@@ -249,10 +323,12 @@ export class ColdHistory {
 	/**
 	 * Leave the payload of every warm entry `isHot` rejects on disk, and re-point cold entries still reading a
 	 * previous file. Entries a read warmed go cold again. Entries without a complete line in the file (still
-	 * buffered, or never written) stay warm. `isHot` only ever sees warm entries, so it may read any field.
+	 * buffered, or never written) stay warm, and so does everything while the file holds a record split over lines
+	 * (see {@link SourceFile.wholeRecords}). `isHot` only ever sees warm entries, so it may read any field.
 	 */
 	cool(entries: readonly SessionEntry[], isHot: (entry: SessionEntry) => boolean): void {
 		this.#pairing.advance(entries);
+		if (!this.#pairing.file.wholeRecords) return;
 		for (const entry of entries) {
 			const fields = coldFieldsOf(entry);
 			if (!fields) continue;
@@ -263,12 +339,14 @@ export class ColdHistory {
 			if (!position) continue;
 			this.#pairing.forget(entry);
 			if (current) {
-				Object.assign(current, position);
+				// The new line was written from the entry as it is now.
+				Object.assign(current, position, { warm: warmFingerprint(entry, holder, current.keys) });
 				continue;
 			}
 			const keys = fields.keys.filter(key => Object.hasOwn(holder, key) && Reflect.get(holder, key) !== undefined);
 			if (keys.length === 0) continue;
-			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs });
+			const warm = warmFingerprint(entry, holder, keys);
+			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs, warm });
 			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
 			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
 		}

@@ -209,7 +209,10 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 			);
 			expect(requests).toHaveLength(1);
 			expect(requests[0]).toContain("compacted");
-			expect(requests[0]).not.toContain("first turn");
+			// The compacted turn is gone; of it the user's words stay and the agent's answer to them, marked as its own,
+			// in the block beside the summary.
+			expect(requests[0].split("first answer")).toHaveLength(2);
+			expect(requests[0]).toMatch(/your answer:\\nfirst answer/);
 			expect(requests[0]).toContain("JOB_DELIVERY_MARKER");
 		});
 	}

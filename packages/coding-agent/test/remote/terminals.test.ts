@@ -192,7 +192,8 @@ describe("terminals over the wire", () => {
 		expect(byKey.get('"')).toEqual({ command: 'split-window -v -c "#{pane_current_path}"', repeat: false });
 		expect(byKey.get("M-Up")).toEqual({ command: "resize-pane -U 5", repeat: true });
 		expect(byKey.get("#")).toEqual({ command: "list-buffers", repeat: false });
-		expect(byKey.get("$")?.command).toBe('command-prompt -I "#S" { rename-session "%%" }');
+		// As this tmux has it by default, which says it in words of its own.
+		expect(await home.tmux(["list-keys", "-T", "prefix", "$"])).toContain(byKey.get("$")!.command);
 		expect(byKey.get("%")).toEqual({ command: "split-window -h", repeat: false });
 	}, 30_000);
 

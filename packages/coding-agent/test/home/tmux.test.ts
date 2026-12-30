@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TerminalWindow } from "../../src/home/workspace";
-import { type Called, FIXTURE, Lab, tmuxId, until } from "./lab";
+import { type Called, FIXTURE, Lab, tmuxId, until, windowState } from "./lab";
 
 const TEST_MS = 40_000;
 
@@ -96,6 +96,19 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			// Its session `0` is not one of the default server's.
 			expect(old[0]!.server).toMatch(/^omp-remote\.\d+$/);
 			expect(await lab.sessions()).toEqual([session, "other", "twin"].sort());
+		},
+		TEST_MS,
+	);
+
+	it(
+		"lists the folder of a window as it is, with a newline, control characters, backslashes, $ and |",
+		async () => {
+			await using lab = new Lab();
+			const folder = lab.path("a\nb\x01c\\1 $HOME;d\x1fe|f");
+			fs.mkdirSync(folder);
+			await lab.tmux(["new-session", "-d", "-s", "work", "-c", folder, "--", "cat"]);
+			const [window] = await lab.windows();
+			expect(window?.cwd).toBe(folder);
 		},
 		TEST_MS,
 	);
@@ -198,6 +211,8 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 				"the command in the shell's process",
 			);
 			expect((await lab.windows()).map(window => window.id)).toEqual([id]);
+			// The size of a screen, as its own, though no client shows it yet.
+			expect(await windowState(lab, `=${(await lab.sessions())[0]}:`)).toBe("140x45 unmarked own");
 
 			const shell = await lab.call("start", [cwd]);
 			expect(shell.error).toBeUndefined();

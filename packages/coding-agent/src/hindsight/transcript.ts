@@ -64,12 +64,25 @@ export function extractMessages(entries: readonly SessionEntry[], start = 0): Hi
  */
 export function countUserTurns(entries: readonly SessionEntry[], start = 0): number {
 	let count = 0;
-	for (let i = start; i < entries.length; i++) {
-		const entry = entries[i]!;
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
-	}
+	for (let i = start; i < entries.length; i++) if (isUserTurn(entries[i]!)) count++;
 	return count;
+}
+
+/**
+ * Where in `entries` the messages after the first `turns` user turns begin, as {@link countUserTurns} counts them:
+ * the entry of user turn `turns` + 1, the end when there is none, the start for none retained.
+ */
+export function userTurnStart(entries: readonly SessionEntry[], turns: number): number {
+	if (turns <= 0) return 0;
+	let count = 0;
+	for (let i = 0; i < entries.length; i++) if (isUserTurn(entries[i]!) && ++count > turns) return i;
+	return entries.length;
+}
+
+function isUserTurn(entry: SessionEntry): boolean {
+	return (
+		entry.type === "message" && entry.message.role === "user" && hasSubstantiveContent(extractUserText(entry.message))
+	);
 }
 
 function extractUserText(msg: { content: unknown }): string {

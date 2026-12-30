@@ -1486,6 +1486,26 @@ export class Agent {
 	}
 
 	/**
+	 * Put the messages `replacement` makes in place of `group`, which stands in `queue` as one run of pending
+	 * messages; false, making nothing, when any of it was claimed for delivery or left the queue. `replacement` is
+	 * called only once the swap is sure, so what it makes may have effects. A claim in progress is left alone.
+	 */
+	replaceQueuedGroup(
+		queue: QueuedMessageQueue,
+		group: readonly AgentMessage[],
+		replacement: () => readonly AgentMessage[],
+	): boolean {
+		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+		const start = pending.findIndex(message => message === group[0]);
+		if (start < 0 || group.some((message, index) => pending[start + index] !== message)) return false;
+		const replaced = [...pending.slice(0, start), ...replacement(), ...pending.slice(start + group.length)];
+		if (queue === "steering") this.#steeringQueue = replaced;
+		else this.#followUpQueue = replaced;
+		this.#emitQueueChanged();
+		return true;
+	}
+
+	/**
 	 * Install `followUp` as the pending follow-up queue (same claim handling as
 	 * {@link replaceQueue}) and append `promoted` to the steering queue, then notify
 	 * queue listeners once. A live steering claim is left alone. Listeners never

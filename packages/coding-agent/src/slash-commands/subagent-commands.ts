@@ -81,6 +81,7 @@ export const SUBAGENT_COMMANDS: Readonly<Record<string, SubagentCommandSpec>> = 
 			return !verb || verb === "view" || verb === "stats" || verb === "diagnose" || verb === "queue";
 		},
 	},
+	reground: { allow: anyArgs },
 	rename: { allow: anyArgs },
 	sampling: { allow: anyArgs },
 	session: {

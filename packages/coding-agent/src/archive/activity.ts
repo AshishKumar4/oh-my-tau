@@ -21,6 +21,7 @@ import {
 import { ToolError } from "../tools/tool-errors";
 import { previewLine, shortenPath } from "../utils/render-utils";
 import { formatCount, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { type ConversationKind, readConversation } from "../session/conversation";
 import { listStatedSessionFiles, parseSessionFileName } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
 import { listSubSessionFiles } from "../session/sub-sessions";
@@ -93,6 +94,18 @@ export interface ArchiveMessage {
 	isError: boolean | null;
 }
 
+/** One message of a session's conversation, whole: the user's own words, or an answer to them. */
+export interface ArchiveConversationMessage {
+	entry: string;
+	at: string | null;
+	kind: ConversationKind;
+	text: string;
+	/** The question a user's answer replies to, or the questions an answer asks. */
+	question: string | null;
+	/** Of an answer: whether it answered the user or something else that started its turn (`ConversationRecord.to`). */
+	to: "user" | "notice" | null;
+}
+
 /** An {@link ArchiveScope}, plus the subagent transcripts of its sessions when `subagents`. */
 export interface ActivityScope extends ArchiveScope {
 	subagents: boolean;
@@ -104,6 +117,16 @@ export interface TranscriptReadOptions {
 	window?: TimeWindow;
 	limit: number;
 	signal?: AbortSignal;
+}
+
+/** What {@link archiveConversation} reads of one session: the newest `limit` messages of `kinds`. */
+export interface ConversationReadOptions extends Omit<TranscriptReadOptions, "kinds"> {
+	kinds: readonly ConversationKind[];
+}
+
+/** Whether `kinds` asks for the conversation ({@link archiveConversation}) rather than transcript records. */
+export function isConversationRead(kinds: readonly string[] | undefined): kinds is readonly ConversationKind[] {
+	return kinds?.includes("answer") ?? false;
 }
 
 /** The transcripts a view reads, in scanner order, with where each came from. */
@@ -296,6 +319,61 @@ export async function archiveMessages(
 }
 
 /**
+ * The newest `limit` messages of `kinds` of one session's conversation, whole, oldest first, as
+ * `session://<id>/conversation` reads them: the user's own words and the answers to them, with whom each answered.
+ *
+ * @throws {ToolError} when no session or several match, or the file is not readable.
+ */
+export async function archiveConversation(
+	idOrFile: string,
+	options: ConversationReadOptions,
+): Promise<ArchiveView<ArchiveConversationMessage[]>> {
+	const file = await readableSessionFile(idOrFile);
+	const found = await readConversation(file, {
+		...options.window,
+		kinds: options.kinds,
+		limit: options.limit,
+		signal: options.signal,
+	});
+	const records = found.map((record): ArchiveConversationMessage => ({
+		entry: record.entry,
+		at: isoTime(record.at),
+		kind: record.kind,
+		text: record.text,
+		question: record.question ?? null,
+		to: record.to ?? null,
+	}));
+	const lines =
+		records.length === 0
+			? [`No conversation in ${shortenPath(file)}.`]
+			: [`Conversation of ${shortenPath(file)}, newest ${formatCount("message", records.length)}, oldest first:`];
+	const listed = records.slice(-LISTED_RECORDS);
+	if (listed.length < records.length) lines.push(`… ${records.length - listed.length} older in the returned records`);
+	for (const message of listed) {
+		const when = message.at ? ago(message.at) : "undated";
+		const kind = message.to === "notice" ? "answer to a notice" : message.kind;
+		lines.push(`- ${when} · ${kind}: ${previewLine(message.text, PREVIEW_WIDTH)}`);
+	}
+	return { text: lines.join("\n"), records };
+}
+
+/**
+ * The session file of a session id prefix, or `idOrFile` itself when absolute, once it is known to exist.
+ *
+ * @throws {ToolError} when no session or several match, or the file is not readable.
+ */
+async function readableSessionFile(idOrFile: string): Promise<string> {
+	const file = await resolveSessionFile(idOrFile);
+	try {
+		await fs.promises.stat(file);
+	} catch (error) {
+		if (isEnoent(error)) throw new ToolError(`Not a readable session file: ${shortenPath(file)}`);
+		throw error;
+	}
+	return file;
+}
+
+/**
  * The newest `limit` records of one transcript, oldest first, with the file they came from: a session by id prefix,
  * or any transcript file.
  *
@@ -305,13 +383,7 @@ export async function readTranscript(
 	idOrFile: string,
 	options: TranscriptReadOptions,
 ): Promise<{ file: string; records: TranscriptRecord[] }> {
-	const file = await resolveSessionFile(idOrFile);
-	try {
-		await fs.promises.stat(file);
-	} catch (error) {
-		if (isEnoent(error)) throw new ToolError(`Not a readable session file: ${shortenPath(file)}`);
-		throw error;
-	}
+	const file = await readableSessionFile(idOrFile);
 	const records = await transcriptMessages({
 		path: file,
 		// The native string enum's values are these names.

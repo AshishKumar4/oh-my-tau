@@ -259,6 +259,23 @@ func TestCommandEncoding(t *testing.T) {
 		t.Fatalf("set_event_filter frame: %s", got)
 	}
 
+	// No images keeps the message's pictures; an empty list removes them.
+	transport.data = json.RawMessage(`{"edited":true}`)
+	for _, edit := range []struct {
+		images []ImageContent
+		frame  string
+	}{
+		{nil, `{"id":"req_1","type":"edit_queued_message","submission":"s1","message":""}`},
+		{[]ImageContent{}, `{"id":"req_1","type":"edit_queued_message","submission":"s1","message":"","images":[]}`},
+	} {
+		if _, err := commands.EditQueuedMessage(ctx, EditQueuedMessageCommand{Submission: "s1", Images: edit.images}); err != nil {
+			t.Fatal(err)
+		}
+		if got := transport.frame(t); got != edit.frame {
+			t.Fatalf("edit_queued_message frame: %s", got)
+		}
+	}
+
 	transport.data = nil
 	if err := commands.Abort(ctx); err != nil {
 		t.Fatal(err)

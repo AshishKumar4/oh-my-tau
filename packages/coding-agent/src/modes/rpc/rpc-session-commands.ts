@@ -17,6 +17,7 @@ import {
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import type { AgentSession } from "../../session/agent-session";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { SessionTreeNode } from "../../session/session-entries";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { probeSessionLeases } from "../../session/session-storage";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
@@ -211,6 +212,16 @@ export type RpcQueueModeCommand = Extract<
  * `persist: false` contract (#11555) in one place so no dispatcher arm can
  * silently restore machine-global writes.
  */
+/** The tree as a reader outside the session gets it: numbers of messages only where they are told (CONTRACT 3c). */
+function publishedTree(session: AgentSession, nodes: SessionTreeNode[]): SessionTreeNode[] {
+	if (session.taken.isTold) return nodes;
+	return nodes.map(node => ({
+		...node,
+		entry: session.taken.published(node.entry),
+		children: publishedTree(session, node.children),
+	}));
+}
+
 export function applyRpcQueueModeCommand(session: AgentSession, command: RpcQueueModeCommand): void {
 	switch (command.type) {
 		case "set_steering_mode":
@@ -226,7 +237,7 @@ export function applyRpcQueueModeCommand(session: AgentSession, command: RpcQueu
 }
 
 /**
- * Build the `remove_queued_message` response within `maxBytes`. The message is already removed,
+ * Build the `remove_queued_message` (or `remove_waiting_message`) response within `maxBytes`. The message is already removed,
  * so an oversized response must not become a transport-limit error that loses it: its images are
  * omitted instead (`imagesDropped`).
  */
@@ -234,14 +245,12 @@ export function fitRemoveQueuedMessageResponse(
 	id: string | undefined,
 	removed: RestoredQueuedMessage | undefined,
 	maxBytes: number,
+	command: "remove_queued_message" | "remove_waiting_message" = "remove_queued_message",
 ): RpcResponse {
-	const response = (data: RpcRemoveQueuedMessageResult): RpcResponse => ({
-		id,
-		type: "response",
-		command: "remove_queued_message",
-		success: true,
-		data,
-	});
+	const response = (data: RpcRemoveQueuedMessageResult): RpcResponse =>
+		command === "remove_waiting_message"
+			? { id, type: "response", command, success: true, data }
+			: { id, type: "response", command, success: true, data };
 	if (!removed?.images) return response({ removed: removed !== undefined });
 	const full = response({ removed: true, images: removed.images });
 	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
@@ -332,6 +341,7 @@ export class RpcSessionCommands {
 			sessionFile: session.sessionFile,
 			sessionId: session.sessionManager.getSessionId(),
 			sessionName: session.sessionName,
+			cwd: session.sessionManager.getCwd(),
 			autoCompactionEnabled: session.autoCompactionEnabled,
 			queuedMessageCount: session.queuedMessageCount,
 			hasPendingAsyncWork: session.wakeSources !== undefined,
@@ -452,7 +462,7 @@ export class RpcSessionCommands {
 						id,
 						"get_entries",
 						selectRpcEntries(
-							session.sessionManager.getEntries(),
+							session.sessionManager.getEntries().map(entry => session.taken.published(entry)),
 							session.sessionManager.getLeafId(),
 							command.since,
 						),
@@ -465,9 +475,10 @@ export class RpcSessionCommands {
 			case "get_history_page": {
 				try {
 					const page = pageRpcHistory(session.sessionManager, { before: command.before, limit: command.limit });
+					const entries = page.entries.map(entry => session.taken.published(entry));
 					return rpcSuccess(id, command.type, {
 						...page,
-						entries: command.compact ? page.entries.map(entry => compactEntry(entry)) : page.entries,
+						entries: command.compact ? entries.map(entry => compactEntry(entry)) : entries,
 					});
 				} catch (pageError) {
 					return pageErrorResponse(id, command.type, pageError);
@@ -477,12 +488,12 @@ export class RpcSessionCommands {
 			case "get_entry": {
 				const entry = session.sessionManager.getEntry(command.entryId);
 				if (!entry) return rpcError(id, command.type, `Entry ${command.entryId} not found`, "entry_not_found");
-				return rpcSuccess(id, command.type, { entry });
+				return rpcSuccess(id, command.type, { entry: session.taken.published(entry) });
 			}
 
 			case "get_tree": {
 				return rpcSuccess(id, "get_tree", {
-					tree: session.sessionManager.getTree(),
+					tree: publishedTree(session, session.sessionManager.getTree()),
 					leafId: session.sessionManager.getLeafId(),
 				});
 			}
@@ -757,13 +768,15 @@ export class RpcSessionCommands {
 			}
 
 			case "get_messages": {
-				return rpcSuccess(id, "get_messages", { messages: session.messages });
+				return rpcSuccess(id, "get_messages", {
+					messages: session.messages.map(message => session.taken.publishedMessage(message)),
+				});
 			}
 
 			case "get_messages_page": {
 				if (session.isStreaming || session.isCompacting)
 					return rpcError(id, "get_messages_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
-				const messages = session.messages;
+				const messages = session.messages.map(message => session.taken.publishedMessage(message));
 				try {
 					return rpcSuccess(
 						id,

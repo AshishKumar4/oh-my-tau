@@ -11,6 +11,7 @@ import {
 	FileLock,
 	type IpcConnection,
 	IpcServer,
+	ScopeEntry,
 	TouchBroker,
 } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
@@ -550,7 +551,7 @@ function graceMsFromEnv(name: string, fallback: number): number {
  */
 async function leaveStartingSessionCgroup(): Promise<void> {
 	try {
-		if (!(await enterUserScope(`omp-daemon-${process.pid}.scope`, "omp daemon"))) {
+		if ((await enterUserScope(`omp-daemon-${process.pid}.scope`, "omp daemon")) === ScopeEntry.Unavailable) {
 			logger.debug("No systemd user manager answered: the daemon stays in the cgroup it started in");
 		}
 	} catch (error) {

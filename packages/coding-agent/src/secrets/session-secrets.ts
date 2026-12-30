@@ -148,16 +148,35 @@ export class SessionSecrets {
 
 	/** Resolve an explicit mention against this session first, decrypting just that row on a miss. */
 	async activate(id: string): Promise<Extract<RichTextAtom, { type: "secret" }> | undefined> {
+		return (await this.stage(id))?.();
+	}
+
+	/**
+	 * {@link activate} in two steps, for input that may yet be dropped: reads the value of `id` and readies the
+	 * registry for it, activating nothing; the returned function activates it at once, without awaiting. Undefined
+	 * for an id this session cannot use.
+	 */
+	async stage(id: string): Promise<(() => Extract<RichTextAtom, { type: "secret" }> | undefined) | undefined> {
 		if (!this.enabled || !SECRET_ID_RE.test(id)) return undefined;
-		const registered = this.atom(id);
-		if (registered) return registered;
+		if (this.atom(id)) return () => this.atom(id);
 		return this.#serialize(async () => {
-			const existing = this.atom(id);
-			if (existing) return existing;
 			const value = (await this.store).get(id);
 			if (value === undefined) return undefined;
-			await this.#register(id, value, false);
-			return this.atom(id);
+			const entry = { id, value, ephemeral: false };
+			const base = this.#obfuscator;
+			// What #register awaits, done now: a registry that obfuscates, or the placeholder key of one.
+			const built = base?.obfuscates()
+				? undefined
+				: await this.#build([...(base?.getNamedSecrets().filter(secret => secret.id !== id) ?? []), entry]);
+			if (base?.obfuscates() && base.getNamedSecrets().length === 0) await getSecretPlaceholderKey(this.keyDir);
+			return () => {
+				if (this.#closed) return undefined;
+				if (this.#obfuscator === base && built) this.#obfuscator = built;
+				const obfuscator = this.#obfuscator;
+				if (!obfuscator?.obfuscates()) return undefined;
+				if (!this.atom(id)) obfuscator.registerNamedSecret(id, value, entry);
+				return this.atom(id);
+			};
 		});
 	}
 

@@ -22,7 +22,7 @@ import {
 } from "./tmux-input";
 import { type Binding, commandGroups, detachedMaking, keyFactsOf, keyTableOf, laysOut } from "./tmux-keys";
 import { panePlaces } from "./tmux-layout";
-import { fieldsOf, formatOf, PICTURE, pictureCommands, screenOf } from "./tmux-picture";
+import { allFieldsOf, fieldsOf, formatOf, namedOf, PICTURE, pictureCommands, screenOf } from "./tmux-picture";
 import { SIZED_BY, SIZER, WindowSize } from "./tmux-size";
 import {
 	ChangedError,
@@ -30,10 +30,10 @@ import {
 	EndedError,
 	commandLine,
 	commandText,
-	FIELD,
 	idOf,
 	MISSING,
 	quote,
+	recordsOf,
 	type Target,
 	tmux,
 	isFrom,
@@ -73,11 +73,25 @@ const PANE_RECORD = "\x1e";
 const SUBSCRIBED = `#{P:#{pane_id} #{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_active} #{pane_title}${PANE_RECORD}}`;
 const MARK_SUBSCRIPTION = "omoi-mark";
 const KEYS_SUBSCRIPTION = "omoi-keys";
-const KEYS = `#{prefix}${FIELD}#{prefix2}${FIELD}#{repeat-time}`;
+/** The prefixes of the session and how long a key bound with -r repeats. */
+const KEYS = ["prefix", "prefix2", "repeat-time"] as const;
+/** How long a string of a program tmux before 3.6 reads, which has no `input-buffer-size`. */
+const INPUT_LIMIT_BEFORE_OPTION = 1_048_576;
+
+/**
+ * What tmux passes on of a program's strings for the terminal outside, as the options of the pane say: a copy with
+ * `set-clipboard on`; a passthrough unless `allow-passthrough` is off, `off` or `0` while it was a flag (3.3); a tmux
+ * before 3.3 has no such option, and passes every passthrough on.
+ */
+function passingOf(clipboard: string | undefined, passthrough: string | undefined): PaneState["passing"] {
+	return { clipboard: clipboard === "on", passthrough: passthrough !== "off" && passthrough !== "0" };
+}
 
 /** What the window tells with each picture, in this order. */
 const WINDOW = ["pid", "window_id", "window_layout", "window_visible_layout", "window_zoomed_flag"] as const;
-/** What each of its panes tells, a line each, in tmux's order. */
+/** What each pane of its session tells as the window opens: the session's other panes pause. */
+const SESSION_PANES = ["pane_id", "window_id"] as const;
+/** What each of its panes tells, a record each, in tmux's order. */
 const PANES = [
 	"pane_id",
 	"pane_pid",
@@ -643,32 +657,27 @@ export class TmuxWindow {
 			tmux(
 				target.server,
 				commandLine(
-					[
-						"display-message",
-						"-p",
-						"-t",
-						inWindow,
-						`${formatOf(WINDOW)}${FIELD}${KEYS}${FIELD}#{input-buffer-size}`,
-					],
+					["display-message", "-p", "-t", inWindow, formatOf([...WINDOW, ...KEYS, "input-buffer-size"])],
 					["list-panes", "-t", inWindow, "-F", formatOf(PANES)],
-					["list-panes", "-s", "-t", this.#session, "-F", "#{pane_id} #{window_id}"],
+					["list-panes", "-s", "-t", this.#session, "-F", formatOf(SESSION_PANES)],
 				),
 			),
 			left,
 		]);
 		if (listed === true) return;
-		const [facts = "", ...rest] = listed.trimEnd().split("\n");
-		const known = fieldsOf(WINDOW, facts);
+		// The window's record, then one of each of its panes, then one of each pane of its session.
+		const [facts = [], ...rest] = recordsOf(listed);
+		const known = namedOf(WINDOW, facts);
 		if (known.pid !== target.pid || known.window_id !== target.window) throw new ChangedError();
-		const [, , , , , prefix = "", prefix2 = "", repeatTime = "", limit = ""] = facts.split(FIELD);
+		const [prefix = "", prefix2 = "", repeatTime = "", limit = ""] = facts.slice(WINDOW.length);
 		this.#keys.set(this.#keyFacts(prefix, prefix2, repeatTime));
-		this.#limit = Number(limit);
-		const ownPanes = rest.filter(line => line.includes(FIELD)).map(line => fieldsOf(PANES, line));
+		this.#limit = Number(limit || INPUT_LIMIT_BEFORE_OPTION);
+		const ownPanes = rest.filter(record => record.length === PANES.length).map(record => namedOf(PANES, record));
 		if (ownPanes.some(pane => pane.pane_synchronized === "1"))
 			throw new Error(
 				"This window sends what is typed to all its panes (synchronize-panes), which Home would not show: open it in tmux",
 			);
-		this.#layoutFrom(fieldsOf(WINDOW, facts), ownPanes);
+		this.#layoutFrom(known, ownPanes);
 		const control = new TmuxControl(
 			[
 				binary,
@@ -698,14 +707,14 @@ export class TmuxWindow {
 		const step = (work: Promise<void>) => Promise.race([work.then(() => false), left, ended]);
 		try {
 			// The session's other panes pause: tmux would keep their output for Home; paused, they run on unhindered.
-			const sessionPanes = rest.filter(line => !line.includes(FIELD)).map(line => line.split(" "));
+			const sessionPanes = rest.filter(record => record.length === SESSION_PANES.length);
 			const wanted = this.#wanted();
 			for (const [pane = ""] of sessionPanes) if (pane && !wanted.has(pane)) this.#paused.add(pane);
 			// Each a line of its own, so that none goes with another that tmux refuses, as of a pane gone since.
 			const setup = [
 				`refresh-client -B ${quote(`${SUBSCRIPTION}:${target.window}:${SUBSCRIBED}`)}`,
 				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${target.window}:#{${SIZER}} #{${SIZED_BY}}`)}`,
-				`refresh-client -B ${quote(`${KEYS_SUBSCRIPTION}:${target.window}:${KEYS}`)}`,
+				`refresh-client -B ${quote(`${KEYS_SUBSCRIPTION}:${target.window}:${formatOf(KEYS)}`)}`,
 				...[...this.#paused].map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
 			];
 			void control.send(setup.join("\n"), lines(setup.length)).catch(() => undefined);
@@ -755,11 +764,7 @@ export class TmuxWindow {
 		});
 		for (const pane of panes) {
 			const state = this.#shown.peek().get(pane.pane_id);
-			if (state)
-				state.passing = {
-					clipboard: pane["set-clipboard"] === "on",
-					passthrough: pane["allow-passthrough"] !== "off",
-				};
+			if (state) state.passing = passingOf(pane["set-clipboard"], pane["allow-passthrough"]);
 		}
 	}
 
@@ -815,10 +820,10 @@ export class TmuxWindow {
 		if (!control) return;
 		const listing = this.#listing();
 		const [facts, listed] = await control.send(listing.join(" ; "), commands(listing.length)).catch(() => []);
-		const window = fieldsOf(WINDOW, facts?.lines[0] ?? "");
+		const window = fieldsOf(WINDOW, facts?.lines.join("\n") ?? "");
 		if (!facts?.ok || !listed?.ok || window.pid !== this.target.pid || window.window_id !== this.target.window)
 			return;
-		const panes = listed.lines.map(line => fieldsOf(PANES, line));
+		const panes = allFieldsOf(PANES, listed.lines.join("\n"));
 		this.#layoutFrom(window, panes);
 		// A pane another process took over, as a respawn of the same size does: a picture of it, of the new one.
 		for (const pane of panes) if (this.#isAnew(pane.pane_id, Number(pane.pane_pid))) this.#again.add(pane.pane_id);
@@ -843,10 +848,10 @@ export class TmuxWindow {
 		this.#picturing = false;
 		this.#inPicture = new Set();
 		const [facts, listed] = replies;
-		const window = fieldsOf(WINDOW, facts?.lines[0] ?? "");
+		const window = fieldsOf(WINDOW, facts?.lines.join("\n") ?? "");
 		if (!facts?.ok || window.pid !== this.target.pid || window.window_id !== this.target.window)
 			return this.#leave.resolve();
-		const panes = (listed?.ok ? listed.lines : []).map(line => fieldsOf(PANES, line));
+		const panes = listed?.ok ? allFieldsOf(PANES, listed.lines.join("\n")) : [];
 		this.#layoutFrom(window, panes);
 		// Every pane dead, kept by remain-on-exit: nothing more runs there, and nothing typed goes anywhere. One that never
 		// showed says so: looking at it again opens it no more.
@@ -868,17 +873,13 @@ export class TmuxWindow {
 		const shown = new Map(this.#shown.peek());
 		for (const [at, id] of ids.entries()) {
 			const [picture, main, saved, joined] = replies.slice(2 + at * 4, 6 + at * 4);
-			const facts = fieldsOf(PICTURE, picture?.lines[0] ?? "");
+			const facts = fieldsOf(PICTURE, picture?.lines.join("\n") ?? "");
 			const pid = Number(facts.pane_pid);
 			const before = shown.get(id);
 			const next = screenOf(facts, main!.lines, saved!.lines, joined!.lines);
 			const state = before && before.pid === pid ? before : this.#paneState(id, pid);
 			const pane = panes.find(each => each.pane_id === id);
-			if (pane)
-				state.passing = {
-					clipboard: pane["set-clipboard"] === "on",
-					passthrough: pane["allow-passthrough"] !== "off",
-				};
+			if (pane) state.passing = passingOf(pane["set-clipboard"], pane["allow-passthrough"]);
 			next.onString((kind, body) => this.#passOn(id, kind, body), this.#limit);
 			// The screen it takes the place of read the pane up to the picture: what no picture shows comes from there,
 			// but for what tmux dropped while the pane was paused.
@@ -1018,7 +1019,7 @@ export class TmuxWindow {
 			const space = value.indexOf(" ");
 			for (const viewer of this.#viewers) viewer.size?.marked(value.slice(0, space), value.slice(space + 1));
 		} else if (kind === "%subscription-changed" && first === KEYS_SUBSCRIPTION) {
-			const [prefix = "", prefix2 = "", repeatTime = ""] = line.slice(line.indexOf(" : ") + 3).split(FIELD);
+			const [prefix = "", prefix2 = "", repeatTime = ""] = recordsOf(line.slice(line.indexOf(" : ") + 3))[0] ?? [];
 			this.#keys.set(this.#keyFacts(prefix, prefix2, repeatTime));
 		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION && third === window) {
 			for (const record of line.slice(line.indexOf(" : ") + 3).split(PANE_RECORD))
@@ -1056,7 +1057,7 @@ export class TmuxWindow {
 		const state = this.#shown.peek().get(id);
 		if (!state || state.pid !== ref.pid) return;
 		state.title.set(title.join(" "));
-		state.passing = { clipboard: clipboard === "on", passthrough: passthrough === "on" || passthrough === "all" };
+		state.passing = passingOf(clipboard, passthrough);
 		if (state.terminal) state.terminal.scrollOnClear = scrollOnClear !== "0";
 	}
 }

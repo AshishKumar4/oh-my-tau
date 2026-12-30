@@ -20,6 +20,7 @@ import {
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
+import { PROMPT_BUDGET_BYTES } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import type {
 	AssistantMessage,
@@ -30,6 +31,7 @@ import type {
 	ProviderSessionState,
 	Tool,
 	ToolResultMessage,
+	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -410,6 +412,17 @@ function replyText(message: AssistantMessage): string {
 	return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 }
 
+/** The user's words restated for agy after its own compaction, as the session sends them. */
+function restatement(words: string): UserMessage & { content: string } {
+	return {
+		role: "user",
+		content: `<user-words>${words}</user-words>`,
+		attribution: "agent",
+		restated: true,
+		timestamp: Date.now(),
+	};
+}
+
 function textOf(blocks: ContentBlock[]): string {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
@@ -646,6 +659,34 @@ describe("AgyHost stateful steps", () => {
 		});
 		await third.done;
 		expect(third.writer.output.usage).toMatchObject({ input: 0, cacheRead: 0, output: 0 });
+	});
+
+	it("tells the step in which agy compacted the conversation on its own, once", async () => {
+		const state = await fixture();
+		const messages = [user("first question")];
+		const first = step(state.host, messages);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const log = conversationCallLogPath(state.dir, fake.created[0]!);
+		await mkdir(path.dirname(log), { recursive: true });
+		const record = (source: string, type: string) =>
+			`${JSON.stringify({ step_index: 1, source, type, created_at: new Date().toISOString(), input_tokens: 780_000, cache_read_tokens: 0, output_tokens: 8_000, content: "# Resuming from a compaction" })}\n`;
+		await appendFile(log, record("SYSTEM", "CHECKPOINT"));
+		fake.text("First answer.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		expect(first.writer.output.providerPayload).toMatchObject({ type: "antigravityCli", compacted: true });
+		// Its summary is a call like any other.
+		expect(first.writer.output.usage).toMatchObject({ input: 780_000, output: 8_000 });
+
+		const second = step(state.host, [...messages, first.writer.output, user("second question")]);
+		const next = await fake.prompts.next();
+		await appendFile(log, record("MODEL", "PLANNER_RESPONSE"));
+		fake.text("Second answer.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		expect(second.writer.output.providerPayload).toMatchObject({ type: "antigravityCli" });
+		expect(second.writer.output.providerPayload).not.toHaveProperty("compacted");
 	});
 
 	it("keeps a parked turn when only the effort changes, and applies the effort from the next turn", async () => {
@@ -1988,6 +2029,28 @@ describe("several agy accounts", () => {
 		expect(state.instances).toHaveLength(2);
 	});
 
+	it("keeps agy's call log when the conversation moves to another account: a compaction before the move is told", async () => {
+		const state = await pool(["/accounts/alice", "/accounts/bob"]);
+		const run = step(state.host, [user("check the runs")], {}, undefined, state.options);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		const log = conversationCallLogPath(state.dir, alice.created[0]!);
+		await mkdir(path.dirname(log), { recursive: true });
+		const checkpoint = { source: "SYSTEM", type: "CHECKPOINT", input_tokens: 780_000, output_tokens: 8_000 };
+		await appendFile(log, `${JSON.stringify({ ...checkpoint, created_at: new Date().toISOString() })}\n`);
+		alice.text("Checking the runs.");
+		alice.usage();
+		alice.text(QUOTA);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const bob = await state.started.next();
+		const resumed = await bob.prompts.next();
+		bob.text("All runs passed.");
+		resumed.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(run.writer.output.providerPayload).toMatchObject({ type: "antigravityCli", compacted: true });
+		expect(run.writer.output.usage).toMatchObject({ input: 780_000, output: 8_000 });
+	});
+
 	it("passes over an account that is signed out, and reports the quota when none is left", async () => {
 		const state = await pool(["/accounts/alice", "/accounts/bob", "/accounts/carol"], ["/accounts/bob"]);
 		const run = step(state.host, [user("check the runs")], {}, undefined, state.options);
@@ -2252,6 +2315,111 @@ describe("agy as its own agent", () => {
 		other.text("Zebra.");
 		handoff.response.resolve({ stopReason: "end_turn" });
 		await fresh.done;
+	});
+
+	it("resumes after an exit cut short a step whose restated words waited, and sends them with the next input", async () => {
+		const first = await fixture();
+		const run = step(first.host, [user("remember zebra")]);
+		const fake = await first.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Noted.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const reply = run.writer.output;
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated = restatement("w".repeat(60_000));
+
+		// The exit came after agy got the paste, which left no room for the restated words, before its reply was recorded.
+		const cut = await restartWith([["remember zebra"], [paste]]);
+		const resumed = step(cut.host, [user("remember zebra"), reply, restated, user(paste), user("what was it?")]);
+		const agy = await cut.started.next();
+		const next = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(textOf(next.request.prompt)).toBe(`${restated.content}\nwhat was it?`);
+		agy.text("Zebra.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+	});
+
+	it("keeps restated words a cancelled step held back owed, in this process and after a restart", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("remember zebra")]);
+		const fake = await state.started.next();
+		const opened = await fake.prompts.next();
+		fake.text("Noted.");
+		opened.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const reply = first.writer.output;
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated = restatement("w".repeat(60_000));
+		const history = [user("remember zebra"), reply, restated, user(paste)];
+		const controller = new AbortController();
+		const cut = step(state.host, history, {}, controller.signal);
+		const prompt = await fake.prompts.next();
+		expect(textOf(prompt.request.prompt)).toBe(paste);
+		fake.text("Reading the paste");
+		controller.abort();
+		await expect(cut.done).rejects.toThrow("Request was aborted");
+		await fake.cancellations.next();
+		const aborted: AssistantMessage = { ...cut.writer.output, stopReason: "aborted" };
+
+		const next = step(state.host, [...history, aborted, user("what was it?")]);
+		const nextPrompt = await fake.prompts.next();
+		expect(textOf(nextPrompt.request.prompt)).toBe(`${restated.content}\nwhat was it?`);
+		fake.text("Zebra.");
+		nextPrompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+
+		// A restart before that next input reads the same from the aborted reply, which agy answered after the paste.
+		const restarted = await restartWith([["remember zebra"], [paste]]);
+		const resumed = step(restarted.host, [...history, aborted, user("what was it?")]);
+		const agy = await restarted.started.next();
+		const resumedPrompt = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(textOf(resumedPrompt.request.prompt)).toBe(`${restated.content}\nwhat was it?`);
+		agy.text("Zebra.");
+		resumedPrompt.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+	});
+
+	it("resumes after an exit cut a reply short that answered a paste agy got, beside restated words it lacks", async () => {
+		const first = await fixture();
+		const run = step(first.host, [user("remember zebra")]);
+		const fake = await first.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Noted.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const reply = run.writer.output;
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated = restatement("w".repeat(60_000));
+		// An older build left the cut-short reply unmarked.
+		const unmarked: AssistantMessage = {
+			...reply,
+			content: [{ type: "text", text: "Reading the paste" }],
+			stopReason: "aborted",
+			providerPayload: undefined,
+		};
+
+		const cut = await restartWith([["remember zebra"], [paste]]);
+		const resumed = step(cut.host, [
+			user("remember zebra"),
+			reply,
+			restated,
+			user(paste),
+			unmarked,
+			user("what was it?"),
+		]);
+		const agy = await cut.started.next();
+		const next = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(textOf(next.request.prompt)).toBe(`${restated.content}\nwhat was it?`);
+		agy.text("Zebra.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
 	});
 
 	it("resumes agy's saved conversation after an OMP exit cut a step short, sending only what agy lacks", async () => {
@@ -2539,6 +2707,73 @@ describe("steering a running agy turn", () => {
 		expect(fake.created).toHaveLength(1);
 		expect(fake.promptHistory).toHaveLength(5);
 		expect(next.writer.output.content).toEqual([{ type: "text", text: "Looking. All healthy; GPUs idle." }]);
+	});
+
+	it("holds restated words back when agy ended the steered turn with nothing else to take, and sends them with the next input", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		// The same words were restated once before, and agy has them: only the one held back goes again.
+		const earlier = restatement("RULE: never push to main");
+		const run = step(state.host, [earlier, user("watch the runs")], {}, undefined, { liveSteering: steering });
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		fake.text("Checking the runs. ");
+		steering.queue("stop and tell me the status");
+		await Bun.sleep(5);
+		fake.usage();
+		const steer = await fake.prompts.next();
+		await run.done;
+		// agy answers the steer and ends its turn before the next request takes it over.
+		fake.text("Both runs are healthy.");
+		fake.usage();
+		steer.response.resolve({ stopReason: "end_turn" });
+		await Bun.sleep(5);
+		const restated = restatement("RULE: never push to main");
+		const history = [
+			earlier,
+			user("watch the runs"),
+			run.writer.output,
+			user("stop and tell me the status"),
+			restated,
+		];
+		const next = step(state.host, history);
+		await next.done;
+		// No turn of agy's for them: the request ends with the turn agy ended.
+		expect(fake.promptHistory).toHaveLength(2);
+		expect(replyText(next.writer.output)).toContain("Both runs are healthy.");
+
+		const later = step(state.host, [...history, next.writer.output, user("what now?")]);
+		const prompt = await fake.prompts.next();
+		expect(textOf(prompt.request.prompt)).toBe(`${restated.content}\nwhat now?`);
+		fake.text("Merge the branch.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await later.done;
+	});
+
+	it("keeps the new input whole within agy's prompt budget: restated words wait whole for an input they fit beside", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("first")]);
+		const fake = await state.started.next();
+		const opened = await fake.prompts.next();
+		fake.text("Noted.");
+		opened.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated = restatement("w".repeat(60_000));
+		const history = [user("first"), first.writer.output, restated, user(paste)];
+		const next = step(state.host, history);
+		const prompt = await fake.prompts.next();
+		expect(textOf(prompt.request.prompt)).toBe(paste);
+		fake.text("Done.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+
+		const later = step(state.host, [...history, next.writer.output, user("short")]);
+		const laterPrompt = await fake.prompts.next();
+		expect(textOf(laterPrompt.request.prompt)).toBe(`${restated.content}\nshort`);
+		fake.text("Done.");
+		laterPrompt.response.resolve({ stopReason: "end_turn" });
+		await later.done;
 	});
 
 	it("lets agy act on the steer before the next request takes its turn over", async () => {

@@ -62,10 +62,21 @@ export type RpcCommand =
 			streamingBehavior?: "steer" | "followUp";
 			/** Refused in any other session: the client's view of it can be older than the last session change. */
 			sessionId?: string;
+			/** The client's id of this message, sent with every try: the session takes it once. */
+			submission?: string;
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
+	| {
+			id?: string;
+			type: "edit_queued_message";
+			submission: string;
+			message: string;
+			/** Its pictures from now on: absent keeps those it has, `[]` removes them. */
+			images?: ImageContent[];
+	  }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
+	| { id?: string; type: "remove_waiting_message"; submission: string }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
@@ -101,7 +112,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_entries"; since?: string }
 	| { id?: string; type: "get_history_page"; before?: string; limit?: number; compact?: boolean }
 	| { id?: string; type: "get_entry"; entryId: string }
-	| { id?: string; type: "follow"; after?: string; limit?: number }
+	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -247,6 +258,8 @@ export interface RpcFollowAgent {
 export interface RpcFollowStatus {
 	sessionId?: string;
 	title?: string;
+	/** Where it works now: a `/move` changes it. */
+	cwd?: string;
 	model?: { provider: string; id: string; name: string };
 	thinkingLevel?: ConfiguredThinkingLevel;
 	thinkingLevels?: ConfiguredThinkingLevel[];
@@ -256,17 +269,52 @@ export interface RpcFollowStatus {
 	contextWindow?: number;
 	/** Rounded, so that it changes seldom. */
 	contextPercent?: number;
+	/** Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. */
+	cacheHitPercent?: number;
 	steering?: string[];
 	followUp?: string[];
 	todos?: TodoPhase[];
 	goal?: { objective: string; status: GoalModeState["goal"]["status"] };
-	/** Every running agent and the last ones that ended. */
+	/**
+	 * Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame
+	 * holds only those that changed or came, by `id`; a snapshot holds them whole.
+	 */
 	agents?: RpcFollowAgent[];
+	/** For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list. */
+	agentsGone?: string[];
 	usageLimit?: RpcSessionState["usageLimit"];
 	/** US dollars, to the cent. */
 	cost?: number;
 	/** The provider failed and is asked again at `at`, epoch ms. */
 	retry?: { attempt: number; of: number; at: number; error: string };
+	/** What the session took and that is not in the conversation yet, in order; always there once it knows submissions. */
+	taken?: RpcTakenMessage[];
+	/** Every message waiting for the agent, once, in the order it takes them, with its number where it has one. */
+	waiting?: RpcWaitingMessage[];
+	/** `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. */
+	asking?: boolean;
+}
+
+/** The answer to a message: `agentInvoked: false` for a command done at once; `cancelled` for a numbered one not taken. */
+export interface RpcPromptAck {
+	agentInvoked?: boolean;
+	/** A numbered message that an interrupt or a session change sent after it reached first: never taken. */
+	cancelled?: boolean;
+}
+
+/** A message a session took, by the client's id of it, and a label: its first line, cut short; empty for images alone. */
+export interface RpcTakenMessage {
+	submission: string;
+	text: string;
+}
+
+/** A message waiting for the agent, as `status.waiting` lists it. */
+export interface RpcWaitingMessage {
+	/** A label, as `taken` has: its first line, of 200 characters at most. */
+	text: string;
+	kind: "steering" | "followUp";
+	/** The client's number of it; absent for one typed in the terminal or sent without one. */
+	submission?: string;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -282,6 +330,11 @@ export interface RpcFollowSnapshot {
 	status: RpcFollowStatus;
 	/** The reply being written: the `live` frames that told of it so far, or of its end when it is long. */
 	reply?: Extract<RpcFollowFrame, { type: "live" }>[];
+	/**
+	 * `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed
+	 * or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
+	 */
+	agentChanges?: boolean;
 }
 
 /** Unasked frames of a followed session. */
@@ -330,6 +383,8 @@ export interface RpcSessionState {
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;
+	/** Where the session works now; older sessions leave it out. */
+	cwd?: string;
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
@@ -532,6 +587,16 @@ export interface RpcReadyFrame {
 	maxReassembledFrameBytes: number;
 	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
 	supportsBashExcludeFromContext?: boolean;
+	/**
+	 * `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where
+	 * the command is refused (`omp --mode rpc`) or unknown (an older session). Require exactly `true`.
+	 */
+	supportsEditQueuedMessage?: boolean;
+	/**
+	 * `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where
+	 * the command is refused (`omp --mode rpc`) or unknown. Require exactly `true`.
+	 */
+	supportsRemoveWaitingMessage?: boolean;
 }
 
 export interface RpcChunkFrame {
@@ -589,13 +654,21 @@ export type RpcResponse =
 	  }
 
 	// Prompting (async - events follow)
-	| { id?: string; type: "response"; command: "prompt"; success: true; data?: { agentInvoked: boolean } }
-	| { id?: string; type: "response"; command: "steer"; success: true }
-	| { id?: string; type: "response"; command: "follow_up"; success: true }
+	| { id?: string; type: "response"; command: "prompt"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "steer"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "follow_up"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "edit_queued_message"; success: true; data: { edited: boolean } }
 	| {
 			id?: string;
 			type: "response";
 			command: "remove_queued_message";
+			success: true;
+			data: RpcRemoveQueuedMessageResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "remove_waiting_message";
 			success: true;
 			data: RpcRemoveQueuedMessageResult;
 	  }

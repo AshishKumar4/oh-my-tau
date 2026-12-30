@@ -94,6 +94,16 @@ describe("InteractiveMode loop auto-submit", () => {
 		expect(showStatus).toHaveBeenCalledWith("Exit vibe mode before using reset loops. Loop mode disabled.");
 	}
 
+	it("sends each repetition with the mark the loop prompt's submission carried", async () => {
+		mode.loopModeEnabled = true;
+		mode.setLoopPrompt("REWRITTEN BY A HOOK", "");
+		const resolved = armLoop();
+
+		await tick();
+
+		expect(resolved).toMatchObject([{ text: "REWRITTEN BY A HOOK", typed: "" }]);
+	});
+
 	// A paused run (`agent_pause` while background work holds it open) is not the
 	// end of an iteration: neither the condition nor the budget runs until it ends.
 	it.each(["isCompacting", "hasPostPromptWork", "isRunActive"] as const)(

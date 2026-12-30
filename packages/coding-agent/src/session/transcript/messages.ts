@@ -19,6 +19,9 @@ declare module "@oh-my-pi/pi-agent-core" {
 
 export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
 
+/** What `/reground` brings: the conversation as it was, quoted at the user's level, with its short instruction. */
+export const REGROUND_MESSAGE_TYPE = "reground";
+
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";
@@ -107,6 +110,8 @@ export interface SkillPromptDetails {
 	bodyRichText?: readonly RichTextPart[];
 	/** The skill actually entered the steering queue; delivery mode alone does not set this. */
 	steering?: true;
+	/** `""` when an input hook wrote this invocation: nothing of it is the user's words (`UserMessage.authored`). */
+	authored?: "";
 	lineCount: number;
 	/** Internal: compact label shown for a queued custom message. Optional —
 	 *  non-streaming skill prompts never set it. Stripped from persisted
@@ -332,16 +337,19 @@ export function isUserInvokedSkillPrompt(message: CustomMessage): boolean {
 	return message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
 }
 
+/** Custom message types that start a turn when the user sent them ({@link isUserTurnInitiator}). */
+export const USER_TURN_CUSTOM_TYPES: ReadonlySet<string> = new Set([
+	SKILL_PROMPT_MESSAGE_TYPE,
+	COLLAB_PROMPT_MESSAGE_TYPE,
+]);
+
 /**
  * True for a custom message that initiates a user-attributed turn: a directly
  * invoked `/skill:` prompt or a writable-collab peer's prompt. Agent redirects,
  * reminders, and auto-continues are not turn starts.
  */
 export function isUserTurnInitiator(message: CustomMessage): boolean {
-	return (
-		isUserInvokedSkillPrompt(message) ||
-		(message.customType === COLLAB_PROMPT_MESSAGE_TYPE && message.attribution === "user")
-	);
+	return USER_TURN_CUSTOM_TYPES.has(message.customType) && message.attribution === "user";
 }
 
 /** Advisor note severities, weakest first; ranks severity thresholds such as `advisor.continueSeverity`. */

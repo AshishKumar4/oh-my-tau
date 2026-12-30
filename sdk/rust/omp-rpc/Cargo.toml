@@ -16,5 +16,5 @@ serde_json = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Standalone crate: not a member of the repository's root workspace.
-[workspace]
+# Not a member of the repository's root workspace, which excludes it: built here, it is a workspace of its own. A
+# `[workspace]` table of its own would stop Bazel's crate_universe, which splices the root without its `exclude`.

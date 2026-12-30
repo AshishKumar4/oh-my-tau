@@ -304,6 +304,8 @@ class UserMessage(TypedDict):
     liveSteered: NotRequired[bool]
     historyRewriteAt: NotRequired[float]
     attribution: NotRequired[Attribution]
+    submission: NotRequired[str]
+    """The client's id of the message it sent as this one (`prompt`'s `submission`)."""
     providerPayload: NotRequired[JsonObject]
 
 
@@ -671,6 +673,8 @@ class SessionState:
     interrupt_mode: InterruptMode = "immediate"
     session_file: str | None = None
     session_name: str | None = None
+    cwd: str | None = None
+    """Where the session works now; older sessions leave it out."""
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
@@ -1031,10 +1035,30 @@ class FollowGoal:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class FollowTaken:
+    """A message the session took and that is not in the conversation yet."""
+    submission: str
+    text: str
+    """A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FollowWaiting:
+    """A message waiting for the agent."""
+    text: str
+    """A label, as `taken` has: its first line, of 200 characters at most."""
+    kind: Literal["steering", "followUp"]
+    submission: str | None = None
+    """The client's number of it; absent for one typed in the terminal or sent without one."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FollowStatus:
     """What a phone shows of a session around its transcript; a field without a value is absent."""
     session_id: str | None = None
     title: str | None = None
+    cwd: str | None = None
+    """Where it works now: a `/move` changes it."""
     model: FollowModel | None = None
     thinking_level: ConfiguredThinkingLevel | None = None
     thinking_levels: tuple[ConfiguredThinkingLevel, ...] | None = None
@@ -1044,16 +1068,26 @@ class FollowStatus:
     context_window: float | None = None
     context_percent: int | None = None
     """Rounded, so that it changes seldom."""
+    cache_hit_percent: float | None = None
+    """Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read."""
     steering: tuple[str, ...] | None = None
     follow_up: tuple[str, ...] | None = None
     todos: tuple[TodoPhase, ...] | None = None
     goal: FollowGoal | None = None
     agents: tuple[FollowAgent, ...] | None = None
-    """Every running agent and the last ones that ended."""
+    """Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole."""
+    agents_gone: tuple[str, ...] | None = None
+    """For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list."""
     usage_limit: UsageLimitState | None = None
     cost: float | None = None
     """US dollars, to the cent."""
     retry: FollowRetry | None = None
+    waiting: tuple[FollowWaiting, ...] | None = None
+    """Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits."""
+    taken: tuple[FollowTaken, ...] | None = None
+    """What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."""
+    asking: bool | None = None
+    """From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1070,6 +1104,8 @@ class FollowSnapshot:
     """What to name as `after` when that is not the last entry."""
     reply: tuple[LiveFrame, ...] | None = None
     """The reply being written: the frames that told of it so far, or of its end."""
+    agent_changes: bool | None = None
+    """From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1245,6 +1281,8 @@ class HandoffResult:
 class PromptAck:
     """`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows."""
     agent_invoked: bool | None = None
+    cancelled: bool | None = None
+    """A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1539,6 +1577,10 @@ class ReadyEvent:
     max_reassembled_frame_bytes: int | None = None
     supports_bash_exclude_from_context: bool | None = None
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
+    supports_remove_waiting_message: bool | None = None
+    """`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."""
+    supports_edit_queued_message: bool | None = None
+    """`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2108,6 +2150,11 @@ class NegotiateProtocolResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class EditQueuedMessageResult:
+    edited: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AbortAndDeliverQueueResult:
     aborted: bool
 
@@ -2491,6 +2538,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         interrupt_mode=defaulted(payload, "interruptMode", _decode_interrupt_mode, path, "immediate"),
         session_file=optional(payload, "sessionFile", decode_str, path),
         session_name=optional(payload, "sessionName", decode_str, path),
+        cwd=optional(payload, "cwd", decode_str, path),
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
@@ -2853,11 +2901,29 @@ def parse_follow_goal(value: object, path: str = "FollowGoal") -> FollowGoal:
     )
 
 
+def parse_follow_taken(value: object, path: str = "FollowTaken") -> FollowTaken:
+    payload = expect_object(value, path)
+    return FollowTaken(
+        submission=required(payload, "submission", decode_str, path),
+        text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_follow_waiting(value: object, path: str = "FollowWaiting") -> FollowWaiting:
+    payload = expect_object(value, path)
+    return FollowWaiting(
+        text=required(payload, "text", decode_str, path),
+        kind=required(payload, "kind", cast('Decoder[Literal["steering", "followUp"]]', literal(frozenset({"steering", "followUp"}))), path),
+        submission=optional(payload, "submission", decode_str, path),
+    )
+
+
 def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStatus:
     payload = expect_object(value, path)
     return FollowStatus(
         session_id=optional(payload, "sessionId", decode_str, path),
         title=optional(payload, "title", decode_str, path),
+        cwd=optional(payload, "cwd", decode_str, path),
         model=optional(payload, "model", parse_follow_model, path),
         thinking_level=optional(payload, "thinkingLevel", _decode_configured_thinking_level, path),
         thinking_levels=optional(payload, "thinkingLevels", array(_decode_configured_thinking_level), path),
@@ -2866,14 +2932,19 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         compacting=optional(payload, "compacting", decode_bool, path),
         context_window=optional(payload, "contextWindow", decode_float, path),
         context_percent=optional(payload, "contextPercent", decode_int, path),
+        cache_hit_percent=optional(payload, "cacheHitPercent", decode_float, path),
         steering=optional(payload, "steering", array(decode_str), path),
         follow_up=optional(payload, "followUp", array(decode_str), path),
         todos=optional(payload, "todos", array(parse_todo_phase), path),
         goal=optional(payload, "goal", parse_follow_goal, path),
         agents=optional(payload, "agents", array(parse_follow_agent), path),
+        agents_gone=optional(payload, "agentsGone", array(decode_str), path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
         cost=optional(payload, "cost", decode_float, path),
         retry=optional(payload, "retry", parse_follow_retry, path),
+        waiting=optional(payload, "waiting", array(parse_follow_waiting), path),
+        taken=optional(payload, "taken", array(parse_follow_taken), path),
+        asking=optional(payload, "asking", decode_bool, path),
     )
 
 
@@ -2886,6 +2957,7 @@ def parse_follow_snapshot(value: object, path: str = "FollowSnapshot") -> Follow
         status=required(payload, "status", parse_follow_status, path),
         leaf=optional(payload, "leaf", decode_str, path),
         reply=optional(payload, "reply", array(parse_live_frame), path),
+        agent_changes=optional(payload, "agentChanges", decode_bool, path),
     )
 
 
@@ -3072,6 +3144,7 @@ def parse_prompt_ack(value: object, path: str = "PromptAck") -> PromptAck:
     payload = expect_object(value, path)
     return PromptAck(
         agent_invoked=optional(payload, "agentInvoked", decode_bool, path),
+        cancelled=optional(payload, "cancelled", decode_bool, path),
     )
 
 
@@ -3403,6 +3476,8 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
+        supports_remove_waiting_message=optional(payload, "supportsRemoveWaitingMessage", decode_bool, path),
+        supports_edit_queued_message=optional(payload, "supportsEditQueuedMessage", decode_bool, path),
     )
 
 
@@ -4042,6 +4117,13 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
     )
 
 
+def parse_edit_queued_message_result(value: object, path: str = "EditQueuedMessageResult") -> EditQueuedMessageResult:
+    payload = expect_object(value, path)
+    return EditQueuedMessageResult(
+        edited=required(payload, "edited", decode_bool, path),
+    )
+
+
 def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
     payload = expect_object(value, path)
     return AbortAndDeliverQueueResult(
@@ -4241,21 +4323,34 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
-        self._command("steer", params)
+        if submission is not None:
+            params["submission"] = submission
+        return parse_prompt_ack(self._command("steer", params), "steer")
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
-        self._command("follow_up", params)
+        if submission is not None:
+            params["submission"] = submission
+        return parse_prompt_ack(self._command("follow_up", params), "follow_up")
+
+    def edit_queued_message(self, submission: str, message: str, *, images: Sequence[ImageContent] | None = None) -> EditQueuedMessageResult:
+        """Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it."""
+        params: dict[str, object] = {}
+        params["submission"] = submission
+        params["message"] = message
+        if images is not None:
+            params["images"] = list(images)
+        return parse_edit_queued_message_result(self._command("edit_queued_message", params), "edit_queued_message")
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:
         """Remove one pending queued message by its queue-chip text."""
@@ -4263,6 +4358,12 @@ class WireClient:
         params["message"] = message
         params["queue"] = queue
         return parse_remove_queued_message_result(self._command("remove_queued_message", params), "remove_queued_message")
+
+    def remove_waiting_message(self, submission: str) -> RemoveQueuedMessageResult:
+        """Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it."""
+        params: dict[str, object] = {}
+        params["submission"] = submission
+        return parse_remove_queued_message_result(self._command("remove_waiting_message", params), "remove_waiting_message")
 
     def promote_queued_message(self, message: str) -> PromoteQueuedMessageResult:
         """Move one queued follow-up to the end of the steering queue."""
@@ -4390,13 +4491,15 @@ class WireClient:
         params["entryId"] = entry_id
         return required(expect_object(self._command("get_entry", params), "get_entry"), "entry", decode_json_object, "get_entry")
 
-    def follow(self, *, after: str | None = None, limit: int | None = None) -> FollowSnapshot:
+    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None) -> FollowSnapshot:
         """Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has."""
         params: dict[str, object] = {}
         if after is not None:
             params["after"] = after
         if limit is not None:
             params["limit"] = limit
+        if early is not None:
+            params["early"] = early
         return parse_follow_snapshot(self._command("follow", params), "follow")
 
     def get_tree(self) -> SessionTree:
@@ -5073,6 +5176,7 @@ __all__ = [
     "DictationEndEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
+    "EditQueuedMessageResult",
     "EditorUiRequest",
     "Effort",
     "EntryFrame",
@@ -5089,6 +5193,8 @@ __all__ = [
     "FollowRetry",
     "FollowSnapshot",
     "FollowStatus",
+    "FollowTaken",
+    "FollowWaiting",
     "FormBlock",
     "FormCard",
     "FormChoiceField",
@@ -5308,6 +5414,7 @@ __all__ = [
     "parse_dictation_end_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
+    "parse_edit_queued_message_result",
     "parse_editor_ui_request",
     "parse_entry_frame",
     "parse_extension_error",
@@ -5322,6 +5429,8 @@ __all__ = [
     "parse_follow_retry",
     "parse_follow_snapshot",
     "parse_follow_status",
+    "parse_follow_taken",
+    "parse_follow_waiting",
     "parse_form_block",
     "parse_form_card",
     "parse_form_choice_field",

@@ -123,6 +123,8 @@ export type RegistryEvent =
 	| { type: "registered"; ref: AgentRef }
 	| { type: "status_changed"; ref: AgentRef }
 	| { type: "metadata_changed"; ref: AgentRef }
+	/** Its live session was attached or detached, or its transcript replaced with it. */
+	| { type: "session_changed"; ref: AgentRef }
 	| { type: "removed"; ref: AgentRef };
 
 /** Listener for {@link AgentRegistryApi.onChange}. */
@@ -473,6 +475,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		// closes the race between a parked reviver claiming the ref and finishing
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		const changed = ref.session !== session || (sessionFile !== undefined && sessionFile !== ref.sessionFile);
 		ref.session = session;
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
@@ -485,13 +488,16 @@ export class AgentRegistry implements AgentRegistryApi {
 			ref.sessionFile = sessionFile;
 		}
 		ref.lastActivity = Date.now();
+		if (changed) this.#emit({ type: "session_changed", ref });
 		return true;
 	}
 
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
+		if (ref.session === null) return true;
 		ref.session = null;
+		this.#emit({ type: "session_changed", ref });
 		return true;
 	}
 

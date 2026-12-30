@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isColdEntry, materializeEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
@@ -99,5 +99,195 @@ it("leaves compacted history in the session file and reads it back exactly on ev
 	const reopened = await SessionManager.open(sessionFile);
 	const reread = reopened.getEntry(replies[5]!)!;
 	expect(JSON.stringify(reread)).toContain("edited after the fact");
+	await reopened.close();
+});
+
+it("rewrites cold history from the lines the file holds, with the fields edited since", async () => {
+	await using root = await TempDir.create("@pi-cold-rewrite-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+		writer.appendMessage(toolResult(`call-${turn}`, `output ${turn} ${"o".repeat(4000)}`));
+	}
+	writer.appendCompaction("summary of turns 0-24", undefined, users[25]!, 1000);
+	await writer.close();
+
+	const reader = await SessionManager.open(sessionFile);
+	const cold = coldCount(reader);
+	expect(cold).toBeGreaterThanOrEqual(50);
+	const before = entriesOnDisk(sessionFile);
+	// A field beside the payload changes on a cold entry, which stays cold.
+	const renamed = reader.getEntry(replies[3]!)!;
+	if (renamed.type !== "message" || renamed.message.role !== "assistant") throw new Error("expected a reply");
+	const model = renamed.message.model;
+	renamed.message.model = "renamed-model";
+	expect(isColdEntry(renamed)).toBe(true);
+
+	const parse = spyOn(JSON, "parse");
+	await reader.rewriteEntries();
+	const parsed = parse.mock.calls.length;
+	parse.mockRestore();
+	// Only the edited entry's payload is read back; the others are copied as the file held them.
+	expect(parsed).toBeLessThan(cold);
+	const after = entriesOnDisk(sessionFile);
+	expect(after.size).toBe(before.size);
+	for (const [id, line] of before) {
+		if (id === renamed.id) {
+			expect(after.get(id)).toContain("renamed-model");
+			expect(after.get(id)).toContain(`answer 3 ${"a".repeat(2000)}`);
+		} else {
+			expect(after.get(id)).toBe(line);
+		}
+	}
+
+	// Set back as it was when the entry went cold, the field is written back too.
+	renamed.message.model = model;
+	await reader.rewriteEntries();
+	expect(entriesOnDisk(sessionFile).get(renamed.id)).not.toContain("renamed-model");
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	const reread = reopened.getEntry(replies[3]!)!;
+	if (reread.type !== "message" || reread.message.role !== "assistant") throw new Error("expected a reply");
+	expect(reread.message.model).toBe(model);
+	expect(JSON.stringify(reread.message.content)).toContain(`answer 3 ${"a".repeat(2000)}`);
+	await reopened.close();
+});
+
+it("keeps history warm while its file holds a record split over lines, and rewrites it whole", async () => {
+	await using root = await TempDir.create("@pi-cold-split-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+	}
+	writer.appendCompaction("summary of turns 0-24", undefined, users[25]!, 1000);
+	await writer.close();
+	// Another writer split an early reply over two lines, between two of its tokens; the reader joins them.
+	const split = replies[3]!;
+	const lines = fs.readFileSync(sessionFile, "utf8").split("\n");
+	const at = lines.findIndex(line => line.includes(`"id":"${split}"`));
+	lines[at] = lines[at]!.replace(',"message":', ',\n"message":');
+	fs.writeFileSync(sessionFile, lines.join("\n"));
+
+	const reader = await SessionManager.open(sessionFile);
+	expect(coldCount(reader)).toBe(0);
+	await reader.rewriteEntries();
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntriesView()).toHaveLength(61);
+	expect(JSON.stringify(reopened.getEntry(split))).toContain(`answer 3 ${"a".repeat(2000)}`);
+	// Rewritten whole, the file lets history go cold again.
+	expect(coldCount(reopened)).toBeGreaterThan(0);
+	await reopened.close();
+});
+
+it("leaves history cold and rewrites it when a task result's details hold a bigint", async () => {
+	await using root = await TempDir.create("@pi-cold-bigint-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const first = writer.appendMessage(userMsg("start"));
+	const task = writer.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-task",
+		toolName: "task",
+		content: [{ type: "text", text: `task output ${"t".repeat(4000)}` }],
+		details: { rows: 12345678901234567890n },
+		isError: false,
+		timestamp: Date.now(),
+	});
+	const later = writer.appendMessage(userMsg("later"));
+	writer.appendMessage(assistantMsg("reply"));
+	writer.appendCompaction("summary", undefined, later, 1000);
+	await writer.rewriteEntries();
+	expect(isColdEntry(writer.getEntry(task)!)).toBe(true);
+	await writer.rewriteEntries();
+	await writer.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntry(first)).toBeDefined();
+	expect(JSON.stringify(reopened.getEntry(task))).toContain("12345678901234567890");
+	await reopened.close();
+});
+
+it("saves a journal whole before appending when its last record ends without a newline", async () => {
+	await using root = await TempDir.create("@pi-cold-unterminated-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+	}
+	await writer.close();
+	// Another writer left the last reply split before its closing brace, with no newline after it.
+	const text = fs.readFileSync(sessionFile, "utf8").replace(/}\n$/, "\n}");
+	fs.writeFileSync(sessionFile, text);
+
+	const reader = await SessionManager.open(sessionFile);
+	expect(reader.getEntriesView()).toHaveLength(60);
+	// Branching back to the last question leaves the reply it had on another branch.
+	reader.branch(users[29]!);
+	const appended = reader.appendMessage(assistantMsg("another answer"));
+	await reader.rewriteEntries();
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntriesView()).toHaveLength(61);
+	expect(JSON.stringify(reopened.getEntry(replies[29]!))).toContain(`answer 29 ${"a".repeat(2000)}`);
+	expect(reopened.getEntry(appended)).toBeDefined();
+	await reopened.close();
+});
+
+it("appends after a whole last record that ends without a newline on a line of its own", async () => {
+	await using root = await TempDir.create("@pi-cold-no-newline-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	writer.appendMessage(userMsg("question"));
+	const reply = writer.appendMessage(assistantMsg("answer"));
+	await writer.close();
+	fs.writeFileSync(sessionFile, fs.readFileSync(sessionFile, "utf8").replace(/\n$/, ""));
+
+	const reader = await SessionManager.open(sessionFile);
+	const next = reader.appendMessage(userMsg("next question"));
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntry(reply)).toBeDefined();
+	expect(reopened.getEntry(next)).toBeDefined();
+	await reopened.close();
+});
+
+it("leaves history of a journal with CRLF line ends on disk, and rewrites it whole", async () => {
+	await using root = await TempDir.create("@pi-cold-crlf-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+	}
+	writer.appendCompaction("summary of turns 0-24", undefined, users[25]!, 1000);
+	await writer.close();
+	fs.writeFileSync(sessionFile, fs.readFileSync(sessionFile, "utf8").replaceAll("\n", "\r\n"));
+
+	const reader = await SessionManager.open(sessionFile);
+	expect(coldCount(reader)).toBeGreaterThanOrEqual(25);
+	await reader.rewriteEntries();
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntriesView()).toHaveLength(61);
+	expect(JSON.stringify(reopened.getEntry(replies[3]!))).toContain(`answer 3 ${"a".repeat(2000)}`);
 	await reopened.close();
 });

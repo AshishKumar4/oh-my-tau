@@ -12,7 +12,7 @@ import {
 	toolWeight,
 	unknownWeight,
 } from "../../config";
-import { hasCjk, matchesWordForm } from "../../util/regex";
+import { hasCjk, wordForms } from "../../util/regex";
 import { currentEmbeddingModel, embedQuery } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { type OrchestratedRecallResult, orchestrateRecall } from "../orchestrator";
@@ -21,6 +21,7 @@ import { isQueryCacheEnabled, QueryCache } from "../query-cache";
 import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
+import { analyzedText, RECALL_ANALYZED_CHARS } from "../text-window";
 import { cosineSimilarity } from "../vector-math";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
@@ -111,19 +112,6 @@ function resolveTrustWeights(): TrustWeights {
  * call via {@link RecallOptions.contentPreviewChars}.
  */
 export const RECALL_CONTENT_PREVIEW_CHARS = 500;
-/**
- * The most of one row recall reads to score its words and center its preview. Retention keeps whole transcripts
- * in one row (tens of megabytes); reading all of one on every recall froze the host for seconds. A longer row is
- * scored on its start and its end: a transcript's opening ask and its latest work.
- */
-const RECALL_ANALYZED_CHARS = 256_000;
-
-/** The text recall scores for `text`: all of it, or its start and end within {@link RECALL_ANALYZED_CHARS}. */
-function analyzedText(text: string): string {
-	if (text.length <= RECALL_ANALYZED_CHARS) return text;
-	const half = RECALL_ANALYZED_CHARS / 2;
-	return `${text.slice(0, half)}\n${text.slice(text.length - half)}`;
-}
 
 /**
  * Clip `content` to at most `limit` characters, marking each cut end with `…` so
@@ -219,17 +207,36 @@ function queryWindowStart(content: string, width: number, queryGroups: readonly 
 	return Math.max(1, Math.min(centered, content.length - width));
 }
 
+/**
+ * The first query group each word belongs to, by itself or as a {@link wordForms} form of one of the group's
+ * tokens: built once per query, so a row's words are looked up, not compared with every token.
+ */
+const groupsByWord = new WeakMap<readonly (readonly string[])[], ReadonlyMap<string, number>>();
+
+function wordGroups(queryGroups: readonly (readonly string[])[]): ReadonlyMap<string, number> {
+	const known = groupsByWord.get(queryGroups);
+	if (known) return known;
+	const words = new Map<string, number>();
+	queryGroups.forEach((tokens, group) => {
+		for (const token of tokens) {
+			if (hasCjk(token)) continue;
+			for (const word of [token, ...wordForms(token)]) if (!words.has(word)) words.set(word, group);
+		}
+	});
+	groupsByWord.set(queryGroups, words);
+	return words;
+}
+
 /** Words of `content` that match a query group, as {@link lexicalGroupRelevance} matches them, in order. */
 function queryWordHits(content: string, queryGroups: readonly (readonly string[])[]): QueryWordHit[] {
-	const groupOf = new Map<string, number>();
+	const groups = wordGroups(queryGroups);
 	const matchGroup = (word: string): number => {
-		let group = groupOf.get(word);
-		if (group === undefined) {
-			const forms = word.includes("_") ? [word, ...word.split("_")] : [word];
-			group = queryGroups.findIndex(tokens =>
-				tokens.some(token => !hasCjk(token) && forms.some(form => form === token || matchesWordForm(token, form))),
-			);
-			groupOf.set(word, group);
+		let group = groups.get(word) ?? -1;
+		if (word.includes("_")) {
+			for (const part of word.split("_")) {
+				const partGroup = groups.get(part);
+				if (partGroup !== undefined && (group < 0 || partGroup < group)) group = partGroup;
+			}
 		}
 		return group;
 	};
@@ -425,14 +432,7 @@ function lexicalGroupRelevance(queryGroups: readonly (readonly string[])[], cont
 	for (const group of queryGroups) {
 		if (group.some(token => contentTokens.has(token) || (hasCjk(token) && cjkContent?.includes(token)))) {
 			matched += 1;
-		} else if (
-			group.some(token => {
-				for (const contentToken of contentTokens) {
-					if (matchesWordForm(token, contentToken)) return true;
-				}
-				return false;
-			})
-		) {
+		} else if (group.some(token => wordForms(token).some(form => contentTokens.has(form)))) {
 			partial += 1;
 		}
 	}
@@ -880,8 +880,11 @@ function scoreCandidate(
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
 	const preview = clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
+	// The text a row was scored and embedded by stays with the row: a transcript's is tens of megabytes, and a result
+	// is cached and cloned with every recall that returns it.
+	const { embed_text: _embedText, ...row } = candidate.row;
 	const result: RecallResult = {
-		...candidate.row,
+		...row,
 		id: asString(candidate.row.id),
 		content: preview.content,
 		source: asNullableString(candidate.row.source),

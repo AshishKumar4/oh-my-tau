@@ -367,8 +367,18 @@ function compactMessage(message: object, limits: Limits): Json {
 			return { role, files: files.map(file => ({ path: isRecord(file) ? file.path : undefined })) };
 		}
 		default: {
-			const { customType, display, summary, attribution } = source;
-			return { role, timestamp, customType, display, attribution, summary, content: compactContent(body, limits) };
+			// `submission`: the number a client gave a user message (CONTRACT 3c).
+			const { customType, display, summary, attribution, submission } = source;
+			return {
+				role,
+				timestamp,
+				customType,
+				display,
+				attribution,
+				submission,
+				summary,
+				content: compactContent(body, limits),
+			};
 		}
 	}
 }

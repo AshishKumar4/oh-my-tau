@@ -21,13 +21,20 @@ import {
 } from "../modes/rpc/rpc-mode";
 import { RpcOutputWriter, streamDeltaOf } from "../modes/rpc/rpc-output";
 import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
-import { isRpcSessionCommand, rpcError, RpcSessionCommands, rpcSuccess } from "../modes/rpc/rpc-session-commands";
+import {
+	fitRemoveQueuedMessageResponse,
+	isRpcSessionCommand,
+	rpcError,
+	RpcSessionCommands,
+	rpcSuccess,
+} from "../modes/rpc/rpc-session-commands";
 import { RpcSessionEventForwarder } from "../modes/rpc/rpc-session-events";
 import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type { RpcCommand, RpcFormFormat, RpcResponse } from "../modes/rpc/rpc-types";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../modes/skill-command";
 import type { InteractiveModeContext } from "../modes/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { EMPTY_MESSAGE_REFUSAL } from "../session/queued-messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
@@ -42,6 +49,16 @@ function connectionSink(connection: IpcConnection): Writable {
 			else connection.drained().then(() => done(), done);
 		},
 	});
+}
+
+const NO_SUBMISSION = "submission must be the number the message was sent with";
+
+/**
+ * Whether a client named a message by its number. Unnumbered messages have none, so a missing one would find the
+ * first of them.
+ */
+function isSubmission(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
 }
 
 export class SessionClient {
@@ -59,6 +76,13 @@ export class SessionClient {
 	readonly #onClose: () => void;
 	#formFormat: RpcFormFormat = "html";
 	#closed = false;
+	/**
+	 * Answers to a message this client sent that the session took, and what lets go of it once the answer went out:
+	 * a message dropped before that leaves `taken` only after the answer (CONTRACT 3c).
+	 */
+	readonly #answers = new WeakMap<object, () => void>();
+	/** What lets go of the messages whose answers did not go out yet: all of it, when the client leaves. */
+	readonly #unanswered = new Set<() => void>();
 
 	constructor(
 		ctx: InteractiveModeContext,
@@ -87,6 +111,8 @@ export class SessionClient {
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
+			supportsEditQueuedMessage: true,
+			supportsRemoveWaitingMessage: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),
@@ -131,6 +157,8 @@ export class SessionClient {
 		this.#closed = true;
 		for (const unsubscribe of this.#unsubscribe) unsubscribe();
 		this.#follower?.stop();
+		for (const release of this.#unanswered) release();
+		this.#unanswered.clear();
 		this.#subagents?.dispose();
 		this.#dialogs.rejectAll("Remote client disconnected");
 		this.#connection.destroy();
@@ -163,6 +191,7 @@ export class SessionClient {
 		const delta = streamDeltaOf(frame, encode);
 		if (delta) this.#writer.writeDelta(delta);
 		else this.#writer.write(encode(frame));
+		this.#answers.get(frame)?.();
 		if (isRecord(frame) && frame.type === "response" && frame.command === "negotiate_protocol" && frame.success)
 			this.#encoder.setProtocolVersion(2);
 	};
@@ -203,6 +232,11 @@ export class SessionClient {
 				return this.#submit(command, "steer");
 			case "follow_up":
 				return this.#submit(command, "followUp");
+			case "edit_queued_message":
+				return this.#edit(command);
+			case "remove_waiting_message":
+				if (!isSubmission(command.submission)) return rpcError(id, command.type, NO_SUBMISSION);
+				return this.#removeNumbered(id, command.submission);
 
 			case "abort":
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -265,13 +299,14 @@ export class SessionClient {
 		return rpcSuccess(command.id, command.type, { cancelled });
 	}
 
-	/** Answers once the message is in the session or its queue. */
+	/** Answers once the message is in the session or its queue. One the client numbered goes by {@link #take}. */
 	#submit(
 		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
 		behavior: StreamingBehavior,
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
-			const { id, type, message, images } = command;
+			const { id, type, message, images, submission } = command;
+			if (submission !== undefined) return this.#take(command, submission, behavior);
 			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
 			agentMesh()?.noteUserInput();
@@ -290,6 +325,90 @@ export class SessionClient {
 		});
 	}
 
+	/**
+	 * A message the client numbered (CONTRACT 3c), which the session takes once: a resend of one it has, in the
+	 * conversation or on its way there, gets the same answer and nothing more. It is in `taken` before its answer goes
+	 * out. Only messages have numbers: what begins with "/", and what the terminal reads as a skill wherever its
+	 * `/skill:` stands, goes without one.
+	 */
+	async #take(
+		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
+		submission: string,
+		behavior: StreamingBehavior,
+	): Promise<RpcResponse> {
+		const { id, type, message, images } = command;
+		const { taken } = this.#ctx.session;
+		const refusal =
+			this.#numberedRefusal(message) ?? (!message.trim() && !images?.length ? EMPTY_MESSAGE_REFUSAL : undefined);
+		if (refusal) return rpcError(id, type, refusal);
+		if (taken.knows(submission)) return rpcSuccess(id, type);
+		// An interrupt or a session change sent after it came first: it is not taken, and never will be.
+		if (!this.#gate.isCurrent(command)) return rpcSuccess(id, type, { cancelled: true });
+		assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
+		agentMesh()?.noteUserInput();
+		const release = taken.take(submission, message);
+		let answer: RpcResponse;
+		try {
+			await this.#deliver(message, images, behavior, submission);
+			answer = rpcSuccess(id, type);
+		} catch (error) {
+			answer = rpcError(id, type, toError(error).message);
+		}
+		this.#letGoOnAnswer(answer, release);
+		return answer;
+	}
+
+	/** Why `message` cannot go with a number; undefined when it can. */
+	#numberedRefusal(message: string): string | undefined {
+		if (message.startsWith("/") || isKnownSkillCommand(this.#ctx, message))
+			return "A command, a template or a skill goes without a number";
+		return undefined;
+	}
+
+	/**
+	 * Changes a numbered message while it waits for the agent (CONTRACT 3e), after the input sent before it, by the
+	 * rules of {@link #take} for its text: `edited` is false once the agent has it.
+	 */
+	#edit(command: Extract<RpcCommand, { type: "edit_queued_message" }>): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const { id, type, submission, message, images } = command;
+			if (!isSubmission(submission)) return rpcError(id, type, NO_SUBMISSION);
+			const refusal = this.#numberedRefusal(message);
+			if (refusal) return rpcError(id, type, refusal);
+			// Text alone may go: the message keeps its pictures unless `images` says otherwise.
+			const edited = await this.#ctx.session.editQueuedMessage(submission, message, images);
+			if (edited) this.#ctx.updatePendingMessagesDisplay();
+			return rpcSuccess(id, type, { edited });
+		});
+	}
+
+	/**
+	 * Takes a numbered message out of the line (CONTRACT 3e), after the input sent before it: `removed` is false once
+	 * the agent has it.
+	 */
+	#removeNumbered(id: string | undefined, submission: string): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const removed = await this.#ctx.session.removeWaitingMessage(submission);
+			if (removed) this.#ctx.updatePendingMessagesDisplay();
+			return fitRemoveQueuedMessageResponse(
+				id,
+				removed,
+				this.#encoder.maxIntactFrameBytes,
+				"remove_waiting_message",
+			);
+		});
+	}
+
+	/** Lets go of a taken message once `answer` went out, or the client left before. */
+	#letGoOnAnswer(answer: object, release: () => void): void {
+		const once = () => {
+			this.#unanswered.delete(once);
+			release();
+		};
+		this.#unanswered.add(once);
+		this.#answers.set(answer, once);
+	}
+
 	#runBuiltin(text: string) {
 		const { session, sessionManager, mcpManager } = this.#ctx;
 		return executeAcpBuiltinSlashCommand(text, {
@@ -304,7 +423,12 @@ export class SessionClient {
 		});
 	}
 
-	async #deliver(text: string, images: ImageContent[] | undefined, behavior: StreamingBehavior): Promise<void> {
+	async #deliver(
+		text: string,
+		images: ImageContent[] | undefined,
+		behavior: StreamingBehavior,
+		submission?: string,
+	): Promise<void> {
 		const ctx = this.#ctx;
 		if (isKnownSkillCommand(ctx, text)) {
 			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true });
@@ -312,13 +436,19 @@ export class SessionClient {
 		}
 		// An idle terminal waits for input: hand it over as a submission that leaves the draft in its composer alone.
 		if (!ctx.session.isStreaming && ctx.onInputCallback) {
-			ctx.onInputCallback(ctx.startPendingSubmission({ text, images }, { preserveDraft: true }));
+			ctx.onInputCallback(ctx.startPendingSubmission({ text, images, submission }, { preserveDraft: true }));
 			return;
 		}
 		const admitted = Promise.withResolvers<void>();
 		const prompting = ctx.withLocalSubmission(
 			text,
-			() => ctx.session.prompt(text, { images, streamingBehavior: behavior, onPromptAdmitted: admitted.resolve }),
+			() =>
+				ctx.session.prompt(text, {
+					images,
+					streamingBehavior: behavior,
+					onPromptAdmitted: admitted.resolve,
+					submission,
+				}),
 			{ imageCount: images?.length },
 		);
 		await Promise.race([prompting, admitted.promise]);

@@ -737,7 +737,10 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
-type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks"> & {
+	/** An input hook wrote the command: nothing of its prompt is the user's. */
+	rewritten?: boolean;
+};
 
 function recoveredPrompt(
 	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
@@ -752,7 +755,9 @@ function recoveredPrompt(
 			messages.push(legacyTextToRichText(entry));
 			continue;
 		}
-		messages.push(shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0));
+		messages.push(
+			shiftImageAtoms(entry.richText ?? legacyTextToRichText(entry.text), images.length, entry.images?.length ?? 0),
+		);
 		for (const image of entry.images ?? []) {
 			images.push(image);
 			links.push(undefined);
@@ -837,6 +842,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	loopModeEnabled = false;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
+	/** What the loop prompt's submission carried as typed when an input hook wrote it (`PromptOptions.typed`). */
+	#loopPromptTyped: string | undefined;
 	loopLimit: LoopLimitRuntime | undefined = undefined;
 	loopCondition: LoopConditionConfig | undefined = undefined;
 	/** Last state reported through `mode_changed`; starts inactive so a restored session's modes are reported too. */
@@ -1282,6 +1289,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	optimisticUserMessageSignature: string | undefined = undefined;
 	locallySubmittedUserSignatures: Set<string> = new Set();
 	#pendingSubmittedInput: (SubmittedUserInput & { submittedAt: number }) | undefined;
+	/** Lets go of the remote message a pending input holds as taken (`AgentSession.taken`), once it is done with it. */
+	readonly #takenHolds = new WeakMap<SubmittedUserInput, () => void>();
 	#pendingSubmissionDispose: (() => void) | undefined;
 	#pendingSubmissionPreservesDraft = false;
 	#disposeImageBlobWriter: (() => void) | undefined;
@@ -2877,7 +2886,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt }));
+		// Each repetition carries the mark its first submission had ({@link PromptOptions.typed}).
+		const typed = this.#loopPromptTyped;
+		this.onInputCallback(this.startPendingSubmission({ text: prompt, ...(typed !== undefined && { typed }) }));
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */
@@ -2990,11 +3001,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (wasEnabled) this.showStatus(message);
 	}
 
-	setLoopPrompt(prompt: string): void {
+	setLoopPrompt(prompt: string, typed?: string): void {
 		if (!this.loopModeEnabled) return;
 		// A manual submit supersedes the pending gate, which was checking the previous iteration.
 		this.#abortLoopCondition();
 		this.loopPrompt = prompt;
+		this.#loopPromptTyped = typed;
 		this.loopModePaused = false;
 		this.#syncLoopModeStatus();
 	}
@@ -3344,10 +3356,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			typed?: string;
+			submission?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
-		const submission = {
+		const submission: SubmittedUserInput & { submittedAt: number } = {
 			submittedAt: Date.now(),
 			text: input.text,
 			richText: input.richText,
@@ -3357,9 +3371,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
 			followUps: input.followUps,
+			...(input.typed !== undefined && { typed: input.typed }),
+			submission: input.submission,
 			cancelled: false,
 			started: false,
 		};
+		// A remote client's message waits here as taken, until it was handed on or taken back.
+		this.#takenHolds.set(submission, this.session.taken.hold(input.submission));
 		if (submission.customType !== "goal-continuation") {
 			this.#pendingGoalContinuationTurns = 0;
 			this.syncIdleMaintenanceView();
@@ -3390,6 +3408,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const preserveDraft = this.#pendingSubmissionPreservesDraft;
 
 		submission.cancelled = true;
+		this.#takenHolds.get(submission)?.();
 		this.#pendingSubmittedInput = undefined;
 		this.#pendingSubmissionPreservesDraft = false;
 		this.clearOptimisticUserMessage();
@@ -3446,6 +3465,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	finishPendingSubmission(input: SubmittedUserInput): void {
+		this.#takenHolds.get(input)?.();
 		// A started continuation the session refused or dropped gets no `agent_end` to release its reservation.
 		if (input.customType === "goal-continuation" && input.started && !input.dispatched) {
 			this.#releaseGoalContinuationTurn();
@@ -4002,8 +4022,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#getActiveSubagentDescriptions(): string[] {
-		return this.#observerRegistry.getSessions().flatMap(session => {
-			if (session.kind !== "subagent" || session.status !== "active") return [];
+		return this.#observerRegistry.getActiveSubagents().flatMap(session => {
 			const candidate =
 				session.description?.trim() || session.progress?.description?.trim() || session.label?.trim();
 			return candidate ? [candidate] : [];
@@ -4155,7 +4174,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const entries =
 			mode === "off"
 				? []
-				: subagentEntries(this.#observerRegistry.getSessions(), cfgTaskShowResolvedModelBadge.get(settings));
+				: subagentEntries(this.#observerRegistry.getActiveSubagents(), cfgTaskShowResolvedModelBadge.get(settings));
 		batch(() => {
 			hud.entries.set(entries);
 			hud.expanded.set(this.#pinnedHudOverride ?? mode === "full");
@@ -5332,6 +5351,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				images: input?.images,
 				richText: input?.richText,
 				propagateErrors: true,
+				rewritten: input?.rewritten,
 			});
 			return true;
 		}
@@ -5347,7 +5367,12 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#submitViaWaiter(text: string, input: ModePromptInput | undefined): boolean {
 		if (!this.onInputCallback) return false;
-		this.onInputCallback(this.startPendingSubmission({ text, ...input }, { preserveDraft: true }));
+		this.onInputCallback(
+			this.startPendingSubmission(
+				{ text, ...input, ...(input?.rewritten && { typed: "" }) },
+				{ preserveDraft: true },
+			),
+		);
 		return true;
 	}
 
@@ -5360,6 +5385,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
 					...(input?.richText ? { richText: input.richText } : {}),
+					...(input?.rewritten && { typed: "" }),
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
 		);
@@ -5397,6 +5423,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						images: input?.images,
 						richText: input?.richText,
 						propagateErrors: true,
+						rewritten: input?.rewritten,
 					});
 				} finally {
 					this.#vibeSkillInFlight--;
@@ -6966,7 +6993,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; rewritten?: boolean },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -7563,8 +7590,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		rewritten?: boolean,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, rewritten);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {

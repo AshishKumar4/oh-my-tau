@@ -35,6 +35,15 @@ export interface PromptCacheSample {
 	cacheWrite: number;
 }
 
+/**
+ * Prompt tokens read from the cache, in percent of all prompt tokens, weighted by tokens: the status line's
+ * `cache_hit`. Undefined while none were read.
+ */
+export function cacheHitPercent(sample: PromptCacheSample): number | undefined {
+	if (!sample.cacheRead) return undefined;
+	return (sample.cacheRead / promptTokenTotal(sample)) * 100;
+}
+
 export function promptTokenTotal(sample: PromptCacheSample): number {
 	return sample.input + sample.cacheRead + sample.cacheWrite;
 }

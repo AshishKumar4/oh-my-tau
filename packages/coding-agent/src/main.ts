@@ -443,6 +443,8 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				// A hook wrote it, or a command did after one: nothing of a skill it became is the user's.
+				...(input.typed !== undefined && { rewritten: true }),
 			});
 		} else {
 			let forwarded = false;
@@ -453,6 +455,8 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					...(input.typed !== undefined && { typed: input.typed }),
+					submission: input.submission,
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));
@@ -1711,6 +1715,21 @@ export async function disposeSessionQuietly(session: AgentSession): Promise<void
 	await session.dispose().catch(() => undefined);
 }
 
+/**
+ * The kernel OOM-kills one process, the one using the most, but a scope that stops once that happens (each tmux
+ * pane's) takes the whole session down with it, so the terminal's process moves into a scope of its own there, with
+ * what it has started. Started before the transcript loads, since memory stays charged to the cgroup it was
+ * allocated in; nothing waits for it.
+ */
+function leaveOomStoppingScope(): void {
+	void import("@oh-my-pi/pi-natives")
+		.then(natives => natives.leaveOomStoppingScope(`omp-session-${process.pid}.scope`, "omp session"))
+		.then(
+			entry => logger.debug("Session scope", { entry }),
+			error => logger.warn("The session could not leave a scope that stops on OOM", { error: errorMessage(error) }),
+		);
+}
+
 export async function runRootCommand(
 	parsedArgs: Args,
 	rawArgs: string[],
@@ -1795,8 +1814,11 @@ export async function runRootCommand(
 			!parsedArgs.print &&
 			parsedArgs.mode === undefined;
 		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
-		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
-		if (isInteractive) claimTerminal();
+		if (isInteractive) {
+			// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
+			claimTerminal();
+			leaveOomStoppingScope();
+		}
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
@@ -2144,6 +2166,7 @@ export async function runRootCommand(
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
 				autoTitle: isInteractive,
+				judgeUserWords: isInteractive || isRpcMode(mode),
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,

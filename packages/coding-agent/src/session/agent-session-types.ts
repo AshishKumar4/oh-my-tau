@@ -485,12 +485,23 @@ export interface AgentSessionConfig {
 	 * RPC, ACP, SDK and subagent sessions stay unnamed. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * After each turn, have a small model judge the user's messages for the block of their words a compaction keeps,
+	 * while automatic compaction is on and the session keeps a file. The interactive TUI and RPC set this. Default:
+	 * false.
+	 */
+	judgeUserWords?: boolean;
 }
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
+	/**
+	 * The id a remote client gave this message (CONTRACT 3c): its user message carries it, into the conversation, and
+	 * `AgentSession.taken` holds it while the prompt is on its way.
+	 */
+	submission?: string;
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -544,6 +555,12 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Called when this prompt's own run goes live: the agent took the turn, past the cost cap, the usage preflight,
+	 * the credentials and the rest of the turn's setup. A prompt that lands on a queue reports
+	 * {@link onPromptQueued} instead; one that never gets there reports neither.
+	 */
+	onPromptLive?: () => void;
+	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
 	 * extension or custom command finishes handling it), then queues them right behind it, so
@@ -553,7 +570,27 @@ export interface PromptOptions {
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly PromptFollowUp[];
+	/**
+	 * What the user typed or sent, when an input hook rewrote it before the session took it: the message records it,
+	 * redacted, as their words (`UserMessage.authored`) when it differs from what the agent reads; `""` when nothing of
+	 * the message is theirs (a hook's rewrite that went through a command).
+	 */
+	typed?: string;
 }
+
+/** Options of {@link AgentSession.promptCustomMessage}. */
+export type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptLive" | "onPromptQueued" | "followUps"
+> & {
+	queueChipText?: string;
+	queueOnly?: boolean;
+	/**
+	 * The text the turn is prepared from (file mentions, hooks, the thinking level) in place of the message's content:
+	 * a message that quotes history must not expand it.
+	 */
+	promptText?: string;
+};
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn
@@ -573,8 +610,13 @@ export interface DroppedPrompt {
 	followUps?: PromptFollowUp[];
 }
 
-/** One queued list item: plain SDK input or a complete structured composer draft. */
-export type PromptFollowUp = string | { text: string; richText: readonly RichTextPart[]; images?: ImageContent[] };
+/**
+ * One queued list item: plain SDK input or a structured composer draft; `rewritten` when an input hook wrote the list,
+ * so nothing of the item is the user's words.
+ */
+export type PromptFollowUp =
+	| string
+	| { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[]; rewritten?: boolean };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
@@ -588,6 +630,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.typed}. */
+	typed?: string;
 }
 
 /** Options for AgentSession.steer(). */
@@ -598,6 +642,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.typed}. */
+	typed?: string;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

@@ -104,6 +104,12 @@ export class LocalModuleDaemon {
 		return tunnel;
 	}
 
+	/** Attaches `end` to the open unit as the unit's side of a tunnel the test drives itself. */
+	async attachEnd(end: ModuleTunnel): Promise<void> {
+		if (!this.#unit) throw new Error("attach before open");
+		await (await this.#unit).attach(end, undefined);
+	}
+
 	onReconnect(): () => void {
 		return () => {};
 	}

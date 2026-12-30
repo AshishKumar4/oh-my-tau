@@ -37,8 +37,13 @@ function textOf(message: AgentMessage): string {
 	return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
 
+/** The conversation's turns; the user's words a compaction keeps are context beside them. */
 const transcript = (session: AgentSession) =>
-	session.agent.state.messages.map(message => `${message.role}: ${textOf(message)}`);
+	session.agent.state.messages
+		.filter(
+			message => !(message.role === "custom" && message.customType === compactionModule.USER_WORDS_MESSAGE_TYPE),
+		)
+		.map(message => `${message.role}: ${textOf(message)}`);
 
 /** The transcript after the turn that started a conversation: answered, then continued once. */
 const CONTINUED = ["assistant: done", `developer: ${manualContinuePrompt}`, "assistant: more"];

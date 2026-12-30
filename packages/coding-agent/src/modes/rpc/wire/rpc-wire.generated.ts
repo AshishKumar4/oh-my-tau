@@ -112,6 +112,8 @@ export interface UserMessage {
 	liveSteered?: boolean;
 	historyRewriteAt?: number;
 	attribution?: Attribution;
+	/** The client's id of the message it sent as this one (`prompt`'s `submission`). */
+	submission?: string;
 	providerPayload?: Record<string, unknown>;
 }
 
@@ -508,6 +510,8 @@ export interface SessionState {
 	interruptMode?: InterruptMode;
 	sessionFile?: string;
 	sessionName?: string;
+	/** Where the session works now; older sessions leave it out. */
+	cwd?: string;
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
@@ -835,10 +839,28 @@ export interface FollowGoal {
 	status: GoalStatus;
 }
 
+/** A message the session took and that is not in the conversation yet. */
+export interface FollowTaken {
+	submission: string;
+	/** A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts. */
+	text: string;
+}
+
+/** A message waiting for the agent. */
+export interface FollowWaiting {
+	/** A label, as `taken` has: its first line, of 200 characters at most. */
+	text: string;
+	kind: "steering" | "followUp";
+	/** The client's number of it; absent for one typed in the terminal or sent without one. */
+	submission?: string;
+}
+
 /** What a phone shows of a session around its transcript; a field without a value is absent. */
 export interface FollowStatus {
 	sessionId?: string;
 	title?: string;
+	/** Where it works now: a `/move` changes it. */
+	cwd?: string;
 	model?: FollowModel;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	thinkingLevels?: ConfiguredThinkingLevel[];
@@ -848,16 +870,26 @@ export interface FollowStatus {
 	contextWindow?: number;
 	/** Rounded, so that it changes seldom. */
 	contextPercent?: number;
+	/** Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read. */
+	cacheHitPercent?: number;
 	steering?: string[];
 	followUp?: string[];
 	todos?: TodoPhase[];
 	goal?: FollowGoal;
-	/** Every running agent and the last ones that ended. */
+	/** Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole. */
 	agents?: FollowAgent[];
+	/** For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list. */
+	agentsGone?: string[];
 	usageLimit?: UsageLimitState;
 	/** US dollars, to the cent. */
 	cost?: number;
 	retry?: FollowRetry;
+	/** Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits. */
+	waiting?: FollowWaiting[];
+	/** What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions. */
+	taken?: FollowTaken[];
+	/** From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers. */
+	asking?: boolean;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -873,6 +905,8 @@ export interface FollowSnapshot {
 	leaf?: string;
 	/** The reply being written: the frames that told of it so far, or of its end. */
 	reply?: LiveFrame[];
+	/** From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole. */
+	agentChanges?: boolean;
 }
 
 /** Another conversation is on screen now, or this one was rewound. */
@@ -1039,6 +1073,8 @@ export interface HandoffResult {
 /** `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows. */
 export interface PromptAck {
 	agentInvoked?: boolean;
+	/** A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will. */
+	cancelled?: boolean;
 }
 
 export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
@@ -1314,6 +1350,10 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it. */
+	supportsRemoveWaitingMessage?: boolean;
+	/** `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit. */
+	supportsEditQueuedMessage?: boolean;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";
@@ -1953,23 +1993,46 @@ export interface PromptParams {
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
 	sessionId?: string;
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	submission?: string;
 }
 
 export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	submission?: string;
 }
 
 export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	submission?: string;
+}
+
+export interface EditQueuedMessageParams {
+	/** The number the client sent the message with. */
+	submission: string;
+	message: string;
+	/** Its pictures from now on: absent keeps those it has, `[]` removes them. */
+	images?: ImageContent[];
+}
+
+export interface EditQueuedMessageResult {
+	edited: boolean;
 }
 
 export interface RemoveQueuedMessageParams {
 	message: string;
 	queue: QueuedMessageQueue;
+}
+
+export interface RemoveWaitingMessageParams {
+	/** The number the client sent the message with. */
+	submission: string;
 }
 
 export interface PromoteQueuedMessageParams {
@@ -2058,6 +2121,8 @@ export interface GetEntryParams {
 export interface FollowParams {
 	after?: string;
 	limit?: number;
+	/** Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`. */
+	early?: boolean;
 }
 
 export interface SetTodosParams {
@@ -2372,9 +2437,11 @@ export interface GetBtwHistoryResult {
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
-	steer: { params: SteerParams; result: undefined };
-	follow_up: { params: FollowUpParams; result: undefined };
+	steer: { params: SteerParams; result: PromptAck };
+	follow_up: { params: FollowUpParams; result: PromptAck };
+	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
+	remove_waiting_message: { params: RemoveWaitingMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };
 	abort_and_prompt: { params: AbortAndPromptParams; result: undefined };

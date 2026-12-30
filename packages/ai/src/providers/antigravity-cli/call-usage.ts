@@ -12,6 +12,13 @@ export function conversationCallLogPath(geminiDir: string, id: string): string {
 }
 
 type TurnUsage = NonNullable<PromptResponse["usage"]>;
+
+/** What agy's log tells of the calls since the last reading. */
+export interface CallLogReading {
+	usage: TurnUsage;
+	/** agy compacted the conversation on its own: its log holds a `CHECKPOINT` record, the summary it goes on from. */
+	compacted: boolean;
+}
 const LOG_WATCH_INTERVAL_MS = 250;
 
 /**
@@ -20,17 +27,20 @@ const LOG_WATCH_INTERVAL_MS = 250;
  * vanish from the session's totals. agy also writes every model call of a conversation, with its
  * token counts, to a per-conversation log in the account's agy directory. This reads that log
  * forward from where it last stopped: each step reports the calls made since the previous step,
- * including calls of cancelled turns.
+ * including calls of cancelled turns, and whether agy compacted the conversation on its own meanwhile.
  */
 export class CallUsageLog {
+	readonly conversationId: string;
 	readonly #file: string;
 	/** Calls created before attaching (the log records whole seconds) belong to history, never this host. */
 	readonly #since: number;
 	#offset: number;
 	#usage: TurnUsage | undefined;
+	#compacted = false;
 
 	/** Starts after the calls already logged, so attaching to a loaded conversation counts nothing twice. */
 	constructor(geminiDir: string, conversationId: string, now = Date.now()) {
+		this.conversationId = conversationId;
 		this.#file = conversationCallLogPath(geminiDir, conversationId);
 		this.#since = Math.floor(now / 1000) * 1000;
 		this.#offset = fileSize(this.#file) ?? 0;
@@ -52,14 +62,16 @@ export class CallUsageLog {
 	}
 
 	/**
-	 * Sum of the calls logged since the last read, or undefined when agy keeps no such log (an older
-	 * or newer CLI layout), in which case the caller keeps agy's turn-end usage.
+	 * The calls logged since the last read, summed, and whether agy compacted meanwhile; undefined when agy keeps no
+	 * such log (an older or newer CLI layout), in which case the caller keeps agy's turn-end usage.
 	 */
-	take(): TurnUsage | undefined {
+	take(): CallLogReading | undefined {
 		this.#read();
 		const usage = this.#usage;
+		const compacted = this.#compacted;
 		this.#usage = undefined;
-		return usage;
+		this.#compacted = false;
+		return usage && { usage, compacted };
 	}
 
 	#read(onError?: (message: string) => void): void {
@@ -95,9 +107,11 @@ export class CallUsageLog {
 				onError?.(record.error);
 				continue;
 			}
-			usage.inputTokens += record.input;
-			usage.cachedReadTokens = (usage.cachedReadTokens ?? 0) + record.cached;
-			usage.outputTokens += record.output;
+			if (record.checkpoint) this.#compacted = true;
+			if (!record.calls) continue;
+			usage.inputTokens += record.calls.input;
+			usage.cachedReadTokens = (usage.cachedReadTokens ?? 0) + record.calls.cached;
+			usage.outputTokens += record.calls.output;
 		}
 		usage.totalTokens = usage.inputTokens + (usage.cachedReadTokens ?? 0) + usage.outputTokens;
 	}
@@ -111,11 +125,14 @@ function fileSize(file: string): number | undefined {
 	}
 }
 
-/** Native retry messages and model-call token counts share the same file and cursor. */
+/**
+ * Native retry messages, model-call token counts and agy's own compactions (`CHECKPOINT`, whose summary is a call
+ * too) share the same file and cursor.
+ */
 function parseRecord(
 	line: string,
 ):
-	| { createdAt: number; input: number; cached: number; output: number }
+	| { createdAt: number; checkpoint: boolean; calls: { input: number; cached: number; output: number } | undefined }
 	| { createdAt: number; error: string }
 	| undefined {
 	let record: unknown;
@@ -130,11 +147,16 @@ function parseRecord(
 	if (record.source === "SYSTEM" && record.type === "ERROR_MESSAGE" && typeof record.error === "string") {
 		return { createdAt, error: record.error };
 	}
-	if (typeof record.input_tokens !== "number") return undefined;
+	const checkpoint = record.source === "SYSTEM" && record.type === "CHECKPOINT";
+	if (typeof record.input_tokens !== "number")
+		return checkpoint ? { createdAt, checkpoint, calls: undefined } : undefined;
 	return {
 		createdAt,
-		input: record.input_tokens,
-		cached: typeof record.cache_read_tokens === "number" ? record.cache_read_tokens : 0,
-		output: typeof record.output_tokens === "number" ? record.output_tokens : 0,
+		checkpoint,
+		calls: {
+			input: record.input_tokens,
+			cached: typeof record.cache_read_tokens === "number" ? record.cache_read_tokens : 0,
+			output: typeof record.output_tokens === "number" ? record.output_tokens : 0,
+		},
 	};
 }
