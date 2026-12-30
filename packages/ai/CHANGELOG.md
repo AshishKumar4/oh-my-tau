@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Anthropic native compaction now replays its file lists before a message written in the same millisecond as the summary. Before, they went to the end of the request, after any message a context hook adds, and the next compaction request did not match the request the kept thinking was signed against
 - Claude Opus 5.6 and Sonnet 5.6 streams no longer stall out while the model reasons silently: the empty thinking deltas they send until a summary is ready now count as progress for up to an hour
 - Claude Opus 5.6 and Sonnet 5.6 replies that end with `schema_enforcement_failed` are now treated as failed and retried instead of being accepted with invalid tool input
 - Antigravity CLI sessions no longer return to the previous account after a sign-in made while `agy` could not reach the system keyring: OMP starts `agy` on the newer copy of its sign-in, and stops idle `agy` processes left on the old account before their token refresh can overwrite the new one

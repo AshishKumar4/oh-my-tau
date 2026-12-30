@@ -2424,7 +2424,7 @@ export async function compact(
 				...(previousPayload.filesText
 					? [{ text: previousPayload.filesText, after: previousSummaryMessage.timestamp }]
 					: []),
-			].filter(files => files.after >= filesDueBefore);
+			].filter(files => files.after > filesDueBefore);
 			if (carried.length > 0) nativeRetainedFiles = carried;
 		}
 		await ensureExtraContext();

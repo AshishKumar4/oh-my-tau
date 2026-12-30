@@ -1405,7 +1405,10 @@ export interface AnthropicCompactionPayload {
 /** File metadata replayed at a fixed point of a natively compacted conversation. */
 export interface AnthropicCompactionFiles {
 	text: string;
-	/** Replays before the first message created after this time (ms). */
+	/**
+	 * Replays before the first message created after this time (ms). The retained tail was written before the summary
+	 * committed, so a message stamped in the summary's own millisecond came after it.
+	 */
 	after: number;
 }
 

@@ -4783,9 +4783,9 @@ function encodeAnthropicMessages(
 		// The payload bypassed `transformMessages`, so it takes the same credential redaction here.
 		params.push({ role: "user", content: redactSensitiveCredentials(filesText) });
 	};
-	const flushCompactionFiles = (before: number): void => {
-		const due = pendingCompactionFiles.filter(files => files.after < before);
-		pendingCompactionFiles = pendingCompactionFiles.filter(files => files.after >= before);
+	const flushCompactionFiles = (created: number): void => {
+		const due = pendingCompactionFiles.filter(files => files.after <= created);
+		pendingCompactionFiles = pendingCompactionFiles.filter(files => files.after > created);
 		for (const files of due) pushCompactionFiles(files.text);
 	};
 	// Summaries without `exactTail` replay their metadata after the first param
