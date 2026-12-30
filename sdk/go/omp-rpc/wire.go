@@ -9533,6 +9533,18 @@ func (c Commands) SuperviseRelease(ctx context.Context, p SuperviseReleaseComman
 	return c.call(ctx, "supervise_release", p, 0, nil)
 }
 
+// SuperviseOwnCommand holds the parameters of "supervise_own".
+type SuperviseOwnCommand struct {
+	Conversation string  `json:"conversation"`
+	Owned        bool    `json:"owned"`
+	Prior        *string `json:"prior"`
+}
+
+// SuperviseOwn sends "supervise_own": The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.
+func (c Commands) SuperviseOwn(ctx context.Context, p SuperviseOwnCommand) error {
+	return c.call(ctx, "supervise_own", p, 0, nil)
+}
+
 // SupervisorSayCommand holds the parameters of "supervisor_say".
 type SupervisorSayCommand struct {
 	Supervisor   string  `json:"supervisor"`

@@ -6033,6 +6033,14 @@ pub struct SuperviseReleaseParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseOwnParams {
+	pub conversation: String,
+	pub owned: bool,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SupervisorSayParams {
 	pub supervisor: String,
 	pub token: String,
@@ -7302,6 +7310,26 @@ pub struct SuperviseReleaseCommand {
 
 impl Command for SuperviseReleaseCommand {
 	const NAME: &'static str = "supervise_release";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseOwnCommand {
+	pub conversation: String,
+	pub owned: bool,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
+}
+
+impl Command for SuperviseOwnCommand {
+	const NAME: &'static str = "supervise_own";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = ();
 

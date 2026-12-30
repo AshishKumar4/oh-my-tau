@@ -35,6 +35,7 @@ import { tmuxWorkspace } from "../home/tmux";
 import { InputStream, type Recipient, type Ticket } from "../home/input-stream";
 import { CHANGED, ChangedError } from "../home/tmux-server";
 import { type Answer, isSamePane, type PaneRef } from "../home/workspace";
+import { askToSupervise } from "../supervisor/session-link";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -65,7 +66,7 @@ import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
-const FEATURES: readonly string[] = ["terminals", "input-stream", "folders"];
+const FEATURES: readonly string[] = ["terminals", "input-stream", "folders", "supervise"];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
 const FOLDERS_LIMIT = 200;
@@ -136,6 +137,8 @@ export interface HubSession {
 	asks?: string;
 	/** False for a session of an older build, which can be read but not written to. */
 	controllable: boolean;
+	/** The conversation (`sessionId`) that supervises it. */
+	supervisedBy?: string;
 }
 
 /** How a command went: where tmux has the keys after it, or why it did not run. */
@@ -886,6 +889,7 @@ export class Hub {
 					? peer.agents.filter(agent => agent.status === "running").length
 					: (facts?.agents?.length ?? 0),
 				controllable: live !== undefined,
+				supervisedBy: this.#peers.get(pid)?.supervisedBy?.supervisor,
 			};
 			return [session];
 		});
@@ -1134,6 +1138,18 @@ export class Hub {
 				if (typeof name !== "string" || !/^report-[0-9A-Fa-f-]{36}$/.test(name) || typeof value !== "string")
 					throw new Error("Not a report");
 				await Bun.write(path.join(getLogsDir(), `phone-${name}.json`), value);
+				return {};
+			}
+			case "supervise": {
+				const { conversation, supervisor } = request;
+				const prior = typeof request.prior === "string" ? request.prior : null;
+				if (typeof conversation !== "string") throw new Error("Name a session");
+				// Who takes it, or who lets go of it: that session does it, as `/supervise` in it does.
+				const by = typeof supervisor === "string" ? supervisor : prior;
+				if (by === null) return {};
+				const peer = [...this.#peers.values()].find(({ sessionId }) => sessionId === by);
+				if (!peer) throw new Error("The session that supervises does not run");
+				await askToSupervise(peer.pid, { conversation, owned: typeof supervisor === "string", prior });
 				return {};
 			}
 			case "answer": {

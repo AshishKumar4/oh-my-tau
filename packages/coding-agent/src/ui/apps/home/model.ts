@@ -57,6 +57,8 @@ export interface HomeRow {
 	/** Epoch ms since when it is as it is. */
 	since: number;
 	session?: HubSession;
+	/** What supervises it, by name. */
+	supervisor?: string;
 	window?: TerminalWindow;
 	/** What Home shows and opens of it: the pane of the session, or the one that was active in the window. */
 	pane?: TerminalPane;
@@ -79,10 +81,13 @@ export interface Choice {
 	at?: number;
 }
 
-export type Mode = "list" | "find" | "session" | "terminal" | "resume" | "rename" | "end";
+/** The choice of no supervisor. */
+const NOBODY = "nobody";
+
+export type Mode = "list" | "find" | "session" | "terminal" | "resume" | "supervise" | "rename" | "end";
 /** The modes that pick one of {@link HomeModel.choices}. */
-const CHOOSING: ReadonlySet<Mode> = new Set<Mode>(["session", "terminal", "resume"]);
-const TYPING: ReadonlySet<Mode> = new Set<Mode>(["find", "session", "terminal", "resume", "rename"]);
+const CHOOSING: ReadonlySet<Mode> = new Set<Mode>(["session", "terminal", "resume", "supervise"]);
+const TYPING: ReadonlySet<Mode> = new Set<Mode>(["find", "session", "terminal", "resume", "supervise", "rename"]);
 
 /** Where the user is: the list of the sidebar, or the window beside it. */
 export type Focus = "sidebar" | "window";
@@ -238,6 +243,11 @@ function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow
 			window,
 			pane: window?.panes.find(pane => pane.tty === tty),
 		});
+	}
+	const names = new Map(rows.map(row => [row.session?.sessionId, row.name] as const));
+	for (const row of rows) {
+		const by = row.session?.supervisedBy;
+		if (by !== undefined) row.supervisor = names.get(by) ?? "a session not running now";
 	}
 	for (const window of windows) {
 		if (taken.has(window.id)) continue;
@@ -879,7 +889,9 @@ export class HomeModel {
 			if (!row) return;
 			this.#askedAt = Infinity;
 		}
-		if (CHOOSING.has(mode)) {
+		if (mode === "supervise" && !row?.session?.sessionId)
+			return this.say("Only a session can have a supervisor.", true);
+		if (mode === "session" || mode === "terminal" || mode === "resume") {
 			this.#recent = this.#options.hub.ask("recent");
 			// Whoever needs it hears of it; for a typed path nobody does.
 			this.#recent.catch(() => {});
@@ -890,9 +902,14 @@ export class HomeModel {
 	async #readChoices(): Promise<void> {
 		const turn = ++this.#choicesTurn;
 		const typed = this.input.peek().trim();
-		const isResuming = this.mode.peek() === "resume";
+		const mode = this.mode.peek();
 		await this.#do(async () => {
-			const choices = isResuming ? await this.#savedSessions(typed) : await this.#folders(typed);
+			const choices =
+				mode === "supervise"
+					? this.#supervisors(typed)
+					: mode === "resume"
+						? await this.#savedSessions(typed)
+						: await this.#folders(typed);
 			if (turn === this.#choicesTurn) this.choices.set(choices);
 		});
 	}
@@ -924,6 +941,20 @@ export class HomeModel {
 			.map(saved => ({ ...saved, key: saved.sessionId, label: plain(saved.title), detail: shown(saved.cwd) }));
 	}
 
+	/** Who can supervise the row asked about: every other session, and nobody where one does. */
+	#supervisors(typed: string): Choice[] {
+		const subject = this.#subject?.session;
+		const others = this.#all().flatMap(({ key, name, topic, session }): Choice[] =>
+			session?.sessionId && session.pid !== subject?.pid
+				? [{ key, label: name, detail: topic, cwd: session.cwd ?? session.project, sessionId: session.sessionId }]
+				: [],
+		);
+		const nobody = { key: NOBODY, label: "Nobody", detail: "It goes on without a supervisor", cwd: "" };
+		return [...others, ...(subject?.supervisedBy === undefined ? [] : [nobody])].filter(({ label, detail }) =>
+			`${label} ${detail}`.toLowerCase().includes(typed.toLowerCase()),
+		);
+	}
+
 	/** The choices for what is typed now. A path pasted a moment ago has not been looked at yet. */
 	async #choicesOfNow(): Promise<readonly Choice[] | undefined> {
 		const turn = this.#choicesTurn;
@@ -943,7 +974,9 @@ export class HomeModel {
 		const choices = await this.#choicesOfNow();
 		const choice = key === undefined ? choices?.[this.choice()] : choices?.find(other => other.key === key);
 		if (!choice || this.#closing) return;
+		const subject = this.#subject;
 		this.#show("list");
+		if (mode === "supervise") return this.#supervise(subject, choice);
 		const live = this.#all().find(row => choice.sessionId && row.session?.sessionId === choice.sessionId);
 		if (live) return this.open(live);
 		const starting = this.#do(async () => {
@@ -966,6 +999,21 @@ export class HomeModel {
 		this.#starting.add(starting);
 		await starting;
 		this.#starting.delete(starting);
+	}
+
+	async #supervise(row: HomeRow | undefined, choice: Choice): Promise<void> {
+		const session = row?.session;
+		if (!row || !session?.sessionId || session.supervisedBy === choice.sessionId) return;
+		await this.#do(async () => {
+			await this.#options.hub.ask("supervise", {
+				conversation: session.sessionId,
+				supervisor: choice.sessionId ?? null,
+				prior: session.supervisedBy ?? null,
+			});
+			this.say(
+				choice.key === NOBODY ? `${row.name} has no supervisor now.` : `${choice.label} supervises ${row.name}.`,
+			);
+		});
 	}
 
 	async #rename(): Promise<void> {
@@ -1470,7 +1518,7 @@ export class HomeModel {
 		if (id === "backspace") this.#type([...typed].slice(0, -1).join(""));
 		else if (id === "ctrl+u") this.#type("");
 		else if (id === "ctrl+w" || id === "alt+backspace") this.#type(typed.replace(/[^\s/]*[\s/]*$/, ""));
-		else if (id === "tab" && this.isChoosing() && this.mode.peek() !== "resume") void this.#complete();
+		else if (id === "tab" && /^(session|terminal)$/.test(this.mode.peek())) void this.#complete();
 		else if (text && !/[\x00-\x1f\x7f]/.test(text)) this.#type(typed + text);
 		else return false;
 		return true;
@@ -1484,6 +1532,7 @@ export class HomeModel {
 		else if (id === "t") this.enter("terminal");
 		else if (id === "r") this.enter("resume");
 		else if (id === "e") this.enter("rename");
+		else if (id === "s") this.enter("supervise");
 		else if (id === "x") this.enter("end");
 		else if (id === "/") this.enter("find");
 		else if (id === "q") this.#options.quit();

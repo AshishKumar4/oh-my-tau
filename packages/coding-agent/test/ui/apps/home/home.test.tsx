@@ -1150,6 +1150,29 @@ test("starts and resumes sessions, and goes to them", async () => {
 	expect(home.asked("start")[2]).toMatchObject({ cwd: import.meta.dir });
 });
 
+test("gives a session its supervisor, another one, and none", async () => {
+	const home = await open([session(1, "docs", "idle"), session(2, "api", "idle"), session(3, "boss", "idle")], []);
+	const docs = (supervisedBy?: string) =>
+		home.send({ t: "sessions", changed: [{ ...session(1, "docs", "idle"), supervisedBy }] });
+	expect(home.screen()).toContain("Work on docs");
+	// Not itself, and nobody only once somebody does.
+	await home.press("s");
+	expect(home.screen()).toContain("docs: Supervised by");
+	expect(home.screen()).not.toContain("Nobody");
+	await home.press("b", "o", "s", "enter");
+	expect(home.asked("supervise")).toMatchObject([{ conversation: "id-1", supervisor: "id-3", prior: null }]);
+	docs("id-3");
+	expect(home.screen()).toContain("↳ boss");
+	// What it was seen under goes along: a supervisor it has by then is not taken away unseen.
+	await home.press("s", "a", "p", "i", "enter");
+	expect(home.asked("supervise")[1]).toMatchObject({ conversation: "id-1", supervisor: "id-2", prior: "id-3" });
+	docs("id-2");
+	await home.press("s", "n", "o", "b", "o", "d", "y", "enter");
+	expect(home.asked("supervise")[2]).toMatchObject({ conversation: "id-1", supervisor: null, prior: "id-2" });
+	docs(undefined);
+	expect(home.screen()).not.toContain("↳");
+});
+
 test("ends only what was asked about, and only after a yes", async () => {
 	const home = await open(
 		[session(1, "docs", "idle"), session(2, "api", "working")],

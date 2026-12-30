@@ -38,6 +38,7 @@ import { EMPTY_MESSAGE_REFUSAL } from "../session/queued-messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
+import { supervisorOf } from "../supervisor";
 import { idEnd, sessionName } from "../supervisor/names";
 import { type Supervised, supervisedOf, type Terminal } from "../supervisor/supervised";
 import { Follower } from "./follower";
@@ -255,16 +256,24 @@ export class SessionClient {
 							.find(peer => peer.sessionId === conversation)?.supervisedBy?.supervisor,
 				);
 				agentMesh()?.republish();
-				this.#ctx.showStatus(`Supervised by ${this.#supervisorName(command.supervisor)} from now on.`);
+				this.#ctx.showStatus(`Supervised by ${this.#nameOf(command.supervisor)} from now on.`);
 				return rpcSuccess(id, command.type, held);
 			}
 			case "supervise_release":
 				if (await this.#supervised(command).release(command)) {
 					agentMesh()?.republish();
 					// As quiet as its start.
-					this.#ctx.showStatus(`No longer supervised by ${this.#supervisorName(command.supervisor)}.`);
+					this.#ctx.showStatus(`No longer supervised by ${this.#nameOf(command.supervisor)}.`);
 				}
 				return rpcSuccess(id, command.type);
+			case "supervise_own": {
+				const supervisor = supervisorOf(session);
+				if (!supervisor) return rpcError(id, command.type, "This session cannot supervise");
+				await supervisor.change(command.conversation, command.owned, command.prior);
+				const name = this.#nameOf(command.conversation);
+				this.#ctx.showStatus(command.owned ? `Supervising ${name} too.` : `No longer supervising ${name}.`);
+				return rpcSuccess(id, command.type);
+			}
 			case "supervisor_say":
 				return this.#supervisorSay(command);
 
@@ -317,11 +326,11 @@ export class SessionClient {
 		}
 	}
 
-	/** The supervisor's conversation `supervisor` as the room names it among the sessions. */
-	#supervisorName(supervisor: string): string {
+	/** The session of `conversation` as the room names it among the others. */
+	#nameOf(conversation: string): string {
 		const peers = agentMesh()?.peers({ allProjects: true }) ?? [];
-		const by = peers.find(peer => peer.sessionId === supervisor);
-		return by ? sessionName(by, peers) : idEnd({ sessionId: supervisor });
+		const peer = peers.find(each => each.sessionId === conversation);
+		return peer ? sessionName(peer, peers) : idEnd({ sessionId: conversation });
 	}
 
 	#supervised(command: RpcCommand): Supervised {

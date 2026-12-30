@@ -2038,6 +2038,12 @@ export interface SuperviseReleaseParams {
 	token: string;
 }
 
+export interface SuperviseOwnParams {
+	conversation: string;
+	owned: boolean;
+	prior: string | null;
+}
+
 export interface SupervisorSayParams {
 	supervisor: string;
 	token: string;
@@ -2483,6 +2489,7 @@ export interface RpcWireCommands {
 	follow_up: { params: FollowUpParams; result: PromptAck };
 	supervise_assign: { params: SuperviseAssignParams; result: SuperviseAssignResult };
 	supervise_release: { params: SuperviseReleaseParams; result: undefined };
+	supervise_own: { params: SuperviseOwnParams; result: undefined };
 	supervisor_say: { params: SupervisorSayParams; result: SupervisorSayResult };
 	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };

@@ -23,7 +23,7 @@ A frame the paired transport cannot take any more, as of a phone that reads noth
 ## The first frame
 
 ```json
-{"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream"],"home":"/home/me"}
+{"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream","folders","supervise"],"home":"/home/me"}
 ```
 
 `name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)). `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
@@ -52,6 +52,7 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 | `{op:"folders", path}` | `{folders}`: whole paths of the folders that continue `path` as typed so far (`~/wo`, or `~/work/` for that folder and those in it), at most 200, hidden ones once their dot is typed. Only with the feature `folders` |
 | `{op:"start", cwd, sessionId?}` | A new session in `cwd`, or the saved one resumed: `{pid, window}` |
 | `{op:"end", pid}` | `{}`; the session saves and ends |
+| `{op:"supervise", conversation, supervisor, prior}` | `{}`; the session of `conversation` is supervised by that of `supervisor` (both a `sessionId`; null: by none) from now on. `prior` is the supervisor the user saw it under, null for none: refused when it has another by now. A session's `supervisedBy` tells it. With `supervise` in `features` |
 | `{op:"answer", pid, response}` | `{}`; the answer to the question the session asks |
 | `{op:"set", setting, value}` | `{}`; `value` `null` resets it |
 | `{op:"hold" \| "use" \| "unblock", provider, credentialId, ...}` | `{}`; accounts |

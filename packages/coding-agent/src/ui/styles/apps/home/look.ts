@@ -59,6 +59,7 @@ const CHOOSER_TITLES: Partial<Record<Mode, string>> = {
 	session: "New session in",
 	terminal: "New terminal in",
 	resume: "Resume",
+	supervise: "Supervised by",
 };
 
 /** A row of a column. A click anywhere on it does `act`. */
@@ -151,9 +152,10 @@ function listLines(model: HomeModel, cx: PaintContext, palette: Palette, width: 
 				const name = `\x1b[1m${palette.fg(isSelected ? hue : palette.ink)}${row.name}\x1b[22m`;
 				const quiet = plain(below(row, model) ?? "");
 				const tone = row.section === "asks" ? palette.attention : palette.quiet;
+				const by = row.supervisor ? ` ${palette.fg(palette.faint)}↳ ${row.supervisor}` : "";
 				lines.push({
 					act,
-					text: line(`${tile} ${spread(`${name} ${sign(row, model, cx, palette)}`, when, inner)}`),
+					text: line(`${tile} ${spread(`${name} ${sign(row, model, cx, palette)}${by}`, when, inner)}`),
 				});
 				lines.push({ act, text: line(`    ${palette.fg(tone)}${truncate(quiet, inner)}`) });
 			}
@@ -369,6 +371,7 @@ function facts(row: HomeRow): string {
 		session?.contextPercent !== undefined && `${Math.round(session.contextPercent)}% context`,
 		session?.todos && `${session.todos[0]} of ${session.todos[1]} done`,
 		agents > 0 && `${agents} agent${agents === 1 ? "" : "s"}`,
+		row.supervisor && `supervised by ${row.supervisor}`,
 		!session && window?.command && plain(window.command),
 	]
 		.filter(Boolean)
@@ -390,10 +393,12 @@ function rowLines(row: HomeRow, model: HomeModel, palette: Palette): Line[] {
 
 function chooserLines(model: HomeModel, cx: PaintContext, palette: Palette, width: number, height: number): Line[] {
 	const choices = model.choices();
-	const title = CHOOSER_TITLES[model.mode()] ?? "";
+	const mode = model.mode();
+	const about = mode === "supervise" ? `${model.subject()?.name ?? ""}: ` : "";
+	const title = `${about}${CHOOSER_TITLES[mode] ?? ""}`;
 	const typed =
 		model.input() ||
-		`${palette.fg(palette.faint)}${model.mode() === "resume" ? "Part of its title" : "A name, or a path such as ~/work"}`;
+		`${palette.fg(palette.faint)}${mode === "resume" ? "Part of its title" : mode === "supervise" ? "Part of a session's name" : "A name, or a path such as ~/work"}`;
 	const lines: Line[] = [
 		blank,
 		{ text: ` \x1b[1m${palette.fg(palette.ink)}${title}\x1b[22m` },
@@ -454,6 +459,7 @@ const KEYS: readonly KeyGroup[] = [
 			["t", "new terminal"],
 			["r", "resume"],
 			["e", "rename"],
+			["s", "supervised by"],
 			["x", "end, close"],
 			["/", "find"],
 			["1…9", "answer"],

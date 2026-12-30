@@ -18,6 +18,7 @@ interface HubAnswers {
 	start: { pid: number; window: string };
 	answer: undefined;
 	end: undefined;
+	supervise: undefined;
 }
 
 type HubOp = keyof HubAnswers;

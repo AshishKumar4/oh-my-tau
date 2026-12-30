@@ -144,11 +144,26 @@ export const socketCourier: Courier = {
 	},
 };
 
-async function exchange(peer: MeshPeer, command: Frame & { type: string }, current: () => boolean): Promise<unknown> {
+/**
+ * Tells the session of process `pid` that the owner has it supervise `conversation` too, or no longer; `prior` is the
+ * supervisor they saw it under.
+ */
+export async function askToSupervise(
+	pid: number,
+	request: { conversation: string; owned: boolean; prior: string | null },
+): Promise<void> {
+	await exchange({ pid }, { type: "supervise_own", ...request }, () => true);
+}
+
+async function exchange(
+	peer: { pid: number },
+	command: Frame & { type: string },
+	current: () => boolean,
+): Promise<unknown> {
 	using link = new SessionLink(peer.pid);
 	const { supportsSupervision } = await link.ready();
 	if (!supportsSupervision) {
-		throw new Refused("It runs an omp that takes no supervisor: it is read only for you.");
+		throw new Refused("It runs an older version, without supervision, until it is restarted.");
 	}
 	// Asked right before it goes: what changed while the line opened sends nothing.
 	if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");

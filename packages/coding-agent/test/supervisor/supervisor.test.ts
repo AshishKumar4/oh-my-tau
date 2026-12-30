@@ -33,7 +33,7 @@ import { Supervised, SUPERVISED_BY_TYPE } from "@oh-my-pi/pi-coding-agent/superv
 import { bindSupervisor } from "@oh-my-pi/pi-coding-agent/supervisor/index";
 import { handleSuperviseTui } from "@oh-my-pi/pi-coding-agent/supervisor/supervise-command";
 import { Supervisor } from "@oh-my-pi/pi-coding-agent/supervisor/supervisor";
-import { SUPERVISION_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/supervision";
+import { SUPERVISION_TYPE, supervisionOf } from "@oh-my-pi/pi-coding-agent/supervisor/supervision";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { until } from "../home/lab";
@@ -1767,6 +1767,51 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				records.push(words("u1", "Indent with tabs.", Date.now()), answer("a1", "All tabs.", Date.now()));
 				await supervisor.look();
 				expect(supervisor.status()).toContain("claims");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("takes a session in beside those it owns, and lets go of that one alone", async () => {
+			const session = scripted([]);
+			const { session: agent, authStorage } = supervisorSession(home);
+			// As the room tells it: a session that took a supervisor shows it.
+			const room = (): MeshPeer[] =>
+				session
+					.room()
+					.flatMap(peer =>
+						[peer, { ...peer, pid: 2, sessionId: "other", title: "Other" }].map(each =>
+							session.assigned.some(({ conversation }) => conversation === each.sessionId)
+								? { ...each, supervisedBy: { supervisor: agent.sessionManager.getSessionId(), since: 1 } }
+								: each,
+						),
+					);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims: async () => [],
+				room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			const owns = () =>
+				supervisionOf(agent.sessionManager.getEntriesView(), supervisor.sessionId)?.owns.map(
+					each => each.sessionId,
+				);
+			try {
+				// Asked one right after the other, as two clicks are: neither undoes the other.
+				await Promise.all([supervisor.change("child", true, null), supervisor.change("other", true, "boss")]);
+				expect(owns()).toEqual(["child", "other"]);
+				expect(session.assigned).toEqual([
+					{ conversation: "child", prior: null },
+					{ conversation: "other", prior: "boss" },
+				]);
+				await expect(supervisor.change("gone", true, null)).rejects.toThrow("does not run");
+				await supervisor.change("child", false, supervisor.sessionId);
+				expect(owns()).toEqual(["other"]);
+				expect(session.released).toEqual(["child"]);
 			} finally {
 				supervisor.close();
 				await agent.dispose();

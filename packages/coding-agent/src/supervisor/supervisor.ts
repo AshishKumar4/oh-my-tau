@@ -224,6 +224,8 @@ export class Supervisor {
 	#beatCounts: (sessionId: string) => boolean = () => false;
 	/** Looks run one at a time. */
 	#looking: Promise<void> = Promise.resolve();
+	/** Changes of what it owns that the owner makes from outside run one at a time. */
+	#changes: Promise<void> = Promise.resolve();
 	/** What changes its ledgers or writes into a session runs one at a time. */
 	#writing: Promise<void> = Promise.resolve();
 
@@ -406,6 +408,25 @@ export class Supervisor {
 			throw error;
 		}
 		await this.#take(epoch, { supervisor: epoch.supervisor, owns, releasing: epoch.releasing });
+	}
+
+	/**
+	 * Owns `conversation` beside what it owns now, or no longer; one such change after the other, each from what the one
+	 * before left. `prior`: the supervisor the owner saw it under.
+	 */
+	change(conversation: string, owned: boolean, prior: string | null): Promise<void> {
+		const change = this.#changes.then(async () => {
+			const now = supervisionOf(this.#session.sessionManager.getEntriesView(), this.sessionId)?.owns ?? [];
+			const others = now.filter(each => each.sessionId !== conversation);
+			if (!owned) return others.length < now.length ? this.own(others) : undefined;
+			const candidates = this.candidates();
+			const peer = candidates.find(each => each.sessionId === conversation);
+			if (!peer) throw new ToolError("It does not run any more.");
+			const title = sessionName(peer, candidates);
+			await this.own([...others, { sessionId: conversation, title, file: peer.sessionFile ?? undefined, prior }]);
+		});
+		this.#changes = change.catch(() => {});
+		return change;
 	}
 
 	/** Lets go of those of `releasing` that run; those that do not, or would not hear it, stay. */

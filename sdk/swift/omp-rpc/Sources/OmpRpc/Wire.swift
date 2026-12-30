@@ -8840,6 +8840,29 @@ extension Wire {
 			}
 		}
 
+		/// The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.
+		public struct SuperviseOwn: WireCommand {
+			public typealias Response = NoData
+			public static let name = "supervise_own"
+			public var conversation: String
+			public var owned: Bool
+			public var prior: String?
+
+			public init(conversation: String, owned: Bool, prior: String? = nil) {
+				self.conversation = conversation
+				self.owned = owned
+				self.prior = prior
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(conversation, forKey: "conversation")
+				try object.encode(owned, forKey: "owned")
+				try object.encode(prior, forKey: "prior")
+			}
+		}
+
 		/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A refusal is `refused`, why, and `passes` when it passes by itself: with the session's next answer, or at `passes.at` (Unix ms) when time alone ends it; the message is not kept, and goes only when sent again. A `submission` the session knows already is answered as taken, once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
 		public struct SupervisorSay: WireCommand {
 			public typealias Response = Wire.SupervisorSayResult

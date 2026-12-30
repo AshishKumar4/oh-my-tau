@@ -4406,6 +4406,14 @@ class WireClient:
         params["token"] = token
         self._command("supervise_release", params)
 
+    def supervise_own(self, conversation: str, *, owned: bool, prior: str | None) -> None:
+        """The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only."""
+        params: dict[str, object] = {}
+        params["conversation"] = conversation
+        params["owned"] = owned
+        params["prior"] = prior
+        self._command("supervise_own", params)
+
     def supervisor_say(self, supervisor: str, token: str, conversation: str, message: str, submission: str, *, read: str | None = None, item: str | None = None) -> SupervisorSayResult:
         """A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A refusal is `refused`, why, and `passes` when it passes by itself: with the session's next answer, or at `passes.at` (Unix ms) when time alone ends it; the message is not kept, and goes only when sent again. A `submission` the session knows already is answered as taken, once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out."""
         params: dict[str, object] = {}
