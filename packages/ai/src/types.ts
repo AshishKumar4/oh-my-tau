@@ -1405,10 +1405,7 @@ export interface AnthropicCompactionPayload {
 /** File metadata replayed at a fixed point of a natively compacted conversation. */
 export interface AnthropicCompactionFiles {
 	text: string;
-	/**
-	 * Replays before the first message created after this time (ms). The retained tail was written before the summary
-	 * committed, so a message stamped in the summary's own millisecond came after it.
-	 */
+	/** Replays before the first message created after this time (ms). */
 	after: number;
 }
 
@@ -1511,6 +1508,11 @@ export interface UserMessage {
 	 * of the user's own words leave such a message out.
 	 */
 	sentBy?: string;
+	/**
+	 * What the user typed when a command or prompt template turned it into the content the model reads (`/review x`
+	 * expanded): readers of the user's own words read this instead. Never sent to the model.
+	 */
+	authored?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds

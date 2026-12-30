@@ -40,6 +40,7 @@ import {
 	type HookMessage,
 	type PythonExecutionMessage,
 } from "../session/messages";
+import { transcriptMessageOf } from "../session/branch-file";
 import { renderTranscriptFile } from "../session/transcript-render-client";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
@@ -439,7 +440,15 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (url.search) {
 			const file = context?.sessionFile;
 			if (!file) throw new Error("history://current with a view option requires a persisted session");
-			const content = await renderTranscriptFile(file, historyViewOptions(url, "# Current branch"));
+			const options = historyViewOptions(url, "# Current branch");
+			// The file is written once the first answer is; until then the session holds the branch alone.
+			const branch = (await Bun.file(file).exists()) ? undefined : context?.session?.sessionManager?.getBranch();
+			const content = branch
+				? renderTranscriptMessages(
+						branch.flatMap(entry => transcriptMessageOf(entry) ?? []),
+						options,
+					).text
+				: (await renderTranscriptFile(file, options)).text;
 			return {
 				url: url.href,
 				content,
@@ -512,8 +521,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const title = `# ${ref.id} (${ref.status})`;
 		// The file holds the whole branch, compacted turns included; a live session's messages start at its latest
 		// compaction, and reading its cold history back would keep it all in memory.
-		if (ref.sessionFile) {
-			const content = await renderTranscriptFile(ref.sessionFile, historyViewOptions(url, title));
+		// The file is written once the first answer is; until then a live session holds its history alone.
+		if (ref.sessionFile && (!ref.session || (await Bun.file(ref.sessionFile).exists()))) {
+			const content = (await renderTranscriptFile(ref.sessionFile, historyViewOptions(url, title))).text;
 			return {
 				url: url.href,
 				content,
@@ -583,7 +593,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findOnDisk(agentId, preferredArtifactDir);
 		if (!match) return undefined;
-		const content = await renderTranscriptFile(match.file, historyViewOptions(url, `# ${match.id} (on disk)`));
+		const content = (await renderTranscriptFile(match.file, historyViewOptions(url, `# ${match.id} (on disk)`))).text;
 		return {
 			url: "",
 			content,

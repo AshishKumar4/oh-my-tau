@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, CompactionCancelledError, type AgentOptions } from "@oh-my-pi/pi-agent-core";
+import { USER_WORDS_MESSAGE_TYPE } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -497,7 +498,9 @@ describe("experimental context management", () => {
 		await session.compact();
 		const messages = session.agent.state.messages;
 		// The older request comes back only among the user's words the boundary keeps, not as a request to answer.
-		const replayed = JSON.stringify(messages.filter(message => message.role !== "compactionSummary"));
+		const replayed = JSON.stringify(
+			messages.filter(message => !(message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE)),
+		);
 		expect(
 			messages.filter(
 				message =>

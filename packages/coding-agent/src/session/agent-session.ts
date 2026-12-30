@@ -1441,11 +1441,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#titleGenerationAbortController = new AbortController();
 	/** Judge the user's messages (see {@link AgentSessionConfig.judgeUserWords}). */
 	readonly #judgeUserWords: boolean;
+	/** Counts the session's transitions: what a judging pass started under ends with the next one. */
+	#conversationScope = 0;
 	/** Verdicts on the user's messages for the block a compaction keeps. */
 	readonly #userWordsJudge = new UserWordsJudge({
-		sessionId: () => this.sessionManager.getSessionId(),
+		scope: () => this.#conversationScope,
 		branch: () => this.sessionManager.getBranch(),
 		tokens: () => userWordsTokens(this.settings, this.model),
+		count: text => this.agent.tokenizer.countTokens(text),
 		// No session model: a message goes to the small model's provider, never to the session's own model.
 		judge: leadModel =>
 			resolveJudge({
@@ -7403,6 +7406,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
+		this.#conversationScope++;
+		this.#userWordsJudge.cancel();
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
@@ -10153,6 +10158,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** What the user typed, as the session's secrets policy lets it be stored. */
+	#authoredText(typed: string): string {
+		return this.#providerBoundary.obfuscateText(typed) ?? typed;
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
@@ -10252,6 +10262,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
+		// A command or template wrote the content; the user typed the line that asked for it.
+		const authored = templated === typedText ? undefined : this.#authoredText(typedText);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			templated,
@@ -10311,6 +10323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
+				authored,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
@@ -10387,6 +10400,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
+				authored,
 				preprocessed: { images: normalizedImages },
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -10419,6 +10433,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					role: "user" as const,
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
+					...(authored !== undefined && { authored }),
 					attribution: promptAttribution,
 					timestamp: submittedAt,
 				};
@@ -11512,6 +11527,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			richText: expanded === text ? options?.richText : undefined,
 			rawText: text,
+			authored: expanded === text ? undefined : text,
 			onPromptQueued: options?.onPromptQueued,
 		});
 		const tracked = preparing.then(
@@ -11577,6 +11593,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				richText: expandedText === text ? options?.richText : undefined,
 				rawText: text,
+				authored: expandedText === text ? undefined : text,
 				onPromptQueued: options?.onPromptQueued,
 			});
 			return;
@@ -11686,9 +11703,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const mode = options?.queue === "followUp" ? "followUp" : "steer";
-		return await this.#queueUserMessage(expandPromptTemplate(text, [...this.#promptTemplates]), images, mode, {
+		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
+		return await this.#queueUserMessage(expanded, images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
+			authored: expanded === text ? undefined : text,
 			requireActiveRun: true,
 			skipIdleDrain: true,
 		});
@@ -11725,6 +11744,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 *  it later. Defaults to `text` (the common case: no transformation ran,
 			 *  so raw and queued content are identical). */
 			rawText?: string;
+			/** What the user typed when a command or template wrote `text` ({@link UserMessage.authored}). */
+			authored?: string;
 			/** Original structured prompt for raw queue admission, or a previously prepared input. */
 			richText?: readonly RichTextPart[];
 			preparedInput?: { richText?: readonly RichTextPart[]; display: string; model: string; imageRefs?: number[] };
@@ -11762,6 +11783,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
+		const authored = options?.authored === undefined ? undefined : this.#authoredText(options.authored);
 		const preprocessed = options?.preprocessed;
 		// Captured before any await below so the aside branch can detect a
 		// newSession()/switchSession() that completed while image normalization
@@ -11825,6 +11847,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				role: "user",
 				content,
 				...(richText && { richText }),
+				...(authored !== undefined && { authored }),
 				attribution,
 				timestamp: timestamp ?? Date.now(),
 			};
@@ -11850,6 +11873,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
+			authored,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -11874,6 +11898,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
+		authored?: string,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -11881,6 +11906,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content,
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
+			...(authored !== undefined && { authored }),
 			attribution,
 			timestamp,
 		};

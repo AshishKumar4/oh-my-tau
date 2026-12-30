@@ -1,14 +1,22 @@
 /**
- * Every compaction keeps the user's own words it ends: chosen from the branch when it commits, sent with the summary
- * until the next compaction replaces them, never added to.
+ * Every compaction keeps the user's own words it ends: chosen from the branch when it commits, sent as a message of its
+ * own where the compaction stands, until the next compaction replaces it, never added to.
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { convertMessageToLlm, createCompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	convertMessageToLlm,
+	createCompactionSummaryMessage,
+	createUserWordsMessage,
+	USER_WORDS_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { userWordsOf } from "@oh-my-pi/pi-coding-agent/session/conversation";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -49,10 +57,22 @@ function say(manager: SessionManager, model: Model, text: string, extra: object 
 	return id;
 }
 
-/** The text the model reads of the session's compaction summary. */
-function summaryText(session: AgentSession): string {
-	const summary = session.buildDisplaySessionContext().messages.find(message => message.role === "compactionSummary");
-	return JSON.stringify(convertToLlm(summary ? [summary] : []));
+/** The context the session sends, as its messages. */
+function context(session: AgentSession): AgentMessage[] {
+	return session.buildDisplaySessionContext().messages;
+}
+
+/** Where the block of the user's words stands in the session's context; -1 when it holds none. */
+function blockAt(session: AgentSession): number {
+	return context(session).findIndex(
+		message => message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE,
+	);
+}
+
+/** The block as the model reads it. */
+function blockText(session: AgentSession): string {
+	const block = context(session)[blockAt(session)];
+	return block ? JSON.stringify(convertToLlm([block])) : "";
 }
 
 function entryTime(manager: SessionManager, id: string): string {
@@ -71,6 +91,7 @@ describe("the user's own words a compaction keeps", () => {
 			say(manager, OPUS, "PARENT-STEER", { attribution: "agent" });
 			say(manager, OPUS, "AUTO-CONTINUE", { synthetic: true });
 			say(manager, OPUS, "SUPERVISOR-VOICE", { sentBy: "supervisor-session" });
+			say(manager, OPUS, "TEMPLATE-EXPANSION of /review", { authored: "/review auth" });
 			manager.appendCustomMessageEntry("irc:incoming", "IRC-NOTE", true, undefined, "agent");
 			ids.status = say(manager, OPUS, "STATUS? how are things going");
 			manager.appendCustomEntry(USER_WORDS_VERDICT_TYPE, { entry: ids.status, keep: false });
@@ -81,19 +102,29 @@ describe("the user's own words a compaction keeps", () => {
 
 		await session.compact();
 
-		const text = summaryText(session);
+		const text = blockText(session);
 		expect(text).toContain(`[${entryTime(session.sessionManager, ids.rule)}]\\nRULE: deploy only on fridays`);
+		// What the user typed, not what a template made of it.
+		expect(text).toContain("/review auth");
 		for (const absent of [
 			"FORGOTTEN-BEFORE-CLEAR",
 			"PARENT-STEER",
 			"AUTO-CONTINUE",
 			"SUPERVISOR-VOICE",
+			"TEMPLATE-EXPANSION",
 			"IRC-NOTE",
 			"STATUS?",
 		]) {
 			expect(text).not.toContain(absent);
 		}
-		// What the kept tail still sends is not repeated.
+		// The status request is left out and counted; a long paste keeps both ends and points to the whole message.
+		expect(text).toContain("left out (1)");
+		expect(text).toContain("PASTE-HEAD");
+		expect(text).toContain("PASTE-TAIL");
+		expect(text).not.toContain("x".repeat(3000));
+		expect(text).toContain(`session://${session.sessionManager.getSessionId()}/conversation?entry=${ids.paste}`);
+		expect(text.indexOf("RULE:")).toBeLessThan(text.indexOf("PASTE-HEAD"));
+		// What the kept tail still sends is not repeated, and the block stands after it.
 		const [compaction] = compactions(session);
 		const branch = session.sessionManager.getBranch();
 		const keptWords = branch
@@ -101,13 +132,41 @@ describe("the user's own words a compaction keeps", () => {
 			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []));
 		expect(keptWords).toContain("KEPT-TAIL-REQUEST");
 		for (const words of keptWords) expect(text).not.toContain(JSON.stringify(words).slice(1, -1));
-		// The status request is left out and counted; a long paste keeps both ends and points to the whole message.
-		expect(text).toContain("left out (1)");
-		expect(text).toContain("PASTE-HEAD");
-		expect(text).toContain("PASTE-TAIL");
-		expect(text).not.toContain("x".repeat(3000));
-		expect(text).toContain(`conversation?entry=${ids.paste}`);
-		expect(text.indexOf("RULE:")).toBeLessThan(text.indexOf("PASTE-HEAD"));
+		const sent = context(session);
+		expect(blockAt(session)).toBe(sent.length - 1);
+		expect(JSON.stringify(sent.slice(0, blockAt(session)))).toContain("KEPT-TAIL-REQUEST");
+	});
+
+	it("stands where its compaction stands: after the results that answer the kept calls, before what came later", async () => {
+		const session = sessionWith(OPUS, {}, manager => {
+			say(manager, OPUS, "RULE-POSITION");
+			say(manager, OPUS, "FILLER");
+			// A call the compaction keeps; its result lands after it.
+			manager.appendMessage({
+				...assistant(OPUS, ""),
+				content: [{ type: "toolCall", id: "late", name: "read", arguments: { path: "a" } }],
+				stopReason: "toolUse",
+			});
+		});
+		stubSummary();
+		await session.compact();
+		const manager = session.sessionManager;
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "late",
+			toolName: "read",
+			content: [{ type: "text", text: "LATE-RESULT" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		// Typed while the compaction ran: older than it, after it in the journal.
+		manager.appendMessage({ role: "user", content: "QUEUED-EARLIER", timestamp: 1 });
+
+		const sent = context(session).map(message => JSON.stringify(message));
+		const block = blockAt(session);
+		expect(sent[block]).toContain("RULE-POSITION");
+		expect(sent.findIndex(message => message.includes("LATE-RESULT"))).toBe(block - 1);
+		expect(sent.findIndex(message => message.includes("QUEUED-EARLIER"))).toBe(block + 1);
 	});
 
 	it("sends the same block until the next compaction, which chooses it anew in its place", async () => {
@@ -118,29 +177,31 @@ describe("the user's own words a compaction keeps", () => {
 		});
 		stubSummary();
 		await session.compact();
-		const first = summaryText(session);
+		const first = blockText(session);
 		expect(first).toContain("RULE-ONE");
 
 		// A verdict written after the compaction changes nothing it sends.
 		session.sessionManager.appendCustomEntry(USER_WORDS_VERDICT_TYPE, { entry: ids.rule, keep: false });
 		say(session.sessionManager, OPUS, "RULE-TWO: no new dependencies");
-		expect(summaryText(session)).toBe(first);
+		expect(blockText(session)).toBe(first);
 
 		say(session.sessionManager, OPUS, "FILLER-TWO");
 		await session.compact();
-		const second = summaryText(session);
-		const context = JSON.stringify(convertToLlm(session.buildDisplaySessionContext().messages));
+		const second = blockText(session);
+		const sent = JSON.stringify(convertToLlm(context(session)));
 		expect(compactions(session)).toHaveLength(2);
 		expect(second).toContain("RULE-TWO");
 		// The verdict counts from the next compaction on; the earlier block is gone, not appended to.
-		expect(context).not.toContain("RULE-ONE");
-		expect(context.split("<user-words>")).toHaveLength(2);
+		expect(sent).not.toContain("RULE-ONE");
+		expect(sent.split("<user-words>")).toHaveLength(2);
 	});
 
-	it("holds the newest words within its budget and points to the older ones", async () => {
+	it("holds the newest words within its budget, as the model's tokenizer counts them, and points to the older ones", async () => {
 		const model = pinnedModel("anthropic", "claude-opus-5-5", 200_000);
-		const session = sessionWith(model, { "compaction.userWordsTokens": 1_000 }, manager => {
-			for (let i = 0; i < 60; i++) say(manager, model, `WORDS-${String(i).padStart(2, "0")} ${"y".repeat(200)}`);
+		// Dense text: a character is about a token, so a budget of four characters a token would be four times over.
+		const session = sessionWith(model, { "compaction.userWordsTokens": 600 }, manager => {
+			for (let i = 0; i < 60; i++)
+				say(manager, model, `WORDS-${String(i).padStart(2, "0")} ${"漢字の文".repeat(15)}`);
 		});
 		stubSummary();
 
@@ -149,10 +210,27 @@ describe("the user's own words a compaction keeps", () => {
 		const block = compactions(session).at(-1)?.userWords ?? "";
 		expect(block).toContain("WORDS-58");
 		expect(block).not.toContain("WORDS-00");
-		// About four characters a token: the whole block stays within the budget, the next older message not fitting.
-		expect(block.length).toBeLessThanOrEqual(4_000);
-		expect(block.length).toBeGreaterThan(3_500);
+		expect(session.agent.tokenizer.countTokens(block)).toBeLessThanOrEqual(600);
+		expect(session.agent.tokenizer.countTokens(block)).toBeGreaterThan(400);
 		expect(block).toMatch(/conversation\?until=\d{4}-\d\d-\d\dT/);
+	});
+
+	it("takes only the room a compaction leaves: it shrinks rather than turn a small one away", async () => {
+		const session = sessionWith(OPUS, { "compaction.methodOrder": ["soft"] }, manager => {
+			for (let i = 0; i < 40; i++) {
+				manager.appendMessage({ role: "user", content: `SMALL-${i} ${"note ".repeat(40)}`, timestamp: Date.now() });
+			}
+			manager.appendMessage(assistant(OPUS, "done"));
+			say(manager, OPUS, "LAST");
+		});
+		stubSummary();
+
+		await session.runIdleCompaction();
+
+		const [compaction] = compactions(session);
+		expect(compaction).toBeDefined();
+		expect(compaction?.userWords).toContain("SMALL-39");
+		expect(compaction?.tokensAfter ?? Number.POSITIVE_INFINITY).toBeLessThan(compaction?.tokensBefore ?? 0);
 	});
 
 	it("keeps the words beside a snapcompact archive whatever frames the reader gets", async () => {
@@ -169,11 +247,55 @@ describe("the user's own words a compaction keeps", () => {
 		await session.compact(undefined, { mode: "snapcompact" });
 
 		// One frame fits the reader's budget; the words do not depend on frames.
-		const context = session.sessionManager.buildSessionContext({ maxFrameDataBytes: 8 });
-		expect(JSON.stringify(convertToLlm(context.messages))).toContain("SNAP-RULE: never force-push main");
+		const rebuilt = session.sessionManager.buildSessionContext({ maxFrameDataBytes: 8 });
+		expect(JSON.stringify(convertToLlm(rebuilt.messages))).toContain("SNAP-RULE: never force-push main");
 		const textOnly: Model = { ...OPUS, input: ["text"] };
-		const read = await session.convertMessagesToLlm(context.messages, undefined, textOnly);
+		const read = await session.convertMessagesToLlm(rebuilt.messages, undefined, textOnly);
 		expect(JSON.stringify(read)).toContain("SNAP-RULE: never force-push main");
+	});
+
+	it("points to the session's journal, whatever id its provider requests carry", async () => {
+		const session = sessionWith(OPUS, {}, manager => {
+			say(manager, OPUS, "BEFORE-CLEAR");
+		});
+		await session.resetSessionContext();
+		const paste = say(session.sessionManager, OPUS, `POINTER ${"p".repeat(3000)}`);
+		say(session.sessionManager, OPUS, "FILLER");
+		stubSummary();
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(session.sessionId).not.toBe(session.sessionManager.getSessionId());
+		expect(block).toContain(`session://${session.sessionManager.getSessionId()}/conversation?entry=${paste}`);
+	});
+
+	it("reads what the user typed when a template wrote the message, and never sends it", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] }, id: OPUS.id, provider: OPUS.provider });
+		const session = harness.create(
+			OPUS,
+			{},
+			{
+				streamFn: mock.stream,
+				promptTemplates: [
+					{ name: "review", description: "", content: "TEMPLATE-BODY review $@", source: "(user)" },
+				],
+			},
+		);
+
+		await session.prompt("/review auth");
+		await session.followUp("/review db");
+
+		const sent = session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
+		expect(JSON.stringify(sent)).toContain("TEMPLATE-BODY review auth");
+		expect(sent.map(message => userWordsOf(message)?.text)).toEqual(["/review auth"]);
+		const queued = session.agent.peekFollowUpQueue().flatMap(message => (message.role === "user" ? [message] : []));
+		expect(queued.map(message => userWordsOf(message)?.text)).toEqual(["/review db"]);
+		// The session's converter, which every provider request goes through, leaves it out.
+		expect(JSON.stringify(convertToLlm(sent))).toContain("TEMPLATE-BODY review auth");
+		expect(JSON.stringify(convertToLlm(sent))).not.toContain("authored");
 	});
 
 	it("is not kept by a subagent, whose requests come from its parent", async () => {
@@ -191,24 +313,58 @@ describe("the user's own words a compaction keeps", () => {
 		await session.compact();
 
 		expect(compactions(session)).toHaveLength(1);
-		expect(compactions(session)[0]?.userWords).toBeUndefined();
-		expect(summaryText(session)).not.toContain("<user-words>");
+		// A new entry says it keeps none; one without the field is older than the block.
+		expect(compactions(session)[0]?.userWords).toBe("");
+		expect(blockAt(session)).toBe(-1);
 	});
 
-	it("rides after OpenAI's replacement history, which keeps no user message of its own", () => {
+	it("leaves out what an OpenAI V1 replacement history still sends", async () => {
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		if (!gpt) throw new Error("Expected bundled openai/gpt-5.4");
+		const session = sessionWith(OPUS, {}, manager => {
+			say(manager, OPUS, "V1-KEPT-BY-SERVER");
+			say(manager, OPUS, "V1-ONLY-IN-BLOCK");
+			say(manager, OPUS, "FILLER");
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "remote",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: gpt.provider,
+					replacementHistory: [
+						{ type: "message", role: "user", content: [{ type: "input_text", text: "V1-KEPT-BY-SERVER" }] },
+						{ type: "compaction", encrypted_content: "opaque" },
+					],
+				},
+			},
+		}));
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(block).toContain("V1-ONLY-IN-BLOCK");
+		expect(block).not.toContain("V1-KEPT-BY-SERVER");
+	});
+
+	it("rides after OpenAI's replacement history as a user turn of its own", () => {
 		const gpt = getBundledModel("openai", "gpt-5.4");
 		if (!gpt) throw new Error("Expected bundled openai/gpt-5.4");
 		const compactionItem = { type: "compaction", encrypted_content: "opaque" };
-		const summary: AgentMessage = createCompactionSummaryMessage("placeholder", 1000, new Date(0).toISOString(), {
+		const at = new Date(0).toISOString();
+		const summary: AgentMessage = createCompactionSummaryMessage("placeholder", 1000, at, {
 			providerPayload: { type: "openaiResponsesHistory", provider: gpt.provider, items: [compactionItem] },
-			retainedPrompts: [{ type: "text", text: "<user-words>OPENAI-RULE</user-words>" }],
 		});
-		const converted = convertMessageToLlm(summary);
-		if (!converted) throw new Error("Expected the summary to reach the model");
+		const converted = [summary, createUserWordsMessage("<user-words>OPENAI-RULE</user-words>", at)].map(message => {
+			const llm = convertMessageToLlm(message);
+			if (!llm) throw new Error("Expected the message to reach the model");
+			return llm;
+		});
 		const next: Message = { role: "user", content: "next question", timestamp: 1 };
 		const input = buildResponsesInput({
 			model: gpt,
-			context: { messages: [converted, next] },
+			context: { messages: [...converted, next] },
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },

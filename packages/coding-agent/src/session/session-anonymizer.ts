@@ -338,6 +338,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"rawBlock",
 		"filesText",
 		"userWords",
+		"authored",
 		"diff",
 		"oldText",
 		"newText",

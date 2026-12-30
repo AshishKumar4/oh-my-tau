@@ -4,9 +4,10 @@
  *
  * After each turn the judge takes every message the block could hold now that has no verdict yet, newest first; a
  * message it leaves out frees room, so the next pass reaches further back. A message is left out only on a clear "no":
- * a long one, an answer to the agent's question, a failed or missing model leave it in. The small model's provider
- * reads the message, whichever provider the session runs on; a session that keeps no file sends nothing. The
- * compaction never waits: it reads the verdicts written before it.
+ * a long one, an answer to the agent's question, an unsure, failed or missing model leave it in. The small model's
+ * provider reads the message, whichever provider the session runs on; a session that keeps no file sends nothing. A
+ * pass belongs to the conversation it started in: a switch of session, a `/clear` or a step in the tree ends it, and
+ * nothing of it is sent or recorded after. The compaction never waits: it reads the verdicts written before it.
  */
 import { type Judge, judgeQuestions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -17,18 +18,25 @@ import { type UserWordsVerdict, UserWordsCollector } from "./user-words";
 const QUESTIONS = judgeQuestions(questionFile);
 /** A longer message is not judged: too long to judge reliably, it stays. */
 const JUDGED_CHARS = 2000;
+/**
+ * The highest chance of holding something to keep at which a message is left out. A prompted model answers 0 or 1; a
+ * calibrated one leaves a message out only when it is clearly sure.
+ */
+const CLEARLY_NOTHING = 0.1;
 /** The roles asked, in order; the first to answer decides. */
 const JUDGE_ROLES = ["@smol", "@tiny"];
 /** One verdict waits at most this long for a model. */
 const VERDICT_TIMEOUT_MS = 60_000;
 
 export interface UserWordsJudgeHost {
-	/** The session the branch belongs to: a verdict is recorded only with the session it judged. */
-	sessionId(): string;
+	/** The conversation the session holds: any change of session, `/clear` or step in the tree gives another value. */
+	scope(): number;
 	/** The session's branch, root first. */
 	branch(): readonly SessionEntry[];
 	/** Tokens the block may hold now. */
 	tokens(): number;
+	/** Tokens of a text, as the block is priced. */
+	count(text: string): number;
 	/** A judge that tries `leadModel` first; never the session's own model. */
 	judge(leadModel: string): Judge;
 	/** `text` as it may leave for a model, credentials redacted. */
@@ -40,8 +48,8 @@ export interface UserWordsJudgeHost {
 
 export class UserWordsJudge {
 	readonly #host: UserWordsJudgeHost;
-	#running = false;
-	readonly #abort = new AbortController();
+	#pass: AbortController | undefined;
+	#disposed = false;
 
 	constructor(host: UserWordsJudgeHost) {
 		this.#host = host;
@@ -49,45 +57,55 @@ export class UserWordsJudge {
 
 	/** Judges what the block could hold now and has no verdict, unless a pass still runs; settles when it ends. */
 	async judgeUnjudged(): Promise<void> {
-		if (this.#running || this.#abort.signal.aborted) return;
-		const branch = this.#host.branch();
-		const collector = new UserWordsCollector({ tokens: this.#host.tokens(), sessionId: "" });
-		for (let index = branch.length - 1; index >= 0 && collector.add(branch[index], false); index--);
-		const unjudged = collector.unjudged.filter(words => !words.answers && words.text.length <= JUDGED_CHARS);
-		if (unjudged.length === 0) return;
-		this.#running = true;
+		if (this.#pass || this.#disposed) return;
+		const pass = new AbortController();
+		this.#pass = pass;
+		const scope = this.#host.scope();
+		const holds = () => !pass.signal.aborted && this.#host.scope() === scope;
 		try {
-			await this.#judgeAll(this.#host.sessionId(), unjudged);
+			const branch = this.#host.branch();
+			const collector = new UserWordsCollector({
+				tokens: this.#host.tokens(),
+				count: text => this.#host.count(text),
+				sessionId: "",
+			});
+			for (let index = branch.length - 1; index >= 0 && collector.add(branch[index], false); index--);
+			for (const { entry, text, answers } of collector.unjudged) {
+				if (answers || text.length > JUDGED_CHARS) continue;
+				const keep = await this.#keep(text, pass.signal, holds);
+				// No model answered, or the conversation moved on: the next pass tries again.
+				if (keep === undefined || !holds()) return;
+				this.#host.record({ entry, keep });
+			}
 		} catch (error) {
 			logger.warn("user-words: judging failed", { error: String(error) });
 		} finally {
-			this.#running = false;
+			if (this.#pass === pass) this.#pass = undefined;
 		}
+	}
+
+	/** Ends the pass under way: the conversation it judged is no longer the session's. */
+	cancel(): void {
+		this.#pass?.abort();
+		this.#pass = undefined;
 	}
 
 	/** Stops judging: a disposed session records nothing more. */
 	dispose(): void {
-		this.#abort.abort();
+		this.#disposed = true;
+		this.cancel();
 	}
 
-	async #judgeAll(sessionId: string, unjudged: readonly { entry: string; text: string }[]): Promise<void> {
-		for (const { entry, text } of unjudged) {
-			const keep = await this.#keep(text);
-			// No model answered: the next pass tries again.
-			if (keep === undefined || this.#abort.signal.aborted || this.#host.sessionId() !== sessionId) return;
-			this.#host.record({ entry, keep });
-		}
-	}
-
-	async #keep(text: string): Promise<boolean | undefined> {
+	async #keep(text: string, pass: AbortSignal, holds: () => boolean): Promise<boolean | undefined> {
 		const request = { state: { message: this.#host.redact(text) }, questions: { keep: QUESTIONS.keep } };
 		for (const lead of JUDGE_ROLES) {
-			const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(VERDICT_TIMEOUT_MS)]);
+			if (!holds()) return undefined;
+			const signal = AbortSignal.any([pass, AbortSignal.timeout(VERDICT_TIMEOUT_MS)]);
 			try {
 				const { answers } = await this.#host.redacting(() => this.#host.judge(lead).judge(request, { signal }));
-				return answers.keep.noul >= 0.5;
+				return answers.keep.noul > CLEARLY_NOTHING;
 			} catch (error) {
-				if (this.#abort.signal.aborted) return undefined;
+				if (pass.aborted) return undefined;
 				logger.debug("user-words: no verdict from this role", { lead, error: String(error) });
 			}
 		}

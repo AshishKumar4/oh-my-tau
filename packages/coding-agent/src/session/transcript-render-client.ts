@@ -1,12 +1,13 @@
 /**
- * Renders transcript files for `history://` on a worker thread (see `transcript-render-worker.ts`). One worker
- * serves the process: it starts with the first render and exits once none has been pending for a minute; a render
- * fails when the worker dies.
+ * Renders transcript files for `history://`, `session://` and `archive.transcript` on a worker thread (see
+ * `transcript-render-worker.ts`). One worker serves the process: it starts with the first render and exits once none
+ * has been pending for a minute; a render fails when the worker dies. Renders run one after another, so the worker
+ * holds one transcript at a time.
  */
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { TRANSCRIPT_RENDER_WORKER_ARG } from "../cli/worker-selectors";
 import type { TranscriptRenderWorkerInbound, TranscriptRenderWorkerOutbound } from "./transcript-render-worker";
-import type { TranscriptViewOptions } from "./transcript-view";
+import type { TranscriptView, TranscriptViewOptions } from "./transcript-view";
 
 const IDLE_MS = 60_000;
 const SMOKE_TEST_TIMEOUT_MS = 30_000;
@@ -14,14 +15,26 @@ const SMOKE_TEST_TIMEOUT_MS = 30_000;
 let worker: Worker | undefined;
 let idleTimer: Timer | undefined;
 let nextId = 0;
-const pending = new Map<number, PromiseWithResolvers<string>>();
+const pending = new Map<number, PromiseWithResolvers<TranscriptView>>();
+/** The render the next one waits for. */
+let previous: Promise<unknown> = Promise.resolve();
 
-/** `file` rendered as `history://` shows it under `options`. */
-export function renderTranscriptFile(file: string, options: TranscriptViewOptions): Promise<string> {
+/** `file` rendered under `options`, after every render asked for before it. */
+export function renderTranscriptFile(file: string, options: TranscriptViewOptions): Promise<TranscriptView> {
+	const view = previous.then(() => post(file, options));
+	// The next render waits for this one to end, failed or not; this one's caller gets its failure.
+	previous = view.then(
+		() => undefined,
+		() => undefined,
+	);
+	return view;
+}
+
+function post(file: string, options: TranscriptViewOptions): Promise<TranscriptView> {
 	clearTimeout(idleTimer);
 	idleTimer = undefined;
 	const id = nextId++;
-	const request = Promise.withResolvers<string>();
+	const request = Promise.withResolvers<TranscriptView>();
 	pending.set(id, request);
 	ensureWorker().postMessage({ type: "render", id, file, options } satisfies TranscriptRenderWorkerInbound);
 	return request.promise;
@@ -36,7 +49,7 @@ function ensureWorker(): Worker {
 		const request = pending.get(message.id);
 		if (!request) return;
 		pending.delete(message.id);
-		if (message.type === "rendered") request.resolve(message.text);
+		if (message.type === "rendered") request.resolve(message.view);
 		else request.reject(new Error(message.error));
 		if (pending.size === 0) scheduleIdle();
 	});

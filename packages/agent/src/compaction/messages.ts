@@ -61,9 +61,8 @@ export interface CompactionSummaryMessage {
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
 	blocks?: (TextContent | ImageContent)[];
-	/** The user's own words the compaction keeps (`CompactionEntry.userWords`), after the summary and before
-	 *  `blocks`. Kept apart from `blocks` so a copy of the message still carries them and a text-only reader can swap
-	 *  the archive, and apart from `summary` so a native payload that replaces the summary still sends them. */
+	/** User-written prompts of the summarized span, shown before `blocks` (see `retained-prompts.md`). Kept apart
+	 *  from `blocks` so a copy of the message still carries them and a text-only reader can swap the archive. */
 	retainedPrompts?: TextContent[];
 	/** Snapcompact image blocks, kept for display counts / legacy consumers. */
 	images?: ImageContent[];
@@ -189,6 +188,37 @@ export function createCompactionSummaryMessage(
 	};
 }
 
+/**
+ * Custom type of the message holding the user's own words a compaction keeps (`CompactionEntry.userWords`). It stands
+ * where its compaction stands in the journal: after the kept tail, before everything appended later.
+ */
+export const USER_WORDS_MESSAGE_TYPE = "user-words";
+
+/**
+ * Where the block of the user's words of the compaction at `compactionIdx` on `path` stands: before this index, past
+ * the tool results that follow it ({@link userWordsFollow}). That is after the compaction entry, or, for one committed
+ * after a snapshot it covers, after the snapshot: what was appended while it ran came after it.
+ */
+export function userWordsStart(path: readonly SessionEntry[], compactionIdx: number): number {
+	const compaction = path[compactionIdx];
+	const through = compaction?.type === "compaction" ? compaction.providerReplayThroughEntryId : undefined;
+	const throughIdx = through === undefined ? -1 : path.findIndex(entry => entry.id === through);
+	return throughIdx >= 0 && throughIdx < compactionIdx ? throughIdx + 1 : compactionIdx + 1;
+}
+
+/**
+ * Whether the block of a compaction's words comes after `message`, one of the messages where the block would stand
+ * ({@link userWordsStart}): a tool result there answers a call before it, and nothing may stand between the two.
+ */
+export function userWordsFollow(message: AgentMessage): boolean {
+	return message.role === "toolResult";
+}
+
+/** The message of the user's words a compaction keeps, timed as the compaction entry `at` (ISO). */
+export function createUserWordsMessage(words: string, at: string): CustomMessage {
+	return createCustomMessage(USER_WORDS_MESSAGE_TYPE, words, false, undefined, at, "agent");
+}
+
 export function createCustomMessage(
 	customType: string,
 	content: string | (TextContent | ImageContent)[],
@@ -239,6 +269,10 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					typeof message.content === "string"
 						? [{ type: "text" as const, text: message.content }]
 						: message.content;
+				// The user's words are a user turn, as the user's messages were; never system authority.
+				if (message.customType === USER_WORDS_MESSAGE_TYPE) {
+					return { role: "user", content, attribution: "agent", timestamp: message.timestamp };
+				}
 				return {
 					role: "developer",
 					content,
@@ -259,13 +293,16 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					historyRewriteAt: message.timestamp,
 					timestamp: message.timestamp,
 				};
-			case "compactionSummary": {
-				const words = message.retainedPrompts ?? [];
+			case "compactionSummary":
 				return {
 					role: "user",
 					content:
-						message.blocks !== undefined
-							? [{ type: "text" as const, text: message.summary }, ...words, ...message.blocks]
+						message.blocks !== undefined || message.retainedPrompts !== undefined
+							? [
+									{ type: "text" as const, text: message.summary },
+									...(message.retainedPrompts ?? []),
+									...(message.blocks ?? []),
+								]
 							: [
 									{
 										type: "text" as const,
@@ -274,21 +311,19 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 												? renderHandoffSummaryContext(message.summary)
 												: renderCompactionSummaryContext(message.summary),
 									},
-									...words,
 									...(message.images ?? []),
 								],
 					attribution: "agent",
 					historyRewriteAt: message.historyRewriteAt ?? message.timestamp,
-					providerPayload: payloadWithWords(message.providerPayload, words),
+					providerPayload: message.providerPayload,
 					timestamp: message.timestamp,
 				};
-			}
 		}
 	}
 
 	switch (message.role) {
 		case "user": {
-			const { richText: _richText, sentBy: _sentBy, ...user } = message;
+			const { richText: _richText, sentBy: _sentBy, authored: _authored, ...user } = message;
 			return { ...user, attribution: user.attribution ?? "user" };
 		}
 		case "developer":
@@ -303,30 +338,6 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 			};
 		default:
 			return undefined;
-	}
-}
-
-/**
- * A native payload that replaces a summary's text, with the user's words the summary keeps riding along: Anthropic
- * replays them after the kept tail with its file lists, OpenAI right after its replacement items. Other payloads
- * leave the text to the message content.
- */
-function payloadWithWords(
-	payload: ProviderPayload | undefined,
-	words: readonly TextContent[],
-): ProviderPayload | undefined {
-	if (!payload || words.length === 0) return payload;
-	const text = words.map(block => block.text).join("\n\n");
-	switch (payload.type) {
-		case "anthropicCompaction":
-			return { ...payload, filesText: payload.filesText ? `${payload.filesText}\n\n${text}` : text };
-		case "openaiResponsesHistory":
-			return {
-				...payload,
-				items: [...payload.items, { type: "message", role: "user", content: [{ type: "input_text", text }] }],
-			};
-		default:
-			return payload;
 	}
 }
 

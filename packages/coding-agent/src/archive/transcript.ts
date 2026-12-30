@@ -1,11 +1,7 @@
 /** The `archive.transcript` view: one session file rendered within a character budget by the shared transcript view. */
-import { readBranchMessages } from "../session/branch-file";
 import type { TimeWindow } from "../session/time-window";
-import {
-	renderTranscriptMessages,
-	type TranscriptDetailRequest,
-	type TranscriptView,
-} from "../session/transcript-view";
+import { renderTranscriptFile } from "../session/transcript-render-client";
+import type { TranscriptDetailRequest, TranscriptView } from "../session/transcript-view";
 import { readableSessionFile } from "./activity";
 import type { ArchiveView } from "./archive";
 
@@ -16,8 +12,8 @@ export interface ArchiveTranscript extends TranscriptView {
 
 /**
  * One transcript, a session by id prefix or any transcript file, rendered within `options.budget` characters: the
- * branch the file selects, compacted turns included. `turns` is one turn or an inclusive range, negative counting
- * back from the last; every turn when omitted.
+ * branch the file selects, compacted turns included, rendered on the transcript worker. `turns` is one turn or an
+ * inclusive range, negative counting back from the last; every turn when omitted.
  *
  * @throws {ToolError} when no session or several match, or the file is not readable.
  */
@@ -32,10 +28,13 @@ export async function archiveTranscript(
 	},
 ): Promise<ArchiveView<ArchiveTranscript>> {
 	const file = await readableSessionFile(idOrFile);
-	const messages = await readBranchMessages(file, options.signal);
-	const view = renderTranscriptMessages(
-		messages.map(read => read.message),
-		{ ...options, title: "Transcript" },
-	);
+	// Off the caller's thread, one transcript at a time.
+	const view = await renderTranscriptFile(file, {
+		budget: options.budget,
+		detail: options.detail,
+		turns: options.turns,
+		window: options.window,
+		title: "Transcript",
+	});
 	return { text: view.text, records: { file, ...view } };
 }

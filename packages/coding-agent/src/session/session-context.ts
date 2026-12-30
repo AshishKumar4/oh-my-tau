@@ -1,24 +1,33 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { customMessageEntryMessage, isUserRequestEntry } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
 	canReplayRemoteCompaction,
+	createUserWordsMessage,
 	getAnthropicCompactionPayload,
+	getMessageFromEntry,
 	isTurnStartEntry,
+	userWordsFollow,
+	userWordsStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
 	coerceServiceTierByFamily,
 	type Model,
+	type TextContent,
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -26,6 +35,7 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
+import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
 	type CustomMessageEntry,
@@ -201,6 +211,19 @@ export interface BuildSessionContextOptions {
 	model?: Model;
 }
 
+/**
+ * Compaction `preserveData` key holding the retained-prompt token budget a snapcompact
+ * pass left room for under the compaction trigger, after sizing its frames. Written by
+ * compactions before `CompactionEntry.userWords`; read for those alone.
+ */
+const RETAINED_PROMPT_BUDGET_KEY = "snapcompactRetainedPromptBudget";
+
+/** The retained-prompt budget a compaction saved, if any. */
+function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undefined): number | undefined {
+	const budget = preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+	return typeof budget === "number" && Number.isFinite(budget) ? Math.max(0, budget) : undefined;
+}
+
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
 	/**
@@ -233,6 +256,65 @@ function snapcompactHistoryBlocksForContext(
 	if (!archive) return undefined;
 	if (options?.transcript && options.collapseCompactedHistory) return undefined;
 	return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, options));
+}
+
+/**
+ * User-written text from the summarized span `[start, end)`, kept as plain text
+ * beside the snapcompact archive of a compaction written before `CompactionEntry.userWords`,
+ * so its requests keep the bytes they had. The archive's frames can drop chronological middle
+ * content, so these messages are read back from the session path, newest first,
+ * under the V2 retained-message token budget (~4 characters per token). A prompt
+ * that the archive's text edges also show verbatim can appear twice: matching it
+ * against the serialized edges would need the serializer's exact section bounds.
+ * The prompts render through retained-prompts.md, which labels them as user instructions and marks a cut.
+ */
+function retainedUserTextBlock(
+	path: readonly SessionEntry[],
+	start: number,
+	end: number,
+	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+): TextContent | undefined {
+	const kept: string[] = [];
+	let remaining = maxTokens;
+	let truncated = false;
+	for (let i = end - 1; i >= start; i--) {
+		const entry = path[i];
+		const message =
+			entry.type === "message"
+				? entry.message
+				: entry.type === "custom_message"
+					? customMessageEntryMessage(entry)
+					: undefined;
+		const text = message ? userWrittenText(message)?.trim() : undefined;
+		if (!text) continue;
+		if (remaining <= 0) {
+			truncated = true;
+			break;
+		}
+		const tokens = Math.ceil(text.length / 4);
+		if (tokens <= remaining) {
+			kept.push(text);
+			remaining -= tokens;
+			continue;
+		}
+		// Cut at the budget, never inside a surrogate pair.
+		const cut = remaining * 4;
+		const unit = text.charCodeAt(cut - 1);
+		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
+		remaining = 0;
+		truncated = true;
+	}
+	if (kept.length === 0) return undefined;
+	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+}
+
+/** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
+function userWrittenText(message: AgentMessage): string | undefined {
+	if (!isUserWrittenPrompt(message)) return undefined;
+	if (message.role === "user") return textContent(message.content, "\n");
+	if (message.role !== "custom") return undefined;
+	// A `/skill:` prompt keeps the user's arguments, not the expanded SKILL.md body.
+	return titleTextFromSkillPrompt(message) ?? textContent(message.content, "\n");
 }
 
 /**
@@ -309,6 +391,26 @@ export function replaysInContext(path: readonly SessionEntry[]): (index: number)
 		if (kept >= 0) from = kept;
 	}
 	return index => index >= from || index === request;
+}
+
+/**
+ * Texts of the user's messages the latest compaction's remote replacement history still sends: a V1 history keeps them
+ * among its items, which no entry stands for. Each is its text parts joined by newlines, as a user message's text is.
+ */
+export function replayedUserTexts(path: readonly SessionEntry[]): ReadonlySet<string> {
+	const texts = new Set<string>();
+	for (const item of getOpenAiRemoteCompactionPayload(getLatestCompactionEntry(path))?.items ?? []) {
+		if (item.role !== "user") continue;
+		const parts = typeof item.content === "string" ? [item.content] : Array.isArray(item.content) ? item.content : [];
+		const text = parts
+			.flatMap(part =>
+				typeof part === "string" ? [part] : isRecord(part) && typeof part.text === "string" ? [part.text] : [],
+			)
+			.join("\n")
+			.trim();
+		if (text) texts.add(text);
+	}
+	return texts;
 }
 
 /** Reads validated OpenAI Responses replacement history from a compaction entry. */
@@ -703,6 +805,16 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
+		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+		const retainedPrompts =
+			compaction.userWords === undefined && snapcompactArchive && snapcompactBlocks
+				? retainedUserTextBlock(
+						path,
+						resetBoundaryIdx + 1,
+						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
+						Math.min(savedBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET, V2_RETAINED_MESSAGE_TOKEN_BUDGET),
+					)
+				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(
 			compaction.summary,
 			compaction.tokensBefore,
@@ -711,7 +823,7 @@ export function buildSessionContext(
 				shortSummary: compaction.shortSummary,
 				providerPayload,
 				blocks: snapcompactBlocks,
-				retainedPrompts: compaction.userWords ? [{ type: "text", text: compaction.userWords }] : undefined,
+				retainedPrompts: retainedPrompts && [retainedPrompts],
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
@@ -766,6 +878,22 @@ export function buildSessionContext(
 			}
 		}
 
+		// The user's words the compaction keeps stand where it stands ({@link userWordsStart}): after the kept tail and
+		// the results that answer its calls, before everything appended later. Requests that summarize this window send
+		// them there too.
+		let words =
+			compaction.userWords && !options?.transcript
+				? createUserWordsMessage(compaction.userWords, compaction.timestamp)
+				: undefined;
+		const wordsStart = userWordsStart(path, compactionIdx);
+		const placeWords = (index: number) => {
+			if (!words || index < wordsStart) return;
+			const message = getMessageFromEntry(path[index]);
+			if (!message || userWordsFollow(message)) return;
+			pushMessage(words);
+			words = undefined;
+		};
+
 		// The remote replacement payload (OpenAI remote compaction) carries the
 		// kept turns for the LLM context only; it is not rendered as visible
 		// messages. The collapsed display transcript must still emit the kept
@@ -799,11 +927,15 @@ export function buildSessionContext(
 						if (entry.type === "message") trackMessageCacheState(entry.message);
 						continue;
 					}
+					placeWords(i);
 					appendMessage(entry);
 				}
 			}
 		} else {
-			for (let i = retainedStart; i < compactionIdx; i++) appendMessage(path[i]);
+			for (let i = retainedStart; i < compactionIdx; i++) {
+				placeWords(i);
+				appendMessage(path[i]);
+			}
 		}
 
 		// Display transcript: emit the summary at the chronological compaction
@@ -816,11 +948,11 @@ export function buildSessionContext(
 			pushMessage(compactionSummaryMsg);
 		}
 
-		// Emit messages after compaction
 		for (let i = compactionIdx + 1; i < path.length; i++) {
-			const entry = path[i];
-			appendMessage(entry);
+			placeWords(i);
+			appendMessage(path[i]);
 		}
+		if (words) pushMessage(words);
 	} else {
 		// No compaction - emit all messages, handle branch summaries and custom messages
 		for (const entry of path) {

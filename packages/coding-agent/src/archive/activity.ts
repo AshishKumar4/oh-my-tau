@@ -19,7 +19,7 @@ import {
 import { ToolError } from "../tools/tool-errors";
 import { previewLine, shortenPath } from "../utils/render-utils";
 import { formatCount, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { type BranchLine, type BranchMessage, branchLines } from "../session/branch-file";
+import { type BranchLine, branchLines } from "../session/branch-file";
 import {
 	type ConversationRecord,
 	ConversationSorter,
@@ -112,6 +112,8 @@ export interface ArchiveMessage {
 	text: string | null;
 	/** The question a user's answer replies to, or the questions an answer asks. */
 	question: string | null;
+	/** Of an answer: whether it answered the user or something else that started its turn ({@link ConversationRecord.to}). */
+	to: "user" | "notice" | null;
 	tool: string | null;
 	callId: string | null;
 	args: Record<string, unknown> | null;
@@ -296,28 +298,35 @@ export async function archiveMessages(
 ): Promise<ArchiveView<ArchiveMessage[]>> {
 	const file = await readableSessionFile(idOrFile);
 	const kinds = new Set(options.kinds ?? ARCHIVE_MESSAGE_KINDS);
-	const read: BranchMessage[] = [];
+	const sorter = new ConversationSorter();
+	/** Newest first: each message, with the answer its text was. */
+	const read: { entry: string; message: AgentMessage; answer: ConversationRecord | undefined }[] = [];
 	let found = 0;
+	/** The read has every record it returns: the newest `limit`, or all since the window opened. */
+	let enough = false;
 	for await (const line of branchLines(file, options.signal)) {
 		if (!mayYield(line, kinds)) continue;
 		const entry = line.entry();
 		const message = entry && conversationMessageOf(entry);
 		if (!message) continue;
-		read.push({ entry: line.id, message });
-		if (options.window?.since !== undefined && message.timestamp < options.window.since) break;
-		// One message past the limit settles whether the one before it was an answer.
-		if (inWindow(message.timestamp, options.window) && yieldsRecord(message, kinds) && ++found > options.limit) break;
+		// The journal's own time: a queued message can carry an older one than the entry before it.
+		if (options.window?.since !== undefined && line.type === "message" && message.timestamp < options.window.since) {
+			enough = true;
+		}
+		const record = sorter.add(line.id, message);
+		const answer = record?.kind === "answer" ? record : undefined;
+		read.push({ entry: line.id, message, answer });
+		if (inWindow(message.timestamp, options.window)) {
+			for (const shown of recordsOf(line.id, message, answer)) if (kinds.has(shown.kind)) found++;
+			if (found >= options.limit) enough = true;
+		}
+		// Answers learn whom they answered from the user's words before them.
+		if (enough && (!kinds.has("answer") || record?.kind === "user")) break;
 	}
-	read.reverse();
-	const sorter = new ConversationSorter();
-	for (const { entry, message } of read) sorter.add(entry, message);
-	const answers = new Map<string, ConversationRecord>();
-	for (const record of sorter.take()) if (record.kind === "answer") answers.set(record.entry, record);
 	const records: ArchiveMessage[] = [];
-	for (const { entry, message } of read) {
+	for (const { entry, message, answer } of read.toReversed()) {
 		if (!inWindow(message.timestamp, options.window)) continue;
-		for (const record of recordsOf(entry, message, answers.get(entry)))
-			if (kinds.has(record.kind)) records.push(record);
+		for (const record of recordsOf(entry, message, answer)) if (kinds.has(record.kind)) records.push(record);
 	}
 	records.splice(0, Math.max(0, records.length - options.limit));
 	const lines =
@@ -355,7 +364,7 @@ export async function readableSessionFile(idOrFile: string): Promise<string> {
 /** Whether a branch line may yield a record of `kinds`, from what its head shows. */
 function mayYield(line: BranchLine, kinds: ReadonlySet<ArchiveMessageKind>): boolean {
 	// The user's words settle which reply text answered them.
-	const words = kinds.has("user") || kinds.has("answer");
+	const words = kinds.has("user") || kinds.has("answer") || kinds.has("assistant");
 	if (line.type === "custom_message")
 		return words && (line.customType === undefined || USER_TURN_CUSTOM_TYPES.has(line.customType));
 	if (line.type !== "message") return line.type === undefined;
@@ -371,19 +380,13 @@ function mayYield(line: BranchLine, kinds: ReadonlySet<ArchiveMessageKind>): boo
 	}
 }
 
-/** Whether `message` yields a record of `kinds`; reply text counts for answers, which it may be. */
-function yieldsRecord(message: AgentMessage, kinds: ReadonlySet<ArchiveMessageKind>): boolean {
-	return recordsOf("", message, undefined).some(
-		record => kinds.has(record.kind) || (record.kind === "assistant" && kinds.has("answer")),
-	);
-}
-
 /** The records of one message, in order; `answer` is the conversation layer's record when its text answered. */
 function recordsOf(entry: string, message: AgentMessage, answer: ConversationRecord | undefined): ArchiveMessage[] {
 	const base = {
 		entry,
 		at: isoTime(message.timestamp),
 		question: null,
+		to: null,
 		tool: null,
 		callId: null,
 		args: null,
@@ -400,8 +403,15 @@ function recordsOf(entry: string, message: AgentMessage, answer: ConversationRec
 			else if (block.type === "text" && block.text.trim()) replies.push(block.text.trim());
 		}
 		if (thinking.length > 0) records.push({ ...base, kind: "thinking", text: thinking.join("\n\n") });
-		if (answer) records.push({ ...base, kind: "answer", text: answer.text, question: answer.question ?? null });
-		else if (replies.length > 0) records.push({ ...base, kind: "assistant", text: replies.join("\n") });
+		if (answer) {
+			records.push({
+				...base,
+				kind: "answer",
+				text: answer.text,
+				question: answer.question ?? null,
+				to: answer.to ?? null,
+			});
+		} else if (replies.length > 0) records.push({ ...base, kind: "assistant", text: replies.join("\n") });
 		for (const block of message.content) {
 			if (block.type !== "toolCall") continue;
 			records.push({ ...base, kind: "call", text: null, tool: block.name, callId: block.id, args: block.arguments });

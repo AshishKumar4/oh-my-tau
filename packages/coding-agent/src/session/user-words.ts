@@ -58,8 +58,6 @@ export interface UnjudgedWords {
 /** Characters a long message keeps from its start, and from its end, where an instruction after a paste stands. */
 const HEAD_CHARS = 1000;
 const TAIL_CHARS = 500;
-/** The budget counts about four characters to a token. */
-const CHARS_PER_TOKEN = 4;
 
 /** One message as the block shows it. */
 interface KeptWords {
@@ -84,6 +82,24 @@ function renderBlock(context: BlockContext): string {
 	return prompt.render(userWordsTemplate, context);
 }
 
+/** `text` whole, or its start and end around a cut, never inside a surrogate pair. */
+function shownWords(text: string): Pick<KeptWords, "head" | "cut" | "tail"> {
+	if (text.length <= HEAD_CHARS + TAIL_CHARS) return { head: text, cut: 0, tail: "" };
+	const headEnd = isHighSurrogate(text.charCodeAt(HEAD_CHARS - 1)) ? HEAD_CHARS - 1 : HEAD_CHARS;
+	const tailStart = isLowSurrogate(text.charCodeAt(text.length - TAIL_CHARS))
+		? text.length - TAIL_CHARS + 1
+		: text.length - TAIL_CHARS;
+	return { head: text.slice(0, headEnd), cut: tailStart - headEnd, tail: text.slice(tailStart) };
+}
+
+function isHighSurrogate(unit: number): boolean {
+	return unit >= 0xd800 && unit <= 0xdbff;
+}
+
+function isLowSurrogate(unit: number): boolean {
+	return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
 export function isUserWordsVerdict(value: unknown): value is UserWordsVerdict {
 	return (
 		typeof value === "object" &&
@@ -95,12 +111,23 @@ export function isUserWordsVerdict(value: unknown): value is UserWordsVerdict {
 	);
 }
 
+export interface UserWordsCollectorOptions {
+	/** Tokens the whole block may take, as {@link count} counts them. */
+	tokens: number;
+	/** Tokens of a text, as the model that reads the block counts them. */
+	count: (text: string) => number;
+	/** The journal's id of the session, for the block's pointers. */
+	sessionId: string;
+	/** Texts of user messages the context still sends without their entries (a replacement history's). */
+	replayed?: ReadonlySet<string>;
+}
+
 /**
  * Collects the block from a branch, newest entry first, from the compaction back. A `/clear` ends it, and so does the
  * first message that no longer fits the budget.
  */
 export class UserWordsCollector {
-	readonly #sessionId: string;
+	readonly #options: UserWordsCollectorOptions;
 	#remaining: number;
 	readonly #kept: KeptWords[] = [];
 	/** What the block holds that no verdict judged yet, newest first. */
@@ -110,21 +137,20 @@ export class UserWordsCollector {
 	#left = 0;
 	#full = false;
 	#ended = false;
-
-	/** Characters the block holds with no message in it. */
+	/** Tokens of the block with no message in it. */
 	readonly #empty: number;
 
-	constructor(options: { tokens: number; sessionId: string }) {
-		this.#sessionId = options.sessionId;
-		this.#empty = this.#frame([]).length;
+	constructor(options: UserWordsCollectorOptions) {
+		this.#options = options;
+		this.#empty = options.count(this.#frame([]));
 		// The budget holds the whole block: its lead with the left-out count and the pointer to older words.
 		const frame = renderBlock({
-			session: this.#sessionId,
+			session: options.sessionId,
 			left: Number.MAX_SAFE_INTEGER,
 			messages: [],
 			older: new Date(0).toISOString(),
 		});
-		this.#remaining = options.tokens * CHARS_PER_TOKEN - frame.length;
+		this.#remaining = options.tokens - options.count(frame);
 	}
 
 	/**
@@ -140,50 +166,56 @@ export class UserWordsCollector {
 		}
 		if (inContext) return true;
 		const words = userWordsOfEntry(entry);
-		if (!words) return true;
+		if (!words || this.#options.replayed?.has(words.text)) return true;
 		const verdict = this.#verdicts.get(entry.id);
 		if (verdict === false) {
 			this.#left++;
 			return true;
 		}
-		const text = words.text;
-		const cut = Math.max(0, text.length - HEAD_CHARS - TAIL_CHARS);
 		const kept: KeptWords = {
 			entry: entry.id,
 			at: words.at,
 			when: localMinute(words.at),
-			head: cut > 0 ? text.slice(0, HEAD_CHARS) : text,
-			cut,
-			tail: cut > 0 ? text.slice(-TAIL_CHARS) : "",
+			...shownWords(words.text),
 			question: words.question,
 		};
-		const chars = this.#frame([kept]).length - this.#empty;
-		if (chars > this.#remaining) {
+		const tokens = this.#options.count(this.#frame([kept])) - this.#empty;
+		if (tokens > this.#remaining) {
 			this.#full = true;
 			return this.#end();
 		}
-		this.#remaining -= chars;
+		this.#remaining -= tokens;
 		this.#kept.push(kept);
-		if (verdict === undefined) this.unjudged.push({ entry: entry.id, text, answers: words.question !== undefined });
+		if (verdict === undefined) {
+			this.unjudged.push({ entry: entry.id, text: words.text, answers: words.question !== undefined });
+		}
 		return true;
 	}
 
-	/** The block as the model reads it; undefined when no word of the user's is to be kept. */
-	render(): string | undefined {
-		if (this.#kept.length === 0) return undefined;
-		const messages = this.#kept.toReversed();
-		return renderBlock({
-			session: this.#sessionId,
-			left: this.#left,
-			messages,
-			// Only a full budget leaves older words of this conversation out; a `/clear` or its start ends it.
-			older: this.#full ? new Date(messages[0].at).toISOString() : undefined,
-		});
+	/**
+	 * The block as the model reads it, "" when no word of the user's is kept. Each message was priced alone; the whole
+	 * block is counted once more, and the oldest messages go while it is over its tokens.
+	 */
+	render(): string {
+		for (;;) {
+			if (this.#kept.length === 0) return "";
+			const messages = this.#kept.toReversed();
+			const block = renderBlock({
+				session: this.#options.sessionId,
+				left: this.#left,
+				messages,
+				// Only a full budget leaves older words of this conversation out; a `/clear` or its start ends it.
+				older: this.#full ? new Date(messages[0].at).toISOString() : undefined,
+			});
+			if (this.#options.count(block) <= this.#options.tokens) return block;
+			this.#kept.pop();
+			this.#full = true;
+		}
 	}
 
 	/** The block holding only `messages`, to price what each adds to it. */
 	#frame(messages: KeptWords[]): string {
-		return renderBlock({ session: this.#sessionId, left: 0, messages, older: undefined });
+		return renderBlock({ session: this.#options.sessionId, left: 0, messages, older: undefined });
 	}
 
 	#end(): false {

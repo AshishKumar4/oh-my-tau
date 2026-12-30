@@ -38,9 +38,6 @@ const BASE_SETTINGS = {
 	"compaction.autoContinue": false,
 	"compaction.asyncEnabled": false,
 	"compaction.keepRecentTokens": 1,
-	// These sessions hold a few dozen tokens, which the block of the user's words alone outweighs: no compaction
-	// would reduce them.
-	"compaction.userWordsTokens": 0,
 };
 
 const usage = (input: number, output: number): AssistantMessage["usage"] => ({

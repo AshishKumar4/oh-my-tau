@@ -56,6 +56,15 @@ function assistantMessage(text: string, model: Model): AssistantMessage {
 	};
 }
 
+/** The roles of a context's turns; the user's words a compaction keeps stand beside them. */
+function conversationRoles(messages: readonly AgentMessage[]): string[] {
+	return messages
+		.filter(
+			message => !(message.role === "custom" && message.customType === compactionModule.USER_WORDS_MESSAGE_TYPE),
+		)
+		.map(message => message.role);
+}
+
 describe("async speculative compaction", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
@@ -401,14 +410,16 @@ describe("async speculative compaction", () => {
 		await waitForState("armed");
 
 		await runThreshold();
-		expect(agent.state.messages.map(message => message.role)).toEqual([
+		expect(conversationRoles(agent.state.messages)).toEqual([
 			"compactionSummary",
 			"user",
 			"assistant",
 			"toolResult",
 			"user",
 		]);
-		expect(agent.state.messages[1]).toMatchObject({ content: [{ type: "text", text: "post-snapshot request" }] });
+		// The user's words the compaction keeps stand after what its snapshot covered, before what came while it ran.
+		expect(agent.state.messages[1]).toMatchObject({ customType: compactionModule.USER_WORDS_MESSAGE_TYPE });
+		expect(agent.state.messages[2]).toMatchObject({ content: [{ type: "text", text: "post-snapshot request" }] });
 
 		const prepare = () => {
 			const preparation = compactionModule.prepareCompaction(
@@ -425,7 +436,7 @@ describe("async speculative compaction", () => {
 			];
 			return { preparation, all };
 		};
-		const replayedInterval = agent.state.messages.slice(1);
+		const replayedInterval = agent.state.messages.slice(2);
 		// The journal still ends at the compaction record, but the payload does
 		// not cover the user/tool exchange appended after its snapshot.
 		const next = prepare();
@@ -633,7 +644,7 @@ describe("async speculative compaction", () => {
 		});
 
 		expect(compactions()).toHaveLength(1);
-		const roles = sessionManager.buildSessionContext().messages.map(message => message.role);
+		const roles = conversationRoles(sessionManager.buildSessionContext().messages);
 		expect(roles[0]).toBe("compactionSummary");
 		expect(roles.slice(-2)).toEqual(["assistant", "toolResult"]);
 	});

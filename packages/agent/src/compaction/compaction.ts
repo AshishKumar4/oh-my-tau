@@ -74,9 +74,13 @@ import { NativeCompactionError } from "./errors";
 import {
 	type CompactionSummaryMessage,
 	type ConvertToLlm,
+	type CustomMessage,
 	createCompactionSummaryMessage,
+	createUserWordsMessage,
 	defaultConvertToLlm,
 	getMessageFromEntry,
+	userWordsFollow,
+	userWordsStart,
 } from "./messages";
 import {
 	assertRemoteCompactionInputFits,
@@ -1519,8 +1523,12 @@ export interface CompactionPreparation {
 	previousSummaryTimestamp?: string;
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
 	previousPreserveData?: Record<string, unknown>;
-	/** The user's words the previous compaction kept in context ({@link CompactionEntry.userWords}). */
-	previousUserWords?: string;
+	/**
+	 * The message of the user's words the previous compaction kept ({@link CompactionEntry.userWords}), and its place:
+	 * the number of messages of the summarized span before it. The cut is always after it, so the block retires with
+	 * this compaction; a request that must match the live one byte for byte sends it there.
+	 */
+	previousUserWords?: { message: CustomMessage; index: number };
 	/** File operations extracted from messagesToSummarize */
 	fileOps: snapcompact.FileOperations;
 	/** Compaction settions from settings.jsonl	*/
@@ -1698,13 +1706,22 @@ function prepareCompactionUnlabeled(
 	// and all three output regions share one sequence without journal metadata.
 	const compactionEntries: SessionEntry[] = [];
 	const compactionMessages: AgentMessage[] = [];
+	// The previous block stands where its compaction stands ({@link userWordsStart}).
+	const wordsStart = previousCompaction ? userWordsStart(pathEntries, prevCompactionIndex) : 0;
+	let wordsAt = 0;
+	let wordsPlaced = false;
 	for (let i = boundaryStart; i < pathEntries.length; i++) {
 		const entry = pathEntries[i];
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
+		if (i < wordsStart || (!wordsPlaced && userWordsFollow(message))) wordsAt = compactionEntries.length + 1;
+		else wordsPlaced = true;
 		compactionEntries.push(entry);
 		compactionMessages.push(message);
 	}
+	const previousUserWords = previousCompaction?.userWords
+		? { message: createUserWordsMessage(previousCompaction.userWords, previousCompaction.timestamp), index: wordsAt }
+		: undefined;
 
 	const postCompactionStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;
 	const lastUsage = getLastAssistantUsage(
@@ -1726,7 +1743,15 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tailTokenizer, 0, compactionEntries.length, keepRecentTokens);
+	// A kept tail never reaches back past the previous block: it retires with this compaction instead of staying
+	// beside the next one.
+	const cutPoint = findCutPoint(
+		compactionEntries,
+		tailTokenizer,
+		previousUserWords?.index ?? 0,
+		compactionEntries.length,
+		keepRecentTokens,
+	);
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -1774,7 +1799,7 @@ function prepareCompactionUnlabeled(
 		previousSummary: previousCompaction?.summary,
 		previousSummaryTimestamp: previousCompaction?.timestamp,
 		previousPreserveData: previousCompaction?.preserveData,
-		previousUserWords: previousCompaction?.userWords,
+		previousUserWords,
 		fileOps,
 		settings,
 	};
@@ -2018,8 +2043,7 @@ export async function compact(
 	const remotePrefixMessages: AgentMessage[] = [
 		...(previousSummaryMigrationMessage ? [previousSummaryMigrationMessage] : []),
 		...(snapcompactArchiveMigrationMessage ? [snapcompactArchiveMigrationMessage] : []),
-		...messagesToSummarize,
-		...turnPrefixMessages,
+		...withPreviousUserWords(preparation, [...messagesToSummarize, ...turnPrefixMessages]),
 	];
 	const remoteMessages: AgentMessage[] = [...remotePrefixMessages, ...recentMessages];
 	let usedRemoteCompaction = false;
@@ -2362,23 +2386,23 @@ export async function compact(
 						...(previousNative.exactTail ? { exactTail: true as const } : {}),
 					}
 				: undefined;
-		// The user's words the live requests sent after the previous summary go out at the same place, so the
-		// prefix this request summarizes is the one the kept tail's thinking was signed against.
-		const retainedPrompts = preparation.previousUserWords
-			? [{ type: "text" as const, text: preparation.previousUserWords }]
-			: undefined;
 		const previousSummaryMessage: CompactionSummaryMessage | undefined = previousSummaryAsRead
-			? { ...previousSummaryAsRead, historyRewriteAt, providerPayload, retainedPrompts }
+			? { ...previousSummaryAsRead, historyRewriteAt, providerPayload }
 			: previousSummaryForCompaction
 				? createCompactionSummaryMessage(
 						previousSummaryForCompaction,
 						tokensBefore,
 						preparation.previousSummaryTimestamp ?? new Date().toISOString(),
-						{ historyRewriteAt, providerPayload, retainedPrompts },
+						{ historyRewriteAt, providerPayload },
 					)
 				: undefined;
-		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
-		const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
+		const allMessages = withPreviousUserWords(preparation, [
+			...messagesToSummarize,
+			...turnPrefixMessages,
+			...recentMessages,
+		]);
+		const originalCut =
+			messagesToSummarize.length + turnPrefixMessages.length + (preparation.previousUserWords ? 1 : 0);
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);
 		// Hand-built preparations lacking entry IDs cannot move their persisted
 		// boundary into the tail. Summarizing all is still safe.
@@ -2424,7 +2448,7 @@ export async function compact(
 				...(previousPayload.filesText
 					? [{ text: previousPayload.filesText, after: previousSummaryMessage.timestamp }]
 					: []),
-			].filter(files => files.after > filesDueBefore);
+			].filter(files => files.after >= filesDueBefore);
 			if (carried.length > 0) nativeRetainedFiles = carried;
 		}
 		await ensureExtraContext();
@@ -2605,6 +2629,16 @@ export async function compact(
 		preserveData: finalPreserveData,
 		...(remoteReplayThroughEntryId ? { providerReplayThroughEntryId: remoteReplayThroughEntryId } : {}),
 	};
+}
+
+/**
+ * `messages` of the summarized span (and what follows it) with the previous compaction's words at their place, as the
+ * live requests sent them. Requests that read the live prefix send it; summaries written here never read it, since the
+ * next block holds those words again.
+ */
+function withPreviousUserWords(preparation: CompactionPreparation, messages: AgentMessage[]): AgentMessage[] {
+	const words = preparation.previousUserWords;
+	return words ? [...messages.slice(0, words.index), words.message, ...messages.slice(words.index)] : messages;
 }
 
 /**

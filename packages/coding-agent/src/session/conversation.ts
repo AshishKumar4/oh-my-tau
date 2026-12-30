@@ -7,7 +7,9 @@
  * between agents, tool output and anything written for the user by another session (`sentBy`) are not.
  *
  * An answer is the text that ends a turn, the text of a message that asks the user something (with the question), or,
- * when the user writes again before either, the last text they read before that. Every other text is interim.
+ * when the user writes again before either, the last text they read before that. Every other text is interim. The
+ * first answer after the user's words, and every question, answers the user; the others answer what else started a
+ * turn, and readers show them only when asked.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -17,6 +19,7 @@ import { parseHtmlForm } from "../tools/html-form/parse";
 import { type BranchLine, branchLines } from "./branch-file";
 import { isUserWrittenPrompt } from "./messages";
 import type { SessionEntry } from "./session-entries";
+import { ToolError } from "../tools/tool-errors";
 import { inWindow, type TimeWindow } from "./time-window";
 import { USER_TURN_CUSTOM_TYPES } from "./transcript/messages";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
@@ -40,6 +43,11 @@ export interface ConversationRecord {
 	question?: string;
 	/** Set on answers. */
 	ending?: AnswerEnding;
+	/**
+	 * Set on answers: `user` for the first answer after the user's words and every question to them, `notice` for an
+	 * answer to something else that started a turn (a background job's result, a message of another agent).
+	 */
+	to?: "user" | "notice";
 }
 
 /** The user's own words in one message: their text, and the question they answered when they answered one. */
@@ -58,7 +66,8 @@ export function userWordsOf(message: AgentMessage): UserWords | undefined {
 	let text: string | undefined;
 	if (message.role === "user") {
 		if (message.sentBy !== undefined) return undefined;
-		text = textContent(message.content, "\n");
+		// A command or template wrote the content; the user typed the line that asked for it.
+		text = message.authored ?? textContent(message.content, "\n");
 	} else if (message.role === "custom") {
 		// A `/skill:` prompt keeps what the user typed, not the expanded skill body.
 		text = titleTextFromSkillPrompt(message) ?? textContent(message.content, "\n");
@@ -148,62 +157,70 @@ export function conversationMessageOf(entry: SessionEntry): AgentMessage | undef
 	return undefined;
 }
 
+/** What the messages newer than the one being sorted settled, newest first: whether an older text answered. */
+type Upcoming = "open" | "text" | "stop" | "words" | "settled";
+
 /**
- * Sorts a branch, oldest first, into the conversation layer as it settles. Feed every message of the branch in
- * order with its entry id; an answer that waits for what comes next (the last text of a turn still running) is
- * held until the turn ends or the user writes again.
+ * Sorts a branch into the conversation layer, newest message first, so a reader can stop where it has enough. Whether a
+ * reply's text is an answer depends only on what came after it, so each record is final once made; whom an answer
+ * answers is known once the user's words before it are read ({@link ConversationRecord.to}).
  */
 export class ConversationSorter {
-	/** The newest reply text since the last record, an answer once the user writes again. */
-	#pending: { entry: string; at: number; text: string } | undefined;
-	readonly #records: ConversationRecord[] = [];
+	#upcoming: Upcoming = "open";
+	/** The oldest answer made since the newest user's words read: the first answer after the words before it. */
+	#unclaimed: ConversationRecord | undefined;
 
-	/** Adds the next message of the branch. */
-	add(entry: string, message: AgentMessage): void {
-		if (message.role === "assistant") {
-			this.#addReply(entry, message);
-			return;
-		}
+	/** Takes the next older message of the branch; the record it makes, if any. */
+	add(entry: string, message: AgentMessage): ConversationRecord | undefined {
+		if (message.role === "assistant") return this.#reply(entry, message);
 		const words = userWordsOf(message);
-		if (!words) return;
-		// An answer to an `ask` follows the question, which was the answer already.
-		if (message.role !== "toolResult" && this.#pending) this.#answer(this.#pending, "interjected");
-		this.#pending = undefined;
-		this.#records.push({ kind: "user", entry, at: message.timestamp, ...words });
+		if (!words) return undefined;
+		// The user wrote: a text they read last before this answered them, unless a question came between.
+		this.#upcoming = message.role === "toolResult" ? "settled" : "words";
+		if (this.#unclaimed) this.#unclaimed.to = "user";
+		this.#unclaimed = undefined;
+		return { kind: "user", entry, at: message.timestamp, ...words };
 	}
 
-	/** The records settled so far, oldest first; each is taken once. */
-	take(): ConversationRecord[] {
-		return this.#records.splice(0);
-	}
-
-	#addReply(entry: string, message: AssistantMessage): void {
+	#reply(entry: string, message: AssistantMessage): ConversationRecord | undefined {
 		const text = replyText(message);
 		const questions = askedQuestions(message);
 		if (questions) {
-			this.#pending = undefined;
-			if (!text && questions.length === 0) return;
-			this.#records.push({
-				kind: "answer",
+			this.#upcoming = "settled";
+			if (!text && questions.length === 0) return undefined;
+			return this.#answer({
 				entry,
 				at: message.timestamp,
 				text,
 				ending: "ask",
+				to: "user",
 				...(questions.length > 0 ? { question: questions.join("\n") } : {}),
 			});
-			return;
 		}
-		const reply = text ? { entry, at: message.timestamp, text } : this.#pending;
 		if (message.stopReason === "stop") {
-			this.#pending = undefined;
-			if (reply) this.#answer(reply, "turn");
-			return;
+			// A turn that ends without text ends on the last text before it.
+			if (!text) {
+				this.#upcoming = "stop";
+				return undefined;
+			}
+			this.#upcoming = "settled";
+			return this.#answer({ entry, at: message.timestamp, text, ending: "turn", to: "notice" });
 		}
-		this.#pending = reply;
+		if (!text) return undefined;
+		const upcoming = this.#upcoming;
+		this.#upcoming = "text";
+		if (upcoming === "stop")
+			return this.#answer({ entry, at: message.timestamp, text, ending: "turn", to: "notice" });
+		if (upcoming === "words") {
+			return this.#answer({ entry, at: message.timestamp, text, ending: "interjected", to: "notice" });
+		}
+		return undefined;
 	}
 
-	#answer(reply: { entry: string; at: number; text: string }, ending: AnswerEnding): void {
-		this.#records.push({ kind: "answer", ...reply, ending });
+	#answer(record: Omit<ConversationRecord, "kind">): ConversationRecord {
+		const answer: ConversationRecord = { kind: "answer", ...record };
+		this.#unclaimed = answer;
+		return answer;
 	}
 }
 
@@ -211,46 +228,72 @@ export class ConversationSorter {
 export interface ConversationRead extends TimeWindow {
 	/** Only what came after this entry: the conversation from where a reader left it. */
 	after?: string;
+	/** Answers to notices too, not only those to the user. */
+	notices?: boolean;
 	signal?: AbortSignal;
 }
 
 /**
  * The conversation layer of the session file `file`, oldest first, whole: the branch the file selects, read from its
- * end only as far back as `read` needs. An answer that waits on what comes next is not in it yet.
+ * end only as far back as `read` needs, and on to the user's words before that, which tell whom the first answer in it
+ * answered. An answer that waits on what comes next is not in it yet.
+ *
+ * @throws {ToolError} when `read.after` names no entry of the branch.
  */
 export async function readConversation(file: string, read: ConversationRead = {}): Promise<ConversationRecord[]> {
-	const messages: { entry: string; message: AgentMessage }[] = [];
+	const sorter = new ConversationSorter();
+	/** Newest first. */
+	const records: ConversationRecord[] = [];
+	/** How many records came after `read.after`. */
+	let afterAt: number | undefined;
+	let passed = false;
 	for await (const line of branchLines(file, read.signal)) {
-		if (line.id === read.after) break;
+		if (line.id === read.after) {
+			afterAt = records.length;
+			passed = true;
+		}
 		const message = conversationLineMessage(line);
 		if (!message) continue;
-		messages.push({ entry: line.id, message });
-		if (read.since !== undefined && message.timestamp < read.since) break;
+		// The journal's own time: a queued message can carry an older one than the entry before it.
+		if (read.since !== undefined && line.type === "message" && message.timestamp < read.since) passed = true;
+		const record = sorter.add(line.id, message);
+		if (!record) continue;
+		records.push(record);
+		// Past the start, the user's words before it tell whom the oldest answer in it answered.
+		if (passed && record.kind === "user") break;
 	}
-	const sorter = new ConversationSorter();
-	for (let index = messages.length - 1; index >= 0; index--)
-		sorter.add(messages[index].entry, messages[index].message);
-	return sorter.take().filter(record => inWindow(record.at, read));
+	if (read.after !== undefined && afterAt === undefined) {
+		throw new ToolError(`No entry ${read.after} on the branch of ${file}.`);
+	}
+	return records
+		.slice(0, afterAt)
+		.filter(record => inWindow(record.at, read) && (read.notices || record.to !== "notice"))
+		.reverse();
 }
 
-/** The record of entry `id` of the conversation layer, whole; undefined when the entry is no part of it. */
+/**
+ * The record of entry `id` of the conversation layer, whole; undefined when the entry is no part of it. Reads on to
+ * the user's words before it, which tell whom an answer answered.
+ */
 export async function readConversationEntry(
 	file: string,
 	id: string,
 	signal?: AbortSignal,
 ): Promise<ConversationRecord | undefined> {
-	const messages: { entry: string; message: AgentMessage }[] = [];
+	const sorter = new ConversationSorter();
+	let found: ConversationRecord | undefined;
 	for await (const line of branchLines(file, signal)) {
 		const message = conversationLineMessage(line);
-		if (message) messages.push({ entry: line.id, message });
-		if (line.id !== id) continue;
-		const sorter = new ConversationSorter();
-		for (let index = messages.length - 1; index >= 0; index--) {
-			sorter.add(messages[index].entry, messages[index].message);
+		const record = message && sorter.add(line.id, message);
+		if (line.id === id) {
+			if (!record) return undefined;
+			found = record;
+			if (record.kind === "user") return record;
+		} else if (found && record?.kind === "user") {
+			return found;
 		}
-		return sorter.take().find(record => record.entry === id);
 	}
-	return undefined;
+	return found;
 }
 
 /**

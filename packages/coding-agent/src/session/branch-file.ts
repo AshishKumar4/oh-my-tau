@@ -6,6 +6,7 @@
  * alone, and the branch is the chain of parents from the leaf the file selects, as the session loads it. Only the
  * lines a reader asks for are parsed, and reading stops when the reader stops.
  */
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isEnoent } from "@oh-my-pi/pi-utils";
@@ -84,32 +85,40 @@ export async function* branchLines(file: string, signal?: AbortSignal): AsyncGen
 	}
 }
 
-/** One complete line of a piece of the file. */
+/** Bytes of a line's start that hold its keys and the fields its head tells, read alone for a line past a piece. */
+const LONG_LINE_HEAD_BYTES = 64 << 10;
+
+/**
+ * One complete line of the file: `source[start, end)` is the line, or its head when the line runs past a piece, and
+ * `whole` reads the rest when the entry is asked for.
+ */
 class Line {
 	readonly #keys: LineKeys;
 
 	constructor(
-		readonly piece: Buffer,
+		readonly source: Buffer,
 		readonly start: number,
 		readonly end: number,
 		keys: LineKeys,
+		readonly whole?: () => Buffer,
 	) {
 		this.#keys = { ...keys };
 	}
 
 	is(id: Buffer): boolean {
 		const { idStart, idEnd } = this.#keys;
-		return idEnd - idStart === id.length && this.piece.compare(id, 0, id.length, idStart, idEnd) === 0;
+		return idEnd - idStart === id.length && this.source.compare(id, 0, id.length, idStart, idEnd) === 0;
 	}
 
 	parent(): Buffer | null {
 		const { parentStart, parentEnd } = this.#keys;
-		return parentStart === NONE ? null : this.piece.subarray(parentStart, parentEnd);
+		return parentStart === NONE ? null : this.source.subarray(parentStart, parentEnd);
 	}
 
 	parse(): SessionEntry | undefined {
 		try {
-			const value: unknown = JSON.parse(this.piece.toString("utf8", this.start, this.end));
+			const text = this.whole ? this.whole().toString("utf8") : this.source.toString("utf8", this.start, this.end);
+			const value: unknown = JSON.parse(text);
 			return isEntry(value) ? value : undefined;
 		} catch (error) {
 			if (error instanceof SyntaxError) return undefined;
@@ -120,48 +129,55 @@ class Line {
 	branchLine(): BranchLine {
 		const head = Math.min(this.end, this.start + HEAD_BYTES);
 		const type =
-			this.piece.compare(TYPE_TOKEN, 0, TYPE_TOKEN.length, this.start, this.start + TYPE_TOKEN.length) === 0
-				? stringAt(this.piece, this.start + TYPE_TOKEN.length, head)
+			this.source.compare(TYPE_TOKEN, 0, TYPE_TOKEN.length, this.start, this.start + TYPE_TOKEN.length) === 0
+				? stringAt(this.source, this.start + TYPE_TOKEN.length, head)
 				: undefined;
 		const { idStart, idEnd } = this.#keys;
 		return {
-			id: JSON.parse(`"${this.piece.toString("utf8", idStart, idEnd)}"`),
+			id: JSON.parse(`"${this.source.toString("utf8", idStart, idEnd)}"`),
 			type,
-			role: type === "message" ? valueAfter(this.piece, ROLE_TOKEN, this.start, head) : undefined,
-			customType: valueAfter(this.piece, CUSTOM_TYPE_TOKEN, this.start, head),
-			toolName: valueAfter(this.piece, TOOL_NAME_TOKEN, this.start, head),
+			role: type === "message" ? valueAfter(this.source, ROLE_TOKEN, this.start, head) : undefined,
+			customType: valueAfter(this.source, CUSTOM_TYPE_TOKEN, this.start, head),
+			toolName: valueAfter(this.source, TOOL_NAME_TOKEN, this.start, head),
 			entry: () => this.parse(),
 		};
 	}
 }
 
-/** The complete lines before `size`, newest first; a last line still being written is not one yet. */
+/**
+ * The complete lines of the file, newest first; a last line still being written is not one yet. A piece holds at most
+ * {@link LONG_PIECE_BYTES}; a line longer than that is found by its line breaks, its head read alone, and the whole of
+ * it only when its entry is asked for, while the file is still open.
+ */
 async function* linesBackward(
 	handle: fs.FileHandle,
 	size: number,
 	signal: AbortSignal | undefined,
 ): AsyncGenerator<Line> {
 	const keys: LineKeys = { idStart: 0, idEnd: 0, parentStart: 0, parentEnd: 0 };
-	let end = size;
-	let isEnd = true;
+	// Past the last line break: the line after it is still being written.
+	let end = (await lineBreakBefore(handle, size, signal)) + 1;
 	for (let bytes = FIRST_PIECE_BYTES; end > 0;) {
 		signal?.throwIfAborted();
 		const at = Math.max(0, end - bytes);
-		const piece = Buffer.allocUnsafe(end - at);
-		const { bytesRead } = await handle.read(piece, 0, piece.length, at);
-		if (bytesRead < piece.length) return;
+		const piece = await readAt(handle, at, end - at);
 		// Before the first line break of a piece is the end of an older line, unless the piece starts the file.
 		const first = at === 0 ? 0 : piece.indexOf(NEWLINE) + 1;
-		const last = isEnd ? piece.lastIndexOf(NEWLINE) + 1 : piece.length;
-		if ((at > 0 && first === 0) || last <= first) {
-			if (at === 0) return;
-			bytes *= 2;
+		if (first === piece.length) {
+			// The piece holds the end of one line alone.
+			if (bytes < LONG_PIECE_BYTES) {
+				bytes = Math.min(bytes * 2, LONG_PIECE_BYTES);
+				continue;
+			}
+			const start = (await lineBreakBefore(handle, at, signal)) + 1;
+			const line = await longLine(handle, start, end - 1, keys);
+			if (line) yield line;
+			end = start;
 			continue;
 		}
-		isEnd = false;
-		for (let lineEnd = last; lineEnd > first;) {
-			const lineStart = Math.max(first, piece.lastIndexOf(NEWLINE, lineEnd - 2) + 1);
-			const contentEnd = piece[lineEnd - 1] === NEWLINE ? lineEnd - 1 : lineEnd;
+		for (let lineEnd = piece.length; lineEnd > first;) {
+			const lineStart = lineEnd < 2 ? 0 : Math.max(first, piece.lastIndexOf(NEWLINE, lineEnd - 2) + 1);
+			const contentEnd = lineEnd - 1;
 			if (contentEnd > lineStart && readKeys(piece, lineStart, contentEnd, keys)) {
 				yield new Line(piece, lineStart, contentEnd, keys);
 			}
@@ -172,43 +188,56 @@ async function* linesBackward(
 	}
 }
 
-/** The JSON string value that starts at `at`, up to its closing quote before `end`; these values hold no escapes. */
-function stringAt(source: Buffer, at: number, end: number): string | undefined {
-	const close = source.indexOf(0x22, at);
-	return close === NONE || close >= end ? undefined : source.toString("utf8", at, close);
+/** Where the last line break before `end` stands; -1 when none does. Holds one piece at a time. */
+async function lineBreakBefore(handle: fs.FileHandle, end: number, signal: AbortSignal | undefined): Promise<number> {
+	for (let to = end, bytes = FIRST_PIECE_BYTES; to > 0; bytes = Math.min(bytes * 2, LONG_PIECE_BYTES)) {
+		signal?.throwIfAborted();
+		const at = Math.max(0, to - bytes);
+		const found = (await readAt(handle, at, to - at)).lastIndexOf(NEWLINE);
+		if (found !== NONE) return at + found;
+		to = at;
+	}
+	return NONE;
 }
 
+/** The line `[start, end)` of a file, longer than a piece: its head now, the whole of it when asked for. */
+async function longLine(handle: fs.FileHandle, start: number, end: number, keys: LineKeys): Promise<Line | undefined> {
+	const head = await readAt(handle, start, Math.min(end - start, LONG_LINE_HEAD_BYTES));
+	const whole = () => {
+		const bytes = Buffer.allocUnsafe(end - start);
+		nodeFs.readSync(handle.fd, bytes, 0, bytes.length, start);
+		return bytes;
+	};
+	if (readKeys(head, 0, head.length, keys)) return new Line(head, 0, head.length, keys, whole);
+	// Keys past the head, which no writer puts there: the whole line tells them.
+	const bytes = whole();
+	return readKeys(bytes, 0, bytes.length, keys) ? new Line(bytes, 0, bytes.length, keys) : undefined;
+}
+
+async function readAt(handle: fs.FileHandle, at: number, length: number): Promise<Buffer> {
+	const bytes = Buffer.allocUnsafe(length);
+	const { bytesRead } = await handle.read(bytes, 0, length, at);
+	return bytesRead < length ? bytes.subarray(0, bytesRead) : bytes;
+}
+
+/** The JSON string value that starts at `at`, up to its closing quote before `end`; these values hold no escapes. */
+function stringAt(source: Buffer, at: number, end: number): string | undefined {
+	const close = source.subarray(at, end).indexOf(0x22);
+	return close === NONE ? undefined : source.toString("utf8", at, at + close);
+}
+
+/** The string value after `token` within `source[start, end)`; only that much of the line is searched. */
 function valueAfter(source: Buffer, token: Buffer, start: number, end: number): string | undefined {
-	const found = source.indexOf(token, start);
-	return found === NONE || found + token.length >= end ? undefined : stringAt(source, found + token.length, end);
+	const found = source.subarray(start, end).indexOf(token);
+	return found === NONE ? undefined : stringAt(source, start + found + token.length, end);
 }
 
 function isEntry(value: unknown): value is SessionEntry {
 	return typeof value === "object" && value !== null && "id" in value && "type" in value && value.type !== "session";
 }
 
-/** A message of a branch with the entry it came from. */
-export interface BranchMessage {
-	entry: string;
-	message: AgentMessage;
-}
-
-/**
- * Every message of the branch `file` selects, oldest first, as a transcript shows them: compactions as their
- * summaries, the conversation before them included. Messages keep what a transcript reads; replay state goes.
- */
-export async function readBranchMessages(file: string, signal?: AbortSignal): Promise<BranchMessage[]> {
-	const messages: BranchMessage[] = [];
-	for await (const line of branchLines(file, signal)) {
-		const entry = line.entry();
-		const message = entry && transcriptMessageOf(entry);
-		if (message) messages.push({ entry: line.id, message });
-	}
-	return messages.reverse();
-}
-
 /** The message `entry` shows in a transcript, without what only a replay needs. */
-function transcriptMessageOf(entry: SessionEntry): AgentMessage | undefined {
+export function transcriptMessageOf(entry: SessionEntry): AgentMessage | undefined {
 	switch (entry.type) {
 		case "message": {
 			// Timed when the session took it in, as every other entry of a transcript is.

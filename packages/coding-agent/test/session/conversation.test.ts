@@ -142,13 +142,14 @@ async function writeSession(dir: TempDir, inProjectDir = false) {
 		}),
 	);
 	at(T0 + DAY + 9);
+	// Queued while the turn ran: the entry keeps the time it was typed, older than the entry before it.
 	ids.skill = manager.appendCustomMessageEntry(
 		SKILL_PROMPT_MESSAGE_TYPE,
 		"EXPANDED SKILL BODY",
 		true,
 		{ name: "review", path: "/skills/review/SKILL.md", args: "look at auth", lineCount: 1 },
 		"user",
-		T0 + DAY + 9,
+		T0 + DAY + 5,
 	);
 	at(T0 + DAY + 10);
 	ids.done = manager.appendMessage(assistant([{ type: "text", text: "Reviewed auth." }], "stop", T0 + DAY + 10));
@@ -185,46 +186,89 @@ describe("conversation layer of a session file", () => {
 		using dir = TempDir.createSync("@omp-conversation-");
 		const { file, ids } = await writeSession(dir);
 
-		const records = await readConversation(file);
+		const records = await readConversation(file, { notices: true });
 
 		expect(
-			records.map(({ kind, entry, text, question, ending }) => ({ kind, entry, text, question, ending })),
+			records.map(({ kind, entry, text, question, ending, to }) => ({ kind, entry, text, question, ending, to })),
 		).toEqual([
-			{ kind: "user", entry: ids.rule, text: "deploy only on fridays", question: undefined, ending: undefined },
-			{ kind: "answer", entry: ids.ended, text: "Deploys run on fridays now.", question: undefined, ending: "turn" },
-			// The user wrote while the turn ran: the last text they read before that answered them.
+			{
+				kind: "user",
+				entry: ids.rule,
+				text: "deploy only on fridays",
+				question: undefined,
+				ending: undefined,
+				to: undefined,
+			},
+			{
+				kind: "answer",
+				entry: ids.ended,
+				text: "Deploys run on fridays now.",
+				question: undefined,
+				ending: "turn",
+				to: "user",
+			},
+			// A job's result and a parent's steer started this turn; the user wrote while it ran, and the last text they
+			// read before that answered what started it.
 			{
 				kind: "answer",
 				entry: ids.interim,
 				text: "Halfway through the migration.",
 				question: undefined,
 				ending: "interjected",
+				to: "notice",
 			},
-			{ kind: "user", entry: ids.interjection, text: "also keep the logs", question: undefined, ending: undefined },
+			{
+				kind: "user",
+				entry: ids.interjection,
+				text: "also keep the logs",
+				question: undefined,
+				ending: undefined,
+				to: undefined,
+			},
 			{
 				kind: "answer",
 				entry: ids.asking,
 				text: "Two databases would work.",
 				question: "Which database?",
 				ending: "ask",
+				to: "user",
 			},
-			{ kind: "user", entry: ids.answer, text: "postgres", question: "Which database?", ending: undefined },
-			{ kind: "user", entry: ids.skill, text: "/skill:review look at auth", question: undefined, ending: undefined },
-			{ kind: "answer", entry: ids.done, text: "Reviewed auth.", question: undefined, ending: "turn" },
+			{
+				kind: "user",
+				entry: ids.answer,
+				text: "postgres",
+				question: "Which database?",
+				ending: undefined,
+				to: undefined,
+			},
+			{
+				kind: "user",
+				entry: ids.skill,
+				text: "/skill:review look at auth",
+				question: undefined,
+				ending: undefined,
+				to: undefined,
+			},
+			{ kind: "answer", entry: ids.done, text: "Reviewed auth.", question: undefined, ending: "turn", to: "user" },
 			// The running turn's text answers nothing yet.
-			{ kind: "user", entry: ids.last, text: "ship it", question: undefined, ending: undefined },
+			{ kind: "user", entry: ids.last, text: "ship it", question: undefined, ending: undefined, to: undefined },
 		]);
+		// Without notices, the answers to the user alone.
+		expect((await readConversation(file)).map(record => record.entry)).toEqual(
+			records.filter(record => record.to !== "notice").map(record => record.entry),
+		);
 	});
 
-	it("follows on from an entry and reads a time window, back only as far as it reaches", async () => {
+	it("follows on from an entry and reads a time window, back past a message queued with an older time", async () => {
 		using dir = TempDir.createSync("@omp-conversation-");
 		const { file, ids } = await writeSession(dir);
 
 		const after = await readConversation(file, { after: ids.answer });
 		expect(after.map(record => record.entry)).toEqual([ids.skill, ids.done, ids.last]);
+		await expect(readConversation(file, { after: "no-such-entry" })).rejects.toThrow(/no-such-entry/);
 
-		const window = await readConversation(file, { since: T0 + DAY, until: T0 + DAY + 9 });
-		expect(window.map(record => record.entry)).toEqual([ids.interim, ids.interjection, ids.asking, ids.answer]);
+		const window = await readConversation(file, { since: T0 + DAY + 6, until: T0 + DAY + 9 });
+		expect(window.map(record => record.entry)).toEqual([ids.interjection, ids.asking, ids.answer]);
 	});
 
 	it("reads one message whole by its entry", async () => {
@@ -240,7 +284,7 @@ describe("conversation layer of a session file", () => {
 		const agentDir = getAgentDir();
 		setAgentDir(dir.join("agent"));
 		try {
-			const { file, id } = await writeSession(dir, true);
+			const { file, id, ids } = await writeSession(dir, true);
 			const records = await readConversation(file);
 			const tool = { cwd: dir.path(), settings: Settings.isolated() } as unknown as ToolSession;
 
@@ -249,8 +293,26 @@ describe("conversation layer of a session file", () => {
 				{ session: tool, toolCallId: "archive-test" },
 			);
 			const messages = archived.details as ArchiveMessage[];
-			expect(messages.map(({ kind, entry, text, question }) => ({ kind, entry, text, question }))).toEqual(
-				records.map(({ kind, entry, text, question }) => ({ kind, entry, text, question: question ?? null })),
+			const withNotices = await readConversation(file, { notices: true });
+			expect(messages.map(({ kind, entry, text, question, to }) => ({ kind, entry, text, question, to }))).toEqual(
+				withNotices.map(({ kind, entry, text, question, to }) => ({
+					kind,
+					entry,
+					text,
+					question: question ?? null,
+					to: to ?? null,
+				})),
+			);
+			// The newest answers alone: a count of the answers, past interim text and the user's words around them.
+			const newest = await createArchivePrelude(tool).invoke(
+				{ action: "messages", id: file, kinds: ["answer"], limit: 2 },
+				{ session: tool, toolCallId: "archive-test" },
+			);
+			expect((newest.details as ArchiveMessage[]).map(message => [message.entry, message.to])).toEqual(
+				withNotices
+					.filter(record => record.kind === "answer")
+					.slice(-2)
+					.map(record => [record.entry, record.to ?? null]),
 			);
 
 			const view = await InternalUrlRouter.instance().resolve(`session://${id}/conversation`, { cwd: dir.path() });
@@ -261,6 +323,11 @@ describe("conversation layer of a session file", () => {
 				expect(view.content.slice(found)).toContain(record.text);
 				at = found;
 			}
+			expect(view.content).not.toContain(ids.interim);
+			const withNoticesView = await InternalUrlRouter.instance().resolve(`session://${id}/conversation?notices=1`, {
+				cwd: dir.path(),
+			});
+			expect(withNoticesView.content).toContain(`· answer to a notice · ${ids.interim}\n`);
 		} finally {
 			setAgentDir(agentDir);
 		}

@@ -332,6 +332,16 @@ describe("history:// protocol", () => {
 		);
 	});
 
+	it("reads the caller's live branch while its session file is not written yet", async () => {
+		using tmp = TempDir.createSync("@history-protocol-");
+		const branch = currentBranchFixture();
+		const resource = await InternalUrlRouter.instance().resolve("history://current?turns=-1", {
+			sessionFile: tmp.join("not-written-yet.jsonl"),
+			session: { sessionManager: { getBranch: () => branch } } as unknown as ToolSession,
+		});
+		expect(resource.content).toContain("latest raw request survives");
+	});
+
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/full", {

@@ -10,7 +10,7 @@
  *   `?turns=-5|1,3`.
  * - `session://<id>/conversation` — the user's own words and the answers to them, whole, oldest first
  *   (`session/conversation.ts`): `?since=` and `?until=` bound it in time, `?after=<entry>` follows it on from an
- *   entry, `?entry=<entry>` reads one message.
+ *   entry, `?notices=1` adds the answers to what else started a turn, `?entry=<entry>` reads one message.
  */
 import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -40,7 +40,7 @@ import type {
 
 const LIST_CAP = 30;
 /** The query options of `session://<id>/conversation`. */
-const CONVERSATION_OPTIONS = ["since", "until", "after", "entry"];
+const CONVERSATION_OPTIONS = ["since", "until", "after", "entry", "notices"];
 
 function formatAge(date: Date): string {
 	const sec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
@@ -124,7 +124,7 @@ export class SessionProtocolHandler implements ProtocolHandler {
 		let content: string;
 		if (view === "/conversation") content = await conversationText(url, found, title, context?.signal);
 		else if (view === "")
-			content = await renderTranscriptFile(found.path, transcriptUrlView(url, `# ${title} (${found.id})`));
+			content = (await renderTranscriptFile(found.path, transcriptUrlView(url, `# ${title} (${found.id})`))).text;
 		else throw new Error(`Unknown session:// view "${view}"; use session://<id> or session://<id>/conversation`);
 		return {
 			url: url.href,
@@ -163,7 +163,7 @@ async function conversationText(
 	for (const key of options.keys()) {
 		if (!CONVERSATION_OPTIONS.includes(key) || options.getAll(key).length > 1) {
 			throw new Error(
-				`session://<id>/conversation takes ?since=, ?until=, ?after= or ?entry= once each; got "${key}"`,
+				`session://<id>/conversation takes ?since=, ?until=, ?after=, ?notices=1 or ?entry= once each; got "${key}"`,
 			);
 		}
 	}
@@ -178,7 +178,16 @@ async function conversationText(
 			since: options.get("since") ?? undefined,
 			until: options.get("until") ?? undefined,
 		});
-		records = await readConversation(session.path, { ...window, after: options.get("after") ?? undefined, signal });
+		const notices = options.get("notices");
+		if (notices !== null && notices !== "1") {
+			throw new Error(`session://<id>/conversation?notices= takes 1; got "${notices}"`);
+		}
+		records = await readConversation(session.path, {
+			...window,
+			after: options.get("after") ?? undefined,
+			notices: notices === "1",
+			signal,
+		});
 	}
 	return prompt.render(conversationTemplate, {
 		title,
@@ -187,12 +196,14 @@ async function conversationText(
 		found: records.length > 0,
 		records: records.map(record => ({
 			...record,
+			kind: record.to === "notice" ? "answer to a notice" : record.kind,
 			when: localMinute(record.at),
 			asked: record.kind === "answer" ? record.question : undefined,
 			answered: record.kind === "user" ? record.question : undefined,
 		})),
 		users: records.filter(record => record.kind === "user").length,
 		answers: records.filter(record => record.kind === "answer").length,
+		notices: options.get("notices") === "1",
 		last: records.at(-1)?.entry,
 	});
 }
