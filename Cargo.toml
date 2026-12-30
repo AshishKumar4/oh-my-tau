@@ -7,6 +7,7 @@ members = [
    "crates/ast",
    "crates/builtins",
    "crates/core",
+   "crates/core-ffi",
    "crates/diff",
    "crates/edit",
    "crates/iso",
