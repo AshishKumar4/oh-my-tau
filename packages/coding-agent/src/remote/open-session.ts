@@ -138,9 +138,10 @@ export class OpenSession {
 			this.#isLive = live !== undefined;
 			// An error: its file goes on telling the conversation.
 			if (!live) return;
-			// What the transcript told comes from the session from now on.
+			// What the transcript told comes from the session from now on; its own snapshot does if the file cannot be read.
 			this.#transcript?.close();
-			await this.#sendAll(live.status, live);
+			const isTold = await this.#sendAll(live.status, live).catch(() => false);
+			if (!isTold) this.#forward(live);
 		});
 	}
 

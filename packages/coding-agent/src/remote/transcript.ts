@@ -106,6 +106,8 @@ export class Transcript {
 		if (this.#listener) return;
 		this.#listener = changed;
 		watchFile(this.file, { persistent: false, interval: WATCH_MS }, changed);
+		// The watch compares with its own first look: what was written between the last read and that one is no change to it.
+		setTimeout(() => this.#listener === changed && changed(), WATCH_MS).unref();
 	}
 
 	/** The newest page of the branch the conversation is on, down to line `after`. */
