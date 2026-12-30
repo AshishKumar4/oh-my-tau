@@ -61,8 +61,11 @@ export class OpenSession {
 	#watched: string | undefined;
 	/** The last line of the transcript that the phone has. */
 	#leaf: string | null = null;
-	/** Who waits for the answer to the follow on its way: the snapshot, or nothing once the socket closed. */
-	#following: ((snapshot: RpcFollowSnapshot | undefined) => void) | undefined;
+	/**
+	 * Who waits for the session's answer to the follow on its way, oldest first: each gets the snapshot, or nothing
+	 * once the socket closed. One question serves all of them.
+	 */
+	readonly #following: ((snapshot: RpcFollowSnapshot | undefined) => void)[] = [];
 	#isFollowed = false;
 	/** JSON of the status a session without a socket has, as the phone has it. */
 	#status = "";
@@ -295,6 +298,7 @@ export class OpenSession {
 	}
 
 	async #follow(frame: Json, after: string | undefined): Promise<void> {
+		if (frame.early === true && this.#socket) return this.#followEarly(frame, after);
 		const live = await this.#followSocket();
 		// On the branch the session is on: a step back writes no line.
 		const read = await this.#read(live?.status.sessionId, async transcript =>
@@ -304,37 +308,77 @@ export class OpenSession {
 		// Of the very room that named the transcript, or of the room now when none told.
 		const status = live?.status ?? this.#peerStatus(read?.peer);
 		this.#conversation = status.sessionId;
-		if (!page) {
-			// Nothing is written yet, or it is kept elsewhere.
-			this.#respond(frame, live ?? { entries: [], reset: true, hasMore: false, status });
-		} else {
-			this.#leaf = page.leaf;
-			this.#respond(frame, {
-				entries: page.entries,
-				reset: !page.metAfter,
-				hasMore: page.hasMore,
-				leaf: page.leaf ?? undefined,
-				status,
-				reply: live && runningReply(live),
-			});
-		}
+		// Nothing is written yet, or it is kept elsewhere.
+		if (!page) this.#respond(frame, live ?? { entries: [], reset: true, hasMore: false, status });
+		else this.#respond(frame, this.#shown(page, status, live));
 		this.#isFollowed = true;
 		if (!live) this.#watch();
 	}
 
+	/**
+	 * A follow that waits for nothing: the page from the file and what the room knows go out at once, `asking`, and
+	 * what the session does now follows once it answers. A busy session can take seconds; meanwhile the phone reads
+	 * the conversation, older pages too, and what it sends goes on to the session.
+	 */
+	async #followEarly(frame: Json, after: string | undefined): Promise<void> {
+		const read = await this.#read(undefined, transcript => transcript.page({ after }));
+		const page = read?.found;
+		const status: RpcFollowStatus = { ...this.#peerStatus(read?.peer), asking: true };
+		this.#conversation = status.sessionId;
+		this.#leaf = null;
+		this.#respond(frame, page ? this.#shown(page, status) : { entries: [], reset: true, hasMore: false, status });
+		this.#isFollowed = true;
+		// At the answer itself, so that it goes before the frames the session tells after it.
+		this.#ask(live => {
+			if (live) this.#later(() => this.#sendLive(live));
+		});
+	}
+
+	/**
+	 * The session answered a follow that went on without it: what it does now, and what its file gained since the
+	 * page the phone has, on the branch the session is on. Another branch, or more than a page, replaces the phone's.
+	 */
+	async #sendLive(live: RpcFollowSnapshot): Promise<void> {
+		const after = this.#leaf ?? undefined;
+		const read = await this.#read(live.status.sessionId, async transcript =>
+			(await transcript.goTo(leafOf(live))) ? transcript.page({ after }) : undefined,
+		);
+		const page = read?.found;
+		if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, live.status, live) });
+		else this.#forward(live);
+	}
+
+	/** What the phone draws of `page`, with `status` and the reply of `live`: it has that page from now on. */
+	#shown(page: TranscriptPage, status: RpcFollowStatus, live?: RpcFollowSnapshot): RpcFollowSnapshot {
+		this.#conversation = status.sessionId;
+		this.#leaf = page.leaf;
+		return {
+			entries: page.entries,
+			reset: !page.metAfter,
+			hasMore: page.hasMore,
+			leaf: page.leaf ?? undefined,
+			status,
+			reply: live && runningReply(live),
+		};
+	}
+
 	/** Asks the session for what it does now; it goes on telling. */
-	async #followSocket(): Promise<RpcFollowSnapshot | undefined> {
-		if (!this.#socket) return undefined;
+	#followSocket(): Promise<RpcFollowSnapshot | undefined> {
 		const { promise, resolve } = Promise.withResolvers<RpcFollowSnapshot | undefined>();
-		this.#following = resolve;
-		this.#socket.write(`${JSON.stringify({ id: FOLLOW, type: "follow", limit: 1 })}\n`);
+		this.#ask(resolve);
 		return promise;
 	}
 
+	/** `answered` gets the session's answer as it arrives, or nothing without a socket; a question on its way serves. */
+	#ask(answered: (snapshot: RpcFollowSnapshot | undefined) => void): void {
+		if (!this.#socket) return answered(undefined);
+		this.#following.push(answered);
+		if (this.#following.length === 1)
+			this.#socket.write(`${JSON.stringify({ id: FOLLOW, type: "follow", limit: 1 })}\n`);
+	}
+
 	#followed(snapshot: RpcFollowSnapshot | undefined): void {
-		const following = this.#following;
-		this.#following = undefined;
-		following?.(snapshot);
+		for (const answered of this.#following.splice(0)) answered(snapshot);
 	}
 
 	/**
@@ -360,7 +404,7 @@ export class OpenSession {
 	 */
 	async #sendAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<boolean> {
 		const page = await this.#pageAll(status, live);
-		if (page) this.#emitAll(page, status, live);
+		if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, status, live) });
 		else if (live) this.#forward(live);
 		return page !== undefined || live !== undefined;
 	}
@@ -378,23 +422,6 @@ export class OpenSession {
 		this.#conversation = live.status.sessionId;
 		this.#leaf = leafOf(live);
 		this.#emit({ type: "snapshot", snapshot: live });
-	}
-
-	#emitAll(page: TranscriptPage, status: RpcFollowStatus, live?: RpcFollowSnapshot): void {
-		this.#conversation = status.sessionId;
-		this.#leaf = page.leaf;
-		const { entries, hasMore, leaf } = page;
-		this.#emit({
-			type: "snapshot",
-			snapshot: {
-				entries,
-				reset: true,
-				hasMore,
-				leaf: leaf ?? undefined,
-				status,
-				reply: live && runningReply(live),
-			},
-		});
 	}
 
 	async #onFrame(frame: Json): Promise<void> {
@@ -421,7 +448,7 @@ export class OpenSession {
 					leafOf(snapshot) === null
 						? undefined
 						: await this.#waitFor(() => this.#pageAll(snapshot.status, snapshot));
-				if (page) this.#emitAll(page, snapshot.status, snapshot);
+				if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, snapshot.status, snapshot) });
 				else this.#forward(snapshot);
 				return;
 			}

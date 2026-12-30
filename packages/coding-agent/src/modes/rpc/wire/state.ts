@@ -418,6 +418,10 @@ export const stateDefs = {
 			"compacting?": "boolean",
 			"contextWindow?": "number",
 			"contextPercent?": doc("number.integer", "Rounded, so that it changes seldom."),
+			"cacheHitPercent?": doc(
+				"number",
+				"Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.",
+			),
 			"steering?": "string[]",
 			"followUp?": "string[]",
 			"todos?": "TodoPhase[]",
@@ -429,6 +433,10 @@ export const stateDefs = {
 			"taken?": doc(
 				"FollowTaken[]",
 				"What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.",
+			),
+			"asking?": doc(
+				"boolean",
+				"From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.",
 			),
 		},
 		"What a phone shows of a session around its transcript; a field without a value is absent.",

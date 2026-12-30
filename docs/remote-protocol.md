@@ -64,6 +64,8 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 | `{op:"close", pid}` | The client stops following it. It has no answer |
 | `{t:"closed", pid}` | The session ended, or could not be opened |
 
+A session at work can take seconds to answer. A `follow` with `early: true` waits for nothing: the answer is the page from the session's file and what the PC knows of the session, with `status.asking`. The PC asks the session meanwhile, and once it answers, a `snapshot` brings what it does now: what its file gained since that page, or all of it anew (`reset`) when the session is on another branch than its file's last line. Meanwhile `get_history_page` and `get_entry` are answered from the file, and what the client sends goes on to the session, which takes it after the follow. While `asking`, the status knows nothing of what the session took (`taken`, the line). Without `early`, the PC waits for the session as before.
+
 ## Terminals
 
 A client that wants the terminals of the computer asks once. Clients that never ask, such as the iPhone app, never get them.

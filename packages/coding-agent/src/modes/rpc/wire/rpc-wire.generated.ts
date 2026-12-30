@@ -857,6 +857,8 @@ export interface FollowStatus {
 	contextWindow?: number;
 	/** Rounded, so that it changes seldom. */
 	contextPercent?: number;
+	/** Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read. */
+	cacheHitPercent?: number;
 	steering?: string[];
 	followUp?: string[];
 	todos?: TodoPhase[];
@@ -869,6 +871,8 @@ export interface FollowStatus {
 	retry?: FollowRetry;
 	/** What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions. */
 	taken?: FollowTaken[];
+	/** From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers. */
+	asking?: boolean;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -2077,6 +2081,8 @@ export interface GetEntryParams {
 export interface FollowParams {
 	after?: string;
 	limit?: number;
+	/** Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`. */
+	early?: boolean;
 }
 
 export interface SetTodosParams {

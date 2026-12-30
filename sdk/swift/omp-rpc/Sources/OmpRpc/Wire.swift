@@ -3582,6 +3582,8 @@ extension Wire {
 		public var contextWindow: Double?
 		/// Rounded, so that it changes seldom.
 		public var contextPercent: Int?
+		/// Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.
+		public var cacheHitPercent: Double?
 		public var steering: [String]?
 		public var followUp: [String]?
 		public var todos: [Wire.TodoPhase]?
@@ -3594,8 +3596,10 @@ extension Wire {
 		public var retry: Wire.FollowRetry?
 		/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
 		public var taken: [Wire.FollowTaken]?
+		/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
+		public var asking: Bool?
 
-		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, taken: [Wire.FollowTaken]? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.model = model
@@ -3606,6 +3610,7 @@ extension Wire {
 			self.compacting = compacting
 			self.contextWindow = contextWindow
 			self.contextPercent = contextPercent
+			self.cacheHitPercent = cacheHitPercent
 			self.steering = steering
 			self.followUp = followUp
 			self.todos = todos
@@ -3615,6 +3620,7 @@ extension Wire {
 			self.cost = cost
 			self.retry = retry
 			self.taken = taken
+			self.asking = asking
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3629,6 +3635,7 @@ extension Wire {
 			self.compacting = try object.decodeIfPresent(Bool.self, forKey: "compacting")
 			self.contextWindow = try object.decodeIfPresent(Double.self, forKey: "contextWindow")
 			self.contextPercent = try object.decodeIfPresent(Int.self, forKey: "contextPercent")
+			self.cacheHitPercent = try object.decodeIfPresent(Double.self, forKey: "cacheHitPercent")
 			self.steering = try object.decodeIfPresent([String].self, forKey: "steering")
 			self.followUp = try object.decodeIfPresent([String].self, forKey: "followUp")
 			self.todos = try object.decodeIfPresent([Wire.TodoPhase].self, forKey: "todos")
@@ -3638,6 +3645,7 @@ extension Wire {
 			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
 			self.retry = try object.decodeIfPresent(Wire.FollowRetry.self, forKey: "retry")
 			self.taken = try object.decodeIfPresent([Wire.FollowTaken].self, forKey: "taken")
+			self.asking = try object.decodeIfPresent(Bool.self, forKey: "asking")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3652,6 +3660,7 @@ extension Wire {
 			try object.encodeIfPresent(compacting, forKey: "compacting")
 			try object.encodeIfPresent(contextWindow, forKey: "contextWindow")
 			try object.encodeIfPresent(contextPercent, forKey: "contextPercent")
+			try object.encodeIfPresent(cacheHitPercent, forKey: "cacheHitPercent")
 			try object.encodeIfPresent(steering, forKey: "steering")
 			try object.encodeIfPresent(followUp, forKey: "followUp")
 			try object.encodeIfPresent(todos, forKey: "todos")
@@ -3661,6 +3670,7 @@ extension Wire {
 			try object.encodeIfPresent(cost, forKey: "cost")
 			try object.encodeIfPresent(retry, forKey: "retry")
 			try object.encodeIfPresent(taken, forKey: "taken")
+			try object.encodeIfPresent(asking, forKey: "asking")
 		}
 	}
 }
@@ -8992,10 +9002,13 @@ extension Wire {
 			public static let name = "follow"
 			public var after: String?
 			public var limit: Int?
+			/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+			public var early: Bool?
 
-			public init(after: String? = nil, limit: Int? = nil) {
+			public init(after: String? = nil, limit: Int? = nil, early: Bool? = nil) {
 				self.after = after
 				self.limit = limit
+				self.early = early
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -9003,6 +9016,7 @@ extension Wire {
 				try object.encode(Self.name, forKey: "type")
 				try object.encodeIfPresent(after, forKey: "after")
 				try object.encodeIfPresent(limit, forKey: "limit")
+				try object.encodeIfPresent(early, forKey: "early")
 			}
 		}
 

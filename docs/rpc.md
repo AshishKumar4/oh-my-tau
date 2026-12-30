@@ -1140,7 +1140,9 @@ Pi-family adapter must dialect around.
 }
 ```
 
-`omp remote` adds `leaf`, the last line of the transcript that the client has. Pass that as `after` instead when it is there: not every line is an entry.
+`omp remote` adds `leaf`, the last line of the transcript that the client has. Pass that as `after` instead when it is there: not every line is an entry. It also takes `early: true`, and then answers at once from the session's file (see [Remote protocol](./remote-protocol.md#open-sessions)).
+
+`status.cacheHitPercent` is the share of the session's prompt tokens read from the cache, in percent to two places, as the status line's `cache_hit` shows it; absent until one was read.
 
 `reply` is there while a reply is being written: the `live` frames that told of it so far. A long one has only its last 40 blocks.
 
