@@ -6,6 +6,7 @@
  *   {op:"remove", id}   → {removed}
  *   {op:"pair"}         → {offer}, then {phone:{name, code}} answered by {confirm}, then {paired: device | null}
  */
+import * as os from "node:os";
 import * as path from "node:path";
 import { type IpcConnection, IpcConnection as Ipc, ipcEndpoint, IpcServer } from "@oh-my-pi/pi-natives";
 import { getBaseConfigRoot, isRecord, logger, postmortem } from "@oh-my-pi/pi-utils";
@@ -13,6 +14,14 @@ import { leaveDaemonAsIs } from "../daemon/client";
 import { Gateway, type PairingOffer } from "./gateway";
 import { Hub } from "./hub";
 import { DeviceStore, loadIdentity, type RemoteDevice } from "./identity";
+import { serviceUpdates } from "../update/auto";
+
+/** The systemd unit `omp remote install` writes, so that the service starts with the computer. */
+export const REMOTE_UNIT = "omp-remote.service";
+
+export function remoteUnitFile(): string {
+	return path.join(os.homedir(), ".config", "systemd", "user", REMOTE_UNIT);
+}
 
 /** Fixed, so the private network can allow this port and no other. */
 export const REMOTE_PORT = 47_821;
@@ -99,7 +108,10 @@ export async function serveRemote(port = REMOTE_PORT): Promise<void> {
 	}
 	hub.start();
 	postmortem.exitCleanlyOnStopSignals();
+	// An installed release changes over to a newer one while no phone is connected, and looks for one once a day.
+	const stopUpdates = serviceUpdates(() => gateway.connected().size === 0, remoteUnitFile());
 	postmortem.register("remote-serve", async () => {
+		stopUpdates();
 		await gateway.stop();
 		hub.stop();
 		await control.close();
