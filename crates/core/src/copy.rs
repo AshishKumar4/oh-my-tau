@@ -1,53 +1,161 @@
 //! What an app keeps of a conversation, to open it full and to read it without a connection: its newest entries and
 //! every message that was written and not confirmed yet. The core says what to keep, as bytes; the app keeps them where
-//! its platform keeps files, and tells how that went.
+//! its platform keeps files, and tells how that went. The copies the Swift apps wrote before the core was theirs read the
+//! same: the same names, their pictures as bare Base64 of a JPEG.
 
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::entry::Entry;
 
 /// The newest entries of a conversation that are kept.
 pub const ENTRIES: usize = 80;
 
+/// A picture of a message: its bytes, which cross to the core once and are shared, not copied, from then on; the
+/// computer gets them as Base64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+	pub data: Arc<[u8]>,
+	pub mime_type: String,
+}
+
+impl Image {
+	pub fn base64(&self) -> String {
+		STANDARD.encode(&self.data)
+	}
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredImage {
+	Typed {
+		data: String,
+		#[serde(rename = "mimeType")]
+		mime_type: String,
+	},
+	/// The Swift apps kept the JPEG alone.
+	Jpeg(String),
+}
+
+impl Serialize for Image {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		StoredImage::Typed { data: self.base64(), mime_type: self.mime_type.clone() }.serialize(serializer)
+	}
+}
+
+impl<'de> Deserialize<'de> for Image {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let (data, mime_type) = match StoredImage::deserialize(deserializer)? {
+			StoredImage::Typed { data, mime_type } => (data, mime_type),
+			StoredImage::Jpeg(data) => (data, "image/jpeg".to_owned()),
+		};
+		Ok(Image { data: STANDARD.decode(data).map_err(serde::de::Error::custom)?.into(), mime_type })
+	}
+}
+
+/// New words for a message that waits in the computer's line, and pictures where they change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Edit {
+	pub text: String,
+	/// None keeps its pictures, an empty list takes them away, a list puts these in their place.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<Image>>,
+}
+
+/// The words of a change that did not take, kept until the app gave them back to the user, once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotTaken {
+	/// The message it was a change of.
+	pub submission: String,
+	pub edit: Edit,
+}
+
+/// Why a message waits here, and goes by itself once that is over. Only true while the app runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waits {
+	/// The app could not write down that it goes out.
+	Unwritten(String),
+	/// The session does not know its conversation yet, so nothing can be noted under it.
+	Starting,
+}
+
+impl Waits {
+	/// What the user reads after "Not sent yet:".
+	pub fn sentence(&self) -> String {
+		match self {
+			Waits::Unwritten(why) => format!("it could not be saved ({why}). It goes once it can."),
+			Waits::Starting => "this session is still starting.".to_owned(),
+		}
+	}
+}
+
 /// A message the conversation does not show yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Pending {
+	/// Also its number for the computer (`submission`): made once by the app, the same on every try.
 	pub id: String,
 	pub text: String,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub images: Vec<Image>,
-	/// It went out, but the connection was lost before the answer.
+	/// It went out, and may have arrived.
 	#[serde(default)]
 	pub sent: bool,
+	/// The last try carried its number to a session that knows numbers, which takes it once: it may go again by itself.
+	/// One that did not, to an older session or from an app before numbers, never does: the owner decides.
+	#[serde(default, rename = "isNumbered")]
+	pub(crate) numbered: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub problem: Option<String>,
-	/// The computer took it, and has not told of it yet: a session that has to compact first, or is slow to begin, writes
-	/// it down much later. Kept: after a restart it shows until its entry, the computer's line or, in an older session,
-	/// the agent's next answer tells of it, and it does not go again by itself.
-	#[serde(default)]
+	/// The computer took it, and has not written it down yet: a session that has to compact first, or is slow to begin,
+	/// writes it down much later.
+	#[serde(default, rename = "isTaken")]
 	pub taken: bool,
-	/// A session that knows submissions listed it among what it took: gone from there without its entry, the user took
-	/// it back at the terminal. Kept, so that after a restart a message taken back is not sent again.
-	#[serde(default)]
+	/// The computer told of it among what it took: gone from there without its entry, it was taken back at the terminal.
+	#[serde(default, rename = "isListed")]
 	pub(crate) listed: bool,
-	/// Its try went with its number to a session that knows numbers, which takes it once at most: it may go again by
-	/// itself. Any other try, as to an older session, could make a second message, and the owner decides.
-	#[serde(default)]
-	pub(crate) numbered: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Image {
-	/// Base64.
-	pub data: String,
-	pub mime_type: String,
+	/// Taken back at the terminal: it goes again only when the user says so.
+	#[serde(default, rename = "isTakenBack")]
+	pub taken_back: bool,
+	/// Nothing tells whether it arrived: it goes again only when the user says so.
+	#[serde(default, rename = "isInDoubt")]
+	pub in_doubt: bool,
+	/// In an older session: a user message came after it was taken, which may be this one in other words; the agent's
+	/// answer after it tells that it is in the conversation.
+	#[serde(skip)]
+	pub(crate) followed: bool,
+	/// A change of it that went to the computer and whose outcome is not known yet: kept on disk until it is.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub editing: Option<Edit>,
+	/// It went out before a break whose history is not all read yet: until it is, nothing is concluded of it.
+	#[serde(default, rename = "isBeforeGap")]
+	pub(crate) before_gap: bool,
+	#[serde(skip)]
+	pub waits: Option<Waits>,
 }
 
 impl Pending {
 	/// `id` is the message's number on every try: the app makes it, once, as it makes a UUID.
 	pub fn new(id: String, text: String, images: Vec<Image>) -> Pending {
-		Pending { id, text, images, sent: false, problem: None, taken: false, listed: false, numbered: false }
+		Pending {
+			id,
+			text,
+			images,
+			sent: false,
+			numbered: false,
+			problem: None,
+			taken: false,
+			listed: false,
+			taken_back: false,
+			in_doubt: false,
+			followed: false,
+			editing: None,
+			before_gap: false,
+			waits: None,
+		}
 	}
 
 	/// A command, a template or a skill, also a skill named within the text: it goes without a number, and nothing tells
@@ -56,24 +164,70 @@ impl Pending {
 		self.text.starts_with('/') || self.text.contains("/skill:")
 	}
 
-	/// The session did not take it, or let it go without writing it down: the user decides whether it goes again.
-	pub(crate) fn taken_back(&mut self) {
-		(self.sent, self.taken, self.listed) = (false, false, false);
-		self.problem = Some("Taken back at the terminal".to_owned());
+	/// The owner decides whether it goes again: "Send again", not "Try again".
+	pub fn asks(&self) -> bool {
+		self.taken_back || self.in_doubt
 	}
 
-	/// Whether an item in the computer's line is this message: by its whole text, as an older session tells it, or by a
-	/// label, as one that knows submissions does: its first line, of 200 characters at most.
-	pub fn is(&self, queued: &str) -> bool {
-		let first = self.text.trim_start().split('\n').next().unwrap_or_default();
-		queued == self.text || queued.chars().eq(first.chars().take(200))
-	}
-
-	/// Nothing tells whether it has arrived, or a command ran, so the owner decides.
-	pub fn doubt(&mut self) {
-		(self.sent, self.taken, self.listed) = (false, false, false);
-		let why = if self.is_command() { "It may have run already." } else { "The connection broke while it was sent. It may have arrived." };
+	/// Nothing tells whether it arrived, or a command ran: the owner decides.
+	pub(crate) fn doubt(&mut self, why: &str) {
+		(self.sent, self.taken, self.listed, self.followed, self.in_doubt) = (false, false, false, false, true);
 		self.problem = Some(why.to_owned());
+	}
+
+	/// Goes out again by itself: it is known not to be on the computer, or the computer takes it once only.
+	pub(crate) fn again(&mut self) {
+		(self.sent, self.taken, self.listed, self.followed, self.in_doubt) = (false, false, false, false, false);
+		self.problem = None;
+	}
+
+	/// It left what the computer took without coming into the conversation: the user took it back at the terminal.
+	pub(crate) fn taken_back(&mut self) {
+		(self.sent, self.taken, self.listed, self.followed, self.taken_back) = (false, false, false, false, true);
+		self.problem = Some("Taken back at the terminal.".to_owned());
+	}
+
+	/// The user asked for it to go again.
+	pub(crate) fn retry(&mut self) {
+		(self.taken_back, self.in_doubt) = (false, false);
+		self.problem = None;
+	}
+
+	/// The words and pictures of a user entry are this message's: the computer cuts long texts and says how much it left
+	/// out, counting in UTF-16, so also within a character.
+	pub(crate) fn matches(&self, words: &str, left: i64, pictures: usize) -> bool {
+		if self.images.len() != pictures || words.is_empty() && pictures == 0 {
+			return false;
+		}
+		let (text, words): (Vec<u16>, Vec<u16>) = (self.text.encode_utf16().collect(), words.encode_utf16().collect());
+		text.starts_with(&words) && i64::try_from(text.len() - words.len()).is_ok_and(|cut| cut == left)
+	}
+}
+
+/// What was written in a session that did not know its conversation yet, by its process and folder: after a restart it
+/// is a draft, never a message that goes out by itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+	pub pid: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub folder: Option<String>,
+	pub messages: Vec<Pending>,
+}
+
+impl Note {
+	/// What `bytes` hold, when they hold a note.
+	pub fn read(bytes: &[u8]) -> Option<Note> {
+		serde_json::from_slice(bytes).ok()
+	}
+
+	pub fn bytes(&self) -> Vec<u8> {
+		serde_json::to_vec(self).expect("a note is JSON")
+	}
+
+	/// What the user wrote, as one text.
+	pub fn text(&self) -> String {
+		let texts: Vec<&str> = self.messages.iter().map(|message| message.text.as_str()).filter(|text| !text.is_empty()).collect();
+		texts.join("\n\n")
 	}
 }
 
@@ -87,6 +241,12 @@ pub struct Kept {
 	pub leaf: Option<String>,
 	#[serde(default)]
 	pub outbox: Vec<Pending>,
+	/// The entry known last before a break whose history is not read yet: until it is, nothing that waits is taken for
+	/// taken back or for never arrived, also after a restart.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub gap: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub edits_not_taken: Vec<NotTaken>,
 }
 
 impl Kept {
@@ -109,4 +269,39 @@ pub enum Found {
 	Bytes(Vec<u8>),
 	/// There is a copy, and it cannot be read now: a phone that is locked, a file that refuses.
 	Unreadable,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A copy the Swift app wrote reads as the core's own: numbers and flags by their names, a change on its way, the
+	/// gap, the words of changes that did not take, and pictures that were JPEG bytes. One of the first app, without
+	/// any of that, reads too.
+	#[test]
+	fn the_swift_apps_copies_read() {
+		let swift = br#"{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"hasMore":true,"leaf":"e1","gap":"e0",
+			"outbox":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","text":"look","images":["/9j/AA=="],"sent":true,"isNumbered":true,"isTaken":true,"isListed":true,"isTakenBack":false,"isInDoubt":false,"editing":{"text":"look here"},"isBeforeGap":true}],
+			"editsNotTaken":[{"submission":"A","edit":{"text":"other words","images":[]}}]}"#;
+		let kept = Kept::read(swift).expect("the Swift app's copy");
+		let message = &kept.outbox[0];
+		assert_eq!(message.images, [Image { data: vec![0xFF, 0xD8, 0xFF, 0].into(), mime_type: "image/jpeg".into() }]);
+		assert!(message.sent && message.numbered && message.taken && message.listed && message.before_gap && !message.asks());
+		assert_eq!(message.editing, Some(Edit { text: "look here".into(), images: None }));
+		assert_eq!((kept.gap.as_deref(), kept.edits_not_taken[0].edit.images.as_deref()), (Some("e0"), Some(&[][..])));
+		let first = br#"{"entries":[],"hasMore":false,"outbox":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","text":"old","images":[],"sent":true}]}"#;
+		let old = Kept::read(first).expect("the first app's copy");
+		assert!(old.outbox[0].sent && !old.outbox[0].numbered && !old.outbox[0].taken);
+		// What the core writes, it reads again as it was.
+		assert_eq!(Kept::read(&kept.bytes()), Some(kept));
+	}
+
+	#[test]
+	fn a_message_is_known_by_its_words_and_pictures() {
+		let picture = Image { data: vec![1].into(), mime_type: "image/png".into() };
+		let message = Pending::new("1".into(), "see \u{2764}\u{FE0F}".into(), vec![picture]);
+		assert!(message.matches("see \u{2764}", 1, 1));
+		assert!(!message.matches("see \u{2764}", 1, 0) && !message.matches("see", 0, 1));
+		assert!(!Pending::new("2".into(), String::new(), vec![]).matches("", 0, 0));
+	}
 }

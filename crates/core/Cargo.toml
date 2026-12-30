@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 omp-rpc = { path = "../../sdk/rust/omp-rpc" }
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

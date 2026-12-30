@@ -757,6 +757,13 @@ impl Computer {
 		self.waiting_for(id, Some(pid), line, opens, Box::new(move |outcome| apply(outcome.and_then(decode::<C>))));
 	}
 
+	/// Runs a command a conversation asked for, and hands its answer, as the session gave it, to `apply` as it is read.
+	pub fn run_in_order(&self, pid: i64, command: &omoi_core::conversation::Command, apply: impl FnOnce(Outcome) + 'static) {
+		let id = self.calls.borrow_mut().next_id();
+		let line = wire::session_frame(pid, command.frame(&id));
+		self.waiting_for(id, Some(pid), line, command.opens(), Box::new(apply));
+	}
+
 	/// Asks the computer itself.
 	pub fn ask<T: DeserializeOwned + 'static>(&self, request: &Request) -> impl Future<Output = Result<T, Failure>> + use<T> {
 		let (done, answer) = oneshot::channel();
@@ -853,15 +860,8 @@ impl Computer {
 				return;
 			}
 			drop(computer);
-			match chat.follow().await {
-				Ok(()) | Err(Failure::Disconnected) => {}
-				// A lost connection follows all sessions again by itself; anything else is tried again.
-				Err(Failure::Refused(_)) => {
-					if let Some(computer) = me.upgrade() {
-						computer.follow(&chat, 2);
-					}
-				}
-			}
+			// A follow refused waits and is asked again, as the conversation says.
+			chat.follow().await;
 		});
 	}
 
@@ -973,7 +973,7 @@ impl Computer {
 				let kept = computer.made(session.pid, session.session_id.clone());
 				*computer.warmed.borrow_mut() = Some(kept.clone());
 				drop(computer);
-				let _ = kept.follow().await;
+				kept.follow().await;
 				let Some(computer) = me.upgrade() else { return };
 				computer.warmed.borrow_mut().take();
 				// Unless it was opened for real meanwhile, or has something to send first.
