@@ -2,7 +2,7 @@
 /**
  * Publish a drafted Omoi release from the owner's computer, the one place its signing keys are.
  *
- *   bun scripts/release/publish.ts v0.1.0 [--keys <dir>] [--dry-run] [--accept <sha>]...
+ *   bun scripts/release/publish.ts v0.1.0 [--keys <dir>] [--dry-run] [--since <rev>] [--accept <sha>]...
  *   bun scripts/release/publish.ts --new-keys [--keys <dir>]
  *   bun scripts/release/publish.ts --check <range> [--keys <dir>] [--accept <sha>]...
  *
@@ -18,7 +18,8 @@
  * commits (not upstream's) for those and for home folders, mail addresses and 100.64/10 addresses; run it before
  * any push. Publishing runs it on everything since the release before, and stops at a hit; `--accept <sha>` takes a
  * commit whose hits the owner has seen and lets stand. Upstream's commits are oh-my-pi's main, fetched, or
- * `--upstream <rev>` when a checkout has it already.
+ * `--upstream <rev>` when a checkout has it already. The first release has no release before it: `--since <rev>` names
+ * where what it publishes begins, the fork's main as it was public before.
  *
  * Publishing a draft, which the release workflow made on GitHub's runners:
  *   0. searches the commits since the release before for personal details, as `--check` does;
@@ -161,7 +162,8 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 		await $`gh release list --repo ${REPO} --exclude-drafts --limit 1 --json tagName --jq .[0].tagName`.text()
 	).trim();
 	await $`git fetch -q origin tag ${tag}`.quiet();
-	await assertNoPersonalDetails(previous ? [`${previous}..${tag}`] : [tag]);
+	const since = option("--since") ?? previous;
+	await assertNoPersonalDetails(since ? [`${since}..${tag}`] : [tag]);
 	const work = fs.mkdtempSync(path.join(os.tmpdir(), `omoi-publish-${version}-`));
 	process.stdout.write(`Downloading ${tag} into ${work}\n`);
 	await $`gh release download ${tag} --repo ${REPO} --dir ${work}`.quiet();
