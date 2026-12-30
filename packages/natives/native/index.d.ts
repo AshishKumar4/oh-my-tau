@@ -3133,6 +3133,31 @@ export interface HoldOptions {
   refuseMenu?: boolean
 }
 
+/** A row of Home's list, in its order. */
+export interface HomeListed {
+  /** `s<pid>` for a session, the window's id for a terminal. */
+  key: string
+  /** `asks`, `working`, `ready` or `terminals`. */
+  section: string
+  name: string
+  /** What it is about, in words; empty when only its folder tells. */
+  topic: string
+  /** Its folder, as `~/…` under `home`. */
+  place: string
+  /** Epoch ms since when it is as it is. */
+  since: number
+  /** The window it runs in, or is. */
+  window?: string
+  /** The pane Home shows and opens of it: the session's, or the one that was active in the window. */
+  pane?: string
+}
+
+/**
+ * The rows of the computer's sessions and tmux windows, each a JSON array of the hub's records; Home keeps no `seen`, so
+ * its Ready is newest first.
+ */
+export declare function homeRows(sessions: string, windows: string, home?: string | undefined | null): Array<HomeListed>
+
 /** One stray sloppy payload region inside prose (UTF-16 offsets). */
 export interface InlineSloppyRegion {
   start: number

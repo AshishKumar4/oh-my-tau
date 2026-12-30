@@ -75,6 +75,7 @@ pub use omp_ast::language;
 
 pub mod power;
 
+pub mod home_rows;
 pub mod iso;
 pub mod prof;
 pub mod ps;

@@ -2,7 +2,9 @@
  * State of Home: the sessions and terminals of this PC as one list in a sidebar, the window of the selected one beside
  * it, and what the keys do. The window shows as it is while the user looks; going in, what they type goes to it.
  */
+import * as os from "node:os";
 import * as path from "node:path";
+import { homeRows } from "@oh-my-pi/pi-natives";
 import { type Accessor, batch, computed, createRoot, effect, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { KeyEvent } from "@oh-my-pi/pi-tui/events";
@@ -27,7 +29,6 @@ import {
 } from "../../../home/workspace";
 import type { HubSession } from "../../../remote/hub";
 import type { RecentWork } from "../../../remote/pc";
-import { splitCardTitle } from "../../../utils/title-card";
 import { shortenPath } from "../../../utils/render-utils";
 import { Selections } from "./pane-screen";
 import { actionOf, type KeyAction } from "./tmux-actions";
@@ -226,50 +227,40 @@ const shown = (cwd: string): string => plain(shortenPath(cwd));
 /** What only a press does: held down, it would go on with whatever comes next. */
 const REPEATS = /^(up|down|pageUp|pageDown|j|k|backspace|ctrl\+[npw]|alt\+backspace)$/;
 
+/**
+ * The rows of the list as the core every omoi client shares names and orders them (crates/core list.rs): questions by how
+ * long they waited, then failures; what works and what is ready, newest first (Home keeps no record of what was seen);
+ * terminals as tmux orders them. What supervises each is Home's to add.
+ */
 function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow[]): HomeRow[] {
-	const taken = new Set<string>();
-	const rows: HomeRow[] = [];
-	for (const session of sessions) {
-		const { tty, status } = session;
-		const window = tty ? windows.find(({ panes }) => panes.some(pane => pane.tty === tty)) : undefined;
-		if (window) taken.add(window.id);
-		const card = session.title ? splitCardTitle(session.title) : undefined;
-		rows.push({
-			key: `s${session.pid}`,
-			section: status === "asking" || session.problem ? "asks" : status === "working" ? "working" : "ready",
-			name: plain(window?.name ?? session.name ?? card?.code ?? path.basename(session.cwd ?? session.project)),
-			topic: plain(card?.title ?? session.title ?? shown(session.cwd ?? session.project)),
-			since: session.since,
-			session,
+	const all = [...sessions];
+	const byKey = new Map<string, HubSession>(all.map(session => [`s${session.pid}`, session]));
+	const byId = new Map(windows.map(window => [window.id, window] as const));
+	const rows = homeRows(JSON.stringify(all), JSON.stringify(windows), os.homedir()).map((listed): HomeRow => {
+		const window = listed.window === undefined ? undefined : byId.get(listed.window);
+		// A terminal named apart from what runs in it says what runs, then its folder; a session what it is about, or else
+		// its folder.
+		const topic =
+			listed.section === "terminals"
+				? [listed.topic, listed.place].filter(Boolean).join("  ")
+				: listed.topic || listed.place;
+		return {
+			key: listed.key,
+			section: listed.section as Section,
+			name: listed.name,
+			topic,
+			since: listed.since,
+			session: byKey.get(listed.key),
 			window,
-			pane: window?.panes.find(pane => pane.tty === tty),
-		});
-	}
+			pane: window?.panes.find(pane => pane.id === listed.pane),
+		};
+	});
 	const names = new Map(rows.map(row => [row.session?.sessionId, row.name] as const));
 	for (const row of rows) {
 		const by = row.session?.supervisedBy;
 		if (by !== undefined) row.supervisor = names.get(by) ?? "a session not running now";
 	}
-	for (const window of windows) {
-		if (taken.has(window.id)) continue;
-		rows.push({
-			key: window.id,
-			section: "terminals",
-			name: plain(window.name ?? window.command ?? "shell"),
-			topic: plain([window.name ? window.command : undefined, shown(window.cwd)].filter(Boolean).join("  ")),
-			since: window.activeAt,
-			window,
-			pane: window.panes.find(pane => pane.active),
-		});
-	}
-	const place = (row: HomeRow) => SECTIONS.indexOf(row.section);
-	return rows.sort(
-		(a, b) =>
-			place(a) - place(b) ||
-			(a.section === "terminals" && a.window && b.window
-				? a.window.group.localeCompare(b.window.group) || a.window.index - b.window.index
-				: b.since - a.since),
-	);
+	return rows;
 }
 
 /** What the user did, in turn: a key, a paste, or a press on the pane the frame they saw showed under it; `at` is when. */

@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 use omoi_core::conversation::{self, BlockKind, Failure, FrameError, InLine, Notice, Outcome, Reply, ReplyBlock, RunningTool};
 use omoi_core::copy::{self, Found, Why};
 use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, NoticeNote, Phase, Source, TodoTask};
+use omoi_core::list::{Section, Sign};
 use omp_rpc::{
 	ConfiguredThinkingLevel, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
 	SubagentStatus, TodoItem, TodoPhase, TodoStatus, UsageLimitLowPriority, UsageLimitState, UsageLimitWrapUp,
@@ -931,6 +932,103 @@ pub fn held(copy: Vec<u8>) -> Option<Held> {
 	Some(Held { messages: count(kept.outbox.len()), words: count(kept.edits_not_taken.len() + kept.edits_unsettled.len()) })
 }
 
+// MARK: The list
+
+#[uniffi::remote(Enum)]
+pub enum Section {
+	Asks,
+	Working,
+	Ready,
+	Terminals,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Sign {
+	Failed,
+	Asks,
+	Works,
+	New,
+	Nothing,
+}
+
+/// What one computer lists: its sessions and its terminals as the hub tells them (each a JSON array of its records), its
+/// home folder, and when the owner last looked at each conversation, where the app keeps that.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Listing {
+	pub sessions: Vec<u8>,
+	pub terminals: Vec<u8>,
+	pub home: Option<String>,
+	pub seen: Option<HashMap<String, f64>>,
+}
+
+/// A line of the list, of the computer at `computer` among those listed.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Listed {
+	pub computer: u32,
+	/// `s<pid>` for a session, the window's id for a terminal.
+	pub key: String,
+	/// The session's process, for a session.
+	pub pid: Option<i64>,
+	/// The window it runs in, or is.
+	pub window: Option<String>,
+	pub section: Section,
+	pub name: String,
+	/// What it is about, in words; empty when only its folder tells.
+	pub topic: String,
+	/// Its folder, as `~/…` under the computer's home.
+	pub place: String,
+	pub since: f64,
+	/// What stands after its name.
+	pub sign: Sign,
+	/// The quiet line under it: what it asks, what it does now, or what it is about.
+	pub quiet: String,
+}
+
+/// The list of every computer given, in the one order of every client (crates/core list.rs); bytes that hold no list
+/// say why.
+#[uniffi::export]
+pub fn list(computers: Vec<Listing>) -> Result<Vec<Listed>, FrameError> {
+	let mut per_computer = Vec::with_capacity(computers.len());
+	let mut seen = Vec::with_capacity(computers.len());
+	for computer in computers {
+		let sessions: Vec<omoi_core::hub::HubSession> = serde_json::from_slice(&computer.sessions).map_err(FrameError::of)?;
+		let terminals: Vec<omoi_core::hub::Terminal> = serde_json::from_slice(&computer.terminals).map_err(FrameError::of)?;
+		per_computer.push(omoi_core::list::rows(&sessions, &terminals, computer.home.as_deref(), computer.seen.as_ref()));
+		seen.push(computer.seen.unwrap_or_default());
+	}
+	Ok(omoi_core::list::merged(per_computer)
+		.into_iter()
+		.map(|(at, row)| Listed {
+			computer: u32::try_from(at).expect("computers are counted in 32 bits"),
+			sign: row.sign(&seen[at]),
+			quiet: row.quiet_line(),
+			pid: row.session.as_ref().map(|session| session.pid),
+			window: row.terminal.as_ref().map(|terminal| terminal.id.clone()),
+			key: row.key,
+			section: row.section,
+			name: row.name,
+			topic: row.topic,
+			place: row.place,
+			since: row.since,
+		})
+		.collect())
+}
+
+/// The title of a session in its parts: `🏎️ media: Speed up image pipeline` has an icon, a name and what it is about.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TitleParts {
+	pub icon: Option<String>,
+	pub name: String,
+	pub topic: Option<String>,
+}
+
+/// The parts of `title`; `name`, the window's name, wins over the title's own, and `folder` names one without either.
+#[uniffi::export]
+pub fn title_parts(title: Option<String>, name: Option<String>, folder: String) -> TitleParts {
+	let parts = omoi_core::hub::Title::new(title.as_deref(), name.as_deref(), &folder);
+	TitleParts { icon: parts.icon, name: parts.name, topic: parts.topic }
+}
+
 /// An entry as the computer writes it, read as the core reads those of a conversation: for what the app asks for itself,
 /// a whole entry (`get_entry`) or an agent's transcript (`get_subagent_messages`).
 #[uniffi::export]
@@ -952,6 +1050,26 @@ mod tests {
 		let copy = br#"{"entries":[],"hasMore":false,"outbox":[{"id":"A","text":"one","images":[]}],"editsNotTaken":[{"submission":"B","edit":{"text":"x"}}]}"#;
 		assert_eq!(held(copy.to_vec()), Some(Held { messages: 1, words: 1 }));
 		assert_eq!((read_note(b"{}".to_vec()), held(b"[]".to_vec())), (None, None));
+	}
+
+	/// Two computers listed at once: the one order, the questions across computers by how long they waited; the sign
+	/// knows what the owner saw; a title's parts are the core's.
+	#[test]
+	fn the_list_crosses_in_its_order() {
+		let here = br#"[{"pid":1,"sessionId":"a","project":"/home/me/work","status":"idle","since":5,"runningAgents":0,"controllable":true},{"pid":2,"sessionId":"b","project":"/home/me/work","status":"asking","since":9,"asks":"Which?","runningAgents":0,"controllable":true}]"#;
+		let there = br#"[{"pid":7,"sessionId":"c","project":"/w","status":"asking","since":3,"runningAgents":0,"controllable":true}]"#;
+		let windows = br#"[{"id":"@1","group":"0","index":1,"cwd":"/home/me","activeAt":1,"layout":"","panes":[]}]"#;
+		let listed = list(vec![
+			Listing { sessions: here.to_vec(), terminals: windows.to_vec(), home: Some("/home/me".into()), seen: Some(HashMap::new()) },
+			Listing { sessions: there.to_vec(), terminals: b"[]".to_vec(), home: None, seen: None },
+		])
+		.expect("a list");
+		let order: Vec<(u32, &str, Sign)> = listed.iter().map(|row| (row.computer, row.key.as_str(), row.sign)).collect();
+		assert_eq!(order, [(1, "s7", Sign::Asks), (0, "s2", Sign::Asks), (0, "s1", Sign::New), (0, "@1", Sign::Nothing)]);
+		assert_eq!((listed[1].quiet.as_str(), listed[2].place.as_str()), ("Which?", "~/work"));
+		assert_eq!((listed[0].pid, listed[3].pid, listed[3].window.as_deref()), (Some(7), None, Some("@1")));
+		assert!(matches!(list(vec![Listing { sessions: b"[".to_vec(), terminals: b"[]".to_vec(), home: None, seen: None }]), Err(FrameError::NotJson(_))));
+		assert_eq!(title_parts(Some("🏎️ media: Speed up".into()), None, "w".into()), TitleParts { icon: Some("🏎️".into()), name: "media".into(), topic: Some("Speed up".into()) });
 	}
 
 	/// An entry the app asked for itself reads as the conversation's do; what is no entry says why.

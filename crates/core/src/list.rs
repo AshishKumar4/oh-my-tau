@@ -1,4 +1,7 @@
-//! The sessions and terminals of a computer as one list, those that need the user first, as Home lists them.
+//! The sessions and terminals of a computer as one list, those that need the user first, in the one order of every
+//! client: questions by how long they waited, then failures; what works, newest first; what is ready, what nobody looked
+//! at yet first, then newest; terminals as tmux orders them, by group and window index, which stands still while things
+//! run and is what the next and previous window keys go by.
 
 use std::collections::HashMap;
 
@@ -108,7 +111,9 @@ fn plain(text: &str) -> String {
 	text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
 }
 
-pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &[Terminal], home: Option<&str>) -> Vec<ListRow> {
+/// The rows of one computer, in the one order. `seen`: when the owner last looked at each conversation, as the client keeps
+/// it; a client that keeps none passes none, and its Ready is newest first.
+pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &[Terminal], home: Option<&str>, seen: Option<&HashMap<String, f64>>) -> Vec<ListRow> {
 	let mut taken: Vec<&str> = Vec::new();
 	let mut rows: Vec<ListRow> = Vec::new();
 	// Sessions whose topic is only their folder, by key.
@@ -171,28 +176,43 @@ pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &
 			pane: window.panes.iter().find(|pane| pane.active).cloned(),
 		});
 	}
-	rows.sort_by(|a, b| {
-		a.section.cmp(&b.section).then_with(|| match (&a.terminal, &b.terminal) {
-			(Some(left), Some(right)) if a.section == Section::Terminals => left.group.cmp(&right.group).then(left.index.cmp(&right.index)),
-			_ => b.since.total_cmp(&a.since),
-		})
-	});
+	rows.sort_by(|a, b| a.section.cmp(&b.section).then_with(|| within(a, b, seen)));
 	rows
 }
 
-/// The rows of several computers in one list, as the sidebar shows them: section by section; within a section the
-/// newest first, terminals by computer and then as each computer orders them. Each row comes with its computer's
-/// place in `per_computer`.
+/// A question asks: one that waited longer comes first. A failure stopped, and comes after the questions.
+fn is_question(row: &ListRow) -> bool {
+	row.session.as_ref().is_some_and(|session| session.status == Status::Asking)
+}
+
+/// The order of two rows of the same section and computer.
+fn within(a: &ListRow, b: &ListRow, seen: Option<&HashMap<String, f64>>) -> std::cmp::Ordering {
+	let newest = || b.since.total_cmp(&a.since);
+	match a.section {
+		Section::Asks => is_question(b).cmp(&is_question(a)).then_with(|| if is_question(a) { a.since.total_cmp(&b.since) } else { newest() }),
+		Section::Working => newest(),
+		Section::Ready => {
+			let unseen = |row: &ListRow| seen.zip(row.session.as_ref()).is_some_and(|(seen, session)| is_new(session, seen));
+			unseen(b).cmp(&unseen(a)).then_with(newest)
+		}
+		Section::Terminals => match (&a.terminal, &b.terminal) {
+			(Some(left), Some(right)) => left.group.cmp(&right.group).then(left.index.cmp(&right.index)),
+			_ => newest(),
+		},
+	}
+}
+
+/// The rows of several computers in one list, as the sidebar shows them: section by section, computer by computer, each
+/// in its own order; only the questions go across computers, by how long they waited. Each row comes with its
+/// computer's place in `per_computer`.
 pub fn merged(per_computer: Vec<Vec<ListRow>>) -> Vec<(usize, ListRow)> {
 	let mut all: Vec<(usize, usize, ListRow)> = per_computer.into_iter().enumerate().flat_map(|(computer, rows)| rows.into_iter().enumerate().map(move |(at, row)| (computer, at, row))).collect();
-	let rank = |section: Section| Section::ALL.iter().position(|known| *known == section).unwrap_or(Section::ALL.len());
 	all.sort_by(|(a_computer, a_at, a), (b_computer, b_at, b)| {
-		rank(a.section).cmp(&rank(b.section)).then_with(|| {
-			if a.section == Section::Terminals {
-				(a_computer, a_at).cmp(&(b_computer, b_at))
-			} else {
-				b.since.total_cmp(&a.since)
-			}
+		a.section.cmp(&b.section).then_with(|| match (is_question(a), is_question(b)) {
+			(true, true) => a.since.total_cmp(&b.since),
+			(true, false) => std::cmp::Ordering::Less,
+			(false, true) => std::cmp::Ordering::Greater,
+			(false, false) => (a_computer, a_at).cmp(&(b_computer, b_at)),
 		})
 	});
 	all.into_iter().map(|(computer, _, row)| (computer, row)).collect()
@@ -218,7 +238,7 @@ mod tests {
 			session(3, Some("🏎️ media: Speed up images"), None, "working"),
 			session(4, Some("Rate limits per customer"), None, "asking"),
 		];
-		let rows = rows(&sessions, &[], Some("/home/me"));
+		let rows = rows(&sessions, &[], Some("/home/me"), None);
 		let shown: Vec<(&str, &str, Section)> = rows.iter().map(|row| (row.name.as_str(), row.topic.as_str(), row.section)).collect();
 		assert_eq!(
 			shown,
@@ -230,16 +250,42 @@ mod tests {
 			]
 		);
 		// One alone tells by its folder, kept apart from words.
-		let alone = super::rows(&sessions[..1], &[], Some("/home/me"));
+		let alone = super::rows(&sessions[..1], &[], Some("/home/me"), None);
 		assert_eq!((alone[0].topic.as_str(), alone[0].place.as_str(), alone[0].about()), ("", "~/work", "~/work"));
 	}
 
-	/// Two computers in one list: what needs the user first, whichever computer it is on, newest first.
+	fn failed(pid: i64) -> HubSession {
+		HubSession { problem: Some("It stopped.".into()), ..session(pid, None, None, "idle") }
+	}
+
+	fn pids(rows: &[ListRow]) -> Vec<i64> {
+		rows.iter().map(|row| row.session.as_ref().map_or(-1, |session| session.pid)).collect()
+	}
+
+	/// The one order: questions, the one that waited longest first, then failures, newest first; what works, newest
+	/// first; what is ready, what nobody looked at yet first, then newest; a client that keeps no `seen` gets Ready
+	/// newest first. Terminals by group and window index, whatever ran in them last.
+	#[test]
+	fn the_one_order() {
+		let sessions = [session(1, None, None, "idle"), session(2, None, None, "asking"), failed(3), session(4, None, None, "asking"), session(5, None, None, "working"), session(6, None, None, "idle"), failed(7), session(8, None, None, "working")];
+		let seen = HashMap::from([("s6".to_owned(), 100.0), ("s1".to_owned(), 0.5)]);
+		assert_eq!(pids(&rows(&sessions, &[], None, Some(&seen))), [2, 4, 7, 3, 8, 5, 1, 6]);
+		assert_eq!(pids(&rows(&sessions, &[], None, None)), [2, 4, 7, 3, 8, 5, 6, 1]);
+		let window = |id: &str, group: &str, index: i64, active_at: f64| -> Terminal {
+			serde_json::from_value(serde_json::json!({"id": id, "server": "default", "group": group, "index": index, "cwd": "/w", "activeAt": active_at, "layout": "", "panes": []})).expect("a window")
+		};
+		let windows = [window("@3", "b", 0, 9.0), window("@2", "a", 2, 1.0), window("@1", "a", 1, 5.0)];
+		let keys: Vec<String> = rows(&[], &windows, None, None).into_iter().map(|row| row.key).collect();
+		assert_eq!(keys, ["@1", "@2", "@3"]);
+	}
+
+	/// Two computers in one list: section by section, computer by computer, each in its own order; only the questions go
+	/// across computers, by how long they waited.
 	#[test]
 	fn computers_share_the_sections() {
-		let here = rows(&[session(5, None, Some("Here"), "idle"), session(1, Some("Which one?"), None, "asking")], &[], None);
-		let there = rows(&[session(3, Some("There"), None, "asking"), session(9, None, Some("Done there"), "idle")], &[], None);
+		let here = rows(&[session(5, None, Some("Here"), "idle"), session(1, Some("Which one?"), None, "asking"), failed(6), session(8, None, None, "idle")], &[], None, None);
+		let there = rows(&[session(3, Some("There"), None, "asking"), session(9, None, Some("Done there"), "idle"), failed(2)], &[], None, None);
 		let order: Vec<(usize, i64)> = merged(vec![here, there]).into_iter().map(|(computer, row)| (computer, row.session.map_or(0, |session| session.pid))).collect();
-		assert_eq!(order, [(1, 3), (0, 1), (1, 9), (0, 5)]);
+		assert_eq!(order, [(0, 1), (1, 3), (0, 6), (1, 2), (0, 8), (0, 5), (1, 9)]);
 	}
 }

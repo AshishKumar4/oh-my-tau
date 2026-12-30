@@ -119,6 +119,7 @@ export const hasMatch = nativeBindings.hasMatch ?? missingNativeExport("hasMatch
 export const hasSeccompTracking = nativeBindings.hasSeccompTracking ?? missingNativeExport("hasSeccompTracking");
 export const heldFileKind = nativeBindings.heldFileKind ?? missingNativeExport("heldFileKind");
 export const highlightCode = nativeBindings.highlightCode ?? missingNativeExport("highlightCode");
+export const homeRows = nativeBindings.homeRows ?? missingNativeExport("homeRows");
 export const installSqliteLockShim = nativeBindings.installSqliteLockShim ?? missingNativeExport("installSqliteLockShim");
 export const ipcEndpoint = nativeBindings.ipcEndpoint ?? missingNativeExport("ipcEndpoint");
 export const isCredentialFileName = nativeBindings.isCredentialFileName ?? missingNativeExport("isCredentialFileName");

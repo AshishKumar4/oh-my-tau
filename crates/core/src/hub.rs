@@ -210,7 +210,9 @@ impl Terminal {
 #[serde(rename_all = "camelCase")]
 pub struct Terminal {
 	pub id: String,
-	/// The tmux server it is on: a word without meaning here, new when that server starts again.
+	/// The tmux server it is on: a word without meaning here, new when that server starts again. A computer of one server
+	/// may leave it out, as the apps' made-up ones do.
+	#[serde(default)]
 	pub server: String,
 	/// The tmux session it belongs to, on its server.
 	pub group: String,

@@ -38,7 +38,7 @@ impl Entry {
 
 /// The name a session has in the list, for its color everywhere.
 pub fn row_name(computer: &Rc<Computer>, session: &HubSession) -> String {
-	rows([session], &computer.terminals(), None).first().map(|row| row.name.clone()).unwrap_or_else(|| session.folder().to_owned())
+	rows([session], &computer.terminals(), None, None).first().map(|row| row.name.clone()).unwrap_or_else(|| session.folder().to_owned())
 }
 
 /// The mark and the name in the colors of the logo.
@@ -293,7 +293,7 @@ impl Sidebar {
 
 	pub fn refresh(&self) {
 		let computers = self.computers.borrow().clone();
-		let per_computer = computers.iter().map(|computer| rows(&computer.sessions(), &computer.terminals(), computer.home().as_deref())).collect();
+		let per_computer = computers.iter().map(|computer| rows(&computer.sessions(), &computer.terminals(), computer.home().as_deref(), Some(&computer.seen()))).collect();
 		let entries: Vec<Entry> = merged(per_computer).into_iter().map(|(at, row)| Entry { computer: computers[at].clone(), row }).collect();
 		self.update_computers(&computers);
 		self.update_updates(&computers);

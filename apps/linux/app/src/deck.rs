@@ -823,7 +823,7 @@ impl Deck {
 
 /// The entry of a computer's list that `test` picks.
 fn entry_of(computer: &Rc<Computer>, test: impl Fn(&ListRow) -> bool) -> Option<Entry> {
-	rows(&computer.sessions(), &computer.terminals(), computer.home().as_deref())
+	rows(&computer.sessions(), &computer.terminals(), computer.home().as_deref(), Some(&computer.seen()))
 		.into_iter()
 		.find(|row| test(row))
 		.map(|row| Entry { computer: computer.clone(), row })
