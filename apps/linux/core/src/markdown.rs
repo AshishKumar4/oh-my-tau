@@ -273,13 +273,8 @@ fn closing(rest: &str, marker: &str) -> Option<usize> {
 		let tail = &rest[at..];
 		if tail.starts_with('`') {
 			let ticks = tail.chars().take_while(|c| *c == '`').count();
-			match tail[ticks..].find(&"`".repeat(ticks)) {
-				Some(end) => {
-					at += ticks * 2 + end;
-					continue;
-				}
-				None => return None,
-			}
+			at += ticks * 2 + tail[ticks..].find(&"`".repeat(ticks))?;
+			continue;
 		}
 		if let Some(after) = tail.strip_prefix(marker) {
 			let mark = &marker[..1];

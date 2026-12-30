@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use omoi_core::reach;
 use serde::{Deserialize, Serialize};
 
 /// The app's name as a program, and of the folders it keeps its settings and data in. `omoi` is Home's.
@@ -50,7 +51,6 @@ impl ComputerConfig {
 	/// leaves the name omp to oh-my-pi where that is installed. Both are found through the login shell's PATH, here and
 	/// over SSH.
 	pub fn argv(&self) -> Vec<String> {
-		const REMOTE: &str = "command -v omoi >/dev/null && exec omoi remote stdio; exec omp remote stdio";
 		if let Some(command) = &self.command {
 			return command.clone();
 		}
@@ -60,12 +60,12 @@ impl ComputerConfig {
 			// does not answer, and a link that died unnoticed is found within a minute.
 			Some(host) => {
 				let options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"];
-				let remote = format!("exec \"$SHELL\" -lc '{REMOTE}'");
+				let remote = format!("exec \"$SHELL\" -lc '{}'", reach::REMOTE);
 				["ssh", "-C", "-T"].into_iter().chain(options).map(str::to_owned).chain(["--".to_owned(), host.clone(), remote]).collect()
 			}
 			None => {
 				let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-				vec![shell, "-lc".into(), REMOTE.into()]
+				vec![shell, "-lc".into(), reach::REMOTE.into()]
 			}
 		}
 	}
