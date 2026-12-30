@@ -7883,10 +7883,10 @@ export class SessionMaintenance {
 				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
 					? this.#projectExperimentalContextRolloverTokens({ ...args, userWords })
 					: this.#projectCompactedContextTokens({ ...args, userWords });
-			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
-				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
-			}
+			// Memory and the divider show the size after a rescue; the journal keeps the append's. Rewriting the whole
+			// file for this one number froze long sessions at nearly every compaction, and only statistics and the
+			// cache-bridge estimate read it back.
+			savedCompactionEntry.tokensAfter = postRescueTokensAfter;
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
 		if (deadEndWarning) {
