@@ -14,7 +14,7 @@ import { callSessionTool, EVAL_NATIVE_TOOL_BRIDGE_NAME } from "@oh-my-pi/pi-codi
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
-import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { TodoTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
@@ -503,14 +503,13 @@ describe("eval helpers in a tool mode", () => {
 			settings: Settings.isolated({ "harness.mode": "claude-code" }),
 			getActiveModel: () => getBundledModel("anthropic", "claude-opus-5"),
 		};
-		const read = new ReadTool(session);
+		const read: Tool = new ReadTool(session);
 		session.getToolByName = name => (name === "read" ? read : undefined);
 		const call = (name: string, args: unknown) => callSessionTool(name, args, { session });
 
 		// The model's surface takes `file_path`: omp's `path` is refused there.
 		await expect(call("read", { path: `${file}:raw` })).rejects.toThrow("file_path");
 		const value = await call(EVAL_NATIVE_TOOL_BRIDGE_NAME, { name: "read", args: { path: `${file}:raw` } });
-		const text = typeof value === "string" ? value : value.text;
-		expect(text).toBe("first line\nsecond line\n");
+		expect(typeof value === "string" || !("text" in value) ? value : value.text).toBe("first line\nsecond line\n");
 	});
 });
