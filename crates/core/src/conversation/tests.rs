@@ -403,6 +403,64 @@ fn the_agents_are_the_computers_with_or_without_early() {
 	assert_eq!(ids(&older), ["B"]);
 }
 
+/// What changed keeps a copy of the status, its agents by id: one agent changed crosses as that one, never the
+/// whole list nor the status; a whole relay's status without agents keeps them; an order changed otherwise crosses the
+/// list anew.
+#[test]
+fn one_agent_changed_crosses_as_one() {
+	let agent = |id: &str, status: &str| json!({"id": id, "name": "task", "status": status});
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let mut kept: Option<FollowStatus> = None;
+	let mut take = |conversation: &mut Conversation| -> Vec<Change> {
+		let changes = conversation.changes();
+		for change in &changes {
+			match change {
+				Change::Status(status) => {
+					assert!(status.agents.is_none(), "a status crosses without its agents");
+					let agents = kept.take().and_then(|kept| kept.agents);
+					kept = Some(FollowStatus { agents, ..(**status).clone() });
+				}
+				Change::Agents { put, gone } => {
+					let status = kept.as_mut().expect("a status before its agents");
+					let list = status.agents.get_or_insert_default();
+					for agent in put {
+						match list.iter_mut().find(|known| known.id == agent.id) {
+							Some(known) => *known = agent.clone(),
+							None => list.push(agent.clone()),
+						}
+					}
+					list.retain(|agent| !gone.contains(&agent.id));
+				}
+				Change::AllAgents(all) => kept.as_mut().expect("a status before its agents").agents = Some(all.clone()),
+				_ => {}
+			}
+		}
+		assert_eq!(kept.as_ref(), Some(conversation.status()));
+		changes.into_iter().filter(|change| matches!(change, Change::Status(_) | Change::Agents { .. } | Change::AllAgents(_))).collect()
+	};
+	let early = json!({"type": "snapshot", "snapshot": {"entries": [], "reset": true, "hasMore": false, "agentChanges": true, "status": {"sessionId": "a", "agents": [agent("A", "running"), agent("B", "running"), agent("C", "running")]}}});
+	app.receive(&mut conversation, early);
+	take(&mut conversation);
+	app.receive(&mut conversation, status(json!({"agents": [agent("B", "completed")]})));
+	let changes = take(&mut conversation);
+	assert!(matches!(changes.as_slice(), [Change::Agents { put, gone }] if put.len() == 1 && put[0].id == "B" && gone.is_empty()), "{changes:?}");
+	app.receive(&mut conversation, status(json!({"agentsGone": ["A"], "working": true})));
+	let changes = take(&mut conversation);
+	assert!(matches!(changes.as_slice(), [Change::Status(_), Change::Agents { put, gone }] if put.is_empty() && gone == &["A"]), "{changes:?}");
+
+	// A relay that tells them whole: one changed crosses as one; a status without them keeps them; another order whole.
+	let whole = snapshot(vec![], true, false, json!({"sessionId": "a", "agents": [agent("A", "running"), agent("B", "running")]}));
+	app.receive(&mut conversation, whole);
+	take(&mut conversation);
+	app.receive(&mut conversation, status(json!({"agents": [agent("A", "running"), agent("B", "failed")]})));
+	assert!(matches!(take(&mut conversation).as_slice(), [Change::Agents { put, .. }] if put.len() == 1));
+	app.receive(&mut conversation, status(json!({"title": "Still two"})));
+	assert!(matches!(take(&mut conversation).as_slice(), [Change::Status(_)]) && conversation.status().agents.as_ref().is_some_and(|agents| agents.len() == 2));
+	app.receive(&mut conversation, status(json!({"agents": [agent("B", "failed"), agent("A", "running")]})));
+	assert!(matches!(take(&mut conversation).as_slice(), [Change::AllAgents(all)] if all.len() == 2));
+}
+
 /// Frames and answers that come while the copy of another conversation is opened wait for it, in the order they came.
 #[test]
 fn what_comes_while_a_copy_opens_waits_for_it() {
