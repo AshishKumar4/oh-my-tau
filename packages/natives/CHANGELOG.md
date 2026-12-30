@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Under systemd before 253 (Ubuntu 22.04), whose scopes have no `OOMPolicy` and keep running after an OOM kill, `leaveOomStoppingScope` answers `unneeded` instead of failing, and `enterUserScope` makes its scope without the property instead of being refused
 - A process that only relays IPC frames (the omp daemon) gives the memory of delivered frames back to the system instead of keeping it in its allocator for good; frames delivered and written, and touch reports, count as finished native work for the heap trimmer, which also trims during a steady stream of work at least every 30 seconds
 
 ### Added
