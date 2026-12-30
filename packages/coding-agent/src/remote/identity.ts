@@ -40,7 +40,10 @@ export async function loadIdentity(): Promise<RemoteIdentity> {
 /** The certificate lands last, so its presence means the pair is complete. */
 async function createCertificate(certFile: string, keyFile: string): Promise<void> {
 	const fresh = `${certFile}.new`;
-	const args = ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc", "-sha256"];
+	// Also for the LibreSSL of macOS: it knows only `-nodes`, and unless told to name the curve it writes out its
+	// parameters, which TLS here refuses to load.
+	const curve = ["-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve"];
+	const args = ["req", "-x509", "-newkey", "ec", ...curve, "-nodes", "-sha256"];
 	const subject = ["-days", String(CERTIFICATE_DAYS), "-subj", "/CN=omp-remote", "-keyout", keyFile, "-out", fresh];
 	await fs.writeFile(keyFile, "", { mode: 0o600 });
 	const child = Bun.spawn(["openssl", ...args, ...subject], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
