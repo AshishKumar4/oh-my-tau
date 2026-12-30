@@ -8,13 +8,56 @@ import * as path from "node:path";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
+import { InputStream } from "../../src/home/input-stream";
 import { tmuxWorkspace } from "../../src/home/tmux";
-import type { TmuxPane } from "../../src/home/tmux-pane";
 import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-picture";
+import type { WindowView } from "../../src/home/tmux-window";
+import type { PaneRef } from "../../src/home/workspace";
+import { typedOf } from "../../src/ui/apps/home/window-screen";
 
 const COLUMNS = 100;
 const ROWS = 30;
 const TEST_MS = 120_000;
+
+/** A pane as the phone's view of it shows it, and what is typed going to it in order, as the service sends it. */
+class ViewedPane {
+	readonly #view: WindowView;
+	readonly #pane: PaneRef;
+	readonly #stream: InputStream<undefined>;
+
+	constructor(view: WindowView, pane: PaneRef) {
+		this.#view = view;
+		this.#pane = pane;
+		this.#stream = new InputStream<undefined>(
+			() => view,
+			() => {},
+		);
+	}
+
+	get terminal(): Terminal | undefined {
+		return this.#view.panes().get(this.#pane.id)?.terminal;
+	}
+
+	version(): number {
+		return this.#view.panes().get(this.#pane.id)?.version() ?? 0;
+	}
+
+	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
+		const typed = typedOf(event);
+		if (typed) this.#stream.input(typed, { pane: this.#pane }, undefined);
+	}
+
+	resize(columns: number, rows: number): void {
+		this.#view.resize(columns, rows);
+	}
+
+	/** Once what was typed went out, the view closes. */
+	async close(): Promise<void> {
+		await this.#stream.close();
+		this.#view.close();
+		await this.#view.closed;
+	}
+}
 
 /** A tmux server of its own, by socket path, with only the configuration of the test. */
 class Lab implements AsyncDisposable {
@@ -55,7 +98,7 @@ class Lab implements AsyncDisposable {
 	}
 
 	/** `command` in a window of its own, and Home's pane of it. */
-	async open(command: readonly string[]): Promise<{ pane: TmuxPane; id: string }> {
+	async open(command: readonly string[]): Promise<{ pane: ViewedPane; id: string }> {
 		const shown = await this.tmux([
 			"new-session",
 			"-d",
@@ -71,8 +114,9 @@ class Lab implements AsyncDisposable {
 		]);
 		const [server, window, id, pid, tty = ""] = shown.trim().split(" ");
 		const listed = { id: `${this.socket}.${server}${window}${id}`, tty, pid: Number(pid), active: true };
-		const pane = tmuxWorkspace({ servers: [this.socket] }).open(listed, { columns: COLUMNS, rows: ROWS }, () => {});
-		pane.closed.catch(() => undefined);
+		const view = tmuxWorkspace({ servers: [this.socket] }).view(listed, { columns: COLUMNS, rows: ROWS }, () => {});
+		view.closed.catch(() => undefined);
+		const pane = new ViewedPane(view, listed);
 		await until(() => pane.terminal, "the first picture");
 		return { pane, id: id! };
 	}
@@ -94,7 +138,7 @@ async function until<T>(check: () => T | Promise<T>, what: string, ms = 15_000):
 }
 
 /** Until the pane has written nothing for a moment. */
-async function quiet(pane: TmuxPane, ms = 300): Promise<void> {
+async function quiet(pane: ViewedPane, ms = 300): Promise<void> {
 	let seen = pane.version();
 	let since = Date.now();
 	while (Date.now() - since < ms) {
@@ -147,7 +191,7 @@ function unwritable(rows: readonly string[], width: number): Set<number> {
 }
 
 /** Home's screen of the pane against tmux's, cell by cell, and the cursor. */
-async function compare(lab: Lab, pane: TmuxPane, id: string): Promise<Compared> {
+async function compare(lab: Lab, pane: ViewedPane, id: string): Promise<Compared> {
 	const format = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_tabs}";
 	const [facts, captured] = (
 		await lab.tmux(["display-message", "-p", "-t", id, format, ";", "capture-pane", "-p", "-e", "-N", "-t", id])
@@ -207,7 +251,7 @@ afterAll(() => {
 });
 
 /** Compares after the pane went quiet; output in flight gets a second and third look. */
-async function check(lab: Lab, pane: TmuxPane, id: string, program: string, step: string): Promise<Compared> {
+async function check(lab: Lab, pane: ViewedPane, id: string, program: string, step: string): Promise<Compared> {
 	let result: Compared | undefined;
 	for (let attempt = 0; attempt < 3; attempt++) {
 		await quiet(pane);
@@ -237,7 +281,7 @@ function key(id: string, text?: string): KeyEvent {
 }
 
 /** Types `text` as keys would come from the terminal. */
-function type(pane: TmuxPane, text: string): void {
+function type(pane: ViewedPane, text: string): void {
 	for (const char of text)
 		pane.key(
 			char === " "
@@ -246,7 +290,7 @@ function type(pane: TmuxPane, text: string): void {
 		);
 }
 
-type Step = [name: string, act: (pane: TmuxPane, lab: Lab, id: string) => Promise<void> | void];
+type Step = [name: string, act: (pane: ViewedPane, lab: Lab, id: string) => Promise<void> | void];
 
 async function program(name: string, command: readonly string[], steps: readonly Step[], settle = 500): Promise<void> {
 	await using lab = new Lab();
@@ -258,8 +302,7 @@ async function program(name: string, command: readonly string[], steps: readonly
 		await Bun.sleep(150);
 		await check(lab, pane, id, name, step);
 	}
-	pane.close();
-	await pane.closed;
+	await pane.close();
 }
 
 const SEQUENCES = path.join(import.meta.dir, "fixtures", "sequences.ts");

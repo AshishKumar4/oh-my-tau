@@ -9,7 +9,7 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { padTo, sliceColumns } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { InputStream, Recipient, Run, Slot, Ticket } from "../../../home/input-stream";
+import type { InputStream, Ticket } from "../../../home/input-stream";
 import { keyName } from "../../../home/tmux-input";
 import { type PanePlace, panePlaces } from "../../../home/tmux-layout";
 import {
@@ -45,15 +45,6 @@ export interface WindowView extends PaneView {
 /** Home's stream of what the user does, which tells a window of what of it went nowhere. */
 export type HomeStream = InputStream<WindowScreen>;
 
-/**
- * Where something the user did goes, as Home said when it took it: to `to`, in the place `slot` reserved for it in the
- * stream if it had to wait to be known.
- */
-export interface Into {
-	readonly to: Recipient;
-	readonly slot?: Slot;
-}
-
 /** What a frame drew of the window: where the panes stood in it, which one was active, and of which layout. */
 interface Frame {
 	readonly places: readonly Place[];
@@ -70,6 +61,13 @@ interface EdgeDrag {
 	readonly from: number;
 	/** The size the drag asks for, until a frame sends it. */
 	to?: number;
+}
+
+/** A mouse event of a press, at its cell of the pane the frame the user saw showed under that press. */
+export interface PaneMouse {
+	readonly event: MouseEvent;
+	readonly row: number;
+	readonly col: number;
 }
 
 /** A key as the stream takes it: its text, or its name as tmux has it; none for what tmux has no name for. */
@@ -213,6 +211,25 @@ export class WindowScreen {
 		}
 	}
 
+	/**
+	 * A frame went to the terminal that shows none of the window, as the sidebar covers all of it: nothing the mouse
+	 * points at is of it, and typing goes to the pane tmux has active.
+	 */
+	commitCovered(): void {
+		const layout = this.window.layout();
+		this.#seen = { places: [], active: layout.active, layout };
+	}
+
+	/** Whether the frame the user saw last shows `pane`, with the process it runs. */
+	shows(pane: PaneRef): boolean {
+		return this.#seen.places.some(place => isSamePane(place.ref, pane));
+	}
+
+	/** Whether the frame the user saw last shows the window as tmux has it now: its panes, and the active one. */
+	isCurrent(): boolean {
+		return this.#seen.layout === this.window.layout();
+	}
+
 	/** Whether a frame of it went to the terminal: what the user does can be of it. */
 	get isSeen(): boolean {
 		return this.#seen !== NO_FRAME;
@@ -228,23 +245,14 @@ export class WindowScreen {
 		this.#redraws.set(this.#redraws.peek() + 1);
 	}
 
-	/** Runs `written`, commands of a key of the user's tmux, as it is written. */
-	run(written: string, into: Into): Ticket {
-		if (!into.slot) return this.#stream.command(written, into.to, this);
-		into.slot.command(written);
-		return into.slot.ticket;
+	/** Runs `written`, commands of a key of the user's tmux, as it is written, for `pane`. */
+	run(written: string, pane: PaneRef): Ticket {
+		return this.#stream.act((target, signal) => this.window.run(written, target, signal), { pane }, this);
 	}
 
-	/** A step of Home's own, `run`, on the pane `into` goes to. */
-	act(run: Run, into: Into): Ticket {
-		if (!into.slot) return this.#stream.act(run, into.to, this);
-		into.slot.act(run);
-		return into.slot.ticket;
-	}
-
-	/** Zooms the pane `into` goes to, or lets go of the zoom. */
-	zoom(into: Into): Ticket {
-		return this.act(pane => this.window.zoom(pane), into);
+	/** Zooms `pane`, or lets go of the zoom. */
+	zoom(pane: PaneRef): Ticket {
+		return this.#stream.act(target => this.window.zoom(target), { pane }, this);
 	}
 
 	/** Ends `pane` alone, as the user was asked about it. */
@@ -252,36 +260,46 @@ export class WindowScreen {
 		return this.#stream.act(target => this.window.killPane(target), { pane }, this);
 	}
 
-	key(event: Pick<KeyEvent, "id" | "text" | "kind">, into: Into): void {
+	key(event: Pick<KeyEvent, "id" | "text" | "kind">, pane: PaneRef): void {
 		const typed = event.kind === "release" ? undefined : typedOf(event);
-		if (typed) this.#send(typed, into);
-		else into.slot?.skip();
+		if (typed) this.#send(typed, pane);
 	}
 
-	paste(text: string, into: Into): void {
-		if (text) this.#send({ kind: "paste", text }, into);
-		else into.slot?.skip();
+	paste(text: string, pane: PaneRef): void {
+		if (text) this.#send({ kind: "paste", text }, pane);
 	}
 
-	#send(typed: Typed, into: Into): void {
+	#send(typed: Typed, pane: PaneRef): void {
 		// What is typed lets go of a selection there, and brings the view back to what the pane shows now.
-		if ("pane" in into.to) this.screenOf(into.to.pane)?.typing();
-		if (into.slot) into.slot.input(typed);
-		else this.#stream.input(typed, into.to, this);
+		this.screenOf(pane)?.typing();
+		this.#stream.input(typed, { pane }, this);
 	}
 
-	/** The pane at `row`, `col` of the window as the user saw it. */
-	paneAt(row: number, col: number): PaneRef | undefined {
-		return this.#seen.places.find(place => isInside(place, row, col))?.ref;
+	/** Where the pane at `row`, `col` of the window stood as the user saw it, which pane with which process. */
+	placeAt(row: number, col: number): Place | undefined {
+		return this.#seen.places.find(place => isInside(place, row, col));
+	}
+
+	/**
+	 * A press the user made on `pane`, and what followed of it, as it goes now, each at its cell of that pane: it makes
+	 * the pane the active one, whose ticket it gives, as {@link select} does, and what follows of it goes on there.
+	 */
+	press(pane: PaneRef, events: readonly PaneMouse[]): Ticket | undefined {
+		const place = this.#seen.places.find(each => isSamePane(each.ref, pane));
+		const screen = this.screenOf(pane);
+		if (!place || !screen) return undefined;
+		const selected = this.select(pane);
+		this.#pressed = place;
+		for (const { event, row, col } of events) screen.mouse(event, row, col);
+		return selected;
 	}
 
 	/**
 	 * Makes `pane` the active one, as a click there does: what is typed after it goes there. Nothing when the frame the
-	 * user saw shows it active, unless a command of theirs is `pending`, such as a click on another, which this one
-	 * takes the place of.
+	 * user saw shows it active.
 	 */
-	select(pane: PaneRef, pending: boolean): Ticket | undefined {
-		if (!pending && isSamePane(pane, this.#seen.active)) return undefined;
+	select(pane: PaneRef): Ticket | undefined {
+		if (isSamePane(pane, this.#seen.active)) return undefined;
 		return this.#stream.act(target => this.window.select(target), { pane }, this);
 	}
 
@@ -311,10 +329,10 @@ export class WindowScreen {
 	/**
 	 * A mouse event at `row`, `col` of the window as the user saw it, as Home takes it: the pane's under it in that
 	 * frame, or the one a press goes on in, with the program it ran then; a pane another program took over since gets
-	 * none of it. A press on another pane makes it the active one, whose ticket it gives, as {@link select} does with a
-	 * command `pending`; one on the edge between two drags it.
+	 * none of it. A press on another pane makes it the active one, whose ticket it gives, as {@link select} does; one on
+	 * the edge between two drags it.
 	 */
-	mouse(event: MouseEvent, row: number, col: number, pending: boolean): Ticket | undefined {
+	mouse(event: MouseEvent, row: number, col: number): Ticket | undefined {
 		const places = this.#seen.places;
 		const holding = this.isHolding ? this.#pressed : undefined;
 		if (!holding && this.#edge) return void this.#dragEdge(event, row, col);
@@ -326,7 +344,7 @@ export class WindowScreen {
 		const screen = this.screenOf(place.ref);
 		if (!screen) return undefined;
 		const isPress = !holding && event.action === "press" && !event.button.startsWith("wheel");
-		const selected = isPress ? this.select(place.ref, pending) : undefined;
+		const selected = isPress ? this.select(place.ref) : undefined;
 		if (isPress) this.#pressed = place;
 		screen.mouse(event, row - place.top, col - place.left);
 		return selected;

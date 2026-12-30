@@ -12,7 +12,7 @@ import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
-import { InputStream, LeftError, LostError, NoCommandError, type Ticket } from "../../../home/input-stream";
+import { InputStream, type Ticket } from "../../../home/input-stream";
 import { keyName } from "../../../home/tmux-input";
 import type { Binding } from "../../../home/tmux-keys";
 import { ChangedError, EndedError } from "../../../home/tmux-server";
@@ -32,7 +32,7 @@ import { splitCardTitle } from "../../../utils/title-card";
 import { shortenPath } from "../../../utils/render-utils";
 import { Selections } from "./pane-screen";
 import { actionOf, type KeyAction } from "./tmux-actions";
-import { type HomeStream, type Into, WindowScreen } from "./window-screen";
+import { type HomeStream, type PaneMouse, WindowScreen } from "./window-screen";
 
 /** Why a pane the user was asked about stays: it closed, or runs another program, since. */
 const PANE_CHANGED = "This pane has closed or runs another program since Home asked, so it stays";
@@ -150,6 +150,8 @@ export interface Painted {
 	/** The row of that pane as the frame listed it: the conversation a click there goes into. */
 	readonly paneRow: HomeRow | undefined;
 	readonly layout: Layout;
+	/** Whether the sidebar covers all of the window: no frame shows any of it. */
+	readonly covered: boolean;
 	/** Where Home drew over the pane: the keys, the question, what it asks at the foot. */
 	readonly covers: readonly Rect[];
 	/** What a click does where it is: only what shows, nothing under what covers it. */
@@ -166,6 +168,7 @@ function unpainted(layout: Layout): Painted {
 		pane: undefined,
 		paneRow: undefined,
 		layout,
+		covered: false,
 		covers: [],
 		acts: [],
 		asks: undefined,
@@ -280,56 +283,33 @@ async function foldersAt(typed: string): Promise<string[]> {
 	return [...(isWhole ? [full] : []), ...below.map(entry => path.join(parent, entry.name)).sort()];
 }
 
-/** A key or a paste for the window's program, or a key for the sidebar after the prefix. */
-interface WindowInput {
-	readonly key?: Pick<KeyEvent, "id" | "text" | "kind">;
-	readonly paste?: string;
-	/** Typed in the sidebar: after the prefix, for the shown window; else for the sidebar. */
-	readonly isSidebar?: boolean;
-}
-
-/**
- * What waits for Home to know the prefix, see the active pane and read the keys: what the user typed, with its place in
- * the stream and where it goes, both as Home took it; or a press of the mouse among it, which lets go of a prefix.
- */
-type Waiting = { readonly input: WindowInput; readonly into: Into } | { readonly press: true };
-
-/**
- * The user's last command, or a place it took in the stream, until a frame showed its outcome: what they type meanwhile
- * goes behind it. `from` is the window it was typed in. `shows` is where tmux has the keys after it, the window and its
- * pane by id and process, which a frame shows; null for any frame, of a command that failed or went nowhere; undefined
- * until it settled.
- */
-interface Behind {
-	readonly ticket: Ticket;
-	readonly from: string;
-	shows?: { readonly key: string; readonly pane: PaneRef } | null;
-}
-
-/**
- * What Home holds back, as the user did it, behind a key of the prefix table that came while a command of theirs was
- * pending (CONTRACT 3b): that key's action, then the keys, pastes and clicks after it, a click as the pane the frame
- * they saw showed under it.
- */
-type Held =
-	| { readonly kind: "action"; readonly action: KeyAction; readonly isSidebar: boolean }
+/** What the user did, in turn: a key, a paste, or a press on the pane the frame they saw showed under it; `at` is when. */
+type Input = { readonly at: number } & (
 	| { readonly kind: "key"; readonly key: Pick<KeyEvent, "id" | "text" | "kind"> }
 	| { readonly kind: "paste"; readonly text: string }
-	| { readonly kind: "click"; readonly pane: PaneRef };
+	/** With what follows of the press until it is let go of, as it comes. */
+	| { readonly kind: "click"; readonly pane: PaneRef; readonly events: PaneMouse[] }
+);
+type KeyInput = Extract<Input, { kind: "key" }>;
+type PasteInput = Extract<Input, { kind: "paste" }>;
+type ClickInput = Extract<Input, { kind: "click" }>;
 
-/** What a key of the prefix table does without a command, which nothing holds back. */
-const SAYS: ReadonlySet<KeyAction["kind"]> = new Set(["keys", "copy", "needsTmux"]);
-/** How long a navigation next in line waits for the command before it; past that, what was pending is withdrawn. */
+/**
+ * What Home waits for before it goes on with what the user did after it, one at a time, begun in the window `from`: a
+ * command of the user's, until the frame on the screen shows the window where tmux has the keys after it; a navigation
+ * of Home's own, until it shows the window it went to; the keys after the prefix, until they are read. `to` is that
+ * window, once known.
+ */
+interface Busy {
+	readonly kind: "command" | "navigation" | "table";
+	readonly from: Shown;
+	to?: string;
+}
+
+/** How long a navigation next in line waits for the command before it; past that, the command is given up. */
 const NAVIGATION_WAITS_MS = 5_000;
 /** What Home says of what the user did that went nowhere. */
 const LOST = "What was typed there went nowhere: its pane ended, or a command before it failed.";
-
-/** The first frame of a window, which what the user did there before it waits for: it shows where the keys are. */
-interface FirstFrame {
-	readonly shown: Shown;
-	readonly ticket: Ticket;
-	readonly settle: (pane: PaneRef | undefined) => void;
-}
 
 function isInside(rect: Rect, { row, col }: { row: number; col: number }): boolean {
 	return row >= rect.row && row < rect.row + rect.rows && col >= rect.col && col < rect.col + rect.columns;
@@ -420,29 +400,20 @@ export class HomeModel {
 	/** A press that went into the window: what follows of it does nothing more. */
 	#focusPress = false;
 	/**
-	 * What was typed for the window before Home knew its prefix and saw its active pane, or after the prefix while the
-	 * user's keys are read: it goes on in its order once they are there, in the places it took.
+	 * A press in the window that waits its turn, and where the pane under it stood: what follows of it goes with it,
+	 * at its cells of that pane, until it is let go of.
 	 */
-	#waiting: Waiting[] = [];
-	/** What the user does now goes behind this, until a frame showed its outcome. */
-	#behind: Behind | undefined;
-	/** The user's last command, until a frame showed its outcome: another key of theirs waits for it. */
-	#lastCommand: Behind | undefined;
+	#pressWaits: { readonly events: PaneMouse[]; readonly top: number; readonly left: number } | undefined;
 	/**
-	 * What Home holds back, in order, while a key of the prefix table waits for the user's command before it, or while a
-	 * navigation of Home's own goes to its window; none while nothing is held.
+	 * What the user did for the window beside the sidebar and its tmux, in order (CONTRACT 3b): each goes on in turn, as
+	 * if they did it then, while Home waits for nothing and the window shows.
 	 */
-	#held: Held[] | undefined;
-	/** The window a navigation goes to, once known, until a frame of it went out: what was held goes on then. */
-	#arriving: { key?: string } | undefined;
-	#heldTimer: Timer | undefined;
-	#firstFrame: FirstFrame | undefined;
-	/** The commands the last frame drawn was drawn after, settled: once that frame went out, it shows their outcome. */
-	#composedAfter: ReadonlySet<Behind> = new Set();
-	/** The place in the stream of the waiting input Home goes on with now: what it does there goes into it. */
-	#slotNow: Into | undefined;
-	/** The keys after the prefix, read as the prefix came, for the window it came for; none until then. */
-	#table: { readonly shown: Shown; readonly keys: Promise<ReadonlyMap<string, Binding>> } | undefined;
+	#queue: Input[] = [];
+	#pumping = false;
+	/** What Home waits for before it goes on with the queue. */
+	#busy: Busy | undefined;
+	/** When the navigation next in line gives up the command it waits for. */
+	#deadline: Timer | undefined;
 	/** The keys after the prefix as read last, which the panel lists. */
 	readonly keyTable = signal<ReadonlyMap<string, Binding> | undefined>(undefined);
 	/** Until when a key bound with `-r` repeats without the prefix, as tmux's `repeat-time` has it. */
@@ -546,9 +517,6 @@ export class HomeModel {
 	/** The painter tells what it drew; it is on the screen once a frame of it goes to the terminal. */
 	paints(painted: Painted): void {
 		this.#composed = painted;
-		this.#composedAfter = new Set(
-			[this.#behind, this.#lastCommand].filter((each): each is Behind => each?.shows !== undefined),
-		);
 		if (!this.#options.reportsFrames) this.presented();
 	}
 
@@ -556,9 +524,12 @@ export class HomeModel {
 	presented(): void {
 		const painted = this.#composed;
 		if (!painted) return;
-		// What the mouse points at in the pane is of this frame from now on.
-		painted.pane?.screen.commit();
-		this.#shownOutcome(painted.pane);
+		// What the mouse points at in the pane is of this frame from now on. Where the sidebar covers all of the window,
+		// nothing of it is, and the keys go where tmux has them.
+		const shown = this.#shown.peek();
+		const seen = painted.pane ?? (painted.covered && shown?.screen.hasPicture() ? shown : undefined);
+		if (painted.pane) painted.pane.screen.commit();
+		else seen?.screen.commitCovered();
 		// The time to read whether to end a row starts as all of that question first stands there.
 		if (painted.asks !== this.#onScreen.asks) this.#askedAt = painted.asks === undefined ? Infinity : Date.now();
 		const question = painted.row && this.questionOf(painted.row)?.id;
@@ -567,106 +538,19 @@ export class HomeModel {
 		const isStill = question === before && answered.size > 0 && painted.answers.size > 0;
 		this.#onScreen = { ...painted, question, at: isStill ? at : Date.now() };
 		// What waited for this frame goes on, as the user sees it.
-		this.#advanceHeld();
+		this.#shownOutcome();
+		this.#pump();
 	}
 
 	/**
-	 * A frame of `pane` went out: the user's last command whose outcome it shows, drawn after it settled, is behind
-	 * them; so is the first frame of a window that waited for one. It shows the outcome with the pane tmux answered
-	 * active, by id and process; or with another, once the window as tmux listed it after the command has another
-	 * active, by someone else's doing since or as that pane ended: what the user sees is what they act on then.
+	 * What Home waits for is over once the frame on the screen shows the window it led to as tmux has it now: its panes
+	 * where they are, the active one where tmux has the keys, by the command's doing or by someone else's since. What
+	 * the user sees is what they act on then. One that changed nothing on the screen needs no other frame.
 	 */
-	#shownOutcome(pane: Shown | undefined): void {
-		const first = this.#firstFrame;
-		if (first && first.shown === pane && pane.screen.isSeen) {
-			this.#firstFrame = undefined;
-			first.settle(pane.screen.activeSeen());
-		}
-		for (const behind of this.#composedAfter) {
-			const { shows } = behind;
-			const isShown =
-				shows === null ||
-				(shows !== undefined &&
-					shows.key === pane?.key &&
-					(isSamePane(pane.screen.activeSeen(), shows.pane) ||
-						!isSamePane(pane.screen.window.layout().active, shows.pane)));
-			if (!isShown) continue;
-			if (this.#behind === behind) this.#behind = undefined;
-			if (this.#lastCommand === behind) this.#lastCommand = undefined;
-		}
-	}
-
-	/**
-	 * Where what the user does in `shown` now goes, as Home takes it: behind their last command whose outcome no frame
-	 * showed yet; to the pane the frame they saw showed active; or, before a frame of the window went out, where its
-	 * first frame shows the keys.
-	 */
-	#into(shown: Shown): Into {
-		const behind = this.#behind;
-		if (behind) return { to: { behind: behind.ticket } };
-		const active = shown.screen.activeSeen();
-		if (active) return { to: { pane: active } };
-		if (this.#firstFrame?.shown !== shown) {
-			// One of another window that showed none: what waited for it goes nowhere.
-			this.#firstFrame?.settle(undefined);
-			const keys = Promise.withResolvers<PaneRef | undefined>();
-			const ran = Promise.reject(new NoCommandError());
-			ran.catch(() => undefined);
-			this.#firstFrame = { shown, ticket: { ran, keys: keys.promise }, settle: keys.resolve };
-		}
-		return { to: { behind: this.#firstFrame.ticket } };
-	}
-
-	/** Where what the user does now goes: into the place the waiting input Home goes on with took, else as {@link #into}. */
-	#take(shown: Shown): Into {
-		const now = this.#slotNow;
-		this.#slotNow = undefined;
-		return now ?? this.#into(shown);
-	}
-
-	/** A command of the user's in `shown`, made by `make` where it goes: what they do after it goes behind it. */
-	#userCommand(shown: Shown, make: (into: Into) => Ticket): Ticket {
-		const into = this.#take(shown);
-		const ticket = make(into);
-		// A place reserved for it stands where it is among what the user typed already.
-		if (into.slot) this.#lastCommand = this.#watch(ticket, shown);
-		else this.#track(ticket, shown);
-		return ticket;
-	}
-
-	/** `ticket` is the user's last command, typed in `shown`: what they do next goes behind it. */
-	#track(ticket: Ticket, shown: Shown): void {
-		const behind = this.#watch(ticket, shown);
-		this.#behind = behind;
-		this.#lastCommand = behind;
-	}
-
-	/**
-	 * `ticket`, typed in `shown`, until a frame showed its outcome. A place that held no command shows where what was
-	 * typed there went.
-	 */
-	#watch(ticket: Ticket, shown: Shown): Behind {
-		const behind: Behind = { ticket, from: shown.key };
-		const settle = (shows: Behind["shows"]) => {
-			behind.shows = shows;
-			if (this.#behind === behind || this.#lastCommand === behind) this.#shown.peek()?.screen.redraw();
-		};
-		ticket.ran.then(
-			answer => settle({ key: answer.terminal, pane: answer.pane }),
-			async () => {
-				const pane = await ticket.keys;
-				settle(pane ? { key: pane.id.replace(/%\d+$/, ""), pane } : null);
-			},
-		);
-		return behind;
-	}
-
-	/** A place in the stream for what the user did now in `shown`, which Home fills once it knows what that is. */
-	#reserve(shown: Shown): Into {
-		const { to } = this.#into(shown);
-		const slot = this.#stream.reserve(to, shown.screen);
-		this.#behind = this.#watch(slot.ticket, shown);
-		return { to, slot };
+	#shownOutcome(): void {
+		const to = this.#busy?.to;
+		const seen = this.#paintedPane() ?? (this.#onScreen.covered ? this.#shown.peek() : undefined);
+		if (to !== undefined && seen?.key === to && seen.screen.isCurrent()) this.#free();
 	}
 
 	/** The pane the user sees in the window, if it is the one Home holds open. */
@@ -729,11 +613,11 @@ export class HomeModel {
 				const { window } = this.layout();
 				shown?.screen.resize(window.columns, window.rows);
 			});
-			// What was typed before the window told its prefix and showed its active pane goes on once it has.
+			// What waits for the window goes on once Home knows its prefix and it shows its active pane.
 			effect(() => {
 				const shown = this.#shown();
-				if (shown?.screen.hasPicture() && shown.screen.window.keys() && !this.#table)
-					untrack(() => this.#typeWaiting(shown));
+				if (!this.#pending() && shown?.screen.hasPicture() && shown.screen.window.keys())
+					untrack(() => this.#pump());
 			});
 			return dispose;
 		});
@@ -742,6 +626,7 @@ export class HomeModel {
 	dispose(): void {
 		this.#isOver = true;
 		clearTimeout(this.#prefixTimer);
+		clearTimeout(this.#deadline);
 		for (const timer of this.#timers) clearInterval(timer);
 		clearTimeout(this.#noticeTimer);
 		this.#stopEffects?.();
@@ -773,18 +658,13 @@ export class HomeModel {
 	}
 
 	/**
-	 * `screen` ends, as Home lets go of it or as it ended by itself, could not open or go on: what waited for its first
-	 * frame goes nowhere, and so does what waited for the keys in it, the window shown, their places given up. Every way
-	 * a window's screen ends comes here.
+	 * `screen` ends, as Home lets go of it or as it ended by itself, could not open or go on. What waits for it, the
+	 * window shown or the one Home waits to show, goes nowhere. Every way a window's screen ends comes here.
 	 */
 	#gone(screen: WindowScreen): void {
-		if (this.#firstFrame?.shown.screen === screen) {
-			this.#firstFrame.settle(undefined);
-			this.#firstFrame = undefined;
-		}
-		if (this.#shown.peek()?.screen !== screen) return;
-		this.#dropWaiting();
-		this.#dropHeld();
+		const pending = this.#pending.peek();
+		const isAwaited = pending?.screen === screen && this.#busy?.to === pending.key;
+		if (this.#shown.peek()?.screen === screen || isAwaited) this.#fail();
 	}
 
 	/**
@@ -831,6 +711,9 @@ export class HomeModel {
 	#replace(next: Shown | undefined): void {
 		const before = this.#shown.peek();
 		if (before === next) return;
+		// What Home waits for is of the window shown, or of the one it leads to: another in its place fails it.
+		const busy = this.#busy;
+		if (busy && (busy.to ?? busy.from.key) !== next?.key) this.#fail();
 		this.#shown.set(next);
 		if (before) this.#retire(before.screen);
 		const visits = new Map(this.#visits.peek());
@@ -846,7 +729,11 @@ export class HomeModel {
 		this.#gone(entry.screen);
 		const why = error === undefined ? undefined : toError(error).message;
 		if (why) this.#failure.set({ key: entry.key, why });
-		if (this.#pending.peek() === entry) this.#pending.set(undefined);
+		if (this.#pending.peek() === entry) {
+			this.#pending.set(undefined);
+			// What waited for it to take the place of the one shown goes nowhere.
+			if (this.#isHeld()) this.#fail();
+		}
 		if (this.#shown.peek() === entry) {
 			this.#shown.set(undefined);
 			if (why && this.focus.peek() === "window") this.say(why, true);
@@ -863,9 +750,7 @@ export class HomeModel {
 	#toSidebar(): void {
 		this.#prefixed = false;
 		this.#repeatUntil = 0;
-		this.#table = undefined;
 		this.#hidePrefixPanel();
-		this.#dropWaiting();
 		batch(() => {
 			this.focus.set("sidebar");
 			this.zoomed.set(false);
@@ -951,11 +836,6 @@ export class HomeModel {
 		if (pending && pending.key === key) this.#swap(pending);
 		const shown = this.#shown.peek();
 		if (!shown || shown.key !== key) return;
-		// A command of another window that the user left behind: what they do here is for what they see here. One that
-		// led here goes on.
-		const isElsewhere = (behind: Behind | undefined) => behind && behind.from !== key && behind.shows?.key !== key;
-		if (isElsewhere(this.#behind)) this.#behind = undefined;
-		if (isElsewhere(this.#lastCommand)) this.#lastCommand = undefined;
 		this.focus.set("window");
 		shown.screen.takeRoom();
 		// tmux's `last-window` goes by the windows the user went into, in their session.
@@ -1144,9 +1024,10 @@ export class HomeModel {
 		if (ending.kind === "pane") {
 			// The window goes on, its other panes too: whoever asked from there is in it again.
 			this.#leaveQuestion();
-			// What the user types next goes where tmux has the keys after it, or nowhere once the window ended with it.
+			// What the user types next waits until it shows, and goes where tmux has the keys after it; or nowhere once the
+			// window ended with it.
 			const ticket = ending.shown.screen.killPane(ending.pane);
-			this.#track(ticket, ending.shown);
+			if (this.#shown.peek() === ending.shown) this.#awaitCommand(ticket, ending.shown);
 			return this.#do(async () => {
 				try {
 					await ticket.ran;
@@ -1231,34 +1112,40 @@ export class HomeModel {
 	}
 
 	paste(text: string): boolean {
-		if (this.#held) {
-			this.#held.push({ kind: "paste", text });
-			return true;
-		}
-		const shown = this.#shown.peek();
-		if (shown && this.focus.peek() === "window") this.#toWindow({ paste: text }, shown);
-		else if (this.#isStray()) return true;
-		else if (this.isTyping()) this.#type(this.input.peek() + stripControl(text).replace(/\s+/g, " "));
+		const input: PasteInput = { kind: "paste", text, at: performance.now() };
+		if (this.#isHeld() || !this.#canHandle(input)) return this.#enqueue(input);
+		this.#pasteNow(input);
 		return true;
+	}
+
+	#pasteNow(input: PasteInput): void {
+		const shown = this.#shown.peek();
+		if (shown && this.focus.peek() === "window") this.#toWindow(input, shown);
+		else if (this.#isStray()) return;
+		else if (this.isTyping()) this.#type(this.input.peek() + stripControl(input.text).replace(/\s+/g, " "));
 	}
 
 	key(key: Pick<KeyEvent, "id" | "text" | "kind">): boolean {
 		// The back key, too, is let go of after it has done its work.
 		if (key.kind === "release") return false;
-		if (this.#held) {
-			this.#held.push({ kind: "key", key });
-			return true;
-		}
+		const input: KeyInput = { kind: "key", key, at: performance.now() };
+		// Home's own way out of the window, and in, never waits: what waits goes nowhere.
+		if (key.id === BACK_KEY) this.#wayOut();
+		else if (this.#isHeld() || !this.#canHandle(input)) return this.#enqueue(input);
+		return this.#keyNow(input);
+	}
+
+	#keyNow(input: KeyInput): boolean {
 		const shown = this.#shown.peek();
 		if (shown && this.focus.peek() === "window") {
-			this.#toWindow({ key }, shown);
+			this.#toWindow(input, shown);
 			return true;
 		}
 		if (this.#isStray()) return true;
 		// The prefix of the shown window's tmux, and the key after it, do there what they do from inside it.
-		if (shown && this.mode.peek() === "list" && !this.keysShown.peek() && this.#prefixInSidebar(key, shown))
+		if (shown && this.mode.peek() === "list" && !this.keysShown.peek() && this.#prefixInSidebar(input, shown))
 			return true;
-		return this.#sidebarKey(key);
+		return this.#sidebarKey(input.key);
 	}
 
 	#sidebarKey(key: Pick<KeyEvent, "id" | "text" | "kind">): boolean {
@@ -1294,89 +1181,77 @@ export class HomeModel {
 
 	/**
 	 * The prefix of the shown window's tmux in the sidebar, and the key after it: what the user's table binds it to,
-	 * for that window, the focus staying in the sidebar. What comes while the table is read waits for it, in its place.
+	 * for that window, the focus staying in the sidebar.
 	 */
-	#prefixInSidebar(key: Pick<KeyEvent, "id" | "text" | "kind">, shown: Shown): boolean {
-		if (this.#waiting.length > 0 || this.#table) {
-			this.#waiting.push({ input: { key, isSidebar: true }, into: this.#reserve(shown) });
-			return true;
-		}
-		const name = tmuxKeyName(key);
+	#prefixInSidebar(input: KeyInput, shown: Shown): boolean {
 		if (this.#prefixed) {
 			this.#prefixed = false;
 			this.#hidePrefixPanel();
-			this.#afterPrefix(name, shown, true);
+			this.#afterPrefix(input, shown, true);
 			return true;
 		}
-		const facts = shown.screen.window.keys();
-		if (!facts || name === undefined || (name !== facts.prefix && name !== facts.prefix2)) return false;
-		this.#prefix(shown, facts.missing);
+		if (!this.#isPrefix(input.key, shown)) return false;
+		this.#prefix(shown);
 		return true;
 	}
 
+	/** Whether `key` is the prefix of the tmux of `shown`, as it told it. */
+	#isPrefix(key: Pick<KeyEvent, "id" | "text">, shown: Shown): boolean {
+		const facts = shown.screen.window.keys();
+		const name = tmuxKeyName(key);
+		return facts !== undefined && name !== undefined && (name === facts.prefix || name === facts.prefix2);
+	}
+
 	/**
-	 * The prefix came: the user's keys after it are read now, and listed a while after it. A tmux too old for them says
-	 * so, and the prefix does nothing more.
+	 * The prefix came: the user's keys after it are read now, what comes after it waiting for them, and listed a while
+	 * after it. A tmux too old for them says so, and the prefix does nothing more.
 	 */
-	#prefix(shown: Shown, missing: string | undefined): void {
+	#prefix(shown: Shown): void {
+		const missing = shown.screen.window.keys()?.missing;
 		if (missing) return this.say(missing, true);
 		this.#prefixed = true;
-		const keys = shown.screen.window.keyTable();
-		const table = { shown, keys };
-		this.#table = table;
-		keys.then(
+		const busy: Busy = { kind: "table", from: shown };
+		this.#busy = busy;
+		shown.screen.window.keyTable().then(
 			read => {
-				if (this.#table !== table) return;
+				if (this.#busy !== busy) return;
 				this.keyTable.set(read);
-				this.#table = undefined;
-				this.#typeWaiting(shown);
+				this.#free();
+				this.#pump();
 			},
 			(error: unknown) => {
-				if (this.#table !== table) return;
-				this.#table = undefined;
-				this.#prefixed = false;
-				this.#dropWaiting();
-				this.say(toError(error).message, true);
+				if (this.#busy === busy) this.#fail(toError(error).message);
 			},
 		);
 		clearTimeout(this.#prefixTimer);
 		this.#prefixTimer = setTimeout(() => this.prefixPanel.set("prefix"), PREFIX_PANEL_MS);
 	}
 
-	/** What waited goes nowhere, its places in the stream given up. */
-	#dropWaiting(): void {
-		for (const waiting of this.#waiting) if ("into" in waiting) waiting.into.slot?.skip();
-		this.#waiting = [];
-	}
-
-	/** The key `name` after the prefix: what the user's keys, as read for this prefix, bind it to. */
-	#afterPrefix(name: string | undefined, shown: Shown, isSidebar: boolean): void {
+	/** The key after the prefix: what the user's keys, as read for this prefix, bind it to. */
+	#afterPrefix(input: KeyInput, shown: Shown, isSidebar: boolean): void {
+		const name = tmuxKeyName(input.key);
 		const binding = name === undefined ? undefined : this.keyTable.peek()?.get(name);
 		if (!binding) return;
-		if (binding.repeat) this.#repeatUntil = performance.now() + (shown.screen.window.keys()?.repeatTime ?? 0);
+		if (binding.repeat) this.#repeatUntil = input.at + (shown.screen.window.keys()?.repeatTime ?? 0);
 		this.#act(actionOf(binding.command), shown, isSidebar);
 	}
 
 	/**
-	 * A key or a paste for the window, in the order typed. Every key but Home's own goes to the active pane's program,
-	 * ctrl+c too. The prefix of its tmux and the key after it do what the user's own table binds that key to, read as
-	 * the prefix came, as tmux would: a key bound with `-r` goes on doing so a while without the prefix; one bound to
-	 * nothing does nothing. Until Home knows the prefix and the active pane shows, and while the table is read, what is
-	 * typed waits, in the place in the stream it took as Home took it.
+	 * A key or a paste for the window, in its turn. Every key but Home's own goes to the pane the frame the user saw
+	 * showed active, ctrl+c too. The prefix of its tmux and the key after it do what the user's own table binds that key
+	 * to, read as the prefix came, as tmux would: a key bound with `-r` goes on doing so a while without the prefix,
+	 * typed within tmux's `repeat-time`; one bound to nothing does nothing.
 	 */
-	#toWindow(input: WindowInput, shown: Shown): void {
-		const { key } = input;
+	#toWindow(input: KeyInput | PasteInput, shown: Shown): void {
+		const key = input.kind === "key" ? input.key : undefined;
 		const { screen } = shown;
 		if (key?.id === BACK_KEY) {
 			this.#typedAt = -Infinity;
 			return this.#toSidebar();
 		}
 		this.#typedAt = performance.now();
-		const facts = screen.window.keys();
-		if (this.#waiting.length > 0 || this.#table || !facts || !screen.hasPicture()) {
-			this.#waiting.push({ input, into: this.#reserve(shown) });
-			return;
-		}
+		// Its turn came as the frame showed it: there is an active pane the user saw.
+		const pane = screen.activeSeen()!;
 		// All of the keys go with the next key, which does what it does; Escape and q only put them away.
 		if (this.prefixPanel.peek() === "all" && !this.#prefixed) {
 			this.#hidePrefixPanel();
@@ -1384,34 +1259,45 @@ export class HomeModel {
 		}
 		const name = key && tmuxKeyName(key);
 		const repeats =
-			performance.now() < this.#repeatUntil &&
-			name !== undefined &&
-			this.keyTable.peek()?.get(name)?.repeat === true;
+			input.at < this.#repeatUntil && name !== undefined && this.keyTable.peek()?.get(name)?.repeat === true;
 		this.#repeatUntil = 0;
 		if (this.#prefixed || repeats) {
 			this.#prefixed = false;
 			this.#hidePrefixPanel();
 			// What a paste brings is the user's: it goes on, the prefix does not.
-			if (input.paste !== undefined) return screen.paste(input.paste, this.#take(shown));
-			return this.#afterPrefix(name, shown, false);
+			if (input.kind === "paste") return screen.paste(input.text, pane);
+			return this.#afterPrefix(input, shown, false);
 		}
-		if (input.paste !== undefined) screen.paste(input.paste, this.#take(shown));
-		else if (name !== undefined && (name === facts.prefix || name === facts.prefix2))
-			this.#prefix(shown, facts.missing);
-		else if (key) screen.key(key, this.#take(shown));
+		if (input.kind === "paste") screen.paste(input.text, pane);
+		else if (this.#isPrefix(input.key, shown)) this.#prefix(shown);
+		else screen.key(input.key, pane);
 	}
 
-	/** A press of the mouse in the window, as Home takes it; a prefix before it, typed or waiting, is let go of. */
+	/** A mouse event in the window, as Home takes it now; a press lets go of a prefix before it. */
 	#mouseInWindow(event: MouseEvent, row: number, col: number, shown: Shown): void {
-		if (event.action === "press") {
-			if (this.#waiting.length > 0) this.#waiting.push({ press: true });
-			else if (this.#prefixed) {
-				this.#prefixed = false;
-				this.#hidePrefixPanel();
-			}
+		if (event.action === "press" && this.#prefixed) {
+			this.#prefixed = false;
+			this.#hidePrefixPanel();
 		}
-		const selected = shown.screen.mouse(event, row, col, this.#lastCommand !== undefined);
-		if (selected) this.#track(selected, shown);
+		const selected = shown.screen.mouse(event, row, col);
+		if (selected) this.#awaitCommand(selected, shown);
+	}
+
+	/**
+	 * A press that waited, on the pane the user saw, with what followed of it: as a press there does now, while the
+	 * frame shown now shows that pane; else it goes nowhere.
+	 */
+	#clickNow(input: ClickInput): void {
+		const shown = this.#shown.peek();
+		if (!shown || this.focus.peek() !== "window" || !shown.screen.shows(input.pane)) return;
+		// What follows of it from now on goes on as it comes.
+		if (this.#pressWaits?.events === input.events) this.#pressWaits = undefined;
+		if (this.#prefixed) {
+			this.#prefixed = false;
+			this.#hidePrefixPanel();
+		}
+		const selected = shown.screen.press(input.pane, input.events);
+		if (selected) this.#awaitCommand(selected, shown);
 	}
 
 	#hidePrefixPanel(): void {
@@ -1420,95 +1306,37 @@ export class HomeModel {
 	}
 
 	/**
-	 * What waited for Home to know the prefix, see the active pane and read the keys, now that it does: each in the
-	 * place it took. Once Home's focus left the window, as for a question, what is left goes where the user's keys go
-	 * now, its places given up.
-	 */
-	#typeWaiting(shown: Shown): void {
-		const waiting = this.#waiting;
-		this.#waiting = [];
-		for (const [at, entry] of waiting.entries()) {
-			// The table is read again for a prefix among them: the rest waits for it.
-			if (this.#table) {
-				this.#waiting.push(...waiting.slice(at));
-				return;
-			}
-			// Held behind a key among them: the rest, as typed, its places given up.
-			if (this.#held) {
-				if (!("into" in entry)) continue;
-				entry.into.slot?.skip();
-				const { key, paste } = entry.input;
-				if (key) this.#held.push({ kind: "key", key });
-				else if (paste !== undefined) this.#held.push({ kind: "paste", text: paste });
-				continue;
-			}
-			if (!("into" in entry)) {
-				this.#prefixed = false;
-				this.#hidePrefixPanel();
-				continue;
-			}
-			const { input, into } = entry;
-			const isInside = this.#shown.peek() === shown && this.focus.peek() === "window";
-			if (!input.isSidebar && !isInside) {
-				into.slot?.skip();
-				if (input.key) this.key(input.key);
-				else if (input.paste !== undefined) this.paste(input.paste);
-				continue;
-			}
-			this.#slotNow = into;
-			if (input.isSidebar && input.key) this.key(input.key);
-			else this.#toWindow(input, shown);
-			// Nothing went into its place: what stands behind it goes where it would have gone.
-			if (this.#slotNow === into) into.slot?.skip();
-			this.#slotNow = undefined;
-		}
-	}
-
-	/**
-	 * Does what a key of the user's tmux table is bound to, in the shown window; from the sidebar, the focus stays
-	 * there.
+	 * Does what a key of the user's tmux table is bound to, in the shown window, to the pane the user sees typing go to;
+	 * from the sidebar, the focus stays there.
 	 */
 	#act(action: KeyAction, shown: Shown, isSidebar: boolean): void {
 		const { screen } = shown;
-		// A command of the user's is pending: the key waits for its outcome,
-		// and all after it (CONTRACT 3b). So no command runs in a window it was not typed in.
-		if (this.#lastCommand && !SAYS.has(action.kind)) return this.#hold({ kind: "action", action, isSidebar });
+		// Its turn came as the frame showed it: there is an active pane the user saw.
+		const pane = screen.activeSeen()!;
 		switch (action.kind) {
-			case "run": {
-				const ticket = this.#userCommand(shown, into => screen.run(action.written, into));
-				return this.#follow(ticket, shown, !isSidebar);
-			}
-			case "zoom": {
+			case "run":
+				return this.#awaitCommand(screen.run(action.written, pane), shown);
+			case "zoom":
 				// The pane alone: tmux's zoom among the panes, and Home's of the window, as tmux has it after.
 				if (screen.window.layout().panes.length < 2) return this.zoomed.set(!this.zoomed.peek());
-				this.#userCommand(shown, into => screen.zoom(into)).ran.then(
-					answer => {
-						if (this.#shown.peek() === shown && !isSidebar) this.zoomed.set(answer.zoomed);
-					},
-					(error: unknown) => this.#told(error),
-				);
-				return;
-			}
+				return this.#awaitCommand(screen.zoom(pane), shown, answer => {
+					if (!isSidebar) this.zoomed.set(answer.zoomed);
+				});
 			case "sidebar":
 				this.#typedAt = -Infinity;
 				return this.#toSidebar();
 			case "rename":
 				return this.#askFromWindow(shown, isSidebar, () => this.enter("rename"));
 			case "kill": {
-				// The pane the user sees typing goes to; none while a command's outcome is not on the screen yet.
-				const to = this.#slotNow?.to ?? (this.#behind ? undefined : this.#into(shown).to);
-				const pane = to && "pane" in to ? to.pane : undefined;
-				if (action.what === "pane" && !pane) return;
 				const { panes } = screen.window.layout();
 				return this.#askFromWindow(shown, isSidebar, () => {
 					this.enter("end");
 					if (this.mode.peek() !== "end" || this.#subject?.key !== shown.row.key) return this.cancel();
-					this.#ending =
-						pane && action.what === "pane" ? { kind: "pane", shown, pane } : { kind: "window", shown, panes };
+					this.#ending = action.what === "pane" ? { kind: "pane", shown, pane } : { kind: "window", shown, panes };
 				});
 			}
 			case "window":
-				return this.#navigate(action.which, shown, isSidebar);
+				return this.#navigate(action.which, shown);
 			case "keys":
 				return this.prefixPanel.set("all");
 			case "copy":
@@ -1529,67 +1357,72 @@ export class HomeModel {
 		if (!isSidebar && this.#isConfirming()) this.#askedFrom = { shown, zoomed };
 	}
 
-	/** What tmux said against a command, or that it went nowhere; a pane that changed says nothing more. */
-	#told(error: unknown): void {
-		if (error instanceof ChangedError || error instanceof EndedError || error instanceof NoCommandError) return;
-		this.say(error instanceof LostError || error instanceof LeftError ? error.message : toError(error).message, true);
-	}
-
 	/**
-	 * After a command of the user's: where tmux has the keys is where Home is, another window too, as tmux's client
-	 * would follow it; in it when the user was `inside`, else beside the sidebar.
+	 * `ticket`, the user's command typed in `from`: what they do next waits until a frame showed where tmux has the
+	 * keys after it, another window too, which Home follows as tmux's client would; in it when the user was in the
+	 * window, else beside the sidebar. `then` hears how it ran. One that failed lets go of what waits.
 	 */
-	#follow(ticket: Ticket, shown: Shown, inside: boolean): void {
+	#awaitCommand(ticket: Ticket, from: Shown, then?: (answer: Answer) => void): void {
+		const busy: Busy = { kind: "command", from };
+		this.#busy = busy;
 		ticket.ran.then(
-			answer => void this.#followTo(answer, ticket, shown, inside),
-			(error: unknown) => this.#told(error),
-		);
-	}
-
-	async #followTo(answer: Answer, ticket: Ticket, shown: Shown, inside: boolean): Promise<void> {
-		if (answer.terminal === shown.key || this.#shown.peek() !== shown) return;
-		let row = this.#all().find(each => each.window?.id === answer.terminal);
-		if (!row) {
-			await this.#readWindows();
-			row = this.#all().find(each => each.window?.id === answer.terminal);
-		}
-		if (row && this.#shown.peek() === shown) return this.#goTo(row, inside && this.focus.peek() === "window");
-		// No frame of that window will come: what the user does next is for what they see.
-		const behind = this.#behind;
-		if (behind?.ticket === ticket) {
-			behind.shows = null;
-			this.#shown.peek()?.screen.redraw();
-		}
-	}
-
-	/**
-	 * Another window, by Home's own looking, which changes nothing in tmux: from `shown`, the window on the screen, at
-	 * once; what the user does meanwhile waits for it to show, and goes on there. As tmux's keys go, the next or previous
-	 * of its session, round; the last one the user went into in the session; or the one of a number there. A session of
-	 * one window goes on through the sidebar. The windows as tmux has them now, read anew: a read that fails, or a window
-	 * there is none of, is a navigation that fails, which Home says.
-	 */
-	#navigate(which: "next" | "previous" | "last" | number, shown: Shown, isSidebar: boolean): void {
-		const arriving: { key?: string } = {};
-		this.#arriving = arriving;
-		this.#held ??= [];
-		this.#lookFor(which, shown).then(
-			row => {
-				if (this.#arriving !== arriving) return;
-				arriving.key = windowKey(row);
-				this.#goTo(row, !isSidebar && this.focus.peek() === "window");
-				this.#advanceHeld();
+			answer => {
+				if (this.#busy !== busy) return;
+				busy.to = answer.terminal;
+				then?.(answer);
+				if (answer.terminal !== from.key) return void this.#followTo(answer.terminal, busy);
+				this.#shownOutcome();
+				this.#pump();
 			},
 			(error: unknown) => {
-				if (this.#arriving !== arriving) return;
-				this.say(toError(error).message, true);
-				this.#release();
+				// tmux's words, but for a pane that changed or ended, which shows.
+				const why =
+					error instanceof ChangedError || error instanceof EndedError ? undefined : toError(error).message;
+				if (this.#busy === busy) this.#fail(why);
 			},
 		);
 	}
 
-	/** The row of the window `which` names from the window of `shown`, as tmux has them now. */
-	async #lookFor(which: "next" | "previous" | "last" | number, shown: Shown): Promise<HomeRow> {
+	/** To the window `terminal` a command led to; one Home cannot find shows nothing, which fails it. */
+	async #followTo(terminal: string, busy: Busy): Promise<void> {
+		const rowOf = () => this.#all().find(each => each.window?.id === terminal);
+		if (!rowOf()) await this.#readWindows();
+		const row = rowOf();
+		if (this.#busy !== busy) return;
+		if (!row) return this.#fail();
+		this.#goTo(row, this.focus.peek() === "window");
+	}
+
+	/**
+	 * Another window, by Home's own looking, which changes nothing in tmux: from `shown`, the window on the screen. What
+	 * the user does meanwhile waits for it to show, and goes on there. As tmux's keys go, the next or previous of its
+	 * session, round; the last one the user went into in the session; or the one of a number there. A session of one
+	 * window goes on through the sidebar. The windows as tmux has them now, read anew: a read that fails, or a window
+	 * there is none of, is a navigation that fails, which Home says, and what waits goes nowhere.
+	 */
+	#navigate(which: "next" | "previous" | "last" | number, shown: Shown): void {
+		const busy: Busy = { kind: "navigation", from: shown };
+		this.#busy = busy;
+		this.#lookFor(which, shown).then(
+			({ row, key }) => {
+				if (this.#busy !== busy) return;
+				busy.to = key;
+				this.#goTo(row, this.focus.peek() === "window");
+				// One that goes to the window shown is there at once.
+				this.#shownOutcome();
+				this.#pump();
+			},
+			(error: unknown) => {
+				if (this.#busy === busy) this.#fail(toError(error).message);
+			},
+		);
+	}
+
+	/** The row of the window `which` names from the window of `shown`, as tmux has them now, and that window's key. */
+	async #lookFor(
+		which: "next" | "previous" | "last" | number,
+		shown: Shown,
+	): Promise<{ readonly row: HomeRow; readonly key: string }> {
 		const windows = await this.#options.workspace.windows({ fresh: true });
 		this.#windows.set(windows);
 		const of = windows.find(window => window.id === shown.key);
@@ -1597,113 +1430,143 @@ export class HomeModel {
 		const session = windows
 			.filter(window => sessionKeyOf(window) === sessionKeyOf(of))
 			.sort((a, b) => a.index - b.index);
-		const rowOf = (window: TerminalWindow | undefined) =>
-			window && this.#all().find(row => row.window?.id === window.id);
-		let row: HomeRow | undefined;
+		const found = (window: TerminalWindow | undefined) => {
+			const row = window && this.#all().find(each => each.window?.id === window.id);
+			return row && { row, key: window.id };
+		};
+		let to: { readonly row: HomeRow; readonly key: string } | undefined;
 		if (which === "last") {
 			const last = (this.#wentInto.get(sessionKeyOf(of)) ?? []).filter(id => id !== of.id).at(-1);
-			row = rowOf(session.find(window => window.id === last));
-			if (!row) throw new Error("This tmux session has no last window.");
+			to = found(session.find(window => window.id === last));
+			if (!to) throw new Error("This tmux session has no last window.");
 		} else if (typeof which === "number") {
-			row = rowOf(session.find(window => window.index === which));
-			if (!row) throw new Error(`This tmux session has no window ${which}.`);
+			to = found(session.find(window => window.index === which));
+			if (!to) throw new Error(`This tmux session has no window ${which}.`);
 		} else if (session.length > 1) {
 			const at = session.indexOf(of);
 			const step = which === "next" ? 1 : -1;
-			row = rowOf(session[(at + step + session.length) % session.length]);
+			to = found(session[(at + step + session.length) % session.length]);
 		} else {
 			const step = which === "next" ? 1 : -1;
 			const rows = this.rows();
 			const at = rows.findIndex(each => each.window?.id === of.id);
-			for (let next = at + step; at >= 0 && !row && next >= 0 && next < rows.length; next += step)
-				if (rows[next]!.window && rows[next]!.window!.id !== of.id) row = rows[next];
+			for (let next = at + step; at >= 0 && !to && next >= 0 && next < rows.length; next += step) {
+				const { window } = rows[next]!;
+				if (window && window.id !== of.id) to = { row: rows[next]!, key: window.id };
+			}
 		}
-		if (!row) throw new Error(`There is no ${which} window.`);
-		return row;
+		if (!to) throw new Error(`There is no ${which} window.`);
+		return to;
+	}
+
+	/** Whether something waits, or is waited for: what the user does now goes behind it. */
+	#isHeld(): boolean {
+		return this.#busy !== undefined || this.#queue.length > 0;
 	}
 
 	/**
-	 * `input` waits, with all after it, behind the user's command that is pending, or for a navigation to show its
-	 * window. A navigation next in line waits {@link NAVIGATION_WAITS_MS} at most.
+	 * Whether `input` can go now. What goes to the window beside the sidebar, or to its tmux after the prefix typed in
+	 * the sidebar, waits until Home knows the prefix there, a frame of the window showed its active pane, and no other
+	 * window is on its way to take its place.
 	 */
-	#hold(input: Held): void {
-		if (this.#held) {
-			this.#held.push(input);
+	#canHandle(input: Input): boolean {
+		const shown = this.#shown.peek();
+		if (!shown) return true;
+		const { screen } = shown;
+		const isReady =
+			!this.#pending.peek() &&
+			screen.window.keys() !== undefined &&
+			screen.hasPicture() &&
+			screen.activeSeen() !== undefined;
+		const isWindows =
+			input.kind === "click" ||
+			this.focus.peek() === "window" ||
+			this.#prefixed ||
+			(input.kind === "key" && this.#isPrefix(input.key, shown));
+		return isReady || !isWindows;
+	}
+
+	/** `input` waits its turn. */
+	#enqueue(input: Input): true {
+		this.#queue.push(input);
+		this.#limitWait();
+		return true;
+	}
+
+	/** What waits goes on in turn, as if the user did it now, while Home waits for nothing and the next one can go. */
+	#pump(): void {
+		if (this.#pumping) return;
+		this.#pumping = true;
+		try {
+			for (let next = this.#queue[0]; next && !this.#busy && this.#canHandle(next); next = this.#queue[0]) {
+				this.#queue.shift();
+				if (next.kind === "key") this.#keyNow(next);
+				else if (next.kind === "paste") this.#pasteNow(next);
+				else this.#clickNow(next);
+			}
+		} finally {
+			this.#pumping = false;
+		}
+		this.#limitWait();
+	}
+
+	/**
+	 * A navigation next in line behind the user's pending command, the prefix and a key their keys as read last bind to
+	 * one, waits {@link NAVIGATION_WAITS_MS} at most from when it was typed: then the command is given up, as when its
+	 * window is left, and the navigation goes on from the window on the screen. A split behind a long script waits, as
+	 * tmux makes it.
+	 */
+	#limitWait(): void {
+		const busy = this.#busy;
+		const [prefix, next] = this.#queue;
+		if (busy?.kind !== "command" || this.#deadline !== undefined || prefix?.kind !== "key" || next?.kind !== "key")
 			return;
-		}
-		this.#held = [input];
-		if (input.kind === "action" && input.action.kind === "window")
-			this.#heldTimer = setTimeout(() => this.#giveUpPending(), NAVIGATION_WAITS_MS);
+		const name = tmuxKeyName(next.key);
+		const binding = name === undefined ? undefined : this.keyTable.peek()?.get(name);
+		if (!binding || actionOf(binding.command).kind !== "window" || !this.#isPrefix(prefix.key, busy.from)) return;
+		this.#deadline = setTimeout(
+			() => {
+				this.#stream.leave(busy.from.screen);
+				this.#free();
+				this.#pump();
+			},
+			next.at + NAVIGATION_WAITS_MS - performance.now(),
+		);
+	}
+
+	/** What Home waited for is over: the queue goes on, as the caller lets it. */
+	#free(): void {
+		this.#busy = undefined;
+		clearTimeout(this.#deadline);
+		this.#deadline = undefined;
 	}
 
 	/**
-	 * What is held goes on once what it waits for is there: the window a navigation went to, shown; or the outcome of the
-	 * command before it, shown where it led.
+	 * Nothing waits any more: what the user did for the window goes nowhere, and a prefix they typed; a command of theirs
+	 * Home waits for is given up. Whether anything they did went so.
 	 */
-	#advanceHeld(): void {
-		if (!this.#held) return;
-		const arriving = this.#arriving;
-		if (arriving) {
-			const painted = this.#paintedPane();
-			if (!arriving.key || painted?.key !== arriving.key || !painted.screen.isSeen) return;
-		} else if (this.#lastCommand) return;
-		this.#release();
+	#letGo(): boolean {
+		const busy = this.#busy;
+		if (busy?.kind === "command") this.#stream.leave(busy.from.screen);
+		this.#free();
+		const isDropped = this.#queue.length > 0;
+		this.#queue = [];
+		this.#prefixed = false;
+		this.#repeatUntil = 0;
+		this.#hidePrefixPanel();
+		return isDropped;
 	}
 
-	/**
-	 * The command a navigation next in line waited for too long: it is given up, and what was typed behind it goes
-	 * nowhere, as when a view closes. The navigation goes on from the window on the screen.
-	 */
-	#giveUpPending(): void {
-		const shown = this.#shown.peek();
-		if (!this.#held || this.#arriving || !shown) return;
-		this.#stream.leave(shown.screen);
-		this.#stream.withdraw(shown.screen);
-		this.#behind = undefined;
-		this.#lastCommand = undefined;
-		this.#advanceHeld();
+	/** Home's own way out of the window, or into it, which never waits: what waited goes nowhere, and Home says so. */
+	#wayOut(): void {
+		if (this.#letGo()) this.say(LOST, true);
 	}
 
-	/** What was held, which is held no more: nothing waits for anything. */
-	#letGo(): Held[] {
-		const held = this.#held ?? [];
-		this.#held = undefined;
-		this.#arriving = undefined;
-		clearTimeout(this.#heldTimer);
-		return held;
-	}
-
-	/** What was held is read again, in order, as if the user did it now. */
-	#release(): void {
-		const held = this.#letGo();
-		for (const [at, input] of held.entries()) {
-			// One of them holds what comes after it again.
-			if (this.#held) {
-				this.#held.push(...held.slice(at));
-				return;
-			}
-			if (input.kind === "key") this.key(input.key);
-			else if (input.kind === "paste") this.paste(input.text);
-			else if (input.kind === "click") this.#clickPane(input.pane);
-			else {
-				const shown = this.#shown.peek();
-				if (shown) this.#act(input.action, shown, input.isSidebar);
-			}
-		}
-	}
-
-	/** What was held goes nowhere, as the user left the window, or it ended; Home says so. */
-	#dropHeld(): void {
-		if (this.#letGo().length > 0) this.say(LOST, true);
-	}
-
-	/** A click that waited, for the pane the user saw: there if the window on the screen shows it still, else nowhere. */
-	#clickPane(pane: PaneRef): void {
-		const shown = this.#shown.peek();
-		if (!shown || this.focus.peek() !== "window") return;
-		if (!shown.screen.window.layout().panes.some(each => isSamePane(each, pane))) return;
-		const selected = shown.screen.select(pane, this.#lastCommand !== undefined);
-		if (selected) this.#track(selected, shown);
+	/** What Home waited for failed, or cannot be: what waits goes nowhere, never to the window before; Home says why. */
+	#fail(why?: string): void {
+		const isDropped = this.#letGo();
+		if (why) this.say(isDropped ? `${why} ${LOST}` : why, true);
+		else if (isDropped) this.say(LOST, true);
 	}
 
 	#edit(id: string, text: string | undefined): boolean {
@@ -1745,17 +1608,33 @@ export class HomeModel {
 		// As the frame the user sees drew it: not what is selected since, nor what stands over what.
 		const { pane, layout, covers, acts } = this.#onScreen;
 		const { side, window } = layout;
-		if (this.#held && event.action === "press") {
-			// A click in the window waits for its turn, as the pane under it; one elsewhere leaves what is held behind.
-			const inWindow = pane && event.col >= side && !covers.some(rect => isInside(rect, event));
-			const under = inWindow && event.button === "left" && pane.screen.paneAt(event.row, event.col - window.left);
-			if (under) {
-				this.#held.push({ kind: "click", pane: under });
+		// A press on the empty column beside the window counts as one on its first.
+		const col = event.col >= side ? Math.max(0, event.col - window.left) : event.col - window.left;
+		// What follows of a press that waits its turn goes with it.
+		const waits = this.#pressWaits;
+		if (waits) {
+			waits.events.push({ event, row: event.row - waits.top, col: col - waits.left });
+			if (event.action === "release") this.#pressWaits = undefined;
+			return true;
+		}
+		const inPane = event.col >= side && !covers.some(rect => isInside(rect, event));
+		const isWheel = event.button.startsWith("wheel");
+		if (event.action === "press" && pane && inPane && !isWheel && this.focus.peek() === "window") {
+			// A press in the window takes its turn behind what waits, on the pane under it.
+			const place = pane.screen.placeAt(event.row, col);
+			const click: ClickInput | undefined = place && {
+				kind: "click",
+				pane: place.ref,
+				events: [{ event, row: event.row - place.top, col: col - place.left }],
+				at: performance.now(),
+			};
+			if (this.#isHeld() || (click && !this.#canHandle(click))) {
+				if (click) this.#enqueue(click);
+				// What follows of it goes with it; of one between panes, nowhere.
+				this.#pressWaits = { events: click?.events ?? [], top: place?.top ?? 0, left: place?.left ?? 0 };
 				return true;
 			}
-			if (inWindow) return true;
-			this.#dropHeld();
-		} else if (this.#held) return true;
+		} else if (event.action === "press" && !(pane && inPane && isWheel)) this.#wayOut();
 		const isHolding = pane?.screen.isHolding === true;
 		if (!isHolding && event.action === "press" && event.button === "left") {
 			const act = acts.find(
@@ -1766,7 +1645,6 @@ export class HomeModel {
 				return true;
 			}
 		}
-		const inPane = event.col >= side && !covers.some(rect => isInside(rect, event));
 		if (pane && (inPane || isHolding)) {
 			const held = this.#paintedPane();
 			if (event.action === "press" && event.button === "left" && this.focus.peek() === "sidebar") {
@@ -1777,14 +1655,12 @@ export class HomeModel {
 				const row = held && painted ? this.rows().find(each => isSame(each, painted)) : undefined;
 				if (held && row) {
 					this.open(row);
-					const pane = held.screen.paneAt(event.row, event.col - window.left);
-					const selected = pane && held.screen.select(pane, this.#lastCommand !== undefined);
-					if (selected) this.#track(selected, held);
+					const pane = held.screen.placeAt(event.row, event.col - window.left)?.ref;
+					const selected = pane && held.screen.select(pane);
+					if (selected) this.#awaitCommand(selected, held);
 				} else this.#typedAt = performance.now();
 				return true;
 			}
-			// A press on the empty column beside the window counts as one on its first.
-			const col = event.col >= side ? Math.max(0, event.col - window.left) : event.col - window.left;
 			if (held) this.#mouseInWindow(event, event.row, col, held);
 			return true;
 		}
@@ -1800,7 +1676,8 @@ export class HomeModel {
 	 */
 	click(act: string): void {
 		// A click in the sidebar is the sidebar's, as the back key is: what is typed next is for it, and the user stays
-		// there after a question it answers.
+		// there after a question it answers. It never waits: what waits goes nowhere.
+		this.#wayOut();
 		this.#askedFrom = undefined;
 		if (this.focus.peek() === "window") {
 			this.#typedAt = -Infinity;

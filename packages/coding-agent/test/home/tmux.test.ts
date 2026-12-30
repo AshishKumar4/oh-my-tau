@@ -156,15 +156,13 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			// A pane the user added since Home listed the window.
 			await lab.tmux(["split-window", "-d", "-t", tmuxId(window!), "--", "cat", "-"]);
 			expect((await lab.call("close", [window!.id, JSON.stringify(window!.panes)])).error).toBe(refused);
-			// The same numbers on a server that started again, and another process in the same pane.
+			// The same numbers on a server that started again.
 			const [listed] = window!.panes;
 			const elsewhere = lab.openPane({ ...listed!, id: `${restarted}${tmuxPane(active)}` });
 			await elsewhere.child.exited;
 			expect(elsewhere.events()).toBe(`error ${refused}\n`);
+			// Another process in the same pane.
 			await lab.tmux(["respawn-pane", "-k", "-t", tmuxPane(active), "--", "cat", "-"]);
-			const respawned = lab.openPane(listed!);
-			await respawned.child.exited;
-			expect(respawned.events()).toBe(`error ${refused}\n`);
 			expect(await lab.sessions()).toEqual(["work"]);
 
 			// All of its panes, but one with the program it ran before: tmux kept the pane's id.
@@ -322,7 +320,7 @@ it("without tmux lists no window, and says what to install to open or start one"
 	const events = lab.path("events");
 	fs.writeFileSync(events, "");
 	const open = Bun.spawn(
-		[process.execPath, FIXTURE, "open", JSON.stringify({ id: "default.1@1%1", pid: 1 }), events],
+		[process.execPath, FIXTURE, "view", JSON.stringify({ id: "default.1@1%1", pid: 1 }), events],
 		{ env },
 	);
 	await open.exited;

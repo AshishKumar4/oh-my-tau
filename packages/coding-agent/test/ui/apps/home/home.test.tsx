@@ -86,6 +86,9 @@ const BINDINGS: ReadonlyMap<string, Binding> = new Map([
 	["?", { command: "list-keys -N", repeat: false }],
 	["[", { command: "copy-mode", repeat: false }],
 	["Up", { command: "select-pane -U", repeat: true }],
+	["0", { command: "select-window -t :=0", repeat: false }],
+	["9", { command: "select-window -t :=9", repeat: false }],
+	["S", { command: "run-shell 'sleep 1'", repeat: false }],
 ]);
 
 /** A pane of a fake window: it shows `on <its id>`, and the test tells it what tmux would do with it. */
@@ -124,6 +127,7 @@ function fakeWindow(
 	const panes = signal<ReadonlyMap<string, ShownPane>>(new Map());
 	const keys = signal<KeyFacts | undefined>(noted.late ? undefined : { prefix: "C-b", repeatTime: 500 });
 	const ended = Promise.withResolvers<void>();
+	if (noted.refuses === window.id) ended.reject(new Error("This window sends what is typed to all its panes"));
 	const live = new Map<string, FakePane>();
 	const show = (pane: FakePane) => {
 		if (!panes.peek().has(pane.ref.id)) panes.set(new Map([...panes.peek(), [pane.ref.id, pane]]));
@@ -198,10 +202,17 @@ function fakeWindow(
 			}
 			return true;
 		},
-		async run(written, pane) {
+		async run(written, pane, signal) {
 			noted.ran.push(`${pane.id} ${written}`);
 			const failure = noted.fails?.(written);
 			if (failure) throw failure;
+			// A command that runs a while runs until the test lets it end, or Home gives it up.
+			const gate = noted.gate?.(written);
+			if (gate)
+				await Promise.race([
+					gate,
+					new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason))),
+				]);
 			// tmux has the keys where it answers they are.
 			const answered = answer(pane);
 			if (answered.terminal === window.id) layout.set({ ...layout.peek(), active: answered.pane });
@@ -262,6 +273,10 @@ interface Noted {
 	answer?: (pane: PaneRef) => Answer | undefined;
 	/** What tmux says against a command, if it refuses it. */
 	fails?: (written: string) => Error | undefined;
+	/** Until when a command runs, if it runs a while. */
+	gate?: (written: string) => Promise<void> | undefined;
+	/** The window that cannot open, as one that sends what is typed to all its panes. */
+	refuses?: string;
 	/** Each window closed, with the panes it was to have then, as `<id> <pane>=<pid>,…`. */
 	closedWith: string[];
 	panes: Map<string, FakePane>;
@@ -364,6 +379,11 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 				this.pressUnseen(id);
 				await Bun.sleep(5);
 			}
+		},
+		/** A frame goes out, as the terminal's would after a change, and what waited for it goes on. */
+		async frame() {
+			this.screen();
+			await Bun.sleep(5);
 		},
 		/** Painted at a size, then a key. */
 		async pressAt(columns: number, rows: number, id: string) {
@@ -744,13 +764,17 @@ test("a window shows all its panes, and a click goes into the pane it is on, wha
 	// Beside the sidebar and its empty column: the second pane from column 37 + 61.
 	home.model.mouse(press(37 + 61 + 5, 3));
 	home.model.mouse(release(37 + 61 + 5, 3));
+	// What is typed after it waits until a frame shows where it went.
 	await home.press("x");
+	expect(home.typed).toEqual([]);
+	await home.frame();
 	expect(home.entered).toEqual(["%5"]);
 	expect(home.ran).toEqual(["%6 select-pane"]);
 	expect(home.typed).toEqual(["%6 x"]);
 	// The user's key for the next pane runs in tmux, which answers the first has the keys: what is typed goes there.
 	home.noted.answer = () => ({ terminal: "@5", pane: { id: "%5", pid: 5 }, zoomed: false });
 	await home.press("ctrl+b", "o", "y");
+	await home.frame();
 	expect(home.ran).toEqual(["%6 select-pane", "%6 select-pane -t :.+"]);
 	expect(home.typed).toEqual(["%6 x", "%5 y"]);
 });
@@ -1256,4 +1280,83 @@ test("the prefix and n go to the next window of the session, also from a window 
 	await home.press("x");
 	await Bun.sleep(20);
 	expect(home.typed).toEqual(["%3 x"]);
+});
+
+test("a navigation that fails lets go of what was typed after it, which never goes to the window it came from", async () => {
+	const home = await open([], [windowOf(1), windowOf(2)]);
+	await home.press("enter");
+	home.screen();
+	// The prefix and 9, for a window there is none of, and a paste at once.
+	home.pressUnseen("ctrl+b");
+	home.pressUnseen("9");
+	home.paste("echo hi\r");
+	await home.frame();
+	await home.frame();
+	expect(home.typed).toEqual([]);
+	expect(home.model.notice()?.text).toContain("This tmux session has no window 9.");
+	expect(home.model.notice()?.text).toContain("went nowhere");
+	// What is typed after that goes there as ever.
+	await home.press("a");
+	await home.frame();
+	expect(home.typed).toEqual(["%1 a"]);
+});
+
+test("the back key leaves a command that never ends, and gives it up with what waited behind it", async () => {
+	const home = await open([], [twoPanes(5, true)]);
+	await home.press("enter");
+	home.noted.gate = written => (written.startsWith("run-shell") ? new Promise(() => {}) : undefined);
+	await home.press("ctrl+b", "S", "ctrl+b", "%", "a");
+	await home.frame();
+	expect(home.ran).toEqual(["%5 run-shell 'sleep 1'"]);
+	expect(home.typed).toEqual([]);
+	await home.press("ctrl+\\");
+	expect(home.model.focus()).toBe("sidebar");
+	expect(home.model.notice()?.text).toContain("went nowhere");
+	// In again, typing goes to the pane at once; the split that waited never runs.
+	await home.press("enter", "b");
+	await home.frame();
+	expect(home.ran).toEqual(["%5 run-shell 'sleep 1'"]);
+	expect(home.typed).toEqual(["%5 b"]);
+});
+
+test("from a sidebar that covers all of the window, the prefix and n go to the next window, and again", async () => {
+	const home = await open([], [windowOf(1), windowOf(2), windowOf(3)], 36);
+	await home.frame();
+	expect(home.model.current()?.window?.id).toBe("@1");
+	await home.press("ctrl+b", "n", "ctrl+b", "n");
+	await home.frame();
+	await home.frame();
+	expect(home.model.current()?.window?.id).toBe("@3");
+});
+
+test("what waits for a window that cannot open goes nowhere, and Home goes on", async () => {
+	const home = await open([], [windowOf(1), windowOf(2), windowOf(3)]);
+	home.noted.refuses = "@2";
+	home.screen();
+	for (const id of ["ctrl+b", "n", "ctrl+b", "n"]) home.pressUnseen(id);
+	await home.frame();
+	await home.frame();
+	expect(home.model.current()?.window?.id).toBe("@2");
+	expect(home.model.notice()?.text).toContain("went nowhere");
+	await home.press("down");
+	expect(home.model.current()?.window?.id).toBe("@3");
+});
+
+test("a click that waited counts only on a pane the frame shows at its turn, not one a zoom hid meanwhile", async () => {
+	const home = await open([], [twoPanes(5, true)]);
+	await home.press("enter");
+	const script = Promise.withResolvers<void>();
+	home.noted.gate = written => (written.startsWith("run-shell") ? script.promise : undefined);
+	await home.press("ctrl+b", "S");
+	// Behind the script: a click on the right pane, and a key.
+	home.model.mouse(press(37 + 61 + 5, 3));
+	home.model.mouse(release(37 + 61 + 5, 3));
+	home.pressUnseen("t");
+	// tmux shows the left pane alone meanwhile.
+	home.panes.get("%5")!.lays("b25d,121x30,0,0,5");
+	script.resolve();
+	await home.frame();
+	await home.frame();
+	expect(home.ran).toEqual(["%5 run-shell 'sleep 1'"]);
+	expect(home.typed).toEqual(["%5 t"]);
 });

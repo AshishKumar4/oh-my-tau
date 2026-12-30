@@ -39,16 +39,17 @@ import {
 	isFrom,
 	versionOf,
 } from "./tmux-server";
-import type {
-	Answer,
-	KeyFacts,
-	OpenWindow,
-	PaneRef,
-	PassCopy,
-	ShownPane,
-	Typed,
-	WindowLayout,
-	WindowPort,
+import {
+	type Answer,
+	isSamePane,
+	type KeyFacts,
+	type OpenWindow,
+	type PaneRef,
+	type PassCopy,
+	type ShownPane,
+	type Typed,
+	type WindowLayout,
+	type WindowPort,
 } from "./workspace";
 
 /** At most how often Home draws a pane anew, as its renderer draws frames: what the pane writes faster comes together. */
@@ -198,19 +199,30 @@ export class TmuxWindows {
 	}
 }
 
+/** The same panes, where they stand and with their processes, and the same one active. */
+function isSameLayout(a: WindowLayout, b: WindowLayout): boolean {
+	const isSameActive = a.active === undefined ? b.active === undefined : isSamePane(a.active, b.active);
+	return (
+		a.layout === b.layout &&
+		a.visible === b.visible &&
+		a.zoomed === b.zoomed &&
+		isSameActive &&
+		a.panes.length === b.panes.length &&
+		a.panes.every((pane, at) => isSamePane(pane, b.panes[at]))
+	);
+}
+
 export class TmuxWindow {
 	readonly target: Target;
 	/** Settles once the window, its session or tmux ended, or its last view closed; rejects when it could not open. */
 	readonly closed: Promise<void>;
 	readonly #gone: () => void;
 	readonly #leave = settledOnce();
-	readonly #layout = signal<WindowLayout>({
-		layout: "",
-		visible: "",
-		zoomed: false,
-		panes: [],
-		active: undefined,
-	});
+	/** As tmux lists it: one listed again the same is no change, which a frame on the screen shows already. */
+	readonly #layout = signal<WindowLayout>(
+		{ layout: "", visible: "", zoomed: false, panes: [], active: undefined },
+		{ equals: isSameLayout },
+	);
 	readonly #shown = signal<ReadonlyMap<string, PaneState>>(new Map());
 	readonly #keys = signal<KeyFacts | undefined>(undefined);
 	readonly #viewers = new Set<Viewer>();

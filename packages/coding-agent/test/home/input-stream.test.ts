@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { InputStream, LostError } from "../../src/home/input-stream";
+import { InputStream, LeftError, LostError, type Recipient, type Ticket } from "../../src/home/input-stream";
 import { ChangedError } from "../../src/home/tmux-server";
 import type { Answer, PaneRef, Typed, WindowPort } from "../../src/home/workspace";
 
@@ -45,6 +45,17 @@ async function settled(stream: InputStream<string>): Promise<void> {
 	await stream.close();
 }
 
+/** `written`, commands of a key, in their place in the stream, as tmux runs them on the pane through `port`. */
+function command(
+	stream: InputStream<string>,
+	port: WindowPort,
+	written: string,
+	on: Recipient,
+	origin: string,
+): Ticket {
+	return stream.act((pane, signal) => port.run(written, pane, signal), on, origin);
+}
+
 describe("the stream of what one client does", () => {
 	it("goes in its order, one entry at a time, and what goes to the same pane in a row as one batch", async () => {
 		const { port, noted } = portOf();
@@ -67,7 +78,7 @@ describe("the stream of what one client does", () => {
 			() => {},
 		);
 		stream.input(text("before"), { pane: A }, "v");
-		const ticket = stream.command("new-window", { pane: A }, "v");
+		const ticket = command(stream, port, "new-window", { pane: A }, "v");
 		stream.input(text("after"), { behind: ticket }, "v");
 		await settled(stream);
 		expect(noted).toEqual(["%1 before", "%1 run new-window", "%3 after"]);
@@ -83,10 +94,10 @@ describe("the stream of what one client does", () => {
 			() => port,
 			origin => dropped.push(origin),
 		);
-		const failed = stream.command("bad", { pane: A }, "phone");
+		const failed = command(stream, port, "bad", { pane: A }, "phone");
 		stream.input(text("x"), { behind: failed }, "phone");
 		stream.input(text("y"), { behind: failed }, "laptop");
-		const behind = stream.command("split-window", { behind: failed }, "phone");
+		const behind = command(stream, port, "split-window", { behind: failed }, "phone");
 		stream.input(text("z"), { pane: B }, "phone");
 		await settled(stream);
 		await expect(failed.ran).rejects.toThrow("unknown command: bad");
@@ -117,7 +128,7 @@ describe("the stream of what one client does", () => {
 			() => port,
 			origin => dropped.push(origin),
 		);
-		const ticket = stream.command("split-window", { pane: A }, "v");
+		const ticket = command(stream, port, "split-window", { pane: A }, "v");
 		await settled(stream);
 		await expect(ticket.ran).rejects.toBeInstanceOf(ChangedError);
 		expect(dropped).toEqual([]);
@@ -125,14 +136,12 @@ describe("the stream of what one client does", () => {
 
 	it("drops what goes to a pane no port reaches, and runs no command there, telling each through its own way", async () => {
 		const dropped: string[] = [];
-		const stream = new InputStream<string>(
-			() => {
-				throw new Error("No window of that tmux server is open");
-			},
-			origin => dropped.push(origin),
-		);
+		const unreached = (): WindowPort => {
+			throw new Error("No window of that tmux server is open");
+		};
+		const stream = new InputStream<string>(unreached, origin => dropped.push(origin));
 		stream.input(text("typed"), { pane: A }, "first");
-		const ticket = stream.command("split-window", { pane: A }, "second");
+		const ticket = stream.act((pane, signal) => unreached().run("split-window", pane, signal), { pane: A }, "second");
 		await expect(ticket.ran).rejects.toThrow("No window of that tmux server is open");
 		await stream.idle();
 		expect(dropped).toEqual(["first"]);
@@ -149,10 +158,10 @@ describe("the stream of what one client does", () => {
 		stream.input(text("abc"), { pane: A }, "v");
 		stream.input({ kind: "key", name: "Enter" }, { pane: B }, "v");
 		stream.input(text("é漢"), { pane: B }, "v");
-		stream.command("next-layout", { pane: B }, "v");
+		command(stream, port, "next-layout", { pane: B }, "v");
 		// The first batch is on its way, held by the port; it waits until it went, as the rest does.
 		await Bun.sleep(1);
-		expect(stream.waiting).toBe("abc".length + "Enter".length + Buffer.byteLength("é漢") + "next-layout".length);
+		expect(stream.waiting).toBe("abc".length + "Enter".length + Buffer.byteLength("é漢"));
 		let closed = false;
 		const closing = stream.close().then(() => {
 			closed = true;
@@ -165,104 +174,41 @@ describe("the stream of what one client does", () => {
 		expect(stream.waiting).toBe(0);
 	});
 
-	it("goes on with what stands behind an entry of the batch it takes: a paste in a reserved place, Enter behind it", async () => {
-		const { port, noted } = portOf();
-		const stream = new InputStream<string>(
-			() => port,
-			() => {},
-		);
-		// As after the prefix while the keys are read: a place for what comes, filled once it is known.
-		const slot = stream.reserve({ pane: A }, "v");
-		stream.input(text("\r"), { behind: slot.ticket }, "v");
-		slot.input({ kind: "paste", text: "pasted" });
-		const closed = await Promise.race([settled(stream).then(() => true), Bun.sleep(1000).then(() => false)]);
-		expect(closed).toBe(true);
-		expect(noted).toEqual(["%1 paste", "%1 \r"]);
-	});
-
-	it("tells when nothing of one origin waits or is on its way, whatever another's command holds up", async () => {
-		const running = Promise.withResolvers<Answer>();
-		const delivered: string[] = [];
-		const port: WindowPort = {
-			async deliver(pane, typed) {
-				delivered.push(
-					`${pane.id.slice(-2)} ${typed.map(each => (each.kind === "text" ? each.text : "")).join("")}`,
-				);
-				return true;
-			},
-			run: () => running.promise,
-		};
-		const stream = new InputStream<string>(
-			() => port,
-			() => {},
-		);
-		const pending = (promise: Promise<void>) =>
-			Promise.race([promise.then(() => false), Bun.sleep(50).then(() => true)]);
-		expect(await pending(stream.idle("a"))).toBe(false);
-		stream.input(text("x"), { pane: A }, "a");
-		const idleA = stream.idle("a");
-		stream.command("run-shell 'sleep 30'", { pane: B }, "b");
-		expect(await pending(idleA)).toBe(false);
-		expect(delivered).toEqual(["%1 x"]);
-		// The other's command runs on: its origin, and the stream, are not idle.
-		expect(await pending(stream.idle("b"))).toBe(true);
-		expect(await pending(stream.idle())).toBe(true);
-		running.resolve({ terminal: "default.1@1", pane: B, zoomed: false });
-		await stream.idle("b");
-		await stream.idle();
-	});
-
-	it("holds an origin that left by nothing of its own that will not run, while another's command runs long", async () => {
-		const running = Promise.withResolvers<Answer>();
-		const port: WindowPort = { deliver: async () => true, run: () => running.promise };
-		const stream = new InputStream<string>(
-			() => port,
-			() => {},
-		);
-		const pending = (promise: Promise<void>) =>
-			Promise.race([promise.then(() => false), Bun.sleep(50).then(() => true)]);
-		stream.command("run-shell 'sleep 30'", { pane: B }, "b");
-		const left = stream.command("run-shell 'sleep 1'", { pane: A }, "a");
-		const place = stream.reserve({ pane: A }, "a");
-		const idleA = stream.idle("a");
-		expect(await pending(idleA)).toBe(true);
-		stream.leave("a");
-		expect(await pending(idleA)).toBe(false);
-		running.resolve({ terminal: "default.1@1", pane: B, zoomed: false });
-		await expect(left.ran).rejects.toThrow("Given up");
-		await expect(place.ticket.ran).rejects.toThrow("No command");
-		await stream.idle();
-	});
-
-	it("withdraws what of an origin still waits, typed too, each told, and goes on with what is on its way", async () => {
-		const running = Promise.withResolvers<Answer>();
+	it("gives up the commands of a client that left, the one that runs and those that wait, while what it typed goes", async () => {
+		const given: unknown[] = [];
 		const delivered: string[] = [];
 		const port: WindowPort = {
 			async deliver(_pane, typed) {
 				delivered.push(typed.map(each => (each.kind === "text" ? each.text : "")).join(""));
 				return true;
 			},
-			run: () => running.promise,
+			// Scripts run until they are given up; another command answers at once.
+			run: (written, pane, signal) =>
+				written.startsWith("run-shell")
+					? new Promise((_, reject) =>
+							signal?.addEventListener("abort", () => {
+								given.push(signal.reason);
+								reject(signal.reason);
+							}),
+						)
+					: Promise.resolve({ terminal: "default.1@1", pane, zoomed: false }),
 		};
-		const dropped: string[] = [];
 		const stream = new InputStream<string>(
 			() => port,
-			origin => dropped.push(origin),
+			() => {},
 		);
-		const ran = stream.command("run-shell 'sleep 30'", { pane: B }, "b");
+		const running = command(stream, port, "run-shell 'sleep 30'", { pane: A }, "a");
 		stream.input(text("x"), { pane: A }, "a");
-		const command = stream.command("send-keys y", { pane: A }, "a");
-		stream.input(text("z"), { pane: B }, "b");
+		const waiting = command(stream, port, "split-window", { pane: A }, "a");
+		const other = command(stream, port, "next-layout", { pane: B }, "b");
 		await Bun.sleep(1);
-		const waiting = stream.waiting;
-		stream.withdraw("a");
-		await stream.idle("a");
-		expect(dropped).toEqual(["a"]);
-		await expect(command.ran).rejects.toThrow("Given up");
-		expect(stream.waiting).toBe(waiting - "x".length - "send-keys y".length);
-		running.resolve({ terminal: "default.1@1", pane: B, zoomed: false });
-		await ran.ran;
+		stream.leave("a");
+		await expect(running.ran).rejects.toBeInstanceOf(LeftError);
+		await expect(waiting.ran).rejects.toBeInstanceOf(LeftError);
+		expect(given).toHaveLength(1);
+		expect(delivered).toEqual(["x"]);
+		// Another client's command waited for it, and runs.
+		await expect(other.ran).resolves.toMatchObject({ pane: B });
 		await stream.idle();
-		expect(delivered).toEqual(["z"]);
 	});
 });

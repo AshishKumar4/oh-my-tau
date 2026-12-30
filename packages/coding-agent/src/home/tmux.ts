@@ -14,7 +14,6 @@ import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { bufferOwner, inputFolder } from "./tmux-input";
-import { TmuxPane } from "./tmux-pane";
 import { SIZED_BY, SIZED_LAYOUT, SIZER, unlayout, unsizing } from "./tmux-size";
 import { type TmuxWindow, TmuxWindows, type WindowView } from "./tmux-window";
 import {
@@ -321,11 +320,6 @@ export class TmuxWorkspace implements Workspace {
 
 	openWindow(window: TerminalWindow, room: { columns: number; rows: number }, copy: PassCopy): OpenWindow {
 		return this.#windows.of(this.target(window.id), window.session).view(undefined, room, copy);
-	}
-
-	/** Opens `pane` alone, as a view of the phone shows it; it ends with its pane. */
-	open(pane: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy): TmuxPane {
-		return new TmuxPane(this.#windowOf(pane), pane, room, copy);
 	}
 
 	/** A view of `pane` alone, which goes on in its window: {@link WindowView.show} moves it to another pane of it. */

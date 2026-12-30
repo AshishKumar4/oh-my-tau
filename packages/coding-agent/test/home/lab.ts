@@ -87,13 +87,13 @@ export class Lab implements AsyncDisposable {
 	}
 
 	/**
-	 * The workspace opening the pane `listed` in a process of its own, which tells how it went in `events`; as the phone's
-	 * view of one pane does with `op` `view`.
+	 * The workspace opening the pane `listed` in a process of its own, as the phone's view of one pane does, which tells
+	 * how it went in `events`.
 	 */
-	openPane(listed: TerminalPane, size = { columns: 100, rows: 30 }, op: "open" | "view" = "open") {
+	openPane(listed: TerminalPane, size = { columns: 100, rows: 30 }) {
 		const file = this.path(`events-${this.#events++}`);
 		fs.writeFileSync(file, "");
-		const open = [op, JSON.stringify(listed), file, String(size.columns), String(size.rows)];
+		const open = ["view", JSON.stringify(listed), file, String(size.columns), String(size.rows)];
 		const child = Bun.spawn([process.execPath, FIXTURE, ...open], {
 			env: this.env,
 			stdout: "ignore",

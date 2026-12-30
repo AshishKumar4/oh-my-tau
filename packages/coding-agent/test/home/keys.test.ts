@@ -1051,4 +1051,191 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		},
 		TEST_MS,
 	);
+
+	it(
+		"goes on behind a key's script, run in a window of one pane a key of the prefix and n went to, once it ends",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), 'bind-key S run-shell "sleep 2"\n');
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"dev",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("DEV"),
+			]);
+			for (let at = 0; at < 2; at++)
+				await lab.tmux(["split-window", "-d", "-t", "=work:dev", "--", ...program("DEV")]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "logs", "--", ...program("LOGS")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.select("dev");
+			await home.open();
+			await until(() => pty.sees("DEV"), "the first window");
+			pty.type(`${PREFIX}n`);
+			await until(() => pty.sees("LOGS"), "Home in the window of one pane", 10_000);
+			await Bun.sleep(500);
+			const at = performance.now();
+			pty.type(`${PREFIX}S${PREFIX}0typed`);
+			await until(() => showing(lab, "=work:dev", "typed"), "the typing in the first window", 15_000);
+			// The script took 2 seconds: the next key went on as it ended, not as the 5 seconds a navigation waits ran out.
+			expect(performance.now() - at).toBeLessThan(4_000);
+			expect(await showing(lab, "=work:logs", "typed")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"clicks in its turn behind the prefix and o twice, held by a script: what is typed after it goes to the pane clicked",
+		async () => {
+			await using lab = new Lab();
+			const started = lab.path("started");
+			fs.writeFileSync(lab.path("tmux.conf"), `bind-key R run-shell "touch ${started}; sleep 1"\n`);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"two",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("LEFT"),
+			]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:two", "--", ...program("RIGHT")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("two");
+			await home.open();
+			await until(() => pty.sees("RIGHT"), "both panes");
+			await until(async () => (await windowState(lab, "=work:two")) === "123x40 marked manual", "Home's size");
+			await Bun.sleep(500);
+			const row = pty.rows().findIndex(line => line.indexOf("RIGHT", 37) >= 0);
+			const col = pty.rows()[row]!.indexOf("RIGHT", 37) + 1;
+			pty.type(`${PREFIX}R`);
+			await until(() => fs.existsSync(started), "the script running");
+			// To the right pane and back, then a click on the right one and typing, all while the script runs.
+			pty.type(`${PREFIX}o${PREFIX}o${press(col, row + 1)}${release(col, row + 1)}typed`);
+			await until(() => showing(lab, "=work:two.1", "typed"), "the typing in the pane clicked", 10_000);
+			expect(await showing(lab, "=work:two.0", "typed")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it("ends a long mix of keys, windows, splits, clicks and a script, typed at once, as it ends typed slowly", async () => {
+		const mix = mixOf(514, 30);
+		const slowly = await afterMix(mix, true);
+		const atOnce = await afterMix(mix, false);
+		expect(atOnce).toEqual(slowly);
+		// It typed into several panes of several windows.
+		const typedInto = Object.entries(slowly).filter(([, text]) => /t\d/.test(text));
+		expect(new Set(typedInto.map(([pane]) => pane.split(".")[0])).size).toBeGreaterThan(1);
+		expect(typedInto.length).toBeGreaterThan(2);
+	}, 240_000);
 });
+
+/** A step of the mix: what the user types, and how long typing it slowly waits after it. */
+interface Step {
+	readonly typed: string;
+	readonly name: string;
+}
+
+/** Window 0's two panes, as Home shows them on a screen of 160 by 40: the window from column 37, 123 wide. */
+const LEFT = { x: 37 + 5 + 1, y: 10 };
+const RIGHT = { x: 37 + 70 + 1, y: 10 };
+
+/**
+ * `length` steps of keys the user might type in window 0 of a session that starts with it, split in two, numbered by
+ * `seed`: words, a script that runs a while, new windows, the next one, window 0, splits, and clicks on the panes of
+ * window 0 where it shows. None fails, so what is typed at once and slowly means the same.
+ */
+function mixOf(seed: number, length: number): Step[] {
+	let state = seed;
+	const random = () => {
+		state = (state + 0x6d2b79f5) | 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+	let windows = 1;
+	let current = 0;
+	const splits = new Map<number, number>();
+	const steps: Step[] = [];
+	while (steps.length < length) {
+		const pick = Math.floor(random() * 8);
+		if (pick <= 1) steps.push({ name: "word", typed: `t${steps.length} ` });
+		else if (pick === 2) steps.push({ name: "script", typed: `${PREFIX}S` });
+		else if (pick === 3 && windows < 4) {
+			steps.push({ name: "new window", typed: `${PREFIX}c` });
+			current = windows++;
+		} else if (pick === 4 && windows > 1) {
+			steps.push({ name: "next", typed: `${PREFIX}n` });
+			current = (current + 1) % windows;
+		} else if (pick === 5 && current !== 0) {
+			steps.push({ name: "window 0", typed: `${PREFIX}0` });
+			current = 0;
+		} else if (pick === 6 && current !== 0 && (splits.get(current) ?? 0) < 2) {
+			steps.push({ name: "split", typed: `${PREFIX}%` });
+			splits.set(current, (splits.get(current) ?? 0) + 1);
+		} else if (pick === 7 && current === 0) {
+			const { x, y } = random() < 0.5 ? LEFT : RIGHT;
+			steps.push({ name: "click", typed: press(x, y) + release(x, y) });
+		}
+	}
+	return steps;
+}
+
+/** What each pane of the session shows after `mix`, typed into Home at once, or `slowly`: a step once the one before showed. */
+async function afterMix(mix: readonly Step[], slowly: boolean): Promise<Record<string, string>> {
+	await using lab = new Lab();
+	fs.writeFileSync(
+		lab.path("tmux.conf"),
+		'set -g default-command "exec cat"\nbind-key c new-window\nbind-key % split-window -h\nbind-key S run-shell "sleep 0.5"\n',
+	);
+	await lab.tmux(["new-session", "-d", "-s", "work", "-n", "zero", "-x", "120", "-y", "40", "--", "cat"]);
+	await lab.tmux(["split-window", "-h", "-d", "-t", "=work:zero", "--", "cat"]);
+	await using pty = new Pty(160, 40);
+	await using home = new Home(lab, pty);
+	await home.listing("zero");
+	await home.open();
+	await until(async () => (await windowState(lab, "=work:zero")) === "123x40 marked manual", "Home's size");
+	await Bun.sleep(500);
+	if (slowly)
+		for (const step of mix) {
+			pty.type(step.typed);
+			await Bun.sleep(step.name === "script" ? 1_500 : 1_000);
+		}
+	else pty.type(mix.map(step => step.typed).join(""));
+	// Until nothing changes a while.
+	const shown = async () => {
+		const listed = await lab.tmux(["list-panes", "-s", "-t", "=work", "-F", "#{window_index}.#{pane_index}"]);
+		const each = await Promise.all(
+			listed
+				.trim()
+				.split("\n")
+				.map(async pane => {
+					const text = await lab.tmux(["capture-pane", "-p", "-t", `=work:${pane}`]);
+					return [pane, text.trim()] as const;
+				}),
+		);
+		return Object.fromEntries(each);
+	};
+	let last = await shown();
+	for (let still = 0; still < 3;) {
+		await Bun.sleep(1_000);
+		const now = await shown();
+		still = JSON.stringify(now) === JSON.stringify(last) ? still + 1 : 0;
+		last = now;
+	}
+	return last;
+}
