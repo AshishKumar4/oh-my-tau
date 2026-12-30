@@ -17,20 +17,26 @@ const release = (x: number, y: number) => `\x1b[<0;${x};${y}m`;
 /** A program that shows `name`, then what it reads, Enter as `^M`, nothing of it echoed by the terminal. */
 const program = (name: string) => ["sh", "-c", `printf '${name}'; stty raw -echo; exec cat -v`];
 
-/** The clients of tmux the process `pid` started: an attached one names itself `tmux: client`. */
-function tmuxChildren(pid: number): number[] {
-	return fs.readdirSync("/proc").flatMap(name => {
-		let stat: string;
-		try {
-			stat = fs.readFileSync(`/proc/${name}/stat`, "utf8");
-		} catch {
-			// Not a process, or one that ended meanwhile.
-			return [];
-		}
-		const command = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
-		const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-		return /^tmux\b/.test(command) && parent === pid ? [Number(name)] : [];
-	});
+/**
+ * A `tmux` for Home's PATH, by which what tmux tells a window's own client reaches Home `ms` late; the client the user's
+ * commands run on, and every other use of tmux, as they are. Stopping a client of control mode would not do it: tmux
+ * writes to its output itself.
+ */
+function lateWindowClient(lab: Lab, ms: number): Record<string, string> {
+	const real = Bun.which("tmux")!;
+	const bin = lab.path("bin");
+	const late = lab.path("late.ts");
+	fs.mkdirSync(bin);
+	fs.writeFileSync(
+		late,
+		`for await (const chunk of Bun.stdin.stream()) setTimeout(() => process.stdout.write(chunk), ${ms});\n`,
+	);
+	fs.writeFileSync(
+		`${bin}/tmux`,
+		`#!/bin/sh\ncase " $* " in *" -C "*no-output*) ;; *" -C "*) '${real}' "$@" | '${process.execPath}' '${late}'; exit ;; esac\nexec '${real}' "$@"\n`,
+		{ mode: 0o755 },
+	);
+	return { PATH: `${bin}:${lab.env.PATH}` };
 }
 
 const current = async (lab: Lab, session: string) =>
@@ -207,26 +213,19 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:", "--", ...program("RIGHT")]);
 			const [left, right] = (await panes(lab, "=work:")).map(pane => pane.split(" ")[0]!);
 			await using pty = new Pty(160, 40);
-			await using home = new Home(lab, pty);
+			// What tmux tells the window's own client reaches Home two seconds late.
+			await using home = new Home(lab, pty, undefined, lateWindowClient(lab, 2000));
 			await home.listing("two");
 			await home.open();
-			await until(() => pty.sees("RIGHT"), "both panes");
+			await until(() => pty.sees("RIGHT"), "both panes", 20_000);
 			// The prefix, and Home's keys read for it.
 			pty.type(PREFIX);
-			await Bun.sleep(1000);
-			// Home's client of the window hears nothing more: another client makes the right pane active, which Home has
-			// not drawn when the user's key comes.
-			const clients = tmuxChildren(home.child.pid);
-			expect(clients.length).toBeGreaterThan(0);
-			for (const client of clients) process.kill(client, "SIGSTOP");
-			try {
-				await lab.tmux(["select-pane", "-t", right!]);
-				pty.type("S");
-				await until(async () => (await panes(lab, "=work:")).includes(`${left} active`), "the pane in view active");
-			} finally {
-				for (const client of clients) process.kill(client, "SIGCONT");
-			}
-			await Bun.sleep(800);
+			await Bun.sleep(3000);
+			// Another client makes the right pane active, which Home has not heard of when the user's key comes.
+			await lab.tmux(["select-pane", "-t", right!]);
+			pty.type("S");
+			await until(async () => (await panes(lab, "=work:")).includes(`${left} active`), "the pane in view active");
+			await Bun.sleep(3000);
 			expect(await panes(lab, "=work:")).toContain(`${left} active`);
 		},
 		TEST_MS,
@@ -532,19 +531,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		async () => {
 			await using lab = new Lab();
 			// What tmux tells the window's own client reaches Home three seconds late; the user's commands run on another.
-			const real = Bun.which("tmux")!;
-			const bin = lab.path("bin");
-			const late = lab.path("late.ts");
-			fs.mkdirSync(bin);
-			fs.writeFileSync(
-				late,
-				"for await (const chunk of Bun.stdin.stream()) setTimeout(() => process.stdout.write(chunk), 3000);\n",
-			);
-			fs.writeFileSync(
-				`${bin}/tmux`,
-				`#!/bin/sh\ncase " $* " in *" -C "*no-output*) ;; *" -C "*) '${real}' "$@" | '${process.execPath}' '${late}'; exit ;; esac\nexec '${real}' "$@"\n`,
-				{ mode: 0o755 },
-			);
+			const late = lateWindowClient(lab, 3000);
 			fs.writeFileSync(lab.path("tmux.conf"), "bind-key % split-window -h cat\n");
 			await lab.tmux([
 				"new-session",
@@ -564,7 +551,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			const ids = async () => (await panes(lab, "=work:splits")).map(pane => pane.split(" ")[0]!);
 			const [old] = await ids();
 			await using pty = new Pty(160, 40);
-			await using home = new Home(lab, pty, undefined, { PATH: `${bin}:${lab.env.PATH}` });
+			await using home = new Home(lab, pty, undefined, late);
 			await home.listing("splits");
 			await home.open();
 			await until(() => pty.sees("OLD"), "the program");

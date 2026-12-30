@@ -297,8 +297,9 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 				env,
 				stdout: "pipe",
 			});
-			const { value }: Called = JSON.parse((await new Response(child.stdout).text()).trim());
-			if (!isRecord(value)) throw new Error("start answered nothing");
+			const answered: Called = JSON.parse((await new Response(child.stdout).text()).trim());
+			const { value } = answered;
+			if (!isRecord(value)) throw new Error(`start answered nothing: ${JSON.stringify(answered)}`);
 			const id = String(value.id);
 			// tmux runs the user's configuration, and the restore it starts, before the command that started the server.
 			const windows = await lab.tmux(["list-windows", "-a", "-F", "#{session_name} #{window_name} #{window_id}"]);
