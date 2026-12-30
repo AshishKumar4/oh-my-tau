@@ -139,7 +139,7 @@ class Relay implements AsyncDisposable {
 			this.#pc = pc;
 			const session = net.createConnection(to);
 			pc.on("data", chunk => session.write(chunk));
-			session.on("data", chunk => (this.#isHolding ? this.#held.push(chunk) : pc.write(chunk)));
+			session.on("data", chunk => (this.#isHolding ? this.#held.push(Buffer.from(chunk)) : pc.write(chunk)));
 			pc.on("close", () => session.destroy());
 			session.on("close", () => pc.destroy());
 		});
