@@ -141,10 +141,12 @@ async function assertNoPersonalDetails(range: string[]): Promise<void> {
 }
 
 /**
- * A run of printable characters this long is text in a build; a shorter one is as often a chance in its machine code
- * or compressed parts, where a short private word turns up by itself (seen in the 0.0.0 builds at 4 and 6, never at 8).
+ * A run of printable characters this long is text in a build. Shorter ones are as often a chance in its machine code
+ * or compressed parts, where a short private word turns up by itself: in the four omoi builds of one run, 65 such
+ * chance hits of a three-letter word sat in runs of 3 to 8 characters, and each further printable byte is rarer; the
+ * one real hit, a line of the embedded docs, was hundreds long.
  */
-const SHORTEST_TEXT = 8;
+const SHORTEST_TEXT = 16;
 
 /** The bytes of what an archive of the release holds, unpacked: the tar inside a .tar.gz, every file of a .zip. */
 async function unpacked(file: string): Promise<Buffer> {
