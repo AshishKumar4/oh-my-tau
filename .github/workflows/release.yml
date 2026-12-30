@@ -3,12 +3,12 @@ name: Release
 # Omoi's builds, made on GitHub's own runners only. A tag `v<version>` builds every file, starts each one where
 # it was built, and puts them in a draft release with GitHub's build attestation. Nothing is signed here: the
 # owner checks, signs and publishes the draft from their own computer (scripts/release/publish.ts). A push to
-# main or a `build/**` branch, and a pull request, build and start the same files and release nothing.
+# main or a `build/release*` branch, and a pull request, build and start the same files and release nothing.
 
 on:
    push:
       tags: ["v*"]
-      branches: [main, "build/**"]
+      branches: [main, "build/release*"]
    pull_request:
       branches: [main]
    workflow_dispatch:
