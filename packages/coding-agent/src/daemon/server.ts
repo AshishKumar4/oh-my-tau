@@ -5,7 +5,14 @@
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
-import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
+import {
+	enterUserScope,
+	execReplace,
+	FileLock,
+	type IpcConnection,
+	IpcServer,
+	TouchBroker,
+} from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
@@ -535,6 +542,21 @@ function graceMsFromEnv(name: string, fallback: number): number {
 	return graceMs > 0 ? graceMs : fallback;
 }
 
+/**
+ * Every session shares the daemon, so it must not share the fate of the one that started it: whatever stops or
+ * kills that session's cgroup (systemd-oomd picks the scope with the most swap) would take the daemon down too.
+ * Before any unit starts, it moves into a systemd user scope of its own; without a user manager it stays.
+ */
+function leaveStartingSessionCgroup(): void {
+	try {
+		if (!enterUserScope(`omp-daemon-${process.pid}.scope`, "omp daemon")) {
+			logger.debug("No systemd user manager: the daemon stays in the cgroup it started in");
+		}
+	} catch (error) {
+		logger.warn("The daemon could not move into a scope of its own", { error: errorMessage(error) });
+	}
+}
+
 /** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */
 export async function startDaemonFromEnvironment(): Promise<void> {
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
@@ -547,6 +569,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		return;
 	}
 	setProcessName("omp daemon");
+	leaveStartingSessionCgroup();
 	let store: DaemonStore | undefined;
 	let daemon: Daemon | undefined;
 	let started = false;

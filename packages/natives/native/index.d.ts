@@ -2632,6 +2632,19 @@ export declare enum Encoding {
 }
 
 /**
+ * Move this process into the transient systemd user scope `name` (ending in
+ * `.scope`), described as `description`.
+ *
+ * Returns true once the process is in that scope (also when it already was:
+ * a re-executed image keeps its cgroup), false where no systemd user manager
+ * answers: off Linux, without a session bus, or with no systemd on it.
+ *
+ * # Errors
+ * When the manager is there but refuses the scope.
+ */
+export declare function enterUserScope(name: string, description: string): boolean
+
+/**
  * execve in place: clears CLOEXEC on keepFds, replaces the image, same PID.
  * Throws ENOSYS on Windows.
  *
@@ -5096,13 +5109,13 @@ export interface SnapcompactRenderOptions {
  * child down with this process:
  * - Unix: a double fork. The intermediate child `setsid()`s, forks the real
  *   child and exits, so the child is reparented to init (or the nearest
- *   subreaper) instead of keeping this process as its PPID, which
- *   PPID-walking tree killers follow regardless of sessions.
+ *   subreaper) instead of keeping this process as its PPID, which PPID-walking
+ *   tree killers follow regardless of sessions.
  * - Windows: no console (`DETACHED_PROCESS`), and the child leaves every job
  *   this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a terminal host
- *   that terminates its job on close does not take it down. A job that
- *   forbids breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`;
- *   the child is then started inside the job.
+ *   that terminates its job on close does not take it down. A job that forbids
+ *   breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`; the
+ *   child is then started inside the job.
  *
  * Returns the child's pid.
  *
