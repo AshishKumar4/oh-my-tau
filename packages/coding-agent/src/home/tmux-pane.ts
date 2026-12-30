@@ -1036,7 +1036,9 @@ export class TmuxPane implements OpenPane {
 				"attach-session",
 				"-E",
 				"-f",
-				`ignore-size,pause-after=${PAUSE_AFTER}`,
+				// Without no-detach-on-destroy, tmux 3.6 crashes, and every session with it, when this session ends while the
+				// client is slow to leave: its check of the subscriptions, once a second, finds a client without a session.
+				`ignore-size,no-detach-on-destroy,pause-after=${PAUSE_AFTER}`,
 				"-t",
 				ids.session,
 			],
@@ -1203,7 +1205,7 @@ export class TmuxPane implements OpenPane {
 		} else if (kind === "%layout-change" && first === ids.window) void this.#picture().catch(() => undefined);
 		else if ((kind === "%window-close" || kind === "%unlinked-window-close") && first === ids.window)
 			this.#leave.resolve();
-		// detach-on-destroy off moves a client whose session ended to another session.
+		// The session ended: tmux moved this client to another one.
 		else if (kind === "%session-changed" && first !== ids.session) this.#leave.resolve();
 		else if (kind === "%subscription-changed" && first === MARK_SUBSCRIPTION) {
 			const value = line.slice(line.indexOf(" : ") + 3);
