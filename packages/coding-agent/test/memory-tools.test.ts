@@ -834,6 +834,28 @@ describe("Mnemopi backend lifecycle", () => {
 		await fork.dispose({ consolidate: false });
 	});
 
+	it("a retain reads only the messages after the cursor, not the transcript before them", async () => {
+		const entries: unknown[] = turnsAt(1, 4);
+		const state = conversation("session", { entries: () => entries });
+		await state.maybeRetainOnAgentEnd([] as never);
+		// A reply among the retained turns that may not be read again.
+		const unread = { type: "message", message: { role: "assistant", stopReason: "stop" } };
+		Object.defineProperty(unread.message, "content", {
+			get: () => {
+				throw new Error("a retained reply was read again");
+			},
+		});
+		entries.splice(2, 0, unread);
+		entries.push(...turnsAt(5, 8));
+		await state.maybeRetainOnAgentEnd([] as never);
+
+		expect(retainedTurns(state, "session")).toEqual([
+			["turn 1", "turn 2", "turn 3", "turn 4"],
+			["turn 5", "turn 6", "turn 7", "turn 8"],
+		]);
+		await state.dispose({ consolidate: false });
+	});
+
 	it("restores the cursor at the next retain when reading it failed, instead of starting from the beginning", async () => {
 		const state = conversation("session", { entries: () => turnsAt(1, 8) });
 		await state.retainMessages(

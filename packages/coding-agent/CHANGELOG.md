@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A Mnemopi retain reads only the messages after what it retained before, not the whole transcript: a fork of a long session no longer stands still for seconds to store its last turns
 - A forked or moved session no longer retains to Mnemopi the whole history it carried over as one memory of tens of megabytes: with no memory of its own yet, it starts 64 turns back from its end, so what its first conversation left unretained is kept and at most those turns are stored again. A failed store keeps the cursor for the next retain
 - An instance tells the agent mesh only of its live subagents and the last ten that ended, not of every one its session ever ended: a session with thousands of them sent each peer megabytes at every status change, which the shared daemon queued for slow peers (11 GB once) and every other session parsed
 - `agent://<pid>/<id>` and the phone read an agent's own child (`Parent.Child`) and its output where its parent writes them, below the session's folder, also once the peer no longer names it; they looked for it beside the top-level agents

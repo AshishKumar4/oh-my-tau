@@ -20,7 +20,7 @@ import {
 	stripRetentionProtocolMarkers,
 	truncateRecallQuery,
 } from "../hindsight/content";
-import { countUserTurns, extractMessages } from "../hindsight/transcript";
+import { countUserTurns, extractMessages, userTurnStart } from "../hindsight/transcript";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import {
 	findPersistedRecall,
@@ -261,20 +261,6 @@ function deriveRetainedTurnCursor(rows: readonly MnemopiRetentionCursorRow[], se
  * times what a conversation leaves unretained between retains, however its transcript branched.
  */
 const INHERITED_RETAIN_TURNS = 64;
-
-function sliceUnretainedMessages(
-	messages: MnemopiRetentionMessage[],
-	lastRetainedTurn: number,
-): MnemopiRetentionMessage[] {
-	if (lastRetainedTurn <= 0) return messages;
-	let userTurns = 0;
-	for (let index = 0; index < messages.length; index++) {
-		if (messages[index].role !== "user") continue;
-		userTurns++;
-		if (userTurns > lastRetainedTurn) return messages.slice(index);
-	}
-	return [];
-}
 
 /** Mnemopi state tagged on `session`; any session handle may be scanned (only local sessions carry the tag). */
 export function getMnemopiSessionState(session: AgentSessionHandle | undefined): MnemopiSessionState | undefined {
@@ -950,10 +936,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			return countUserTurns(this.session.sessionManager.getEntries());
 		});
 		if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
-		const messages = withLoopPhase("mnemopi.retain", () => {
-			const flat = extractMessages(this.session.sessionManager.getEntries());
-			return sliceUnretainedMessages(flat, this.lastRetainedTurn);
-		});
+		const messages = withLoopPhase("mnemopi.retain", () => this.#unretainedMessages());
 		const kept = await this.retainMessages(messages, `${this.sessionId}-${Date.now()}`, {
 			retainedThroughUserTurn: userTurns,
 		});
@@ -962,17 +945,22 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 
 	async forceRetainCurrentSession(options: { extract?: boolean } = {}): Promise<void> {
 		if (this.aliasOf) return;
-		const flat = withLoopPhase("mnemopi.retain", () => extractMessages(this.session.sessionManager.getEntries()));
 		const userTurns = withLoopPhase("mnemopi.retain", () => {
 			this.#restoreRetainedTurnCursor();
-			return flat.filter(message => message.role === "user").length;
+			return countUserTurns(this.session.sessionManager.getEntries());
 		});
-		const messages = withLoopPhase("mnemopi.retain", () => sliceUnretainedMessages(flat, this.lastRetainedTurn));
+		const messages = withLoopPhase("mnemopi.retain", () => this.#unretainedMessages());
 		const kept = await this.retainMessages(messages, this.sessionId, {
 			...options,
 			retainedThroughUserTurn: userTurns,
 		});
 		if (kept) this.lastRetainedTurn = Math.max(this.lastRetainedTurn, userTurns);
+	}
+
+	/** The messages after the cursor's user turns, read from where they begin: a transcript is tens of thousands. */
+	#unretainedMessages(): MnemopiRetentionMessage[] {
+		const entries = this.session.sessionManager.getEntries();
+		return extractMessages(entries, userTurnStart(entries, this.lastRetainedTurn));
 	}
 
 	/**
