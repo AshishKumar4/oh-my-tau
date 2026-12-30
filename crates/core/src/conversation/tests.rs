@@ -1,0 +1,1084 @@
+//! The rules of a conversation, driven from outside: an app that does what the core asks, and a computer that answers in
+//! the contract's order. Each rule of the Swift twin's reviews is a test here that fails when the rule is taken out.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use omp_rpc::PromptCommand;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::copy::Waits;
+
+/// A number no other message, entry or note of the tests has.
+fn id() -> String {
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	format!("m{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn user(id: &str, text: &str, number: Option<&str>) -> Value {
+	json!({"type": "message", "id": id, "message": {"role": "user", "submission": number, "content": [{"type": "text", "text": text}]}})
+}
+
+fn said(id: &str) -> Value {
+	json!({"type": "message", "id": id, "message": {"role": "assistant", "content": [{"type": "text", "text": id}]}})
+}
+
+fn entry(entry: Value) -> Value {
+	json!({"type": "entry", "entry": entry})
+}
+
+fn status(status: Value) -> Value {
+	json!({"type": "status", "status": status})
+}
+
+fn snapshot(entries: Vec<Value>, reset: bool, has_more: bool, status: Value) -> Value {
+	json!({"type": "snapshot", "snapshot": {"entries": entries, "reset": reset, "hasMore": has_more, "status": status}})
+}
+
+/// The app as the core sees it: a disk that keeps what it is asked to, or refuses, or holds saves until the test lets
+/// them; notes by process; calls that wait for the test, which answers them as the computer does.
+#[derive(Default)]
+struct App {
+	disk: HashMap<String, Vec<u8>>,
+	notes: HashMap<i64, Vec<u8>>,
+	refuses: Option<String>,
+	unreadable: HashSet<String>,
+	holds_saves: bool,
+	held: Vec<(String, u64, Vec<u8>)>,
+	calls: VecDeque<(u64, Command)>,
+	/// Calls whose answer was lost: answered `Disconnected` when the connection breaks.
+	lost: Vec<u64>,
+	wakes: Vec<(u64, u64)>,
+}
+
+impl App {
+	/// Does what the conversation asks, until it asks nothing more.
+	fn run(&mut self, conversation: &mut Conversation) {
+		loop {
+			let effects = conversation.effects();
+			if effects.is_empty() {
+				return;
+			}
+			for effect in effects {
+				match effect {
+					Effect::Save { conversation: of, save, bytes } if self.holds_saves => self.held.push((of, save, bytes)),
+					Effect::Save { conversation: of, save, bytes } => self.write(conversation, of, save, bytes),
+					Effect::Note { pid, bytes } => {
+						self.notes.insert(pid, bytes);
+					}
+					Effect::ForgetNote { pid } => {
+						self.notes.remove(&pid);
+					}
+					Effect::Open { conversation: of } => conversation.opened(&of, self.found(&of)),
+					Effect::Call { call, command } => self.calls.push_back((call, command)),
+					Effect::Wake { wake, after_ms } => self.wakes.push((wake, after_ms)),
+				}
+			}
+		}
+	}
+
+	fn write(&mut self, conversation: &mut Conversation, of: String, save: u64, bytes: Vec<u8>) {
+		match &self.refuses {
+			Some(why) => conversation.not_saved(save, why.clone()),
+			None => {
+				self.disk.insert(of, bytes);
+				conversation.saved(save);
+			}
+		}
+	}
+
+	/// Writes the saves held so far.
+	fn write_held(&mut self, conversation: &mut Conversation) {
+		self.holds_saves = false;
+		for (of, save, bytes) in std::mem::take(&mut self.held) {
+			self.write(conversation, of, save, bytes);
+		}
+		self.run(conversation);
+	}
+
+	fn found(&self, of: &str) -> Found {
+		if self.unreadable.contains(of) {
+			Found::Unreadable
+		} else {
+			self.disk.get(of).map_or(Found::Nothing, |bytes| Found::Bytes(bytes.clone()))
+		}
+	}
+
+	fn kept(&self, of: &str) -> Option<Kept> {
+		self.disk.get(of).and_then(|bytes| Kept::read(bytes))
+	}
+
+	/// The conversation as the app opens it, in a session that takes messages.
+	fn open(&mut self, pid: i64, session: Option<&str>) -> Conversation {
+		let found = session.map_or(Found::Nothing, |session| self.found(session));
+		let mut conversation = Conversation::new(pid, session.map(str::to_owned), found);
+		conversation.set_takes_messages(true);
+		self.run(&mut conversation);
+		conversation
+	}
+
+	fn receive(&mut self, conversation: &mut Conversation, frame: Value) {
+		conversation.receive(RpcNotification::from_value(frame).expect("a frame"));
+		self.run(conversation);
+	}
+
+	fn send(&mut self, conversation: &mut Conversation, text: &str) -> String {
+		let number = id();
+		conversation.send(number.clone(), text.to_owned(), vec![], false);
+		self.run(conversation);
+		number
+	}
+
+	/// The oldest call is answered with `data`; its command.
+	fn answer(&mut self, conversation: &mut Conversation, data: Result<Value, Failure>) -> Command {
+		let (call, command) = self.calls.pop_front().expect("a call went out");
+		conversation.answered(call, data.map(Some));
+		self.run(conversation);
+		command
+	}
+
+	/// The computer takes each call there is, and whatever comes of it comes.
+	fn exchange(&mut self, conversation: &mut Conversation, pc: &mut Pc) {
+		while let Some((call, command)) = self.calls.pop_front() {
+			let (frames, answer) = pc.take(&command);
+			for frame in frames {
+				self.receive(conversation, frame);
+			}
+			match answer {
+				Some(answer) => conversation.answered(call, answer.map(Some)),
+				None => self.lost.push(call),
+			}
+			self.run(conversation);
+		}
+	}
+
+	/// The connection breaks: what was not answered never will be.
+	fn breaks(&mut self, conversation: &mut Conversation) {
+		for call in std::mem::take(&mut self.lost).into_iter().chain(self.calls.drain(..).map(|(call, _)| call)) {
+			conversation.answered(call, Err(Failure::Disconnected));
+		}
+		conversation.lost_connection();
+		self.run(conversation);
+	}
+
+	/// Follows the session, and the computer answers.
+	fn follow(&mut self, conversation: &mut Conversation, pc: &mut Pc) {
+		conversation.follow();
+		self.run(conversation);
+		self.exchange(conversation, pc);
+	}
+
+	fn prompts(&self) -> Vec<&PromptCommand> {
+		self.calls.iter().filter_map(|(_, command)| if let Command::Prompt(prompt) = command { Some(prompt) } else { None }).collect()
+	}
+}
+
+/// What the break before the answer takes away.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Lost {
+	#[default]
+	Nothing,
+	Message,
+	Answer,
+}
+
+/// A computer as one session tells it, in the contract's order: the status that lists what it took comes before the
+/// answer to its prompt, an entry before the status that drops it. One that knows numbers takes a numbered message once;
+/// an older one takes every try and shows its line instead.
+#[derive(Default)]
+struct Pc {
+	numbers: bool,
+	edits: bool,
+	entries: Vec<Value>,
+	/// Taken and not written down: its number where the session knows numbers, and its text.
+	line: Vec<(Option<String>, String)>,
+	written: HashSet<String>,
+	prompts: Vec<PromptCommand>,
+	lost: Lost,
+}
+
+impl Pc {
+	fn knowing_numbers() -> Pc {
+		Pc { numbers: true, ..Pc::default() }
+	}
+
+	fn status(&self) -> Value {
+		let mut status = json!({"sessionId": "a", "steering": self.line.iter().map(|(_, text)| text).collect::<Vec<_>>()});
+		if self.numbers {
+			let taken: Vec<Value> = self.line.iter().filter_map(|(number, text)| Some(json!({"submission": number.as_ref()?, "text": text}))).collect();
+			status["taken"] = Value::from(taken.clone());
+			status["waiting"] = Value::from(self.line.iter().map(|(number, text)| json!({"text": text, "kind": "steering", "submission": number})).collect::<Vec<_>>());
+		}
+		status
+	}
+
+	fn take(&mut self, command: &Command) -> (Vec<Value>, Option<Result<Value, Failure>>) {
+		match command {
+			Command::Follow(_) => (vec![], Some(Ok(json!({"entries": self.entries, "reset": true, "hasMore": false, "status": self.status()})))),
+			Command::Prompt(prompt) => {
+				self.prompts.push(prompt.clone());
+				if self.lost == Lost::Message {
+					return (vec![], None);
+				}
+				let number = prompt.submission.clone().filter(|_| self.numbers);
+				let known = number.as_ref().is_some_and(|number| self.written.contains(number) || self.line.iter().any(|(has, _)| has.as_ref() == Some(number)));
+				let command = prompt.message.starts_with('/');
+				let frames = if known || command {
+					vec![]
+				} else {
+					self.line.push((number, prompt.message.clone()));
+					vec![status(self.status())]
+				};
+				let answer = if prompt.message.starts_with("/compact") { json!({"agentInvoked": false}) } else { json!({}) };
+				(frames, (self.lost == Lost::Nothing).then_some(Ok(answer)))
+			}
+			Command::Edit(edit) => match self.line.iter_mut().find(|(number, _)| number.as_ref() == Some(&edit.submission)) {
+				Some((_, text)) if self.edits => {
+					*text = edit.message.clone();
+					(vec![status(self.status())], Some(Ok(json!({"edited": true}))))
+				}
+				_ => (vec![], Some(Ok(json!({"edited": false})))),
+			},
+			Command::History(_) => (vec![], Some(Ok(json!({"entries": [], "leafId": null, "hasMore": false})))),
+		}
+	}
+
+	/// The session writes down what it took with these words: its entry first, then the status without it.
+	fn writes(&mut self, at: usize, words: &str, id: &str) -> Vec<Value> {
+		let (number, _) = self.line.remove(at);
+		let written = user(id, words, number.as_deref());
+		if let Some(number) = number {
+			self.written.insert(number);
+		}
+		self.entries.push(written.clone());
+		vec![entry(written), status(self.status())]
+	}
+
+	/// The user took it back at the terminal: it leaves what was taken without an entry.
+	fn takes_back(&mut self, at: usize) -> Vec<Value> {
+		self.line.remove(at);
+		vec![status(self.status())]
+	}
+}
+
+fn texts(conversation: &Conversation) -> Vec<&str> {
+	conversation.outbox().iter().map(|message| message.text.as_str()).collect()
+}
+
+fn ack() -> Result<Value, Failure> {
+	Ok(json!({}))
+}
+
+// MARK: What crosses to the views
+
+/// An app that keeps its own copy of the conversation from what changed, and nothing else.
+#[derive(Default)]
+struct Mirror {
+	entries: Vec<Entry>,
+	reply: Option<Reply>,
+}
+
+impl Mirror {
+	fn block(&mut self, id: u32) -> &mut ReplyBlock {
+		let reply = self.reply.as_mut().expect("a reply to write in");
+		reply.blocks.iter_mut().find(|block| block.id == id).expect("the block written in")
+	}
+
+	fn take(&mut self, conversation: &mut Conversation) {
+		for change in conversation.changes() {
+			match change {
+				Change::Entries(entries) => self.entries = entries,
+				Change::Put(entries) => {
+					for entry in entries {
+						match self.entries.iter().rposition(|known| known.id == entry.id) {
+							Some(at) => self.entries[at] = entry,
+							None => self.entries.push(entry),
+						}
+					}
+				}
+				Change::Older(mut entries) => {
+					entries.append(&mut self.entries);
+					self.entries = entries;
+				}
+				Change::Reply(reply) => self.reply = reply,
+				Change::Begun(block) => self.reply.as_mut().expect("a reply to begin a block in").blocks.push(block),
+				Change::Appended { block, text } => self.block(block).text.push_str(&text),
+				Change::Code(block) => {
+					let id = block.id;
+					*self.block(id) = block;
+				}
+				_ => {}
+			}
+		}
+	}
+}
+
+/// What changed, taken in order, keeps a copy that is the conversation, step by step: a reply that thinks, speaks,
+/// writes code and speaks again, its entry, entries told again, older ones above, an interrupt, and another page.
+#[test]
+fn what_changed_keeps_a_copy_that_is_the_conversation() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let mut kept = Mirror::default();
+	let message = |id: &str, role: &str, text: &str| json!({"type": "message", "id": id, "message": {"role": role, "content": [{"type": "text", "text": text}]}});
+	let live = |fields: Value| {
+		let mut frame = json!({"type": "live"});
+		frame.as_object_mut().expect("an object").extend(fields.as_object().expect("an object").clone());
+		frame
+	};
+	let frames = [
+		json!({"type": "snapshot", "snapshot": {"entries": [message("e1", "user", "hi"), message("e2", "assistant", "hello")], "reset": true, "hasMore": true, "status": {"sessionId": "a"}, "reply": [{"type": "live", "phase": "start"}, {"type": "live", "thinking": "Hm"}]}}),
+		live(json!({"thinking": ", let me"})),
+		live(json!({"phase": "text", "text": "Hel"})),
+		live(json!({"text": "lo"})),
+		live(json!({"phase": "tool", "tool": "bash"})),
+		live(json!({"code": "ls -", "intent": "List", "lines": 1})),
+		live(json!({"code": "ls -la", "intent": "List", "lines": 1})),
+		live(json!({"text": "Done", "thinking": "and now"})),
+		entry(message("e3", "assistant", "Hello, done")),
+		entry(message("e3", "assistant", "Hello, done.")),
+		live(json!({"phase": "start"})),
+		live(json!({"text": "again"})),
+		live(json!({"phase": "end"})),
+		live(json!({"text": "once more"})),
+		snapshot(vec![message("e3", "assistant", "Hello, done!"), message("e4", "user", "next")], false, false, json!({"sessionId": "a"})),
+	];
+	for frame in frames {
+		app.receive(&mut conversation, frame);
+		kept.take(&mut conversation);
+		assert_eq!((kept.entries.as_slice(), kept.reply.as_ref()), (conversation.entries(), conversation.reply()));
+	}
+	conversation.load_older();
+	app.run(&mut conversation);
+	app.answer(&mut conversation, Ok(json!({"entries": [message("e0", "user", "before")], "leafId": null, "hasMore": false})));
+	app.receive(&mut conversation, live(json!({"phase": "start", "text": "late"})));
+	conversation.interrupted();
+	app.run(&mut conversation);
+	kept.take(&mut conversation);
+	assert_eq!((kept.entries.as_slice(), kept.reply.as_ref()), (conversation.entries(), conversation.reply()));
+	assert_eq!(kept.entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e0", "e1", "e2", "e3", "e4"]);
+	// Each word of a reply is only that word.
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	app.receive(&mut conversation, live(json!({"phase": "start", "text": "a"})));
+	conversation.changes();
+	app.receive(&mut conversation, live(json!({"text": " word"})));
+	assert_eq!(conversation.changes(), [Change::Appended { block: 0, text: " word".into() }]);
+}
+
+/// The bytes of a frame are read by the core: what is no frame says why, and changes nothing.
+#[test]
+fn a_frame_is_read_from_its_bytes() {
+	let mut conversation = App::default().open(1, Some("a"));
+	assert!(matches!(conversation.read(b"{\"type\": \"entry\""), Err(FrameError::NotJson(_))));
+	assert!(matches!(conversation.read(br#"{"type": "entry", "entry": 7}"#), Err(FrameError::Malformed(_))));
+	assert!(conversation.changes().is_empty());
+	conversation.read(br#"{"type": "entry", "entry": {"type": "message", "id": "e1", "message": {"role": "user", "content": []}}}"#).expect("a frame");
+	assert_eq!(conversation.entries().len(), 1);
+}
+
+/// The status is told whole only when it changed, and the agents are the computer's: whole in a snapshot and without
+/// `agentChanges`, else by id, with those that left named.
+#[test]
+fn the_agents_are_the_computers_with_or_without_early() {
+	let agent = |id: &str, status: &str| json!({"id": id, "name": "task", "status": status});
+	let ids = |conversation: &Conversation| conversation.status().agents.iter().flatten().map(|agent| agent.id.clone()).collect::<Vec<_>>();
+	let statuses = |conversation: &mut Conversation| conversation.changes().into_iter().filter(|change| matches!(change, Change::Status(_))).count();
+	let mut app = App::default();
+	let mut early = app.open(1, Some("a"));
+	let changes = json!({"type": "snapshot", "snapshot": {"entries": [], "reset": true, "hasMore": false, "agentChanges": true, "status": {"sessionId": "a", "agents": [agent("A", "running"), agent("B", "running"), agent("C", "running")]}}});
+	app.receive(&mut early, changes);
+	app.receive(&mut early, status(json!({"agents": [agent("B", "completed"), agent("D", "running")], "agentsGone": ["C"]})));
+	assert_eq!(ids(&early), ["A", "B", "D"]);
+	early.changes();
+	app.receive(&mut early, status(json!({"working": true})));
+	assert!(ids(&early) == ["A", "B", "D"] && early.is_working() && statuses(&mut early) == 1);
+	app.receive(&mut early, status(json!({"agents": [agent("A", "running")]})));
+	assert_eq!(statuses(&mut early), 0);
+	app.receive(&mut early, snapshot(vec![], false, false, json!({"sessionId": "a", "agents": [agent("D", "running")]})));
+	assert_eq!(ids(&early), ["D"]);
+	let mut older = app.open(2, Some("b"));
+	app.receive(&mut older, snapshot(vec![], true, false, json!({"sessionId": "b", "agents": [agent("A", "running"), agent("B", "running")]})));
+	app.receive(&mut older, status(json!({"agents": [agent("B", "completed")]})));
+	assert_eq!(ids(&older), ["B"]);
+}
+
+/// Frames and answers that come while the copy of another conversation is opened wait for it, in the order they came.
+#[test]
+fn what_comes_while_a_copy_opens_waits_for_it() {
+	let mut app = App::default();
+	let mut waiting = Pending::new(id(), "kept for b".into(), vec![]);
+	waiting.taken = true;
+	app.disk.insert("b".into(), Kept { outbox: vec![waiting], ..Kept::default() }.bytes());
+	let mut conversation = Conversation::new(1, Some("a".into()), Found::Nothing);
+	conversation.receive(RpcNotification::from_value(snapshot(vec![], true, false, json!({"sessionId": "b"}))).expect("a snapshot"));
+	conversation.receive(RpcNotification::from_value(entry(said("e1"))).expect("an entry"));
+	assert_eq!(conversation.effects(), [Effect::Open { conversation: "b".into() }]);
+	assert!(conversation.entries().is_empty() && conversation.session_id() == Some("a"));
+	conversation.opened("b", app.found("b"));
+	assert_eq!(conversation.session_id(), Some("b"));
+	assert_eq!(texts(&conversation), ["kept for b"]);
+	assert_eq!(conversation.entries().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e1"]);
+}
+
+// MARK: Numbers (CONTRACT 3c)
+
+/// A message stays, on disk too, until an entry has its number, in whatever words: also when the app ends and opens
+/// again before the session writes it down. One already in the conversation is not kept by its repeat. A command goes
+/// without a number, and is done with at its answer.
+#[test]
+fn a_numbered_message_stays_until_its_entry_comes() {
+	let (mut app, mut pc) = (App::default(), Pc::knowing_numbers());
+	let mut conversation = app.open(7, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	let number = app.send(&mut conversation, "fix it");
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.outbox()[0].taken && pc.prompts[0].submission.as_deref() == Some(number.as_str()));
+	assert_eq!(app.kept("a").map(|kept| kept.outbox.iter().map(|message| message.taken).collect::<Vec<_>>()), Some(vec![true]));
+
+	// Opened again: it is still there, waits for the agent, and does not go again.
+	let mut conversation = app.open(7, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	assert!(conversation.outbox().iter().all(|message| message.taken) && conversation.outbox().len() == 1 && pc.prompts.len() == 1);
+
+	// Written in other words, or shortened: its number tells.
+	for frame in pc.writes(0, "Fix it, and run the tests.", "u1") {
+		app.receive(&mut conversation, frame);
+	}
+	assert!(conversation.outbox().is_empty() && conversation.entries().last().is_some_and(|entry| entry.id == "u1"));
+
+	// A repeat of one there already is answered as taken, and not listed: it is not kept.
+	pc.written.insert(number.clone());
+	conversation.send(number.clone(), "fix it".into(), vec![], false);
+	app.run(&mut conversation);
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.outbox().is_empty());
+
+	app.send(&mut conversation, "/plan");
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.outbox().is_empty() && pc.prompts.last().is_some_and(|prompt| prompt.submission.is_none()));
+}
+
+/// Gone from what the computer took without an entry, a message was taken back at the terminal: it says so, and goes
+/// again only when the user says, under the same number.
+#[test]
+fn a_message_taken_back_at_the_terminal_waits_for_the_user() {
+	let (mut app, mut pc) = (App::default(), Pc::knowing_numbers());
+	let mut conversation = app.open(7, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	let number = app.send(&mut conversation, "look at the logs");
+	app.exchange(&mut conversation, &mut pc);
+	for frame in pc.takes_back(0) {
+		app.receive(&mut conversation, frame);
+	}
+	let message = &conversation.outbox()[0];
+	assert!(message.taken_back && message.problem.as_deref() == Some("Taken back at the terminal.") && !conversation.is_sending());
+	assert!(app.kept("a").is_some_and(|kept| kept.outbox[0].taken_back));
+	conversation.retry(&number);
+	app.run(&mut conversation);
+	app.exchange(&mut conversation, &mut pc);
+	assert!(pc.prompts.len() == 2 && pc.prompts[1].submission.as_deref() == Some(number.as_str()) && conversation.outbox()[0].taken);
+}
+
+/// A withdrawal right after the answer counts: the answer ends the message's way out, so a status that drops it then
+/// tells that it was taken back (review of the Swift twin, P1).
+#[test]
+fn a_withdrawal_right_after_its_answer_counts() {
+	let (mut app, mut pc) = (App::default(), Pc::knowing_numbers());
+	let mut conversation = app.open(7, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	app.send(&mut conversation, "now");
+	app.exchange(&mut conversation, &mut pc);
+	assert!(app.calls.is_empty() && conversation.is_settled());
+	for frame in pc.takes_back(0) {
+		app.receive(&mut conversation, frame);
+	}
+	assert!(conversation.outbox()[0].taken_back);
+}
+
+/// After a break, a message neither taken nor in the conversation never arrived: it goes again by itself, under its
+/// number, so the computer takes it once. One the computer lists is taken, and does not go again. A command has no
+/// number, and the owner decides.
+#[test]
+fn after_a_break_what_never_arrived_goes_again() {
+	let (mut app, mut pc) = (App::default(), Pc::knowing_numbers());
+	let mut conversation = app.open(7, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	pc.lost = Lost::Message;
+	let two = app.send(&mut conversation, "two");
+	app.exchange(&mut conversation, &mut pc);
+	pc.lost = Lost::Nothing;
+	app.breaks(&mut conversation);
+	app.follow(&mut conversation, &mut pc);
+	assert!(pc.prompts.len() == 2 && pc.prompts[1].submission.as_deref() == Some(two.as_str()));
+
+	pc.lost = Lost::Answer;
+	app.send(&mut conversation, "three");
+	app.exchange(&mut conversation, &mut pc);
+	let mut command = Pending::new(id(), "/compact now".into(), vec![]);
+	command.sent = true;
+	conversation.outbox.push(command);
+	pc.lost = Lost::Nothing;
+	app.breaks(&mut conversation);
+	app.follow(&mut conversation, &mut pc);
+	let three = conversation.outbox().iter().find(|message| message.text == "three").expect("three waits");
+	assert!(three.taken && pc.prompts.iter().filter(|prompt| prompt.message == "three").count() == 1);
+	let command = conversation.outbox().iter().find(|message| message.text == "/compact now").expect("the command");
+	assert!(command.in_doubt && command.problem.as_deref() == Some("It may have run already."));
+}
+
+/// What begins with "/" or asks for a skill anywhere goes without a number. A numbered message that an interrupt
+/// reached first is answered as cancelled: taken back. A fork keeps what was taken, numbers and all; a new conversation
+/// at the terminal leaves it out: taken back.
+#[test]
+fn cancelled_commands_and_forks() {
+	assert!(Pending::new(id(), "/plan".into(), vec![]).is_command() && Pending::new(id(), "use /skill:review".into(), vec![]).is_command());
+	assert!(!Pending::new(id(), "a / b".into(), vec![]).is_command());
+	let mut app = App::default();
+	let mut conversation = app.open(7, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a", "taken": []})));
+	let late = app.send(&mut conversation, "too late");
+	app.answer(&mut conversation, Ok(json!({"cancelled": true})));
+	assert!(conversation.outbox()[0].taken_back);
+	conversation.discard(&late);
+	let taken = app.send(&mut conversation, "keep going");
+	app.receive(&mut conversation, status(json!({"taken": [{"submission": taken, "text": "keep going"}]})));
+	app.answer(&mut conversation, ack());
+	conversation.send(id(), "not sent yet".into(), vec![], false);
+	conversation.set_takes_messages(false);
+	app.run(&mut conversation);
+	app.receive(&mut conversation, status(json!({"sessionId": "b"})));
+	assert!(conversation.session_id() == Some("b") && texts(&conversation) == ["keep going"] && conversation.outbox()[0].taken);
+	assert_eq!(app.kept("a").map(|kept| kept.outbox.into_iter().map(|message| message.text).collect::<Vec<_>>()), Some(vec!["not sent yet".to_owned()]));
+	app.receive(&mut conversation, status(json!({"sessionId": "c", "taken": []})));
+	assert!(conversation.outbox()[0].taken_back);
+}
+
+// MARK: An older session
+
+/// In an older session the text decides: the agent's last answer of the turn before does not end a message just taken,
+/// one text in the computer's line ends one message only, and pictures count.
+#[test]
+fn an_older_session_goes_by_the_text() {
+	let mut app = App::default();
+	let mut conversation = app.open(7, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	let taken = |text: &str, pictures: usize| {
+		let images = (0..pictures).map(|_| Image { data: vec![1].into(), mime_type: "image/jpeg".into() }).collect();
+		let mut message = Pending::new(id(), text.into(), images);
+		(message.sent, message.taken) = (true, true);
+		message
+	};
+	conversation.outbox = vec![taken("/template go", 0)];
+	app.receive(&mut conversation, entry(said("a0")));
+	assert_eq!(conversation.outbox().len(), 1);
+	app.receive(&mut conversation, entry(user("u1", "Go, and run the tests.", None)));
+	app.receive(&mut conversation, entry(said("a1")));
+	assert!(conversation.outbox().is_empty());
+
+	conversation.outbox = vec![taken("continue", 0), taken("continue", 0)];
+	app.receive(&mut conversation, status(json!({"steering": ["continue"]})));
+	assert_eq!(conversation.outbox().len(), 1);
+	app.receive(&mut conversation, status(json!({"steering": ["continue"], "working": true})));
+	assert_eq!(conversation.outbox().len(), 1);
+
+	conversation.outbox = vec![taken("see", 1)];
+	app.receive(&mut conversation, entry(user("u2", "see", None)));
+	assert_eq!(conversation.outbox().len(), 1);
+	let with_picture = json!({"type": "message", "id": "u3", "message": {"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image", "mimeType": "image/jpeg"}]}});
+	app.receive(&mut conversation, entry(with_picture));
+	assert!(conversation.outbox().is_empty() && conversation.pictures("u3").len() == 1);
+}
+
+/// What the computer answers after a break: what came since, or its newest page when it cannot tell; or, asking, from
+/// the session's file. A message sent into an older session and lost is found, or the owner decides; never sent twice
+/// unasked; nothing is concluded while the computer asks.
+#[test]
+fn a_message_is_neither_lost_nor_sent_twice_unasked() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let answer = |app: &mut App, conversation: &mut Conversation, session: &str, came: &[&str], left: usize, is_all: bool, asking: bool| {
+		let entries: Vec<Value> = came.iter().map(|text| json!({"type": "message", "id": id(), "message": {"role": "user", "content": [{"type": "text", "text": text, "elided": left}]}})).collect();
+		let status = if asking { json!({"sessionId": session, "asking": true}) } else { json!({"sessionId": session}) };
+		app.receive(conversation, snapshot(entries, !is_all, false, status));
+	};
+	let breaks = |app: &mut App, conversation: &mut Conversation, text: &str| {
+		app.send(conversation, text);
+		app.breaks(conversation);
+	};
+	answer(&mut app, &mut conversation, "a", &[], 0, true, false);
+	// The computer tells all of it again while a message is on its way, and no connection was lost.
+	app.holds_saves = true;
+	let on_its_way = app.send(&mut conversation, "on its way");
+	answer(&mut app, &mut conversation, "a", &[], 0, false, false);
+	assert!(conversation.outbox()[0].sent && conversation.outbox()[0].problem.is_none());
+	app.write_held(&mut conversation);
+	app.answer(&mut conversation, Err(Failure::Disconnected));
+	conversation.discard(&on_its_way);
+	// It arrived; or nothing tells, since this computer may have taken it and write it down later: the owner decides.
+	breaks(&mut app, &mut conversation, "one");
+	answer(&mut app, &mut conversation, "a", &["one"], 0, true, false);
+	assert!(conversation.outbox().is_empty());
+	breaks(&mut app, &mut conversation, "two");
+	answer(&mut app, &mut conversation, "a", &["something else"], 0, true, false);
+	assert!(texts(&conversation) == ["two"] && conversation.outbox()[0].in_doubt && !conversation.outbox()[0].sent);
+	let two = conversation.outbox()[0].id.clone();
+	conversation.discard(&two);
+	// Asking: nothing is concluded until the session answers itself; found in its page then, it arrived.
+	breaks(&mut app, &mut conversation, "three");
+	answer(&mut app, &mut conversation, "a", &["three"], 0, true, true);
+	assert!(conversation.is_asking() && texts(&conversation) == ["three"] && conversation.outbox()[0].sent && conversation.outbox()[0].problem.is_none());
+	answer(&mut app, &mut conversation, "a", &[], 0, true, false);
+	assert!(!conversation.is_asking() && conversation.outbox().is_empty());
+	breaks(&mut app, &mut conversation, "four");
+	answer(&mut app, &mut conversation, "a", &[], 0, true, true);
+	assert!(conversation.outbox()[0].sent && conversation.outbox()[0].problem.is_none());
+	answer(&mut app, &mut conversation, "a", &[], 0, true, false);
+	assert!(conversation.outbox()[0].in_doubt);
+	let four = conversation.outbox()[0].id.clone();
+	conversation.discard(&four);
+	// The start alone does not make it the same message; the computer shortens a very long one, and says by how much.
+	let quote = "> the same code ".repeat(100);
+	breaks(&mut app, &mut conversation, &format!("{quote}second"));
+	answer(&mut app, &mut conversation, "a", &[&format!("{quote}first")], 0, false, false);
+	assert!(conversation.outbox().len() == 1 && conversation.outbox()[0].in_doubt);
+	let first = conversation.outbox()[0].id.clone();
+	conversation.discard(&first);
+	for (end, kept) in [("second", ""), ("\u{2764}\u{FE0F}", "\u{2764}")] {
+		breaks(&mut app, &mut conversation, &format!("{quote}{end}"));
+		answer(&mut app, &mut conversation, "a", &[&format!("{quote}{kept}")], end.encode_utf16().count() - kept.encode_utf16().count(), true, false);
+		assert!(conversation.outbox().is_empty());
+	}
+	breaks(&mut app, &mut conversation, "/plan");
+	answer(&mut app, &mut conversation, "a", &[], 0, true, false);
+	assert!(conversation.outbox().len() == 1 && conversation.outbox()[0].in_doubt);
+	let plan = conversation.outbox()[0].id.clone();
+	conversation.discard(&plan);
+	// A fork goes on from the same entries, and does not get what was written for the first conversation.
+	conversation.lost_connection();
+	app.send(&mut conversation, "for a");
+	answer(&mut app, &mut conversation, "b", &[], 0, true, false);
+	assert!(conversation.outbox().is_empty() && conversation.session_id() == Some("b"));
+	assert_eq!(app.kept("a").map(|kept| kept.outbox.into_iter().map(|message| message.text).collect::<Vec<_>>()), Some(vec!["for a".to_owned()]));
+	answer(&mut app, &mut conversation, "a", &[], 0, false, false);
+	assert_eq!(texts(&conversation), ["for a"]);
+	app.breaks(&mut conversation);
+	// A copy that cannot be read while the phone is locked is not replaced, and comes first once it can be.
+	let mut before = Pending::new(id(), "before the lock".into(), vec![]);
+	before.sent = true;
+	app.disk.insert("c".into(), Kept { outbox: vec![before], ..Kept::default() }.bytes());
+	app.unreadable.insert("c".into());
+	answer(&mut app, &mut conversation, "c", &[], 0, false, false);
+	conversation.lost_connection();
+	app.send(&mut conversation, "while locked");
+	assert_eq!(app.kept("c").map(|kept| kept.outbox.len()), Some(1));
+	app.unreadable.remove("c");
+	conversation.unlocked();
+	app.run(&mut conversation);
+	assert_eq!(texts(&conversation), ["before the lock", "while locked"]);
+	assert!(conversation.outbox()[0].sent && conversation.outbox()[0].problem.is_none());
+	answer(&mut app, &mut conversation, "c", &[], 0, false, false);
+	assert!(conversation.outbox()[0].in_doubt && conversation.outbox()[1].problem.is_none());
+	assert_eq!(app.kept("c").map(|kept| kept.outbox.len()), Some(2));
+}
+
+// MARK: Asking (CONTRACT 3d) and the gap of a break
+
+/// While the computer asks the session (an early follow), its page from the file is kept unseen: the copy shows, a fork
+/// it tells of takes nothing away, nothing is on disk, nothing goes out and no older page is read. The session's own
+/// snapshot is read together with that page, once (reviews of the Swift twin, P0 and P1).
+#[test]
+fn while_the_computer_asks_what_comes_is_kept_unseen() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, true, json!({"sessionId": "a", "taken": []})));
+	let number = app.send(&mut conversation, "waits in line");
+	app.receive(&mut conversation, status(json!({"taken": [{"submission": number, "text": "waits in line"}]})));
+	app.answer(&mut conversation, ack());
+	assert!(conversation.outbox()[0].taken);
+	let copy_of_a = app.disk.get("a").cloned();
+
+	// The file's page tells of a fork and of newer entries: kept unseen.
+	app.receive(&mut conversation, snapshot(vec![said("e1"), said("e2")], true, false, json!({"sessionId": "b", "asking": true, "title": "Busy"})));
+	assert!(conversation.is_asking() && conversation.status().title.as_deref() == Some("Busy"));
+	assert!(conversation.entries().iter().map(|entry| entry.id.as_str()).eq(["e1"]) && conversation.session_id() == Some("a"));
+	assert!(conversation.outbox()[0].taken && app.disk.get("a") == copy_of_a.as_ref() && !app.disk.contains_key("b"));
+	// What is written meanwhile waits; no older page is read.
+	app.send(&mut conversation, "written while it asks");
+	conversation.load_older();
+	app.run(&mut conversation);
+	assert!(app.calls.is_empty());
+
+	// The session's own snapshot, an increment on that page: the fork keeps the line, number and all.
+	app.receive(&mut conversation, snapshot(vec![said("e3")], false, false, json!({"sessionId": "b", "taken": [{"submission": number, "text": "waits in line"}]})));
+	assert_eq!(conversation.entries().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e1", "e2", "e3"]);
+	assert!(conversation.session_id() == Some("b") && conversation.outbox()[0].taken);
+	assert!(app.kept("b").is_some_and(|kept| kept.entries.iter().any(|entry| entry.id == "e3")));
+	// What waited to be sent stays with the conversation it was written for.
+	let kept_a = app.kept("a").expect("a's copy");
+	assert!(kept_a.entries.iter().all(|entry| entry.id == "e1") && kept_a.outbox.iter().any(|message| message.text == "written while it asks"));
+	assert!(app.prompts().is_empty());
+}
+
+/// A break whose history is not read yet holds back only what went out before it: a message sent after it, and taken
+/// back at the terminal, is told as taken back at once (review of the Swift twin, P1).
+#[test]
+fn a_gap_holds_back_only_what_went_out_before_it() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "taken": []})));
+	app.receive(&mut conversation, snapshot(vec![said("e9")], true, true, json!({"sessionId": "a", "taken": []})));
+	let number = app.send(&mut conversation, "after the break");
+	app.receive(&mut conversation, status(json!({"taken": [{"submission": number, "text": "after the break"}]})));
+	app.answer(&mut conversation, ack());
+	app.receive(&mut conversation, status(json!({"taken": []})));
+	assert!(conversation.outbox()[0].taken_back);
+}
+
+/// A message listed before a break is written meanwhile, and much work after it, so that the newest page does not
+/// reach it: it is not taken back. The pages above are read, by the core, until the entry known before the break; its
+/// number is found there. The early page's reset counts for the live increment (reviews of the Swift twin).
+#[test]
+fn a_gap_is_read_before_anything_is_concluded() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "taken": []})));
+	let number = app.send(&mut conversation, "listed");
+	app.receive(&mut conversation, status(json!({"taken": [{"submission": number, "text": "listed"}]})));
+	app.answer(&mut conversation, ack());
+	app.breaks(&mut conversation);
+	// Asking: the newest page from the file, reset; then the session's increment.
+	app.receive(&mut conversation, snapshot(vec![said("e8")], true, true, json!({"sessionId": "a", "asking": true})));
+	app.receive(&mut conversation, snapshot(vec![said("e9")], false, false, json!({"sessionId": "a", "taken": []})));
+	assert!(conversation.outbox()[0].taken && conversation.outbox()[0].problem.is_none());
+	assert!(app.kept("a").is_some_and(|kept| kept.gap.as_deref() == Some("e1")));
+	// The core reads the page above, which has the message's entry and the end of the gap.
+	let page = json!({"entries": [said("e1"), user("u1", "listed", Some(&number)), said("e7")], "leafId": null, "hasMore": true});
+	let Command::History(_) = app.answer(&mut conversation, Ok(page)) else { panic!("the page above") };
+	assert!(conversation.outbox().is_empty() && app.kept("a").is_some_and(|kept| kept.gap.is_none()));
+	assert!(app.calls.is_empty());
+}
+
+// MARK: Changes of a waiting message (CONTRACT 3e)
+
+/// Editing is offered where the session's own `ready` says it takes it: not before, not where it leaves it out, and
+/// again only after the next follow's; only our messages, and not while a change of it is open.
+#[test]
+fn editing_is_offered_where_the_session_says_so() {
+	let (mut app, mut pc) = (App::default(), Pc::knowing_numbers());
+	let mut conversation = app.open(1, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	let ours = app.send(&mut conversation, "ours");
+	app.exchange(&mut conversation, &mut pc);
+	assert!(!conversation.can_edit(&ours));
+	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true}));
+	assert!(conversation.can_edit(&ours) && !conversation.can_edit("another"));
+	assert!(conversation.line().iter().any(|item| item.message.as_deref() == Some(ours.as_str()) && item.editable));
+	assert!(conversation.shown_outbox().is_empty());
+	conversation.follow();
+	app.run(&mut conversation);
+	assert!(!conversation.can_edit(&ours));
+	app.exchange(&mut conversation, &mut pc);
+	app.receive(&mut conversation, json!({"type": "ready"}));
+	assert!(!conversation.can_edit(&ours));
+}
+
+/// A change is on disk before it goes and stays until its outcome is known. Taken: the message has the new words. The
+/// agent had it already, or the computer refused: the words come back, once, from one place, on disk with the number.
+/// No answer, and the entry in the old words: it did not take (reviews of the Swift twin, P1).
+#[test]
+fn a_change_is_kept_until_its_outcome_is_known() {
+	let (mut app, mut pc) = (App::default(), Pc { edits: true, ..Pc::knowing_numbers() });
+	let mut conversation = app.open(1, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true}));
+	assert_eq!(conversation.edit("not ours", "x".into(), None), Err(EditError::NotEditable));
+	let number = app.send(&mut conversation, "old words");
+	app.exchange(&mut conversation, &mut pc);
+
+	// Taken: the new words, where it stands.
+	app.holds_saves = true;
+	conversation.edit(&number, "new words".into(), None).expect("a change of ours");
+	app.run(&mut conversation);
+	assert!(app.calls.is_empty() && !conversation.can_edit(&number));
+	assert!(Kept::read(&app.held[0].2).is_some_and(|kept| kept.outbox[0].editing.as_ref().is_some_and(|edit| edit.text == "new words")));
+	app.write_held(&mut conversation);
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.outbox()[0].text == "new words" && conversation.outbox()[0].editing.is_none());
+	assert_eq!(conversation.line()[0].text, "new words");
+
+	// The agent had it already: the words come back.
+	pc.edits = false;
+	conversation.edit(&number, "too late".into(), None).expect("a change");
+	app.run(&mut conversation);
+	app.exchange(&mut conversation, &mut pc);
+	assert_eq!(conversation.edits_not_taken().iter().map(|change| change.edit.text.as_str()).collect::<Vec<_>>(), ["too late"]);
+	assert!(app.kept("a").is_some_and(|kept| kept.edits_not_taken[0].submission == number));
+	conversation.gave_back(&number);
+	app.run(&mut conversation);
+	assert!(conversation.edits_not_taken().is_empty() && app.kept("a").is_some_and(|kept| kept.edits_not_taken.is_empty()));
+
+	// Refused: nothing changed, the change ends, and the words come back.
+	conversation.edit(&number, "refused".into(), None).expect("a change");
+	app.run(&mut conversation);
+	app.answer(&mut conversation, Err(Failure::Refused("no".into())));
+	assert!(conversation.outbox()[0].editing.is_none() && conversation.edits_not_taken().len() == 1);
+	conversation.gave_back(&number);
+
+	// No answer, and its entry in the old words: it did not take.
+	conversation.edit(&number, "lost".into(), None).expect("a change");
+	app.run(&mut conversation);
+	pc.lost = Lost::Answer;
+	app.breaks(&mut conversation);
+	app.receive(&mut conversation, entry(user("u1", "new words", Some(&number))));
+	assert!(conversation.outbox().is_empty() && conversation.edits_not_taken()[0].edit.text == "lost");
+}
+
+/// The line tells each waiting message once, in the agent's order: ours with all their words, the others by a label;
+/// the outbox shows what the line does not.
+#[test]
+fn the_line_shows_each_message_once() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a", "taken": []})));
+	let long = format!("first line\n{}", "more ".repeat(100));
+	let ours = app.send(&mut conversation, &long);
+	let waiting = json!([{"text": "from the terminal", "kind": "steering"}, {"text": "first line", "kind": "followUp", "submission": ours}]);
+	app.receive(&mut conversation, status(json!({"taken": [{"submission": ours, "text": "first line"}], "waiting": waiting})));
+	app.answer(&mut conversation, ack());
+	let other = app.send(&mut conversation, "not yet taken");
+	let line = conversation.line();
+	assert_eq!(line.iter().map(|item| (item.text.as_str(), item.message.as_deref())).collect::<Vec<_>>(), [("from the terminal", None), (long.as_str(), Some(ours.as_str()))]);
+	assert_eq!(conversation.shown_outbox().iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), [other.as_str()]);
+}
+
+// MARK: Keeping
+
+/// A session that does not know its conversation yet sends nothing: what is written is noted by its process and
+/// folder, and goes once the conversation is known, noted under it; the note goes once that is on disk.
+#[test]
+fn a_message_to_a_starting_session_waits_until_it_can_be_noted() {
+	let mut app = App::default();
+	let mut conversation = app.open(9, None);
+	conversation.folder = Some("/work".into());
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({})));
+	app.send(&mut conversation, "early words");
+	assert!(app.calls.is_empty() && conversation.outbox()[0].waits == Some(Waits::Starting));
+	let note = app.notes.get(&9).and_then(|bytes| Note::read(bytes)).expect("a note");
+	assert!(note.folder.as_deref() == Some("/work") && note.text() == "early words");
+	app.receive(&mut conversation, status(json!({"sessionId": "s"})));
+	assert!(app.kept("s").is_some_and(|kept| kept.outbox.len() == 1) && !app.notes.contains_key(&9));
+	assert_eq!(app.prompts().iter().map(|prompt| prompt.message.as_str()).collect::<Vec<_>>(), ["early words"]);
+}
+
+/// What was written before a restart in a session that did not know its conversation comes back as a draft, never
+/// sent by itself; its note stays until the draft is sent or let go.
+#[test]
+fn what_was_written_before_a_restart_is_a_draft() {
+	let mut app = App::default();
+	let mut conversation = app.open(9, Some("s"));
+	let note = Note { pid: 9, folder: Some("/work".into()), messages: vec![Pending::new(id(), "draft".into(), vec![])] };
+	app.notes.insert(9, note.bytes());
+	conversation.restore(note);
+	assert_eq!(conversation.held_messages(), 1);
+	assert_eq!(conversation.take_draft().map(|(text, _)| text), Some("draft".to_owned()));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "s"})));
+	assert!(app.calls.is_empty() && app.notes.contains_key(&9));
+	conversation.send(id(), "draft, and more".into(), vec![], true);
+	app.run(&mut conversation);
+	assert!(!app.notes.contains_key(&9) && conversation.held_messages() == 0);
+	let mut other = app.open(8, Some("t"));
+	other.restore(Note { pid: 8, folder: None, messages: vec![Pending::new(id(), "let go".into(), vec![])] });
+	app.notes.insert(8, vec![]);
+	other.take_draft();
+	other.settle_draft();
+	app.run(&mut other);
+	assert!(!app.notes.contains_key(&8));
+}
+
+/// A message that could not be written down does not go out, and says why; it is tried again in a while.
+#[test]
+fn what_cannot_be_written_down_is_not_sent() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	app.refuses = Some("the folder takes nothing".into());
+	app.send(&mut conversation, "kept?");
+	assert!(app.calls.is_empty() && !conversation.outbox()[0].sent);
+	assert!(conversation.unkept().is_some_and(|why| why.contains("the folder takes nothing")));
+	let (wake, after_ms) = *app.wakes.last().expect("a try later");
+	assert_eq!(after_ms, 5_000);
+	app.refuses = None;
+	conversation.woke(wake);
+	app.run(&mut conversation);
+	assert_eq!(app.prompts().len(), 1);
+}
+
+// MARK: Following
+
+/// A follow refused, or answered and closed, is not asked for again at once: each next one waits twice as long, up to
+/// half a minute, until the session tells something of itself.
+#[test]
+fn a_follow_that_keeps_closing_waits() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	conversation.follow();
+	app.run(&mut conversation);
+	app.answer(&mut conversation, Err(Failure::Refused("not now".into())));
+	assert_eq!(app.wakes.last().map(|(_, after)| *after), Some(2_000));
+	conversation.follow();
+	app.run(&mut conversation);
+	assert!(app.calls.is_empty());
+	let (wake, _) = *app.wakes.last().expect("a wake");
+	conversation.woke(wake);
+	app.run(&mut conversation);
+	let Command::Follow(follow) = app.answer(&mut conversation, Ok(json!({"entries": [], "reset": true, "hasMore": false, "status": {"sessionId": "a"}}))) else { panic!("a follow") };
+	assert_eq!(follow.early, Some(true));
+	conversation.refused();
+	app.run(&mut conversation);
+	assert_eq!(app.wakes.last().map(|(_, after)| *after), Some(4_000));
+	// The session tells something of itself: the wait is over.
+	conversation.follow();
+	app.run(&mut conversation);
+	app.receive(&mut conversation, status(json!({"working": true})));
+	assert!(matches!(app.calls.front(), Some((_, Command::Follow(_)))));
+}
+
+// MARK: The app ends at each step
+
+/// What the session did with what it took while the app was away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Away {
+	Nothing,
+	Wrote,
+	/// The owner took it back at the terminal.
+	TookBack,
+}
+
+/// The app ends at each step of a message's way and opens again, with a session that knows numbers and an older one;
+/// the session may write down what it took, or the owner take it back at the terminal. One entry, or a question to the
+/// owner, never two, never none; and nothing the owner took back.
+#[test]
+fn a_message_ends_as_one_entry_or_a_question() {
+	const TEXT: &str = "the message";
+	for numbers in [true, false] {
+		for step in 0..5 {
+			for away in [Away::Nothing, Away::Wrote, Away::TookBack] {
+				let mut app = App::default();
+				let mut pc = Pc { numbers, ..Pc::default() };
+				pc.entries = vec![said("before")];
+				let mut conversation = app.open(1, Some("a"));
+				app.follow(&mut conversation, &mut pc);
+				// Its way, as far as `step`: kept; marked sent; taken; answered; written down. What is on disk is what the
+				// app wrote before it ended.
+				app.holds_saves = true;
+				conversation.send(id(), TEXT.into(), vec![], false);
+				app.run(&mut conversation);
+				let (kept, marked) = (app.held.remove(0), app.held.remove(0));
+				app.held.clear();
+				app.holds_saves = false;
+				app.write(&mut conversation, kept.0, kept.1, kept.2);
+				if step >= 1 {
+					app.write(&mut conversation, marked.0, marked.1, marked.2);
+					app.run(&mut conversation);
+					let (call, command) = app.calls.pop_front().expect("it goes out");
+					if step >= 2 {
+						let (frames, answer) = pc.take(&command);
+						for frame in frames {
+							app.receive(&mut conversation, frame);
+						}
+						if step >= 3 {
+							conversation.answered(call, answer.expect("answered").map(Some));
+							app.run(&mut conversation);
+						}
+						if step >= 4 {
+							for frame in pc.writes(0, TEXT, "u1") {
+								app.receive(&mut conversation, frame);
+							}
+						}
+					}
+				}
+				drop(conversation);
+				app.calls.clear();
+				match away {
+					Away::Nothing => {}
+					Away::Wrote if !pc.line.is_empty() => {
+						pc.writes(0, TEXT, "u1");
+					}
+					Away::Wrote => {}
+					Away::TookBack => pc.line.clear(),
+				}
+				pc.entries.push(said("much later"));
+				// Opened again: the follow, then what goes out, until nothing more does; the session goes on.
+				let mut opened = app.open(1, Some("a"));
+				app.follow(&mut opened, &mut pc);
+				app.exchange(&mut opened, &mut pc);
+				while !pc.line.is_empty() {
+					for frame in pc.writes(0, TEXT, &id()) {
+						app.receive(&mut opened, frame);
+					}
+				}
+				app.receive(&mut opened, entry(said("answer")));
+				let entries = pc.entries.iter().filter(|entry| entry["message"]["content"][0]["text"] == TEXT).count();
+				let asked = opened.outbox().iter().any(|message| message.text == TEXT && message.asks());
+				let waits = opened.outbox().iter().any(|message| message.text == TEXT && !message.asks());
+				let case = format!("numbers {numbers}, ended after step {step}, away {away:?}");
+				assert!(entries <= 1, "two entries: {case}");
+				if away == Away::TookBack && (2..4).contains(&step) {
+					// The owner's choice holds: nothing goes in again. Where numbers tell it, the owner hears of it; an older
+					// session cannot tell, and what it took stays shown as taken (CONTRACT 3c).
+					assert!(entries == 0 && (asked || !numbers && waits), "{entries} entries, asked {asked}, waits {waits}: {case}");
+				} else {
+					assert!(!waits && (entries == 1 || asked), "{entries} entries, asked {asked}, waits {waits}: {case}");
+				}
+			}
+		}
+	}
+}
+
+/// One message is on its way at a time: a second send, and a snapshot that comes while the first is written down,
+/// neither send it again nor doubt it.
+#[test]
+fn one_message_goes_at_a_time() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	app.holds_saves = true;
+	app.send(&mut conversation, "first");
+	app.send(&mut conversation, "second");
+	app.receive(&mut conversation, snapshot(vec![], false, false, json!({"sessionId": "a"})));
+	assert!(conversation.outbox()[0].sent && conversation.outbox()[0].problem.is_none() && !conversation.outbox()[1].sent);
+	app.write_held(&mut conversation);
+	assert_eq!(app.calls.len(), 1);
+	let Command::Prompt(first) = app.answer(&mut conversation, ack()) else { panic!("a prompt") };
+	let Command::Prompt(second) = app.answer(&mut conversation, ack()) else { panic!("a prompt") };
+	assert_eq!((first.message.as_str(), second.message.as_str()), ("first", "second"));
+}
+
+/// A session that only reads takes no messages: they wait until it takes them, rather than be refused for good.
+#[test]
+fn a_message_waits_for_a_session_that_takes_it() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	conversation.set_takes_messages(false);
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	app.send(&mut conversation, "later");
+	assert!(app.calls.is_empty() && conversation.is_sending());
+	conversation.set_takes_messages(true);
+	app.run(&mut conversation);
+	assert_eq!(app.prompts().len(), 1);
+}
+
+/// A draft written for one conversation is not sent to the one the terminal goes on with.
+#[test]
+fn what_is_written_goes_only_where_it_was_written_for() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	let written_for = crate::drafts::key(conversation.session_id(), conversation.pid);
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "b"})));
+	assert!(conversation.send_for(&written_for, id(), "for a".into(), vec![], false).is_err());
+	assert!(conversation.outbox().is_empty());
+	assert!(conversation.send_for("b", id(), "for b".into(), vec![], false).is_ok());
+	assert_eq!(texts(&conversation), ["for b"]);
+}

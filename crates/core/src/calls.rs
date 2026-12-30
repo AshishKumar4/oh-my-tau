@@ -69,7 +69,7 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
-	use crate::conversation::Conversation;
+	use crate::conversation::{Conversation, Effect};
 	use crate::copy::Found;
 
 	/// A follow is answered, and an entry the computer sent after that answer comes in the same read. The entry
@@ -77,16 +77,16 @@ mod tests {
 	#[test]
 	fn an_answer_lands_before_what_came_after_it() {
 		let conversation = Rc::new(RefCell::new(Conversation::new(7, Some("s".into()), Found::Nothing)));
+		conversation.borrow_mut().follow();
+		let effects = conversation.borrow_mut().effects();
+		let follow = effects.iter().find_map(|effect| if let Effect::Call { call, .. } = effect { Some(*call) } else { None }).expect("a follow");
 		let mut calls = Calls::default();
 		let id = calls.next_id();
 		let target = conversation.clone();
 		calls.wait(
 			id.clone(),
 			Some(7),
-			Box::new(move |outcome| {
-				let snapshot = serde_json::from_value(outcome.expect("an answer").expect("data")).expect("a snapshot");
-				target.borrow_mut().apply(snapshot);
-			}),
+			Box::new(move |outcome| target.borrow_mut().answered(follow, outcome)),
 		);
 		let old = json!({"type": "message", "id": "a", "message": {"role": "user", "content": [{"type": "text", "text": "old"}]}});
 		let answer = json!({"entries": [old], "reset": true, "hasMore": false, "status": {"sessionId": "s"}});

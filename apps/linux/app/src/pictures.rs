@@ -18,7 +18,7 @@ pub fn strip(images: &[Image]) -> gtk::Widget {
 		let data = image.data.clone();
 		let shown = button.downgrade();
 		glib::spawn_future_local(async move {
-			let texture = gio::spawn_blocking(move || gdk::Texture::from_bytes(&glib::Bytes::from_owned(glib::base64_decode(&data)))).await.expect("reading a picture does not panic");
+			let texture = gio::spawn_blocking(move || gdk::Texture::from_bytes(&glib::Bytes::from(&*data))).await.expect("reading a picture does not panic");
 			let Some(button) = shown.upgrade() else { return };
 			match texture {
 				Ok(texture) => {
