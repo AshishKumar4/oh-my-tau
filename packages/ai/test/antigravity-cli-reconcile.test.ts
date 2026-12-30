@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+	handoffPrompt,
 	ledgerDrift,
 	ledgerEntries,
 	PROMPT_BUDGET_BYTES,
@@ -157,5 +158,20 @@ describe("antigravity-cli planTurn", () => {
 		expect(text).not.toContain("reply 0 ");
 		expect(Buffer.byteLength(text)).toBeLessThan(PROMPT_BUDGET_BYTES);
 		expect(updatePrompt([], [])).toEqual({ blocks: [], omitted: 0 });
+	});
+
+	it("briefs a fresh conversation on restated words instead of counting them as the new input", () => {
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated: UserMessage = {
+			role: "user",
+			content: `<user-words>${"w".repeat(60_000)}</user-words>`,
+			attribution: "agent",
+			restated: true,
+			timestamp: 0,
+		};
+		const { blocks } = handoffPrompt([...turn(), restated, user(paste)]);
+		const texts = blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
+		expect(texts.at(-1)).toBe(paste);
+		expect(texts.join("")).toContain("<user-words>");
 	});
 });

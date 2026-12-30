@@ -69,10 +69,13 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	if (!ledger) return fresh("no live conversation");
 	const last = ledger.entries.at(-1);
 	let after: readonly Message[] = messages;
+	let withheld: UserMessage[] = [];
 	if (last) {
 		const anchor = anchorIndex(messages, last);
-		if (anchor >= 0) after = messages.slice(anchor + 1);
-		else {
+		if (anchor >= 0) {
+			after = messages.slice(anchor + 1);
+			withheld = withheldInput(messages, anchor, ledger);
+		} else {
 			const summaryAt = messages.findLastIndex(
 				message => isCompactionSummary(message) && message.historyRewriteAt > last.timestamp,
 			);
@@ -117,17 +120,29 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		kind: "resume",
 		toolResult,
 		foreign: rest.slice(0, split),
-		input: [...withheldInput(messages, ledger), ...input],
+		input: [...withheld, ...input],
 	};
 }
 
-/** Restated words a step held back, still in the transcript before what agy holds; see {@link Ledger.withheld}. */
-function withheldInput(messages: readonly Message[], ledger: Ledger): InputMessage[] {
-	const withheld = new Set(ledger.withheld);
-	if (withheld.size === 0) return [];
-	return messages.filter(
-		(message): message is UserMessage => isRestated(message) && withheld.has(messageDigest(message)),
-	);
+/**
+ * Restated words a step held back ({@link Ledger.withheld}): the newest restatements before what agy holds (`end`),
+ * one for each digest withheld, since a restatement of unchanged words repeats an earlier one already sent.
+ */
+function withheldInput(messages: readonly Message[], end: number, ledger: Ledger): UserMessage[] {
+	const owed = new Map<string, number>();
+	for (const digest of ledger.withheld ?? []) owed.set(digest, (owed.get(digest) ?? 0) + 1);
+	const found: UserMessage[] = [];
+	for (let index = end - 1; index >= 0 && owed.size > 0; index--) {
+		const message = messages[index]!;
+		if (!isRestated(message)) continue;
+		const digest = messageDigest(message);
+		const left = owed.get(digest);
+		if (left === undefined) continue;
+		if (left > 1) owed.set(digest, left - 1);
+		else owed.delete(digest);
+		found.unshift(message);
+	}
+	return found;
 }
 
 /** Earlier words restated for agy after its own compaction ({@link UserMessage.restated}). */
@@ -336,8 +351,9 @@ export function handoffPrompt(messages: readonly Message[]): {
 	omitted: number;
 	truncated: number;
 } {
+	// Restated words are earlier words, not the new input: the brief carries them.
 	let split = messages.length;
-	while (split > 0 && isInputMessage(messages[split - 1]!)) split--;
+	while (split > 0 && isInputMessage(messages[split - 1]!) && !isRestated(messages[split - 1]!)) split--;
 	const input = messages.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
 	const inputBytes = textBytes(input);
 	if (inputBytes > PROMPT_BUDGET_BYTES) {
@@ -555,18 +571,20 @@ function capText(blocks: ContentBlock[], limit: number): ContentBlock[] {
 }
 
 /**
- * The blocks of `input` in order, as one prompt holds them beside `beside`: agy keeps only a prompt's first
- * {@link PROMPT_BUDGET_BYTES}, and the input itself has the room first, so restated words are cut to what is left.
+ * What of `input` one prompt takes beside `beside`, and the restated words it leaves for the next input. agy keeps only
+ * a prompt's first {@link PROMPT_BUDGET_BYTES}; the input itself has that room first, and restated words go whole or
+ * wait, never cut, so a replay of agy's saved conversation reads them as they were sent.
  */
-export function inputPrompt(input: readonly InputMessage[], beside: readonly ContentBlock[]): ContentBlock[] {
-	const fresh = input.filter(message => !isRestated(message)).flatMap(inputBlocks);
-	let room = Math.max(0, PROMPT_BUDGET_BYTES - textBytes(beside) - textBytes(fresh));
-	return input.flatMap(message => {
-		if (!isRestated(message)) return inputBlocks(message);
-		const blocks = capText(inputBlocks(message), room);
-		room = Math.max(0, room - textBytes(blocks));
-		return blocks;
-	});
+export function promptInput(
+	input: readonly InputMessage[],
+	beside: readonly ContentBlock[],
+): { send: InputMessage[]; withheld: InputMessage[] } {
+	const restated = input.filter(isRestated);
+	const fits =
+		restated.length === 0 || textBytes(beside) + textBytes(input.flatMap(inputBlocks)) <= PROMPT_BUDGET_BYTES;
+	return fits
+		? { send: [...input], withheld: [] }
+		: { send: input.filter(message => !isRestated(message)), withheld: restated };
 }
 
 function textBytes(blocks: readonly ContentBlock[]): number {
@@ -626,17 +644,18 @@ export function textBlockCount(blocks: readonly ContentBlock[]): number {
 }
 
 /**
- * How many of `input` agy already received, given the text blocks it replayed from its saved conversation: a step
- * an exit or a failure cut short sent them. The blocks past the `recorded` ones must be that input in order, apart
- * from continue prompts and updates; otherwise agy holds input the transcript does not, such as turns a rollback
- * dropped, and the result is undefined. A step recorded by an older build counts no blocks: agy then received the
- * longest leading part of `input` that ends its replay.
+ * What of `input` agy still lacks, given the text blocks it replayed from its saved conversation: a step an exit or a
+ * failure cut short sent the rest. The blocks past the `recorded` ones must be that input in order, apart from
+ * continue prompts, updates, and restated words the step held back ({@link promptInput}: they go whole or wait), which
+ * agy still lacks; otherwise agy holds input the transcript does not, such as turns a rollback dropped, and the result
+ * is undefined. A step recorded by an older build counts no blocks: agy then received the longest leading part of
+ * `input` that ends its replay.
  */
-export function receivedInput(
+export function owedInput(
 	input: readonly InputMessage[],
 	replayed: readonly string[],
 	recorded: number | undefined,
-): number | undefined {
+): InputMessage[] | undefined {
 	const texts = input.map(message =>
 		inputBlocks(message).flatMap(block => (block.type === "text" ? [block.text] : [])),
 	);
@@ -645,11 +664,12 @@ export function receivedInput(
 			if (texts[count - 1]?.length === 0) continue;
 			const tail = texts.slice(0, count).flat();
 			const start = replayed.length - tail.length;
-			if (start >= 0 && tail.every((text, index) => replayed[start + index] === text)) return count;
+			if (start >= 0 && tail.every((text, index) => replayed[start + index] === text)) return input.slice(count);
 		}
-		return 0;
+		return [...input];
 	}
 	if (replayed.length < recorded) return undefined;
+	const held: InputMessage[] = [];
 	let taken = 0;
 	let next = 0;
 	let updating = false;
@@ -658,8 +678,12 @@ export function receivedInput(
 			updating = text !== UPDATE_CLOSE;
 			continue;
 		}
-		// A message without text reaches agy only as images, which a load does not count.
-		if (next === 0) while (texts[taken]?.length === 0) taken++;
+		if (next === 0) {
+			// A message without text reaches agy only as images, which a load does not count.
+			while (texts[taken]?.length === 0) taken++;
+			while (taken < input.length && isRestated(input[taken]!) && texts[taken]![0] !== text)
+				held.push(input[taken++]!);
+		}
 		const message = texts[taken];
 		if (message?.[next] === text) {
 			next++;
@@ -669,7 +693,7 @@ export function receivedInput(
 			}
 		} else if (next > 0 || text !== CONTINUE_PROMPT) return undefined;
 	}
-	return next === 0 && !updating ? taken : undefined;
+	return next === 0 && !updating ? [...held, ...input.slice(taken)] : undefined;
 }
 
 /** Whether a transcript message can be sent directly as ACP user input. */
