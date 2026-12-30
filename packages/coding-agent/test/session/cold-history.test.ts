@@ -217,3 +217,77 @@ it("leaves history cold and rewrites it when a task result's details hold a bigi
 	expect(JSON.stringify(reopened.getEntry(task))).toContain("12345678901234567890");
 	await reopened.close();
 });
+
+it("saves a journal whole before appending when its last record ends without a newline", async () => {
+	await using root = await TempDir.create("@pi-cold-unterminated-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+	}
+	await writer.close();
+	// Another writer left the last reply split before its closing brace, with no newline after it.
+	const text = fs.readFileSync(sessionFile, "utf8").replace(/}\n$/, "\n}");
+	fs.writeFileSync(sessionFile, text);
+
+	const reader = await SessionManager.open(sessionFile);
+	expect(reader.getEntriesView()).toHaveLength(60);
+	// Branching back to the last question leaves the reply it had on another branch.
+	reader.branch(users[29]!);
+	const appended = reader.appendMessage(assistantMsg("another answer"));
+	await reader.rewriteEntries();
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntriesView()).toHaveLength(61);
+	expect(JSON.stringify(reopened.getEntry(replies[29]!))).toContain(`answer 29 ${"a".repeat(2000)}`);
+	expect(reopened.getEntry(appended)).toBeDefined();
+	await reopened.close();
+});
+
+it("appends after a whole last record that ends without a newline on a line of its own", async () => {
+	await using root = await TempDir.create("@pi-cold-no-newline-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	writer.appendMessage(userMsg("question"));
+	const reply = writer.appendMessage(assistantMsg("answer"));
+	await writer.close();
+	fs.writeFileSync(sessionFile, fs.readFileSync(sessionFile, "utf8").replace(/\n$/, ""));
+
+	const reader = await SessionManager.open(sessionFile);
+	const next = reader.appendMessage(userMsg("next question"));
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntry(reply)).toBeDefined();
+	expect(reopened.getEntry(next)).toBeDefined();
+	await reopened.close();
+});
+
+it("leaves history of a journal with CRLF line ends on disk, and rewrites it whole", async () => {
+	await using root = await TempDir.create("@pi-cold-crlf-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+	}
+	writer.appendCompaction("summary of turns 0-24", undefined, users[25]!, 1000);
+	await writer.close();
+	fs.writeFileSync(sessionFile, fs.readFileSync(sessionFile, "utf8").replaceAll("\n", "\r\n"));
+
+	const reader = await SessionManager.open(sessionFile);
+	expect(coldCount(reader)).toBeGreaterThanOrEqual(25);
+	await reader.rewriteEntries();
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntriesView()).toHaveLength(61);
+	expect(JSON.stringify(reopened.getEntry(replies[3]!))).toContain(`answer 3 ${"a".repeat(2000)}`);
+	await reopened.close();
+});

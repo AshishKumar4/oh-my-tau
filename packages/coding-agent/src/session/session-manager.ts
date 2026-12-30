@@ -2957,7 +2957,8 @@ export class SessionManager {
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+		// A file that does not end at a line's end is saved whole before anything is appended to it.
+		this.#rewriteRequired = migrated || loaded.malformedRecords > 0 || loaded.unterminated;
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;

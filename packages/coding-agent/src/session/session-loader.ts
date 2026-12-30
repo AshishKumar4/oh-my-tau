@@ -111,6 +111,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	yieldEveryEntries?: number;
 	/** Called once for every malformed JSONL record skipped by the stream. */
 	onMalformedRecord?: () => void;
+	/** Called when the file's last record ends without a newline. */
+	onUnterminated?: () => void;
 	/** Rethrow missing source instead of visiting nothing (fork backstop). */
 	throwIfMissing?: boolean;
 	/**
@@ -135,6 +137,8 @@ export interface SessionLoadResult {
 	sourceSize?: number | null;
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
+	/** Whether the data ends without a newline: a line appended to it would run on in its last record's line. */
+	unterminated: boolean;
 }
 
 function splitTitleSlot(content: string): { body: string; slot: SessionTitleUpdate | undefined } {
@@ -178,6 +182,7 @@ export function parseSessionContent(content: string): SessionLoadResult {
 		malformedRecords,
 		sourceSize: Buffer.byteLength(content, "utf8"),
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
+		unterminated: content.length > 0 && !content.endsWith("\n"),
 	};
 }
 
@@ -396,6 +401,7 @@ export async function visitEntriesFromFileStream(
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
 		if (!stopped && !sink.isEmpty) {
+			options.onUnterminated?.();
 			sink.append(LF);
 			await drain(true);
 		}
@@ -420,6 +426,7 @@ export async function loadEntriesFromFileStream(
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
+	let unterminated = false;
 	const titleSlot = await visitEntriesFromFileStream(
 		filePath,
 		entry => {
@@ -428,6 +435,9 @@ export async function loadEntriesFromFileStream(
 		{
 			onMalformedRecord: () => {
 				malformedRecords++;
+			},
+			onUnterminated: () => {
+				unterminated = true;
 			},
 			throwIfMissing: options?.throwIfMissing,
 			onBytesConsumed: bytes => {
@@ -441,6 +451,7 @@ export async function loadEntriesFromFileStream(
 		malformedRecords,
 		sourceSize: bytesConsumed,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
+		unterminated,
 	};
 }
 /** Exported for compaction.test.ts */
@@ -521,6 +532,7 @@ export async function loadSessionFile(
 				malformedRecords: 0,
 				sourceSize: null,
 				invalidHeader: false,
+				unterminated: false,
 			};
 		}
 		throw err;

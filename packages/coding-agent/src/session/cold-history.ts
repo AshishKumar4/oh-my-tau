@@ -225,6 +225,11 @@ export function materializeEntry(entry: SessionEntry): SessionEntry {
 	return parsed;
 }
 
+/** JSON's whitespace: a record may carry it around its value, as a line ending in CRLF does. */
+function isJsonSpace(byte: number): boolean {
+	return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
+}
+
 /** Whether `line` is a session file's title slot or header, the lines ahead of its entries. */
 function isFilePrefix(line: Buffer): boolean {
 	let value: unknown;
@@ -285,12 +290,14 @@ class LinePairing {
 			this.#paired = true;
 			// A whole record opens and closes the line. One split over lines cannot pass this and the rule below: a
 			// line closing a value followed by one opening a value only happens between records.
-			if (line[0] !== 0x7b || line[line.length - 1] !== 0x7d) this.file.wholeRecords = false;
+			const start = line.findIndex(byte => !isJsonSpace(byte));
+			const end = line.findLastIndex(byte => !isJsonSpace(byte));
+			if (line[start] !== 0x7b || line[end] !== 0x7d) this.file.wholeRecords = false;
 			return;
 		}
 		// Blank lines, and the title slot and header ahead of the entries, pair with nothing; any other line is a
 		// record the entries do not hold as it stands, or a piece of one.
-		if (line.length > 0 && (this.#paired || !isFilePrefix(line))) this.file.wholeRecords = false;
+		if (!line.every(isJsonSpace) && (this.#paired || !isFilePrefix(line))) this.file.wholeRecords = false;
 	}
 }
 
