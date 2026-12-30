@@ -1,0 +1,642 @@
+/* The app's own pieces. Colors come from the theme as variables: --page, --ink, --magenta2 and the rest, and
+   --hue for the color a name has. */
+
+window.omoi {
+  background-color: var(--page);
+}
+
+/* The sidebar: a ground of its own, no lines. */
+.sidebar-pane {
+  background-color: var(--side);
+}
+.sidebar-pane headerbar {
+  background: none;
+  box-shadow: none;
+  min-height: 44px;
+}
+/* The bar's own 6 px and these make the 14 px of every row below. */
+.sidebar-pane headerbar .brand {
+  margin-left: 8px;
+}
+.sidebar-pane headerbar .computer-name {
+  margin-right: 8px;
+}
+.brand {
+  font-weight: 700;
+}
+.brand-mark {
+  color: #ffc06a;
+}
+.computer-name {
+  color: var(--faint);
+}
+.new-session {
+  background-color: color-mix(in srgb, var(--raised) 70%, transparent);
+  border-radius: 8px;
+  padding: 5px 10px;
+  margin: 0 10px 6px 10px;
+}
+.new-session:hover {
+  background-color: var(--raised);
+}
+.new-session .plus {
+  color: var(--accent);
+  font-weight: 700;
+}
+.keyhint {
+  color: var(--faint);
+  font-size: 0.85em;
+}
+.section-title {
+  color: var(--quiet);
+  font-weight: 600;
+  font-size: 0.92em;
+  margin: 14px 14px 3px 14px;
+}
+.section-title .count {
+  color: var(--faint);
+  font-weight: 400;
+}
+.computer-title {
+  color: var(--ink);
+  font-weight: 700;
+  margin: 16px 14px 2px 14px;
+}
+.computer-title .state {
+  color: var(--faint);
+  font-weight: 400;
+  font-size: 0.9em;
+}
+.computer-title .state.away {
+  color: var(--warning);
+}
+
+list.entries {
+  background: none;
+}
+list.entries > row {
+  border-radius: 8px;
+  margin: 1px 8px;
+  padding: 5px 6px;
+  min-height: 0;
+}
+list.entries > row:hover {
+  background-color: color-mix(in srgb, var(--hue, var(--quiet)) 7%, transparent);
+}
+list.entries > row:selected {
+  background-color: color-mix(in srgb, var(--hue, var(--quiet)) 17%, transparent);
+}
+list.entries > row.asks:selected {
+  background-color: color-mix(in srgb, var(--warning) 18%, transparent);
+}
+list.entries > row.open {
+  box-shadow: inset 3px 0 0 var(--hue, var(--quiet));
+}
+
+.tile {
+  min-width: 22px;
+  min-height: 22px;
+  border-radius: 6px;
+  font-weight: 800;
+  font-size: 0.86em;
+  color: var(--hue);
+  background-color: color-mix(in srgb, var(--hue) 26%, transparent);
+}
+.tile.big {
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 8px;
+  font-size: 1em;
+}
+.entry-name {
+  font-weight: 700;
+  color: var(--ink);
+}
+row:selected .entry-name {
+  color: var(--hue, var(--ink));
+}
+.entry-line {
+  color: var(--quiet);
+  font-size: 0.93em;
+}
+.entry-line.asks {
+  color: var(--warning);
+}
+.entry-line.failed {
+  color: var(--bad);
+}
+.age {
+  color: var(--faint);
+  font-size: 0.86em;
+  font-feature-settings: "tnum";
+}
+/* Computers whose omp is too old for their terminals, under the list. */
+.updates {
+  margin: 10px 14px;
+}
+/* Where a session or terminal is: fainter than what it says. */
+.entry-line.place {
+  color: var(--faint);
+}
+/* The computer of a row, when it is not the first: small and quiet, ahead of what the row says. */
+.computer-tag {
+  color: var(--quiet);
+  font-size: 0.8em;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.sign-asks {
+  color: var(--warning);
+  font-weight: 800;
+}
+.sign-failed {
+  color: var(--bad);
+  font-weight: 800;
+}
+.sign-new {
+  color: var(--accent);
+}
+.spinner-hue {
+  color: var(--hue);
+}
+.terminal-mark {
+  color: var(--faint);
+}
+.edge-note {
+  background-color: color-mix(in srgb, var(--warning) 22%, var(--side));
+  color: var(--warning);
+  border-radius: 99px;
+  padding: 2px 10px;
+  margin: 4px;
+  font-weight: 600;
+  font-size: 0.9em;
+}
+
+/* Usage at the foot of the sidebar. */
+.usage {
+  margin: 8px 16px 14px 16px;
+}
+.usage .label {
+  color: var(--quiet);
+  font-size: 0.88em;
+}
+.usage .left {
+  color: var(--faint);
+  font-size: 0.86em;
+}
+.usage levelbar trough {
+  min-height: 3px;
+  background-color: var(--line);
+  border-radius: 2px;
+}
+.usage levelbar block.filled {
+  background-color: var(--accent);
+  border-radius: 2px;
+  min-height: 3px;
+}
+.usage levelbar.low block.filled {
+  background-color: var(--warning);
+}
+
+/* The slim sidebar: tiles only. */
+.slim {
+  background-color: var(--side);
+  padding: 6px 0;
+}
+.slim button.tile-button {
+  padding: 3px;
+  margin: 2px 8px;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 8px;
+  background: none;
+}
+.slim button.tile-button.open {
+  box-shadow: inset 3px 0 0 var(--hue);
+}
+
+/* Parts side by side. */
+.part {
+  background-color: var(--page);
+}
+.part-head {
+  padding: 8px 14px;
+  min-height: 30px;
+  background-image: linear-gradient(to right, color-mix(in srgb, var(--hue) 16%, var(--page)), var(--page) 85%);
+}
+.part:not(.focused) .part-head {
+  background-image: linear-gradient(to right, color-mix(in srgb, var(--hue) 6%, var(--page)), var(--page) 85%);
+}
+.part-head .name {
+  font-weight: 700;
+  color: var(--hue);
+}
+.part:not(.focused) .part-head .name {
+  color: var(--quiet);
+}
+.part-head .topic {
+  color: var(--ink);
+}
+.part:not(.focused) .part-head .topic {
+  color: var(--faint);
+}
+.part-head .facts {
+  color: var(--faint);
+  font-feature-settings: "tnum";
+}
+paned.parts > separator {
+  background-color: var(--line);
+  min-width: 1px;
+  min-height: 1px;
+}
+
+.empty-title {
+  font-size: 1.5em;
+  font-weight: 700;
+}
+.empty-detail {
+  color: var(--faint);
+}
+
+/* The conversation. */
+.conversation listview {
+  background: none;
+}
+.conversation listview > row {
+  padding: 0;
+  background: none;
+}
+.conversation listview > row:hover,
+.conversation listview > row:selected,
+.conversation listview > row:focus {
+  background: none;
+  outline: none;
+}
+.prompt {
+  background-color: var(--card);
+  border-radius: 10px;
+  padding: 12px 18px;
+  margin-top: 14px;
+  margin-bottom: 6px;
+}
+.prompt.waiting {
+  opacity: 0.6;
+}
+.reading {
+  font-size: 1.04em;
+  line-height: 1.45;
+}
+.thought {
+  color: var(--thought);
+  font-style: italic;
+  border-left: 2px solid color-mix(in srgb, var(--magenta2) 35%, transparent);
+  padding-left: 12px;
+}
+.thought.live {
+  border-left-color: color-mix(in srgb, var(--magenta2) 80%, transparent);
+}
+.heading-1 {
+  font-size: 1.32em;
+  font-weight: 800;
+  color: var(--magenta);
+  margin-top: 6px;
+}
+.heading-2 {
+  font-size: 1.16em;
+  font-weight: 800;
+  color: var(--yellow);
+  margin-top: 6px;
+}
+.heading-3 {
+  font-weight: 800;
+  color: var(--blue2);
+  margin-top: 4px;
+}
+.marker {
+  color: var(--accent);
+  font-weight: 700;
+}
+.quote {
+  border-left: 3px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  padding-left: 12px;
+  color: var(--quiet);
+  font-style: italic;
+}
+.code-block {
+  background-color: var(--card);
+  border-radius: 10px;
+}
+.code-head {
+  background-color: color-mix(in srgb, var(--raised) 60%, transparent);
+  border-radius: 10px 10px 0 0;
+  padding: 2px 6px 2px 12px;
+}
+.code-head .language {
+  color: var(--faint);
+  font-family: monospace;
+  font-size: 0.86em;
+  font-weight: 600;
+}
+.code-body {
+  font-family: monospace;
+  font-size: 0.93em;
+  padding: 10px 12px;
+}
+.table {
+  background-color: var(--card);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.table .head {
+  color: var(--yellow);
+  font-weight: 700;
+}
+.quiet {
+  color: var(--quiet);
+}
+.faint {
+  color: var(--faint);
+}
+.mono {
+  font-family: monospace;
+}
+.small {
+  font-size: 0.88em;
+}
+
+/* Lines of work, folded as on the phone. */
+button.line {
+  padding: 2px 4px;
+  margin: 0;
+  min-height: 24px;
+  border-radius: 6px;
+  background: none;
+  font-weight: 500;
+}
+button.line:hover {
+  background-color: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+.line .title {
+  color: var(--quiet);
+}
+.line .title.command {
+  font-family: monospace;
+  font-size: 0.93em;
+}
+.line.open .title,
+.line .title.running {
+  color: var(--ink);
+}
+.line .icon {
+  -gtk-icon-size: 13px;
+}
+.line .chevron {
+  color: color-mix(in srgb, var(--faint) 80%, transparent);
+  -gtk-icon-size: 11px;
+}
+.added {
+  color: var(--added);
+  font-family: monospace;
+  font-size: 0.92em;
+}
+.removed {
+  color: var(--removed);
+  font-family: monospace;
+  font-size: 0.92em;
+}
+.failed-count {
+  color: var(--bad);
+}
+.time {
+  color: var(--faint);
+  font-family: monospace;
+  font-size: 0.88em;
+}
+.work-items {
+  border-left: 1.5px solid var(--line);
+  margin-left: 11px;
+  padding-left: 10px;
+}
+.detail {
+  margin-left: 26px;
+  margin-bottom: 8px;
+}
+.output {
+  background-color: var(--card);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-family: monospace;
+  font-size: 0.88em;
+  color: var(--quiet);
+}
+.diff {
+  background-color: var(--card);
+  border-radius: 9px;
+  font-family: monospace;
+  font-size: 0.88em;
+  padding: 4px 0;
+}
+.diff .added-line {
+  background-color: color-mix(in srgb, var(--added) 13%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--added);
+}
+.diff .removed-line {
+  background-color: color-mix(in srgb, var(--removed) 13%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--removed);
+}
+.diff .number {
+  color: var(--faint);
+  min-width: 30px;
+}
+.file-name {
+  font-family: monospace;
+  font-weight: 700;
+}
+.stopped {
+  color: var(--warning);
+  font-weight: 600;
+}
+.failure {
+  color: var(--bad);
+}
+.compacted {
+  color: var(--faint);
+  font-size: 0.9em;
+  font-weight: 600;
+}
+.asked {
+  border-left: 2px solid color-mix(in srgb, var(--warning) 70%, transparent);
+  padding-left: 12px;
+}
+.asked .answer {
+  color: var(--accent);
+  font-weight: 600;
+}
+.asked .waits {
+  color: var(--warning);
+  font-weight: 600;
+}
+.live-label {
+  color: var(--magenta2);
+  font-weight: 600;
+}
+.notice.problem {
+  color: var(--warning);
+}
+.pending-problem {
+  color: var(--bad);
+}
+.todo-done {
+  color: var(--good);
+}
+
+/* The question, at the foot of the conversation. */
+.question {
+  background-color: var(--card);
+  border-radius: 10px;
+  box-shadow: inset 3px 0 0 var(--warning);
+  padding: 14px 18px 14px 22px;
+}
+.question .title {
+  color: var(--warning);
+  font-weight: 700;
+}
+.question .context {
+  color: var(--quiet);
+}
+.question .asks {
+  color: var(--ink);
+  font-weight: 600;
+}
+button.option {
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: none;
+}
+button.option:hover {
+  background-color: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.option .number {
+  background-color: var(--raised);
+  color: var(--accent);
+  font-weight: 800;
+  min-width: 22px;
+  border-radius: 4px;
+}
+.option .label {
+  font-weight: 700;
+}
+.option .detail {
+  color: var(--quiet);
+}
+
+/* Where the user writes. */
+.composer {
+  background-color: var(--card);
+  border-radius: 10px;
+  padding: 10px 12px 10px 16px;
+}
+.composer textview,
+.composer textview > text {
+  background: none;
+  color: var(--ink);
+}
+.composer .prompt-mark {
+  font-weight: 800;
+  color: var(--hue, var(--accent));
+}
+.composer .placeholder {
+  color: var(--faint);
+}
+.composer .model {
+  color: var(--faint);
+}
+.composer-note {
+  color: var(--quiet);
+}
+.notes-tray {
+  background-color: color-mix(in srgb, var(--accent) 12%, var(--card));
+  border-radius: 8px;
+  padding: 4px 10px;
+}
+.images-tray .pasted {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.images-tray .pasted button {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+}
+button.jump {
+  border-radius: 99px;
+  padding: 6px 14px;
+}
+.reconnecting {
+  color: var(--warning);
+}
+
+/* Terminals. */
+pane.terminal {
+  background-color: var(--page);
+}
+pane.terminal.bell {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--warning) 70%, transparent);
+}
+.terminal-part .ended {
+  background-color: var(--raised);
+  color: var(--quiet);
+  border-radius: 10px;
+  padding: 10px 18px;
+}
+.keys-panel {
+  background-color: var(--raised);
+  border-radius: 12px;
+  padding: 16px 22px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+.keys-panel .prefix {
+  color: var(--accent);
+  font-weight: 700;
+  font-family: monospace;
+}
+.keys-panel .key {
+  font-family: monospace;
+  font-weight: 700;
+  min-width: 40px;
+}
+
+/* The computers, when there are several. */
+.computers {
+  margin: 0 8px 4px 8px;
+}
+/* In line with the other headings, also inside the margin of the box. */
+.computers .section-title {
+  margin-left: 6px;
+  margin-right: 6px;
+}
+.computer-row {
+  padding: 4px 8px;
+}
+.computer-row image {
+  margin-top: 2px;
+}
+.computer-row .condition {
+  font-size: 9px;
+  margin-top: 3px;
+}
+.condition.live {
+  color: var(--good);
+}
+.condition.coming {
+  color: var(--quiet);
+}
+.condition.away {
+  color: var(--warning);
+}
+button.try-again {
+  padding: 0 4px;
+  min-height: 22px;
+  margin-left: -4px;
+}
