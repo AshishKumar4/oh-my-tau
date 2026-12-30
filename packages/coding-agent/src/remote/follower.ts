@@ -18,7 +18,10 @@ import type {
 	RpcFollowStatus,
 	RpcSessionStatus,
 	RpcSubagentSnapshot,
+	RpcWaitingMessage,
 } from "../modes/rpc/rpc-types";
+import { queueChipText } from "../session/queued-messages";
+import { messageLabel, submissionOf } from "../session/taken-messages";
 import { compactEntry } from "./compact";
 
 /** Text arrives this often and the phone types it out; smaller frames only cost packets, some 100 bytes each. */
@@ -203,6 +206,19 @@ export class Follower {
 		return rows.length > 0 ? rows : undefined;
 	}
 
+	/**
+	 * Every message in line once, in the order the agent takes them, with its number where the client sees numbers. A
+	 * label of each, as `taken` has: `steering` and `followUp` carry the whole texts, and a frame must still fit.
+	 */
+	#waiting(): RpcWaitingMessage[] | undefined {
+		const { taken } = this.#session;
+		const waiting = this.#session.getWaitingMessages().map(({ message, kind }) => {
+			const submission = taken.isTold ? submissionOf(message) : undefined;
+			return { text: messageLabel(queueChipText(message)), kind, ...(submission !== undefined && { submission }) };
+		});
+		return waiting.length > 0 ? waiting : undefined;
+	}
+
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
 		const own = {
@@ -211,6 +227,7 @@ export class Follower {
 			cacheHitPercent: this.#cacheHit,
 			retry: this.#retry,
 			taken: this.#session.taken.isTold ? this.#session.taken.list() : undefined,
+			waiting: this.#waiting(),
 		};
 		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
 			const json = JSON.stringify(value) ?? "null";

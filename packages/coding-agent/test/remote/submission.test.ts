@@ -828,6 +828,109 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		});
 	}
 
+	it("says in its ready frame that it changes waiting messages", async () => {
+		await setUp();
+		await start(SessionManager.create(home.path(), home.path()), new Script());
+		const client = new Client();
+		expect(await client.next(frame => frame.type === "ready")).toMatchObject({ supportsEditQueuedMessage: true });
+		client.close();
+	}, 30_000);
+
+	/** The `waiting` the client was told last: by the follow's answer, then by status frames; undefined for none. */
+	function waitingOf(client: Client): unknown {
+		let waiting: unknown;
+		for (const frame of client.frames) {
+			const data = frame.type === "response" && frame.command === "follow" ? frame.data : undefined;
+			const status = isRecord(data) ? data.status : frame.type === "status" ? frame.status : undefined;
+			if (isRecord(status) && "waiting" in status) waiting = status.waiting ?? undefined;
+		}
+		return waiting;
+	}
+
+	it("tells every waiting message once, in the order the agent takes them, with its number where it has one", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "First", submission: "s0" });
+		await until(() => session.isStreaming, "the turn");
+		// Typed in the terminal, sent without a number and with one, as steering and as follow-ups.
+		await session.prompt("Typed here", { streamingBehavior: "steer" });
+		await client.call({ type: "steer", message: "Hello", submission: "s1" });
+		await client.call({ type: "follow_up", message: "Later" });
+		await client.call({ type: "follow_up", message: "Last", submission: "s2" });
+		const line = [
+			{ text: "Typed here", kind: "steering" },
+			{ text: "Hello", kind: "steering", submission: "s1" },
+			{ text: "Later", kind: "followUp" },
+			{ text: "Last", kind: "followUp", submission: "s2" },
+		];
+		await until(() => Bun.deepEquals(waitingOf(client), line), "the line");
+
+		// A change keeps its place and its number.
+		await client.call({ type: "edit_queued_message", submission: "s1", message: "Hello, changed" });
+		const changed = line.map(item => (item.submission === "s1" ? { ...item, text: "Hello, changed" } : item));
+		await until(() => Bun.deepEquals(waitingOf(client), changed), "the changed line");
+
+		// What the agent took goes.
+		open();
+		await until(() => !session.isStreaming && waitingOf(client) === undefined, "an empty line");
+		client.close();
+	}, 30_000);
+
+	it("tells a long waiting message by its label, so a follow that fitted before still fits", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const open = script.gate();
+		const turn = session.prompt("First");
+		await until(() => session.isStreaming, "the turn");
+		// 600 KiB typed while the agent works: `steering` carries it whole, as before.
+		const long = "word ".repeat(120 * 1024);
+		await session.prompt(long, { streamingBehavior: "steer" });
+
+		const { snapshot } = await follower();
+		const status = isRecord(snapshot.status) ? snapshot.status : {};
+		expect(status.steering).toEqual([long]);
+		expect(status.waiting).toEqual([{ text: long.slice(0, 200), kind: "steering" }]);
+		open();
+		await turn;
+	}, 30_000);
+
+	it("does not tell the line of the conversation a session change is leaving as the next one's, after /fresh too", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		await client.call({ type: "prompt", message: "Earlier", submission: "s0" });
+		await until(() => !session.isStreaming && session.sessionFile !== undefined, "the first conversation");
+		const earlier = session.sessionFile;
+		if (earlier === undefined) throw new Error("the first conversation has no file");
+		await session.newSession();
+		// The provider's session id is no longer the conversation's.
+		expect(session.freshSession()).toBeDefined();
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "First", submission: "s1" });
+		await until(() => session.isStreaming, "the turn");
+		await client.call({ type: "steer", message: "Hello", submission: "s2" });
+		expect(session.getWaitingMessages()).toHaveLength(1);
+
+		// Once the other conversation is current, its line is not this one's held messages.
+		const during: unknown[] = [];
+		const setFile = session.sessionManager.setSessionFile.bind(session.sessionManager);
+		const spy = spyOn(session.sessionManager, "setSessionFile").mockImplementation(async (...args) => {
+			await setFile(...args);
+			during.push([session.heldQueuedMessages.size > 0, session.getWaitingMessages().length]);
+		});
+		await session.switchSession(earlier);
+		spy.mockRestore();
+		open();
+		// The line it left is held aside for a rollback, and not told as this conversation's.
+		expect(during).toEqual([[true, 0]]);
+		client.close();
+	}, 30_000);
+
 	it("changes a waiting message where it stands, and not once the agent has it", async () => {
 		await setUp();
 		const script = new Script();

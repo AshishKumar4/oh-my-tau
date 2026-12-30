@@ -844,6 +844,15 @@ export interface FollowTaken {
 	text: string;
 }
 
+/** A message waiting for the agent. */
+export interface FollowWaiting {
+	/** A label, as `taken` has: its first line, of 200 characters at most. */
+	text: string;
+	kind: "steering" | "followUp";
+	/** The client's number of it; absent for one typed in the terminal or sent without one. */
+	submission?: string;
+}
+
 /** What a phone shows of a session around its transcript; a field without a value is absent. */
 export interface FollowStatus {
 	sessionId?: string;
@@ -871,6 +880,8 @@ export interface FollowStatus {
 	/** US dollars, to the cent. */
 	cost?: number;
 	retry?: FollowRetry;
+	/** Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits. */
+	waiting?: FollowWaiting[];
 	/** What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions. */
 	taken?: FollowTaken[];
 	/** From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers. */
@@ -1335,6 +1346,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit. */
+	supportsEditQueuedMessage?: boolean;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";

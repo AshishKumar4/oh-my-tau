@@ -94,6 +94,7 @@ export class SessionClient {
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
+			supportsEditQueuedMessage: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),

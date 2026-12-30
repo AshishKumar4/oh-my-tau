@@ -3549,6 +3549,52 @@ func (v *FollowTaken) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// A message waiting for the agent.
+type FollowWaiting struct {
+	// A label, as `taken` has: its first line, of 200 characters at most.
+	Text string            `json:"text"`
+	Kind FollowWaitingKind `json:"kind"`
+	// The client's number of it; absent for one typed in the terminal or sent without one.
+	Submission *string `json:"submission,omitempty"`
+}
+
+func (v *FollowWaiting) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowWaiting", v.decodeFrom)
+}
+
+func (v *FollowWaiting) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowWaiting
+	d := fieldDecoder{raw: raw, owner: "FollowWaiting"}
+	d.required("text", &out.Text)
+	d.required("kind", &out.Kind)
+	d.optional("submission", &out.Submission)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type FollowWaitingKind string
+
+const (
+	FollowWaitingKindSteering FollowWaitingKind = "steering"
+	FollowWaitingKindFollowUp FollowWaitingKind = "followUp"
+)
+
+func (v *FollowWaitingKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "FollowWaitingKind")
+	if err != nil {
+		return err
+	}
+	switch value := FollowWaitingKind(s); value {
+	case FollowWaitingKindSteering, FollowWaitingKindFollowUp:
+		*v = value
+		return nil
+	}
+	return unknownValue("FollowWaitingKind", s)
+}
+
 // What a phone shows of a session around its transcript; a field without a value is absent.
 type FollowStatus struct {
 	SessionID      *string                   `json:"sessionId,omitempty"`
@@ -3576,6 +3622,8 @@ type FollowStatus struct {
 	// US dollars, to the cent.
 	Cost  *float64     `json:"cost,omitempty"`
 	Retry *FollowRetry `json:"retry,omitempty"`
+	// Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.
+	Waiting []FollowWaiting `json:"waiting,omitempty"`
 	// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
 	Taken []FollowTaken `json:"taken,omitempty"`
 	// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
@@ -3609,6 +3657,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("usageLimit", &out.UsageLimit)
 	d.optional("cost", &out.Cost)
 	d.optional("retry", &out.Retry)
+	d.optional("waiting", &out.Waiting)
 	d.optional("taken", &out.Taken)
 	d.optional("asking", &out.Asking)
 	if d.err != nil {
@@ -5489,6 +5538,8 @@ type ReadyEvent struct {
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
+	// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
+	SupportsEditQueuedMessage *bool `json:"supportsEditQueuedMessage,omitempty"`
 }
 
 func (v *ReadyEvent) UnmarshalJSON(data []byte) error {
@@ -5504,6 +5555,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
+	d.optional("supportsEditQueuedMessage", &out.SupportsEditQueuedMessage)
 	if d.err != nil {
 		return d.err
 	}

@@ -19,6 +19,10 @@ export const frameDefs = {
 				"boolean",
 				"`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.",
 			),
+			"supportsEditQueuedMessage?": doc(
+				"boolean",
+				"`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.",
+			),
 		},
 		"First frame after startup; transport fields are absent on servers without protocol v2.",
 	),

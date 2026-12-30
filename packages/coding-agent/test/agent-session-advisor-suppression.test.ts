@@ -562,6 +562,8 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		const unsubscribe = session.subscribe(event => {
 			if (event.type === "agent_start" && edits.length === 0 && session.agent.peekFollowUpQueue().length === 0) {
 				expect(session.heldQueuedMessages.size).toBeGreaterThan(0);
+				// Held aside, it is still in line for anyone who follows the session.
+				expect(session.getWaitingMessages().map(({ kind }) => kind)).toEqual(["followUp"]);
 				edits.push(session.editQueuedMessage("s1", "then add two tests"));
 			}
 		});
