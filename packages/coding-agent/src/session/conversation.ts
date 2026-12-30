@@ -252,18 +252,13 @@ export interface ConversationRead extends TimeWindow {
 }
 
 /**
- * The conversation layer of `source`, oldest first, whole: the branch a session file selects, or a live branch (root
- * first), read from its end only as far back as `read` needs, and on to the user's words before that, which tell whom
- * the oldest answer in it answered. An answer that waits on what comes next is not in it yet.
+ * The conversation layer of the session file `file`, oldest first, whole: the branch the file selects, read from its
+ * end only as far back as `read` needs, and on to the user's words before that, which tell whom the oldest answer in
+ * it answered. An answer that waits on what comes next is not in it yet.
  *
  * @throws {ToolError} when `read.after` names no entry of the branch.
  */
-export async function readConversation(
-	source: string | readonly SessionEntry[],
-	read: ConversationRead = {},
-): Promise<ConversationRecord[]> {
-	const file = typeof source === "string" ? source : "the live branch";
-	const lines = typeof source === "string" ? branchLines(source, read.signal) : liveBranchLines(source);
+export async function readConversation(file: string, read: ConversationRead = {}): Promise<ConversationRecord[]> {
 	/** Whom an answer answered is known only once the user's words before it are read; the rest is known at once. */
 	const kept = (record: ConversationRecord): boolean =>
 		inWindow(record.at, read) && (read.kinds?.includes(record.kind) ?? true);
@@ -278,7 +273,7 @@ export async function readConversation(
 	let selected = 0;
 	/** Index in `records` of the newest record the user's words have not settled yet. */
 	let unsettled = 0;
-	for await (const line of lines) {
+	for await (const line of branchLines(file, read.signal)) {
 		if (line.id === read.after) afterAt = records.length;
 		const message = conversationLineMessage(line);
 		if (!message) continue;
@@ -301,21 +296,6 @@ export async function readConversation(
 		throw new ToolError(`No entry ${read.after} on the branch of ${file}.`);
 	}
 	return records.slice(0, afterAt).filter(answersAsked).slice(0, read.limit).reverse();
-}
-
-/** The entries of a live `branch` (root first) as a session file's branch lines read: its leaf first. */
-async function* liveBranchLines(branch: readonly SessionEntry[]): AsyncGenerator<BranchLine> {
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		yield {
-			id: entry.id,
-			type: entry.type,
-			role: entry.type === "message" ? entry.message.role : undefined,
-			customType: entry.type === "custom_message" || entry.type === "custom" ? entry.customType : undefined,
-			toolName: entry.type === "message" && entry.message.role === "toolResult" ? entry.message.toolName : undefined,
-			entry: () => entry,
-		};
-	}
 }
 
 /**

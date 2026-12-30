@@ -1,21 +1,20 @@
 /**
  * `/reground`: the agent rereads the conversation as it was, the user's own words and its answers to them, and checks
- * itself against them. The words come in as one message of the session's, not the user's: the block of the user's
- * words a compaction keeps does that job afterwards, so compactions leave the message out.
+ * itself against them. The block of the user's words a compaction keeps reads them the same way
+ * ({@link UserWordsCollector}); here they come as one message quoted at the user's level, which compactions leave out,
+ * since the block does that job afterwards.
  */
-import * as fs from "node:fs";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import regroundTemplate from "../prompts/system/reground.md" with { type: "text" };
-import { type ConversationRecord, readConversation } from "./conversation";
 import type { CustomMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
+import type { SessionEntry } from "./session-entries";
 import { instantAt, localMinute, type TimeWindow } from "./time-window";
+import { REGROUND_MESSAGE_TYPE } from "./transcript/messages";
+import { UserWordsCollector } from "./user-words";
 
-/** Custom type of the message `/reground` sends. */
-export const REGROUND_MESSAGE_TYPE = "reground";
-/** The most tokens the conversation a reground brings may take, and its share of the model's window. */
+/** The most tokens what a reground brings may take, and its share of the model's window. */
 const REGROUND_TOKENS = 30_000;
 const REGROUND_WINDOW_SHARE = 0.03;
 
@@ -38,88 +37,65 @@ export function parseRegroundRequest(args: string, now = Date.now()): RegroundRe
 	return at === undefined || at > now ? { focus: text } : { window: { since: at } };
 }
 
-/** The records of `records` the budget holds, newest back, and the time before which nothing was taken. */
-interface Chosen {
-	records: ConversationRecord[];
-	older: number | undefined;
-}
-
-/** What `/reground` sends, and what it took. */
-export interface Reground {
-	message: Pick<CustomMessage<RegroundDetails>, "customType" | "content" | "display" | "details" | "attribution">;
-	details: RegroundDetails;
+/** What a reground reads: the live branch at the call, and the session's own counting and redaction. */
+export interface RegroundSource {
+	/** The branch, root first, as the session's live leaf selects it now. */
+	branch: readonly SessionEntry[];
+	sessionId: string;
+	model: Model | undefined;
+	count: (text: string) => number;
+	redact: (text: string) => string;
 }
 
 export interface RegroundDetails {
 	messages: number;
 	tokens: number;
 	since?: number;
-	/** The newest message left out for the budget; older ones are left out too. */
-	olderThan?: number;
-	focus?: string;
+}
+
+/** What `/reground` sends; undefined when the branch holds no word of the user's and no focus was given. */
+export interface Reground {
+	message: Pick<CustomMessage<RegroundDetails>, "customType" | "content" | "display" | "details" | "attribution">;
+	details: RegroundDetails;
 }
 
 /**
- * The reground message for `request` on the session `manager` holds, read as `session://<id>/conversation` reads it
- * (answers to notices included), newest back within {@link REGROUND_TOKENS} and {@link REGROUND_WINDOW_SHARE} of
- * `model`'s window, as `count` counts tokens.
+ * The reground message for `request`: the branch read backwards from its leaf, the user's words and the agent's
+ * answers sized as the block sizes them (quotes and long messages cut with their link, none past a quarter), all
+ * redacted, until {@link REGROUND_TOKENS} or {@link REGROUND_WINDOW_SHARE} of `model`'s window, the focus included.
  */
-export async function buildReground(
-	manager: SessionManager,
-	request: RegroundRequest,
-	model: Model | undefined,
-	count: (text: string) => number,
-): Promise<Reground> {
-	await manager.flush();
-	const file = manager.getSessionFile();
-	// A session that keeps no file, or has not written it yet, reads its live branch.
-	const source = file && fs.existsSync(file) ? file : manager.getBranch();
-	const records = await readConversation(source, { ...request.window });
-	const contextWindow = model?.contextWindow ?? 0;
-	const budget =
+export function buildReground(source: RegroundSource, request: RegroundRequest): Reground | undefined {
+	const contextWindow = source.model?.contextWindow ?? 0;
+	const tokens =
 		contextWindow > 0
 			? Math.min(REGROUND_TOKENS, Math.floor(contextWindow * REGROUND_WINDOW_SHARE))
 			: REGROUND_TOKENS;
-	const session = manager.getSessionId();
-	const render = (chosen: Chosen) =>
-		prompt.render(regroundTemplate, {
-			session,
-			since: request.window?.since === undefined ? undefined : localMinute(request.window.since),
-			older: chosen.older === undefined ? undefined : new Date(chosen.older).toISOString(),
-			focus: request.focus,
-			records: chosen.records.map(record => ({
-				when: localMinute(record.at),
-				kind: record.to === "notice" ? "answer to a notice" : record.kind,
-				text: record.text,
-				answered: record.kind === "user" ? record.question : undefined,
-			})),
-		});
-	const chosen: Chosen = { records: [], older: undefined };
-	// Newest back: each record priced by what it adds to the message, then the whole counted once more.
-	const empty = count(render(chosen));
-	let used = empty;
-	for (let index = records.length - 1; index >= 0; index--) {
-		const record = records[index];
-		const adds = count(render({ records: [record], older: undefined })) - empty;
-		if (used + adds > budget) {
-			chosen.older = record.at + 1;
-			break;
-		}
-		used += adds;
-		chosen.records.unshift(record);
-	}
-	let content = render(chosen);
-	while (chosen.records.length > 0 && count(content) > budget) {
-		const dropped = chosen.records.shift();
-		if (dropped) chosen.older = dropped.at + 1;
-		content = render(chosen);
-	}
+	const since = request.window?.since;
+	const context = {
+		since: since === undefined ? undefined : localMinute(since),
+		focus: request.focus === undefined ? undefined : source.redact(request.focus),
+	};
+	const collector = new UserWordsCollector({
+		tokens,
+		count: source.count,
+		sessionId: source.sessionId,
+		redact: source.redact,
+		answersShare: 1,
+		since,
+		frame: { template: regroundTemplate, context },
+	});
+	const { branch } = source;
+	for (let index = branch.length - 1; index >= 0 && collector.add(branch[index], false); index--);
+	const messages = collector.size;
+	if (messages === 0 && context.focus === undefined) return undefined;
+	const content =
+		messages > 0
+			? collector.render()
+			: prompt.render(regroundTemplate, { ...context, session: source.sessionId, messages: [], left: 0 });
 	const details: RegroundDetails = {
-		messages: chosen.records.length,
-		tokens: count(content),
-		...(request.window?.since !== undefined && { since: request.window.since }),
-		...(chosen.older !== undefined && { olderThan: chosen.older }),
-		...(request.focus !== undefined && { focus: request.focus }),
+		messages,
+		tokens: source.count(content),
+		...(since !== undefined && { since }),
 	};
 	return {
 		message: { customType: REGROUND_MESSAGE_TYPE, content, display: false, details, attribution: "user" },
@@ -128,9 +104,9 @@ export async function buildReground(
 }
 
 /**
- * `messages` without what `/reground` sent: the summaries and archives a compaction writes keep none of it, since the
- * block of the user's words does that job.
+ * `messages` without what `/reground` sent: the summaries, archives and handoffs a compaction writes keep none of it,
+ * since the block of the user's words does that job.
  */
-export function withoutReground(messages: AgentMessage[]): AgentMessage[] {
+export function withoutReground(messages: readonly AgentMessage[]): AgentMessage[] {
 	return messages.filter(message => !(message.role === "custom" && message.customType === REGROUND_MESSAGE_TYPE));
 }

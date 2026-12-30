@@ -7,6 +7,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
@@ -105,6 +106,7 @@ export interface SessionSpec {
 	streamFn?: StreamFn;
 	/** The session's own converter, as the SDK sets it: the requests carry custom messages. */
 	convertToLlm?: AgentOptions["convertToLlm"];
+	obfuscator?: SecretObfuscator;
 	extensionRunner?: ExtensionRunner;
 	agentKind?: "main" | "sub";
 	promptTemplates?: PromptTemplate[];
@@ -144,6 +146,7 @@ export function useSnapcompactSessions() {
 				extensionRunner: spec.extensionRunner,
 				agentKind: spec.agentKind,
 				promptTemplates: spec.promptTemplates,
+				obfuscator: spec.obfuscator,
 			});
 			sessions.push(session);
 			return session;

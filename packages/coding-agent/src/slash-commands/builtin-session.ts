@@ -385,21 +385,43 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "[2d | since monday | what to look at]",
 		handle: async (command, runtime) => {
 			const { session } = runtime;
-			const request = parseRegroundRequest(command.args);
-			const { message, details } = await buildReground(session.sessionManager, request, session.model, text =>
-				session.agent.tokenizer.countTokens(text),
+			const obfuscator = session.obfuscator;
+			// The live leaf at the call: read before anything awaits, so no change of branch or session comes between.
+			const reground = buildReground(
+				{
+					branch: session.sessionManager.getBranch(),
+					sessionId: session.sessionManager.getSessionId(),
+					model: session.model,
+					count: text => session.agent.tokenizer.countTokens(text),
+					redact: text => (obfuscator?.obfuscates() ? obfuscator.obfuscate(text) : text),
+				},
+				parseRegroundRequest(command.args),
 			);
-			if (details.messages === 0 && request.focus === undefined) {
+			if (!reground) {
 				return usage("Nothing to reground on: no words of the user's in this conversation yet.", runtime);
 			}
-			// Idle, it starts a turn; working, it steers the running one.
-			await session.promptCustomMessage(message, { streamingBehavior: "steer", queueChipText: command.text });
-			const older =
-				details.olderThan === undefined
-					? ""
-					: `; older: session://${session.sessionManager.getSessionId()}/conversation?until=${new Date(details.olderThan).toISOString()}`;
+			// Idle, it starts a turn; working, it steers the running one. Only its admission is awaited, so the
+			// editor and the host's prompt are free while the turn runs.
+			const admitted = Promise.withResolvers<boolean>();
+			session
+				.promptCustomMessage(reground.message, {
+					streamingBehavior: "steer",
+					queueChipText: command.text,
+					// The quoted history is never expanded (file mentions, hooks, the thinking level): the command is.
+					promptText: "/reground",
+					onPromptAdmitted: () => admitted.resolve(true),
+				})
+				.then(taken => admitted.resolve(taken), admitted.reject);
+			let taken: boolean;
+			try {
+				taken = await admitted.promise;
+			} catch (error) {
+				return usage(`/reground failed: ${errorMessage(error)}`, runtime);
+			}
+			if (!taken) return usage("The session did not take /reground; send it again when it is ready.", runtime);
+			const { messages, tokens } = reground.details;
 			await runtime.output(
-				`Regrounding on ${details.messages} message${details.messages === 1 ? "" : "s"} (${details.tokens.toLocaleString("en-US")} tokens)${older}`,
+				`Regrounding on ${messages} message${messages === 1 ? "" : "s"} (${tokens.toLocaleString("en-US")} tokens)`,
 			);
 			await runtime.keepTurnOpenUntilIdle?.();
 			return commandConsumed({ agentInvoked: true });

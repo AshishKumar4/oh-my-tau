@@ -6,8 +6,10 @@ import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-c
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { userWordsOf } from "@oh-my-pi/pi-coding-agent/session/conversation";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { REGROUND_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/reground";
+import { REGROUND_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistant, pinnedModel, useSnapcompactSessions } from "./helpers/t-agent-session-6";
 
 const harness = useSnapcompactSessions();
@@ -15,21 +17,34 @@ const OPUS = pinnedModel("anthropic", "claude-opus-5-5", 1_000_000);
 const DAY = 86_400_000;
 const NOW = Date.parse("2026-12-30T12:00:00Z");
 
-/** Runs `/reground <args>` as every host does (the terminal adapts the same handler); its output lines. */
-async function reground(session: AgentSession, args = ""): Promise<string[]> {
-	const output: string[] = [];
-	const result = await executeAcpBuiltinSlashCommand(`/reground${args ? ` ${args}` : ""}`, {
-		session,
-		sessionManager: session.sessionManager,
-		settings: session.settings,
-		cwd: process.cwd(),
-		output: text => {
-			output.push(text);
-		},
-		refreshCommands: () => {},
-		reloadPlugins: async () => {},
+/**
+ * Runs `/reground <args>` as every host does (the terminal adapts the same handler); its output lines. The command
+ * returns once the session took its message; with `turn`, this waits for the turn it starts to end too.
+ */
+async function reground(session: AgentSession, args = "", turn = true): Promise<string[]> {
+	const ended = Promise.withResolvers<void>();
+	const unsubscribe = session.subscribe(event => {
+		if (event.type === "agent_end") ended.resolve();
 	});
-	expect(result).toMatchObject({ consumed: true, agentInvoked: true });
+	const output: string[] = [];
+	try {
+		const result = await executeAcpBuiltinSlashCommand(`/reground${args ? ` ${args}` : ""}`, {
+			session,
+			sessionManager: session.sessionManager,
+			settings: session.settings,
+			cwd: process.cwd(),
+			output: text => {
+				output.push(text);
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		});
+		expect(result).toMatchObject({ consumed: true, agentInvoked: true });
+		if (turn) await ended.promise;
+	} finally {
+		unsubscribe();
+	}
+	if (turn) await session.waitForIdle();
 	return output;
 }
 
@@ -118,7 +133,7 @@ describe("/reground", () => {
 		await Bun.sleep(0);
 		expect(session.isStreaming).toBe(true);
 
-		await reground(session);
+		await reground(session, "", false);
 
 		expect(session.agent.peekSteeringQueue()).toMatchObject([{ role: "custom", customType: REGROUND_MESSAGE_TYPE }]);
 		release.resolve();
@@ -153,12 +168,80 @@ describe("/reground", () => {
 		expect(request).not.toContain("RECENT-00");
 		expect(request).not.toContain("OLD-RULE");
 		expect(request).toMatch(/conversation\?until=\d{4}-\d\d-\d\dT/);
-		expect(output.join("\n")).toMatch(/older: session:\/\/.*conversation\?until=/);
+		expect(output.join("\n")).toContain("Regrounding on");
 		expect(session.agent.tokenizer.countTokens(request)).toBeLessThan(4_000);
 
 		await reground(session, "since monday");
 		await reground(session, "check the release notes against my rules");
 		await session.waitForIdle();
 		expect(sent(mock.calls.at(-1)?.context)).toContain("check the release notes against my rules");
+	});
+
+	it("quotes the history at the user's level, expands none of it, and redacts it", async () => {
+		using dir = TempDir.createSync("@omp-reground-");
+		await Bun.write(dir.join("notes.md"), "FILE-CONTENT-SENTINEL\n");
+		const manager = SessionManager.inMemory(dir.path());
+		conversation(manager, [
+			{
+				at: NOW - DAY,
+				user: "keep the key sk-REGROUND-SECRET-1234 out of logs",
+				answer: "Noted; see @notes.md for the plan.",
+			},
+		]);
+		const mock = createMockModel({
+			handler: { content: ["Nothing had drifted."] },
+			id: OPUS.id,
+			provider: OPUS.provider,
+		});
+		const session = harness.create(
+			OPUS,
+			{},
+			{
+				sessionManager: manager,
+				streamFn: mock.stream,
+				convertToLlm,
+				obfuscator: new SecretObfuscator([{ type: "plain", content: "sk-REGROUND-SECRET-1234" }]),
+			},
+		);
+
+		await reground(session, "check @notes.md");
+		await session.waitForIdle();
+
+		const messages = mock.calls[0]?.context.messages ?? [];
+		const quoted = messages.find(message => JSON.stringify(message).includes("<reground>"));
+		expect(quoted?.role).toBe("user");
+		// An old answer's `@notes.md`, and the focus's, attach nothing.
+		expect(JSON.stringify(messages)).not.toContain("FILE-CONTENT-SENTINEL");
+		// Neither the request nor the journal holds the secret the conversation once carried.
+		const stored = manager
+			.getBranch()
+			.find(entry => entry.type === "custom_message" && entry.customType === REGROUND_MESSAGE_TYPE);
+		expect(JSON.stringify(stored)).not.toContain("sk-REGROUND-SECRET-1234");
+		expect(JSON.stringify(stored)).toContain("Noted; see @notes.md");
+	});
+
+	it("reads the branch the live leaf selects at the call, not the one its file selects", async () => {
+		using dir = TempDir.createSync("@omp-reground-branch-");
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		conversation(manager, [{ at: NOW - 2 * DAY, user: "RULE-KEPT: deploy on fridays", answer: "noted" }]);
+		const fork = manager.getLeafId();
+		conversation(manager, [{ at: NOW - DAY, user: "RULE-ABANDONED: never deploy", answer: "noted again" }]);
+		await manager.flush();
+		if (!fork) throw new Error("Expected a leaf");
+		const mock = createMockModel({
+			handler: { content: ["Nothing had drifted."] },
+			id: OPUS.id,
+			provider: OPUS.provider,
+		});
+		const session = harness.create(OPUS, {}, { sessionManager: manager, streamFn: mock.stream, convertToLlm });
+		// A step back in the tree moves only the live leaf; the abandoned turn stays in the journal.
+		manager.branch(fork);
+
+		await reground(session);
+		await session.waitForIdle();
+
+		const request = sent(mock.calls[0]?.context);
+		expect(request).toContain("RULE-KEPT");
+		expect(request).not.toContain("RULE-ABANDONED");
 	});
 });

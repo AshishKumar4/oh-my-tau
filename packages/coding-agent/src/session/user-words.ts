@@ -14,7 +14,7 @@ import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import type { Settings } from "../config/settings";
 import userWordsTemplate from "../prompts/system/user-words.md" with { type: "text" };
 import { cfgCompactionUserWordsTokens } from "./context-settings";
-import { type UserWords, userWordsOfEntry } from "./conversation";
+import { ConversationSorter, conversationMessageOf, type UserWords, userWordsOfEntry } from "./conversation";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { SessionEntry } from "./session-entries";
 import { localMinute } from "./time-window";
@@ -77,6 +77,8 @@ interface KeptWords {
 	/** Characters left out of quotes and pastes, 0 for a whole message. */
 	cut: number;
 	question: string | undefined;
+	/** The agent's own answer to the user, not the user's words. */
+	answer?: true;
 }
 
 type BlockContext = {
@@ -84,11 +86,9 @@ type BlockContext = {
 	left: number;
 	messages: KeptWords[];
 	older: string | undefined;
+	/** Before this time the agent's answers are left out for their share of the block. */
+	answersOlder?: string;
 };
-
-function renderBlock(context: BlockContext): string {
-	return prompt.render(userWordsTemplate, context);
-}
 
 /** What of a message the block shows: `text`, with `chars` characters left out before position `at` of it. */
 interface Shown {
@@ -230,6 +230,15 @@ export interface UserWordsCollectorOptions {
 	 * copied anew into the block. Applied before a message is cut and priced.
 	 */
 	redact?: (text: string) => string;
+	/**
+	 * The share of {@link tokens} the agent's own answers to the user may take, sized as the user's messages are and
+	 * standing among them in time; none when omitted. The user's words keep the rest.
+	 */
+	answersShare?: number;
+	/** Only what came at or after this time (Unix milliseconds). */
+	since?: number;
+	/** The template the block renders, and what it reads besides the messages; the user-words block when omitted. */
+	frame?: { template: string; context: Record<string, unknown> };
 }
 
 /**
@@ -247,6 +256,12 @@ export class UserWordsCollector {
 	#left = 0;
 	#full = false;
 	#ended = false;
+	/** Tells which replies answered the user, newest first. */
+	readonly #sorter = new ConversationSorter();
+	/** Tokens the agent's answers may still take ({@link UserWordsCollectorOptions.answersShare}). */
+	#answersRoom: number;
+	/** Set once an answer did not fit: none older is taken, and the block points to them. */
+	#answersOlder: number | undefined;
 	/** Tokens of the block with no message in it. */
 	readonly #empty: number;
 
@@ -254,13 +269,15 @@ export class UserWordsCollector {
 		this.#options = options;
 		this.#empty = options.count(this.#frame([]));
 		// The budget holds the whole block: its lead with the left-out count and the pointer to older words.
-		const frame = renderBlock({
+		const frame = this.#render({
 			session: options.sessionId,
 			left: Number.MAX_SAFE_INTEGER,
 			messages: [],
 			older: new Date(0).toISOString(),
+			answersOlder: new Date(0).toISOString(),
 		});
 		this.#remaining = options.tokens - options.count(frame);
+		this.#answersRoom = options.tokens * (options.answersShare ?? 0);
 	}
 
 	/**
@@ -270,11 +287,20 @@ export class UserWordsCollector {
 	add(entry: SessionEntry, inContext: boolean): boolean {
 		if (this.#ended) return false;
 		if (entry.type === "reset_boundary") return this.#end();
+		const since = this.#options.since;
+		if (since !== undefined && (entry.type === "message" || entry.type === "custom_message")) {
+			if (Date.parse(entry.timestamp) < since) return this.#end();
+		}
 		if (entry.type === "custom" && entry.customType === USER_WORDS_VERDICT_TYPE && isUserWordsVerdict(entry.data)) {
 			if (!this.#verdicts.has(entry.data.entry)) this.#verdicts.set(entry.data.entry, entry.data.keep);
 			return true;
 		}
+		const answer = this.#options.answersShare === undefined ? undefined : this.#answerOf(entry);
 		if (inContext) return true;
+		if (answer) {
+			this.#takeAnswer(entry.id, answer);
+			return true;
+		}
 		const words = userWordsOfEntry(entry);
 		if (!words) return true;
 		const verdict = this.#verdicts.get(entry.id);
@@ -303,12 +329,18 @@ export class UserWordsCollector {
 		for (;;) {
 			if (this.#kept.length === 0) return "";
 			const messages = this.#kept.toReversed();
-			const block = renderBlock({
+			// Only a full budget leaves older words of this conversation out; a `/clear` or its start ends it.
+			const older = this.#full ? messages[0].at : undefined;
+			const answersOlder =
+				this.#answersOlder !== undefined && (older === undefined || this.#answersOlder > older)
+					? new Date(this.#answersOlder).toISOString()
+					: undefined;
+			const block = this.#render({
 				session: this.#options.sessionId,
 				left: this.#left,
 				messages,
-				// Only a full budget leaves older words of this conversation out; a `/clear` or its start ends it.
-				older: this.#full ? new Date(messages[0].at).toISOString() : undefined,
+				older: older === undefined ? undefined : new Date(older).toISOString(),
+				answersOlder,
 			});
 			if (this.#options.count(block) <= this.#options.tokens) return block;
 			this.#kept.pop();
@@ -345,9 +377,45 @@ export class UserWordsCollector {
 		return mostWithin(answer.text.length, chars => priced(keepChars(answer, chars), noQuestion), share);
 	}
 
+	/** The answer to the user `entry` holds, as the conversation layer reads it; undefined for anything else. */
+	#answerOf(entry: SessionEntry): (UserWords & { at: number }) | undefined {
+		if (entry.type !== "message" && entry.type !== "custom_message") return undefined;
+		const message = conversationMessageOf(entry);
+		const record = message && this.#sorter.add(entry.id, message);
+		return record?.kind === "answer" ? record : undefined;
+	}
+
+	/**
+	 * Takes the agent's answer, newest first, sized as the user's messages are, within its share; the first that does
+	 * not fit ends them, and the block points to the older ones. No verdict judges them; `question` holds what it asked.
+	 */
+	#takeAnswer(entry: string, answer: UserWords & { at: number }): void {
+		if (this.#answersOlder !== undefined) return;
+		const { kept, tokens } = this.#shown(entry, answer);
+		if (tokens > this.#answersRoom || tokens > this.#remaining) {
+			this.#answersOlder = answer.at + 1;
+			return;
+		}
+		this.#answersRoom -= tokens;
+		this.#remaining -= tokens;
+		this.#kept.push({ ...kept, answer: true });
+	}
+
+	/** The block of `context`, in the collector's frame. */
+	#render(context: BlockContext): string {
+		const frame = this.#options.frame;
+		const full = { ...frame?.context, ...context, answers: context.messages.some(message => message.answer) };
+		return prompt.render(frame?.template ?? userWordsTemplate, full);
+	}
+
+	/** How many messages the block holds now. */
+	get size(): number {
+		return this.#kept.length;
+	}
+
 	/** The block holding only `messages`, to price what each adds to it. */
 	#frame(messages: KeptWords[]): string {
-		return renderBlock({ session: this.#options.sessionId, left: 0, messages, older: undefined });
+		return this.#render({ session: this.#options.sessionId, left: 0, messages, older: undefined });
 	}
 
 	#end(): false {
