@@ -9,8 +9,9 @@ const userManager =
 /** Scopes have an OOM policy from systemd 253 on; before, a scope keeps running after an OOM kill. */
 const scopesHavePolicy =
 	userManager &&
-	Bun.spawnSync(["systemctl", "--user", "show", "init.scope", "--property=OOMPolicy", "--value"]).stdout.toString().trim() !==
-		"";
+	Bun.spawnSync(["systemctl", "--user", "show", "init.scope", "--property=OOMPolicy", "--value"])
+		.stdout.toString()
+		.trim() !== "";
 /** How a scope made here reads: one that keeps running after an OOM kill. */
 const continues = scopesHavePolicy ? "continue" : "";
 
