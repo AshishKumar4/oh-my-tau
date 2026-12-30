@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { generateSummary, type SummaryProgress } from "@oh-my-pi/pi-agent-core/compaction";
+import { compact, generateSummary, type SummaryProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
-import { sonnet, textReply } from "./helpers/tagent2";
+import { makePreparation, sonnet, textReply } from "./helpers/tagent2";
 
 const model: Model = { ...sonnet(), contextWindow: 200_000 };
 
@@ -70,13 +70,13 @@ describe("a bounded summary", () => {
 	test("lets the next model of a pass continue where a failed one stopped, summarizing nothing twice", async () => {
 		const prompts = summarizer(1);
 		const messages = history(12);
-		const progress: SummaryProgress = { done: 0 };
+		const progress: SummaryProgress = { done: 0, resent: 0 };
 
-		await expect(summarize(messages, { progress })).rejects.toThrow("RESOURCE_EXHAUSTED");
+		await expect(summarize(messages, { maxWindows: 12, progress })).rejects.toThrow("RESOURCE_EXHAUSTED");
 		const before = prompts.length;
 		// The next model has quota left.
 		prompts.state.quota = Number.POSITIVE_INFINITY;
-		await summarize(messages, { progress });
+		await summarize(messages, { maxWindows: 12, progress });
 
 		const windows = prompts.map(prompt => [...prompt.matchAll(/turn-(\d+)-start/g)].map(match => Number(match[1])));
 		const sent = windows.flat();
@@ -84,5 +84,44 @@ describe("a bounded summary", () => {
 		expect(sent).toContain(11);
 		// The continuation starts from what the failed model summarized.
 		expect(prompts[before]).toContain(`summary after ${before}`);
+	});
+
+	test("never sends more requests than its bound when the sizes it was given understate the history", async () => {
+		const prompts = summarizer();
+
+		await summarize(history(40), { maxWindows: 2, estimateTokens: () => 1, unreadNote: () => "left out" });
+
+		expect(prompts).toHaveLength(1);
+		// What the window could not hold is cut from its oldest end: the newest of the history is read.
+		expect(prompts[0]).toContain("turn-39-end");
+		expect(prompts[0]).not.toContain("turn-0-start");
+	});
+
+	test("gives a split turn's context one request of the bound, the newest of the turn, and names the rest", async () => {
+		const prompts = summarizer();
+		const step = (index: number): AgentMessage => ({
+			role: "user",
+			content: `step-${index}-start ${"work ".repeat(20_000)} step-${index}-end`,
+			timestamp: 100 + index,
+		});
+		const turnPrefix = Array.from({ length: 30 }, (_, index) => step(index));
+
+		const result = await compact(
+			makePreparation({ messagesToSummarize: history(30), isSplitTurn: true, turnPrefixMessages: turnPrefix }),
+			model,
+			"key",
+			undefined,
+			undefined,
+			{ maxWindows: 3, unreadNote: unread => `left out ${unread.length}` },
+		);
+
+		const turnPrompts = prompts.filter(prompt => prompt.includes("step-"));
+		const historyPrompts = prompts.filter(prompt => prompt.includes("turn-") && !prompt.includes("step-"));
+		// One request reads the turn, at most two the history before it: three, as bounded.
+		expect(turnPrompts).toHaveLength(1);
+		expect(historyPrompts.length).toBeLessThanOrEqual(2);
+		expect(turnPrompts[0]).toContain("step-29-end");
+		expect(turnPrompts[0]).not.toContain("step-0-start");
+		expect(result.summary.split("**Turn Context (split turn):**")[1]).toMatch(/left out \d+/);
 	});
 });

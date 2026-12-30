@@ -5389,7 +5389,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
-				transformed = obfuscateProviderContext(secrets.obfuscator, transformed, heldViews.conversationValues);
+				// An agent client's request is labelled as one with what it holds; any other's as it always was.
+				transformed = obfuscateProviderContext(
+					secrets.obfuscator,
+					transformed,
+					isAgentClient(transformModel) ? heldViews.conversationValues : undefined,
+				);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);

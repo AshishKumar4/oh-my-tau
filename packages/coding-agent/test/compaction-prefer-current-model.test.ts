@@ -149,12 +149,12 @@ describe("compaction prefers the current session model over modelRoles.default",
 		expect(attempts).toEqual([key(current)]);
 	});
 
-	it("lets a switch's target write the summary when the active model's quota is out", async () => {
-		const current = bundled("anthropic", "claude-sonnet-4-5");
+	it("lets a switch's target write the summary when an agent client's quota is out", async () => {
+		const current = bundled("antigravity-cli", "gemini-4-neon");
 		const target = bundled("openai", "gpt-5");
 		const otherRole = bundled("openai", "gpt-5-mini");
 		await createSession(current, makeSettings(SOFT, { default: otherRole }), {
-			anthropic: "anthropic-token",
+			"antigravity-cli": "agy-account",
 			openai: "openai-token",
 		});
 		const { attempts } = stubCompact(model => {
@@ -165,6 +165,44 @@ describe("compaction prefers the current session model over modelRoles.default",
 		await session!.compact(undefined, { readerModel: target });
 
 		expect(attempts).toEqual([key(current), key(target)]);
+	});
+
+	it("on any other model, a used-up quota ends the pass as it always did, a switch's target unasked", async () => {
+		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const target = bundled("openai", "gpt-5");
+		await createSession(current, makeSettings(SOFT, { default: bundled("openai", "gpt-5-mini") }), {
+			anthropic: "anthropic-token",
+			openai: "openai-token",
+		});
+		const { attempts } = stubCompact(model =>
+			key(model) === key(current) ? new Error(QUOTA_OUT) : "summarized by a model the pass should not reach",
+		);
+
+		await expect(session!.compact(undefined, { readerModel: target })).rejects.toThrow("RESOURCE_EXHAUSTED");
+
+		expect(attempts).toEqual([key(current)]);
+	});
+
+	it("bounds an agent client's pass, and leaves every other model's summary as it always was", async () => {
+		const passOf = async (current: Model, provider: string) => {
+			await session?.dispose();
+			authStorage?.close();
+			await createSession(current, makeSettings(SOFT, { default: current }), { [provider]: "token" });
+			const { spy } = stubCompact(() => "summary");
+			await session!.compact();
+			const options = spy.mock.calls[0]?.[5];
+			return { bounded: options?.maxWindows !== undefined, carried: options?.progress !== undefined };
+		};
+
+		expect(await passOf(bundled("antigravity-cli", "gemini-4-neon"), "antigravity-cli")).toEqual({
+			bounded: true,
+			carried: true,
+		});
+		vi.restoreAllMocks();
+		expect(await passOf(bundled("anthropic", "claude-sonnet-4-5"), "anthropic")).toEqual({
+			bounded: false,
+			carried: false,
+		});
 	});
 
 	it("reports the quota when every candidate's is out", async () => {

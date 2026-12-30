@@ -368,6 +368,8 @@ export class ColdHistory {
 		entries: readonly SessionEntry[],
 		isHot: (entry: SessionEntry) => boolean,
 		onCooled?: (entry: SessionEntry) => void,
+		/** Put back on disk what a read warmed, at the line it was read from. */
+		recoolWarmed = false,
 	): void {
 		this.#pairing.advance(entries);
 		if (!this.#pairing.file.wholeRecords) return;
@@ -377,7 +379,7 @@ export class ColdHistory {
 			const { holder } = fields;
 			const current = coldRefs.get(holder);
 			if (!current && isHot(entry)) continue;
-			const warmed = warmedLines.get(holder);
+			const warmed = recoolWarmed ? warmedLines.get(holder) : undefined;
 			const position = this.#pairing.position(entry) ?? (warmed?.file === this.#pairing.file ? warmed : undefined);
 			if (!position) continue;
 			this.#pairing.forget(entry);

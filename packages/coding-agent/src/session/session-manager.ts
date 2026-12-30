@@ -1918,22 +1918,28 @@ export class SessionManager {
 	 * whole history in the file.
 	 */
 	setReaderHeldThrough(entryId: string | undefined): void {
+		// A reader that holds nothing, as before: nothing to put on disk.
+		if (entryId === undefined && this.#readerHeldThrough === undefined) return;
 		this.#readerHeldThrough = entryId;
 		// Also puts back what a read warmed since.
 		this.#coolHistory();
 	}
 
-	/** Where the context of `branch` starts: the latest compaction's kept entries, or after the latest `/clear`. */
-	#contextStart(branch: readonly SessionEntry[]): number {
-		let start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-		for (let index = branch.length - 1; index >= start; index--) {
+	/** Where `branch` stays in memory after its latest compaction since `from`: from the first entry it kept on. */
+	#compactionStart(branch: readonly SessionEntry[], from = 0): number {
+		for (let index = branch.length - 1; index >= from; index--) {
 			const entry = branch[index]!;
 			if (entry.type !== "compaction") continue;
 			const kept = branch.findLastIndex((candidate, at) => at < index && candidate.id === entry.firstKeptEntryId);
-			start = Math.max(start, kept === -1 ? index : kept);
-			break;
+			return kept === -1 ? index : kept;
 		}
-		return start;
+		return from;
+	}
+
+	/** Where the context of `branch` starts: the latest compaction's kept entries, or after the latest `/clear`. */
+	#contextStart(branch: readonly SessionEntry[]): number {
+		const cleared = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+		return Math.max(cleared, this.#compactionStart(branch, cleared));
 	}
 
 	/**
@@ -1964,17 +1970,19 @@ export class SessionManager {
 		const cold = this.#cold;
 		if (!cold || this.#released || this.#rewriteRequired || this.#coldRevision !== this.#bodyRevision) return;
 		const branch = this.#index.branchView();
-		let start = this.#contextStart(branch);
+		let start = this.#compactionStart(branch);
 		const held = this.#readerHeldThrough;
 		if (held !== undefined) start = Math.max(start, branch.findLastIndex(entry => entry.id === held) + 1);
 		const hot = new Set(branch.slice(start));
-		// A converted copy kept for the next request would hold the payload that just went to disk.
+		// A converted copy kept for the next request would hold the payload that just went to disk. What a read
+		// warmed goes back to disk only under a reader that holds it: any other lane keeps it as it always did.
 		cold.cool(
 			this.#entries,
 			entry => hot.has(entry) || holdsCheckpointState(entry),
 			entry => {
 				if (entry.type === "message") forgetConversion(entry.message);
 			},
+			held !== undefined,
 		);
 	}
 

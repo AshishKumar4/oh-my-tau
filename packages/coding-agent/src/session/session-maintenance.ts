@@ -208,7 +208,7 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
 /**
- * Requests one summarization pass may make. A pass replays history only up to what they hold: the old part of a
+ * Requests one summarization pass of an agent client's lane may make. It replays history only up to what they hold: the old part of a
  * long lane was mostly summarized before, and summarizing all of it again costs the owner's quota and an hour of
  * waiting for little.
  */
@@ -855,6 +855,17 @@ export class SessionMaintenance {
 
 	get #model(): Model | undefined {
 		return this.#host.model();
+	}
+
+	/**
+	 * Whether the session runs on an agent client (Antigravity CLI), whose lanes grow past what any summary replays:
+	 * only there does a pass read a bounded part of the history from disk ({@link SUMMARY_REQUESTS}), carry its
+	 * progress from one model to the next, write with the switch's target, and go on past a used-up quota. Every
+	 * other lane summarizes as it always did.
+	 */
+	#agentClientLane(): boolean {
+		const model = this.#model;
+		return model !== undefined && isAgentClient(model);
 	}
 
 	/**
@@ -1768,7 +1779,7 @@ export class SessionMaintenance {
 										(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
 								: undefined,
 							// A switch's own target, chosen by the user, writes it when the active model cannot.
-							readerModel,
+							this.#agentClientLane() ? readerModel : undefined,
 						);
 			if ((requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
 				// Reached only after an earlier soft pass failed; its warning already named the cause.
@@ -2056,10 +2067,12 @@ export class SessionMaintenance {
 						undefined,
 						// Past a used-up quota, only models the owner chose for this: the switch's target and the
 						// configured compaction model.
-						[
-							resolveCompactionConfiguredTarget(activeModel, this.#host.modelRegistry.getAvailable()),
-							readerModel,
-						],
+						this.#agentClientLane()
+							? [
+									resolveCompactionConfiguredTarget(activeModel, this.#host.modelRegistry.getAvailable()),
+									readerModel,
+								]
+							: undefined,
 					);
 					summary = result.summary;
 					shortSummary = result.shortSummary;
@@ -4585,12 +4598,15 @@ export class SessionMaintenance {
 				signal,
 			);
 		}
-		// A message whose payload stays on disk is read from a detached copy: a summary reads the history in
-		// pieces, and nothing of a piece stays in memory after its request.
+		// An agent client's lane reads a message whose payload stays on disk from a detached copy: its summary reads
+		// the history in pieces, and nothing of a piece stays in memory after its request.
+		const detach = this.#agentClientLane();
 		return messages =>
-			this.#host.convertToLlmForSideRequest(withoutReground(messages).map(detachedMessage), candidate, {
-				withImageDescriptions: !!describeFor,
-			});
+			this.#host.convertToLlmForSideRequest(
+				detach ? withoutReground(messages).map(detachedMessage) : withoutReground(messages),
+				candidate,
+				{ withImageDescriptions: !!describeFor },
+			);
 	}
 
 	async #compactWithFallbackModel(
@@ -4602,14 +4618,17 @@ export class SessionMaintenance {
 		precomputedCandidates?: Model[],
 		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 		onAttempt?: (message: AssistantMessage) => void,
-		/** The candidates a pass may still try once one's usage limit was reached; none past it without them. */
-		pastLimit: readonly (Model | undefined)[] = [],
+		/**
+		 * The candidates a pass may still try once one's usage limit was reached; without them a used-up quota ends
+		 * the pass, as it always did.
+		 */
+		pastLimit?: readonly (Model | undefined)[],
 	): Promise<CompactionResult> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
-		const allowedPastLimit = new Set(pastLimit.flatMap(model => (model ? [`${model.provider}/${model.id}`] : [])));
-		// One pass, one bound: what one model summarized, the next continues from.
-		const progress: SummaryProgress = { done: 0 };
+		const allowedPastLimit = new Set(pastLimit?.flatMap(model => (model ? [`${model.provider}/${model.id}`] : [])));
+		// An agent client's pass is bounded: what one model summarized, the next continues from.
+		const progress: SummaryProgress | undefined = this.#agentClientLane() ? { done: 0, resent: 0 } : undefined;
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
 		/** The latest candidate whose usage limit was reached: the reason when no candidate is left. */
@@ -4668,7 +4687,7 @@ export class SessionMaintenance {
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
 				// Its quota is out (Antigravity's daily one, a plan's cap): another candidate can still summarize.
-				if (AIError.is(id, AIError.Flag.UsageLimit)) {
+				if (pastLimit && AIError.is(id, AIError.Flag.UsageLimit)) {
 					exhausted = error;
 					continue;
 				}
@@ -4694,9 +4713,9 @@ export class SessionMaintenance {
 		return {
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
-			maxWindows: SUMMARY_REQUESTS,
-			estimateTokens: summaryEstimate,
-			unreadNote: unreadSummaryNote,
+			...(this.#agentClientLane()
+				? { maxWindows: SUMMARY_REQUESTS, estimateTokens: summaryEstimate, unreadNote: unreadSummaryNote }
+				: {}),
 			buildProviderContext: (summarized, retained, signal, model) =>
 				this.#host.buildLiveProviderContext(summarized, retained, signal, model),
 			isUserAuthored: isUserAuthoredMessage,

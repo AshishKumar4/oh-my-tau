@@ -1531,7 +1531,18 @@ export class AgyHost implements ProviderSessionState {
 			try {
 				// Starting stops the old process and waits for it to exit, so it lets go of the conversation first.
 				await this.#startProcess([...agy.tools.values()], agy.toolsKey, agy.cwd, step);
-				await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
+				const recorded = conversation.textBlocks;
+				const replayed = await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
+				// Loaded, the saved copy is any reader's: another fork may have moved it on, and a continuation would
+				// answer that fork's turns. As a reload does, it continues only holding what this lane sent.
+				if (owedInput([], replayed, recorded) === undefined) {
+					await this.#setup(this.#unloadConversation());
+					this.#conversation = undefined;
+					this.#ledger = undefined;
+					throw new Error(
+						"Antigravity CLI cannot continue its conversation on another account: another session moved it on",
+					);
+				}
 				await this.#setup(this.#configure(step.model, step.effort));
 				break;
 			} catch (error) {

@@ -755,20 +755,24 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 	return /\btool_choice\b/i.test(message) && /\bauto\b/i.test(message) && /\bsupported\b/i.test(message);
 }
 
+/** How far one bounded summarization pass got; see {@link SummaryOptions.progress}. */
+export interface SummaryProgress {
+	/** The pass's windows, oldest first, as `[start, end)` of its messages: planned by its first request. */
+	windows?: readonly (readonly [number, number])[];
+	/** Windows summarized so far. */
+	done: number;
+	/** Windows the provider refused as too large and that were sent again smaller. */
+	resent: number;
+	/** The summary of the windows done, carried into the next request. */
+	carried?: string;
+	/** The split turn's context ({@link compact}), once a request wrote it. */
+	turnContext?: string;
+}
+
 /**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
  */
-/** How far one summarization pass got; see {@link SummaryOptions.progress}. */
-export interface SummaryProgress {
-	/** The oldest message the pass reads, once its first request chose it. */
-	from?: number;
-	/** Messages of the pass's history summarized so far, counted from the oldest it reads. */
-	done: number;
-	/** The summary of those, carried into the next request. */
-	carried?: string;
-}
-
 export interface SummaryOptions {
 	promptOverride?: string;
 	extraContext?: string[];
@@ -783,9 +787,11 @@ export interface SummaryOptions {
 	metadata?: Record<string, unknown>;
 	convertToLlm?: ConvertToLlm;
 	/**
-	 * At most this many requests summarize the history. A longer history is read newest first up to what they
-	 * hold, after the previous summary, and {@link unreadNote} says what was left out: the summary is a bound on
-	 * what the pass costs, not a replay of everything since the last one.
+	 * At most this many requests summarize the history, a split turn's context included: the windows the history is
+	 * read in, and windows sent again smaller after the provider refused them as too large. A longer history is read
+	 * newest first up to what they hold, after the previous summary, and {@link unreadNote} says what was left out:
+	 * the summary is a bound on what the pass costs, not a replay of everything since the last one. A request that
+	 * fails otherwise (a used-up quota) ends the model's attempt; the next model sends that window.
 	 */
 	maxWindows?: number;
 	/** A message's size in tokens, without reading it where the host can tell (its line on disk). */
@@ -793,8 +799,8 @@ export interface SummaryOptions {
 	/** Plain words for the messages a bounded summary did not read, and where they are. */
 	unreadNote?: (unread: readonly AgentMessage[]) => string;
 	/**
-	 * Where a pass stands: the messages summarized so far and their summary. A later model of the same pass, after
-	 * one failed, continues from here instead of summarizing them again.
+	 * Where a bounded pass stands: its windows, those summarized so far and their summary. A later model of the same
+	 * pass, after one failed, continues from here instead of summarizing them again.
 	 */
 	progress?: SummaryProgress;
 	/**
@@ -1017,6 +1023,17 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
 }
 
+/**
+ * `text` cut to `budgetTokens` from its start, for a window of a bounded pass: the newest of the history matters
+ * most, and what precedes the pass is named, not read.
+ */
+function clampConversationTail(text: string, budgetTokens: number, tokens: number): string {
+	if (tokens <= budgetTokens) return text;
+	const keep = Math.max(1024, Math.floor((text.length * budgetTokens * 0.95) / tokens));
+	if (keep >= text.length) return text;
+	return `[... ${text.length - keep} earlier characters truncated]\n\n${text.slice(text.length - keep)}`;
+}
+
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
@@ -1027,60 +1044,61 @@ export async function generateSummary(
 	previousSummary?: string,
 	options?: SummaryOptions,
 ): Promise<string> {
+	if (options?.maxWindows !== undefined) {
+		const bounded = { ...options, maxWindows: options.maxWindows };
+		return generateBoundedSummary(
+			currentMessages,
+			model,
+			reserveTokens,
+			apiKey,
+			signal,
+			customInstructions,
+			previousSummary,
+			bounded,
+		);
+	}
 	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
-	const convert = options?.convertToLlm ?? defaultConvertToLlm;
+
+	// Serialize conversation to text so model doesn't try to continue it
+	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
+	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
+	let carriedSummary = previousSummary;
+	let start = 0;
 	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
-	// Serialize conversation to text so model doesn't try to continue it; each window converts and reads only
-	// its own messages, so a long history is never in memory at once.
-	const serialize = (messages: AgentMessage[]) =>
-		serializeConversationForSummary(convert(messages), dialect, dropThinking);
-	// Sized when a window or the bound needs it, newest first: a bounded pass never sizes what it leaves out.
-	const sizes: number[] = [];
-	const sizeAt = (index: number): number => {
-		const message = currentMessages[index];
-		if (message === undefined) return 0;
-		return (sizes[index] ??=
-			options?.estimateTokens?.(message) ?? tokenizer.countTokens(serialize([message]), "strict"));
-	};
-	const progress = options?.progress ?? { done: 0 };
-	// A bounded pass reads the newest history that fits its requests and names the rest, the same for every model
-	// the pass tries.
-	let first = progress.from ?? 0;
-	const maxWindows = options?.maxWindows;
-	if (progress.from === undefined && maxWindows !== undefined) {
-		let room = catalogBudget * maxWindows;
-		first = currentMessages.length;
-		while (first > 0 && room >= sizeAt(first - 1)) room -= sizeAt(--first);
-	}
-	progress.from = first;
-	const read = currentMessages.slice(first);
-	let carriedSummary = progress.carried ?? previousSummary;
-	let start = progress.done;
 	let inputBudget = catalogBudget;
+	let messageTokens: number[] | undefined;
 	function nextWindow(budgetTokens: number) {
+		// Most histories fit without a per-message sizing pass.
+		if (start === 0 && inputBudget === catalogBudget) {
+			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
+			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
+		}
+		messageTokens ??= [];
 		let tokens = 0;
 		let end = start;
-		while (end < read.length) {
-			const count = sizeAt(first + end);
+		while (end < llmMessages.length) {
+			const count = (messageTokens[end] ??= tokenizer.countTokens(
+				serializeConversationForSummary([llmMessages[end]], dialect, dropThinking),
+				"strict",
+			));
 			if (end > start && tokens + count > budgetTokens) break;
 			tokens += count;
 			end++;
 		}
-		// Sizes are estimates, and separators can make the packed conversation larger than the sum of its parts:
-		// split at a message boundary rather than discard its tail.
+		// Separators can make the packed conversation larger than the sum of
+		// its parts. Split at a message boundary rather than discard its tail.
 		for (;;) {
-			const text = serializeConversationForSummary(convert(read.slice(start, end)), dialect, dropThinking);
+			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
 			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
 			if (budget.fits || end <= start + 1) return { text, budget, end };
-			end = start + Math.max(1, Math.floor((end - start) / 2));
+			end--;
 		}
 	}
-	// At least one request, even with nothing new: it folds an archive into the previous summary.
-	let pending = start < read.length || progress.carried === undefined;
-	while (pending) {
+	do {
 		// Cancellation ends the fold: no window starts on an aborted signal.
 		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
@@ -1108,7 +1126,9 @@ export async function generateSummary(
 			// window size only the provider can tell us is wrong.
 			// Halve what was actually SENT, not the budget it was planned against:
 			// the rejection proves the plan was fiction, so converging on the real
-			// cap must not spend a call per level of an imaginary ladder.
+			// cap must not spend a call per level of an imaginary ladder. The cheap
+			// fit path never counted this window, so pay for the exact size here —
+			// one tokenization is nothing against the provider round trip already lost.
 			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
 			if (
@@ -1121,12 +1141,130 @@ export async function generateSummary(
 			continue;
 		}
 		start = end;
-		progress.done = start;
-		progress.carried = carriedSummary;
-		pending = start < read.length;
+	} while (start < llmMessages.length);
+	return carriedSummary ?? "";
+}
+
+/**
+ * The history's windows, newest first up to `windows` of them, as `[start, end)` oldest first: each holds what
+ * `budget` takes by `sizeAt`, or one message that alone exceeds it. What precedes the first is left unread.
+ */
+function planSummaryWindows(
+	count: number,
+	sizeAt: (index: number) => number,
+	budget: number,
+	windows: number,
+): [number, number][] {
+	const planned: [number, number][] = [];
+	let end = count;
+	while (end > 0 && planned.length < windows) {
+		let start = end - 1;
+		let tokens = sizeAt(start);
+		while (start > 0 && tokens + sizeAt(start - 1) <= budget) tokens += sizeAt(--start);
+		planned.unshift([start, end]);
+		end = start;
 	}
+	return planned;
+}
+
+/**
+ * {@link generateSummary} within {@link SummaryOptions.maxWindows} requests. The windows are planned once, from
+ * the newest message back, by each message's estimated size and a room for the summary each window carries; a
+ * window whose text outgrows its room is cut to it, never split into more requests. A window the provider refuses
+ * as too large is sent again in half the room while the bound has requests to spare, else the pass fails.
+ */
+async function generateBoundedSummary(
+	currentMessages: AgentMessage[],
+	model: Model,
+	reserveTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	previousSummary: string | undefined,
+	options: SummaryOptions & { maxWindows: number },
+): Promise<string> {
+	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options.summaryMaxTokens);
+	const convert = options.convertToLlm ?? defaultConvertToLlm;
+	const dialect = preferredDialect(model.id);
+	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const tokenizer = new Tokenizer(model);
+	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
+	// Each window converts and reads only its own messages, so a long history is never in memory at once.
+	const serialize = (messages: AgentMessage[]) =>
+		serializeConversationForSummary(convert(messages), dialect, dropThinking);
+	const progress = options.progress ?? { done: 0, resent: 0 };
+	if (progress.windows === undefined) {
+		// A window carries the summary before it: the previous one, or what a window writes, at most maxTokens.
+		const previousTokens = previousSummary
+			? tokenizer.countTokens(escapeSummaryBoundaryTags(previousSummary), "strict")
+			: 0;
+		const room = Math.max(minSummaryInputTokens(model), catalogBudget - Math.max(maxTokens, previousTokens));
+		// Sized newest first and only as far as the plan reaches: what the pass leaves out is never read.
+		const sizes: number[] = [];
+		const sizeAt = (index: number) =>
+			(sizes[index] ??=
+				options.estimateTokens?.(currentMessages[index]!) ??
+				tokenizer.countTokens(serialize([currentMessages[index]!]), "strict"));
+		progress.windows = planSummaryWindows(currentMessages.length, sizeAt, room, options.maxWindows);
+	}
+	const windows = progress.windows;
+	let carriedSummary = progress.carried ?? previousSummary;
+	let inputBudget = catalogBudget;
+	// At least one request, even with nothing new: it folds an archive into the previous summary.
+	if (windows.length === 0 && progress.carried === undefined) {
+		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
+		carriedSummary = await summarizeConversationWindow(
+			"",
+			escapedSummary,
+			model,
+			maxTokens,
+			apiKey,
+			signal,
+			customInstructions,
+			options,
+		);
+		progress.carried = carriedSummary;
+	}
+	while (progress.done < windows.length) {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
+		const [start, end] = windows[progress.done]!;
+		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
+		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
+		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
+		const text = serialize(currentMessages.slice(start, end));
+		const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+		try {
+			carriedSummary = await summarizeConversationWindow(
+				budget.fits ? text : clampConversationTail(text, budgetTokens, budget.tokens),
+				escapedSummary,
+				model,
+				maxTokens,
+				apiKey,
+				signal,
+				customInstructions,
+				options,
+			);
+		} catch (error) {
+			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
+			const sent = Math.min(budgetTokens, sentTokens);
+			if (
+				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
+				sent <= minSummaryInputTokens(model) ||
+				windows.length + progress.resent >= options.maxWindows
+			) {
+				throw error;
+			}
+			progress.resent++;
+			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+			continue;
+		}
+		progress.done++;
+		progress.carried = carriedSummary;
+	}
+	const first = windows[0]?.[0] ?? currentMessages.length;
 	const summary = carriedSummary ?? "";
-	return first > 0 && options?.unreadNote
+	return first > 0 && options.unreadNote
 		? `${summary}\n\n${options.unreadNote(currentMessages.slice(0, first))}`
 		: summary;
 }
@@ -2591,6 +2729,11 @@ export async function compact(
 		// still reaches both requests.
 		const splitAbort = new AbortController();
 		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+		// A bounded pass gives the turn's context one of its requests.
+		const historyOptions =
+			summaryOptions.maxWindows === undefined
+				? summaryOptions
+				: { ...summaryOptions, maxWindows: Math.max(1, summaryOptions.maxWindows - 1) };
 		const requests = [
 			messagesToSummarize.length > 0 || previousSummaryForCompaction
 				? generateSummary(
@@ -2601,7 +2744,7 @@ export async function compact(
 						summarySignal,
 						customInstructions,
 						previousSummaryForCompaction,
-						summaryOptions,
+						historyOptions,
 					)
 				: Promise.resolve("No prior history."),
 			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
@@ -2708,13 +2851,33 @@ async function generateTurnPrefixSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
-
-	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
-	const conversationText = serializeConversationForSummary(
-		llmMessages,
-		preferredDialect(model.id),
-		resolveCatalogPolicy(model).classifierCotExtraction === true,
-	);
+	const progress = options?.maxWindows === undefined ? undefined : options.progress;
+	if (progress?.turnContext !== undefined) return progress.turnContext;
+	const convert = options?.convertToLlm ?? defaultConvertToLlm;
+	const serialize = (part: AgentMessage[]) =>
+		serializeConversationForSummary(
+			convert(part),
+			preferredDialect(model.id),
+			resolveCatalogPolicy(model).classifierCotExtraction === true,
+		);
+	let read = messages;
+	let conversationText: string;
+	if (options?.maxWindows === undefined) {
+		conversationText = serialize(messages);
+	} else {
+		// One request of a bounded pass: the newest of the turn its room holds, cut to it, the rest named.
+		const tokenizer = new Tokenizer(model);
+		const room = summaryInputBudgetTokens(model, maxTokens);
+		const sizes: number[] = [];
+		const sizeAt = (index: number) =>
+			(sizes[index] ??=
+				options.estimateTokens?.(messages[index]!) ??
+				tokenizer.countTokens(serialize([messages[index]!]), "strict"));
+		read = messages.slice(planSummaryWindows(messages.length, sizeAt, room, 1)[0]?.[0] ?? 0);
+		const text = serialize(read);
+		const budget = tokenizer.checkTokenBudget(text, room);
+		conversationText = budget.fits ? text : clampConversationTail(text, room, budget.tokens);
+	}
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	const response = await completeSummaryPrompt(
 		promptText,
@@ -2733,5 +2896,11 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	const unread = messages.slice(0, messages.length - read.length);
+	const context =
+		unread.length > 0 && options?.unreadNote
+			? `${joinTextContent(response.content)}\n\n${options.unreadNote(unread)}`
+			: joinTextContent(response.content);
+	if (progress) progress.turnContext = context;
+	return context;
 }

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,7 +13,7 @@ import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
+import { ColdHistory, isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
@@ -295,6 +295,19 @@ describe("an agent client's held history", () => {
 		expect(read).not.toContain("OTHERSECRET");
 		expect(read).not.toContain("tok_abc123");
 		expect(read).not.toContain("TOKABC123_");
+	});
+
+	test("a lane on any other model runs no pass over its history on a turn", async () => {
+		const other: Model = { ...getBundledModel("anthropic", "claude-opus-5-5"), api: API };
+		const { session } = await openLane({ model: other });
+		const passes = vi.spyOn(ColdHistory.prototype, "cool");
+
+		await session.prompt("next question");
+		await session.prompt("and the one after");
+
+		expect(requests).toHaveLength(2);
+		expect(passes).not.toHaveBeenCalled();
+		passes.mockRestore();
 	});
 
 	test("after /clear, leaving the client summarizes nothing it held before", async () => {
