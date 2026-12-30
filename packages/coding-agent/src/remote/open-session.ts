@@ -9,7 +9,7 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { lineReader, type MeshPeer } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import { sessionEndpoint } from "./session-endpoint";
-import { Transcript, type TranscriptPage } from "./transcript";
+import { lineOf, Transcript, type TranscriptPage } from "./transcript";
 
 type Json = Record<string, unknown>;
 
@@ -61,6 +61,11 @@ export class OpenSession {
 	#watched: string | undefined;
 	/** The last line of the transcript that the phone has. */
 	#leaf: string | null = null;
+	/**
+	 * Every line of the conversation the phone got since its last reset, as it went out: a page read after the session
+	 * wrote a line, and before the session told of it, has it already.
+	 */
+	readonly #lines = new Set<string>();
 	/**
 	 * Who waits for the session's answer to the follow on its way, oldest first: each gets the snapshot, or nothing
 	 * once the socket closed. One question serves all of them.
@@ -201,7 +206,33 @@ export class OpenSession {
 	}
 
 	#emit(frame: object): void {
-		if (!this.#isClosed && !this.#send(JSON.stringify(frame))) this.#socket?.pause();
+		if (this.#isClosed) return;
+		this.#note(frame);
+		if (!this.#send(JSON.stringify(frame))) this.#socket?.pause();
+	}
+
+	/** Keeps which lines the phone has, from each frame that goes to it: the answer to a follow, a snapshot, an entry. */
+	#note(frame: object): void {
+		if (!isRecord(frame)) return;
+		const shown =
+			frame.type === "snapshot"
+				? frame.snapshot
+				: frame.type === "response" && frame.command === "follow"
+					? frame.data
+					: undefined;
+		if (isRecord(shown) && Array.isArray(shown.entries)) {
+			if (shown.reset === true) this.#lines.clear();
+			for (const entry of shown.entries) this.#noteEntry(entry);
+		} else if (frame.type === "entry") this.#noteEntry(frame.entry);
+	}
+
+	#noteEntry(entry: unknown): void {
+		if (isRecord(entry) && typeof entry.id === "string") this.#lines.add(lineOf(entry.id));
+	}
+
+	/** What the phone does not have of `entries`. */
+	#unseen(entries: readonly Json[]): Json[] {
+		return entries.filter(entry => typeof entry.id !== "string" || !this.#lines.has(lineOf(entry.id)));
 	}
 
 	#respond({ id, type }: Json, data: object | undefined, error?: string): void {
@@ -407,7 +438,7 @@ export class OpenSession {
 		const added = await transcript.since(this.#leaf);
 		if (!added) return void (await this.#sendAll(this.#peerStatus()));
 		this.#leaf = transcript.leaf;
-		for (const entry of added) this.#emit({ type: "entry", entry });
+		for (const entry of this.#unseen(added)) this.#emit({ type: "entry", entry });
 	}
 
 	/**
@@ -440,6 +471,8 @@ export class OpenSession {
 		switch (frame.type) {
 			case "entry": {
 				const id = isRecord(frame.entry) ? String(frame.entry.id) : "";
+				// A page told it already: read after the session wrote it, and before this word of it came.
+				if (this.#lines.has(id)) return;
 				const added =
 					(await this.#current()?.isWritten()) &&
 					(await this.#waitFor(async () => {
@@ -449,7 +482,7 @@ export class OpenSession {
 				this.#leaf = id;
 				// Not in the file, or not yet: the session's own copy does.
 				if (!added) break;
-				for (const entry of added) this.#emit({ type: "entry", entry });
+				for (const entry of this.#unseen(added)) this.#emit({ type: "entry", entry });
 				return;
 			}
 			case "snapshot": {

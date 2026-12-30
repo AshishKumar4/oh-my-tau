@@ -3,10 +3,13 @@
  * (SIGSTOP) or keep its thread busy, and the PC opens it as `omp remote` does.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { MeshPeer } from "@oh-my-pi/pi-coding-agent/irc/mesh-protocol";
 import { OpenSession } from "@oh-my-pi/pi-coding-agent/remote/open-session";
+import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { until } from "../home/lab";
 
@@ -121,6 +124,52 @@ class LiveSession implements AsyncDisposable {
 		this.#child.kill("SIGCONT");
 		this.#child.kill("SIGKILL");
 		await this.#child.exited;
+	}
+}
+
+/** Between the PC and a session's socket: passes everything on, or keeps what the session says until let go. */
+class Relay implements AsyncDisposable {
+	readonly #server: net.Server;
+	readonly #held: Buffer[] = [];
+	#isHolding = false;
+	#pc: net.Socket | undefined;
+
+	private constructor(to: string) {
+		this.#server = net.createServer(pc => {
+			this.#pc = pc;
+			const session = net.createConnection(to);
+			pc.on("data", chunk => session.write(chunk));
+			session.on("data", chunk => (this.#isHolding ? this.#held.push(chunk) : pc.write(chunk)));
+			pc.on("close", () => session.destroy());
+			session.on("close", () => pc.destroy());
+		});
+	}
+
+	/** A relay at `at` to the socket `to`. */
+	static async open(at: string, to: string): Promise<Relay> {
+		const relay = new Relay(to);
+		fs.mkdirSync(path.dirname(at), { recursive: true });
+		await new Promise<void>(resolve => relay.#server.listen(at, resolve));
+		return relay;
+	}
+
+	hold(): void {
+		this.#isHolding = true;
+	}
+
+	/** What the session said while held. */
+	get heard(): string {
+		return Buffer.concat(this.#held).toString();
+	}
+
+	release(): void {
+		this.#isHolding = false;
+		this.#pc?.write(Buffer.concat(this.#held.splice(0)));
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		this.#pc?.destroy();
+		await new Promise(resolve => this.#server.close(resolve));
 	}
 }
 
@@ -247,6 +296,35 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		expect(now).toMatchObject({ entries: [], reset: false, status: { sessionId: live.sessionId } });
 		expect(now.status.asking).toBeUndefined();
 		expect(phone.entries()).toEqual(live.hello);
+		phone.session.close();
+	}, 30_000);
+
+	it("tells each line once that the session wrote after its error and told of after it", async () => {
+		const sessionHome = home.join("session");
+		fs.mkdirSync(sessionHome);
+		await using live = await LiveSession.start(sessionHome);
+		await live.do({ do: "crowd", chars: 600_000 });
+		// The PC reaches the session through a relay, which holds what the session says until the test lets it go.
+		homedir.mockReturnValue(sessionHome);
+		const socket = sessionEndpoint(live.pid);
+		homedir.mockReturnValue(home.path());
+		await using relay = await Relay.open(sessionEndpoint(live.pid), socket);
+		relay.hold();
+		const phone = new Phone(live);
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		expect((await phone.answer("follow")).data?.status).toMatchObject({ asking: true });
+		await until(() => relay.heard.includes('"command":"follow"'), "the session's answer");
+
+		// The session writes on after its error, and its word of that comes behind the error: the page has it already.
+		const between = await live.do({ do: "say", text: "Between" });
+		await until(() => between.every(id => relay.heard.includes(`"${id}"`)), "the word of what it wrote");
+		relay.release();
+		const now = await until(() => phone.snapshots()[0], "the end of asking");
+		expect(now).toMatchObject({ reset: false });
+		expect(ids(now)).toEqual(between);
+		const after = await live.do({ do: "say", text: "After" });
+		await until(() => phone.entries().includes(after.at(-1)!), "what came after");
+		expect(phone.entries()).toEqual([...live.hello, ...between, ...after]);
 		phone.session.close();
 	}, 30_000);
 

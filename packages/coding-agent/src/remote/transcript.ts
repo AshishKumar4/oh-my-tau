@@ -537,6 +537,11 @@ class Page {
 	}
 }
 
+/** The line of the file that a reader's entry `id` comes of: a part of a long message is of its message's line. */
+export function lineOf(id: string): string {
+	return partOf(id)[0];
+}
+
 /** `entry#3` is what comes before the fourth part of a long message. */
 function partOf(id: string): [id: string, part: number | undefined] {
 	const at = id.lastIndexOf("#");
