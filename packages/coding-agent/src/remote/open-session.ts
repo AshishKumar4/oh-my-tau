@@ -1,13 +1,13 @@
 /**
  * A session one phone has open. Its conversation comes from its transcript; what it does this second, and every
- * command, goes over its own socket. A session of a build without that socket can still be read.
+ * command, goes over the hub's one link to it, in the order the session tells it there. A session of a build without
+ * that socket can still be read.
  */
 import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
-import { createConnection, type Socket } from "node:net";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { lineReader, MESH_ENDED_AGENTS, type MeshPeer, subagentTranscriptPath } from "../irc/mesh-protocol";
+import { MESH_ENDED_AGENTS, type MeshPeer, subagentTranscriptPath } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
-import { sessionEndpoint } from "./session-endpoint";
+import type { SessionLink, Told } from "./link";
 import { Transcript, type TranscriptPage } from "./transcript";
 
 type Json = Record<string, unknown>;
@@ -15,8 +15,11 @@ type Json = Record<string, unknown>;
 /** How long an entry the session told of may take to reach its file, or a session to name another file. */
 const FILE_WAIT_MS = 1_500;
 const FILE_RETRY_MS = 30;
-const FOLLOW = "hub-follow";
 const READ_ONLY = "This session was started with an older omp. Restart it on your PC to write to it from here.";
+/** The name of the question that tells the session took what a phone sent before; no id of a phone's, which is JSON. */
+const BARRIER = "barrier";
+/** Each open session names its requests on the link apart from every other's. */
+let opened = 0;
 
 /** The running reply of a snapshot. A session started before it came as frames has its thoughts and its text apart. */
 export function runningReply(snapshot: Partial<RpcFollowSnapshot>): RpcFollowSnapshot["reply"] {
@@ -38,10 +41,13 @@ function agentRows(agents: unknown): Map<string, string> {
 }
 
 /** The entry a snapshot of the session ends with: its branch, as far as anything on it shows; null for none. */
-function leafOf(snapshot: RpcFollowSnapshot): string | null {
+function leafOf(snapshot: { entries: readonly object[] }): string | null {
 	const last = snapshot.entries.at(-1);
 	return isRecord(last) && typeof last.id === "string" ? last.id : null;
 }
+
+/** Frames a phone answers the session with: they carry the session's own ids, as `dispatchRpcControlFrame` reads them. */
+const ANSWERS = new Set(["extension_ui_response", "host_tool_result", "host_tool_update", "host_uri_result"]);
 
 /** Those that run, and the last that ended. */
 function recentAgents(agents: MeshPeer["agents"]): MeshPeer["agents"] {
@@ -50,17 +56,28 @@ function recentAgents(agents: MeshPeer["agents"]): MeshPeer["agents"] {
 }
 
 export class OpenSession {
-	readonly #pid: number;
 	readonly #peer: () => MeshPeer | undefined;
-	/** Sends a frame of the session; false while more than the network takes is waiting. */
+	/** The hub's link to the session, while it has one. */
+	readonly #link: () => SessionLink | undefined;
+	/** Sends a frame of the session. */
 	readonly #send: (json: string) => boolean;
 	readonly #closed: () => void;
-	/** The session's socket once it connected: what it does this second, and every command. */
-	#socket: Socket | undefined;
-	/** One on its way: closing destroys it too, or a connection made after would stay with the session. */
-	#connecting: Socket | undefined;
-	/** Settles once it is known whether the session serves its socket. */
-	#connected: Promise<void>;
+	/** What this session's requests are named on the link: `<tag><the phone's id as JSON>`. */
+	readonly #tag = `hub-${++opened}:`;
+	/** Stops hearing the link it listens to. */
+	#unlisten: (() => void) | undefined;
+	#listened: SessionLink | undefined;
+	/**
+	 * The number of the last frame of the link the phone has, in the answer to its follow or since; none before that.
+	 * What the link told up to it is in that answer: frames up to it that wait for their turn go nowhere.
+	 */
+	#heardTo: number | undefined;
+	/** The phone was answered from the file and the room, `asking`, until the session answers on the link. */
+	#isAsking = false;
+	/** Who waits for the session to have taken what this phone sent before, oldest first. */
+	readonly #barriers: (() => void)[] = [];
+	/** The session greeted the phone, as it greets each client that comes. */
+	#isGreeted = false;
 	#transcript: Transcript | undefined;
 	/** The conversation the phone shows, as the last status it got names it. */
 	#conversation: string | undefined;
@@ -68,16 +85,10 @@ export class OpenSession {
 	#watched: string | undefined;
 	/** The last line of the transcript that the phone has. */
 	#leaf: string | null = null;
-	/**
-	 * Who waits for the session's answer to the follow on its way, oldest first: each gets the snapshot, or nothing
-	 * once the socket closed. One question serves all of them.
-	 */
-	readonly #following: ((snapshot: RpcFollowSnapshot | undefined) => void)[] = [];
 	#isFollowed = false;
 	/**
-	 * The session's own follow tells the conversation: it answered the last one. Until then, and after an answer that
-	 * was an error (a state too large for one frame), the file tells it alone, as for a session without a socket, and
-	 * the session's word of an entry goes unheard: one source at a time. Its status and live frames go on.
+	 * The link tells the conversation: the phone was answered from what the session told there. Until then the file
+	 * tells it alone, as for a session without a socket: one source at a time.
 	 */
 	#isLive = false;
 	/** JSON of the status a session without a socket has, as the phone has it. */
@@ -93,90 +104,76 @@ export class OpenSession {
 	#turn: Promise<void> = Promise.resolve();
 	#isClosed = false;
 
-	constructor(pid: number, peer: () => MeshPeer | undefined, send: (json: string) => boolean, closed: () => void) {
-		this.#pid = pid;
+	constructor(
+		peer: () => MeshPeer | undefined,
+		link: () => SessionLink | undefined,
+		send: (json: string) => boolean,
+		closed: () => void,
+	) {
 		this.#peer = peer;
+		this.#link = link;
 		this.#send = send;
 		this.#closed = closed;
-		this.#connected = this.#connect();
-	}
-
-	/** Connects to the session's socket; settles once it is known whether the session serves it now. */
-	#connect(): Promise<void> {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		const socket = createConnection(sessionEndpoint(this.#pid));
-		this.#connecting = socket;
-		socket.on("connect", () => {
-			// Closed meanwhile: the session keeps no client that nobody reads.
-			if (this.#isClosed || this.#connecting !== socket) return socket.destroy();
-			this.#connecting = undefined;
-			this.#socket = socket;
-			resolve();
-		});
-		socket.on(
-			"data",
-			lineReader(frame => {
-				if (!isRecord(frame)) return;
-				// The answer to our own request: what waits for it holds up the frames after it.
-				if (frame.type === "response" && frame.id === FOLLOW) this.#followed(frame.data as RpcFollowSnapshot);
-				else this.#later(() => this.#onFrame(frame));
-			}),
-		);
-		socket.on("error", () => {});
-		socket.on("close", () => {
-			if (this.#connecting === socket) this.#connecting = undefined;
-			resolve();
-			if (this.#socket !== socket) return;
-			this.#followed(undefined);
-			this.close();
-		});
-		return promise;
+		this.#listen();
 	}
 
 	/**
-	 * The session serves its socket now. A session joins the room before its socket is up: one opened in between was
-	 * read from its transcript, and from now on it is live, as if it had been opened now.
+	 * Hears the link the hub has to the session now, from now on: the frames that come before the phone's follow is
+	 * answered are in that answer, or are of no follow at all.
+	 */
+	#listen(): SessionLink | undefined {
+		const link = this.#link();
+		if (link === this.#listened) return link;
+		this.#unlisten?.();
+		this.#listened = link;
+		this.#unlisten = link?.listen((frame, seq) => this.#heard(frame, seq));
+		return link;
+	}
+
+	/** A frame of the session on the link; none once the link went down. */
+	#heard(frame: Json | undefined, seq: number): void {
+		if (!frame) return this.close();
+		if (frame.type === "response") {
+			const id =
+				typeof frame.id === "string" && frame.id.startsWith(this.#tag) ? frame.id.slice(this.#tag.length) : "";
+			// Another phone's.
+			if (!id) return;
+			if (id === BARRIER) return this.#barriers.shift()?.();
+			return this.#later(async () => this.#emit({ ...frame, id: JSON.parse(id) ?? undefined }));
+		}
+		this.#later(async () => {
+			if (this.#heardTo !== undefined && seq > this.#heardTo) await this.#onFrame(frame);
+		});
+	}
+
+	/**
+	 * The session answered its follow on the hub's link, or will not. A session joins the room before its socket is
+	 * up: one opened in between was read from its transcript, and from now on the link tells it. A phone that was
+	 * answered `asking` hears what the session told, or that asking is over.
 	 */
 	socketUp(): void {
-		if (this.#isClosed) return;
-		this.#later(async () => {
-			// One attempt at a time: the one on its way may find the socket itself.
-			await this.#connected;
-			if (this.#socket || this.#isClosed) return;
-			this.#connected = this.#connect();
-			await this.#connected;
-			if (!this.#socket || !this.#isFollowed) return;
-			const live = await this.#followSocket();
-			this.#isLive = live !== undefined;
-			// An error: its file goes on telling the conversation.
-			if (!live) return;
-			// What the transcript told comes from the session from now on; its own snapshot does if the file cannot be read.
-			this.#transcript?.close();
-			const isTold = await this.#sendAll(live.status, live).catch(() => false);
-			if (!isTold) this.#forward(live);
-		});
+		if (!this.#isClosed) this.#later(() => this.#goLive());
 	}
 
 	/** A frame of the phone. */
 	receive(frame: unknown): void {
 		if (!isRecord(frame)) return;
 		this.#later(async () => {
-			await this.#connected;
+			const link = this.#listen();
+			await link?.connected();
 			try {
 				// A session of an older version does not look at it itself.
 				assertPromptSession(frame, this.#peer()?.sessionId);
 				if (await this.#answer(frame)) return;
-				if (this.#socket) this.#socket.write(`${JSON.stringify(frame)}\n`);
-				else this.#respond(frame, undefined, READ_ONLY);
+				// Named apart from every other phone's on the link; what answers the session keeps the session's id.
+				const sent = ANSWERS.has(String(frame.type))
+					? frame
+					: { ...frame, id: `${this.#tag}${JSON.stringify(frame.id ?? null)}` };
+				if (!link?.send(sent)) this.#respond(frame, undefined, READ_ONLY);
 			} catch (error) {
 				this.#respond(frame, undefined, error instanceof Error ? error.message : String(error));
 			}
 		});
-	}
-
-	/** The network caught up. */
-	resume(): void {
-		this.#socket?.resume();
 	}
 
 	/**
@@ -208,11 +205,18 @@ export class OpenSession {
 		if (!this.#isClosed) transcript?.watch(() => this.#later(() => this.#sendAdded(transcript)));
 	}
 
+	/** What the transcript told comes from the session from now on. */
+	#unwatch(): void {
+		if (this.#watched === undefined) return;
+		this.#watched = undefined;
+		this.#transcript?.close();
+	}
+
 	close(): void {
 		if (this.#isClosed) return;
 		this.#isClosed = true;
-		this.#socket?.destroy();
-		this.#connecting?.destroy();
+		this.#unlisten?.();
+		for (const passed of this.#barriers.splice(0)) passed();
 		this.#transcript?.close();
 		for (const { transcript } of this.#agents.values()) transcript.close();
 		this.#closed();
@@ -224,7 +228,7 @@ export class OpenSession {
 
 	#emit(frame: object): void {
 		const sent = this.#agentsShown ? this.#lighter(frame, this.#agentsShown) : frame;
-		if (sent && !this.#isClosed && !this.#send(JSON.stringify(sent))) this.#socket?.pause();
+		if (sent && !this.#isClosed) this.#send(JSON.stringify(sent));
 	}
 
 	/**
@@ -356,73 +360,144 @@ export class OpenSession {
 	}
 
 	async #follow(frame: Json, after: string | undefined): Promise<void> {
-		this.#agentsShown = frame.early === true ? new Map() : undefined;
-		if (frame.early === true && this.#socket) return this.#followEarly(frame, after);
-		const live = await this.#followSocket();
-		this.#isLive = live !== undefined;
-		// On the branch the session is on: a step back writes no line.
-		const read = await this.#read(live?.status.sessionId, transcript =>
-			live ? transcript.pageOn(leafOf(live), { after }) : transcript.page({ after }),
-		);
+		const isEarly = frame.early === true;
+		this.#agentsShown = isEarly ? new Map() : undefined;
+		const link = this.#listen();
+		// Without `early`, the PC waits for the session as before: until it took what the phone sent before.
+		if (link?.isConnected && !isEarly) await (link.isLive ? this.#barrier(link) : link.settled());
+		if (link?.isLive) return this.#followLink(frame, after, link);
+		if (link?.isConnected && isEarly) return this.#followEarly(frame, after, link);
+		// No socket, or the session would not answer on it: its file tells the conversation, and the room the rest.
+		this.#isLive = false;
+		this.#heardTo = undefined;
+		const read = await this.#read(undefined, transcript => transcript.page({ after }));
 		const page = read?.found;
-		// Of the very room that named the transcript, or of the room now when none told.
-		const status = live?.status ?? this.#peerStatus(read?.peer);
+		const status = this.#peerStatus(read?.peer);
 		this.#conversation = status.sessionId;
 		// Nothing is written yet, or it is kept elsewhere.
-		if (!page) this.#respond(frame, live ?? { entries: [], reset: true, hasMore: false, status });
-		else this.#respond(frame, this.#shown(page, status, live));
+		this.#respond(frame, page ? this.#shown(page, status) : { entries: [], reset: true, hasMore: false, status });
 		this.#isFollowed = true;
-		if (!live) this.#watch();
+		this.#watch();
 	}
 
 	/**
-	 * A follow that waits for nothing: the page from the file and what the room knows go out at once, `asking`, and
-	 * what the session does now follows once it answers. A busy session can take seconds; meanwhile the phone reads
-	 * the conversation, older pages too, and what it sends goes on to the session.
+	 * The phone is answered at once from what the session told on the link, whatever its thread does now: as its own
+	 * follow would answer, and then what it tells from there on. It greets the phone, and shows its dialogs, as it
+	 * does each client that comes.
 	 */
-	async #followEarly(frame: Json, after: string | undefined): Promise<void> {
+	async #followLink(frame: Json, after: string | undefined, link: SessionLink): Promise<void> {
+		const told = link.told();
+		this.#heardTo = told.seq;
+		this.#isLive = true;
+		this.#isAsking = false;
+		this.#isFollowed = true;
+		this.#unwatch();
+		this.#respond(frame, await this.#toldShown(told, after));
+		this.#greet(told);
+	}
+
+	/** The session greets a phone once, and shows it its dialogs, as each client that comes to it. */
+	#greet(told: Told): void {
+		if (this.#isGreeted) return;
+		this.#isGreeted = true;
+		if (told.greeting) this.#emit(told.greeting);
+		for (const dialog of told.dialogs) this.#emit(dialog);
+	}
+
+	/** Settles once the session answered a question sent after all this phone sent before, or the link went down. */
+	#barrier(link: SessionLink): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#barriers.push(resolve);
+		if (!link.send({ type: "get_status", id: `${this.#tag}${BARRIER}` })) this.#barriers.pop()?.();
+		return promise;
+	}
+
+	/**
+	 * A follow that waits for nothing while the session has not answered on the link yet: the page from the file and
+	 * what the room knows go out at once, `asking`, and what the session told follows once it answers there. Meanwhile
+	 * the phone reads the conversation, older pages too, and what it sends goes on to the session.
+	 */
+	async #followEarly(frame: Json, after: string | undefined, link: SessionLink): Promise<void> {
 		const read = await this.#read(undefined, transcript => transcript.page({ after }));
 		const page = read?.found;
 		const status: RpcFollowStatus = { ...this.#peerStatus(read?.peer), asking: true };
 		this.#conversation = status.sessionId;
 		this.#leaf = null;
+		this.#isLive = false;
+		this.#heardTo = undefined;
 		this.#respond(frame, page ? this.#shown(page, status) : { entries: [], reset: true, hasMore: false, status });
 		this.#isFollowed = true;
-		// At the answer itself, so that it goes before the frames the session tells after it.
-		this.#ask(live => this.#later(() => this.#sendLive(live)));
+		this.#isAsking = true;
+		void link.settled().then(() => this.socketUp());
 	}
 
 	/**
-	 * The session answered a follow that went on without it: what it does now, and what its file gained since the
-	 * page the phone has, on the branch the session is on. Another branch, or more than a page, replaces the phone's.
-	 * `asking` ends here whatever comes: a session that answered with an error (a state too large for one frame) is
-	 * told by the room, as one without a socket, and one whose file could not be read by its own snapshot.
+	 * The session answered on the link: from now on it tells the conversation, and the phone gets what it told, with
+	 * what the file gained since the page the phone has, on the branch the session is on. Another branch, or more than
+	 * a page, replaces the phone's. A phone answered `asking` hears that asking is over also when the session will not
+	 * answer, as one without a socket: from the room.
 	 */
-	async #sendLive(live: RpcFollowSnapshot | undefined): Promise<void> {
-		if (this.#isClosed) return;
-		this.#isLive = live !== undefined;
-		const status = live?.status ?? this.#peerStatus();
-		const after = this.#leaf ?? undefined;
-		let page: TranscriptPage | undefined;
-		try {
+	async #goLive(): Promise<void> {
+		const link = this.#listen();
+		if (this.#isClosed || !this.#isFollowed || this.#isLive) return;
+		if (!link?.isLive) {
+			if (!this.#isAsking) return;
+			this.#isAsking = false;
+			const status = this.#peerStatus();
 			const read = await this.#read(status.sessionId, transcript =>
-				live ? transcript.pageOn(leafOf(live), { after }) : transcript.page({ after }),
+				transcript.page({ after: this.#leaf ?? undefined }),
 			);
-			page = read?.found;
-		} catch (error) {
-			logger.debug("Could not read a transcript once its session answered", { error: String(error) });
-		}
-		if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, status, live) });
-		else if (live) this.#forward(live);
-		else {
+			const page = read?.found;
 			this.#conversation = status.sessionId;
-			this.#emit({ type: "snapshot", snapshot: { entries: [], reset: false, hasMore: false, status } });
+			this.#emit({
+				type: "snapshot",
+				snapshot: page ? this.#shown(page, status) : { entries: [], reset: false, hasMore: false, status },
+			});
+			return this.#watch();
 		}
-		if (!live) this.#watch();
+		const told = link.told();
+		this.#heardTo = told.seq;
+		this.#isLive = true;
+		this.#isAsking = false;
+		this.#unwatch();
+		this.#emit({ type: "snapshot", snapshot: await this.#toldShown(told, this.#leaf ?? undefined) });
+		this.#greet(told);
 	}
 
-	/** What the phone draws of `page`, with `status` and the reply of `live`: it has that page from now on. */
-	#shown(page: TranscriptPage, status: RpcFollowStatus, live?: RpcFollowSnapshot): RpcFollowSnapshot {
+	/**
+	 * What the phone draws of what the session told: its file's page on the branch the session is on, down to `after`,
+	 * or the session's own newest entries where its file does not tell them.
+	 */
+	async #toldShown(told: Told, after: string | undefined): Promise<RpcFollowSnapshot> {
+		const page = await this.#pageOn(told.status.sessionId, told.leaf, after);
+		if (page) return this.#shown(page, told.status, told.reply);
+		this.#conversation = told.status.sessionId;
+		this.#leaf = told.leaf;
+		return { entries: told.entries, reset: true, hasMore: told.hasMore, status: told.status, reply: told.reply };
+	}
+
+	/**
+	 * The page of `conversation`'s file that ends at entry `leaf`, down to `after`. The session tells an entry as it
+	 * writes it, so the file may need a moment to have it. None when the room names no file of that conversation.
+	 */
+	async #pageOn(
+		conversation: string | undefined,
+		leaf: string | null,
+		after?: string,
+	): Promise<TranscriptPage | undefined> {
+		const until = Date.now() + FILE_WAIT_MS;
+		for (;;) {
+			const read = await this.#read(conversation, transcript => transcript.pageOn(leaf, { after })).catch(error => {
+				logger.debug("Could not read the transcript of an open session", { error: String(error) });
+				return undefined;
+			});
+			if (!read || read.found || Date.now() > until || this.#isClosed) return read?.found;
+			await Bun.sleep(FILE_RETRY_MS);
+		}
+	}
+
+	/** What the phone draws of `page`, with `status` and the running `reply`: it has that page from now on. */
+	#shown(page: TranscriptPage, status: RpcFollowStatus, reply?: RpcFollowSnapshot["reply"]): RpcFollowSnapshot {
 		this.#conversation = status.sessionId;
 		this.#leaf = page.leaf;
 		return {
@@ -431,27 +506,8 @@ export class OpenSession {
 			hasMore: page.hasMore,
 			leaf: page.leaf ?? undefined,
 			status,
-			reply: live && runningReply(live),
+			reply,
 		};
-	}
-
-	/** Asks the session for what it does now; it goes on telling. */
-	#followSocket(): Promise<RpcFollowSnapshot | undefined> {
-		const { promise, resolve } = Promise.withResolvers<RpcFollowSnapshot | undefined>();
-		this.#ask(resolve);
-		return promise;
-	}
-
-	/** `answered` gets the session's answer as it arrives, or nothing without a socket; a question on its way serves. */
-	#ask(answered: (snapshot: RpcFollowSnapshot | undefined) => void): void {
-		if (!this.#socket) return answered(undefined);
-		this.#following.push(answered);
-		if (this.#following.length === 1)
-			this.#socket.write(`${JSON.stringify({ id: FOLLOW, type: "follow", limit: 1 })}\n`);
-	}
-
-	#followed(snapshot: RpcFollowSnapshot | undefined): void {
-		for (const answered of this.#following.splice(0)) answered(snapshot);
 	}
 
 	/**
@@ -472,15 +528,11 @@ export class OpenSession {
 		for (const entry of added) this.#emit({ type: "entry", entry });
 	}
 
-	/**
-	 * Sends the conversation whole: from the transcript once it tells it, on the branch the session is on; else as the
-	 * session itself has it. False when neither could tell it.
-	 */
-	async #sendAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<boolean> {
-		const page = await this.#pageAll(status, live);
-		if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, status, live) });
-		else if (live) this.#forward(live);
-		return page !== undefined || live !== undefined;
+	/** Sends the conversation whole from the transcript, once it tells it; false while it does not. */
+	async #sendAll(status: RpcFollowStatus): Promise<boolean> {
+		const page = await this.#pageAll(status);
+		if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, status) });
+		return page !== undefined;
 	}
 
 	/** The newest page of conversation `status.sessionId` from its transcript; on the branch `live` is on, if given. */
@@ -526,7 +578,8 @@ export class OpenSession {
 					leafOf(snapshot) === null
 						? undefined
 						: await this.#waitFor(() => this.#pageAll(snapshot.status, snapshot));
-				if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, snapshot.status, snapshot) });
+				if (page)
+					this.#emit({ type: "snapshot", snapshot: this.#shown(page, snapshot.status, runningReply(snapshot)) });
 				else this.#forward(snapshot);
 				return;
 			}

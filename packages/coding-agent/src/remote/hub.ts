@@ -52,6 +52,7 @@ import {
 } from "../irc/mesh-protocol";
 import type {
 	RpcExtensionUIRequest,
+	RpcFollowFrame,
 	RpcFollowSnapshot,
 	RpcFollowStatus,
 	RpcSessionStatus,
@@ -65,6 +66,7 @@ import type * as AccountsModule from "./accounts";
 import type * as Pc from "./pc";
 import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
+import { RunningReply, type SessionLink, type Told } from "./link";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
@@ -318,10 +320,9 @@ export class HubClient {
 		else void this.#hub.answer(request, this);
 	}
 
-	/** The network caught up: read on from the sessions, answer what waits, and step on. */
+	/** The network caught up: answer what waits, and step on. */
 	drained(): void {
 		this.#flowing = true;
-		for (const session of this.#open.values()) session.resume();
 		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
 		for (const view of this.#views.values()) view.drained();
 	}
@@ -415,8 +416,8 @@ export class HubClient {
 		if (this.#open.has(pid)) return;
 		if (!this.#hub.peer(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
 		const session = new OpenSession(
-			pid,
 			() => this.#hub.peer(pid),
+			() => this.#hub.link(pid),
 			json => this.#sendText(`{"s":${pid},"f":${json}}`),
 			() => {
 				if (this.#open.get(pid) !== session) return;
@@ -436,11 +437,17 @@ function lastLine(text: string): string | undefined {
 	return (plain.length > LINE_CHARS ? `…${plain.slice(-LINE_CHARS)}` : plain).toWellFormed();
 }
 
+/** The newest entries of a session the hub keeps, for a phone when the session's file does not tell them. */
+const TOLD_ENTRIES = 16;
+
+type Json = Record<string, unknown>;
+
 /**
  * What a list shows of one session: from its own socket, as a client that never answers by itself, or from its
- * transcript when it serves none.
+ * transcript when it serves none. Its socket is the session's {@link SessionLink}: every phone that has the session
+ * open goes through it.
  */
-class SessionWatch {
+export class SessionWatch implements SessionLink {
 	readonly #pid: number;
 	readonly #changed: (delay?: number) => void;
 	readonly #closed: (wasReady: boolean) => void;
@@ -471,6 +478,15 @@ class SessionWatch {
 	#told: string | undefined;
 	/** Its last `get_status` answer: where the conversation it names keeps its transcript, and where it works. */
 	#where: Partial<Pick<RpcSessionStatus, "sessionId" | "sessionFile" | "cwd">> = {};
+	/** What it told on its socket that a follow would answer: its newest entries, and the last of its branch. */
+	#branch: { entries: Json[]; hasMore: boolean; leaf: string | null } = { entries: [], hasMore: false, leaf: null };
+	readonly #reply = new RunningReply();
+	#greeting: Json | undefined;
+	/** The number of the last frame the phones heard. */
+	#seq = 0;
+	readonly #listeners = new Set<(frame: Json | undefined, seq: number) => void>();
+	/** Settle once the socket of this attempt connected, and once its follow was answered; both, once it closed. */
+	#attempt = { connected: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>() };
 
 	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void, up: () => void) {
 		this.#pid = pid;
@@ -489,21 +505,29 @@ class SessionWatch {
 
 	#connect(): Socket {
 		const socket = createConnection(sessionEndpoint(this.#pid));
+		const attempt = { connected: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>() };
+		this.#attempt = attempt;
 		const decoder = new RpcFrameDecoder();
 		const read = lineReader(line => {
 			const frame = decoder.push(line);
-			if (isRecord(frame)) this.#onFrame(frame);
+			if (isRecord(frame)) this.#heard(frame);
 		});
+		socket.on("connect", () => attempt.connected.resolve());
 		socket.on("data", (chunk: Buffer) => {
 			// A socket another attempt took the place of says nothing any more.
 			if (this.#socket === socket) read(chunk);
 		});
 		socket.on("error", () => {});
 		socket.on("close", () => {
+			attempt.connected.resolve();
+			attempt.settled.resolve();
 			if (this.#socket !== socket) return;
 			const wasReady = this.#ready;
 			this.#ready = false;
 			this.#dialogs.clear();
+			this.#greeting = undefined;
+			// What it held of the session goes with the socket: a phone that had it open hears so.
+			if (wasReady) for (const heard of this.#listeners) heard(undefined, this.#seq);
 			this.#changed();
 			this.#closed(wasReady);
 		});
@@ -538,6 +562,60 @@ class SessionWatch {
 
 	get ready(): boolean {
 		return this.#ready;
+	}
+
+	get isLive(): boolean {
+		return this.#ready;
+	}
+
+	get isConnected(): boolean {
+		return !this.#socket.connecting && !this.#socket.destroyed;
+	}
+
+	connected(): Promise<void> {
+		return this.#attempt.connected.promise;
+	}
+
+	settled(): Promise<void> {
+		return this.#attempt.settled.promise;
+	}
+
+	told(): Told {
+		return {
+			seq: this.#seq,
+			status: this.#status,
+			reply: this.#reply.frames(),
+			...this.#branch,
+			entries: [...this.#branch.entries],
+			greeting: this.#greeting,
+			dialogs: [...this.#dialogs.values()],
+		};
+	}
+
+	listen(heard: (frame: Json | undefined, seq: number) => void): () => void {
+		this.#listeners.add(heard);
+		return () => this.#listeners.delete(heard);
+	}
+
+	send(frame: Json): boolean {
+		if (!this.isConnected) return false;
+		// The first answer settles a dialog everywhere: the session tells no other client of the one it answered.
+		if (frame.type === "extension_ui_response" && typeof frame.id === "string" && this.#dialogs.delete(frame.id))
+			this.#changed();
+		this.#send(frame);
+		return true;
+	}
+
+	/** A frame of the session: what it tells goes into what the hub knows first, then to the phones. */
+	#heard(frame: Json): void {
+		const wasReady = this.#ready;
+		this.#onFrame(frame);
+		// Before its follow answered, a new client hears what the session does, not what changed of it; and the answers
+		// to the watch's own questions, which have no id, are its alone.
+		const isOwn = frame.type === "response" && frame.id === undefined;
+		if (!wasReady || !this.#ready || isOwn || frame.type === "ready") return;
+		this.#seq++;
+		for (const heard of this.#listeners) heard(frame, this.#seq);
 	}
 
 	/**
@@ -660,6 +738,8 @@ class SessionWatch {
 
 	/** What was known until now is of another conversation, or comes again. */
 	#forget(): void {
+		this.#branch = { entries: [], hasMore: false, leaf: null };
+		this.#reply.reset(undefined);
 		this.#status = {};
 		this.#said = "";
 		this.#thought = "";
@@ -679,13 +759,18 @@ class SessionWatch {
 		this.#forget();
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
-		const reply = runningReply(snapshot) ?? [];
+		this.#branch.hasMore ||= snapshot.hasMore;
+		const running = runningReply(snapshot);
+		const reply = running ?? [];
 		if (reply.some(({ text }) => text)) this.#said = "";
 		this.#thought = "";
 		for (const frame of reply) this.#live(frame);
+		this.#reply.reset(running);
 	}
 
-	#live({ phase, text, thinking }: { phase?: string; text?: string; thinking?: string }): void {
+	#live(frame: Extract<RpcFollowFrame, { type: "live" }>): void {
+		const { phase, text, thinking } = frame;
+		this.#reply.add(frame);
 		if (phase === "start") [this.#said, this.#thought, this.#tool] = ["", "", undefined];
 		if (phase) this.#phase = phase;
 		this.#thought += thinking ?? "";
@@ -695,6 +780,7 @@ class SessionWatch {
 	/** An assistant's entry has what it said and the tools it starts now; a result ends its tool. */
 	#entry(entry: object): void {
 		if (!isRecord(entry)) return;
+		this.#tell(entry);
 		const at = Date.parse(String(entry.timestamp)) || undefined;
 		const message = isRecord(entry.message) ? entry.message : undefined;
 		if (message) {
@@ -729,13 +815,31 @@ class SessionWatch {
 		this.#tool = { id: String(call.id), name, line: lastLine(String(subject ?? "").split("\n", 1)[0]!) ?? name };
 	}
 
+	/** An entry the session told on its socket: the newest of the branch it is on. A reply it saves is written no more. */
+	#tell(entry: Json): void {
+		const branch = this.#branch;
+		branch.entries.push(entry);
+		if (branch.entries.length > TOLD_ENTRIES) {
+			branch.entries.shift();
+			branch.hasMore = true;
+		}
+		branch.leaf = typeof entry.id === "string" ? entry.id : null;
+		if (isRecord(entry.message) && entry.message.role === "assistant") this.#reply.reset(undefined);
+	}
+
 	#send(frame: object): void {
 		this.#socket.write(`${JSON.stringify(frame)}\n`);
 	}
 
 	#onFrame(frame: Record<string, unknown>): void {
 		switch (frame.type) {
+			case "ready":
+				this.#greeting = frame;
+				return;
 			case "response":
+				// A phone's: the session answers it, and the phone hears it.
+				if (frame.id !== undefined) return;
+				if (frame.command === "follow") this.#attempt.settled.resolve();
 				if (!isRecord(frame.data)) return;
 				if (frame.command === "get_status") {
 					const { sessionId, sessionFile, cwd } = frame.data as unknown as RpcSessionStatus;
@@ -776,7 +880,7 @@ class SessionWatch {
 				return this.#changed(LINE_DELAY_MS);
 			}
 			case "live":
-				this.#live(frame);
+				this.#live(frame as Extract<RpcFollowFrame, { type: "live" }>);
 				return this.#changed(LINE_DELAY_MS);
 			case "extension_ui_request": {
 				const request = frame as RpcExtensionUIRequest;
@@ -832,8 +936,8 @@ export class Hub {
 	#timer: NodeJS.Timeout | undefined;
 	/** When {@link #timer} runs. */
 	#due = 0;
-	/** JSON of each session as the phones have it. */
-	#sent = new Map<number, string>();
+	/** Each session as the phones have it, its JSON, and when its line last went out. */
+	#sent = new Map<number, { session: HubSession; json: string; lineAt: number }>();
 
 	start(): void {
 		// The list never waits for the room: a busy daemon may not answer for minutes.
@@ -945,6 +1049,11 @@ export class Hub {
 		};
 	}
 
+	/** The hub's one connection to the session, which the phones that open it share. */
+	link(pid: number): SessionLink | undefined {
+		return this.#watches.get(pid);
+	}
+
 	/**
 	 * The conversation the session shows, for an act that ends something: undefined while nothing tells it, or the
 	 * last word of its socket, down or not, and the room name different ones.
@@ -962,7 +1071,7 @@ export class Hub {
 		const client = new HubClient(this, send);
 		this.#clients.add(client);
 		this.#readTerminals();
-		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(json => JSON.parse(json)) });
+		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(({ session }) => session) });
 		// A setting that cannot be read leaves the phone without its theme, and nothing else.
 		this.#loadPc()
 			.then(({ pc }) => pc.themeNames())
@@ -1101,14 +1210,33 @@ export class Hub {
 	#publish(): void {
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
-		const sessions = new Map(this.sessions().map(session => [session.pid, JSON.stringify(session)]));
-		const changed = [...sessions].filter(([pid, json]) => this.#sent.get(pid) !== json);
-		const gone = [...this.#sent.keys()].filter(pid => !sessions.has(pid));
-		this.#sent = sessions;
+		const now = Date.now();
+		let due = Number.POSITIVE_INFINITY;
+		const sent = new Map<number, { session: HubSession; json: string; lineAt: number }>();
+		const changed: HubSession[] = [];
+		for (const listed of this.sessions()) {
+			const before = this.#sent.get(listed.pid);
+			let session = listed;
+			let lineAt = before?.lineAt ?? now;
+			if (before && (listed.line !== before.session.line || listed.output !== before.session.output)) {
+				// A line changes with every step: alone, it goes out once per LINE_DELAY_MS; with anything else, at once.
+				const kept = { ...listed, line: before.session.line, output: before.session.output };
+				if (now < before.lineAt + LINE_DELAY_MS && JSON.stringify(kept) === before.json) {
+					session = kept;
+					due = Math.min(due, before.lineAt + LINE_DELAY_MS);
+				} else lineAt = now;
+			}
+			const json = JSON.stringify(session);
+			if (before?.json !== json) changed.push(session);
+			sent.set(listed.pid, { session, json, lineAt });
+		}
+		const gone = [...this.#sent.keys()].filter(pid => !sent.has(pid));
+		this.#sent = sent;
+		if (due < Number.POSITIVE_INFINITY) this.#changed(due - now);
 		if (changed.length === 0 && gone.length === 0) return;
 		const frame = {
 			t: "sessions",
-			...(changed.length > 0 ? { changed: changed.map(([, json]) => JSON.parse(json)) } : {}),
+			...(changed.length > 0 ? { changed } : {}),
 			...(gone.length > 0 ? { gone } : {}),
 		};
 		for (const client of this.#clients) client.send(frame);

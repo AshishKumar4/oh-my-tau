@@ -1,6 +1,7 @@
 /**
  * CONTRACT 3d: a busy session opens at once. A live session runs in a process of its own, so that it can be stopped
- * (SIGSTOP) or keep its thread busy, and the PC opens it as `omp remote` does.
+ * (SIGSTOP) or keep its thread busy, and the PC opens it as `omp remote` does: through the hub's one link to it, which
+ * the list keeps from the session's start.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -8,10 +9,12 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { MeshPeer } from "@oh-my-pi/pi-coding-agent/irc/mesh-protocol";
+import type { SessionWatch } from "@oh-my-pi/pi-coding-agent/remote/hub";
 import { OpenSession } from "@oh-my-pi/pi-coding-agent/remote/open-session";
 import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { until } from "../home/lab";
+import { linkTo } from "./wire";
 
 const LIVE_SESSION = path.join(import.meta.dir, "fixtures", "live-session.ts");
 /** How long the session stays stopped, and how soon the PC answers all the same. */
@@ -33,10 +36,63 @@ interface Frame {
 	success?: boolean;
 	data?: Shown;
 	snapshot?: Shown;
-	entry?: { id: string };
+	entry?: { id: string; message?: { submission?: string } };
+	status?: Record<string, unknown>;
 	at: number;
 }
 const ids = (shown: Shown | undefined) => shown?.entries.map(entry => entry.id);
+
+/** The lines of a transcript. */
+function linesOf(file: string): { type: string; id: string; parentId: string | null }[] {
+	return fs
+		.readFileSync(file, "utf8")
+		.trim()
+		.split("\n")
+		.map(line => JSON.parse(line));
+}
+
+/** The ids of every message of a transcript, in its order. */
+function messagesOf(file: string): string[] {
+	return linesOf(file)
+		.filter(line => line.type === "message")
+		.map(line => line.id);
+}
+
+/** The ids of the messages on the branch of a transcript's last line, oldest first. */
+function branchOf(file: string): string[] {
+	const lines = linesOf(file);
+	const byId = new Map(lines.map(line => [line.id, line]));
+	const branch: string[] = [];
+	for (let line = lines.at(-1); line; line = line.parentId ? byId.get(line.parentId) : undefined)
+		if (line.type === "message") branch.unshift(line.id);
+	return branch;
+}
+
+/**
+ * Where the phone heard of its numbered message `submission` (CONTRACT 3c): the frame whose `taken` first lists it,
+ * the answer to it, its entry, and the first frame after that no longer lists it, as a client keeps `taken`. A message
+ * is never taken for taken back: it was listed before its answer, and its entry came before it left the list.
+ */
+function heardOf(frames: Frame[], submission: string) {
+	const at = { listed: -1, answered: -1, entered: -1, dropped: -1 };
+	let taken: unknown[] = [];
+	frames.forEach((frame, n) => {
+		const whole = frame.command === "follow" ? frame.data : frame.snapshot;
+		if (whole) taken = (whole.status.taken as unknown[]) ?? [];
+		else if (frame.type === "status" && frame.status && "taken" in frame.status)
+			taken = (frame.status.taken as unknown[]) ?? [];
+		const isListed = taken.some(item => (item as { submission?: string }).submission === submission);
+		if (isListed && at.listed < 0) at.listed = n;
+		if (!isListed && at.listed >= 0 && at.dropped < 0) at.dropped = n;
+		if (frame.type === "response" && frame.command === "prompt" && at.answered < 0) at.answered = n;
+		if (frame.entry?.message?.submission === submission) at.entered = n;
+	});
+	return {
+		...at,
+		isTakenBefore: at.listed >= 0 && at.listed < at.answered,
+		isEnteredBefore: at.entered >= 0 && at.dropped >= 0 && at.entered < at.dropped,
+	};
+}
 
 /** What the session's process answers. */
 interface Told {
@@ -177,14 +233,27 @@ class Relay implements AsyncDisposable {
 class Phone {
 	readonly frames: Frame[] = [];
 	readonly session: OpenSession;
+	/** The hub's link to the session. */
+	readonly link: SessionWatch;
 
 	constructor(live: LiveSession) {
+		this.link = linkTo(live.pid, () => this.session.socketUp());
 		this.session = new OpenSession(
-			live.pid,
 			live.room,
+			() => this.link,
 			json => (this.frames.push({ ...JSON.parse(json), at: performance.now() }), true),
 			() => {},
 		);
+	}
+
+	/** Once the session answered on the hub's link, as it has long before a phone opens it. */
+	async linked(): Promise<void> {
+		await until(() => this.link.isLive, "the hub's link");
+	}
+
+	close(): void {
+		this.session.close();
+		this.link.close();
 	}
 
 	answer(id: string): Promise<Frame> {
@@ -262,17 +331,19 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 			.map(line => JSON.parse(line))
 			.filter(line => line.type === "message");
 		expect(phone.entries()).toEqual(file.map(line => line.id));
-		phone.session.close();
+		phone.close();
 	}, 30_000);
 
-	it("brings what the session wrote after the page and before its answer once", async () => {
+	it("brings what the session wrote after the page and before its answer on the link once", async () => {
 		await using live = await LiveSession.start(home.path());
-		const phone = new Phone(live);
-		// The session holds its thread, then writes a message before it reads the follow.
+		// The session holds its thread, then writes a message before it reads anything; the hub connects meanwhile.
 		live.tell({ do: "busy", ms: 1_500, text: "Meanwhile" });
 		expect(await live.next()).toEqual({ busy: true });
+		const phone = new Phone(live);
 		phone.session.receive({ type: "follow", id: "follow", early: true });
-		expect(ids((await phone.answer("follow")).data)).toEqual(live.hello);
+		const follow = await phone.answer("follow");
+		expect(ids(follow.data)).toEqual(live.hello);
+		expect(follow.data?.status).toMatchObject({ asking: true });
 		const meanwhile = await live.ids();
 
 		const now = await until(() => phone.snapshots()[0], "the session's own state");
@@ -281,57 +352,151 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		const after = await live.do({ do: "say", text: "After" });
 		await until(() => phone.entries().length === 5, "what came after");
 		expect(phone.entries()).toEqual([...live.hello, ...meanwhile, ...after]);
-		phone.session.close();
+		phone.close();
 	}, 30_000);
 
-	it("ends asking with what the room knows when the session answers with an error", async () => {
+	it("ends asking with what the room knows when the session goes before it answered on the link", async () => {
 		await using live = await LiveSession.start(home.path());
-		// The line, whole in the status, makes the session's answer larger than one frame: it answers with an error.
-		await live.do({ do: "crowd", chars: 600_000 });
 		const phone = new Phone(live);
+		process.kill(live.pid, "SIGSTOP");
 		phone.session.receive({ type: "follow", id: "follow", early: true });
 		expect((await phone.answer("follow")).data?.status).toMatchObject({ asking: true });
 
+		// It ends while stopped: the link goes down before the session said anything on it.
+		process.kill(live.pid, "SIGKILL");
 		const now = await until(() => phone.snapshots()[0], "the end of asking");
 		expect(now).toMatchObject({ entries: [], reset: false, status: { sessionId: live.sessionId } });
 		expect(now.status.asking).toBeUndefined();
 		expect(phone.entries()).toEqual(live.hello);
-		phone.session.close();
+		phone.close();
 	}, 30_000);
 
-	it("tells each line once, in order, that the session wrote after its error and told of after it", async () => {
+	it("opens a session whose thread is held for 5 s at once and whole, and then tells only what changed", async () => {
+		await using live = await LiveSession.start(home.path());
+		const second = await live.do({ do: "say", text: "Second", cacheRead: 75 });
+		const phone = new Phone(live);
+		await phone.linked();
+		live.tell({ do: "busy", ms: STOPPED_MS, text: "Meanwhile" });
+		expect(await live.next()).toEqual({ busy: true });
+		const heldAt = performance.now();
+
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		const follow = await phone.answer("follow");
+		expect(follow.at - heldAt).toBeLessThan(AT_ONCE_MS);
+		// As the session itself would answer: not asking, its status whole, and the page on the branch it told.
+		expect(ids(follow.data)).toEqual([...live.hello, ...second]);
+		expect(follow.data?.status).toMatchObject({ sessionId: live.sessionId, taken: [], cacheHitPercent: 37.5 });
+		expect(follow.data?.status.asking).toBeUndefined();
+		expect(phone.frames.find(frame => frame.type === "ready")).toBeDefined();
+
+		// Older pages come from the file meanwhile, and a numbered message waits for the session.
+		phone.session.receive({ type: "get_history_page", id: "older", before: second[0] });
+		expect(ids((await phone.answer("older")).data)).toEqual(live.hello);
+		phone.session.receive({ type: "prompt", id: "prompt", message: "Third", submission: "s1" });
+		const meanwhile = await live.ids();
+		expect(performance.now() - heldAt).toBeGreaterThan(STOPPED_MS - AT_ONCE_MS);
+		expect(await phone.answer("prompt")).toMatchObject({ success: true });
+		await until(() => phone.entries().length === 7, "the answer to the prompt");
+
+		// Each entry once, as the file has them, and no conversation anew: only what changed came after the answer.
+		expect(phone.entries()).toEqual(messagesOf(live.file));
+		expect(phone.entries()).toContain(meanwhile[0]!);
+		expect(phone.snapshots()).toEqual([]);
+		expect(heardOf(phone.frames, "s1")).toMatchObject({ isTakenBefore: true, isEnteredBefore: true });
+		phone.close();
+	}, 30_000);
+
+	it("never takes a message for taken back or arrived when the terminal moved to another branch meanwhile", async () => {
+		await using live = await LiveSession.start(home.path());
+		const left = await live.do({ do: "say", text: "Left" });
+		const phone = new Phone(live);
+		await phone.linked();
+		// Held, then the terminal goes back to the first answer before it reads what the phone sent.
+		live.tell({ do: "busy", ms: 2_000, text: "Meanwhile", after: { back: live.hello[1] } });
+		expect(await live.next()).toEqual({ busy: true });
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		// What the hub knows: the branch the session told before it was held.
+		expect(ids((await phone.answer("follow")).data)).toEqual([...live.hello, ...left]);
+		phone.session.receive({ type: "prompt", id: "prompt", message: "Right", submission: "r1" });
+		await live.ids();
+
+		expect(await phone.answer("prompt")).toMatchObject({ success: true });
+		await until(() => phone.entries().length === 4, "the answer on the other branch");
+		// The branch anew, then the message on it: listed before its answer, in the conversation before it left the list.
+		const [moved] = phone.snapshots();
+		expect(moved).toMatchObject({ reset: true });
+		expect(phone.entries().slice(0, 2)).toEqual(live.hello);
+		expect(heardOf(phone.frames, "r1")).toMatchObject({ isTakenBefore: true, isEnteredBefore: true });
+		expect(phone.entries()).toEqual(branchOf(live.file));
+		phone.close();
+	}, 30_000);
+
+	it("never takes a message for taken back or arrived when the terminal went on with another conversation meanwhile", async () => {
+		await using live = await LiveSession.start(home.path());
+		const phone = new Phone(live);
+		await phone.linked();
+		live.tell({ do: "busy", ms: 2_000, text: "Meanwhile", after: "new" });
+		expect(await live.next()).toEqual({ busy: true });
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		expect((await phone.answer("follow")).data?.status).toMatchObject({ sessionId: live.sessionId });
+		// Written for the conversation the phone shows, which the terminal leaves before it reads this.
+		phone.session.receive({
+			type: "prompt",
+			id: "prompt",
+			message: "For the first one",
+			submission: "f1",
+			sessionId: live.sessionId,
+		});
+		await live.ids();
+
+		const answer = await phone.answer("prompt");
+		const conversation = await until(
+			() => phone.snapshots().find(shown => shown.status.sessionId !== live.sessionId),
+			"the other conversation",
+		);
+		expect(conversation).toMatchObject({ reset: true });
+		const heard = heardOf(phone.frames, "f1");
+		if (answer.success) {
+			// Taken before the terminal left: in the first conversation, which the phone heard before it left the list.
+			expect(messagesOf(live.file).length).toBeGreaterThan(2);
+			expect(heard).toMatchObject({ isTakenBefore: true, isEnteredBefore: true });
+		} else {
+			// Read after: refused, never listed, never in a conversation.
+			expect(answer).toMatchObject({ success: false });
+			expect(heard).toMatchObject({ listed: -1, entered: -1 });
+		}
+		phone.close();
+	}, 30_000);
+
+	it("answers from what the session told on the link, and tells once, in order, what it wrote after", async () => {
 		const sessionHome = home.join("session");
 		fs.mkdirSync(sessionHome);
 		await using live = await LiveSession.start(sessionHome);
-		await live.do({ do: "crowd", chars: 600_000 });
 		// The PC reaches the session through a relay, which holds what the session says until the test lets it go.
 		homedir.mockReturnValue(sessionHome);
 		const socket = sessionEndpoint(live.pid);
 		homedir.mockReturnValue(home.path());
 		await using relay = await Relay.open(sessionEndpoint(live.pid), socket);
-		relay.hold();
 		const phone = new Phone(live);
-		phone.session.receive({ type: "follow", id: "follow", early: true });
-		expect((await phone.answer("follow")).data?.status).toMatchObject({ asking: true });
-		await until(() => relay.heard.includes('"command":"follow"'), "the session's answer");
+		await phone.linked();
+		relay.hold();
 
-		// The session writes on after its error, more than a page, and its word of that comes behind the error.
+		// The session writes on, more than a page, and its word of that waits in the relay.
 		const between: string[] = [];
-		for (let n = 0; n < 9; n++) between.push(...(await live.do({ do: "say", text: `Between ${n}` })));
+		for (let n = 0; n < 30; n++) between.push(...(await live.do({ do: "say", text: `Between ${n}` })));
 		await until(() => between.every(id => relay.heard.includes(`"${id}"`)), "the word of what it wrote");
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		const follow = await phone.answer("follow");
+		// The page ends where the session's word did, however far its file went on.
+		expect(ids(follow.data)).toEqual(live.hello);
+		expect(follow.data?.status.asking).toBeUndefined();
+
 		relay.release();
-		const now = await until(() => phone.snapshots()[0], "the end of asking");
-		expect(now.status.asking).toBeUndefined();
-		// The newest page of the file: from then on the file alone tells the conversation, and the session's word of
-		// an entry goes unheard.
-		const written = [...live.hello, ...between];
-		expect(ids(now)).toEqual(written.slice(-now.entries.length));
 		const after = await live.do({ do: "say", text: "After" });
 		await until(() => phone.entries().includes(after.at(-1)!), "what came after");
-		const held = phone.entries();
-		expect(held).toEqual([...written, ...after].slice(-held.length));
-		expect(held.length).toBeGreaterThanOrEqual(now.entries.length + after.length);
-		phone.session.close();
+		expect(phone.entries()).toEqual([...live.hello, ...between, ...after]);
+		expect(phone.snapshots()).toEqual([]);
+		phone.close();
 	}, 30_000);
 
 	it("replaces the page when the session is on another branch than its file's last line", async () => {
@@ -340,13 +505,33 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		// The terminal steps back to the first answer: its file gains nothing.
 		await live.do({ do: "back", to: live.hello[1] });
 		const phone = new Phone(live);
-		phone.session.receive({ type: "follow", id: "follow", early: true });
-		expect(ids((await phone.answer("follow")).data)).toEqual([...live.hello, ...left]);
+		process.kill(live.pid, "SIGSTOP");
+		try {
+			phone.session.receive({ type: "follow", id: "follow", early: true });
+			expect(ids((await phone.answer("follow")).data)).toEqual([...live.hello, ...left]);
+		} finally {
+			process.kill(live.pid, "SIGCONT");
+		}
 
 		const now = await until(() => phone.snapshots()[0], "the session's own state");
 		expect(now).toMatchObject({ reset: true, status: { sessionId: live.sessionId } });
 		expect(ids(now)).toEqual(live.hello);
 		expect(phone.entries()).toEqual(live.hello);
-		phone.session.close();
+		phone.close();
+	}, 30_000);
+
+	it("opens on the branch the session told, not its file's last line", async () => {
+		await using live = await LiveSession.start(home.path());
+		await live.do({ do: "say", text: "Left" });
+		await live.do({ do: "back", to: live.hello[1] });
+		const phone = new Phone(live);
+		await phone.linked();
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		const follow = await phone.answer("follow");
+		expect(follow.data).toMatchObject({ reset: true });
+		expect(ids(follow.data)).toEqual(live.hello);
+		await Bun.sleep(200);
+		expect(phone.snapshots()).toEqual([]);
+		phone.close();
 	}, 30_000);
 });

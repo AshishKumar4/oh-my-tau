@@ -92,6 +92,11 @@ export class Follower {
 	#statusTimer: NodeJS.Timeout | undefined;
 	/** Latest unsent output of each running tool. */
 	readonly #toolOutput = new Map<string, string>();
+	/**
+	 * The output of each running tool as the phone has it: a tool that tells the same again, as an agent's "Running"
+	 * does twice a second, sends nothing.
+	 */
+	readonly #toolShown = new Map<string, string>();
 	#toolTimer: NodeJS.Timeout | undefined;
 	#codeTimer: NodeJS.Timeout | undefined;
 	#cost: number | undefined;
@@ -130,6 +135,9 @@ export class Follower {
 			sessionManager.onSessionNameChanged(() => this.#statusLater()),
 			// A `/move` while idle changes where it works and no event says so.
 			sessionManager.onLocationChanged(() => this.#statusLater()),
+			// `/tree` and a rewind move to another branch without appending there: told at once, so that what a client
+			// is told of the session is never of a branch it left.
+			sessionManager.onBranchNavigation(() => this.#statusNow()),
 		];
 	}
 
@@ -156,6 +164,8 @@ export class Follower {
 		this.#navigation = sessionManager.branchNavigationRevision;
 		const { entries, hasMore, metAfter } = pageRpcHistory(sessionManager, { after, limit });
 		this.#sent.clear();
+		// A snapshot tells no output: the next of each tool is news again.
+		this.#toolShown.clear();
 		this.#readSpend();
 		const { streamMessage } = this.#session.agent.state;
 		const running = streamMessage?.role === "assistant" ? streamMessage : undefined;
@@ -249,7 +259,7 @@ export class Follower {
 	#statusNow(): void {
 		clearTimeout(this.#statusTimer);
 		this.#statusTimer = undefined;
-		// `/tree` and a rewind move to another branch without appending there.
+		// Another branch: the conversation anew.
 		if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
 		const status = this.#changedStatus();
 		if (Object.keys(status).length > 0) this.#output({ type: "status", status });
@@ -336,6 +346,7 @@ export class Follower {
 			}
 			case "tool_execution_end":
 				this.#toolOutput.delete(event.toolCallId);
+				this.#toolShown.delete(event.toolCallId);
 				this.#output({
 					type: "tool",
 					toolCallId: event.toolCallId,
@@ -346,6 +357,8 @@ export class Follower {
 			case "agent_end":
 				this.#tellReply();
 				this.#output({ type: "live", phase: "end" });
+				// A tool that never told its end, as one an abort left, keeps nothing here.
+				this.#toolShown.clear();
 				break;
 		}
 		this.#statusLater();
@@ -374,7 +387,11 @@ export class Follower {
 
 	#flushTools(): void {
 		this.#toolTimer = undefined;
-		for (const [toolCallId, output] of this.#toolOutput) this.#output({ type: "tool", toolCallId, output });
+		for (const [toolCallId, output] of this.#toolOutput) {
+			if (this.#toolShown.get(toolCallId) === output) continue;
+			this.#toolShown.set(toolCallId, output);
+			this.#output({ type: "tool", toolCallId, output });
+		}
 		this.#toolOutput.clear();
 	}
 }

@@ -5,8 +5,9 @@
  * - `{do:"say", text, cacheRead?}`: a user message and an answer, written to the file: `{ids}`. The answer read
  *   `cacheRead` of its 100 prompt tokens from the cache.
  * - `{do:"back", to}`: the terminal steps back to entry `to`; the file gains nothing: `{ids: []}`.
- * - `{do:"busy", ms, text}`: answers `{busy:true}`, holds its thread for `ms`, then writes the user message `text`
- *   before anything else of it runs: `{ids}`.
+ * - `{do:"busy", ms, text, after?}`: answers `{busy:true}`, holds its thread for `ms`, then writes the user message
+ *   `text` before anything else of it runs: `{ids}`. `after: {back: id}` moves its branch back to entry `id` right
+ *   after, at once as `/tree` moves it; `after: "new"` goes on with a new conversation, as `/new` does.
  * - `{do:"crowd", chars}`: two follow-ups of `chars` characters each wait in line, whole in its status: `{ids: []}`.
  * What it prints goes out at once, also right before it holds its thread.
  */
@@ -79,6 +80,7 @@ for await (const chunk of process.stdin) {
 			ms?: number;
 			cacheRead?: number;
 			chars?: number;
+			after?: "new" | { back: string };
 		};
 		if (command.do === "say") tell({ ids: say(command.text!, command.cacheRead) });
 		else if (command.do === "back") {
@@ -92,7 +94,10 @@ for await (const chunk of process.stdin) {
 			tell({ busy: true });
 			const until = Date.now() + command.ms!;
 			while (Date.now() < until) {}
-			tell({ ids: [sessionManager.appendMessage({ role: "user", content: command.text!, timestamp: Date.now() })] });
+			const ids = [sessionManager.appendMessage({ role: "user", content: command.text!, timestamp: Date.now() })];
+			if (command.after === "new") await mode.handleNewCommand();
+			else if (command.after) sessionManager.branch(command.after.back);
+			tell({ ids });
 		}
 	}
 }

@@ -45,7 +45,7 @@ A paired phone can do what a terminal on this PC can do. With the default approv
 
 ## What goes over the network
 
-A phone has one connection for the session list and every session it opens. Each session is sent as [`follow`](./rpc.md#following-a-session) frames: compact entries once, then only what changes. An idle session sends nothing.
+A phone has one connection for the session list and every session it opens. Each session is sent as [`follow`](./rpc.md#following-a-session) frames: compact entries once, then only what changes. An idle session sends nothing. The service follows each session on one connection of its own, whoever opens it: a session opens at once, also while it is busy, and its frames reach every phone in the order the session sent them. The paired connection is compressed (permessage-deflate, as the phone offers it), and `ssh -C` compresses the one through SSH.
 
 The service reads each conversation from its transcript, from the end backward, so a session of any size opens in the same time and looks the same whichever omp started it. A page is about 15 KB. A tool result follows its call, and a message with many steps comes in parts (`<entry id>#<n>`), so a long run is in order and can be read page by page. When the user opens a step, `get_entry` returns all of it.
 

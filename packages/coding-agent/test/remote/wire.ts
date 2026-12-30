@@ -5,12 +5,27 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SessionWatch } from "../../src/remote/hub";
 import { quotePosixArgument } from "../../src/utils/shell-quote";
 import { labEnv, socketOf } from "../home/lab-env";
 import { sizedSession } from "../home/sized-session";
 import { ServerWatch } from "../home/server-watch";
 
 export const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
+
+/**
+ * The hub's link to the session of `pid`, as the hub keeps one for each session: tried again until the session serves
+ * its socket. `up` hears each time the session answered on it, as the phones that have it open do through the hub.
+ */
+export function linkTo(pid: number, up: () => void = () => {}): SessionWatch {
+	const link: SessionWatch = new SessionWatch(
+		pid,
+		() => {},
+		() => void setTimeout(() => link.retry(), 20).unref(),
+		up,
+	);
+	return link;
+}
 
 export type Frame = Record<string, unknown>;
 

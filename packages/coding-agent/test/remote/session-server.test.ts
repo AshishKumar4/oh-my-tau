@@ -24,6 +24,7 @@ import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { until } from "../home/lab";
 import { bytesRead, longConversation } from "./conversations";
+import { linkTo } from "./wire";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
@@ -261,9 +262,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			status: "running",
 			agents: [],
 		});
+		const link = linkTo(process.pid, () => open.socketUp());
 		const open = new OpenSession(
-			process.pid,
 			peer,
+			() => link,
 			json => {
 				frames.push(JSON.parse(json));
 				heard.resolve();
@@ -291,6 +293,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		open.receive({ type: "prompt", id: "prompt", message: "From the hub" });
 		expect(await next(frame => frame.id === "prompt")).toMatchObject({ success: true });
 		open.close();
+		link.close();
 		server.stop();
 	}, 20_000);
 
@@ -324,9 +327,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 				agents: [],
 			};
 			const frames: Frame[] = [];
+			const link = linkTo(process.pid, () => open.socketUp());
 			const open = new OpenSession(
-				process.pid,
 				() => room,
+				() => link,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -350,32 +354,45 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			expect(JSON.stringify(snapshot.entries)).toContain("First from the phone");
 			expect(JSON.stringify(snapshot.entries)).not.toContain("Old");
 			open.close();
+			link.close();
 			server.stop();
 			while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
 		}
 	}, 20_000);
 
-	it("makes one connection to a session at a time, and leaves none behind", async () => {
+	it("keeps one connection to a session however many phones open it, and leaves none behind", async () => {
 		const pid = 2 ** 22 + 4322;
 		const connections = new Set<Socket>();
 		const fake = net.createServer(socket => {
 			connections.add(socket);
+			// Read what it is asked, never answering: an end comes after what was written before it.
+			socket.resume();
 			socket.on("close", () => connections.delete(socket));
 		});
 		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
 		try {
-			const open = new OpenSession(
-				pid,
-				() => undefined,
-				() => true,
-				() => {},
+			const link = linkTo(pid);
+			const opens = [0, 1].map(
+				() =>
+					new OpenSession(
+						() => undefined,
+						() => link,
+						() => true,
+						() => {},
+					),
 			);
-			// The room tells of the socket while the first attempt is on its way.
-			open.socketUp();
-			open.socketUp();
+			// The room tells of the socket again while the session has not answered.
+			for (const open of opens) {
+				open.receive({ type: "follow", id: "follow", early: true });
+				open.socketUp();
+			}
 			await Bun.sleep(200);
 			expect(connections.size).toBe(1);
-			open.close();
+			for (const open of opens) open.close();
+			await Bun.sleep(200);
+			// The list goes on hearing the session.
+			expect(connections.size).toBe(1);
+			link.close();
 			await Bun.sleep(200);
 			expect(connections.size).toBe(0);
 		} finally {
@@ -411,8 +428,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			let readings = 0;
 			const frames: Frame[] = [];
 			const open = new OpenSession(
-				pid,
 				() => (++readings < changesAt ? before : after),
+				() => undefined,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -463,8 +480,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		};
 		const frames: Frame[] = [];
 		const open = new OpenSession(
-			pid,
 			() => room,
+			() => undefined,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -524,8 +541,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			};
 			const frames: Frame[] = [];
 			const open = new OpenSession(
-				pid,
 				() => room,
+				() => undefined,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -582,8 +599,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		};
 		const frames: Frame[] = [];
 		const open = new OpenSession(
-			pid,
 			() => room,
+			() => undefined,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -613,8 +630,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			};
 			const frames: Frame[] = [];
 			const open = new OpenSession(
-				room.pid,
 				() => room,
+				() => undefined,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -668,10 +685,12 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			status: "idle",
 			agents: [],
 		});
+		// One link to the session, as the hub has, for both phones.
+		const link = linkTo(process.pid);
 		const opened = (frames: Frame[]) =>
 			new OpenSession(
-				process.pid,
 				room,
+				() => link,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -705,6 +724,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(ids(snapshot.entries)).toEqual([start, asked]);
 		open.close();
 		reopened.close();
+		link.close();
 	}, 20_000);
 
 	it("going live, keeps the session's own snapshot over a room change that waited behind it", async () => {
@@ -728,9 +748,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			agents: [],
 		};
 		const frames: Frame[] = [];
+		const link = linkTo(process.pid, () => open.socketUp());
 		const open = new OpenSession(
-			process.pid,
 			() => room,
+			() => link,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -742,15 +763,22 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		const server = new SessionServer(mode);
 		mode.sessionServer = server;
 		await server.start();
+		await until(() => link.isLive, "the hub's link");
 		open.socketUp();
 		Object.assign(room, { sessionFile: other, sessionId: "other-conversation" });
 		open.peerChanged();
-		// Answered after both turns.
+		// Answered after both turns: the session's own state, which adds nothing to the page the phone has.
 		open.receive({ type: "get_history_page", id: "after" });
 		await until(() => frames.find(frame => frame.id === "after"), "the answer after both");
-		expect(JSON.stringify(frames.filter(frame => frame.type === "snapshot").at(-1))).toContain("Live answer");
+		const live = frames.filter(frame => frame.type === "snapshot").at(-1) as { snapshot: Frame } | undefined;
+		expect(live?.snapshot).toMatchObject({
+			entries: [],
+			reset: false,
+			status: { sessionId: sessionManager.getSessionId() },
+		});
 		expect(JSON.stringify(frames)).not.toContain("Other question");
 		open.close();
+		link.close();
 		server.stop();
 	}, 20_000);
 
@@ -808,9 +836,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			})),
 		};
 		const frames: Frame[] = [];
+		const link = linkTo(process.pid, () => open.socketUp());
 		const open = new OpenSession(
-			process.pid,
 			() => room,
+			() => link,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -834,10 +863,11 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(live).toBeGreaterThan(-1);
 		expect(JSON.stringify(frames.slice(live))).not.toContain("Appended");
 		open.close();
+		link.close();
 		server.stop();
 	}, 30_000);
 
-	it("leaves no connection behind when closed while connecting", async () => {
+	it("leaves no connection to a session behind when its link closes while connecting", async () => {
 		const pid = 2 ** 22 + 4321;
 		const connections = new Set<Socket>();
 		const fake = net.createServer(socket => {
@@ -846,15 +876,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		});
 		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
 		try {
-			for (let round = 0; round < 5; round++) {
-				const open = new OpenSession(
-					pid,
-					() => undefined,
-					() => true,
-					() => {},
-				);
-				open.close();
-			}
+			for (let round = 0; round < 5; round++) linkTo(pid).close();
 			await Bun.sleep(200);
 			expect(connections.size).toBe(0);
 		} finally {
