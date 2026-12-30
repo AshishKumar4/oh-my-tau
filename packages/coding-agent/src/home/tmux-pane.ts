@@ -1168,11 +1168,11 @@ export class TmuxPane implements OpenPane {
 	}
 
 	/**
-	 * What the options of the server and the pane say now: tmux reads them at each write. A tmux before 3.3 has no
-	 * `allow-passthrough`, and passes every passthrough on.
+	 * What the options of the server and the pane say now: tmux reads them at each write. `allow-passthrough` is off
+	 * as `off`, or as `0` while it was a flag (3.3); a tmux before 3.3 has none, and passes every passthrough on.
 	 */
 	#passes(clipboard: string | undefined, passthrough: string | undefined): void {
-		this.#passing = { clipboard: clipboard === "on", passthrough: passthrough !== "off" };
+		this.#passing = { clipboard: clipboard === "on", passthrough: passthrough !== "off" && passthrough !== "0" };
 	}
 
 	#output(pane: string, data: Uint8Array): void {
