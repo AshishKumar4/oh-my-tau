@@ -46,6 +46,11 @@ struct Shown {
 	var what: String
 	var today: [String]
 	var shared: [String]
+	var same: Bool
+
+	init(what: String, today: [String], shared: [String], same: Bool? = nil) {
+		(self.what, self.today, self.shared, self.same) = (what, today, shared, same ?? (today == shared))
+	}
 }
 
 /// FNV-1a: the same number for the same words in every process, unlike Swift's own hash.
@@ -145,20 +150,29 @@ func fingerprint(_ words: [String]) -> String {
 	shown.append(written)
 	rows.append(Row(what: "a reply's frame (\(reply.count) of them)", swift: swiftReply, core: coreReply))
 
-	// An entry written: today all turns are built anew; with the shared core, only those it tells changed.
+	// An entry written, the first time and again: today all turns are built anew; with the shared core, only those it
+	// tells changed, in the turns the app keeps.
 	var bounds = shared.view().turns
+	var kept = built(bounds[...], entries: today.entries)
 	let swiftEntry = try times(rounds) { today.receive(try decoded(entry)) }
 	let coreEntry = try times(rounds) {
 		for change in try shared.read(frame: entry).changes {
 			guard case .turns(let from, let told) = change else { continue }
 			bounds.replaceSubrange(Int(from)..., with: told)
-			_ = built(bounds[Int(from)...], entries: today.entries)
+			kept.replaceSubrange(Int(from)..., with: built(bounds[Int(from)...], entries: today.entries))
 		}
 	}
 	rows.append(Row(what: "an entry written, its turns built", swift: swiftEntry, core: coreEntry))
-	// The turns from the core's bounds are the turns Swift builds today, whole.
-	let words = { (turns: [Turn]) in turns.map { String(reflecting: $0) } }
-	shown.append(Shown(what: "turns", today: words(Turn.turns(of: today.entries)), shared: words(built(shared.view().turns[...], entries: today.entries))))
+	// The turns the app keeps from the core's changes are the turns Swift builds today from all entries, whole; the words
+	// name what is in them, in an order that is the same in every process.
+	let words = { (turns: [Turn]) in
+		turns.map { turn in
+			let work = turn.work.map { item in if case .step(let step) = item { "\(step.id) \(step.call) \(step.result ?? "running") \(step.output.count)" } else { item.id } }
+			return "\(turn.id) \(turn.prompt?.text.count ?? -1) " + work.joined(separator: " ")
+		}
+	}
+	let whole = Turn.turns(of: today.entries)
+	shown.append(Shown(what: "turns", today: words(whole), shared: words(kept), same: whole == kept))
 	// A status in which one agent changed.
 	rows.append(Row(what: "a status, one of all agents changed, \(status.count / 1024) KB", swift: try times(rounds) { today.receive(try decoded(status)) }, core: try times(rounds) { _ = try shared.read(frame: status) }))
 
@@ -190,7 +204,7 @@ func fingerprint(_ words: [String]) -> String {
 	print("\n| what both show: count, hash | Swift core today | shared core | the same |")
 	print("| --- | --- | --- | --- |")
 	for both in shown {
-		print("| \(both.what) | \(fingerprint(both.today)) | \(fingerprint(both.shared)) | \(both.today == both.shared ? "yes" : "NO") |")
+		print("| \(both.what) | \(fingerprint(both.today)) | \(fingerprint(both.shared)) | \(both.same ? "yes" : "NO") |")
 	}
 }
 
