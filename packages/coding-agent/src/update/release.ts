@@ -5,9 +5,16 @@
  */
 import { APP_NAME, VERSION } from "@oh-my-pi/pi-utils/dirs";
 
+const compiled = process.env.PI_COMPILED === "true";
+
 /** This release's version, e.g. `0.1.0`; undefined for a build from source. */
-export const OMOI_RELEASE: string | undefined =
-	process.env.PI_COMPILED === "true" ? process.env.OMOI_RELEASE_VERSION || undefined : undefined;
+export const OMOI_RELEASE: string | undefined = compiled ? process.env.OMOI_RELEASE_VERSION || undefined : undefined;
+
+/**
+ * The public key (`ssh-ed25519 AAAA…`) an update's manifest must be signed with, as the installer carries it;
+ * empty where none was built in.
+ */
+export const RELEASE_KEY: string = compiled ? (process.env.OMOI_RELEASE_KEY ?? "") : "";
 
 /** What `omoi --version` prints: Omoi's own version first, then the oh-my-pi version it carries. */
 export function versionLine(): string {

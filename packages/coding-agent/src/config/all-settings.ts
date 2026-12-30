@@ -43,6 +43,7 @@ import * as sttSettings from "../stt/settings";
 import * as liveSettings from "../live/settings";
 import * as collabSettings from "../collab/settings";
 import * as remoteSettings from "../remote/settings";
+import * as updateSettings from "../update/settings";
 import * as commandsSettings from "../commands/settings";
 import * as streamSettings from "../stream/settings";
 import * as commitSettings from "../commit/settings";
@@ -90,6 +91,7 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	sttSettings,
 	collabSettings,
 	remoteSettings,
+	updateSettings,
 	commandsSettings,
 	streamSettings,
 	commitSettings,
