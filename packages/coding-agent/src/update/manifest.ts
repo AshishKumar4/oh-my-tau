@@ -37,9 +37,9 @@ export function omoiFileName(platform: NodeJS.Platform, arch: string): string {
 	return `omoi-${platform}-${arch}.tar.gz`;
 }
 
-/** The packed Linux app for an architecture. */
-export function linuxAppFileName(arch: string): string {
-	return `omoi-app-linux-${arch}.tar.gz`;
+/** The packed app for a platform and architecture: the Mac app (Apple silicon) as a zip, the Linux app as a tar. */
+export function appFileName(platform: NodeJS.Platform, arch: string): string {
+	return platform === "darwin" ? "omoi-app-darwin.zip" : `omoi-app-linux-${arch}.tar.gz`;
 }
 
 /** Reads a manifest; throws, saying what is wrong, at anything it cannot trust the meaning of. */
