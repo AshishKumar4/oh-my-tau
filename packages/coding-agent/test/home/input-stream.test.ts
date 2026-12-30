@@ -211,4 +211,26 @@ describe("the stream of what one client does", () => {
 		await stream.idle("b");
 		await stream.idle();
 	});
+
+	it("holds an origin that left by nothing of its own that will not run, while another's command runs long", async () => {
+		const running = Promise.withResolvers<Answer>();
+		const port: WindowPort = { deliver: async () => true, run: () => running.promise };
+		const stream = new InputStream<string>(
+			() => port,
+			() => {},
+		);
+		const pending = (promise: Promise<void>) =>
+			Promise.race([promise.then(() => false), Bun.sleep(50).then(() => true)]);
+		stream.command("run-shell 'sleep 30'", { pane: B }, "b");
+		const left = stream.command("run-shell 'sleep 1'", { pane: A }, "a");
+		const place = stream.reserve({ pane: A }, "a");
+		const idleA = stream.idle("a");
+		expect(await pending(idleA)).toBe(true);
+		stream.leave("a");
+		expect(await pending(idleA)).toBe(false);
+		running.resolve({ terminal: "default.1@1", pane: B, zoomed: false });
+		await expect(left.ran).rejects.toThrow("Given up");
+		await expect(place.ticket.ran).rejects.toThrow("No command");
+		await stream.idle();
+	});
 });

@@ -179,6 +179,7 @@ export class InputStream<Origin> {
 			entry.left = true;
 		}
 		if (this.#running && isOf(this.#running.origin)) this.#running.controller.abort(new LeftError());
+		this.#settleIdleOf();
 	}
 
 	/** Whether nothing it took waits or is on its way. */
@@ -202,11 +203,13 @@ export class InputStream<Origin> {
 		return this.#idle.promise;
 	}
 
-	/** Whether something of `origin` waits, or is on its way. */
+	/**
+	 * Whether something of `origin` waits, or is on its way: what it typed, also after it left, as that still goes; not
+	 * a command or a place of an origin that left, which runs or holds nothing more.
+	 */
 	#holds(origin: Origin): boolean {
-		return (
-			this.#queue.some(entry => entry.origin === origin) || this.#onTheWay.some(entry => entry.origin === origin)
-		);
+		const isOf = (entry: Entry<Origin>) => entry.origin === origin && (!entry.left || entry.body.kind === "typed");
+		return this.#queue.some(isOf) || this.#onTheWay.some(entry => entry.origin === origin);
 	}
 
 	/** Those who wait for an origin of which nothing is left hear of it. */
