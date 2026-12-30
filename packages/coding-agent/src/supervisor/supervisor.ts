@@ -20,10 +20,12 @@ import { type ConversationRecord, findConversation, ownWords } from "../session/
 import { localMinute, type TimeWindow } from "../session/time-window";
 import { ToolError } from "../tools/tool-errors";
 import { CONTEXT_CHARS, cut, RECORD_CHARS } from "./budget";
-import { type Flag, plain, type ReadClaims, smallModelReader } from "./claim-reader";
+import { type Flag, plain, type ReadClaims, sessionWords, smallModelReader } from "./claim-reader";
 import { dataBlock, SUPERVISION_DATA_TYPE } from "./data";
+import { idEnd, sessionName } from "./names";
 import { byPriority, LEDGER_TYPE, type Ledger, type LedgerItem, ledgersOf, shownLedger } from "./ledger";
 import { type OwnedSource, OwnedWatch, type Progress } from "./owned-watch";
+import type { SupervisorSayPasses } from "../modes/rpc/wire/rpc-wire.generated";
 import { type Courier, Refused, socketCourier } from "./session-link";
 import { supervisorOfEntries } from "./supervised";
 import { SuperviseTool } from "./supervise-tool";
@@ -112,6 +114,17 @@ interface Owned extends Held {
 	shownByTool?: Words;
 	/** The newest record when the beat last told it stands still: it is told once for each standstill. */
 	stillAt?: ConversationRecord;
+	/** Its messages the session refused for what passes by itself, one per item: the supervisor is woken once it passed. */
+	refusals: Refusal[];
+	/** The message of the supervisor's whose answer it was woken for. */
+	answerTold?: string;
+}
+
+/** A message the session refused for what passes by itself: what it was about, when, and how it passes. */
+interface Refusal {
+	item?: string;
+	at: number;
+	passes: SupervisorSayPasses;
 }
 
 /**
@@ -330,20 +343,25 @@ export class Supervisor {
 					continue;
 				}
 				if (!peer) {
-					throw new ToolError(
-						`${session.title ?? session.sessionId} does not run: it can be assigned once it does.`,
-					);
+					throw new ToolError(`${session.title ?? idEnd(session)} does not run: it can be assigned once it does.`);
 				}
 				// The holder the owner saw and confirmed taking it over from; else the one the room shows now.
-				const { token, since } = await this.#courier.assign(
-					peer,
-					{
-						supervisor: epoch.supervisor,
-						conversation: session.sessionId,
-						prior: prior !== undefined ? prior : (peer.supervisedBy?.supervisor ?? null),
-					},
-					() => this.#isCurrent(epoch),
-				);
+				const { token, since } = await this.#courier
+					.assign(
+						peer,
+						{
+							supervisor: epoch.supervisor,
+							conversation: session.sessionId,
+							prior: prior !== undefined ? prior : (peer.supervisedBy?.supervisor ?? null),
+						},
+						() => this.#isCurrent(epoch),
+					)
+					.catch((error: unknown) => {
+						// Of several asked, the one that refused, by its name.
+						throw error instanceof Refused
+							? new Refused(`${sessionName(peer, this.#room())}: ${error.message}`)
+							: error;
+					});
 				assigned.push({ peer, conversation: session.sessionId, token });
 				owns.push({ ...session, file: peer.sessionFile ?? session.file, token, since });
 			}
@@ -446,6 +464,7 @@ export class Supervisor {
 				...(ledger?.partial && { partial: ledger.partial }),
 				collected: [],
 				unread: [],
+				refusals: [],
 			};
 			await this.#attach(owned, this.#peerOf(owned)?.sessionFile ?? owned.file);
 			if (!this.#isCurrent(epoch)) return;
@@ -559,7 +578,7 @@ export class Supervisor {
 	#block(owned: Owned, part: string, text: string): string {
 		const peer = this.#peerOf(owned);
 		const state = !peer ? "not running: read only" : peer.status === "running" ? "working" : "idle";
-		return dataBlock({ session: `${nameOf(owned, peer)} (${owned.sessionId})`, state, part }, text);
+		return dataBlock({ session: `${this.#name(owned)} (${owned.sessionId})`, state, part }, text);
 	}
 
 	/** A tool result shows `words` of the owner's: the model calls after it have them in their input. */
@@ -601,6 +620,12 @@ export class Supervisor {
 
 	#peerOf(owned: { sessionId: string }): MeshPeer | undefined {
 		return this.#room().find(peer => peer.sessionId === owned.sessionId);
+	}
+
+	/** What the owner calls `owned`: by its peer among the room's, else by the name it was assigned with. */
+	#name(owned: OwnedSession): string {
+		const peer = this.#peerOf(owned);
+		return peer ? sessionName(peer, this.#room()) : (owned.title ?? idEnd(owned));
 	}
 
 	/**
@@ -656,7 +681,7 @@ export class Supervisor {
 		if (peer?.sessionFile && peer.sessionFile !== owned.file) await this.#attach(owned, peer.sessionFile);
 		const seen = await owned.source?.look();
 		if (!this.#isCurrent(epoch)) return [];
-		const name = nameOf(owned, peer);
+		const name = this.#name(owned);
 		const wakes: Wake[] = [];
 		const words: ConversationRecord[] = [];
 		let isUrgent = false;
@@ -676,6 +701,7 @@ export class Supervisor {
 			if (record.ending === "ask") wakes.push({ text: `${name} asks the owner something.`, at: record.at });
 		}
 		if (seen?.compacted) wakes.push({ text: `${name} has compacted.`, at: this.#now() });
+		wakes.push(...this.#answered(epoch, owned, name, seen?.records ?? []));
 		if (words.length > 0) {
 			const shown = bounded(words, CONTEXT_CHARS);
 			const newest = shown.whole.findLast(record => record.kind === "user");
@@ -707,7 +733,7 @@ export class Supervisor {
 		const by = this.#room().find(other => other.sessionId === holder);
 		this.#session.emitNotice(
 			"info",
-			`${nameOf(owned, peer)} is supervised by ${by?.title ?? "another session"} now: I let it go.`,
+			`${this.#name(owned)} is supervised by ${by ? sessionName(by, this.#room()) : "another session"} now: I let it go.`,
 			"supervisor",
 		);
 		// Its looks go on for the sessions it still has to let go of.
@@ -789,6 +815,49 @@ export class Supervisor {
 		owned.readFailedAt = this.#now();
 	}
 
+	/**
+	 * What `records`, just seen, answer of the supervisor's: its last message about an item, once; and what passed of
+	 * the refusals it waits out, by the session's answer or by their time. Woken, it decides anew on what it sees.
+	 */
+	#answered(epoch: Epoch, owned: Owned, name: string, records: readonly ConversationRecord[]): Wake[] {
+		const now = this.#now();
+		const answer = records.findLast(record => record.kind === "answer");
+		const wakes: Wake[] = [];
+		const said = this.#said(epoch, owned).at(-1);
+		if (said?.item && answer && answer.at > said.at && owned.answerTold !== said.submission) {
+			owned.answerTold = said.submission;
+			const item = owned.ledger.find(each => each.name === said.item);
+			wakes.push({
+				text: `${name} answered your message about "${said.item}" of ${localMinute(said.at)}.`,
+				at: answer.at,
+				item,
+			});
+		}
+		const passed = owned.refusals.filter(refusal =>
+			refusal.passes.at === undefined ? answer !== undefined && answer.at > refusal.at : refusal.passes.at <= now,
+		);
+		if (passed.length > 0) {
+			owned.refusals = owned.refusals.filter(refusal => !passed.includes(refusal));
+			const about = passed
+				.map(refusal => (refusal.item ? `"${refusal.item}"` : "a message without an item"))
+				.join(", ");
+			wakes.push({
+				text: `${name} is free again for what it refused (${about}): decide anew on what you see now.`,
+				at: now,
+			});
+		}
+		return wakes;
+	}
+
+	/** Remembers a refusal of `owned`'s that passes by itself, in place of one about the same item; one with a time looks again then. */
+	#hold(epoch: Epoch, owned: Owned, refusal: Refusal): void {
+		owned.refusals = [...owned.refusals.filter(each => each.item !== refusal.item), refusal];
+		const { at } = refusal.passes;
+		if (at !== undefined && this.#hasTimers) {
+			epoch.timers.push(setTimeout(() => void this.look(), Math.max(0, at - this.#now())));
+		}
+	}
+
 	/** Announced things whose time passed with no claim after them: each is told once. */
 	#overdue(epoch: Epoch, owned: Owned, name: string): Wake[] {
 		const now = this.#now();
@@ -836,7 +905,7 @@ export class Supervisor {
 				(said !== undefined && (!last || said.at > last.at)) || last?.kind === "user" || last?.ending === "ask";
 			if (!open || owned.stillAt === last) return [];
 			owned.stillAt = last;
-			return [{ text: `${nameOf(owned, peer)} stands still with work open.`, at: this.#now() }];
+			return [{ text: `${this.#name(owned)} stands still with work open.`, at: this.#now() }];
 		});
 		const collected = [...epoch.owned.values()].some(owned => owned.collected.length > 0);
 		if (still.length > 0 || collected) await this.#wake(epoch, still, true);
@@ -982,7 +1051,7 @@ export class Supervisor {
 	/** The conversation of an owned session in `window`, or its newest `limit` messages, whole. */
 	async read(target: string, window: TimeWindow & { limit?: number }): Promise<string> {
 		const owned = this.#find(this.#epoch, target);
-		if (!owned.source) throw new ToolError(`No file of ${owned.title ?? owned.sessionId} is known yet.`);
+		if (!owned.source) throw new ToolError(`No file of ${this.#name(owned)} is known yet.`);
 		const limit = window.since === undefined && window.until === undefined ? (window.limit ?? 20) : window.limit;
 		const records = await owned.source.read({ ...window, limit });
 		if (records.length === 0) return "Nothing in that time.";
@@ -1012,9 +1081,9 @@ export class Supervisor {
 			const now = this.#now();
 			const before = owned.ledger.find(item => item.name === name);
 			const shown = () =>
-				`Ledger of ${nameOf(owned, this.#peerOf(owned))}:\n${this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, this.#now()))}`;
+				`Ledger of ${this.#name(owned)}:\n${this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, this.#now()))}`;
 			if (change.close !== undefined || change.merge !== undefined) {
-				if (!before) throw new ToolError(`No item "${name}" in the ledger of ${owned.title ?? owned.sessionId}.`);
+				if (!before) throw new ToolError(`No item "${name}" in the ledger of ${this.#name(owned)}.`);
 				if (change.merge !== undefined) {
 					const into = owned.ledger.find(item => item.name === change.merge && item !== before);
 					if (!into) throw new ToolError(`No other item "${change.merge}" to merge "${name}" into.`);
@@ -1042,9 +1111,14 @@ export class Supervisor {
 			}
 			if (change.claim !== undefined) {
 				const quote = plain(change.claim);
-				const found = await owned.source?.find("answer", record => plain(record.text).includes(quote));
-				if (!found)
-					throw new ToolError("No answer of the session holds this claim word for word. Quote it exactly.");
+				const found = await owned.source?.find("answer", record =>
+					sessionWords(record).some(words => plain(words).includes(quote)),
+				);
+				if (!found) {
+					throw new ToolError(
+						"No answer of the session holds this claim word for word, nor a question it asked: quote its words exactly, as an answer or an `asks:` line shows them.",
+					);
+				}
 				patch.claim = { text: change.claim.trim(), at: found.at };
 			}
 			if (change.proof !== undefined) patch.proof = { text: change.proof.trim(), at: now };
@@ -1073,7 +1147,7 @@ export class Supervisor {
 		return this.#serial(async () => {
 			const owned = this.#find(epoch, target);
 			const peer = this.#peerOf(owned);
-			const name = nameOf(owned, peer);
+			const name = this.#name(owned);
 			if (!peer) throw new ToolError(`${name} does not run now: you can only read it.`);
 			// A message whose answer was lost goes again first, with its number: the session takes it once.
 			// Of this assignment only: one written under an assignment that ended is dead.
@@ -1128,7 +1202,17 @@ export class Supervisor {
 				state: "sending",
 			};
 			this.#session.sessionManager.appendCustomEntry(SAID_TYPE, outgoing);
-			await this.#deliver(epoch, owned, peer, outgoing);
+			try {
+				await this.#deliver(epoch, owned, peer, outgoing);
+			} catch (error) {
+				if (!(error instanceof Refused)) throw error;
+				if (!error.passes) throw new ToolError(`${name} did not take it: ${error.message}`);
+				// Waited out by code, never sent by it: woken once it passed, the supervisor decides anew.
+				this.#hold(epoch, owned, { ...(item && { item: item.name }), at: now, passes: error.passes });
+				throw new ToolError(
+					`${name} did not take it: ${error.message} Nothing was sent, and nothing will be by itself. You are woken when it is free, with what it shows then: do not wait, sleep or poll.`,
+				);
+			}
 			return [`Sent to ${name}.`, quoted].filter(Boolean).join("\n");
 		});
 	}
@@ -1141,8 +1225,7 @@ export class Supervisor {
 		if (kind !== "proof" && kind !== "correct") return undefined;
 		if (!about) throw new ToolError("Name the ledger `item` it is about; note it first if it is not there.");
 		const item = owned.ledger.find(each => each.name === about);
-		if (!item)
-			throw new ToolError(`No item "${about}" in the ledger of ${owned.title ?? owned.sessionId}: note it first.`);
+		if (!item) throw new ToolError(`No item "${about}" in the ledger of ${this.#name(owned)}: note it first.`);
 		if (item.closed) throw new ToolError(`"${item.name}" is closed: ${item.closed.text}.`);
 		const raised = item.raised;
 		if (raised === undefined) return item;
@@ -1194,7 +1277,7 @@ export class Supervisor {
 			shown.whole.findLast(record => record.kind === "user"),
 		);
 		throw new ToolError(
-			`${said} Nothing was sent: they wrote to ${nameOf(owned, this.#peerOf(owned))} after it, and their later words win over it. ${DATA_NOTE}\n${this.#block(owned, "owner", shown.text)}\nIf your correction still holds against them, say it again with \`checked: true\`.`,
+			`${said} Nothing was sent: they wrote to ${this.#name(owned)} after it, and their later words win over it. ${DATA_NOTE}\n${this.#block(owned, "owner", shown.text)}\nIf your correction still holds against them, say it again with \`checked: true\`.`,
 		);
 	}
 
@@ -1213,11 +1296,11 @@ export class Supervisor {
 		const found =
 			owned.find(each => wanted.includes(each.sessionId.toLowerCase())) ??
 			owned.find(each => {
-				const name = nameOf(each, this.#peerOf(each)).toLowerCase();
+				const name = this.#name(each).toLowerCase();
 				return wanted === name || wanted.startsWith(`${name} (`);
 			});
 		if (!found) {
-			const names = owned.map(each => nameOf(each, this.#peerOf(each))).join(", ");
+			const names = owned.map(each => this.#name(each)).join(", ");
 			throw new ToolError(`You do not own "${target}". You own: ${names || "nothing"}.`);
 		}
 		return found;
@@ -1258,6 +1341,8 @@ function applyFlag(
 			return undefined;
 		case "baseline":
 			return `compared with another baseline than asked ("${flag.quote}")`;
+		case "untold":
+			return `answered the owner without what they asked to be told, ${flag.value}, and without why ("${flag.quote}")`;
 	}
 }
 
@@ -1323,10 +1408,6 @@ interface Wake {
 function byUrgency(a: Wake, b: Wake): number {
 	if (!a.item || !b.item) return Number(Boolean(a.item)) - Number(Boolean(b.item));
 	return byPriority(a.item, b.item) || b.at - a.at;
-}
-
-function nameOf(owned: OwnedSession, peer: MeshPeer | undefined): string {
-	return peer?.title ?? owned.title ?? owned.sessionId.slice(0, 8);
 }
 
 /**

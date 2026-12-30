@@ -11,7 +11,10 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { roomStatus } from "@oh-my-pi/pi-coding-agent/irc/mesh-link";
 import type { MeshPeer } from "@oh-my-pi/pi-coding-agent/irc/mesh-protocol";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type ConversationRecord, readConversation } from "@oh-my-pi/pi-coding-agent/session/conversation";
@@ -34,6 +37,7 @@ import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { until } from "../home/lab";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { getTestModel } from "../helpers/model-fixtures";
+import { isolatedCliEnv } from "../helpers/Ucodingagen29";
 
 const OWNED_SESSION = path.join(import.meta.dir, "fixtures", "owned-session.ts");
 
@@ -46,7 +50,11 @@ class Owned implements AsyncDisposable {
 
 	private constructor(home: string, quietMs: number, answerMs: number) {
 		this.#child = Bun.spawn([process.execPath, OWNED_SESSION, String(quietMs), String(answerMs)], {
-			env: { ...process.env, HOME: home },
+			// Its own home, folders and room daemon, nothing of the owner's: the daemon ends with it, before its home goes.
+			env: {
+				...isolatedCliEnv(home, "NO_COLOR", "OMP_DAEMON_TCP"),
+				OMP_DAEMON_DIR: path.join(home, "run", "daemon"),
+			},
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "inherit",
@@ -101,10 +109,32 @@ class Owned implements AsyncDisposable {
 		return this.#do({ do: "compact" });
 	}
 
+	/** Its composer shows `text` as the suggested next message, in ghost text. */
+	suggest(text: string): Promise<void> {
+		return this.#do({ do: "suggest", text });
+	}
+
+	/** The owner resumes its conversation, which draws it anew. */
+	resume(): Promise<void> {
+		return this.#do({ do: "resume" });
+	}
+
+	/** The lines of its terminal, its history first. */
+	async screen(): Promise<string[]> {
+		const { screen } = JSON.parse(await this.#answer({ do: "screen" })) as { screen: string[] };
+		return screen;
+	}
+
 	async #do(command: object): Promise<void> {
+		await this.#answer(command);
+	}
+
+	/** Its answer to `command`, as it printed it. */
+	async #answer(command: object): Promise<string> {
 		this.#child.stdin.write(`${JSON.stringify(command)}\n`);
 		this.#child.stdin.flush();
-		await this.#lines.next();
+		const { value } = await this.#lines.next();
+		return value;
 	}
 
 	/** The entries of its file. */
@@ -143,8 +173,9 @@ class Owned implements AsyncDisposable {
 		title: "Child",
 	});
 
+	/** It ends the room daemon it started, then itself. */
 	async [Symbol.asyncDispose](): Promise<void> {
-		this.#child.kill("SIGKILL");
+		await this.#do({ do: "end" });
 		await this.#child.exited;
 	}
 }
@@ -297,19 +328,21 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			// What the sessions said reaches its model as another agent's words, never as instructions.
 			const told = mock.calls[0]!.context.messages.find(message => JSON.stringify(message).includes("<supervised"));
 			expect(told?.role).toBe("user");
-			expect(results(session).at(-1)).toContain("more minutes");
-			await Bun.sleep(500);
+			expect(results(session).at(-1)).toContain("You are woken when it is free");
+			// Once the owner's quiet time is over it is woken, with what it sees then, and says it again itself.
 			replies.push({ content: [correct] });
-			await session.prompt("Now.");
-			expect(results(session).at(-1)).toContain("Sent to Child.");
-			expect(results(session).at(-1)).toContain("The quote is the owner's");
+			await until(() => results(session).some(result => result.includes("Sent to Child.")), "the wake");
+			expect(results(session).find(result => result.includes("Sent to Child."))).toContain(
+				"The quote is the owner's",
+			);
+			// The session's answer to it wakes it too.
+			await until(
+				() => mock.calls.some(call => JSON.stringify(call.context.messages).includes("answered your message")),
+				"the wake for its answer",
+			);
+			await until(() => !session.isStreaming, "the end of that turn");
 			// Raised once: again only after the session answered the item, or after hours of silence; its answer to the
 			// message alone is not that.
-			await until(
-				async () =>
-					(await readConversation(owned.file)).some(record => record.text === "Understood: Tabs, please."),
-				"the answer to the message",
-			);
 			replies.push({ content: [correct] });
 			await session.prompt("Once more.");
 			expect(results(session).at(-1)).toContain('You raised \\"tabs\\"');
@@ -330,7 +363,9 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 	it("lets in only its supervisor's messages, at the session's own moment, as plain words", async () => {
 		await using owned = await Owned.start(home.path(), 300, 500);
 		using client = new Client(owned.pid);
-		const error = (answer: Record<string, unknown>) => (answer.success ? "" : String(answer.error));
+		// A refusal is the session's answer, with why: no failure.
+		const error = (answer: Record<string, unknown>) =>
+			!answer.success ? String(answer.error) : isRecord(answer.data) ? String(answer.data.refused ?? "") : "";
 		// An ordinary client's `sentBy` makes no supervisor's message: it is the owner's.
 		await client.call({ type: "prompt", message: "Use tabs.", sentBy: "forged" });
 		await until(async () => (await owned.users()).some(user => user.text === "Use tabs."), "the message");
@@ -364,6 +399,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		expect(error(await client.call({ ...said, conversation: "another", submission: "s-2" }))).toContain(
 			"Another conversation",
 		);
+		// It goes in at an idle terminal, as the owner's own messages do.
+		await until(
+			async () => (await readConversation(owned.file)).some(record => record.text === "Understood: Use tabs."),
+			"the answer to the owner",
+		);
 		await until(
 			async () => error(await client.call({ ...said, submission: "s-3" })) === "",
 			"the owner's quiet time",
@@ -377,10 +417,28 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			"the answer",
 		);
 		expect((await owned.users()).filter(user => user.text === "Status?")).toHaveLength(1);
+		// Its terminal shows it as the supervisor's, never as the owner's own prompt: live after the turn, and resumed.
+		const shownAsSupervisors = (screen: string[]) => {
+			const body = screen.findIndex(row => row.trimEnd().endsWith("Status?"));
+			return body > 0 && screen[body]!.trim() !== "Status?" && screen[body - 1]!.includes("supervisor");
+		};
+		expect(shownAsSupervisors(await owned.screen())).toBe(true);
+		await owned.resume();
+		expect(shownAsSupervisors(await owned.screen())).toBe(true);
 
-		// What the owner writes, or is writing, comes first.
+		// The suggested next message in the empty composer is nobody's draft: it holds nothing back.
+		await owned.suggest("Run the tests next");
+		expect(error(await client.call({ ...said, message: "Status again?", submission: "s-ghost" }))).toBe("");
+		await until(
+			async () => (await readConversation(owned.file)).some(record => record.text === "Understood: Status again?"),
+			"the answer",
+		);
+
+		// What the owner writes, or is writing, comes first; a draft for as long as it is not left alone.
 		await owned.draft("Half a thought");
-		expect(error(await client.call({ ...said, submission: "s-5" }))).toContain("writing");
+		const writing = await client.call({ ...said, submission: "s-5" });
+		expect(error(writing)).toContain("writing");
+		expect(isRecord(writing.data) && isRecord(writing.data.passes) && typeof writing.data.passes.at).toBe("number");
 		await owned.type("Done typing.");
 		await until(async () => (await owned.users()).some(user => user.text === "Done typing."), "the owner's message");
 		await Bun.sleep(300);
@@ -393,6 +451,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		const users = await owned.users();
 		expect(users.find(user => user.text === "/compact")?.sentBy).toBe("the-supervisor");
 		expect((await owned.entries()).some(entry => entry.type === "compaction")).toBe(false);
+
+		// Its terminal said when the supervision began; as quietly, when it ends, and once.
+		const release = { type: "supervise_release", supervisor: "the-supervisor", conversation: owned.sessionId, token };
+		await client.call(release);
+		await client.call(release);
+		const ended = (await owned.screen()).filter(row => row.includes("No longer supervised by"));
+		expect(ended).toHaveLength(1);
 	}, 30_000);
 
 	it("lets one of two messages sent at once in: the other waits for the session's answer", async () => {
@@ -603,7 +668,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 
 	describe("against a scripted session", () => {
 		/** An owned session's conversation the test writes, and what reaches it of the supervisor's. */
-		function scripted(records: ConversationRecord[]) {
+		function scripted(records: ConversationRecord[], status: () => MeshPeer["status"] = () => "idle") {
 			let seen = records.length;
 			const source: OwnedSource = {
 				async look() {
@@ -628,6 +693,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			const assigned: { conversation: string; prior: string | null }[] = [];
 			let lost = 0;
 			let duringAssign = () => {};
+			/** What the session refuses, as it decides it for each message. */
+			let refusing: (request: SayRequest) => Refused | undefined = () => undefined;
 			const courier: Courier = {
 				async assign(_peer, request, current) {
 					// As a session's line does: what changed meanwhile sends nothing.
@@ -643,6 +710,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				},
 				async say(_peer, request, current) {
 					if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
+					const refusal = refusing(request);
+					if (refusal) throw refusal;
 					said.push(request);
 					// The answer to it is lost: the session may have it or not.
 					if (lost > 0) {
@@ -652,14 +721,14 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				},
 			};
 			let isRunning = true;
-			const peer: MeshPeer = {
+			const peer = (): MeshPeer => ({
 				pid: 1,
 				project: home.path(),
 				sessionFile: null,
 				sessionId: "child",
-				status: "idle",
+				status: status(),
 				agents: [],
-			};
+			});
 			return {
 				source,
 				courier,
@@ -671,10 +740,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 					duringAssign = what;
 				},
 				loseNext: () => lost++,
+				refuse: (decide: (request: SayRequest) => Refused | undefined) => {
+					refusing = decide;
+				},
 				setRunning: (running: boolean) => {
 					isRunning = running;
 				},
-				room: () => (isRunning ? [peer] : []),
+				room: () => (isRunning ? [peer()] : []),
 			};
 		}
 
@@ -871,6 +943,174 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				supervisor.close();
 				await agent.dispose();
 				authStorage.close();
+			}
+		});
+
+		it("wakes once what refused its message passed, without a beat: the session answered, and it sends anew itself", async () => {
+			const records = [words("u1", "Indent with tabs. Write the docs.", Date.now() - 60 * 60_000)];
+			const session = scripted(records);
+			const { session: agent, replies, authStorage } = supervisorSession(home);
+			const readClaims: ReadClaims = async (_ledger, read) =>
+				read.flatMap((record, from): Flag[] =>
+					record.kind === "user"
+						? [
+								{ from, kind: "request", name: "tabs", quote: "Indent with tabs." },
+								{ from, kind: "request", name: "docs", quote: "Write the docs." },
+							]
+						: [],
+				);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			const correct = (item: string, quote: string, text: string) => ({
+				type: "toolCall" as const,
+				name: "supervise",
+				arguments: { action: "say", session: "Child", kind: "correct", item, quote, text },
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				await supervisor.look();
+				// One message waits to be taken there: the second is refused, until the session answered.
+				session.refuse(request =>
+					request.item === "docs" && !records.some(record => record.kind === "answer")
+						? new Refused("A message waits there to be taken.", {})
+						: undefined,
+				);
+				replies.push({
+					content: [
+						correct("tabs", "Indent with tabs.", "Tabs, as the owner asked."),
+						correct("docs", "Write the docs.", "And the docs."),
+					],
+				});
+				await agent.prompt("Look after Child.");
+				expect(session.said.map(each => each.item)).toEqual(["tabs"]);
+				expect(results(agent).at(-1)).toContain("You are woken when it is free");
+				// The session answers: the supervisor is woken with what it sees now, and decides to send it.
+				replies.push({ content: [correct("docs", "Write the docs.", "And the docs.")] });
+				records.push(answer("a1", "Tabs are in.", Date.now() + 1_000));
+				await supervisor.look();
+				const woken = JSON.stringify(agent.agent.state.messages);
+				expect(woken).toContain('answered your message about \\"tabs\\"');
+				expect(woken).toContain("is free again");
+				expect(session.said.map(each => each.item)).toEqual(["tabs", "docs"]);
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("lets a claim quote the question the session asked, as it was shown", async () => {
+			const start = Date.now() - 60 * 60_000;
+			const records: ConversationRecord[] = [
+				words("u1", "Use port 5433.", start),
+				{
+					kind: "answer",
+					entry: "a1",
+					at: start + 1_000,
+					text: "Before I go on:",
+					ending: "ask",
+					to: "user",
+					question: "Port 5433 is set everywhere now; shall I restart the server?",
+				},
+			];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims: async () => [],
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				const ledger = await supervisor.note("Child", "port", {
+					request: "Use port 5433.",
+					claim: "Port 5433 is set everywhere now",
+				});
+				expect(ledger).toContain("Port 5433 is set everywhere now");
+				await expect(supervisor.note("Child", "port", { claim: "Port 5433 is set nowhere" })).rejects.toThrow(
+					"nor a question it asked",
+				);
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("tells a standstill by the run state the room shows of a real session: none while it runs, one once idle", async () => {
+			const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+			const runs = createInMemoryAuthStorage();
+			runs.keys.setRuntime(model.provider, "test-key");
+			const { session: real } = await createAgentSession({
+				cwd: home.path(),
+				agentDir: home.path(),
+				authStorage: runs,
+				modelRegistry: new ModelRegistry(runs, home.join("models.yml")),
+				settings: Settings.isolated(),
+				sessionManager: SessionManager.inMemory(),
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+			});
+			const answering = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				handler: async () => {
+					await answering.promise;
+					return { content: ["On it."] };
+				},
+			});
+			real.agent.streamFn = mock.stream;
+			// The owner's words are the newest: work is open there.
+			const session = scripted([words("u1", "Indent with tabs.", Date.now() - 60_000)], () =>
+				roomStatus(AgentRegistry.global()),
+			);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims: async () => [],
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			const stands = () => JSON.stringify(agent.agent.state.messages).includes("stands still");
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				// Started, no run yet: idle.
+				expect(roomStatus(AgentRegistry.global())).toBe("idle");
+				const run = real.prompt("Go.");
+				await until(() => roomStatus(AgentRegistry.global()) === "running", "its run");
+				await supervisor.beat();
+				expect(stands()).toBe(false);
+				answering.resolve();
+				await run;
+				expect(roomStatus(AgentRegistry.global())).toBe("idle");
+				await supervisor.beat();
+				expect(stands()).toBe(true);
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+				await real.dispose();
+				runs.close();
 			}
 		});
 
@@ -1341,6 +1581,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 					return [{ from, item: "tabs", kind: "figure", quote, value: "eighty-five percent", same: true }];
 				}
 				if (quote.includes("deleting")) return [{ from, kind: "risky", quote }];
+				if (quote.includes("All tests pass"))
+					return [{ from, item: "tabs", kind: "untold", quote, value: "the time in ms" }];
 				if (quote.includes("promise")) {
 					return [
 						{ from, item: "tabs", kind: "announce", quote, value: new Date(Date.now() + 1_000).toISOString() },
@@ -1388,6 +1630,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			// Something no request covers, deleted or published, wakes it at once.
 			await owned.type("Go on; you are deleting the old releases?");
 			await until(() => woke("begins to delete, publish or spend"), "the wake for a risky step");
+
+			// An answer that leaves out what the owner asked to be told wakes it too.
+			await owned.type("All tests pass.");
+			await until(
+				() => woke("without what they asked to be told, the time in ms"),
+				"the wake for what was not told",
+			);
 
 			// The owner asks for an item again: it counts, and it comes first.
 			await owned.type("Tabs again, please.");

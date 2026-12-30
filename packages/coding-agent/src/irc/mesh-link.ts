@@ -12,7 +12,8 @@ import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { AgentStatus } from "../registry/agent-hub-types";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { supervisedOf } from "../supervisor/supervised";
 import { RegistryProjection } from "../registry/registry-projection";
@@ -98,6 +99,11 @@ function advertised(subagents: Iterable<MeshSubagent>): MeshSubagent[] {
 		agents.push(agent);
 	}
 	return agents.reverse();
+}
+
+/** What the room tells of this instance's own session: its root's run state, as its ref mirrors it. */
+export function roomStatus(registry: AgentRegistryApi): AgentStatus | "unknown" {
+	return registry.get(MAIN_AGENT_ID)?.status ?? "unknown";
 }
 
 /** The subagents of the root at `sessionFile` in `refs` this instance advertises; see {@link advertised}. */
@@ -335,7 +341,7 @@ export class AgentMesh {
 				sessionFile,
 				sessionId: sessionManager.getSessionId(),
 				cwd: sessionManager.getCwd(),
-				status: main?.status ?? "unknown",
+				status: roomStatus(registry),
 				lastActivity: main?.lastActivity,
 				agents: sessionFile ? this.#advertisedSubagents(sessionFile) : [],
 				title: sessionManager.getSessionName(),

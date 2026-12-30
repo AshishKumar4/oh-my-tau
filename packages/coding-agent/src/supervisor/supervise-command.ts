@@ -8,6 +8,7 @@ import type { MeshPeer } from "../irc/mesh-protocol";
 import { clearSubmittedText } from "../slash-commands/helpers/draft";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../slash-commands/types";
 import { supervisorOf } from ".";
+import { sessionName } from "./names";
 
 export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
 	const { ctx } = runtime;
@@ -16,11 +17,13 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	if (!supervisor) return ctx.showWarning("This session cannot supervise.");
 	const candidates = supervisor.candidates();
 	const self = supervisor.sessionId;
-	/** The session that supervises `peer`, as its own record says; none for itself or nobody. */
+	const titleOf = (peer: MeshPeer) => sessionName(peer, candidates);
+	/** The name of the session that supervises `peer`, as its own record says; none for itself or nobody. */
 	const holder = (peer: MeshPeer) => {
 		const by = peer.supervisedBy?.supervisor;
 		if (by === undefined || by === self) return undefined;
-		return candidates.find(other => other.sessionId === by) ?? { title: "a session not running now" };
+		const found = candidates.find(other => other.sessionId === by);
+		return found ? titleOf(found) : "a session not running now";
 	};
 	const args = command.args.trim();
 	if (!args) {
@@ -29,7 +32,7 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 			const by = holder(peer);
 			const facts = [
 				peer.status === "running" ? "working" : "idle",
-				peer.supervisedBy?.supervisor === self ? "yours" : by && `supervised by ${by.title ?? "another session"}`,
+				peer.supervisedBy?.supervisor === self ? "yours" : by && `supervised by ${by}`,
 			].filter(Boolean);
 			return `${index + 1}. ${titleOf(peer)} (${facts.join(", ")})`;
 		});
@@ -48,13 +51,13 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 		.split(",")
 		.map(part => part.trim())
 		.filter(Boolean)) {
-		const peer = pick(candidates, wanted);
+		const peer = pick(candidates, wanted, titleOf);
 		if (!peer) return ctx.showWarning(`No running session is "${wanted}". /supervise alone lists them.`);
 		if (!chosen.includes(peer)) chosen.push(peer);
 	}
 	const taken = chosen.filter(peer => holder(peer));
 	if (taken.length > 0) {
-		const which = taken.map(peer => `${titleOf(peer)} (supervised by ${holder(peer)?.title})`).join(", ");
+		const which = taken.map(peer => `${titleOf(peer)} (supervised by ${holder(peer)})`).join(", ");
 		if (!(await ctx.showHookConfirm("Take over?", `${which}: another supervisor holds it. Take it over?`))) return;
 	}
 	try {
@@ -62,7 +65,8 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 		await supervisor.own(
 			chosen.map(peer => ({
 				sessionId: peer.sessionId!,
-				title: peer.title,
+				// By the name the owner chose it by: the session goes by it while it does not run.
+				title: titleOf(peer),
 				file: peer.sessionFile ?? undefined,
 				prior: peer.supervisedBy?.supervisor ?? null,
 			})),
@@ -73,8 +77,12 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	ctx.showStatus(`Supervising ${chosen.map(titleOf).join(", ")}.`);
 }
 
-/** A session of the list by its number, its title, or the one title that contains `wanted`. */
-function pick(candidates: readonly MeshPeer[], wanted: string): MeshPeer | undefined {
+/** A session of the list by its number, its name, or the one name that contains `wanted`. */
+function pick(
+	candidates: readonly MeshPeer[],
+	wanted: string,
+	titleOf: (peer: MeshPeer) => string,
+): MeshPeer | undefined {
 	const number = Number(wanted);
 	if (Number.isInteger(number) && number >= 1) return candidates[number - 1];
 	const lower = wanted.toLowerCase();
@@ -82,8 +90,4 @@ function pick(candidates: readonly MeshPeer[], wanted: string): MeshPeer | undef
 	if (exact) return exact;
 	const partial = candidates.filter(peer => titleOf(peer).toLowerCase().includes(lower));
 	return partial.length === 1 ? partial[0] : undefined;
-}
-
-function titleOf(peer: MeshPeer): string {
-	return peer.title ?? peer.sessionId?.slice(0, 8) ?? String(peer.pid);
 }

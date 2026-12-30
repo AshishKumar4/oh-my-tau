@@ -4017,6 +4017,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				content: [{ type: "text", text: display ?? richTextToPlainCopy(parts) }, ...(submission.images ?? [])],
 				richText: submission.richText || parts.some(part => typeof part !== "string") ? parts : undefined,
 				attribution: "user",
+				// A supervisor's message stands as the supervisor's from its first row on, as its entry will.
+				...(submission.sentBy !== undefined && { sentBy: submission.sentBy }),
 				timestamp: submission.submittedAt,
 			},
 			submission.imageLinks ? { imageLinks: submission.imageLinks } : {},

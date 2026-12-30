@@ -2128,6 +2128,13 @@ class AskAnswer:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SupervisorSayPasses:
+    """How a refused supervisor's message may go: once the session answered, or at `at`."""
+    at: float | None = None
+    """Unix ms when time alone ends the refusal; absent: it passes with the session's next answer."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class HostToolDefinition:
     name: str
     description: str
@@ -2155,6 +2162,14 @@ class NegotiateProtocolResult:
 class SuperviseAssignResult:
     token: str
     since: float
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SupervisorSayResult:
+    refused: str | None = None
+    """Why it was not let in; absent when it was."""
+    passes: SupervisorSayPasses | None = None
+    """Present when the refusal passes by itself."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -4096,6 +4111,13 @@ def parse_ask_answer(value: object, path: str = "AskAnswer") -> AskAnswer:
     )
 
 
+def parse_supervisor_say_passes(value: object, path: str = "SupervisorSayPasses") -> SupervisorSayPasses:
+    payload = expect_object(value, path)
+    return SupervisorSayPasses(
+        at=optional(payload, "at", decode_float, path),
+    )
+
+
 def parse_host_tool_definition(value: object, path: str = "HostToolDefinition") -> HostToolDefinition:
     payload = expect_object(value, path)
     return HostToolDefinition(
@@ -4131,6 +4153,14 @@ def parse_supervise_assign_result(value: object, path: str = "SuperviseAssignRes
     return SuperviseAssignResult(
         token=required(payload, "token", decode_str, path),
         since=required(payload, "since", decode_float, path),
+    )
+
+
+def parse_supervisor_say_result(value: object, path: str = "SupervisorSayResult") -> SupervisorSayResult:
+    payload = expect_object(value, path)
+    return SupervisorSayResult(
+        refused=optional(payload, "refused", decode_str, path),
+        passes=optional(payload, "passes", parse_supervisor_say_passes, path),
     )
 
 
@@ -4376,8 +4406,8 @@ class WireClient:
         params["token"] = token
         self._command("supervise_release", params)
 
-    def supervisor_say(self, supervisor: str, token: str, conversation: str, message: str, submission: str, *, read: str | None = None, item: str | None = None) -> None:
-        """A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out."""
+    def supervisor_say(self, supervisor: str, token: str, conversation: str, message: str, submission: str, *, read: str | None = None, item: str | None = None) -> SupervisorSayResult:
+        """A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A refusal is `refused`, why, and `passes` when it passes by itself: with the session's next answer, or at `passes.at` (Unix ms) when time alone ends it; the message is not kept, and goes only when sent again. A `submission` the session knows already is answered as taken, once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out."""
         params: dict[str, object] = {}
         params["supervisor"] = supervisor
         params["token"] = token
@@ -4388,7 +4418,7 @@ class WireClient:
             params["read"] = read
         if item is not None:
             params["item"] = item
-        self._command("supervisor_say", params)
+        return parse_supervisor_say_result(self._command("supervisor_say", params), "supervisor_say")
 
     def edit_queued_message(self, submission: str, message: str, *, images: Sequence[ImageContent] | None = None) -> EditQueuedMessageResult:
         """Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it."""
@@ -5370,6 +5400,8 @@ __all__ = [
     "SubagentStatus",
     "SubagentSubscriptionLevel",
     "SuperviseAssignResult",
+    "SupervisorSayPasses",
+    "SupervisorSayResult",
     "TextContent",
     "ThinkingConfig",
     "ThinkingContent",
@@ -5588,6 +5620,8 @@ __all__ = [
     "parse_subagent_progress_payload",
     "parse_subagent_snapshot",
     "parse_supervise_assign_result",
+    "parse_supervisor_say_passes",
+    "parse_supervisor_say_result",
     "parse_text_content",
     "parse_thinking_config",
     "parse_thinking_content",

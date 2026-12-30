@@ -1956,6 +1956,12 @@ export interface RpcResponse {
 	code?: string;
 }
 
+/** How a refused supervisor's message may go: once the session answered, or at `at`. */
+export interface SupervisorSayPasses {
+	/** Unix ms when time alone ends the refusal; absent: it passes with the session's next answer. */
+	at?: number;
+}
+
 export type ToolLoadMode = "essential" | "discoverable";
 
 export interface HostToolDefinition {
@@ -2040,6 +2046,13 @@ export interface SupervisorSayParams {
 	submission: string;
 	read?: string;
 	item?: string;
+}
+
+export interface SupervisorSayResult {
+	/** Why it was not let in; absent when it was. */
+	refused?: string;
+	/** Present when the refusal passes by itself. */
+	passes?: SupervisorSayPasses;
 }
 
 export interface EditQueuedMessageParams {
@@ -2470,7 +2483,7 @@ export interface RpcWireCommands {
 	follow_up: { params: FollowUpParams; result: PromptAck };
 	supervise_assign: { params: SuperviseAssignParams; result: SuperviseAssignResult };
 	supervise_release: { params: SuperviseReleaseParams; result: undefined };
-	supervisor_say: { params: SupervisorSayParams; result: undefined };
+	supervisor_say: { params: SupervisorSayParams; result: SupervisorSayResult };
 	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	remove_waiting_message: { params: RemoveWaitingMessageParams; result: RemoveQueuedMessageResult };

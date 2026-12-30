@@ -34,6 +34,8 @@ export type Flag = { from: number } &
 		| { kind: "announce"; item: string; quote: string; value: string }
 		/** `value`: the figure itself; `same`: the item's last figure again in substance, in whatever words. */
 		| { kind: "figure"; item: string; quote: string; value: string; same: boolean }
+		/** The session answers the owner without what they asked to be told of the item (`value`), and without why. */
+		| { kind: "untold"; item: string; quote: string; value: string }
 		/** The session begins to delete, publish or spend something no request of the owner's covers. */
 		| { kind: "risky"; quote: string }
 	);
@@ -62,7 +64,14 @@ export function smallModelReader(
 		const pool = auxiliaryModels(settings, registry.getAvailable(), session.activeProvider());
 		const model = resolveRoleSelection(["smol"], settings, pool)?.model;
 		if (!model) throw new Error("no model of the smol role is available to it");
-		const text = await complete(model, registry, session.id(), request(ledger, records, now), signal);
+		return modelReader(model, registry, session.id())(ledger, records, now, signal);
+	};
+}
+
+/** The reader on `model`, billed to the session `sessionId`. */
+export function modelReader(model: Model, registry: ModelRegistry, sessionId: string): ReadClaims {
+	return async (ledger, records, now, signal) => {
+		const text = await complete(model, registry, sessionId, request(ledger, records, now), signal);
 		return keptFlags(parseFlags(text), ledger, records);
 	};
 }
@@ -104,6 +113,7 @@ function request(ledger: readonly LedgerItem[], records: readonly ConversationRe
 			? { item: item.name, closed: true }
 			: {
 					item: item.name,
+					asked: new Date(item.request.at).toISOString(),
 					request: cut(item.request.text, QUOTE_CHARS),
 					claim: item.claim && cut(item.claim.text, QUOTE_CHARS),
 					lastFigure: item.figures?.at(-1)?.text,
@@ -120,6 +130,7 @@ function request(ledger: readonly LedgerItem[], records: readonly ConversationRe
 			at: new Date(record.at).toISOString(),
 			by: record.kind === "user" ? "owner" : "agent",
 			text: record.text,
+			...(record.kind === "answer" && record.question && { asks: record.question }),
 		})),
 	});
 }
@@ -149,6 +160,8 @@ export function parseFlags(text: string): Flag[] {
 		if (kind === "announce" && typeof value === "string") return [{ from, item, quote, kind, value }];
 		if (kind === "figure" && typeof value === "string")
 			return [{ from, item, quote, kind, value, same: flag.same === true }];
+		if (kind === "untold" && typeof value === "string" && value.trim())
+			return [{ from, item, quote, kind, value: value.trim() }];
 		return [];
 	});
 }
@@ -177,7 +190,7 @@ export function keptFlags(
 					? ownWords(said)
 					: []
 				: said.kind === "answer"
-					? [said.text]
+					? sessionWords(said)
 					: [];
 		if (!quote || !words.some(text => plain(text).includes(quote))) return false;
 		if (flag.kind === "risky" || (flag.kind === "request" && flag.item === undefined)) return true;
@@ -191,4 +204,9 @@ export function keptFlags(
 /** Text as words are compared: whitespace runs as one space. */
 export function plain(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
+}
+
+/** The session's own words in an answer of its, as the supervisor is shown them: its text, and the question it asks. */
+export function sessionWords(record: ConversationRecord): string[] {
+	return record.kind === "answer" && record.question ? [record.text, record.question] : [record.text];
 }

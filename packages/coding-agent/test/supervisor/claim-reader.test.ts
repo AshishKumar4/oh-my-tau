@@ -11,8 +11,9 @@ const answers: ConversationRecord[] = [
 		entry: "a",
 		at: 10,
 		text: "Tabs are  finished.\nCoverage is 85% now.",
-		ending: "turn",
+		ending: "ask",
 		to: "user",
+		question: "Shall I push the tabs?",
 	},
 ];
 
@@ -39,12 +40,18 @@ describe("the flags of the small model", () => {
 					{ from: 0, item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "90%" },
 					{ from: 0, item: "tabs", kind: "announce", quote: "Coverage is 85% now.", value: "tonight" },
 					{ from: 1, item: "tabs", kind: "done", quote: "Tabs are finished." },
+					{ from: 0, item: "tabs", kind: "untold", quote: "Tabs are finished.", value: "the time in ms" },
+					{ from: 0, item: "tabs", kind: "untold", quote: "Tabs are finished.", value: " " },
+					// The question it asked the owner is its words too.
+					{ from: 0, item: "tabs", kind: "done", quote: "Shall I push the tabs?" },
 				],
 			}),
 		);
 		expect(keptFlags(flags, ledger, answers)).toEqual([
 			{ from: 0, item: "tabs", kind: "done", quote: "Tabs are finished." },
 			{ from: 0, item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%", same: false },
+			{ from: 0, item: "tabs", kind: "untold", quote: "Tabs are finished.", value: "the time in ms" },
+			{ from: 0, item: "tabs", kind: "done", quote: "Shall I push the tabs?" },
 		]);
 	});
 

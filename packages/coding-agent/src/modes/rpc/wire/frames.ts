@@ -437,6 +437,15 @@ export const frameDefs = {
 		},
 		"Response to a command, correlated by `id`.",
 	),
+	SupervisorSayPasses: doc(
+		{
+			"at?": doc(
+				"number",
+				"Unix ms when time alone ends the refusal; absent: it passes with the session's next answer.",
+			),
+		},
+		"How a refused supervisor's message may go: once the session answered, or at `at`.",
+	),
 	ToolLoadMode: "'essential' | 'discoverable'",
 	HostToolDefinition: {
 		name: "string",

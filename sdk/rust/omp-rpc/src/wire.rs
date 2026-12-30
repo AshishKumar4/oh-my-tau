@@ -5726,6 +5726,14 @@ pub struct RpcResponse {
 	pub code: Option<String>,
 }
 
+/// How a refused supervisor's message may go: once the session answered, or at `at`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayPasses {
+	/// Unix ms when time alone ends the refusal; absent: it passes with the session's next answer.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub at: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToolLoadMode {
 	#[serde(rename = "essential")]
@@ -6035,6 +6043,16 @@ pub struct SupervisorSayParams {
 	pub read: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayResult {
+	/// Why it was not let in; absent when it was.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refused: Option<String>,
+	/// Present when the refusal passes by itself.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub passes: Option<SupervisorSayPasses>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7293,7 +7311,7 @@ impl Command for SuperviseReleaseCommand {
 	}
 }
 
-/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A refusal is `refused`, why, and `passes` when it passes by itself: with the session's next answer, or at `passes.at` (Unix ms) when time alone ends it; the message is not kept, and goes only when sent again. A `submission` the session knows already is answered as taken, once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SupervisorSayCommand {
 	pub supervisor: String,
@@ -7310,11 +7328,10 @@ pub struct SupervisorSayCommand {
 impl Command for SupervisorSayCommand {
 	const NAME: &'static str = "supervisor_say";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = ();
+	type Output = SupervisorSayResult;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		let _ = data;
-		Ok(())
+		serde_json::from_value::<SupervisorSayResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

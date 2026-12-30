@@ -80,7 +80,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "supervisor_say",
-		doc: "A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.",
+		doc: "A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A refusal is `refused`, why, and `passes` when it passes by itself: with the session's next answer, or at `passes.at` (Unix ms) when time alone ends it; the message is not kept, and goes only when sent again. A `submission` the session knows already is answered as taken, once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.",
 		params: {
 			supervisor: "string",
 			token: "string",
@@ -89,6 +89,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"item?": "string",
 			message: "string",
 			submission: "string",
+		},
+		result: {
+			"refused?": doc("string", "Why it was not let in; absent when it was."),
+			"passes?": doc("SupervisorSayPasses", "Present when the refusal passes by itself."),
 		},
 	},
 	{
