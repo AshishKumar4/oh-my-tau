@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `spawnBreakaway` works on Unix too: a double fork starts the child outside this process's tree
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
