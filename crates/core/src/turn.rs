@@ -66,6 +66,45 @@ pub struct Prompt {
 	pub images: usize,
 }
 
+/// Where a turn stands among the entries: its own, one after another, and the results that end its calls and came
+/// in later turns. An app that builds a turn's work itself reads these, and builds again only the turns that changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnBounds {
+	/// The id of its first entry, as `Turn::id`.
+	pub id: String,
+	/// Its entries: `count` of them from `first`.
+	pub first: usize,
+	pub count: usize,
+	/// Entries of later turns that are the results of its calls.
+	pub results: Vec<usize>,
+}
+
+/// The turns of `entries` as `Turn::turns` makes them, without what is in them: a turn begins with each user message,
+/// or with the first entry; a result belongs to the last call of its number before it.
+pub fn bounds(entries: &[Entry]) -> Vec<TurnBounds> {
+	let mut calls: HashMap<&str, usize> = HashMap::new();
+	let mut turns: Vec<TurnBounds> = Vec::new();
+	for (at, entry) in entries.iter().enumerate() {
+		if entry.role() == Some("user") || turns.is_empty() {
+			turns.push(TurnBounds { id: entry.id.clone(), first: at, count: 0, results: Vec::new() });
+		}
+		let last = turns.len() - 1;
+		turns[last].count += 1;
+		if entry.role() == Some("assistant") {
+			for block in entry.blocks().iter().filter(|block| block.kind == "toolCall") {
+				calls.insert(block.id.as_deref().unwrap_or_default(), last);
+			}
+		}
+		let call = entry.message.as_ref().and_then(|message| message.tool_call_id.as_deref());
+		if let Some(&turn) = call.and_then(|call| calls.get(call))
+			&& turn != last
+		{
+			turns[turn].results.push(at);
+		}
+	}
+	turns
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
 	pub id: String,

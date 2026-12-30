@@ -516,6 +516,27 @@ impl From<conversation::State> for State {
 	}
 }
 
+/// Where a turn stands among the entries: its own, `count` of them from `first`, and later entries that are the
+/// results of its calls. The app builds a turn's work from these.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TurnBounds {
+	/// The id of its first entry.
+	pub id: String,
+	pub first: u64,
+	pub count: u64,
+	pub results: Vec<u64>,
+}
+
+fn index(at: usize) -> u64 {
+	u64::try_from(at).expect("an index fits 64 bits")
+}
+
+impl From<omoi_core::turn::TurnBounds> for TurnBounds {
+	fn from(bounds: omoi_core::turn::TurnBounds) -> Self {
+		Self { id: bounds.id, first: index(bounds.first), count: index(bounds.count), results: bounds.results.into_iter().map(index).collect() }
+	}
+}
+
 /// What changed for the views, by kind.
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 #[allow(clippy::large_enum_variant, reason = "UniFFI hands enums across by value; a status changes seldom")]
@@ -545,6 +566,8 @@ pub enum Change {
 	Notices { notices: Vec<Notice> },
 	State { state: State },
 	NotTaken { changes: Vec<NotTaken> },
+	/// The turns from `from` on, in place of those there were; only these are built again.
+	Turns { from: u64, turns: Vec<TurnBounds> },
 }
 
 impl From<conversation::Change> for Change {
@@ -566,6 +589,7 @@ impl From<conversation::Change> for Change {
 			Core::Notices(notices) => Self::Notices { notices },
 			Core::State(state) => Self::State { state: state.into() },
 			Core::NotTaken(changes) => Self::NotTaken { changes: changes.into_iter().map(NotTaken::from).collect() },
+			Core::Turns { from, turns } => Self::Turns { from: index(from), turns: turns.into_iter().map(TurnBounds::from).collect() },
 		}
 	}
 }
@@ -630,6 +654,7 @@ pub struct Update {
 pub struct View {
 	pub state: State,
 	pub entries: Vec<Entry>,
+	pub turns: Vec<TurnBounds>,
 	pub reply: Option<Reply>,
 	pub status: FollowStatus,
 	/// Ours that the computer's line does not show.
@@ -681,6 +706,7 @@ impl Core {
 		View {
 			state: core.state().into(),
 			entries: core.entries().to_vec(),
+			turns: core.turn_bounds().iter().cloned().map(TurnBounds::from).collect(),
 			reply: core.reply().cloned(),
 			status: core.status().clone(),
 			outbox: core.shown_outbox().into_iter().map(Waiting::from).collect(),
