@@ -1,0 +1,405 @@
+//! What a computer tells of itself: its sessions, its terminals, and the answers to what it is asked.
+
+use std::collections::HashMap;
+
+use omp_rpc::ExtensionUiRequest;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+	Asking,
+	Working,
+	Idle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Agent {
+	pub id: String,
+	pub name: String,
+}
+
+/// A session of the computer, as its list shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSession {
+	pub pid: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	/// What the owner calls it: the name of its tmux window.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub name: Option<String>,
+	/// The terminal it runs on; in tmux, the terminal of one of its window's panes.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tty: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub title: Option<String>,
+	pub project: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cwd: Option<String>,
+	pub status: Status,
+	/// The request the session waits on, as its own connection carries it. Kept as it came: a kind this app does
+	/// not know is still a question, answered in the session's terminal.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub dialog: Option<Value>,
+	/// What it does now, or the last thing it said.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub line: Option<String>,
+	/// The tool behind `line`, or `thinking` or `writing`; absent at rest.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub doing: Option<String>,
+	/// The end of what its command puts out.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub output: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub context_percent: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cost: Option<f64>,
+	/// Todos done, and all of them.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub todos: Option<Vec<i64>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub todo: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agents: Option<Vec<Agent>>,
+	/// Epoch milliseconds of the last change of `status`.
+	pub since: f64,
+	#[serde(default)]
+	pub running_agents: i64,
+	/// Why its last turn failed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub problem: Option<String>,
+	/// The question it asks in its terminal only.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub asks: Option<String>,
+	/// False for a session of an older omp, which can be read but not written to.
+	pub controllable: bool,
+}
+
+impl HubSession {
+	/// The folder it works in.
+	pub fn folder(&self) -> &str {
+		self.project.rsplit('/').find(|part| !part.is_empty()).unwrap_or(&self.project)
+	}
+
+	pub fn label(&self) -> Title {
+		Title::new(self.title.as_deref(), self.name.as_deref(), self.folder())
+	}
+
+	/// The question as this app can answer it; `None` also for a kind it does not know.
+	pub fn request(&self) -> Option<ExtensionUiRequest> {
+		self.dialog.as_ref().and_then(|dialog| ExtensionUiRequest::from_value(dialog.clone()).ok())
+	}
+}
+
+/// The title of a session in its parts: `🏎️ media: Speed up image pipeline`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Title {
+	/// An emoji or a sign of the terminal's font.
+	pub icon: Option<String>,
+	pub name: String,
+	/// What it is about.
+	pub topic: Option<String>,
+}
+
+impl Title {
+	pub fn new(title: Option<&str>, name: Option<&str>, folder: &str) -> Self {
+		let card = title.and_then(card);
+		// A window cannot draw the private signs of a terminal font.
+		let icon = card.and_then(|(icon, _, _)| (!icon.chars().any(is_private_use)).then(|| icon.to_owned()));
+		Title {
+			icon,
+			name: name.or(card.map(|(_, name, _)| name)).or(title).unwrap_or(folder).to_owned(),
+			topic: card.map(|(_, _, topic)| topic.to_owned()).or(if name.is_some() { title.map(str::to_owned) } else { None }),
+		}
+	}
+}
+
+/// `(\S{1,8}) ([^:]{1,40}): (\S.*)`, where only an icon without ASCII tells a name from a plain title with a colon.
+fn card(title: &str) -> Option<(&str, &str, &str)> {
+	let (icon, rest) = title.split_once(' ')?;
+	let icon_length = icon.chars().count();
+	if !(1..=8).contains(&icon_length) || icon.chars().any(|c| c.is_whitespace() || c.is_ascii()) {
+		return None;
+	}
+	let (name, topic) = rest.split_once(": ")?;
+	if !(1..=40).contains(&name.chars().count()) || name.contains('\n') {
+		return None;
+	}
+	if topic.starts_with(char::is_whitespace) || topic.is_empty() || topic.contains('\n') {
+		return None;
+	}
+	Some((icon, name, topic))
+}
+
+fn is_private_use(c: char) -> bool {
+	matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+/// Names of the themes omp uses on the computer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThemeNames {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub dark: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub light: Option<String>,
+}
+
+/// The whole list of sessions, or what differs from the last one.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionsChange {
+	pub theme: Option<ThemeNames>,
+	pub sessions: Option<Vec<HubSession>>,
+	pub changed: Option<Vec<HubSession>>,
+	pub gone: Option<Vec<i64>>,
+}
+
+impl SessionsChange {
+	/// Whether it tells of sessions at all, rather than of the theme only.
+	pub fn has_sessions(&self) -> bool {
+		self.sessions.is_some() || self.changed.is_some() || self.gone.is_some()
+	}
+
+	pub fn apply(self, list: &mut HashMap<i64, HubSession>) {
+		if let Some(sessions) = self.sessions {
+			*list = sessions.into_iter().map(|session| (session.pid, session)).collect();
+		}
+		for pid in self.gone.unwrap_or_default() {
+			list.remove(&pid);
+		}
+		for session in self.changed.unwrap_or_default() {
+			list.insert(session.pid, session);
+		}
+	}
+}
+
+/// One pane of a terminal window.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Pane {
+	pub id: String,
+	pub pid: i64,
+	pub tty: String,
+	pub active: bool,
+}
+
+/// A pane and the process it runs: tmux keeps the id when another program takes the pane over.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PaneRef {
+	pub id: String,
+	pub pid: i64,
+}
+
+impl Pane {
+	pub fn named(&self) -> PaneRef {
+		PaneRef { id: self.id.clone(), pid: self.pid }
+	}
+}
+
+impl Terminal {
+	/// Windows of the same tmux session, on the same server.
+	pub fn is_beside(&self, other: &Terminal) -> bool {
+		self.server == other.server && self.group == other.group
+	}
+}
+
+/// A tmux window of the computer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Terminal {
+	pub id: String,
+	/// The tmux server it is on: a word without meaning here, new when that server starts again.
+	pub server: String,
+	/// The tmux session it belongs to, on its server.
+	pub group: String,
+	pub index: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub name: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub command: Option<String>,
+	pub cwd: String,
+	pub active_at: f64,
+	/// tmux's `#{window_layout}`.
+	pub layout: String,
+	pub panes: Vec<Pane>,
+}
+
+/// All terminals, or what differs from the last list.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TerminalsChange {
+	pub terminals: Option<Vec<Terminal>>,
+	pub changed: Option<Vec<Terminal>>,
+	pub gone: Option<Vec<String>>,
+}
+
+impl TerminalsChange {
+	pub fn apply(self, list: &mut HashMap<String, Terminal>) {
+		if let Some(terminals) = self.terminals {
+			*list = terminals.into_iter().map(|terminal| (terminal.id.clone(), terminal)).collect();
+		}
+		for id in self.gone.unwrap_or_default() {
+			list.remove(&id);
+		}
+		for terminal in self.changed.unwrap_or_default() {
+			list.insert(terminal.id.clone(), terminal);
+		}
+	}
+}
+
+/// What the computer does on a terminal: `{op:"terminal", do, ...}`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "do", rename_all = "lowercase")]
+pub enum TerminalAct {
+	Start { cwd: String },
+	Rename { terminal: String, name: String },
+	/// Only while it has exactly these panes, each still with its process.
+	Close { terminal: String, panes: Vec<PaneRef> },
+	/// One tmux command on that pane, through the view open on it; the computer puts in the target.
+	Command { pane: PaneRef, command: String },
+	/// The prefix and key table of the tmux server of `terminal`.
+	Bindings { terminal: String },
+}
+
+/// A request to the computer itself rather than to one session. The connection adds its `id`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum Request {
+	/// Answered at once, in order with what came before it: proof that the computer read everything sent until then.
+	Ping,
+	Recent,
+	Usage,
+	Answer {
+		pid: i64,
+		response: Value,
+	},
+	Start {
+		cwd: String,
+		#[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+		session_id: Option<String>,
+	},
+	/// Ends it only while it still shows that conversation.
+	End {
+		pid: i64,
+		#[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+		session_id: Option<String>,
+	},
+	Terminals,
+	Terminal(TerminalAct),
+	/// History lines of a view, at most 500.
+	Lines {
+		v: String,
+		from: i64,
+		to: i64,
+	},
+}
+
+/// Recent folders and saved sessions, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecentWork {
+	pub projects: Vec<RecentProject>,
+	pub sessions: Vec<SavedSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentProject {
+	pub cwd: String,
+	pub at: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSession {
+	pub session_id: String,
+	pub title: String,
+	pub cwd: String,
+	pub at: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Started {
+	pub pid: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartedTerminal {
+	pub terminal: Terminal,
+}
+
+/// What is left of each account.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Usage {
+	pub at: f64,
+	pub accounts: Vec<Account>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+	pub provider: String,
+	pub label: String,
+	#[serde(default)]
+	pub limits: Vec<Limit>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limit {
+	pub label: String,
+	/// Percent left, 0 to 100.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub left: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub resets_at: Option<f64>,
+	/// The models it is for, when it is not for all of them.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub family: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_title_names_its_parts_only_with_an_icon() {
+		let card = Title::new(Some("🏎️ media: Speed up image pipeline"), None, "x");
+		assert_eq!((card.icon.as_deref(), card.name.as_str(), card.topic.as_deref()), (Some("🏎️"), "media", Some("Speed up image pipeline")));
+		let plain = Title::new(Some("Note: this is plain"), None, "x");
+		assert_eq!((plain.icon, plain.name.as_str(), plain.topic), (None, "Note: this is plain", None));
+		let named = Title::new(Some("🏎️ media: Speed"), Some("window"), "x");
+		assert_eq!((named.name.as_str(), named.topic.as_deref()), ("window", Some("Speed")));
+		let private = Title::new(Some("\u{e0a0} git: Branches"), None, "x");
+		assert_eq!((private.icon, private.name.as_str()), (None, "git"));
+		assert_eq!(Title::new(None, None, "shop").name, "shop");
+	}
+
+	#[test]
+	fn requests_carry_their_op_beside_their_fields() {
+		let start = serde_json::to_value(Request::Terminal(TerminalAct::Start { cwd: "/a".into() })).unwrap();
+		assert_eq!(start, serde_json::json!({"op": "terminal", "do": "start", "cwd": "/a"}));
+		let end = serde_json::to_value(Request::End { pid: 3, session_id: Some("s".into()) }).unwrap();
+		assert_eq!(end, serde_json::json!({"op": "end", "pid": 3, "sessionId": "s"}));
+		assert_eq!(serde_json::to_value(Request::Recent).unwrap(), serde_json::json!({"op": "recent"}));
+		// What is closed or run is named with its process, as it was shown.
+		let pane = PaneRef { id: "d.1@0%1".into(), pid: 42 };
+		let close = serde_json::to_value(Request::Terminal(TerminalAct::Close { terminal: "d.1@0".into(), panes: vec![pane.clone()] })).unwrap();
+		assert_eq!(close, serde_json::json!({"op": "terminal", "do": "close", "terminal": "d.1@0", "panes": [{"id": "d.1@0%1", "pid": 42}]}));
+		let command = serde_json::to_value(Request::Terminal(TerminalAct::Command { pane, command: "kill-pane".into() })).unwrap();
+		assert_eq!(command, serde_json::json!({"op": "terminal", "do": "command", "pane": {"id": "d.1@0%1", "pid": 42}, "command": "kill-pane"}));
+		let bindings = serde_json::to_value(Request::Terminal(TerminalAct::Bindings { terminal: "d.1@0".into() })).unwrap();
+		assert_eq!(bindings, serde_json::json!({"op": "terminal", "do": "bindings", "terminal": "d.1@0"}));
+	}
+
+	/// Two tmux servers can both have a session `0`: windows beside each other are on the same server.
+	#[test]
+	fn windows_beside_each_other_share_server_and_session() {
+		let window = |id: &str, server: &str| -> Terminal {
+			serde_json::from_value(serde_json::json!({"id": id, "server": server, "group": "0", "index": 0, "cwd": "/", "activeAt": 0, "layout": "", "panes": []})).expect("a terminal")
+		};
+		assert!(window("a.1@0", "a.1").is_beside(&window("a.1@1", "a.1")));
+		assert!(!window("a.1@0", "a.1").is_beside(&window("b.2@0", "b.2")));
+	}
+}

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#232838"/>
+      <stop offset="1" stop-color="#151925"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0" stop-color="#ffc06a"/>
+      <stop offset="0.35" stop-color="#ff9564"/>
+      <stop offset="0.6" stop-color="#ff6a5e"/>
+      <stop offset="0.8" stop-color="#c763ab"/>
+      <stop offset="1" stop-color="#8f5cf7"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ff9564" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#ff9564" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="12" width="112" height="108" rx="24" fill="#0e1119" opacity="0.35"/>
+  <rect x="8" y="8" width="112" height="108" rx="24" fill="url(#ground)"/>
+  <rect x="8.5" y="8.5" width="111" height="107" rx="23.5" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
+  <circle cx="64" cy="62" r="40" fill="url(#glow)"/>
+  <circle cx="64" cy="62" r="27" fill="none" stroke="url(#ring)" stroke-width="10"/>
+  <circle cx="64" cy="62" r="10" fill="url(#ring)"/>
+</svg>
