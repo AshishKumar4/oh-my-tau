@@ -1,0 +1,30 @@
+[package]
+name = "omoi-core-ffi"
+description = "The core of the omoi apps as Swift sees it, made by UniFFI: a static library for the iPhone and the Mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "omoi_core_ffi"
+# The static library goes into the XCFramework; the Rust library is what the bindings are read from and tests link.
+crate-type = ["staticlib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# The generator of the Swift bindings, for the machine that builds them only.
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+omoi-core = { path = "../core" }
+omp-rpc = { path = "../../sdk/rust/omp-rpc" }
+serde_json.workspace = true
+uniffi = "0.33"
+
+[lints]
+workspace = true

@@ -238,11 +238,11 @@ pub struct Facts {
 	pub changes: Option<Vec<Change>>,
 	/// The one change of a call, as sessions started on an older omp send it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) diff: Option<String>,
+	pub diff: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) added: Option<i64>,
+	pub added: Option<i64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) removed: Option<i64>,
+	pub removed: Option<i64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub todos: Option<Vec<Phase>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

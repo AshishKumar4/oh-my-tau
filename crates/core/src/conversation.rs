@@ -41,7 +41,8 @@ pub enum BlockKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplyBlock {
-	pub id: usize,
+	/// Its place in the reply, which it keeps.
+	pub id: u32,
 	pub kind: BlockKind,
 	/// What it thinks or says, or the end of the code it writes.
 	pub text: String,
@@ -59,7 +60,8 @@ pub struct Reply {
 
 impl Reply {
 	fn begin(&mut self, kind: BlockKind) {
-		self.blocks.push(ReplyBlock { id: self.blocks.len(), kind, text: String::new(), tool: None, intent: None, lines: 0 });
+		let id = self.blocks.last().map_or(0, |block| block.id + 1);
+		self.blocks.push(ReplyBlock { id, kind, text: String::new(), tool: None, intent: None, lines: 0 });
 	}
 
 	fn current(&mut self, kind: BlockKind) -> &mut ReplyBlock {
@@ -69,7 +71,12 @@ impl Reply {
 		self.blocks.last_mut().expect("a block was begun")
 	}
 
-	fn add(&mut self, frame: &LiveFrame) {
+	/// Takes a frame, and tells what it changed: text added to the block written now, the code of a call anew, blocks
+	/// begun.
+	fn add(&mut self, frame: &LiveFrame) -> Vec<Change> {
+		let known = self.blocks.len();
+		let written = self.blocks.last().map_or(0, |block| block.text.len());
+		let call = self.blocks.last().filter(|block| block.kind == BlockKind::Call).cloned();
 		match frame.phase {
 			Some(ReplyPhase::Thinking) => {
 				self.current(BlockKind::Thinking);
@@ -98,8 +105,59 @@ impl Reply {
 				block.tool = frame.tool.clone();
 			}
 		}
+		let mut changes = Vec::new();
+		if let Some(block) = known.checked_sub(1).map(|last| &self.blocks[last]) {
+			match &call {
+				Some(before) if before != block => changes.push(Change::Code(block.clone())),
+				Some(_) => {}
+				None if block.text.len() > written => changes.push(Change::Appended { block: block.id, text: block.text[written..].to_owned() }),
+				None => {}
+			}
+		}
+		changes.extend(self.blocks[known..].iter().cloned().map(Change::Begun));
+		changes
 	}
 }
+
+/// What changed for the views, by kind: only this crosses to an app that keeps its own copy, never the whole
+/// conversation for a word.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+	/// The entries anew: another conversation, or the computer's newest page in place of what was known.
+	Entries(Vec<Entry>),
+	/// Entries at the end, each in place of the one with its id where there is one.
+	Put(Vec<Entry>),
+	/// Entries above the first one.
+	Older(Vec<Entry>),
+	/// The reply anew, or none.
+	Reply(Option<Reply>),
+	/// A block of the reply was begun.
+	Begun(ReplyBlock),
+	/// Text added at the end of a block of the reply, named by its id.
+	Appended { block: u32, text: String },
+	/// The code a call writes, so far, in place of what it was: the computer sends the end of it.
+	Code(ReplyBlock),
+}
+
+/// Why the bytes of a frame were not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameError {
+	/// They are no JSON.
+	NotJson(String),
+	/// JSON, not of the shape its `type` names.
+	Malformed(String),
+}
+
+impl std::fmt::Display for FrameError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			FrameError::NotJson(why) => write!(formatter, "A frame that is no JSON: {why}"),
+			FrameError::Malformed(why) => write!(formatter, "A frame not of its kind's shape: {why}"),
+		}
+	}
+}
+
+impl std::error::Error for FrameError {}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunningTool {
@@ -165,7 +223,7 @@ pub struct Conversation {
 	pub has_more: bool,
 	pub status: FollowStatus,
 	/// The reply being written; its saved entry takes its place.
-	pub reply: Option<Reply>,
+	reply: Option<Reply>,
 	pub tools: HashMap<String, RunningTool>,
 	/// Newest last.
 	pub notices: Vec<Notice>,
@@ -200,6 +258,8 @@ pub struct Conversation {
 	opening: Option<(String, Option<Found>)>,
 	/// Frames and answers that came while a copy was opened, in the order they came.
 	held: VecDeque<Wired>,
+	/// What changed since it was last asked, oldest first.
+	changes: Vec<Change>,
 }
 
 fn empty_status() -> FollowStatus {
@@ -250,12 +310,30 @@ impl Conversation {
 			calls: 0,
 			opening: None,
 			held: VecDeque::new(),
+			changes: Vec::new(),
 		}
 	}
 
 	/// What the app is asked to do now, in this order; each is asked once.
 	pub fn effects(&mut self) -> Vec<Effect> {
 		std::mem::take(&mut self.effects)
+	}
+
+	/// What changed since this was asked last, in order; each is told once.
+	pub fn changes(&mut self) -> Vec<Change> {
+		std::mem::take(&mut self.changes)
+	}
+
+	pub fn reply(&self) -> Option<&Reply> {
+		self.reply.as_ref()
+	}
+
+	fn set_reply(&mut self, reply: Option<Reply>) {
+		if self.reply.is_none() && reply.is_none() {
+			return;
+		}
+		self.changes.push(Change::Reply(reply.clone()));
+		self.reply = reply;
 	}
 
 	pub fn entries(&self) -> &[Entry] {
@@ -419,6 +497,14 @@ impl Conversation {
 		self.wired(Wired::Frame(Box::new(frame)));
 	}
 
+	/// A frame as the connection read it: its bytes, which the core reads itself.
+	pub fn read(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
+		let value: Value = serde_json::from_slice(bytes).map_err(|error| FrameError::NotJson(error.to_string()))?;
+		let frame = RpcNotification::from_value(value).map_err(|error| FrameError::Malformed(error.to_string()))?;
+		self.receive(frame);
+		Ok(())
+	}
+
 	/// Where the session stands, as `follow` or a `snapshot` frame tells it.
 	pub fn apply(&mut self, snapshot: FollowSnapshot) {
 		self.wired(Wired::Snapshot(Box::new(snapshot)));
@@ -444,7 +530,7 @@ impl Conversation {
 			}
 			Wired::Interrupted => {
 				self.is_current = false;
-				self.reply = None;
+				self.set_reply(None);
 				self.save();
 			}
 		}
@@ -526,17 +612,18 @@ impl Conversation {
 		if snapshot.reset {
 			self.has_more = snapshot.has_more;
 			self.tools.clear();
+			self.changes.push(Change::Entries(received.clone()));
 			self.set_entries(received);
 		} else {
 			self.append(received);
 		}
-		self.reply = snapshot.reply.map(|frames| {
+		self.set_reply(snapshot.reply.map(|frames| {
 			let mut reply = Reply::default();
 			for frame in &frames {
 				reply.add(frame);
 			}
 			reply
-		});
+		}));
 		self.leaf = snapshot.leaf.or(last).or(self.leaf.take());
 		let queued = self.queued();
 		self.arrived(&new, &queued);
@@ -593,10 +680,14 @@ impl Conversation {
 	}
 
 	fn append(&mut self, received: Vec<Entry>) {
+		if received.is_empty() {
+			return;
+		}
+		self.changes.push(Change::Put(received.clone()));
 		let mut next = std::mem::take(&mut self.entries);
 		for entry in received {
 			if entry.role() == Some("assistant") {
-				self.reply = None;
+				self.set_reply(None);
 			}
 			if let Some(call) = entry.message.as_ref().and_then(|message| message.tool_call_id.as_ref()) {
 				self.tools.remove(call);
@@ -625,12 +716,13 @@ impl Conversation {
 
 	fn live(&mut self, frame: &LiveFrame) {
 		if frame.phase == Some(ReplyPhase::End) {
-			self.reply = None;
-			return;
+			return self.set_reply(None);
 		}
-		let mut next = if frame.phase == Some(ReplyPhase::Start) { Reply::default() } else { self.reply.take().unwrap_or_default() };
-		next.add(frame);
-		self.reply = Some(next);
+		if frame.phase == Some(ReplyPhase::Start) || self.reply.is_none() {
+			self.set_reply(Some(Reply::default()));
+		}
+		let changes = self.reply.as_mut().map(|reply| reply.add(frame)).unwrap_or_default();
+		self.changes.extend(changes);
 	}
 
 	/// The page above the first entry, when there is one to load.
@@ -659,6 +751,7 @@ impl Conversation {
 				self.save();
 			}
 		}
+		self.changes.push(Change::Older(entries.clone()));
 		entries.append(&mut self.entries);
 		self.has_more = page.has_more;
 		self.set_entries(entries);
@@ -1611,5 +1704,109 @@ mod tests {
 		assert!(conversation.outbox().is_empty());
 		assert!(conversation.send_for("b", id(), "for b".into(), vec![]).is_ok());
 		assert_eq!(texts(&conversation), ["for b"]);
+	}
+
+	/// An app that keeps its own copy of the conversation from what changed, and nothing else.
+	#[derive(Default)]
+	struct Mirror {
+		entries: Vec<Entry>,
+		reply: Option<Reply>,
+	}
+
+	impl Mirror {
+		fn block(&mut self, id: u32) -> &mut ReplyBlock {
+			let reply = self.reply.as_mut().expect("a reply to write in");
+			reply.blocks.iter_mut().find(|block| block.id == id).expect("the block written in")
+		}
+
+		fn take(&mut self, conversation: &mut Conversation) {
+			for change in conversation.changes() {
+				match change {
+					Change::Entries(entries) => self.entries = entries,
+					Change::Put(entries) => {
+						for entry in entries {
+							match self.entries.iter().rposition(|known| known.id == entry.id) {
+								Some(at) => self.entries[at] = entry,
+								None => self.entries.push(entry),
+							}
+						}
+					}
+					Change::Older(mut entries) => {
+						entries.append(&mut self.entries);
+						self.entries = entries;
+					}
+					Change::Reply(reply) => self.reply = reply,
+					Change::Begun(block) => self.reply.as_mut().expect("a reply to begin a block in").blocks.push(block),
+					Change::Appended { block, text } => self.block(block).text.push_str(&text),
+					Change::Code(block) => {
+						let id = block.id;
+						*self.block(id) = block;
+					}
+				}
+			}
+		}
+	}
+
+	/// What changed, taken in order, keeps a copy that is the conversation, step by step: a reply that thinks, speaks,
+	/// writes code and speaks again, its entry, entries told again, older ones above, an interrupt, and another page.
+	#[test]
+	fn what_changed_keeps_a_copy_that_is_the_conversation() {
+		let mut app = App::default();
+		let mut conversation = app.open(1, Some("a"));
+		let mut kept = Mirror::default();
+		let message = |id: &str, role: &str, text: &str| serde_json::json!({"type": "message", "id": id, "message": {"role": role, "content": [{"type": "text", "text": text}]}});
+		let live = |fields: Value| {
+			let mut frame = serde_json::json!({"type": "live"});
+			frame.as_object_mut().expect("an object").extend(fields.as_object().expect("an object").clone());
+			frame
+		};
+		let frames = [
+			serde_json::json!({"type": "snapshot", "snapshot": {"entries": [message("e1", "user", "hi"), message("e2", "assistant", "hello")], "reset": true, "hasMore": true, "status": {"sessionId": "a"}, "reply": [{"type": "live", "phase": "start"}, {"type": "live", "thinking": "Hm"}]}}),
+			live(serde_json::json!({"thinking": ", let me"})),
+			live(serde_json::json!({"phase": "text", "text": "Hel"})),
+			live(serde_json::json!({"text": "lo"})),
+			live(serde_json::json!({"phase": "tool", "tool": "bash"})),
+			live(serde_json::json!({"code": "ls -", "intent": "List", "lines": 1})),
+			live(serde_json::json!({"code": "ls -la", "intent": "List", "lines": 1})),
+			live(serde_json::json!({"text": "Done", "thinking": "and now"})),
+			serde_json::json!({"type": "entry", "entry": message("e3", "assistant", "Hello, done")}),
+			serde_json::json!({"type": "entry", "entry": message("e3", "assistant", "Hello, done.")}),
+			live(serde_json::json!({"phase": "start"})),
+			live(serde_json::json!({"text": "again"})),
+			live(serde_json::json!({"phase": "end"})),
+			live(serde_json::json!({"text": "once more"})),
+			serde_json::json!({"type": "snapshot", "snapshot": {"entries": [message("e3", "assistant", "Hello, done!"), message("e4", "user", "next")], "reset": false, "hasMore": false, "status": {"sessionId": "a"}}}),
+		];
+		for frame in frames {
+			app.receive(&mut conversation, frame);
+			kept.take(&mut conversation);
+			assert_eq!((kept.entries.as_slice(), kept.reply.as_ref()), (conversation.entries(), conversation.reply()));
+		}
+		let (_, first) = conversation.older_command().expect("older entries to load");
+		let page: HistoryPage = serde_json::from_value(serde_json::json!({"entries": [message("e0", "user", "before")], "leafId": null, "hasMore": false})).expect("a page");
+		conversation.older(&first, Some(page));
+		app.receive(&mut conversation, live(serde_json::json!({"phase": "start", "text": "late"})));
+		conversation.interrupted();
+		app.run(&mut conversation);
+		kept.take(&mut conversation);
+		assert_eq!((kept.entries.as_slice(), kept.reply.as_ref()), (conversation.entries(), conversation.reply()));
+		assert_eq!(kept.entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e0", "e1", "e2", "e3", "e4"]);
+		// Each word of a reply is only that word.
+		app.receive(&mut conversation, serde_json::json!({"type": "snapshot", "snapshot": {"entries": [], "reset": true, "hasMore": false, "status": {"sessionId": "a"}}}));
+		app.receive(&mut conversation, live(serde_json::json!({"phase": "start", "text": "a"})));
+		conversation.changes();
+		app.receive(&mut conversation, live(serde_json::json!({"text": " word"})));
+		assert_eq!(conversation.changes(), [Change::Appended { block: 0, text: " word".into() }]);
+	}
+
+	/// The bytes of a frame are read by the core: what is no frame says why, and changes nothing.
+	#[test]
+	fn a_frame_is_read_from_its_bytes() {
+		let mut conversation = App::default().open(1, Some("a"));
+		assert!(matches!(conversation.read(b"{\"type\": \"entry\""), Err(FrameError::NotJson(_))));
+		assert!(matches!(conversation.read(br#"{"type": "entry", "entry": 7}"#), Err(FrameError::Malformed(_))));
+		assert!(conversation.changes().is_empty());
+		conversation.read(br#"{"type": "entry", "entry": {"type": "message", "id": "e1", "message": {"role": "user", "content": []}}}"#).expect("a frame");
+		assert_eq!(conversation.entries().len(), 1);
 	}
 }

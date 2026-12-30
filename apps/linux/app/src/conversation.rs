@@ -443,7 +443,7 @@ impl ConversationView {
 			self.fresh.remove(&child);
 		}
 		let conversation = self.chat.conversation.borrow();
-		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply.is_none();
+		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply().is_none();
 		self.fresh.set_visible(is_empty);
 		if !is_empty {
 			return;
@@ -470,7 +470,7 @@ impl ConversationView {
 		let context = self.context.borrow().clone().expect("the rows' context");
 		type Build<'a> = Box<dyn FnOnce() -> gtk::Widget + 'a>;
 		let mut pieces: Vec<(String, Build)> = Vec::new();
-		if let Some(reply) = &conversation.reply {
+		if let Some(reply) = conversation.reply() {
 			let last = reply.blocks.last().map(|block| block.id);
 			let mut calls: Vec<&omoi_core::conversation::ReplyBlock> = Vec::new();
 			let calls_piece = |calls: &[&omoi_core::conversation::ReplyBlock], is_last: bool| -> Option<(String, Build)> {
@@ -530,7 +530,7 @@ impl ConversationView {
 			pieces.extend(calls_piece(&calls, is_last));
 		}
 		let waiting = conversation.is_working()
-			&& conversation.reply.as_ref().is_none_or(|reply| reply.blocks.is_empty())
+			&& conversation.reply().is_none_or(|reply| reply.blocks.is_empty())
 			&& conversation.turns().last().and_then(|turn| turn.steps().last().map(|step| step.result.is_some())).unwrap_or(true);
 		if conversation.status.compacting == Some(true) {
 			pieces.push(("live Compacting".into(), Box::new(|| live_label("Compacting the context"))));

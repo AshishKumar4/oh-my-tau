@@ -239,6 +239,8 @@ impl Chat {
 	/// the order it is read among the frames. A chat that has sent all it had is let go, unless a view shows it.
 	fn pump(self: &Rc<Self>) {
 		let was_settled = self.conversation.borrow().is_settled();
+		// The views here read the conversation whole; what changed is for apps that keep a copy of their own.
+		self.conversation.borrow_mut().changes();
 		loop {
 			let effects = self.conversation.borrow_mut().effects();
 			if effects.is_empty() {
