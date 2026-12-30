@@ -16,7 +16,7 @@ import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { bufferOwner, inputFolder } from "./tmux-input";
 import { TmuxPane } from "./tmux-pane";
 import { SIZED_BY, SIZED_LAYOUT, SIZER, unlayout, unsizing } from "./tmux-size";
-import { TmuxWindows } from "./tmux-window";
+import { type TmuxWindow, TmuxWindows, type WindowView } from "./tmux-window";
 import {
 	ChangedError,
 	commandLine,
@@ -320,14 +320,23 @@ export class TmuxWorkspace implements Workspace {
 		return this.#windows.of(this.target(window.id), window.session).view(undefined, room, copy);
 	}
 
-	/** Opens `pane` alone, as a view of the phone shows it. */
+	/** Opens `pane` alone, as a view of the phone shows it; it ends with its pane. */
 	open(pane: Pick<TerminalPane, "id" | "pid">, room: { columns: number; rows: number }, copy: PassCopy): TmuxPane {
+		return new TmuxPane(this.#windowOf(pane), pane, room, copy);
+	}
+
+	/** A view of `pane` alone, which goes on in its window: {@link WindowView.show} moves it to another pane of it. */
+	view(pane: PaneRef, room: { columns: number; rows: number }, copy: PassCopy): WindowView {
+		return this.#windowOf(pane).view(pane, room, copy);
+	}
+
+	/** The window of `pane`, in the session Home listed it in; one not listed is in the one tmux finds for it. */
+	#windowOf(pane: Pick<PaneRef, "id">): TmuxWindow {
 		const target = this.target(pane.id);
-		// The session Home listed its window in; one not listed is in the one tmux finds for it.
 		const window = this.#listed
 			.get(target.server.socket)
 			?.windows.find(each => each.id === idOf({ ...target, pane: undefined }));
-		return new TmuxPane(this.#windows.of(target, window?.session), pane, room, copy);
+		return this.#windows.of(target, window?.session);
 	}
 
 	port(pane: PaneRef): WindowPort {

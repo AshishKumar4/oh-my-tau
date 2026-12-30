@@ -143,14 +143,15 @@ export class InputStream<Origin> {
 					count++;
 				}
 				const batch = this.#take(count) as Extract<Entry<Origin>, { kind: "typed" }>[];
+				// A pane no port reaches, as no window of its server is open, takes nothing, as one that ended.
 				const delivered =
 					pane !== undefined &&
-					(await this.#port(pane)
-						.deliver(
+					(await Promise.try(() =>
+						this.#port(pane).deliver(
 							pane,
 							batch.map(entry => entry.typed),
-						)
-						.catch(() => false));
+						),
+					).catch(() => false));
 				this.#went(batch);
 				if (delivered) continue;
 				for (const entry of batch) this.#dropped(entry.origin);
@@ -209,6 +210,6 @@ export class InputStream<Origin> {
 			this.#dropped(entry.origin);
 			return;
 		}
-		await entry.run(pane).then(entry.done.resolve, entry.done.reject);
+		await Promise.try(() => entry.run(pane)).then(entry.done.resolve, entry.done.reject);
 	}
 }
