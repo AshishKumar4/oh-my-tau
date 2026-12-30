@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TerminalWindow } from "../../src/home/workspace";
-import { type Called, FIXTURE, Lab, tmuxId, until } from "./lab";
+import { type Called, FIXTURE, Lab, tmuxId, until, windowState } from "./lab";
 
 const TEST_MS = 40_000;
 
@@ -210,6 +210,8 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			// The login shell gave its process to the command.
 			expect(fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0]).toBe("sleep");
 			expect((await lab.windows()).map(window => window.id)).toEqual([id]);
+			// The size of a screen, as its own, though no client shows it yet.
+			expect(await windowState(lab, `=${(await lab.sessions())[0]}:`)).toBe("140x45 unmarked own");
 
 			const shell = await lab.call("start", [cwd]);
 			expect(shell.error).toBeUndefined();

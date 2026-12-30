@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
 import type { TerminalPane, TerminalWindow } from "../../src/home/workspace";
+import { sizedSession } from "./sized-session";
 
 export const FIXTURE = path.join(import.meta.dir, "fixtures", "workspace.ts");
 const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
@@ -55,7 +56,7 @@ export class Lab implements AsyncDisposable {
 	/** tmux on the server `label` of this test, which starts with only the configuration of the test. */
 	async tmux(args: string[], label = "default"): Promise<string> {
 		this.#labels.add(label);
-		const child = Bun.spawn(["tmux", "-f", this.path("tmux.conf"), "-L", label, ...args], {
+		const child = Bun.spawn(["tmux", "-f", this.path("tmux.conf"), "-L", label, ...sizedSession(args)], {
 			env: this.env,
 			stdout: "pipe",
 			stderr: "pipe",
