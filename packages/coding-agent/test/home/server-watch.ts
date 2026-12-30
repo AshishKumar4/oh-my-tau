@@ -21,6 +21,8 @@ export class ServerWatch {
 
 	/** Watches the server `label` from now on, if one runs: settles once its waiting client is there. */
 	watch(label: string): Promise<void> {
+		// Where there is no tmux there is no server to watch.
+		if (!Bun.which(this.#tmux(label)[0]!, { PATH: this.#env.PATH })) return Promise.resolve();
 		const watched = this.#watched.get(label) ?? this.#start(label);
 		this.#watched.set(label, watched);
 		return watched;
