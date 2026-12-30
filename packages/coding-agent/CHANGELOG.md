@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A terminal session's start loads the SDK, the TUI host, the Python kernel and the archive reader again only when it needs them: its socket's subagent registry took three channel names from the task tool's index, which pulled the whole SDK into the graph every start evaluates (launch and main: 555 ms to 329 ms)
 - A Mnemopi retain reads only the messages after what it retained before, not the whole transcript: a fork of a long session no longer stands still for seconds to store its last turns
 - A forked or moved session no longer retains to Mnemopi the whole history it carried over as one memory of tens of megabytes: with no memory of its own yet, it starts 64 turns back from its end, so what its first conversation left unretained is kept and at most those turns are stored again. A failed store keeps the cursor for the next retain
 - An instance tells the agent mesh only of its live subagents and the last ten that ended, not of every one its session ever ended: a session with thousands of them sent each peer megabytes at every status change, which the shared daemon queued for slow peers (11 GB once) and every other session parsed
