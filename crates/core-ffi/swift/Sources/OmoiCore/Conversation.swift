@@ -26,6 +26,10 @@ public final class Conversation {
 	public private(set) var entries: [Entry]
 	/// Grows with each change of `entries`, and with nothing else: what is drawn from the entries is drawn again then.
 	public private(set) var entriesRevision = 0
+	/// Where each turn stands among the entries; the app builds a turn's work from these (until slice 3 moves that).
+	public private(set) var turnBounds: [TurnBounds]
+	/// The first turn that changed with the last change of `turnBounds`: those from here on are built again, no others.
+	public private(set) var turnsChangedFrom = 0
 	public private(set) var reply: Reply?
 	public private(set) var status: FollowStatus
 	/// Ours that the computer's line does not show, oldest first.
@@ -57,7 +61,7 @@ public final class Conversation {
 		core = Core(pid: pid, sessionId: sessionId, found: found)
 		queue = DispatchQueue(label: "omoi.conversation.\(pid)")
 		let view = core.view()
-		(entries, reply, status, outbox, line) = (view.entries, view.reply, view.status, view.outbox, view.line)
+		(entries, turnBounds, reply, status, outbox, line) = (view.entries, view.turns, view.reply, view.status, view.outbox, view.line)
 		(tools, notices, editsNotTaken, state) = (view.tools, view.notices, view.editsNotTaken, view.state)
 	}
 
@@ -211,6 +215,10 @@ public final class Conversation {
 		case .notices(let notices): self.notices = notices
 		case .state(let state): self.state = state
 		case .notTaken(let changes): editsNotTaken = changes
+		case .turns(let from, let turns):
+			let from = Int(from)
+			turnBounds.replaceSubrange(from..., with: turns)
+			turnsChangedFrom = from
 		}
 	}
 

@@ -285,6 +285,7 @@ fn ack() -> Result<Value, Failure> {
 struct Mirror {
 	entries: Vec<Entry>,
 	reply: Option<Reply>,
+	turns: Vec<crate::turn::TurnBounds>,
 }
 
 impl Mirror {
@@ -316,9 +317,20 @@ impl Mirror {
 					let id = block.id;
 					*self.block(id) = block;
 				}
+				Change::Turns { from, turns } => {
+					self.turns.truncate(from);
+					self.turns.extend(turns);
+				}
 				_ => {}
 			}
 		}
+	}
+
+	/// It is the conversation: its entries, its reply, and its turns, which are those the core builds.
+	fn is(&self, conversation: &Conversation) {
+		assert_eq!((self.entries.as_slice(), self.reply.as_ref(), self.turns.as_slice()), (conversation.entries(), conversation.reply(), conversation.turn_bounds()));
+		let ids = |turns: &[Turn]| turns.iter().map(|turn| turn.id.clone()).collect::<Vec<_>>();
+		assert_eq!(self.turns.iter().map(|turn| turn.id.clone()).collect::<Vec<_>>(), ids(conversation.turns()));
 	}
 }
 
@@ -355,7 +367,7 @@ fn what_changed_keeps_a_copy_that_is_the_conversation() {
 	for frame in frames {
 		app.receive(&mut conversation, frame);
 		kept.take(&mut conversation);
-		assert_eq!((kept.entries.as_slice(), kept.reply.as_ref()), (conversation.entries(), conversation.reply()));
+		kept.is(&conversation);
 	}
 	conversation.load_older();
 	app.run(&mut conversation);
@@ -364,7 +376,7 @@ fn what_changed_keeps_a_copy_that_is_the_conversation() {
 	conversation.interrupted();
 	app.run(&mut conversation);
 	kept.take(&mut conversation);
-	assert_eq!((kept.entries.as_slice(), kept.reply.as_ref()), (conversation.entries(), conversation.reply()));
+	kept.is(&conversation);
 	assert_eq!(kept.entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e0", "e1", "e2", "e3", "e4"]);
 	// Each word of a reply is only that word.
 	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
@@ -372,6 +384,29 @@ fn what_changed_keeps_a_copy_that_is_the_conversation() {
 	conversation.changes();
 	app.receive(&mut conversation, live(json!({"text": " word"})));
 	assert_eq!(conversation.changes(), [Change::Appended { block: 0, text: " word".into() }]);
+}
+
+/// A turn is told again only when it changed: an entry at the end tells the last turn; a result that ends a call of
+/// an earlier turn, after a new message, tells that turn and those after it; each as the turns the core builds.
+#[test]
+fn a_turn_is_told_again_only_when_it_changed() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let call = json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]}});
+	let first = vec![user("u1", "one", None), said("a0"), user("u2", "two", None), call];
+	app.receive(&mut conversation, snapshot(first, true, false, json!({"sessionId": "a"})));
+	conversation.changes();
+	app.receive(&mut conversation, entry(said("a2")));
+	let turns = |conversation: &mut Conversation| conversation.changes().into_iter().find_map(|change| if let Change::Turns { from, turns } = change { Some((from, turns)) } else { None });
+	assert!(matches!(turns(&mut conversation), Some((1, told)) if told.len() == 1 && told[0].count == 3));
+	app.receive(&mut conversation, entry(user("u3", "three", None)));
+	assert!(matches!(turns(&mut conversation), Some((2, told)) if told.len() == 1 && told[0].id == "u3"));
+	let result = json!({"type": "message", "id": "r1", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "done"}]}});
+	app.receive(&mut conversation, entry(result));
+	let (from, told) = turns(&mut conversation).expect("the turns told");
+	assert_eq!((from, told[0].results.as_slice()), (1, &[6][..]));
+	let ids: Vec<&str> = conversation.turns().iter().map(|turn| turn.id.as_str()).collect();
+	assert_eq!(ids, ["u1", "u2", "u3"]);
 }
 
 /// The bytes of a frame are read by the core: what is no frame says why, and changes nothing.
