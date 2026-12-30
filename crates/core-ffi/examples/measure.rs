@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use omoi_core::copy::Found;
-use omoi_core_ffi::{Change, Core, Update, View};
+use omoi_core_ffi::{Change, Core, Update, Opened};
 
 fn read(folder: &Path, name: &str) -> Vec<u8> {
 	fs::read(folder.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -21,7 +21,7 @@ fn took(times: &mut [Duration]) -> String {
 }
 
 /// What the app was given, as a number that is the same for the same conversation.
-fn hash(view: &View) -> u64 {
+fn hash(view: &Opened) -> u64 {
 	let mut hasher = DefaultHasher::new();
 	for entry in &view.entries {
 		serde_json::to_string(entry).expect("an entry is JSON").hash(&mut hasher);
@@ -47,7 +47,7 @@ fn main() {
 		let start = Instant::now();
 		let conversation = Core::new(1, session.clone(), Found::Bytes(copy.clone()));
 		conversation.read(open.clone()).expect("the first snapshot");
-		view = Some(conversation.view());
+		view = Some(conversation.at_open());
 		opening.push(start.elapsed());
 	}
 	let view = view.expect("a round");
@@ -59,7 +59,7 @@ fn main() {
 		let start = Instant::now();
 		let opened = Core::new(1, session.clone(), Found::Nothing);
 		opened.read(long.clone()).expect("the long snapshot");
-		let view = opened.view();
+		let view = opened.at_open();
 		whole.push(start.elapsed());
 		conversation = Some((opened, view.entries.len(), hash(&view)));
 	}

@@ -11,15 +11,15 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use omp_rpc::{
-	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowSnapshot, FollowStatus, GetHistoryPageCommand, HistoryPage,
-	LiveFrame, NotifyType, PromptCommand, RemoveWaitingMessageCommand, ReplyPhase, RpcAgentEvent, RpcNotification, RpcResponse,
-	encode_command,
+	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowSnapshot, FollowStatus, GetEntryCommand, GetHistoryPageCommand,
+	HistoryPage, LiveFrame, NotifyType, PromptCommand, RemoveWaitingMessageCommand, ReplyPhase, RpcAgentEvent, RpcNotification,
+	RpcResponse, encode_command,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub use self::sending::{EditError, InLine, Ours};
-use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending};
+use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled};
 use crate::entry::Entry;
 use crate::turn::{Turn, TurnBounds, Turns};
 
@@ -39,6 +39,15 @@ impl std::fmt::Display for Failure {
 			Failure::Disconnected => formatter.write_str("The connection was lost."),
 		}
 	}
+}
+
+/// How something the app asked for under a request of its own ended: an edit, a take back, a page above.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+	/// It went: the change took, the message is out of the line, a page came. False: it did not, and nothing went wrong.
+	Done(bool),
+	/// It did not go, or no answer came: why, in the user's words.
+	Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +155,8 @@ pub struct RunningTool {
 /// Something to know that no entry keeps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
+	/// Its number among the notices of this conversation, which no other has.
+	pub id: u64,
 	pub is_problem: bool,
 	pub text: String,
 }
@@ -196,7 +207,7 @@ pub enum Change {
 	Agents { put: Vec<FollowAgent>, gone: Vec<String> },
 	/// The agents anew, when their order changed otherwise.
 	AllAgents(Vec<FollowAgent>),
-	/// What waits: ours that the computer's line does not show, and that line, each message once.
+	/// What waits: every message of ours, and the computer's line, each message once, ours by their number.
 	Waiting { outbox: Vec<Ours>, line: Vec<InLine> },
 	/// A tool's output so far.
 	Tool { call: String, tool: RunningTool },
@@ -207,6 +218,8 @@ pub enum Change {
 	/// The turns from `from` on, in place of those there were: after each change of the entries, from the first turn
 	/// that changed. An app that builds turns itself builds these again, and no others.
 	Turns { from: usize, turns: Vec<TurnBounds> },
+	/// What the app asked for under `request` ended so: told once for each request.
+	Answered { request: String, outcome: Outcome },
 }
 
 /// Why the bytes of a frame were not taken.
@@ -237,6 +250,7 @@ pub enum Command {
 	Edit(EditQueuedMessageCommand),
 	Remove(RemoveWaitingMessageCommand),
 	History(GetHistoryPageCommand),
+	Entry(GetEntryCommand),
 }
 
 impl Command {
@@ -248,6 +262,7 @@ impl Command {
 			Command::Edit(command) => encode_command(id, command),
 			Command::Remove(command) => encode_command(id, command),
 			Command::History(command) => encode_command(id, command),
+			Command::Entry(command) => encode_command(id, command),
 		};
 		match frame.expect("a command is JSON") {
 			Value::Object(frame) => frame,
@@ -287,11 +302,14 @@ pub enum Effect {
 enum Purpose {
 	Follow,
 	Prompt,
+	/// A change, which is also the app's request.
 	Edit { submission: String, edit: Edit },
-	/// Taking back a waiting message of ours.
-	Remove { submission: String },
-	/// The page above `first`.
-	History { first: String },
+	/// Taking back a waiting message of ours, for the app's request.
+	Remove { submission: String, request: String },
+	/// The page above `first`, for the app's requests that came while it was on its way.
+	History { first: String, requests: Vec<String> },
+	/// The whole entry of the change `change`, which its cut entry could not tell of.
+	Whole { change: String },
 }
 
 /// A message on its way out: written down first, then sent once that is on disk.
@@ -371,7 +389,8 @@ pub struct Conversation {
 	/// The computer's line as the last status told it, in an older session: only what comes into it since tells of a
 	/// message.
 	line: Vec<String>,
-	loading_older: bool,
+	/// The page above that is on its way, by its call.
+	loading_older: Option<u64>,
 	/// One message goes out at a time, in order.
 	delivery: Delivery,
 	/// The session takes messages: one that is only read would refuse them for good, so they wait.
@@ -384,8 +403,13 @@ pub struct Conversation {
 	taking_back: HashSet<String>,
 	/// Changes that did not take, until the app gave their words back.
 	edits_not_taken: Vec<NotTaken>,
-	/// Changes of waiting messages written down and waiting for that save, by save.
-	edits_saving: BTreeMap<u64, String>,
+	/// Changes of waiting messages written down and waiting for that save, by save: the message and the change.
+	edits_saving: BTreeMap<u64, (String, String)>,
+	/// Changes whose entries came so cut that they could not tell whether they took, until their answer or their whole
+	/// entry does; on disk.
+	edits_unsettled: Vec<Unsettled>,
+	/// Changes whose whole entry is being asked for.
+	resolving: HashSet<String>,
 	/// The app keeps a copy, which an empty conversation has to replace.
 	is_kept: bool,
 	/// The copy could not be read, so it must not be replaced by what is known without it.
@@ -465,7 +489,7 @@ impl Conversation {
 			early: None,
 			gap: kept.gap,
 			line: Vec::new(),
-			loading_older: false,
+			loading_older: None,
 			delivery: Delivery::Idle,
 			takes_messages: false,
 			edits_allowed: false,
@@ -473,6 +497,8 @@ impl Conversation {
 			taking_back: HashSet::new(),
 			edits_not_taken: kept.edits_not_taken,
 			edits_saving: BTreeMap::new(),
+			edits_unsettled: kept.edits_unsettled,
+			resolving: HashSet::new(),
 			is_kept,
 			is_copy_closed,
 			noted: false,
@@ -534,8 +560,8 @@ impl Conversation {
 		&self.notices
 	}
 
-	/// Every message the conversation does not show yet, oldest first; [`Conversation::shown_outbox`] leaves out those
-	/// the computer's line shows.
+	/// Every message the conversation does not show yet, oldest first; [`Conversation::ours`] tells what can be done with
+	/// each.
 	pub fn outbox(&self) -> &[Pending] {
 		&self.outbox
 	}
@@ -633,9 +659,9 @@ impl Conversation {
 	/// Each thing the app hands in goes through here: what the views read around the entries is compared before and
 	/// after, and told when it changed.
 	fn input<R>(&mut self, act: impl FnOnce(&mut Self) -> R) -> R {
-		let (state, outbox, line) = (self.state(), self.shown_outbox(), self.line());
+		let (state, outbox, line) = (self.state(), self.ours(), self.line());
 		let result = act(self);
-		let (now_outbox, now_line) = (self.shown_outbox(), self.line());
+		let (now_outbox, now_line) = (self.ours(), self.line());
 		if now_outbox != outbox || now_line != line {
 			self.changes.push(Change::Waiting { outbox: now_outbox, line: now_line });
 		}
@@ -766,6 +792,15 @@ impl Conversation {
 			RpcNotification::Snapshot(frame) => self.snapshot(frame.snapshot),
 			RpcNotification::Entry(frame) => {
 				let Some(entry) = Entry::from_json(&frame.entry) else { return };
+				// While the computer asks the session, what its file tells is kept unseen with the early page, and read with
+				// the session's own answer (CONTRACT 3d): it can be of another conversation, and nothing is concluded of it.
+				if let Some(early) = self.early.as_mut().filter(|_| self.status.asking == Some(true)) {
+					match early.entries.iter().rposition(|known| known.id == entry.id) {
+						Some(known) => early.entries[known] = entry,
+						None => early.entries.push(entry),
+					}
+					return;
+				}
 				// It can come before the answer to the message; after a break nothing would tell of it any more.
 				self.arrived(std::slice::from_ref(&entry));
 				self.leaf = entry.id.split('#').next().map(str::to_owned);
@@ -790,7 +825,8 @@ impl Conversation {
 			RpcNotification::RpcAgentEvent(RpcAgentEvent::Notice(notice)) => {
 				let keep = self.notices.len().saturating_sub(4);
 				self.notices.drain(..keep);
-				self.notices.push(Notice { is_problem: notice.level != NotifyType::Info, text: notice.message });
+				let id = self.notices.last().map_or(0, |last| last.id + 1);
+				self.notices.push(Notice { id, is_problem: notice.level != NotifyType::Info, text: notice.message });
 				self.changes.push(Change::Notices(self.notices.clone()));
 			}
 			_ => {}
@@ -809,6 +845,11 @@ impl Conversation {
 		};
 		let tells_taken = changes.contains_key("taken");
 		self.merge(changes, false);
+		// While the computer asks the session, a status gives the title and state to show, and nothing else: not another
+		// conversation, not what was taken (CONTRACT 3d). The session's own answer tells those.
+		if self.is_asking() {
+			return;
+		}
 		if let Some((next, found)) = found {
 			self.change_to(next, found);
 			self.reconcile();
@@ -902,14 +943,36 @@ impl Conversation {
 			}
 			Purpose::Prompt => self.answered_prompt(call, result.and_then(decoded::<PromptCommand>)),
 			Purpose::Edit { submission, edit } => self.answered_edit(&submission, edit, result.and_then(decoded::<EditQueuedMessageCommand>).map(|answer| answer.edited)),
-			Purpose::Remove { submission } => self.answered_take_back(&submission, result.and_then(decoded::<RemoveWaitingMessageCommand>).map(|answer| answer.removed)),
-			Purpose::History { first } => {
-				self.loading_older = false;
-				if let Ok(page) = result.and_then(decoded::<GetHistoryPageCommand>) {
-					self.older(&first, page);
+			Purpose::Remove { submission, request } => {
+				let outcome = self.answered_take_back(&submission, result.and_then(decoded::<RemoveWaitingMessageCommand>).map(|answer| answer.removed));
+				self.answer_request(request, outcome);
+			}
+			Purpose::History { first, requests } => {
+				self.loading_older = None;
+				let outcome = match result.and_then(decoded::<GetHistoryPageCommand>) {
+					Ok(page) => {
+						self.older(&first, page);
+						Outcome::Done(true)
+					}
+					Err(failure) => Outcome::Failed(failure.to_string()),
+				};
+				for request in requests {
+					self.answer_request(request, outcome.clone());
+				}
+			}
+			Purpose::Whole { change } => {
+				self.resolving.remove(&change);
+				// Not had now: asked for again after the next follow.
+				if let Ok(whole) = result.and_then(decoded::<GetEntryCommand>) {
+					self.resolved(&change, &whole);
 				}
 			}
 		}
+	}
+
+	/// What the app asked for under `request` ended so.
+	pub(super) fn answer_request(&mut self, request: String, outcome: Outcome) {
+		self.changes.push(Change::Answered { request, outcome });
 	}
 
 	fn snapshot(&mut self, snapshot: FollowSnapshot) {
@@ -987,6 +1050,9 @@ impl Conversation {
 		}
 		self.is_current = true;
 		self.save();
+		// Changes whose outcome is still open are asked after every follow the session answered, also one that brought
+		// nothing new: a restart or a lost answer leaves them there.
+		self.resolve_unsettled();
 		self.fill_gap();
 		self.deliver();
 	}
@@ -1137,6 +1203,7 @@ impl Conversation {
 		let kept = kept.unwrap_or_default();
 		self.gap = kept.gap;
 		self.edits_not_taken = kept.edits_not_taken;
+		self.edits_unsettled = kept.edits_unsettled;
 		let mut waiting = kept.outbox;
 		waiting.append(&mut self.outbox);
 		self.outbox = waiting;
@@ -1157,27 +1224,39 @@ impl Conversation {
 
 	// MARK: Older entries, and the gap of a break
 
-	/// Loads the page above the first entry, when there is one to load.
-	pub fn load_older(&mut self) {
-		self.input(Self::ask_older);
+	/// Loads the page above the first entry, when there is one to load. `request`, the app's, is answered once that page
+	/// came, or at once with `Done(false)` when there is none to load now.
+	pub fn load_older(&mut self, request: Option<String>) {
+		self.input(|this| {
+			if !this.ask_older(request.clone())
+				&& let Some(request) = request
+			{
+				this.answer_request(request, Outcome::Done(false));
+			}
+		});
 	}
 
-	fn ask_older(&mut self) {
+	/// Asks for the page above, or joins the request to the one on its way; false when there is none to load now.
+	fn ask_older(&mut self, request: Option<String>) -> bool {
 		// While the computer asks the session, the conversation can be another by its answer: nothing is read before it.
-		if !self.has_more || !self.is_current || self.is_asking() || self.loading_older {
-			return;
+		if !self.has_more || !self.is_current || self.is_asking() {
+			return false;
 		}
-		let Some(first) = self.entries.first().map(|entry| entry.id.clone()) else { return };
-		self.loading_older = true;
+		if let Some(Purpose::History { requests, .. }) = self.loading_older.and_then(|call| self.purposes.get_mut(&call)) {
+			requests.extend(request);
+			return true;
+		}
+		let Some(first) = self.entries.first().map(|entry| entry.id.clone()) else { return false };
 		let command = GetHistoryPageCommand { before: Some(first.clone()), limit: Some(30), compact: Some(true) };
-		self.call(Purpose::History { first }, Command::History(command));
+		self.loading_older = Some(self.call(Purpose::History { first, requests: request.into_iter().collect() }, Command::History(command)));
+		true
 	}
 
 	/// Reads the pages between the newest one and the entry the app knew last before the break, so that what is waited
 	/// for is found by its number before anything is taken for taken back or for never arrived.
 	fn fill_gap(&mut self) {
 		if self.gap.is_some() && self.outbox.iter().any(|message| message.before_gap) {
-			self.ask_older();
+			self.ask_older(None);
 		}
 	}
 
@@ -1256,6 +1335,7 @@ impl Conversation {
 			outbox: self.outbox.clone(),
 			gap: self.gap.clone(),
 			edits_not_taken: self.edits_not_taken.clone(),
+			edits_unsettled: self.edits_unsettled.clone(),
 		};
 		self.saves += 1;
 		self.unsaved.insert(self.saves, session_id.clone());

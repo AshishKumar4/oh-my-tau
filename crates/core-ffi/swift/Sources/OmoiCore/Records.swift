@@ -2,7 +2,8 @@
 extension Entry: Identifiable {}
 extension FollowAgent: Identifiable {}
 extension ReplyBlock: Identifiable {}
-extension Waiting: Identifiable {}
+extension Pending: Identifiable {}
+extension Notice: Identifiable {}
 extension NotTaken: Identifiable {
 	public var id: String { submission }
 }

@@ -291,7 +291,7 @@ impl Chat {
 
 	/// Loads the page above the first entry.
 	pub fn load_older(self: &Rc<Self>) {
-		self.conversation.borrow_mut().load_older();
+		self.conversation.borrow_mut().load_older(None);
 		self.pump();
 	}
 

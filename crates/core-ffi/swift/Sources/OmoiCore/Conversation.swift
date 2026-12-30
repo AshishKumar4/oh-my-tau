@@ -30,11 +30,13 @@ public final class Conversation {
 	/// The turns, in order. The app builds a turn's work from its bounds (until slice 3 moves that), and again only when
 	/// its revision is new to the app: so a turn that changed while the app was not looking is built all the same.
 	public private(set) var turns: [TurnPlace]
-	private var turnRevision = 0
+	/// Grows with each change of `turns`, and with nothing else.
+	public private(set) var turnsRevision = 0
 	public private(set) var reply: Reply?
 	public private(set) var status: FollowStatus
-	/// Ours that the computer's line does not show, oldest first.
-	public private(set) var outbox: [Waiting]
+	/// Every message of ours the conversation does not show yet, oldest first; those in the computer's line are named
+	/// there too.
+	public private(set) var outbox: [Pending]
 	/// The computer's line, each message once, in the order the agent takes them.
 	public private(set) var line: [InLine]
 	public private(set) var tools: [String: RunningTool]
@@ -42,7 +44,7 @@ public final class Conversation {
 	public private(set) var notices: [Notice]
 	/// Words of changes that did not take, for the drafts they came from: give each back once, then `gaveBack`.
 	public private(set) var editsNotTaken: [NotTaken]
-	public private(set) var state: State
+	public private(set) var state: ConversationState
 	/// The last frame that could not be read, and why.
 	public private(set) var unreadable: FrameError?
 
@@ -54,6 +56,9 @@ public final class Conversation {
 	@ObservationIgnored private let core: Core
 	@ObservationIgnored private weak var platform: (any ConversationPlatform)?
 	@ObservationIgnored private let queue: DispatchQueue
+	/// What waits for the outcome of a request the app made: a change, a take back, a page above. The core answers each
+	/// once; whoever waits keeps this object alive meanwhile.
+	@ObservationIgnored private var requests: [String: CheckedContinuation<Outcome, Never>] = [:]
 
 	/// - Parameter found: what the platform has of the copy of `sessionId`.
 	public init(pid: Int64, sessionId: String?, found: Found, platform: any ConversationPlatform) {
@@ -61,10 +66,10 @@ public final class Conversation {
 		self.platform = platform
 		core = Core(pid: pid, sessionId: sessionId, found: found)
 		queue = DispatchQueue(label: "omoi.conversation.\(pid)")
-		let view = core.view()
-		(entries, reply, status, outbox, line) = (view.entries, view.reply, view.status, view.outbox, view.line)
-		turns = view.turns.map { TurnPlace(bounds: $0, revision: 0) }
-		(tools, notices, editsNotTaken, state) = (view.tools, view.notices, view.editsNotTaken, view.state)
+		let opened = core.atOpen()
+		(entries, reply, status, outbox, line) = (opened.entries, opened.reply, opened.status, opened.outbox, opened.line)
+		turns = opened.turns.map { TurnPlace(bounds: $0, revision: 0) }
+		(tools, notices, editsNotTaken, state) = (opened.tools, opened.notices, opened.editsNotTaken, opened.state)
 	}
 
 	// MARK: In the order the connection read it
@@ -92,7 +97,10 @@ public final class Conversation {
 	public func follow() { act { $0.follow() } }
 	/// The computer closed it right after answering: the next follow waits.
 	public func refused() { act { $0.refused() } }
-	public func loadOlder() { act { $0.loadOlder() } }
+	/// Loads the page above the first entry: `done(true)` once it came, `done(false)` when there is none to load now.
+	public func loadOlder() async -> Outcome {
+		await request { request in self.act { $0.loadOlder(request: request) } }
+	}
 	/// The copy that could not be read while the phone was locked can be read now.
 	public func unlocked() { act { $0.unlocked() } }
 	/// Whether the session takes messages: one that is only read would refuse them for good.
@@ -121,43 +129,37 @@ public final class Conversation {
 	public func discard(_ id: String) { act { $0.discard(id: id) } }
 	public func retry(_ id: String) { act { $0.retry(id: id) } }
 
-	/// Changes a message of ours that waits in the computer's line, where it stands (CONTRACT 3e). Throws when it
-	/// cannot go now; the outcome comes as the message's new words, or as words given back in `editsNotTaken`.
+	/// Changes a message of ours that waits in the computer's line, where it stands (CONTRACT 3e): `done(true)` once it
+	/// took, `done(false)` when the agent had it already, whose words then come back in `editsNotTaken`; `failed` with
+	/// why when it could not go, or its answer was lost (the message's entry tells then).
 	/// - Parameter images: none keeps its pictures, an empty list takes them away, a list puts these in their place.
-	public func edit(_ id: String, to text: String, images: [Data]? = nil) async throws(EditError) {
+	public func edit(_ id: String, to text: String, images: [Data]? = nil) async -> Outcome {
 		let pictures = images.map { $0.map { Picture(data: $0, mimeType: "image/jpeg") } }
-		try await change { try $0.edit(id: id, text: text, images: pictures) }
+		return await request { change in self.act { $0.edit(change: change, id: id, text: text, images: pictures) } }
 	}
 
-	/// Takes a message of ours out of the computer's line by its number; its whole words and pictures come back in
-	/// `editsNotTaken`. Throws when it cannot go now (`line[].canTakeBack` says when it can).
-	public func takeBack(_ id: String) async throws(EditError) {
-		try await change { try $0.takeBack(id: id) }
+	/// Takes a message of ours out of the computer's line by its number: `done(true)` once it is out, its whole words
+	/// and pictures in `editsNotTaken`; `done(false)` when the agent had it; `failed` with why when it could not go.
+	public func takeBack(_ id: String) async -> Outcome {
+		await request { request in self.act { $0.takeBack(request: request, id: id) } }
 	}
 
-	/// A change of a waiting message, in its turn: what it changed, or why it cannot go now.
-	private func change(_ work: @escaping @Sendable (Core) throws -> Update) async throws(EditError) {
-		let result: Result<Update, EditError> = await withCheckedContinuation { done in
-			queue.async { [core] in
-				do {
-					done.resume(returning: .success(try work(core)))
-				} catch let error as EditError {
-					done.resume(returning: .failure(error))
-				} catch {
-					preconditionFailure("a change of a waiting message throws only EditError: \(error)")
-				}
-			}
+	/// Asks the core under a request of its own, and waits for its outcome.
+	private func request(_ ask: (String) -> Void) async -> Outcome {
+		await withCheckedContinuation { done in
+			let request = UUID().uuidString
+			requests[request] = done
+			ask(request)
 		}
-		apply(try result.get())
 	}
 
 	/// The words of the change of `submission` that did not take were given back to the user.
 	public func gaveBack(_ submission: String) { act { $0.gaveBack(submission: submission) } }
 
 	/// Our message `id` waits for the agent and can be changed where it stands now.
-	public func canEdit(_ id: String) -> Bool { outbox.contains { $0.id == id && $0.editable } || line.contains { $0.message == id && $0.editable } }
+	public func canEdit(_ id: String) -> Bool { outbox.contains { $0.id == id && $0.editable } }
 	/// Our message `id` waits for the agent and can be taken out of the computer's line now.
-	public func canTakeBack(_ id: String) -> Bool { outbox.contains { $0.id == id && $0.canTakeBack } || line.contains { $0.message == id && $0.canTakeBack } }
+	public func canTakeBack(_ id: String) -> Bool { outbox.contains { $0.id == id && $0.canTakeBack } }
 
 	// MARK: What was written before a restart
 
@@ -227,8 +229,9 @@ public final class Conversation {
 		case .state(let state): self.state = state
 		case .notTaken(let changes): editsNotTaken = changes
 		case .turns(let from, let told):
-			turnRevision += 1
-			turns.replaceSubrange(Int(from)..., with: told.map { TurnPlace(bounds: $0, revision: turnRevision) })
+			turnsRevision += 1
+			turns.replaceSubrange(Int(from)..., with: told.map { TurnPlace(bounds: $0, revision: turnsRevision) })
+		case .answered(let request, let outcome): requests.removeValue(forKey: request)?.resume(returning: outcome)
 		}
 	}
 
