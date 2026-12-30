@@ -8,7 +8,8 @@
  *
  * Lines are read through a descriptor opened when the in-memory entries matched the file. Full rewrites publish a
  * new file by rename and title updates rewrite a fixed-width slot, so bytes behind that descriptor never move; a
- * rewrite re-points cold entries to the new file and the old descriptor closes once nothing reads it.
+ * rewrite re-points cold entries to the new file and the old descriptor closes once nothing reads it. A rewrite also
+ * copies a cold entry's line as it stands instead of reading the payload back (see {@link persistedLine}).
  */
 import * as fs from "node:fs";
 import type { BlobStore } from "./blob-store";
@@ -96,6 +97,8 @@ interface ColdRef extends LineRef {
 	id: string;
 	keys: readonly string[];
 	blobs: BlobStore;
+	/** {@link warmFingerprint} of the fields beside the payload that the line holds. */
+	warm: number | bigint;
 }
 
 const coldRefs = new WeakMap<object, ColdRef>();
@@ -108,6 +111,38 @@ function readEntry(ref: ColdRef): SessionEntry {
 	}
 	resolveBlobRefsInEntriesSync([parsed], ref.blobs);
 	return parsed;
+}
+
+/** `holder`'s own fields but `cold`, read without touching an accessor. */
+function warmFields(holder: object, cold: readonly string[]): Record<string, unknown> {
+	const fields: Record<string, unknown> = {};
+	for (const key of Object.keys(holder)) if (!cold.includes(key)) fields[key] = Reflect.get(holder, key);
+	return fields;
+}
+
+/** A hash of every field of `entry` but its cold payload `keys` on `holder`. */
+function warmFingerprint(entry: SessionEntry, holder: object, keys: readonly string[]): number | bigint {
+	const fields =
+		holder === entry
+			? warmFields(entry, keys)
+			: { ...warmFields(entry, ["message"]), message: warmFields(holder, keys) };
+	return Bun.hash(JSON.stringify(fields));
+}
+
+/**
+ * The line `entry`'s file holds for it, newline included, when writing that line again writes the entry: it is cold,
+ * so its payload is as the line holds it, and its other fields are as they were when it went cold. A full rewrite
+ * copies it instead of reading the payload back and serializing it again, which for a long session is nearly all of
+ * the work.
+ */
+export function persistedLine(entry: SessionEntry): { text: string; bytes: number } | undefined {
+	const fields = coldFieldsOf(entry);
+	const ref = fields && coldRefs.get(fields.holder);
+	if (!ref || warmFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
+	const line = ref.file.read(ref.offset, ref.length).toString("utf8");
+	// As the pairing that recorded the position matched it.
+	if (!line.includes(`"id":"${ref.id}"`)) return undefined;
+	return { text: `${line}\n`, bytes: ref.length + 1 };
 }
 
 /** Turn a cold holder back into a plain object holding its own fields. */
@@ -263,12 +298,14 @@ export class ColdHistory {
 			if (!position) continue;
 			this.#pairing.forget(entry);
 			if (current) {
-				Object.assign(current, position);
+				// The new line was written from the entry as it is now.
+				Object.assign(current, position, { warm: warmFingerprint(entry, holder, current.keys) });
 				continue;
 			}
 			const keys = fields.keys.filter(key => Object.hasOwn(holder, key) && Reflect.get(holder, key) !== undefined);
 			if (keys.length === 0) continue;
-			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs });
+			const warm = warmFingerprint(entry, holder, keys);
+			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs, warm });
 			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
 			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
 		}

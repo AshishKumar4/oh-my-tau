@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isColdEntry, materializeEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
@@ -99,5 +99,61 @@ it("leaves compacted history in the session file and reads it back exactly on ev
 	const reopened = await SessionManager.open(sessionFile);
 	const reread = reopened.getEntry(replies[5]!)!;
 	expect(JSON.stringify(reread)).toContain("edited after the fact");
+	await reopened.close();
+});
+
+it("rewrites cold history from the lines the file holds, with the fields edited since", async () => {
+	await using root = await TempDir.create("@pi-cold-rewrite-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+		writer.appendMessage(toolResult(`call-${turn}`, `output ${turn} ${"o".repeat(4000)}`));
+	}
+	writer.appendCompaction("summary of turns 0-24", undefined, users[25]!, 1000);
+	await writer.close();
+
+	const reader = await SessionManager.open(sessionFile);
+	const cold = coldCount(reader);
+	expect(cold).toBeGreaterThanOrEqual(50);
+	const before = entriesOnDisk(sessionFile);
+	// A field beside the payload changes on a cold entry, which stays cold.
+	const renamed = reader.getEntry(replies[3]!)!;
+	if (renamed.type !== "message" || renamed.message.role !== "assistant") throw new Error("expected a reply");
+	const model = renamed.message.model;
+	renamed.message.model = "renamed-model";
+	expect(isColdEntry(renamed)).toBe(true);
+
+	const parse = spyOn(JSON, "parse");
+	await reader.rewriteEntries();
+	const parsed = parse.mock.calls.length;
+	parse.mockRestore();
+	// Only the edited entry's payload is read back; the others are copied as the file held them.
+	expect(parsed).toBeLessThan(cold);
+	const after = entriesOnDisk(sessionFile);
+	expect(after.size).toBe(before.size);
+	for (const [id, line] of before) {
+		if (id === renamed.id) {
+			expect(after.get(id)).toContain("renamed-model");
+			expect(after.get(id)).toContain(`answer 3 ${"a".repeat(2000)}`);
+		} else {
+			expect(after.get(id)).toBe(line);
+		}
+	}
+
+	// Set back as it was when the entry went cold, the field is written back too.
+	renamed.message.model = model;
+	await reader.rewriteEntries();
+	expect(entriesOnDisk(sessionFile).get(renamed.id)).not.toContain("renamed-model");
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	const reread = reopened.getEntry(replies[3]!)!;
+	if (reread.type !== "message" || reread.message.role !== "assistant") throw new Error("expected a reply");
+	expect(reread.message.model).toBe(model);
+	expect(JSON.stringify(reread.message.content)).toContain(`answer 3 ${"a".repeat(2000)}`);
 	await reopened.close();
 });

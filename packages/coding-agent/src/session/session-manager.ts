@@ -40,7 +40,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { ColdHistory, materializeEntry } from "./cold-history";
+import { ColdHistory, materializeEntry, persistedLine } from "./cold-history";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
@@ -1860,7 +1860,13 @@ export class SessionManager {
 		return this.#writer;
 	}
 
+	/** The line `entry` is written as: its line in the file while that still is it (see {@link persistedLine}). */
 	#lineFor(entry: FileEntry): string {
+		const persisted = entry.type === "session" ? undefined : persistedLine(entry);
+		return persisted?.text ?? this.#serializedLine(entry);
+	}
+
+	#serializedLine(entry: FileEntry): string {
 		// A full rewrite reads cold payloads into a copy, so serializing history never warms it.
 		const persisted = entry.type === "session" ? entry : materializeEntry(entry);
 		return `${stringifyJson(prepareEntryForPersistence(persisted, this.#blobs)) ?? "null"}\n`;
@@ -1966,8 +1972,10 @@ export class SessionManager {
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		withLoopPhase("session.rewrite", () => {
 			for (const entry of entries) {
-				const line = this.#lineFor(entry);
-				bytes += Buffer.byteLength(line, "utf8");
+				// A copied line's size is known; measuring a long one again costs as much as copying it.
+				const persisted = persistedLine(entry);
+				const line = persisted?.text ?? this.#serializedLine(entry);
+				bytes += persisted?.bytes ?? Buffer.byteLength(line, "utf8");
 				lines.push(line);
 			}
 		});
