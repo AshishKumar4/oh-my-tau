@@ -18,7 +18,7 @@ use omp_rpc::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-pub use self::sending::{EditError, InLine};
+pub use self::sending::{EditError, InLine, Ours};
 use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending};
 use crate::entry::Entry;
 use crate::turn::{Turn, TurnBounds, Turns};
@@ -197,7 +197,7 @@ pub enum Change {
 	/// The agents anew, when their order changed otherwise.
 	AllAgents(Vec<FollowAgent>),
 	/// What waits: ours that the computer's line does not show, and that line, each message once.
-	Waiting { outbox: Vec<Pending>, line: Vec<InLine> },
+	Waiting { outbox: Vec<Ours>, line: Vec<InLine> },
 	/// A tool's output so far.
 	Tool { call: String, tool: RunningTool },
 	Notices(Vec<Notice>),

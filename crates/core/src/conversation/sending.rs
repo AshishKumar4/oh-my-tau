@@ -25,6 +25,16 @@ pub struct InLine {
 	pub can_take_back: bool,
 }
 
+/// A message of ours the conversation does not show yet, and what can be done with it now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ours {
+	pub message: Pending,
+	/// It can be changed where it stands (CONTRACT 3e).
+	pub editable: bool,
+	/// It can be taken back, out of the computer's line, into the message field.
+	pub can_take_back: bool,
+}
+
 /// Why a change of a waiting message, new words or taking it back, cannot go now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditError {
@@ -257,9 +267,13 @@ impl Conversation {
 	}
 
 	/// What waits for the conversation, less what the computer's line shows: that shows there.
-	pub fn shown_outbox(&self) -> Vec<Pending> {
+	pub fn shown_outbox(&self) -> Vec<Ours> {
 		let in_line: HashSet<String> = self.line().into_iter().filter_map(|item| item.message).collect();
-		self.outbox.iter().filter(|message| !in_line.contains(&message.id)).cloned().collect()
+		self.outbox
+			.iter()
+			.filter(|message| !in_line.contains(&message.id))
+			.map(|message| Ours { message: message.clone(), editable: self.can_edit(&message.id), can_take_back: self.can_take_back(&message.id) })
+			.collect()
 	}
 
 	// MARK: Going out
