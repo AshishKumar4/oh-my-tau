@@ -116,6 +116,13 @@ function rooted(id: string, rootSessionId: string, overrides: Partial<AgentRef> 
 
 /** Observers that saw one progress frame of each `[id, cost]` run, as this session's TUI observer does. */
 function observing(runs: readonly (readonly [string, number])[]): SessionObserverRegistry {
+	const { observers, progress } = progressFeed();
+	for (const [id, cost] of runs) progress(id, cost);
+	return observers;
+}
+
+/** Observers fed progress frames as a run reports them. */
+function progressFeed(): { observers: SessionObserverRegistry; progress: (id: string, cost: number) => void } {
 	const observers = new SessionObserverRegistry();
 	const listeners: ((data: unknown) => void)[] = [];
 	observers.subscribeToEventBus(
@@ -127,7 +134,7 @@ function observing(runs: readonly (readonly [string, number])[]): SessionObserve
 		},
 		{ on: () => () => {} },
 	);
-	for (const [id, cost] of runs) {
+	const progress = (id: string, cost: number) => {
 		const frame = {
 			index: 0,
 			agent: "task",
@@ -136,8 +143,8 @@ function observing(runs: readonly (readonly [string, number])[]): SessionObserve
 			progress: { id, tokens: 1, requests: 1, toolCount: 0, cost, durationMs: 0 },
 		};
 		for (const listener of listeners) listener(frame);
-	}
-	return observers;
+	};
+	return { observers, progress };
 }
 
 describe("sumSubagentTreeCost", () => {
@@ -444,5 +451,81 @@ describe("sumSubagentTreeCost", () => {
 			sumSubagentTreeCost({ refs: registry.list(), ...other }).cost,
 		);
 		spend.dispose();
+	});
+
+	it("follows a run from its registration without a session to its park, as the sum made anew does", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		const sessions: AgentSession[] = [];
+		const spend = new SubagentTreeSpend();
+		try {
+			const models = new ModelRegistry(auth);
+			const model = models.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
+			if (!model) throw new Error("Expected a bundled model");
+			const registry = new AgentRegistry();
+			const { observers, progress } = progressFeed();
+			const kept = { observers, rootSessionFile: root, sessionCosts: new WeakMap<object, AgentCostSnapshot>() };
+			const anew = { observers, rootSessionFile: root, sessionCosts: new WeakMap<object, AgentCostSnapshot>() };
+			const read = () => {
+				const expected = sumSubagentTreeCost({ refs: registry.list(), ...anew }).cost;
+				expect(spend.read(registry, kept).cost).toBeCloseTo(expected);
+				return expected;
+			};
+			// An SDK run is registered before its session exists.
+			registry.register({
+				id: "Run",
+				displayName: "Run",
+				kind: "sub",
+				session: null,
+				sessionFile: path.join(artifacts, "Run.jsonl"),
+				status: "running",
+			});
+			expect(read()).toBe(0);
+			progress("Run", 0.25);
+			expect(read()).toBeCloseTo(0.25);
+			const manager = SessionManager.inMemory();
+			manager.appendMessage(assistant(model, 0.5, 1));
+			const session = liveSession(manager, model, models);
+			sessions.push(session);
+			registry.attachSession("Run", session);
+			expect(read()).toBeCloseTo(0.5);
+			manager.appendMessage(assistant(model, 0.25, 2));
+			expect(read()).toBeCloseTo(0.75);
+			registry.detachSession("Run");
+			expect(read()).toBeCloseTo(0.75);
+			registry.setHistory("Run", {
+				directCost: 0.75,
+				metrics: { tokens: 30, requests: 2, tools: 0, cost: 0.75, durationMs: 1 },
+			});
+			registry.setStatus("Run", "parked");
+			// A late progress frame does not change what the park recorded.
+			progress("Run", 9);
+			expect(read()).toBeCloseTo(0.75);
+		} finally {
+			spend.dispose();
+			await Promise.all(sessions.map(session => session.dispose()));
+			auth.close();
+		}
+	});
+
+	it("keeps nothing subscribed once disposed, read again or not", () => {
+		const registry = new AgentRegistry();
+		let subscribed = 0;
+		const onChange = registry.onChange.bind(registry);
+		spyOn(registry, "onChange").mockImplementation(listener => {
+			subscribed++;
+			const unsubscribe = onChange(listener);
+			return () => {
+				subscribed--;
+				unsubscribe();
+			};
+		});
+		const scope = { rootSessionFile: root, sessionCosts: new WeakMap<object, AgentCostSnapshot>() };
+		const spend = new SubagentTreeSpend();
+		spend.read(registry, scope);
+		spend.dispose();
+		expect(subscribed).toBe(0);
+		registry.register(ref("Late", { cost: 0.5 }));
+		expect(spend.read(registry, scope).cost).toBeCloseTo(0.5);
+		expect(subscribed).toBe(0);
 	});
 });

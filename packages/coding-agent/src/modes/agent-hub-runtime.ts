@@ -1,6 +1,11 @@
 import * as fs from "node:fs";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
-import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
+import {
+	type AgentCostSnapshot,
+	type AgentTreeSpend,
+	aggregateCost,
+	settledCost,
+} from "./view-model/overlays/agent-hub-projection";
 import type { AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
 import { AgentActivityIndex } from "../activity";
@@ -91,8 +96,9 @@ export interface SubagentTreeScope {
 }
 
 /**
- * What one ref adds to a tree's spend: a ref without a live session adds what its record and its last live read say,
- * which change only with the ref; one with a session, or one only an observer ties to the tree, is read each time.
+ * What one ref adds to a tree's spend: a settled amount, which changes only with the ref (see {@link settledCost}),
+ * or a ref read each time: one with a session, one whose cost observer progress may still set, and one only an
+ * observer ties to the tree.
  */
 type TreeShare = { kind: "settled"; spend: AgentTreeSpend } | { kind: "live"; ref: AgentRef; whileObserved: boolean };
 
@@ -124,20 +130,8 @@ function treeShare(ref: AgentRef, scope: SubagentTreeScope, mainIds: ReadonlySet
 	} else if (refRootSessionId !== rootSessionId) {
 		return undefined;
 	}
-	if (ref.session) return { kind: "live", ref, whileObserved: false };
-	return {
-		kind: "settled",
-		spend: aggregateCost({ rows: [ref], observedById: observedOf([ref], scope), sessionCosts: scope.sessionCosts }),
-	};
-}
-
-function observedOf(refs: readonly AgentRef[], scope: SubagentTreeScope): Map<string, ObservableSession> {
-	const observed = new Map<string, ObservableSession>();
-	for (const ref of refs) {
-		const session = scope.observers?.getSession(ref.id);
-		if (session) observed.set(ref.id, session);
-	}
-	return observed;
+	const spend = settledCost(ref, scope.sessionCosts);
+	return spend ? { kind: "settled", spend } : { kind: "live", ref, whileObserved: false };
 }
 
 /** The spend of the live shares, read now: one that belongs only while observed counts while the observer tracks it. */
@@ -200,12 +194,14 @@ export class SubagentTreeSpend {
 	#rootsChanged = true;
 	#settled = noSpend();
 	readonly #live = new Map<AgentRef, Extract<TreeShare, { kind: "live" }>>();
+	#disposed = false;
 
-	/** The tree's spend in `registry` under `scope`. */
+	/** The tree's spend in `registry` under `scope`; once disposed, summed anew without keeping anything. */
 	read(registry: AgentRegistryApi, scope: SubagentTreeScope): AgentTreeSpend {
+		if (this.#disposed) return sumSubagentTreeCost({ refs: registry.list(), ...scope });
 		let projection = this.#projection;
 		if (projection?.registry !== registry) {
-			this.dispose();
+			this.#detach();
 			projection = new RegistryProjection<TreeShare>(
 				registry,
 				ref => (this.#scope ? treeShare(ref, this.#scope, this.#mainIds) : undefined),
@@ -223,7 +219,6 @@ export class SubagentTreeSpend {
 			previous === undefined ||
 			previous.rootSessionFile !== scope.rootSessionFile ||
 			previous.rootSessionId !== scope.rootSessionId ||
-			previous.observers !== scope.observers ||
 			previous.sessionCosts !== scope.sessionCosts
 		) {
 			this.#rootsChanged = false;
@@ -239,6 +234,11 @@ export class SubagentTreeSpend {
 	}
 
 	dispose(): void {
+		this.#disposed = true;
+		this.#detach();
+	}
+
+	#detach(): void {
 		this.#projection?.dispose();
 		this.#projection = undefined;
 		this.#unsubscribeRoots?.();
