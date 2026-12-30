@@ -44,6 +44,11 @@ const VIEW_CHARS = 60_000;
 const VIEW_RECORDS = 40;
 /** Characters a message keeps where the supervisor is shown it; the whole one is a `read` away. */
 const RECORD_CHARS = 1_500;
+/**
+ * The share of its model's window a supervisor's context may fill before it compacts: what it needs is its ledger and
+ * the newest of its sessions, which come anew after the compaction; the rest it rereads at every wake.
+ */
+const CONTEXT_SHARE = 0.15;
 /** What `reground` sends: the owned session's own command. */
 const REGROUND = "/reground";
 
@@ -384,7 +389,7 @@ export class Supervisor {
 		if (still.length > 0 || collected) await this.#wake(still);
 	}
 
-	/** Wakes the supervisor with `reasons` and every answer collected. */
+	/** Wakes the supervisor with `reasons` and every answer collected; it stays small after the turn. */
 	async #wake(reasons: string[]): Promise<void> {
 		const parts = [...reasons];
 		for (const owned of this.#owned.values()) {
@@ -394,6 +399,17 @@ export class Supervisor {
 			owned.collected = [];
 		}
 		await this.#tell(parts.join("\n\n"), true);
+		await this.#keepSmall();
+	}
+
+	/** Compacts once its context fills more than its share of the window: each wake rereads all of it. */
+	async #keepSmall(): Promise<void> {
+		const usage = this.#session.getContextUsage();
+		if (this.#session.isStreaming || !usage || usage.tokens <= usage.contextWindow * CONTEXT_SHARE) return;
+		// The next wake tries again: a supervisor that could not compact goes on as it is.
+		await this.#session
+			.compact()
+			.catch(error => logger.warn("A supervisor could not compact", { error: String(error) }));
 	}
 
 	/**
