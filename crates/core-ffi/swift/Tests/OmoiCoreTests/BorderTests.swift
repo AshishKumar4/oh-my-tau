@@ -5,20 +5,64 @@ import Testing
 /// The core answers Swift: the first snapshot crosses whole, a word only as that word, and bytes that are no frame as
 /// an error. A message goes once its copy is saved.
 @Test func theCoreAnswersSwift() throws {
-	let conversation = Conversation(pid: 1, sessionId: "a", found: .nothing)
+	let core = Core(pid: 1, sessionId: "a", found: .nothing)
 	let snapshot = #"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a"},"reply":[{"type":"live","phase":"start"},{"type":"live","text":"Hel"}]}}"#
-	_ = try conversation.read(frame: Data(snapshot.utf8))
-	let view = conversation.view()
+	_ = try core.read(frame: Data(snapshot.utf8))
+	let view = core.view()
 	#expect(view.entries.map(\.id) == ["e1"])
 	#expect(view.reply?.blocks.map(\.text) == ["Hel"])
-	let word = try conversation.read(frame: Data(#"{"type":"live","text":"lo"}"#.utf8))
+	let word = try core.read(frame: Data(#"{"type":"live","text":"lo"}"#.utf8))
 	#expect(word.changes == [.appended(block: 0, text: "lo")])
-	#expect(throws: FrameError.self) { try conversation.read(frame: Data("{".utf8)) }
+	#expect(throws: FrameError.self) { try core.read(frame: Data("{".utf8)) }
 
-	_ = conversation.setTakesMessages(takes: true)
-	let kept = conversation.send(id: "m1", text: "hello", images: [])
+	_ = core.setTakesMessages(takes: true)
+	let kept = core.send(id: "m1", text: "hello", images: [], composed: false)
 	guard case .save(_, let save, _) = kept.effects.last else { Issue.record("kept first: \(kept)"); return }
-	let sent = conversation.saved(save: save)
-	guard case .call(_, let command) = sent.effects.first else { Issue.record("then sent: \(sent)"); return }
+	let sent = core.saved(save: save)
+	guard case .call(_, let command, _) = sent.effects.first else { Issue.record("then sent: \(sent)"); return }
 	#expect(command.contains(#""submission":"m1""#))
+}
+
+/// A platform in memory: its files, and a session that takes each message and answers.
+@MainActor private final class Memory: ConversationPlatform {
+	var files: [String: Data] = [:]
+	var commands: [String] = []
+
+	func save(_ bytes: Data, of conversation: String) async throws { files[conversation] = bytes }
+	func open(_ conversation: String) -> Found { files[conversation].map { .bytes($0) } ?? .nothing }
+	func note(_ bytes: Data, of pid: Int64) { files["note-\(pid)"] = bytes }
+	func forgetNote(of pid: Int64) { files["note-\(pid)"] = nil }
+	func call(_ command: Data, in pid: Int64, opens: Bool, answer: @escaping @MainActor (CallAnswer) -> Void) {
+		commands.append(String(decoding: command, as: UTF8.self))
+		answer(.answered(data: Data("{}".utf8)))
+	}
+}
+
+@MainActor private func until(_ what: String, _ condition: () -> Bool) async throws {
+	let end = Date.now.addingTimeInterval(5)
+	while !condition() {
+		try #require(Date.now < end, "\(what)")
+		try await Task.sleep(for: .milliseconds(2))
+	}
+}
+
+/// The layer SwiftUI reads: frames read off the main actor change its properties in place, in order; a message is
+/// kept before it goes, and shows as taken once the session answered.
+@Test @MainActor func theLayerKeepsWhatSwiftUIReads() async throws {
+	let memory = Memory()
+	let conversation = Conversation(pid: 1, sessionId: "a", found: .nothing, platform: memory)
+	conversation.setTakesMessages(true)
+	conversation.read(Data(#"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a","title":"Fix it"}}}"#.utf8))
+	conversation.read(Data(#"{"type":"live","phase":"start","text":"Hel"}"#.utf8))
+	conversation.read(Data(#"{"type":"live","text":"lo"}"#.utf8))
+	try await until("the frames") { conversation.reply?.blocks.first?.text == "Hello" }
+	#expect(conversation.entries.map(\.id) == ["e1"] && conversation.status.title == "Fix it" && conversation.isCurrent)
+	let revision = conversation.entriesRevision
+	conversation.read(Data(#"{"type":"live","text":"!"}"#.utf8))
+	try await until("a word") { conversation.reply?.blocks.first?.text == "Hello!" }
+	#expect(conversation.entriesRevision == revision)
+
+	conversation.send("look")
+	try await until("it is taken") { conversation.outbox.first?.taken == true }
+	#expect(memory.files["a"] != nil && memory.commands.contains { $0.contains(#""message":"look""#) })
 }

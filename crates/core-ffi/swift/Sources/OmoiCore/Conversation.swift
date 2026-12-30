@@ -1,0 +1,222 @@
+import Foundation
+import Observation
+
+/// What the app gives the core: files and the connection. The core never opens either. It is asked on the main
+/// actor, where the layer does what the core asks.
+@MainActor public protocol ConversationPlatform: AnyObject {
+	/// Keep `bytes` as the copy of `conversation`, in place of the one before; throws when it could not be written.
+	func save(_ bytes: Data, of conversation: String) async throws
+	/// The copy of `conversation` as it was saved last, also while that is still being written.
+	func open(_ conversation: String) -> Found
+	/// Keep `bytes` as the note of process `pid`, which does not know its conversation yet, in place of the one before.
+	func note(_ bytes: Data, of pid: Int64)
+	func forgetNote(of pid: Int64)
+	/// Send `command` (its JSON with its `type`; the platform adds an id of its own) to the session in process `pid`,
+	/// opening the session first when `opens`, and hand its answer back in its place among the frames of this
+	/// connection; `disconnected` when the connection is lost before it.
+	func call(_ command: Data, in pid: Int64, opens: Bool, answer: @escaping @MainActor (CallAnswer) -> Void)
+}
+
+/// One open session as SwiftUI reads it: one object for as long as it is open, whose properties change in place with
+/// what the core says changed, never anew for one event. The core runs on a serial queue of its own, so that frames
+/// are read off the main actor; what each changed is applied on the main actor, in the order it came.
+@MainActor @Observable
+public final class Conversation {
+	public let pid: Int64
+	public private(set) var entries: [Entry]
+	/// Grows with each change of `entries`, and with nothing else: what is drawn from the entries is drawn again then.
+	public private(set) var entriesRevision = 0
+	public private(set) var reply: Reply?
+	public private(set) var status: FollowStatus
+	/// Ours that the computer's line does not show, oldest first.
+	public private(set) var outbox: [Waiting]
+	/// The computer's line, each message once, in the order the agent takes them.
+	public private(set) var line: [InLine]
+	public private(set) var tools: [String: RunningTool]
+	/// Things to know that no entry keeps, newest last.
+	public private(set) var notices: [Notice]
+	/// Words of changes that did not take, for the drafts they came from: give each back once, then `gaveBack`.
+	public private(set) var editsNotTaken: [NotTaken]
+	public private(set) var state: State
+	/// The last frame that could not be read, and why.
+	public private(set) var unreadable: FrameError?
+
+	public var sessionId: String? { state.sessionId }
+	public var isCurrent: Bool { state.isCurrent }
+	public var isAsking: Bool { state.isAsking }
+	public var hasMore: Bool { state.hasMore }
+
+	@ObservationIgnored private let core: Core
+	@ObservationIgnored private weak var platform: (any ConversationPlatform)?
+	@ObservationIgnored private let queue: DispatchQueue
+
+	/// - Parameter found: what the platform has of the copy of `sessionId`.
+	public init(pid: Int64, sessionId: String?, found: Found, platform: any ConversationPlatform) {
+		self.pid = pid
+		self.platform = platform
+		core = Core(pid: pid, sessionId: sessionId, found: found)
+		queue = DispatchQueue(label: "omoi.conversation.\(pid)")
+		let view = core.view()
+		(entries, reply, status, outbox, line) = (view.entries, view.reply, view.status, view.outbox, view.line)
+		(tools, notices, editsNotTaken, state) = (view.tools, view.notices, view.editsNotTaken, view.state)
+	}
+
+	// MARK: In the order the connection read it
+
+	/// A frame of this session as the connection read it: the bytes of its JSON.
+	public nonisolated func read(_ frame: Data) {
+		queue.async { [core] in
+			do {
+				let update = try core.read(frame: frame)
+				DispatchQueue.main.async { MainActor.assumeIsolated { self.apply(update) } }
+			} catch let error as FrameError {
+				DispatchQueue.main.async { MainActor.assumeIsolated { self.unreadable = error } }
+			} catch {
+				preconditionFailure("the core throws only FrameError: \(error)")
+			}
+		}
+	}
+
+	public func lostConnection() { act { $0.lostConnection() } }
+	public func interrupted() { act { $0.interrupted() } }
+
+	// MARK: Following
+
+	/// Asks for the conversation: at once, or once a wait after refusals is over.
+	public func follow() { act { $0.follow() } }
+	/// The computer closed it right after answering: the next follow waits.
+	public func refused() { act { $0.refused() } }
+	public func loadOlder() { act { $0.loadOlder() } }
+	/// The copy that could not be read while the phone was locked can be read now.
+	public func unlocked() { act { $0.unlocked() } }
+	/// Whether the session takes messages: one that is only read would refuse them for good.
+	public func setTakesMessages(_ takes: Bool) { act { $0.setTakesMessages(takes: takes) } }
+	public func setEnded(_ ended: Bool) { act { $0.setEnded(ended: ended) } }
+	/// The folder the list says it works in: with its process, it names what was written before it knew its conversation.
+	public func setFolder(_ folder: String?) { act { $0.setFolder(folder: folder) } }
+
+	// MARK: What the user does
+
+	/// Sends a message, now or as soon as the computer can be reached; while the session works, it steers it. Its id
+	/// is its number on every try. `isComposed`: the composer's own message, which holds the draft of before a restart.
+	@discardableResult
+	public func send(_ text: String, images: [Data] = [], isComposed: Bool = false) -> String {
+		let id = UUID().uuidString
+		let pictures = images.map { Picture(data: $0, mimeType: "image/jpeg") }
+		act { $0.send(id: id, text: text, images: pictures, composed: isComposed) }
+		return id
+	}
+
+	public func discard(_ id: String) { act { $0.discard(id: id) } }
+	public func retry(_ id: String) { act { $0.retry(id: id) } }
+
+	/// Changes a message of ours that waits in the computer's line, where it stands (CONTRACT 3e). Throws when it
+	/// cannot go now; the outcome comes as the message's new words, or as words given back in `editsNotTaken`.
+	/// - Parameter images: none keeps its pictures, an empty list takes them away, a list puts these in their place.
+	public func edit(_ id: String, to text: String, images: [Data]? = nil) async throws(EditError) {
+		let pictures = images.map { $0.map { Picture(data: $0, mimeType: "image/jpeg") } }
+		let result: Result<Update, EditError> = await withCheckedContinuation { done in
+			queue.async { [core] in
+				do {
+					done.resume(returning: .success(try core.edit(id: id, text: text, images: pictures)))
+				} catch let error as EditError {
+					done.resume(returning: .failure(error))
+				} catch {
+					preconditionFailure("an edit throws only EditError: \(error)")
+				}
+			}
+		}
+		apply(try result.get())
+	}
+
+	/// The words of the change of `submission` that did not take were given back to the user.
+	public func gaveBack(_ submission: String) { act { $0.gaveBack(submission: submission) } }
+
+	// MARK: What was written before a restart
+
+	/// A note the platform kept for this process and folder before a restart; false for bytes that hold none.
+	public func restore(_ note: Data) -> Bool { core.restore(note: note) }
+	/// The draft of before a restart, for the composer, once.
+	public func takeDraft() -> Draft? { core.takeDraft() }
+	/// The draft of before a restart was let go: the user emptied it.
+	public func settleDraft() { act { $0.settleDraft() } }
+
+	/// A command that the core has no rule for (`get_entry`, `get_subagent_messages`): through the platform, its answer.
+	public func run(_ command: Data) async -> CallAnswer {
+		guard let platform else { return .disconnected }
+		return await withCheckedContinuation { done in platform.call(command, in: pid, opens: false) { done.resume(returning: $0) } }
+	}
+
+	// MARK: Within
+
+	/// Hands something to the core in its turn, after all that came before it, and applies what it changed.
+	private func act(_ work: @escaping @Sendable (Core) -> Update) {
+		queue.async { [core] in
+			let update = work(core)
+			DispatchQueue.main.async { MainActor.assumeIsolated { self.apply(update) } }
+		}
+	}
+
+	private func apply(_ update: Update) {
+		for change in update.changes { take(change) }
+		for effect in update.effects { run(effect) }
+	}
+
+	private func take(_ change: Change) {
+		switch change {
+		case .entries(let entries):
+			self.entries = entries
+			entriesRevision += 1
+		case .put(let put):
+			for entry in put {
+				if let at = entries.lastIndex(where: { $0.id == entry.id }) { entries[at] = entry } else { entries.append(entry) }
+			}
+			entriesRevision += 1
+		case .older(let older):
+			entries.insert(contentsOf: older, at: 0)
+			entriesRevision += 1
+		case .reply(let reply): self.reply = reply
+		case .begun(let block): reply?.blocks.append(block)
+		case .appended(let block, let text):
+			if let at = reply?.blocks.firstIndex(where: { $0.id == block }) { reply?.blocks[at].text += text }
+		case .code(let block):
+			if let at = reply?.blocks.firstIndex(where: { $0.id == block.id }) { reply?.blocks[at] = block }
+		case .status(let status): self.status = status
+		case .waiting(let outbox, let line): (self.outbox, self.line) = (outbox, line)
+		case .tool(let call, let tool): tools[call] = tool
+		case .notices(let notices): self.notices = notices
+		case .state(let state): self.state = state
+		case .notTaken(let changes): editsNotTaken = changes
+		}
+	}
+
+	private func run(_ effect: Effect) {
+		guard let platform else { return }
+		switch effect {
+		case .save(let conversation, let save, let bytes):
+			Task {
+				do {
+					try await platform.save(bytes, of: conversation)
+					act { $0.saved(save: save) }
+				} catch {
+					act { $0.notSaved(save: save, why: error.localizedDescription) }
+				}
+			}
+		case .note(let pid, let bytes): platform.note(bytes, of: pid)
+		case .forgetNote(let pid): platform.forgetNote(of: pid)
+		case .open(let conversation):
+			let found = platform.open(conversation)
+			act { $0.opened(conversation: conversation, found: found) }
+		case .call(let call, let command, let opens):
+			platform.call(Data(command.utf8), in: pid, opens: opens) { [weak self] answer in
+				self?.act { $0.answered(call: call, answer: answer) }
+			}
+		case .wake(let wake, let afterMs):
+			Task { [weak self] in
+				// It throws only when cancelled, which this task never is.
+				try? await Task.sleep(for: .milliseconds(afterMs))
+				self?.act { $0.woke(wake: wake) }
+			}
+		}
+	}
+}
