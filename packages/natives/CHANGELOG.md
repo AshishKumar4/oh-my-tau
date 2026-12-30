@@ -8,7 +8,7 @@
 
 ### Added
 
-- `enterUserScope(name, description)` moves this process, with the children it has started, into a transient systemd user scope of its own and returns once the move is done; false where no user manager answers
+- `enterUserScope(name, description)` moves this process, with the children it has started, into a transient systemd user scope of its own and resolves once the move is done; false where no user manager answers within a few seconds, which also bounds a session bus that stalls
 
 ### Changed
 

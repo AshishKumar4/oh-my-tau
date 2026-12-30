@@ -2635,14 +2635,16 @@ export declare enum Encoding {
  * Move this process into the transient systemd user scope `name` (ending in
  * `.scope`), described as `description`.
  *
- * Returns true once the process is in that scope (also when it already was:
- * a re-executed image keeps its cgroup), false where no systemd user manager
- * answers: off Linux, without a session bus, or with no systemd on it.
+ * Resolves true once the process is in that scope (also when it already
+ * was: a re-executed image keeps its cgroup), false where no systemd user
+ * manager answers within a few seconds: off Linux, without a session bus,
+ * with no systemd on it, or with a bus that stalls. The process then stays
+ * where it is.
  *
  * # Errors
  * When the manager is there but refuses the scope.
  */
-export declare function enterUserScope(name: string, description: string): boolean
+export declare function enterUserScope(name: string, description: string): Promise<boolean>
 
 /**
  * execve in place: clears CLOEXEC on keepFds, replaces the image, same PID.

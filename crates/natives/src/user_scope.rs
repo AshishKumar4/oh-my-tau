@@ -9,33 +9,35 @@
 //! children it has started (a re-executed image keeps its children); children
 //! it starts later are born there.
 
-use napi::Result;
 use napi_derive::napi;
+
+use crate::task;
 
 /// Move this process into the transient systemd user scope `name` (ending in
 /// `.scope`), described as `description`.
 ///
-/// Returns true once the process is in that scope (also when it already was:
-/// a re-executed image keeps its cgroup), false where no systemd user manager
-/// answers: off Linux, without a session bus, or with no systemd on it.
+/// Resolves true once the process is in that scope (also when it already
+/// was: a re-executed image keeps its cgroup), false where no systemd user
+/// manager answers within a few seconds: off Linux, without a session bus,
+/// with no systemd on it, or with a bus that stalls. The process then stays
+/// where it is.
 ///
 /// # Errors
 /// When the manager is there but refuses the scope.
 #[napi]
-pub fn enter_user_scope(name: String, description: String) -> Result<bool> {
-	#[cfg(target_os = "linux")]
-	{
-		linux::enter(&name, &description)
-	}
-	#[cfg(not(target_os = "linux"))]
-	{
-		let _ = (name, description);
+pub fn enter_user_scope(name: String, description: String) -> task::Promise<bool> {
+	task::blocking("user_scope.enter", (), move |_| platform::enter(&name, &description))
+}
+
+#[cfg(not(target_os = "linux"))]
+mod platform {
+	pub fn enter(_name: &str, _description: &str) -> napi::Result<bool> {
 		Ok(false)
 	}
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+mod platform {
 	use std::time::Duration;
 
 	use futures::StreamExt;
@@ -52,9 +54,9 @@ mod linux {
 	const SYSTEMD: &str = "org.freedesktop.systemd1";
 	const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 	const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
-	/// Bounds a hung bus, and the scope's start; the caller is starting up and
-	/// waits for the answer.
-	const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+	/// Bounds the whole move: connecting, authenticating, subscribing,
+	/// starting the unit and its job. A bus that stalls costs this, once.
+	const DEADLINE: Duration = Duration::from_secs(5);
 
 	pub fn enter(name: &str, description: &str) -> Result<bool> {
 		let membership = std::fs::read_to_string("/proc/self/cgroup")
@@ -67,12 +69,27 @@ mod linux {
 		if cgroup.rsplit('/').next() == Some(name) {
 			return Ok(true);
 		}
-		let connection = match run(async {
-			Builder::session()?
-				.method_timeout(CALL_TIMEOUT)
-				.build()
-				.await
-		}) {
+		let properties: Vec<(&str, Value<'_>)> = vec![
+			("Description", Value::from(description)),
+			("PIDs", Value::from(own_tree(cgroup)?)),
+			// Forget the scope once its processes are gone, failed or not.
+			("CollectMode", Value::from("inactive-or-failed")),
+		];
+		let attempt = async {
+			match tokio::time::timeout(DEADLINE, start(name, properties)).await {
+				Ok(entered) => entered,
+				Err(_) => Ok(false),
+			}
+		};
+		run(attempt)
+			.map_err(|error| Error::from_reason(format!("StartTransientUnit {name}: {error}")))
+	}
+
+	/// Connect to the session bus and start the scope; false where no
+	/// systemd user manager is there to ask.
+	async fn start(name: &str, properties: Vec<(&str, Value<'_>)>) -> zbus::Result<bool> {
+		let connect = async { Builder::session()?.build().await };
+		let connection = match connect.await {
 			Ok(connection) => connection,
 			Err(zbus::Error::Address(_)) => return Ok(false),
 			Err(zbus::Error::Connection(source, _) | zbus::Error::InputOutput(source))
@@ -80,25 +97,17 @@ mod linux {
 			{
 				return Ok(false);
 			},
-			Err(error) => {
-				return Err(Error::from_reason(format!("connect to the session bus: {error}")));
-			},
+			Err(error) => return Err(error),
 		};
-		let properties: Vec<(&str, Value<'_>)> = vec![
-			("Description", Value::from(description)),
-			("PIDs", Value::from(own_tree(cgroup)?)),
-			// Forget the scope once its processes are gone, failed or not.
-			("CollectMode", Value::from("inactive-or-failed")),
-		];
-		match run(start_scope(&connection, name, properties)) {
+		match start_scope(&connection, name, properties).await {
 			Ok(result) if result == "done" => Ok(true),
-			Ok(result) => Err(Error::from_reason(format!("starting {name} ended {result}"))),
+			Ok(result) => Err(zbus::Error::Failure(format!("the scope's start job ended {result}"))),
 			Err(zbus::Error::MethodError(error, ..))
 				if error.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
 			{
 				Ok(false)
 			},
-			Err(error) => Err(Error::from_reason(format!("StartTransientUnit {name}: {error}"))),
+			Err(error) => Err(error),
 		}
 	}
 
@@ -133,21 +142,14 @@ mod linux {
 			.await?
 			.body()
 			.deserialize()?;
-		let finished = async {
-			while let Some(signal) = removed.next().await {
-				let (_, path, _, result): (u32, OwnedObjectPath, String, String) =
-					signal?.body().deserialize()?;
-				if path == job {
-					return Ok(result);
-				}
+		while let Some(signal) = removed.next().await {
+			let (_, path, _, result): (u32, OwnedObjectPath, String, String) =
+				signal?.body().deserialize()?;
+			if path == job {
+				return Ok(result);
 			}
-			Err(zbus::Error::Failure("the bus closed before the scope started".to_owned()))
-		};
-		tokio::time::timeout(CALL_TIMEOUT, finished)
-			.await
-			.map_err(|_| {
-				zbus::Error::Failure(format!("{name} did not start within {CALL_TIMEOUT:?}"))
-			})?
+		}
+		Err(zbus::Error::Failure("the bus closed before the scope started".to_owned()))
 	}
 
 	/// This process and its descendants in `cgroup`: what it started before

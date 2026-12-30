@@ -545,12 +545,13 @@ function graceMsFromEnv(name: string, fallback: number): number {
 /**
  * Every session shares the daemon, so it must not share the fate of the one that started it: whatever stops or
  * kills that session's cgroup (systemd-oomd picks the scope with the most swap) would take the daemon down too.
- * Before any unit starts, it moves into a systemd user scope of its own; without a user manager it stays.
+ * Once it serves, it moves into a systemd user scope of its own with the units it restored; without a user manager
+ * that answers in time it stays. Clients never wait for the move.
  */
-function leaveStartingSessionCgroup(): void {
+async function leaveStartingSessionCgroup(): Promise<void> {
 	try {
-		if (!enterUserScope(`omp-daemon-${process.pid}.scope`, "omp daemon")) {
-			logger.debug("No systemd user manager: the daemon stays in the cgroup it started in");
+		if (!(await enterUserScope(`omp-daemon-${process.pid}.scope`, "omp daemon"))) {
+			logger.debug("No systemd user manager answered: the daemon stays in the cgroup it started in");
 		}
 	} catch (error) {
 		logger.warn("The daemon could not move into a scope of its own", { error: errorMessage(error) });
@@ -569,7 +570,6 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		return;
 	}
 	setProcessName("omp daemon");
-	leaveStartingSessionCgroup();
 	let store: DaemonStore | undefined;
 	let daemon: Daemon | undefined;
 	let started = false;
@@ -588,6 +588,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		try {
 			await daemon.start();
 			started = true;
+			void leaveStartingSessionCgroup();
 			// Best-effort: a stale backoff record that cannot be removed must not tear down a daemon that is serving.
 			await fs.rm(daemonStartFailurePath(), { force: true }).catch(error => {
 				logger.warn("Could not remove the daemon start-failure record", { error: errorMessage(error) });
