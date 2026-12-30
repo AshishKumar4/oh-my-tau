@@ -51,8 +51,12 @@ const OMP_WINDOWS_BRANDING: WindowsBranding = {
 	copyright: `Copyright (c) ${author.name}`,
 };
 
-/** The public key Omoi's releases are signed with, written once, in the installer (`RELEASE_KEY='…'`). */
+/**
+ * The public key Omoi's releases are signed with, written once, in the installer (`RELEASE_KEY='…'`). A test that
+ * signs releases of its own builds with its key in `OMOI_RELEASE_KEY` instead (scripts/release/test-update.sh).
+ */
 async function releaseKey(repoRoot: string): Promise<string> {
+	if (Bun.env.OMOI_RELEASE_KEY) return Bun.env.OMOI_RELEASE_KEY;
 	const installer = await Bun.file(path.join(repoRoot, "scripts", "install.sh")).text();
 	const line = /^RELEASE_KEY='([^']*)'$/m.exec(installer);
 	if (!line) throw new Error("scripts/install.sh has no RELEASE_KEY='…' line");
