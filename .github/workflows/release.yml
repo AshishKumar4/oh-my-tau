@@ -105,13 +105,14 @@ jobs:
               if-no-files-found: error
               retention-days: 14
          # After the upload: the update test builds twice more with a throwaway key, then puts the real one back.
-         - name: Installer and updater tests
+         - name: Installer, updater, publishing and a session
            shell: bash
            run: |
               bash scripts/release/test-install.sh "dist/omoi-$TARGET.tar.gz"
               (cd packages/coding-agent && bun test test/update test/update-command.test.ts)
               bash scripts/release/test-update.sh "$TARGET"
               bash scripts/release/test-publish.sh
+              bash scripts/release/test-session.sh "dist/omoi-$TARGET.tar.gz"
 
    # The Linux app, in apps/linux: built where GTK 4.22 and libadwaita 1.9 are (Ubuntu 26.04), its core's tests run,
    # and started once on a display of its own.
