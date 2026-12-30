@@ -10,7 +10,7 @@ const NOT_OMOI: i32 = 120;
 pub const REMOTE: &str = "command -v omoi >/dev/null && exec omoi remote stdio; command -v omp >/dev/null || exit 127; omp remote stdio || exit 120";
 
 /// How Omoi is installed, said where it is missing.
-const INSTALL: &str = "curl -fsSL https://omoi.sh/install | bash";
+const INSTALL: &str = "curl -fsSL https://omoi.sh/install | sh";
 
 /// Why the command that reaches a computer ended before the computer said it is ready: from what it said last on
 /// stderr and its exit status. `host` is the computer's name for ssh, when ssh reaches it. ssh ends with 255 for each
