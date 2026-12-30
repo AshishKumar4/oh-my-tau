@@ -5,6 +5,7 @@ import {
 	type CompactionPreparation,
 	compact,
 	createCustomMessage,
+	createUserWordsMessage,
 	DEFAULT_COMPACTION_SETTINGS,
 	NativeCompactionError,
 	prepareCompaction,
@@ -1872,6 +1873,33 @@ function compactedBranch(summary: string, preserveData: CompactionPreparation["p
 }
 
 describe("compact() remote compaction", () => {
+	test.each([
+		["v2", 0, true],
+		["v2", 1, true],
+		["v2", 2, true],
+		["v1", 0, false],
+	])(
+		"sends the previous block of the user's words where the live request sent it, and none to V1 (%s, at %d)",
+		async (protocol, index, sent) => {
+			const words = createUserWordsMessage("WORDS-OF-THE-USER", new Date(1).toISOString());
+			const { streaming, model, preparation } = protocolCase(protocol, {
+				previousUserWords: { message: words, index },
+			});
+			const { fetch, requests } = recordFetch(() => (streaming ? compactionSse() : v1Response()));
+
+			await runCompact(preparation, model, { fetch });
+
+			const input = JSON.stringify(requests[0]?.body.input);
+			expect(input.includes("WORDS-OF-THE-USER")).toBe(sent);
+			if (sent) {
+				// Before what follows it in the live request: "long history" stands at 0, the kept "recent" at 1.
+				const at = input.indexOf("WORDS-OF-THE-USER");
+				expect(at < input.indexOf("long history")).toBe(index < 1);
+				expect(at < input.indexOf("recent")).toBe(index < 2);
+			}
+		},
+	);
+
 	test("V1 compact drops mixed-provider Anthropic state and keeps unrelated preserve data", async () => {
 		const compactionItem = { type: "compaction", encrypted_content: "enc-current-v1" };
 		const preparation = makePreparation({

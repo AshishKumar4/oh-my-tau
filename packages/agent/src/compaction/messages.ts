@@ -191,28 +191,23 @@ export function createCompactionSummaryMessage(
 
 /**
  * Custom type of the message holding the user's own words a compaction keeps (`CompactionEntry.userWords`). It stands
- * where its compaction stands in the journal: after the kept tail, before everything appended later.
+ * where its compaction was committed in the journal: after every turn before the compaction entry, a speculative
+ * compaction's later turns included, since their thinking was signed without it; then past the tool results right after
+ * the entry ({@link userWordsFollow}), before everything else appended later.
  */
 export const USER_WORDS_MESSAGE_TYPE = "user-words";
 
 /**
- * Where the block of the user's words of the compaction at `compactionIdx` on `path` stands: before this index, past
- * the tool results that follow it ({@link userWordsFollow}). That is after the compaction entry, or, for one committed
- * after a snapshot it covers, after the snapshot: what was appended while it ran came after it.
- */
-export function userWordsStart(path: readonly SessionEntry[], compactionIdx: number): number {
-	const compaction = path[compactionIdx];
-	const through = compaction?.type === "compaction" ? compaction.providerReplayThroughEntryId : undefined;
-	const throughIdx = through === undefined ? -1 : path.findIndex(entry => entry.id === through);
-	return throughIdx >= 0 && throughIdx < compactionIdx ? throughIdx + 1 : compactionIdx + 1;
-}
-
-/**
- * Whether the block of a compaction's words comes after `message`, one of the messages where the block would stand
- * ({@link userWordsStart}): a tool result there answers a call before it, and nothing may stand between the two.
+ * Whether the block of a compaction's words comes after `message`, one of the messages right after the compaction
+ * entry: a tool result there answers a call before the entry, and nothing may stand between the two.
  */
 export function userWordsFollow(message: AgentMessage): boolean {
 	return message.role === "toolResult";
+}
+
+/** Whether `message` is the block of the user's words a compaction keeps ({@link USER_WORDS_MESSAGE_TYPE}). */
+export function isUserWordsMessage(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE;
 }
 
 /** The message of the user's words a compaction keeps, timed as the compaction entry `at` (ISO). */

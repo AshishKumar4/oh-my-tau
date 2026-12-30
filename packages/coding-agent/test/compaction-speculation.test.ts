@@ -417,9 +417,10 @@ describe("async speculative compaction", () => {
 			"toolResult",
 			"user",
 		]);
-		// The user's words the compaction keeps stand after what its snapshot covered, before what came while it ran.
-		expect(agent.state.messages[1]).toMatchObject({ customType: compactionModule.USER_WORDS_MESSAGE_TYPE });
-		expect(agent.state.messages[2]).toMatchObject({ content: [{ type: "text", text: "post-snapshot request" }] });
+		expect(agent.state.messages[1]).toMatchObject({ content: [{ type: "text", text: "post-snapshot request" }] });
+		// The user's words the compaction keeps stand where it was committed: after the turns that came while it ran,
+		// whose thinking was signed without them.
+		expect(agent.state.messages.at(-1)).toMatchObject({ customType: compactionModule.USER_WORDS_MESSAGE_TYPE });
 
 		const prepare = () => {
 			const preparation = compactionModule.prepareCompaction(
@@ -436,11 +437,12 @@ describe("async speculative compaction", () => {
 			];
 			return { preparation, all };
 		};
-		const replayedInterval = agent.state.messages.slice(2);
+		const replayedInterval = agent.state.messages.slice(1, -1);
 		// The journal still ends at the compaction record, but the payload does
 		// not cover the user/tool exchange appended after its snapshot.
 		const next = prepare();
 		expect(next.all).toEqual(replayedInterval);
+		expect(next.preparation.previousUserWords?.index).toBe(replayedInterval.length);
 		expect(next.preparation.recentMessages.map(message => message.role)).toEqual(["user"]);
 
 		const afterCommit = userMessage("request after native commit");

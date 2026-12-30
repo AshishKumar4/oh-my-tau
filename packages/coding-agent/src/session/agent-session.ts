@@ -1442,11 +1442,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#titleGenerationAbortController = new AbortController();
 	/** Judge the user's messages (see {@link AgentSessionConfig.judgeUserWords}). */
 	readonly #judgeUserWords: boolean;
-	/** Counts the session's transitions: what a judging pass started under ends with the next one. */
-	#conversationScope = 0;
 	/** Verdicts on the user's messages for the block a compaction keeps. */
 	readonly #userWordsJudge = new UserWordsJudge({
-		scope: () => this.#conversationScope,
+		conversation: () =>
+			this.isSessionTransitioning
+				? undefined
+				: {
+						session: this.sessionManager.getSessionId(),
+						onBranch: id => {
+							const branch = this.sessionManager.getBranchView();
+							for (let index = branch.length - 1; index >= 0; index--) if (branch[index].id === id) return true;
+							return false;
+						},
+					},
 		branch: () => this.sessionManager.getBranch(),
 		tokens: () => userWordsTokens(this.settings, this.model),
 		count: text => this.agent.tokenizer.countTokens(text),
@@ -7407,7 +7415,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
-		this.#conversationScope++;
 		this.#userWordsJudge.cancel();
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
@@ -10264,8 +10271,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
-		// A command or template wrote the content; the user typed the line that asked for it.
-		const authored = templated === typedText ? undefined : this.#authoredText(typedText);
+		// A hook, command or template wrote the content; the user typed the line that asked for it.
+		const typed = options?.typed ?? typedText;
+		const authored = templated === typed ? undefined : this.#authoredText(typed);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			templated,
@@ -11529,7 +11537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			richText: expanded === text ? options?.richText : undefined,
 			rawText: text,
-			authored: expanded === text ? undefined : text,
+			authored: expanded === (options?.typed ?? text) ? undefined : (options?.typed ?? text),
 			onPromptQueued: options?.onPromptQueued,
 		});
 		const tracked = preparing.then(
@@ -11595,7 +11603,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				richText: expandedText === text ? options?.richText : undefined,
 				rawText: text,
-				authored: expandedText === text ? undefined : text,
+				authored: expandedText === (options?.typed ?? text) ? undefined : (options?.typed ?? text),
 				onPromptQueued: options?.onPromptQueued,
 			});
 			return;
@@ -11951,6 +11959,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					timestamp,
 					item.rawText,
 					rich,
+					item.authored,
 				);
 			}
 			this.#scheduleIdleQueueDrain();
@@ -11969,6 +11978,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
+				// A template wrote the content; the user typed the line that asked for it.
+				...(templated !== text && { authored: this.#authoredText(text) }),
 				modelText: input.model,
 				richText: input.richText,
 				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],

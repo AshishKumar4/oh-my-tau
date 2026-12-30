@@ -8,7 +8,6 @@ import {
 	getMessageFromEntry,
 	isTurnStartEntry,
 	userWordsFollow,
-	userWordsStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
@@ -222,6 +221,13 @@ export interface BuildSessionContextOptions {
 	 * transcripts.
 	 */
 	model?: Model;
+	/**
+	 * Token budget for user-written prompts kept as plain text beside a snapcompact archive written before
+	 * `CompactionEntry.userWords` (`compaction.v2RetainedMessageBudget`). Unset:
+	 * {@link V2_RETAINED_MESSAGE_TOKEN_BUDGET}. A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at
+	 * most that many.
+	 */
+	retainedMessageTokenBudget?: number;
 }
 
 /**
@@ -410,26 +416,6 @@ export function replaysInContext(path: readonly SessionEntry[]): (index: number)
 		if (kept >= 0) from = kept;
 	}
 	return index => index >= from || requests.has(index);
-}
-
-/**
- * Texts of the user's messages the latest compaction's remote replacement history still sends: a V1 history keeps them
- * among its items, which no entry stands for. Each is its text parts joined by newlines, as a user message's text is.
- */
-export function replayedUserTexts(path: readonly SessionEntry[]): ReadonlySet<string> {
-	const texts = new Set<string>();
-	for (const item of getOpenAiRemoteCompactionPayload(getLatestCompactionEntry(path))?.items ?? []) {
-		if (item.role !== "user") continue;
-		const parts = typeof item.content === "string" ? [item.content] : Array.isArray(item.content) ? item.content : [];
-		const text = parts
-			.flatMap(part =>
-				typeof part === "string" ? [part] : isRecord(part) && typeof part.text === "string" ? [part.text] : [],
-			)
-			.join("\n")
-			.trim();
-		if (text) texts.add(text);
-	}
-	return texts;
 }
 
 /** Reads validated OpenAI Responses replacement history from a compaction entry. */
@@ -824,14 +810,16 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
+		// An entry written before `userWords` keeps the prompts it was sent with, under the budget that applied.
 		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+		const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
 		const retainedPrompts =
 			compaction.userWords === undefined && snapcompactArchive && snapcompactBlocks
 				? retainedUserTextBlock(
 						path,
 						resetBoundaryIdx + 1,
 						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
-						Math.min(savedBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET, V2_RETAINED_MESSAGE_TOKEN_BUDGET),
+						savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
 					)
 				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(
@@ -885,21 +873,13 @@ export function buildSessionContext(
 			}
 		}
 
-		// The user's words the compaction keeps stand where it stands ({@link userWordsStart}): after the kept tail and
-		// the results that answer its calls, before everything appended later. Requests that summarize this window send
-		// them there too.
+		// The user's words the compaction keeps stand where it was committed (`USER_WORDS_MESSAGE_TYPE`): after
+		// every turn before its entry and the results right after it that answer their calls, before everything else
+		// appended later. Requests that summarize this window send them there too.
 		let words =
 			compaction.userWords && !options?.transcript
 				? createUserWordsMessage(compaction.userWords, compaction.timestamp)
 				: undefined;
-		const wordsStart = userWordsStart(path, compactionIdx);
-		const placeWords = (index: number) => {
-			if (!words || index < wordsStart) return;
-			const message = getMessageFromEntry(path[index]);
-			if (!message || userWordsFollow(message)) return;
-			pushMessage(words);
-			words = undefined;
-		};
 
 		// The remote replacement payload (OpenAI remote compaction) carries the
 		// kept turns for the LLM context only; it is not rendered as visible
@@ -934,13 +914,11 @@ export function buildSessionContext(
 						if (entry.type === "message") trackMessageCacheState(entry.message);
 						continue;
 					}
-					placeWords(i);
 					appendMessage(entry);
 				}
 			}
 		} else {
 			for (let i = retainedStart; i < compactionIdx; i++) {
-				placeWords(i);
 				appendMessage(path[i]);
 			}
 		}
@@ -956,7 +934,11 @@ export function buildSessionContext(
 		}
 
 		for (let i = compactionIdx + 1; i < path.length; i++) {
-			placeWords(i);
+			const message = words && getMessageFromEntry(path[i]);
+			if (words && message && !userWordsFollow(message)) {
+				pushMessage(words);
+				words = undefined;
+			}
 			appendMessage(path[i]);
 		}
 		if (words) pushMessage(words);

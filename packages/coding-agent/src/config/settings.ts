@@ -3367,7 +3367,8 @@ export class Settings {
 		delete raw["compaction.methodOrder"];
 
 		// compaction.v2RetainedMessageBudget → compaction.userWordsTokens: the user's messages a compaction keeps are
-		// one block for every method now, OpenAI's streamed compaction included.
+		// one block for every method now, OpenAI's streamed compaction included. The old budget stays: compactions
+		// written before the block are rebuilt with it.
 		const compactionRoot = isRecord(raw.compaction) ? raw.compaction : undefined;
 		const legacyRetainedBudget = compactionRoot?.v2RetainedMessageBudget ?? raw["compaction.v2RetainedMessageBudget"];
 		if (
@@ -3377,8 +3378,6 @@ export class Settings {
 		) {
 			raw.compaction = { ...compactionRoot, userWordsTokens: legacyRetainedBudget };
 		}
-		if (isRecord(raw.compaction)) delete raw.compaction.v2RetainedMessageBudget;
-		delete raw["compaction.v2RetainedMessageBudget"];
 
 		// snapcompact.systemPrompt: boolean -> scoped enum.
 		const snapcompactObj = raw.snapcompact as Record<string, unknown> | undefined;

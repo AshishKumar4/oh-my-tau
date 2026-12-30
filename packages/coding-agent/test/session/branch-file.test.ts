@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { branchLines } from "@oh-my-pi/pi-coding-agent/session/branch-file";
-import { readTranscriptView } from "@oh-my-pi/pi-coding-agent/session/transcript-file";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** Longer than the longest piece the reader holds. */
@@ -101,22 +100,5 @@ describe("the branch of a session file", () => {
 			{ id: "u1", type: "message", role: "user", toolName: undefined },
 		]);
 		expect(result.length).toBe(HUGE + "LOG-START  LOG-END".length);
-	});
-
-	it("renders such a result within the view's budget, sized as the whole of it", async () => {
-		using dir = TempDir.createSync("@omp-branch-file-");
-		const file = await writeFile(dir);
-
-		const view = await readTranscriptView(file, {
-			budget: 4000,
-			detail: "auto",
-			turns: undefined,
-			window: undefined,
-			title: "Transcript",
-		});
-
-		expect(view.text.length).toBeLessThanOrEqual(4000);
-		expect(view.text).toContain("read the log");
-		expect(view.text).toContain("✓20M");
 	});
 });

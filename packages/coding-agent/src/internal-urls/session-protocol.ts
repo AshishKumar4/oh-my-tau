@@ -5,18 +5,18 @@
  *
  * URL forms:
  * - `session://` — recent sessions for the caller's cwd (id, title, updated, turns).
- * - `session://<id>` — whole transcript of that session, compacted turns included (accepts full id or unique
- *   prefix). Supports `?detail=brief|user:full,call:brief|brief,user:full`, `?budget=<chars>`, and
- *   `?turns=-5|1,3`.
+ * - `session://<id>` — transcript of that session (accepts full id or unique prefix).
+ *   Supports `?detail=brief|normal|full|user:full,call:brief`, `?budget=<chars>`,
+ *   and `?turns=-5|1,3`.
  * - `session://<id>/conversation` — the user's own words and the answers to them, whole, oldest first
  *   (`session/conversation.ts`): `?since=` and `?until=` bound it in time, `?after=<entry>` follows it on from an
  *   entry, `?notices=1` adds the answers to what else started a turn, `?entry=<entry>` reads one message.
  */
 import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { prompt } from "@oh-my-pi/pi-utils";
 import sessionPromptDoc from "../prompts/internal-urls/session.md" with { type: "text" };
 import conversationTemplate from "../prompts/internal-urls/session-conversation.md" with { type: "text" };
-import { prompt } from "@oh-my-pi/pi-utils";
 import { type ConversationRecord, readConversation, readConversationEntry } from "../session/conversation";
 import {
 	listAllSessionsForPicker,
@@ -24,11 +24,18 @@ import {
 	sessionDisplayName,
 	type SessionInfo,
 } from "../session/session-listing";
+import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { sessionDirForCwd } from "../session/session-paths";
 import { FileSessionStorage } from "../session/session-storage";
 import { localMinute, parseTimeWindow } from "../session/time-window";
-import { renderTranscriptFile } from "../session/transcript-render-client";
-import { transcriptUrlView } from "../session/transcript-view";
+import {
+	renderTranscriptMessages,
+	TRANSCRIPT_KINDS,
+	TRANSCRIPT_LEVELS,
+	type TranscriptDetailRequest,
+	type TranscriptDetails,
+	type TranscriptViewOptions,
+} from "../session/transcript-view";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -38,9 +45,63 @@ import type {
 	UrlCompletion,
 } from "./types";
 
+const COMPLETE_DETAIL: TranscriptDetails = {
+	user: "full",
+	assistant: "full",
+	thinking: "omit",
+	call: "normal",
+	result: "omit",
+};
+const MIN_BUDGET = 500;
 const LIST_CAP = 30;
 /** The query options of `session://<id>/conversation`. */
 const CONVERSATION_OPTIONS = ["since", "until", "after", "entry", "notices"];
+
+function parseDetail(text: string): TranscriptDetailRequest {
+	const all = TRANSCRIPT_LEVELS.find(level => level === text);
+	if (all) return all;
+	const request: Partial<TranscriptDetails> = {};
+	for (const pair of text.split(",")) {
+		const [name, value] = pair.split(":");
+		const kind = TRANSCRIPT_KINDS.find(candidate => candidate === name);
+		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
+		if (!kind || !level) {
+			throw new Error(`Invalid session:// detail "${text}". Use brief|normal|full or kind:level pairs.`);
+		}
+		if (level !== "auto") request[kind] = level;
+	}
+	return request;
+}
+
+function parseBudget(text: string): number {
+	const value = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+	if (!(value >= MIN_BUDGET)) {
+		throw new Error(`Invalid session:// budget "${text}". Expected a whole number >= ${MIN_BUDGET}.`);
+	}
+	return value;
+}
+
+/** `3` (one turn), `3,5` (inclusive); negatives count back from the last turn. */
+function parseTurns(text: string): number | [number, number] {
+	const match = /^(-?\d+)(?:,(-?\d+))?$/.exec(text.trim());
+	if (!match) {
+		throw new Error(`Invalid session:// turns "${text}". Expected a turn or range like 3,5 or -3,-1.`);
+	}
+	return match[2] === undefined ? Number(match[1]) : [Number(match[1]), Number(match[2])];
+}
+
+function sessionViewOptions(url: InternalUrl, title: string): TranscriptViewOptions {
+	const detail = url.searchParams.get("detail");
+	const budget = url.searchParams.get("budget");
+	const turns = url.searchParams.get("turns");
+	return {
+		budget: budget === null ? Number.POSITIVE_INFINITY : parseBudget(budget),
+		detail: detail !== null ? parseDetail(detail) : budget !== null ? "auto" : COMPLETE_DETAIL,
+		turns: turns !== null ? parseTurns(turns) : undefined,
+		window: undefined,
+		title,
+	};
+}
 
 function formatAge(date: Date): string {
 	const sec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
@@ -120,12 +181,13 @@ export class SessionProtocolHandler implements ProtocolHandler {
 		}
 
 		const title = sessionDisplayName(found);
-		const view = url.pathname.replace(/\/+$/, "");
-		let content: string;
-		if (view === "/conversation") content = await conversationText(url, found, title, context?.signal);
-		else if (view === "")
-			content = (await renderTranscriptFile(found.path, transcriptUrlView(url, `# ${title} (${found.id})`))).text;
-		else throw new Error(`Unknown session:// view "${view}"; use session://<id> or session://<id>/conversation`);
+		const content =
+			url.pathname.replace(/\/+$/, "") === "/conversation"
+				? await conversationText(url, found, title, context?.signal)
+				: renderTranscriptMessages(
+						await loadSessionMessagesReadOnly(found.path),
+						sessionViewOptions(url, `# ${title} (${found.id})`),
+					).text;
 		return {
 			url: url.href,
 			content,

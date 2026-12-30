@@ -4,7 +4,7 @@
 
 ### Added
 
-- `CompactionEntry.userWords`: the user's own words a compaction keeps, sent as a message of its own (`USER_WORDS_MESSAGE_TYPE`, a user turn) where the compaction entry stands: after its kept tail and the results that answer it. Native compaction requests (Anthropic, OpenAI) send the previous block at that place, and a compaction's cut never keeps it, so it is summarized with its window and never doubled
+- `CompactionEntry.userWords`: the user's own words a compaction keeps, sent as a message of its own (`USER_WORDS_MESSAGE_TYPE`, a user turn) where the compaction was committed: after every turn before its entry and the results right after it that answer their calls. Native compaction requests send the previous block where the live request sent it, none to OpenAI V1; a native Anthropic cut moves past it, so a kept tail never replays thinking signed with a block the next context drops
 
 ### Fixed
 

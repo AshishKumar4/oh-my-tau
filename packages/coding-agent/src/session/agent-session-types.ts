@@ -559,6 +559,11 @@ export interface PromptOptions {
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly PromptFollowUp[];
+	/**
+	 * What the user typed or sent, when an input hook or a command rewrote it before the session took it: the message
+	 * records it as their words (`UserMessage.authored`) when it differs from what the agent reads.
+	 */
+	typed?: string;
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -594,6 +599,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.typed}. */
+	typed?: string;
 }
 
 /** Options for AgentSession.steer(). */
@@ -604,6 +611,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.typed}. */
+	typed?: string;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

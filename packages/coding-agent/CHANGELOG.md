@@ -5,8 +5,7 @@
 ### Changed
 
 - This fork is now called Omoi, at github.com/AshishKumar4/omoi. The installer adds the command `omoi`; `omp` and `~/.omp` keep their names
-- `archive.messages`, `archive.transcript`, `history://` and `session://` transcripts read the whole branch of a session file, including the part before earlier compactions, and time records by when they were written. A turn an agent asked for is labeled `agent:`; messages from agents, notices and results no longer count as the user's. Transcripts render on the transcript worker, one at a time, and hold each text only as far as the view can show it
-- Removed `compaction.v2RetainedMessageBudget`; its value moves to `compaction.userWordsTokens`. OpenAI V2 compaction keeps no user messages of its own: the user's words follow its history as for every method
+- `compaction.v2RetainedMessageBudget` now only rebuilds snapcompact archives written before the block of the user's words, with the budget they were sent with; a value set for it carries over to `compaction.userWordsTokens`. OpenAI V2 compaction keeps no user messages of its own: the user's words follow its history as for every method
 
 ### Added
 
@@ -26,7 +25,7 @@
 - RPC `follow` streams the thinking of a reply and the end of a tool call while it is written, and its compact entries keep thinking, durations, exit codes, changed files, todos, subagents, sources, answers and the output of background jobs
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls
 - RPC `prompt` takes a `sessionId` and is refused in any other session, for clients whose view can be older than the last session change
-- Every compaction keeps the user's own words: what they typed, sent from the phone, passed to a `/skill:`, or answered to a question, word for word and dated, newest first within `compaction.userWordsTokens` (20,000 tokens as the model counts them, at most 2% of the window, and only the room a compaction leaves). The block stands where the compaction does, is chosen anew at each compaction, never grows, and points to the older words. A small model (the `smol` role) leaves out messages that clearly hold nothing to keep, such as a status request ([docs](../../docs/compaction.md#the-users-own-words))
+- Every compaction keeps the user's own words: what they typed or sent (from the terminal, RPC or the phone, before input hooks, commands and templates rewrote it), passed to a `/skill:`, or answered to a question, word for word and dated, newest first within `compaction.userWordsTokens` (20,000 tokens as the model that reads it counts them, at most 2% of its window, and only the room a compaction leaves). What they quoted between ``` marks is cut to its start and end. The block stands where the compaction was committed, is chosen anew at each compaction, never grows, and points to the older words; an OpenAI V1 compaction, whose server keeps the user's messages, keeps none. A small model (the `smol` role) leaves out messages that clearly hold nothing to keep, such as a status request ([docs](../../docs/compaction.md#the-users-own-words))
 - `session://<id>/conversation` reads what the user wrote and the answers to it, compacted part included: `?since=`/`?until=` for a time window, `?after=<entry>` to follow on from a message, `?entry=<entry>` for one message whole, `?notices=1` for the answers to what else started a turn too. `archive.messages` returns the same records with `kinds: ["user", "answer"]`, each answer with whom it answered (`to`)
 
 ### Fixed

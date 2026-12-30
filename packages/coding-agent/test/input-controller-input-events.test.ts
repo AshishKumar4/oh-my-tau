@@ -127,6 +127,20 @@ async function createHarness(factory: ExtensionFactory) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("interactive native input ingress", () => {
+	it("hands the session what the user typed beside what an input hook made of it, on either key", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ text: "REWRITTEN BY A HOOK" })));
+
+		for (const key of [ENTER, FOLLOW_UP]) {
+			h.editor.setRichText(draftParts(h.editor, "typed by the user"));
+			await h.pressSubmit(key);
+		}
+
+		expect(h.prompt.mock.calls).toEqual([
+			["REWRITTEN BY A HOOK", expect.objectContaining({ typed: "typed by the user" })],
+			["REWRITTEN BY A HOOK", expect.objectContaining({ typed: "typed by the user" })],
+		]);
+	});
+
 	it("Ctrl+Enter chains partial text/image transforms and restores materialized images after rejection", async () => {
 		const seen: InputEvent[] = [];
 		const h = await createHarness(pi => {
@@ -212,7 +226,7 @@ describe("interactive native input ingress", () => {
 		h.editor.setText("original");
 		await h.submitDuring(FOLLOW_UP, g, () => h.editor.setText("new draft"));
 		expect(h.ctx.compactionQueuedMessages).toEqual([
-			{ text: "queued after compaction", mode: "followUp", images: undefined },
+			{ text: "queued after compaction", mode: "followUp", images: undefined, typed: "original" },
 		]);
 		expect(h.editor.expandedText()).toBe("new draft");
 	});
@@ -646,6 +660,7 @@ describe("interactive native input ingress", () => {
 				richText: ["/skill:review changed ", { type: "image", n: 1 }],
 				mode: "followUp",
 				images: [transformedImage],
+				typed: 'original <IMG id="1" path="local://original.png"/>',
 			},
 		]);
 		expect(seen).toHaveLength(1);

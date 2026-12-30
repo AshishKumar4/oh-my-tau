@@ -12,13 +12,10 @@ const FRAME_DATA = "A".repeat(1000);
 const INSTRUCTION = "USER_INTENT_SENTINEL: always preserve checksum SILVER-OTTER-663 across every compaction.";
 
 /**
- * A session whose archive holds three frames, the prompts `appendPrompts` writes, and the kept tail after them, written
- * as a compaction from before `CompactionEntry.userWords`, with the retained-prompt budget it may have saved.
+ * A session whose archive holds three frames, the prompts `appendPrompts` writes, and the kept tail after them: written
+ * before `CompactionEntry.userWords` unless `userWords` is given.
  */
-function archiveSession(
-	appendPrompts: (sessionManager: SessionManager) => void,
-	options: { savedBudget?: number; userWords?: string } = {},
-): SessionManager {
+function archiveSession(appendPrompts: (sessionManager: SessionManager) => void, userWords?: string): SessionManager {
 	const sessionManager = SessionManager.inMemory();
 	appendPrompts(sessionManager);
 	const firstKeptEntryId = sessionManager.appendMessage({ role: "user", content: "continue", timestamp: 2 });
@@ -38,9 +35,8 @@ function archiveSession(
 				textHead: "HEAD",
 				textTail: "TAIL",
 			},
-			...(options.savedBudget === undefined ? {} : { snapcompactRetainedPromptBudget: options.savedBudget }),
 		},
-		userWords: options.userWords,
+		userWords,
 	});
 	return sessionManager;
 }
@@ -53,13 +49,17 @@ function overflowingSession(): SessionManager {
 }
 
 /** The rebuilt context's messages as text, with the retained blocks the frame budget admits. */
-function retainedContextText(sessionManager: SessionManager): string {
-	const context = sessionManager.buildSessionContext({ maxFrameDataBytes: FRAME_DATA.length });
+function retainedContextText(sessionManager: SessionManager, retainedMessageTokenBudget?: number): string {
+	const context = sessionManager.buildSessionContext({
+		maxFrameDataBytes: FRAME_DATA.length,
+		retainedMessageTokenBudget,
+	});
 	return JSON.stringify(context.messages);
 }
 
-// An archive written before `CompactionEntry.userWords` keeps sending the prompts it was sent with, so a session that
-// resumes on a newer build keeps its provider prefix; one written with the field sends its block instead.
+// An archive written before `CompactionEntry.userWords` keeps sending the prompts it was sent with, under the budget
+// that applied, so a session that resumes on a newer build keeps its provider prefix; one written with the field sends
+// its block instead.
 describe("snapcompact archive overflow", () => {
 	const originalAgentDir = getAgentDir();
 	beforeEach(() => setAgentDir(harness.harnessDir().join("agent")));
@@ -95,18 +95,15 @@ describe("snapcompact archive overflow", () => {
 	});
 
 	it("drops the oldest retained prompts and cuts the one that overflows the budget", () => {
-		const sessionManager = archiveSession(
-			sessionManager => {
-				sessionManager.appendMessage({ role: "user", content: `OLDEST-PROMPT ${"o".repeat(200)}`, timestamp: 1 });
-				sessionManager.appendMessage({ role: "user", content: `MIDDLE-${"m".repeat(100)}-TAIL-END`, timestamp: 2 });
-				sessionManager.appendMessage({ role: "user", content: "NEWEST-PROMPT", timestamp: 3 });
-			},
-			{ savedBudget: 30 },
-		);
+		const sessionManager = archiveSession(sessionManager => {
+			sessionManager.appendMessage({ role: "user", content: `OLDEST-PROMPT ${"o".repeat(200)}`, timestamp: 1 });
+			sessionManager.appendMessage({ role: "user", content: `MIDDLE-${"m".repeat(100)}-TAIL-END`, timestamp: 2 });
+			sessionManager.appendMessage({ role: "user", content: "NEWEST-PROMPT", timestamp: 3 });
+		});
 
 		// A 30-token budget: the newest prompt (13 characters, 4 tokens) leaves 26 tokens, which cut the middle
 		// prompt at 104 characters. The oldest prompt gets no budget at all.
-		const text = retainedContextText(sessionManager);
+		const text = retainedContextText(sessionManager, 30);
 
 		expect(text).toContain("NEWEST-PROMPT");
 		expect(text).toContain(`MIDDLE-${"m".repeat(97)}`);
@@ -122,7 +119,7 @@ describe("snapcompact archive overflow", () => {
 			sessionManager.appendMessage({ role: "user", content: "SECOND-FITS", timestamp: 2 });
 		});
 
-		const text = retainedContextText(sessionManager);
+		const text = retainedContextText(sessionManager, 100);
 
 		expect(text).toContain("FIRST-FITS");
 		expect(text).toContain("SECOND-FITS");
@@ -168,15 +165,22 @@ describe("snapcompact archive overflow", () => {
 		expect(text).not.toContain("SKILL-BODY-SENTINEL");
 	});
 
+	it("rebuilds an archive written before the block with the budget that applied, zero included", () => {
+		const sessionManager = overflowingSession();
+
+		expect(retainedContextText(sessionManager, 0)).not.toContain("USER_INTENT_SENTINEL");
+		expect(retainedContextText(sessionManager, 1_000)).toContain("USER_INTENT_SENTINEL");
+	});
+
 	it("sends a newer compaction's own block in place of retained prompts, none when it keeps none", () => {
 		const prompts = (sessionManager: SessionManager) => {
 			sessionManager.appendMessage({ role: "user", content: "TYPED-PROMPT", timestamp: 1 });
 		};
-		const kept = retainedContextText(archiveSession(prompts, { userWords: "<user-words>BLOCK</user-words>" }));
+		const kept = retainedContextText(archiveSession(prompts, "<user-words>BLOCK</user-words>"));
 		expect(kept).toContain("BLOCK");
 		expect(kept).not.toContain("TYPED-PROMPT");
 
-		const none = retainedContextText(archiveSession(prompts, { userWords: "" }));
+		const none = retainedContextText(archiveSession(prompts, ""));
 		expect(none).not.toContain("TYPED-PROMPT");
 		expect(none).not.toContain("user-words");
 	});

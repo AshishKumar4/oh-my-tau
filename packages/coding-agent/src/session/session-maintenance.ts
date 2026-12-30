@@ -61,6 +61,7 @@ import {
 	pruneToolOutputs,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import { isCompactionV2PreserveData } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
 	AssistantMessage,
@@ -151,6 +152,7 @@ import {
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionMethodOrder,
+	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
 	cfgSnapcompactShape,
 } from "./context-settings";
@@ -159,7 +161,7 @@ import type { ContextReader } from "./session-stats";
 import { UserWordsCollector, userWordsTokens } from "./user-words";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 import { MODEL_SWITCH_SUPERSEDED } from "./model-switch";
-import { replayedUserTexts, replaysInContext } from "./session-context";
+import { getOpenAiRemoteCompactionPayload, replaysInContext } from "./session-context";
 import { requestCarriesImages } from "../utils/image-policy";
 
 export type CompactionCheckResult = Readonly<{
@@ -407,6 +409,8 @@ type CompactionProjectionArgs = {
 	providerReplayThroughEntryId?: string;
 	/** The user's words the entry keeps, once fitted; projections fit them to the window's budget otherwise. */
 	userWords?: string;
+	/** The model a switch compacts for (its window fitted): it reads the block, so the block fits it too. */
+	reader?: Model;
 };
 
 /** The compaction entry `args` describes, as if appended after `leaf`: what projections rebuild a context from. */
@@ -850,6 +854,7 @@ export class SessionMaintenance {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		};
 	}
 
@@ -1693,8 +1698,8 @@ export class SessionMaintenance {
 			const methodSettings = resolveMethodSettings(compactionSettings, selectedMethod);
 			// The reader inherits this pass's kept tail: keep no more than its own recovery band
 			// holds, or it compacts again on its first request.
-			const readerWindow =
-				readerModel && this.#host.modelRegistry.fitContextWindow(readerModel, this.#host.settings).contextWindow;
+			const reader = readerModel && this.#host.modelRegistry.fitContextWindow(readerModel, this.#host.settings);
+			const readerWindow = reader?.contextWindow;
 			const effectiveSettings =
 				readerModel && readerWindow
 					? {
@@ -1742,9 +1747,7 @@ export class SessionMaintenance {
 				);
 			}
 			// The reader's own tokens size the tail it inherits.
-			const tailTokenizer = readerModel
-				? this.#tokenizerFor(this.#host.modelRegistry.fitContextWindow(readerModel, this.#host.settings))
-				: this.#tokenizer;
+			const tailTokenizer = reader ? this.#tokenizerFor(reader) : this.#tokenizer;
 			let pathEntries = snapshot?.entries ?? manager.getBranch();
 			let preparation = prepareCompaction(
 				pathEntries,
@@ -1906,6 +1909,7 @@ export class SessionMaintenance {
 								1 -
 								this.#projectSnapcompactContextTokens(preparation, snapcompactResult, "", reductionOptions),
 						),
+						reader,
 					);
 					const projected = this.#projectSnapcompactContextTokens(
 						preparation,
@@ -2057,6 +2061,7 @@ export class SessionMaintenance {
 					codexCompaction,
 					providerReplayThroughEntryId,
 					userWords: selectedMethod === "snapcompact" && !fromExtension ? snapcompactUserWords : undefined,
+					reader,
 					advisorResetReason: "compact",
 					detachExtensionEmit: activeMessages !== undefined,
 				});
@@ -3242,6 +3247,8 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		/** Fitted by a caller that checked a room tighter than the window's budget. */
 		userWords?: string;
+		/** The model a switch compacts for ({@link CompactionProjectionArgs.reader}). */
+		reader?: Model;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
 	}): Promise<CompactionEntry | undefined> {
@@ -5044,6 +5051,7 @@ export class SessionMaintenance {
 		preparation: CompactionPreparation,
 		result: snapcompact.CompactionResult,
 		room: number,
+		reader?: Model,
 	): string {
 		const path = this.#pendingPath({
 			summary: result.summary,
@@ -5052,7 +5060,7 @@ export class SessionMaintenance {
 			preserveData: result.preserveData,
 			method: "snapcompact",
 		});
-		return path ? this.#userWordsWithin(path, room) : "";
+		return path ? this.#userWordsWithin(path, room, reader) : "";
 	}
 
 	/**
@@ -5102,25 +5110,51 @@ export class SessionMaintenance {
 		if (this.#host.agentKind() === "sub") return "";
 		const path = this.#pendingPath({ ...args, userWords: "" });
 		if (!path) return "";
-		return this.#userWordsWithin(path, ceiling - this.#contextTokens(path));
+		return this.#userWordsWithin(path, ceiling - this.#contextTokens(path), args.reader);
 	}
 
 	/**
 	 * The user's own words the compaction ending `path` keeps ({@link UserWordsCollector}): what the model no longer
-	 * reads after it, as the active model's tokenizer counts the block, within `room` and {@link userWordsTokens}.
+	 * reads after it, within `room` and {@link userWordsTokens}, counted by the tokenizer of the model that reads it:
+	 * the active model, or the `reader` a switch compacts for, under whose prompt budget the context must also fit.
 	 */
-	#userWordsWithin(path: readonly SessionEntry[], room: number): string {
-		const tokens = Math.min(userWordsTokens(this.#host.settings, this.#model), room);
+	#userWordsWithin(path: readonly SessionEntry[], room: number, reader?: Model): string {
+		const tokenizer = reader ? this.#tokenizerFor(reader) : this.#tokenizer;
+		const tokens = Math.min(
+			userWordsTokens(this.#host.settings, reader ?? this.#model),
+			room,
+			reader ? this.#roomAs(path, reader, tokenizer) : Number.POSITIVE_INFINITY,
+		);
 		if (this.#host.agentKind() === "sub" || tokens <= 0) return "";
+		// A V1 replacement history keeps the user's messages on the server itself.
+		const latest = getLatestCompactionEntry(path);
+		if (getOpenAiRemoteCompactionPayload(latest) && !isCompactionV2PreserveData(latest?.preserveData)) return "";
 		const inContext = replaysInContext(path);
 		const collector = new UserWordsCollector({
 			tokens,
-			count: text => this.#tokenizer.countTokens(text),
+			count: text => tokenizer.countTokens(text),
 			sessionId: this.#host.sessionManager.getSessionId(),
-			replayed: replayedUserTexts(path),
 		});
 		for (let index = path.length - 2; index >= 0 && collector.add(path[index], inContext(index)); index--);
 		return collector.render();
+	}
+
+	/**
+	 * Tokens `reader` has left under its prompt budget beside the context `path` rebuilds, as it reads that context
+	 * (without the active model's opaque reasoning) and as its tokenizer counts it: what a switch to it checks.
+	 */
+	#roomAs(path: readonly SessionEntry[], reader: Model, tokenizer: Tokenizer): number {
+		const contextWindow = reader.contextWindow ?? 0;
+		if (contextWindow <= 0) return Number.POSITIVE_INFINITY;
+		const rebuilt = buildSessionContext([...path], undefined, undefined, {
+			...this.#contextBuildOptions,
+			maxFrameDataBytes: snapcompact.frameDataBytesBudget(reader),
+			model: reader,
+		});
+		const used =
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
+			tokenizer.countMessages(rebuilt.messages, { excludeEncryptedReasoning: true });
+		return promptBudgetTokens(contextWindow, resolveModelCompactionSettings(this.#host.settings, reader)) - used;
 	}
 
 	/** The branch with the compaction `args` describes appended at its leaf; undefined for an empty branch. */

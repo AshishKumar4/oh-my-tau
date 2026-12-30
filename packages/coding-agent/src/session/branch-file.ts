@@ -8,12 +8,9 @@
  */
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { keyOf, type LineKeys, readKeys } from "./line-index";
-import { createBranchSummaryMessage, createCompactionSummaryMessage } from "./messages";
+import { keyOf, type LineKeys, readKeys } from "../remote/line-index";
 import { type SessionEntry, sessionEntryLeafId } from "./session-entries";
-import { customMessageEntryMessage } from "./transcript/transcript-entry";
 
 const FIRST_PIECE_BYTES = 1 << 20;
 /** Pieces grow to this size: few reads, and no more than this in memory at once. */
@@ -234,33 +231,4 @@ function valueAfter(source: Buffer, token: Buffer, start: number, end: number): 
 
 function isEntry(value: unknown): value is SessionEntry {
 	return typeof value === "object" && value !== null && "id" in value && "type" in value && value.type !== "session";
-}
-
-/** The message `entry` shows in a transcript, without what only a replay needs. */
-export function transcriptMessageOf(entry: SessionEntry): AgentMessage | undefined {
-	switch (entry.type) {
-		case "message": {
-			// Timed when the session took it in, as every other entry of a transcript is.
-			const message = { ...entry.message, timestamp: Date.parse(entry.timestamp) };
-			if (message.role === "assistant") {
-				return {
-					...message,
-					content: message.content.filter(block => block.type !== "redactedThinking"),
-					providerPayload: undefined,
-				};
-			}
-			return message.role === "toolResult" ? { ...message, details: undefined } : message;
-		}
-		case "custom_message":
-			return customMessageEntryMessage(entry);
-		case "compaction":
-			return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, {
-				shortSummary: entry.shortSummary,
-				method: entry.method,
-			});
-		case "branch_summary":
-			return entry.summary ? createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp) : undefined;
-		default:
-			return undefined;
-	}
 }

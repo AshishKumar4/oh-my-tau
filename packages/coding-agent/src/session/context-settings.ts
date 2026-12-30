@@ -324,6 +324,16 @@ export const cfgCompactionRemoteEndpoint = register({
 	default: undefined,
 });
 
+/**
+ * Token budget of the user prompts kept beside a snapcompact archive written before `CompactionEntry.userWords`: those
+ * entries are rebuilt with the budget they were sent with. New compactions keep {@link cfgCompactionUserWordsTokens}.
+ */
+export const cfgCompactionV2RetainedMessageBudget = register({
+	id: "compaction.v2RetainedMessageBudget",
+	type: "number",
+	default: 64000,
+});
+
 /** Most tokens of the user's own words a compaction keeps in context; at most 2% of the model's window. */
 export const cfgCompactionUserWordsTokens = register({
 	id: "compaction.userWordsTokens",

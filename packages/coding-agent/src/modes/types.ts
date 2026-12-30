@@ -105,6 +105,8 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** What the user typed, before input hooks rewrote it (`PromptOptions.typed`). */
+	typed?: string;
 };
 
 /**
@@ -125,6 +127,8 @@ export type YieldCompaction = ConversationPosition & {
 export type SubmittedUserInput = {
 	text: string;
 	richText?: readonly RichTextPart[];
+	/** What the user typed, before input hooks and commands rewrote it (`PromptOptions.typed`). */
+	typed?: string;
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
 	images?: ImageContent[];
@@ -884,7 +888,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typed?: string },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -929,6 +933,7 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			typed?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;

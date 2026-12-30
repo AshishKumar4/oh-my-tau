@@ -116,9 +116,7 @@ function shownWords(text: string): Pick<KeptWords, "text" | "cut"> {
 function cutMiddle(text: string, head: number, tail: number): Pick<KeptWords, "text" | "cut"> {
 	if (text.length <= head + tail) return { text, cut: 0 };
 	const headEnd = isHighSurrogate(text.charCodeAt(head - 1)) ? head - 1 : head;
-	const tailStart = isLowSurrogate(text.charCodeAt(text.length - tail))
-		? text.length - tail + 1
-		: text.length - tail;
+	const tailStart = isLowSurrogate(text.charCodeAt(text.length - tail)) ? text.length - tail + 1 : text.length - tail;
 	const cut = tailStart - headEnd;
 	return { text: `${text.slice(0, headEnd)}\n[… ${cut} characters …]\n${text.slice(tailStart)}`, cut };
 }
@@ -149,8 +147,6 @@ export interface UserWordsCollectorOptions {
 	count: (text: string) => number;
 	/** The journal's id of the session, for the block's pointers. */
 	sessionId: string;
-	/** Texts of user messages the context still sends without their entries (a replacement history's). */
-	replayed?: ReadonlySet<string>;
 }
 
 /**
@@ -197,7 +193,7 @@ export class UserWordsCollector {
 		}
 		if (inContext) return true;
 		const words = userWordsOfEntry(entry);
-		if (!words || this.#options.replayed?.has(words.text)) return true;
+		if (!words) return true;
 		const verdict = this.#verdicts.get(entry.id);
 		if (verdict === false) {
 			this.#left++;

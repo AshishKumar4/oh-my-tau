@@ -332,16 +332,6 @@ describe("history:// protocol", () => {
 		);
 	});
 
-	it("reads the caller's live branch while its session file is not written yet", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
-		const branch = currentBranchFixture();
-		const resource = await InternalUrlRouter.instance().resolve("history://current?turns=-1", {
-			sessionFile: tmp.join("not-written-yet.jsonl"),
-			session: { sessionManager: { getBranch: () => branch } } as unknown as ToolSession,
-		});
-		expect(resource.content).toContain("latest raw request survives");
-	});
-
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/full", {
@@ -433,41 +423,6 @@ describe("history:// protocol", () => {
 		expect(resource.content).toContain("parked reply");
 		expect(resource.sourcePath).toBe(sessionFile);
 		expect(resource.notes?.join("\n")).toContain("read-only");
-	});
-
-	it("history://<id> numbers every turn of the branch, compacted ones included, and names who asked", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
-		const sessionFile = path.join(tmp.path(), "compacted.jsonl");
-		await Bun.write(
-			sessionFile,
-			sessionJsonl("compacted-session", [
-				{ type: "message", id: "u1", message: userMessage("first request before compaction") },
-				{ type: "message", id: "a1", message: assistant([{ type: "text", text: "first answer" }]) },
-				{ type: "compaction", id: "c1", summary: "summary", firstKeptEntryId: "a1", tokensBefore: 10 },
-				{
-					type: "message",
-					id: "u2",
-					message: { ...userMessage("parent agent task", 3), attribution: "agent" },
-				},
-				{ type: "message", id: "a2", message: assistant([{ type: "text", text: "second answer" }]) },
-			]),
-		);
-		AgentRegistry.global().register({
-			id: "Compacted",
-			displayName: "task",
-			kind: "sub",
-			session: null,
-			sessionFile,
-			status: "parked",
-		});
-
-		const whole = await InternalUrlRouter.instance().resolve("history://Compacted");
-		expect(whole.content).toContain("2 turns");
-		expect(whole.content).toMatch(/#1 · [^\n]*user: first request before compaction/);
-		expect(whole.content).toMatch(/#2 · [^\n]*agent: parent agent task/);
-		const first = await InternalUrlRouter.instance().resolve("history://Compacted?turns=1");
-		expect(first.content).toContain("first answer");
-		expect(first.content).not.toContain("second answer");
 	});
 
 	it("rejects an unknown id with the list of known agents", async () => {

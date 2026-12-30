@@ -51,9 +51,12 @@ function verdicts(manager: SessionManager): UserWordsVerdict[] {
 
 function judgeOver(manager: SessionManager, options: { answer?: Answer; failing?: readonly string[] } = {}) {
 	const asked: string[] = [];
-	let scope = 0;
+	let transitioning = false;
 	const judge = new UserWordsJudge({
-		scope: () => scope,
+		conversation: () =>
+			transitioning
+				? undefined
+				: { session: manager.getSessionId(), onBranch: id => manager.getBranch().some(entry => entry.id === id) },
 		branch: () => manager.getBranch(),
 		tokens: () => 10_000,
 		count,
@@ -64,7 +67,13 @@ function judgeOver(manager: SessionManager, options: { answer?: Answer; failing?
 			manager.appendCustomEntry(USER_WORDS_VERDICT_TYPE, verdict);
 		},
 	});
-	return { judge, asked, transition: () => scope++ };
+	return {
+		judge,
+		asked,
+		transition: () => {
+			transitioning = true;
+		},
+	};
 }
 
 describe("verdicts on the user's messages", () => {
@@ -142,6 +151,34 @@ describe("verdicts on the user's messages", () => {
 		const pass = judge.judgeUnjudged();
 		// The first message is out with the small model when the session moves on.
 		transition();
+		answered.resolve(0);
+		await pass;
+
+		expect(asked).toHaveLength(1);
+		expect(verdicts(manager)).toEqual([]);
+	});
+
+	it("starts no pass while the session changes", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "first message", timestamp: 1 });
+		const { judge, asked, transition } = judgeOver(manager);
+
+		transition();
+		await judge.judgeUnjudged();
+
+		expect(asked).toEqual([]);
+		expect(verdicts(manager)).toEqual([]);
+	});
+
+	it("sends and records nothing more of a branch a rewind left while a model was asked", async () => {
+		const manager = SessionManager.inMemory();
+		const first = manager.appendMessage({ role: "user", content: "first message", timestamp: 1 });
+		manager.appendMessage({ role: "user", content: "second message", timestamp: 2 });
+		const answered = Promise.withResolvers<number>();
+		const { judge, asked } = judgeOver(manager, { answer: () => answered.promise });
+
+		const pass = judge.judgeUnjudged();
+		manager.branch(first);
 		answered.resolve(0);
 		await pass;
 

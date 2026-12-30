@@ -175,6 +175,7 @@ export const summarizeCodeAsync = nativeBindings.summarizeCodeAsync ?? missingNa
 export const supportsLanguage = nativeBindings.supportsLanguage ?? missingNativeExport("supportsLanguage");
 export const transcriptCalls = nativeBindings.transcriptCalls ?? missingNativeExport("transcriptCalls");
 export const transcriptGrep = nativeBindings.transcriptGrep ?? missingNativeExport("transcriptGrep");
+export const transcriptMessages = nativeBindings.transcriptMessages ?? missingNativeExport("transcriptMessages");
 export const transcriptStats = nativeBindings.transcriptStats ?? missingNativeExport("transcriptStats");
 export const translateWindowsAltGrSequence = nativeBindings.translateWindowsAltGrSequence ?? missingNativeExport("translateWindowsAltGrSequence");
 export const truncateToTokens = nativeBindings.truncateToTokens ?? missingNativeExport("truncateToTokens");
@@ -361,6 +362,13 @@ export const ThinkingReplay = {
 	Dropped: 2,
 	Demoted: 3,
 	SignatureGated: 4,
+};
+export const TranscriptRecordKind = {
+	User: "user",
+	Assistant: "assistant",
+	Thinking: "thinking",
+	Call: "call",
+	Result: "result",
 };
 export const TranscriptSource = {
 	User: "user",

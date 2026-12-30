@@ -131,7 +131,7 @@ const migrationCases: MigrationCase[] = [
 	[
 		{ compaction: { v2RetainedMessageBudget: 8000 } },
 		{ "compaction.userWordsTokens": 8000 },
-		{ compaction: { userWordsTokens: 8000, v2RetainedMessageBudget: undefined } },
+		{ compaction: { userWordsTokens: 8000, v2RetainedMessageBudget: 8000 } },
 	],
 	[{ inspect_image: { mode: "on", timeoutMs: 42 } }, { "images.questionTimeoutMs": 42 }, { inspect_image: undefined }],
 	// Full-size images are an opt-in under the new key: an old `autoResize: false` must not carry over.

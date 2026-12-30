@@ -1,14 +1,13 @@
 /**
- * Transcript render worker thread: reads a transcript file and renders it as `history://`, `session://` and
- * `archive.transcript` show it, off its host's event loop. A transcript runs past a gigabyte, and parsing one froze
- * the UI for seconds.
+ * Transcript render worker thread: reads a transcript file and renders it as `history://` shows it, off its host's
+ * event loop. A subagent transcript can run to hundreds of megabytes, and parsing one froze the UI for seconds.
  * Spawned by `renderTranscriptFile` through the CLI host's `__omp_worker_transcript_render` selector, or loaded
  * directly outside a CLI host.
  */
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { readTranscriptView } from "./transcript-file";
-import type { TranscriptView, TranscriptViewOptions } from "./transcript-view";
+import { loadSessionMessagesReadOnly } from "./session-loader";
+import { renderTranscriptMessages, type TranscriptViewOptions } from "./transcript-view";
 
 export type TranscriptRenderWorkerInbound =
 	| { type: "ping" }
@@ -16,7 +15,7 @@ export type TranscriptRenderWorkerInbound =
 
 export type TranscriptRenderWorkerOutbound =
 	| { type: "pong" }
-	| { type: "rendered"; id: number; view: TranscriptView }
+	| { type: "rendered"; id: number; text: string }
 	| { type: "error"; id: number; error: string };
 
 if (!parentPort) throw new Error("transcript render worker: missing parentPort");
@@ -27,6 +26,10 @@ function send(message: TranscriptRenderWorkerOutbound): void {
 	port.postMessage(message);
 }
 
+async function render(file: string, options: TranscriptViewOptions): Promise<string> {
+	return renderTranscriptMessages(await loadSessionMessagesReadOnly(file), options).text;
+}
+
 function handle(data: unknown): void {
 	const message = data as TranscriptRenderWorkerInbound;
 	switch (message.type) {
@@ -34,8 +37,8 @@ function handle(data: unknown): void {
 			send({ type: "pong" });
 			return;
 		case "render":
-			readTranscriptView(message.file, message.options).then(
-				view => send({ type: "rendered", id: message.id, view }),
+			render(message.file, message.options).then(
+				text => send({ type: "rendered", id: message.id, text }),
 				error =>
 					send({ type: "error", id: message.id, error: error instanceof Error ? error.message : String(error) }),
 			);

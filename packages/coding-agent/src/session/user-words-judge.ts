@@ -6,8 +6,10 @@
  * message it leaves out frees room, so the next pass reaches further back. A message is left out only on a clear "no":
  * a long one, an answer to the agent's question, an unsure, failed or missing model leave it in. The small model's
  * provider reads the message, whichever provider the session runs on; a session that keeps no file sends nothing. A
- * pass belongs to the conversation it started in: a switch of session, a `/clear` or a step in the tree ends it, and
- * nothing of it is sent or recorded after. The compaction never waits: it reads the verdicts written before it.
+ * pass belongs to the conversation it started in: none starts while a transition (a switch of session, a `/clear`, a
+ * step in the tree) is under way, and before each request and each write it checks that no transition is, that the
+ * session is the same and that the branch it read is still the session's (a rewind leaves it). The compaction never
+ * waits: it reads the verdicts written before it.
  */
 import { type Judge, judgeQuestions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -28,9 +30,17 @@ const JUDGE_ROLES = ["@smol", "@tiny"];
 /** One verdict waits at most this long for a model. */
 const VERDICT_TIMEOUT_MS = 60_000;
 
+/** The conversation a session holds. */
+export interface JudgedConversation {
+	/** The session's journal id. */
+	session: string;
+	/** Whether entry `id` is on the session's branch. */
+	onBranch(id: string): boolean;
+}
+
 export interface UserWordsJudgeHost {
-	/** The conversation the session holds: any change of session, `/clear` or step in the tree gives another value. */
-	scope(): number;
+	/** The conversation the session holds; undefined while a transition (a switch, `/clear`, a step in the tree) runs. */
+	conversation(): JudgedConversation | undefined;
 	/** The session's branch, root first. */
 	branch(): readonly SessionEntry[];
 	/** Tokens the block may hold now. */
@@ -57,13 +67,22 @@ export class UserWordsJudge {
 
 	/** Judges what the block could hold now and has no verdict, unless a pass still runs; settles when it ends. */
 	async judgeUnjudged(): Promise<void> {
-		if (this.#pass || this.#disposed) return;
+		const started = this.#host.conversation();
+		if (this.#pass || this.#disposed || !started) return;
 		const pass = new AbortController();
 		this.#pass = pass;
-		const scope = this.#host.scope();
-		const holds = () => !pass.signal.aborted && this.#host.scope() === scope;
+		const branch = this.#host.branch();
+		const leaf = branch.at(-1)?.id;
+		const holds = (): boolean => {
+			const now = this.#host.conversation();
+			return (
+				!pass.signal.aborted &&
+				now !== undefined &&
+				now.session === started.session &&
+				(leaf === undefined || now.onBranch(leaf))
+			);
+		};
 		try {
-			const branch = this.#host.branch();
 			const collector = new UserWordsCollector({
 				tokens: this.#host.tokens(),
 				count: text => this.#host.count(text),

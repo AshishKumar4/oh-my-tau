@@ -453,6 +453,7 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					...(input.typed !== undefined && { typed: input.typed }),
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));

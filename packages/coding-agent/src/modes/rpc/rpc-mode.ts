@@ -1966,12 +1966,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
+			// What the client sent, when input hooks or a command rewrote it: the user's words.
+			const typed = () => (text === command.message ? {} : { typed: command.message });
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, typed());
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, typed());
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -2058,6 +2060,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
+						...typed(),
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),

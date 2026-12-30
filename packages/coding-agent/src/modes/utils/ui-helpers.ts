@@ -1309,7 +1309,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typed?: string },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1318,6 +1318,7 @@ export class UiHelpers {
 			mode,
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
+			...(options?.typed === undefined ? {} : { typed: options.typed }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
@@ -1351,9 +1352,13 @@ export class UiHelpers {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
 		}
+		// What the user typed, when input hooks or a command rewrote it.
+		const typed = message.typed ?? message.text;
+		const rewritten = (sent: string) => (sent === typed ? {} : { typed });
 		if (typeof builtin === "string") {
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
+				...rewritten(builtin),
 				images: message.images,
 				richText: text.endsWith(builtin)
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
@@ -1376,11 +1381,15 @@ export class UiHelpers {
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				...rewritten(text),
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, ...rewritten(message.text) };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>

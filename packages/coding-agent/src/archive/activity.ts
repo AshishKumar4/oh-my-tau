@@ -4,35 +4,29 @@
  * reads them in parallel off the JS thread and filters records by time, tool, and regex.
  */
 import * as fs from "node:fs";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	type TranscriptCallFilter,
 	type TranscriptFile,
 	type TranscriptHeader,
+	type TranscriptRecord,
+	type TranscriptRecordKind,
 	type TranscriptRegexFlags,
 	type TranscriptSource,
 	TranscriptStatsKey,
 	transcriptCalls,
 	transcriptGrep,
+	transcriptMessages,
 	transcriptStats,
 } from "@oh-my-pi/pi-natives";
 import { ToolError } from "../tools/tool-errors";
 import { previewLine, shortenPath } from "../utils/render-utils";
 import { formatCount, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { type BranchLine, branchLines } from "../session/branch-file";
-import {
-	type ConversationRecord,
-	ConversationSorter,
-	conversationMessageOf,
-	userWordsOf,
-} from "../session/conversation";
+import { type ConversationKind, readConversation } from "../session/conversation";
 import { listStatedSessionFiles, parseSessionFileName } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
 import { listSubSessionFiles } from "../session/sub-sessions";
-import { contentToText } from "../session/session-history-format";
-import { inWindow, type TimeWindow } from "../session/time-window";
-import { USER_TURN_CUSTOM_TYPES } from "../session/transcript/messages";
-import { parseCallArgs } from "../session/transcript-view";
+import type { TimeWindow } from "../session/time-window";
+import { parseCallArgs, type TranscriptKind } from "../session/transcript-view";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { type ArchiveScope, type ArchiveView, ago, listing, resolveSessionFile, scopeLabel, shortId } from "./archive";
 
@@ -87,37 +81,29 @@ export interface ArchiveStat {
 	errors: number;
 }
 
-/**
- * A kind of transcript record: the user's own words, an answer to them (the text that ends a turn, asks the user
- * something, or was the last the user read before writing again), other reply text, thinking, a tool call, a result.
- */
-export type ArchiveMessageKind = "user" | "answer" | "assistant" | "thinking" | "call" | "result";
-
-/** Every kind, in the order a message yields them. */
-const ARCHIVE_MESSAGE_KINDS: readonly ArchiveMessageKind[] = [
-	"user",
-	"answer",
-	"assistant",
-	"thinking",
-	"call",
-	"result",
-];
-
 /** One record of a transcript, whole. */
 export interface ArchiveMessage {
 	entry: string | null;
 	at: string | null;
-	kind: ArchiveMessageKind;
+	kind: TranscriptRecordKind;
 	/** Message or result text; `null` for calls. */
 	text: string | null;
-	/** The question a user's answer replies to, or the questions an answer asks. */
-	question: string | null;
-	/** Of an answer: whether it answered the user or something else that started its turn ({@link ConversationRecord.to}). */
-	to: "user" | "notice" | null;
 	tool: string | null;
 	callId: string | null;
 	args: Record<string, unknown> | null;
 	isError: boolean | null;
+}
+
+/** One message of a session's conversation, whole: the user's own words, or an answer to them. */
+export interface ArchiveConversationMessage {
+	entry: string;
+	at: string | null;
+	kind: ConversationKind;
+	text: string;
+	/** The question a user's answer replies to, or the questions an answer asks. */
+	question: string | null;
+	/** Of an answer: whether it answered the user or something else that started its turn (`ConversationRecord.to`). */
+	to: "user" | "notice" | null;
 }
 
 /** An {@link ArchiveScope}, plus the subagent transcripts of its sessions when `subagents`. */
@@ -125,12 +111,22 @@ export interface ActivityScope extends ArchiveScope {
 	subagents: boolean;
 }
 
-/** What {@link archiveMessages} reads of one transcript: the newest `limit` records of `kinds` (all when omitted). */
+/** What {@link readTranscript} reads of one transcript: the newest `limit` records of `kinds` (all when omitted). */
 export interface TranscriptReadOptions {
-	kinds?: readonly ArchiveMessageKind[];
+	kinds?: readonly TranscriptKind[];
 	window?: TimeWindow;
 	limit: number;
 	signal?: AbortSignal;
+}
+
+/** What {@link archiveConversation} reads of one session: the newest `limit` messages of `kinds`. */
+export interface ConversationReadOptions extends Omit<TranscriptReadOptions, "kinds"> {
+	kinds: readonly ConversationKind[];
+}
+
+/** Whether `kinds` asks for the conversation ({@link archiveConversation}) rather than transcript records. */
+export function isConversationRead(kinds: readonly string[] | undefined): kinds is readonly ConversationKind[] {
+	return kinds?.includes("answer") ?? false;
 }
 
 /** The transcripts a view reads, in scanner order, with where each came from. */
@@ -287,8 +283,7 @@ export async function archiveStats(
 
 /**
  * The newest `limit` records of `kinds` in one transcript, whole, oldest first: a session by id prefix, or any
- * transcript file (subagents included). The branch the file selects is read from its end, as far back as the records
- * need.
+ * transcript file (subagents included).
  *
  * @throws {ToolError} when no session or several match, or the file is not readable.
  */
@@ -296,39 +291,17 @@ export async function archiveMessages(
 	idOrFile: string,
 	options: TranscriptReadOptions,
 ): Promise<ArchiveView<ArchiveMessage[]>> {
-	const file = await readableSessionFile(idOrFile);
-	const kinds = new Set(options.kinds ?? ARCHIVE_MESSAGE_KINDS);
-	const sorter = new ConversationSorter();
-	/** Newest first: each message, with the answer its text was. */
-	const read: { entry: string; message: AgentMessage; answer: ConversationRecord | undefined }[] = [];
-	let found = 0;
-	/** The read has every record it returns: the newest `limit`, or all since the window opened. */
-	let enough = false;
-	for await (const line of branchLines(file, options.signal)) {
-		if (!mayYield(line, kinds)) continue;
-		const entry = line.entry();
-		const message = entry && conversationMessageOf(entry);
-		if (!message) continue;
-		// The journal's own time: a queued message can carry an older one than the entry before it.
-		if (options.window?.since !== undefined && line.type === "message" && message.timestamp < options.window.since) {
-			enough = true;
-		}
-		const record = sorter.add(line.id, message);
-		const answer = record?.kind === "answer" ? record : undefined;
-		read.push({ entry: line.id, message, answer });
-		if (inWindow(message.timestamp, options.window)) {
-			for (const shown of recordsOf(line.id, message, answer)) if (kinds.has(shown.kind)) found++;
-			if (found >= options.limit) enough = true;
-		}
-		// Answers learn whom they answered from the user's words before them.
-		if (enough && (!kinds.has("answer") || record?.kind === "user")) break;
-	}
-	const records: ArchiveMessage[] = [];
-	for (const { entry, message, answer } of read.toReversed()) {
-		if (!inWindow(message.timestamp, options.window)) continue;
-		for (const record of recordsOf(entry, message, answer)) if (kinds.has(record.kind)) records.push(record);
-	}
-	records.splice(0, Math.max(0, records.length - options.limit));
+	const { file, records: found } = await readTranscript(idOrFile, options);
+	const records = found.map((record): ArchiveMessage => ({
+		entry: record.entry ?? null,
+		at: isoTime(record.at),
+		kind: record.kind,
+		text: record.text ?? null,
+		tool: record.tool ?? null,
+		callId: record.callId ?? null,
+		args: record.args === undefined ? null : parseCallArgs(record.args),
+		isError: record.isError ?? null,
+	}));
 	const lines =
 		records.length === 0
 			? [`No messages in ${shortenPath(file)}.`]
@@ -346,11 +319,51 @@ export async function archiveMessages(
 }
 
 /**
+ * The newest `limit` messages of `kinds` of one session's conversation, whole, oldest first, as
+ * `session://<id>/conversation` reads them: the user's own words and the answers to them, with whom each answered.
+ *
+ * @throws {ToolError} when no session or several match, or the file is not readable.
+ */
+export async function archiveConversation(
+	idOrFile: string,
+	options: ConversationReadOptions,
+): Promise<ArchiveView<ArchiveConversationMessage[]>> {
+	const file = await readableSessionFile(idOrFile);
+	const found = await readConversation(file, {
+		...options.window,
+		kinds: options.kinds,
+		limit: options.limit,
+		notices: true,
+		signal: options.signal,
+	});
+	const records = found.map((record): ArchiveConversationMessage => ({
+		entry: record.entry,
+		at: isoTime(record.at),
+		kind: record.kind,
+		text: record.text,
+		question: record.question ?? null,
+		to: record.to ?? null,
+	}));
+	const lines =
+		records.length === 0
+			? [`No conversation in ${shortenPath(file)}.`]
+			: [`Conversation of ${shortenPath(file)}, newest ${formatCount("message", records.length)}, oldest first:`];
+	const listed = records.slice(-LISTED_RECORDS);
+	if (listed.length < records.length) lines.push(`… ${records.length - listed.length} older in the returned records`);
+	for (const message of listed) {
+		const when = message.at ? ago(message.at) : "undated";
+		const kind = message.to === "notice" ? "answer to a notice" : message.kind;
+		lines.push(`- ${when} · ${kind}: ${previewLine(message.text, PREVIEW_WIDTH)}`);
+	}
+	return { text: lines.join("\n"), records };
+}
+
+/**
  * The session file of a session id prefix, or `idOrFile` itself when absolute, once it is known to exist.
  *
  * @throws {ToolError} when no session or several match, or the file is not readable.
  */
-export async function readableSessionFile(idOrFile: string): Promise<string> {
+async function readableSessionFile(idOrFile: string): Promise<string> {
 	const file = await resolveSessionFile(idOrFile);
 	try {
 		await fs.promises.stat(file);
@@ -361,72 +374,26 @@ export async function readableSessionFile(idOrFile: string): Promise<string> {
 	return file;
 }
 
-/** Whether a branch line may yield a record of `kinds`, from what its head shows. */
-function mayYield(line: BranchLine, kinds: ReadonlySet<ArchiveMessageKind>): boolean {
-	// The user's words settle which reply text answered them.
-	const words = kinds.has("user") || kinds.has("answer") || kinds.has("assistant");
-	if (line.type === "custom_message")
-		return words && (line.customType === undefined || USER_TURN_CUSTOM_TYPES.has(line.customType));
-	if (line.type !== "message") return line.type === undefined;
-	switch (line.role) {
-		case "user":
-			return words;
-		case "assistant":
-			return kinds.has("answer") || kinds.has("assistant") || kinds.has("thinking") || kinds.has("call");
-		case "toolResult":
-			return kinds.has("result") || (words && (line.toolName === undefined || line.toolName === "ask"));
-		default:
-			return line.role === undefined;
-	}
-}
-
-/** The records of one message, in order; `answer` is the conversation layer's record when its text answered. */
-function recordsOf(entry: string, message: AgentMessage, answer: ConversationRecord | undefined): ArchiveMessage[] {
-	const base = {
-		entry,
-		at: isoTime(message.timestamp),
-		question: null,
-		to: null,
-		tool: null,
-		callId: null,
-		args: null,
-		isError: null,
-	};
-	const records: ArchiveMessage[] = [];
-	const words = userWordsOf(message);
-	if (words) records.push({ ...base, kind: "user", text: words.text, question: words.question ?? null });
-	if (message.role === "assistant") {
-		const thinking: string[] = [];
-		const replies: string[] = [];
-		for (const block of message.content) {
-			if (block.type === "thinking" && block.thinking.trim()) thinking.push(block.thinking.trim());
-			else if (block.type === "text" && block.text.trim()) replies.push(block.text.trim());
-		}
-		if (thinking.length > 0) records.push({ ...base, kind: "thinking", text: thinking.join("\n\n") });
-		if (answer) {
-			records.push({
-				...base,
-				kind: "answer",
-				text: answer.text,
-				question: answer.question ?? null,
-				to: answer.to ?? null,
-			});
-		} else if (replies.length > 0) records.push({ ...base, kind: "assistant", text: replies.join("\n") });
-		for (const block of message.content) {
-			if (block.type !== "toolCall") continue;
-			records.push({ ...base, kind: "call", text: null, tool: block.name, callId: block.id, args: block.arguments });
-		}
-	} else if (message.role === "toolResult") {
-		records.push({
-			...base,
-			kind: "result",
-			text: contentToText(message.content),
-			tool: message.toolName,
-			callId: message.toolCallId,
-			isError: message.isError,
-		});
-	}
-	return records;
+/**
+ * The newest `limit` records of one transcript, oldest first, with the file they came from: a session by id prefix,
+ * or any transcript file.
+ *
+ * @throws {ToolError} when no session or several match, or the file is not readable.
+ */
+export async function readTranscript(
+	idOrFile: string,
+	options: TranscriptReadOptions,
+): Promise<{ file: string; records: TranscriptRecord[] }> {
+	const file = await readableSessionFile(idOrFile);
+	const records = await transcriptMessages({
+		path: file,
+		// The native string enum's values are these names.
+		kinds: options.kinds as readonly string[] as TranscriptRecordKind[] | undefined,
+		...options.window,
+		limit: options.limit,
+		signal: options.signal,
+	});
+	return { file, records };
 }
 
 /**

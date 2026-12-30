@@ -256,6 +256,22 @@ describe("the user's own words a compaction keeps", () => {
 		expect(block).toMatch(/conversation\?until=\d{4}-\d\d-\d\dT/);
 	});
 
+	it("fits the model a switch compacts for, which reads the block", async () => {
+		// 2% of a 100k window: 2,000 tokens, where the active 1M window allows the whole setting.
+		const reader = pinnedModel("anthropic", "claude-opus-5-5", 100_000);
+		const session = sessionWith(OPUS, {}, manager => {
+			for (let i = 0; i < 60; i++) say(manager, OPUS, `WORDS-${String(i).padStart(2, "0")} ${"rule ".repeat(60)}`);
+		});
+		stubSummary();
+
+		await session.compact(undefined, { readerModel: reader });
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(block).toContain("WORDS-59");
+		expect(block).not.toContain("WORDS-00");
+		expect(session.agent.tokenizer.countTokens(block)).toBeLessThanOrEqual(2_000);
+	});
+
 	it("takes only the room a compaction leaves: it shrinks rather than turn a small one away", async () => {
 		const session = sessionWith(OPUS, { "compaction.methodOrder": ["soft"] }, manager => {
 			for (let i = 0; i < 40; i++) {
@@ -325,15 +341,18 @@ describe("the user's own words a compaction keeps", () => {
 		);
 
 		await session.prompt("/review auth");
+		// An input hook wrote this one before the session took it: the terminal and RPC hand over what was typed.
+		await session.prompt("REWRITTEN BY A HOOK", { typed: "typed before the hook" });
 		await session.followUp("/review db");
+		await session.followUp("REWRITTEN AGAIN", undefined, { typed: "typed again" });
 
 		const sent = session.sessionManager
 			.getBranch()
 			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
 		expect(JSON.stringify(sent)).toContain("TEMPLATE-BODY review auth");
-		expect(sent.map(message => userWordsOf(message)?.text)).toEqual(["/review auth"]);
+		expect(sent.map(message => userWordsOf(message)?.text)).toEqual(["/review auth", "typed before the hook"]);
 		const queued = session.agent.peekFollowUpQueue().flatMap(message => (message.role === "user" ? [message] : []));
-		expect(queued.map(message => userWordsOf(message)?.text)).toEqual(["/review db"]);
+		expect(queued.map(message => userWordsOf(message)?.text)).toEqual(["/review db", "typed again"]);
 		// The session's converter, which every provider request goes through, leaves it out.
 		expect(JSON.stringify(convertToLlm(sent))).toContain("TEMPLATE-BODY review auth");
 		expect(JSON.stringify(convertToLlm(sent))).not.toContain("authored");
@@ -359,34 +378,36 @@ describe("the user's own words a compaction keeps", () => {
 		expect(blockAt(session)).toBe(-1);
 	});
 
-	it("leaves out what an OpenAI V1 replacement history still sends", async () => {
+	it("keeps no block beside an OpenAI V1 replacement history, whose server keeps the user's messages", async () => {
 		const gpt = getBundledModel("openai", "gpt-5.4");
 		if (!gpt) throw new Error("Expected bundled openai/gpt-5.4");
 		const session = sessionWith(OPUS, {}, manager => {
 			say(manager, OPUS, "V1-KEPT-BY-SERVER");
-			say(manager, OPUS, "V1-ONLY-IN-BLOCK");
 			say(manager, OPUS, "FILLER");
 		});
-		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
-			summary: "remote",
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: preparation.tokensBefore,
-			preserveData: {
-				openaiRemoteCompaction: {
-					provider: gpt.provider,
-					replacementHistory: [
-						{ type: "message", role: "user", content: [{ type: "input_text", text: "V1-KEPT-BY-SERVER" }] },
-						{ type: "compaction", encrypted_content: "opaque" },
-					],
-				},
-			},
-		}));
+		const remote = (replacementHistory: Record<string, unknown>[], version?: string) =>
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "remote",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				preserveData: { openaiRemoteCompaction: { provider: gpt.provider, replacementHistory, version } },
+			}));
+		const items = [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "V1-KEPT-BY-SERVER" }] },
+			{ type: "compaction", encrypted_content: "opaque" },
+		];
 
+		remote(items);
 		await session.compact();
+		expect(compactions(session).at(-1)?.userWords).toBe("");
 
-		const block = compactions(session).at(-1)?.userWords ?? "";
-		expect(block).toContain("V1-ONLY-IN-BLOCK");
-		expect(block).not.toContain("V1-KEPT-BY-SERVER");
+		// A V2 history keeps none of them: the block holds them.
+		vi.restoreAllMocks();
+		say(session.sessionManager, OPUS, "AFTER-V1");
+		say(session.sessionManager, OPUS, "FILLER");
+		remote(items.slice(1), "v2");
+		await session.compact();
+		expect(compactions(session).at(-1)?.userWords).toContain("AFTER-V1");
 	});
 
 	it("rides after OpenAI's replacement history as a user turn of its own", () => {

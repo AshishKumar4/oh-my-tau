@@ -7,6 +7,8 @@ import type { PromptFollowUp } from "./agent-session-types";
 export interface PreparedFollowUp {
 	modelText: string;
 	rawText: string;
+	/** What the user typed when a template wrote the item (`UserMessage.authored`). */
+	authored?: string;
 	richText?: readonly RichTextPart[];
 	content: (TextContent | ImageContent)[];
 	images?: readonly ImageContent[];

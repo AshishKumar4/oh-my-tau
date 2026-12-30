@@ -31,9 +31,12 @@ const ASK_TOOL = "ask";
 /** How an answer ended: with the turn, with a question to the user, or with the user writing again. */
 export type AnswerEnding = "turn" | "ask" | "interjected";
 
+/** The user's own words, or an answer to them. */
+export type ConversationKind = "user" | "answer";
+
 /** One message of the conversation layer, whole. */
 export interface ConversationRecord {
-	kind: "user" | "answer";
+	kind: ConversationKind;
 	/** Entry id in the session file. */
 	entry: string;
 	/** Unix milliseconds the message was written. */
@@ -224,51 +227,67 @@ export class ConversationSorter {
 	}
 }
 
-/** What part of a session's conversation layer to read: a time window, or what came after an entry. */
+/**
+ * What part of a session's conversation layer to read: a time window, what came after an entry, or the newest
+ * `limit` messages.
+ */
 export interface ConversationRead extends TimeWindow {
 	/** Only what came after this entry: the conversation from where a reader left it. */
 	after?: string;
 	/** Answers to notices too, not only those to the user. */
 	notices?: boolean;
+	/** Only these kinds; both when omitted. */
+	kinds?: readonly ConversationKind[];
+	/** Only the newest this many messages of what the rest selects. */
+	limit?: number;
 	signal?: AbortSignal;
 }
 
 /**
  * The conversation layer of the session file `file`, oldest first, whole: the branch the file selects, read from its
- * end only as far back as `read` needs, and on to the user's words before that, which tell whom the first answer in it
- * answered. An answer that waits on what comes next is not in it yet.
+ * end only as far back as `read` needs, and on to the user's words before that, which tell whom the oldest answer in
+ * it answered. An answer that waits on what comes next is not in it yet.
  *
  * @throws {ToolError} when `read.after` names no entry of the branch.
  */
 export async function readConversation(file: string, read: ConversationRead = {}): Promise<ConversationRecord[]> {
+	const selects = (record: ConversationRecord): boolean =>
+		inWindow(record.at, read) &&
+		(read.kinds?.includes(record.kind) ?? true) &&
+		(read.notices === true || record.to !== "notice");
 	const sorter = new ConversationSorter();
 	/** Newest first. */
 	const records: ConversationRecord[] = [];
-	/** How many records came after `read.after`. */
+	/** How many records came after `read.after`, once it is read. */
 	let afterAt: number | undefined;
-	let passed = false;
+	let beforeSince = false;
+	/** Selected records whom the user's words before them settled. */
+	let selected = 0;
+	/** Index in `records` of the newest record the user's words have not settled yet. */
+	let unsettled = 0;
 	for await (const line of branchLines(file, read.signal)) {
-		if (line.id === read.after) {
-			afterAt = records.length;
-			passed = true;
-		}
+		if (line.id === read.after) afterAt = records.length;
 		const message = conversationLineMessage(line);
 		if (!message) continue;
 		// The journal's own time: a queued message can carry an older one than the entry before it.
-		if (read.since !== undefined && line.type === "message" && message.timestamp < read.since) passed = true;
+		if (read.since !== undefined && line.type === "message" && message.timestamp < read.since) beforeSince = true;
 		const record = sorter.add(line.id, message);
 		if (!record) continue;
 		records.push(record);
-		// Past the start, the user's words before it tell whom the oldest answer in it answered.
-		if (passed && record.kind === "user") break;
+		if (record.kind !== "user") continue;
+		// The user's words settle whom every answer after them answered.
+		selected += records.slice(unsettled, afterAt).filter(selects).length;
+		unsettled = records.length;
+		const atStart =
+			(read.after !== undefined || read.since !== undefined) &&
+			(read.after === undefined || afterAt !== undefined) &&
+			(read.since === undefined || beforeSince);
+		if (atStart || (read.limit !== undefined && selected >= read.limit)) break;
 	}
 	if (read.after !== undefined && afterAt === undefined) {
 		throw new ToolError(`No entry ${read.after} on the branch of ${file}.`);
 	}
-	return records
-		.slice(0, afterAt)
-		.filter(record => inWindow(record.at, read) && (read.notices || record.to !== "notice"))
-		.reverse();
+	return records.slice(0, afterAt).filter(selects).slice(0, read.limit).reverse();
 }
 
 /**

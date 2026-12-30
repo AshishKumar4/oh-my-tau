@@ -8,7 +8,15 @@ import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
 import { cfgArchiveEnabled } from "../tools/settings";
 import type { TranscriptRegexFlags } from "@oh-my-pi/pi-natives";
-import { type ActivityScope, archiveCalls, archiveGrep, archiveMessages, archiveStats } from "./activity";
+import {
+	type ActivityScope,
+	archiveCalls,
+	archiveConversation,
+	archiveGrep,
+	archiveMessages,
+	archiveStats,
+	isConversationRead,
+} from "./activity";
 import {
 	type ArchiveView,
 	archiveProjects,
@@ -75,7 +83,11 @@ const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed }
 	.or({
 		action: "'messages'",
 		id: "string > 0",
-		"kinds?": type("'user' | 'answer' | 'assistant' | 'thinking' | 'call' | 'result'").array().atLeastLength(1),
+		// The conversation's kinds come from another reader than the transcript's records.
+		"kinds?": type("'user' | 'assistant' | 'thinking' | 'call' | 'result'")
+			.array()
+			.atLeastLength(1)
+			.or(type("'user' | 'answer'").array().atLeastLength(1)),
 		"limit?": recordLimit,
 		...windowed,
 	})
@@ -129,13 +141,12 @@ async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSig
 	const count = params.limit ?? DEFAULT_LIMIT;
 	if (params.action === "projects") return archiveProjects(count, parseTimeWindow(params));
 	if (params.action === "session") return archiveSession(ref(params.id), count);
-	if (params.action === "messages")
-		return archiveMessages(ref(params.id), {
-			kinds: params.kinds,
-			window: parseTimeWindow(params),
-			limit: count,
-			signal,
-		});
+	if (params.action === "messages") {
+		const read = { window: parseTimeWindow(params), limit: count, signal };
+		return isConversationRead(params.kinds)
+			? archiveConversation(ref(params.id), { kinds: params.kinds, ...read })
+			: archiveMessages(ref(params.id), { kinds: params.kinds, ...read });
+	}
 	// Omitted `project` means the session's own working directory, `"*"` every project, anything else a path.
 	const scope = (): ActivityScope => ({
 		cwd: params.project === "*" ? undefined : params.project === undefined ? cwd : resolveToCwd(params.project, cwd),

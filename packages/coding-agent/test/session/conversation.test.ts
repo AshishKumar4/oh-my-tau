@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
-import { type ArchiveMessage } from "@oh-my-pi/pi-coding-agent/archive/activity";
+import { type ArchiveConversationMessage } from "@oh-my-pi/pi-coding-agent/archive/activity";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -269,6 +269,13 @@ describe("conversation layer of a session file", () => {
 
 		const window = await readConversation(file, { since: T0 + DAY + 6, until: T0 + DAY + 9 });
 		expect(window.map(record => record.entry)).toEqual([ids.interjection, ids.asking, ids.answer]);
+
+		// An entry older than the window's start: what came after it within the window.
+		const both = await readConversation(file, { after: ids.rule, since: T0 + DAY + 6 });
+		expect(both.length).toBeGreaterThan(0);
+		expect(both).toEqual(
+			(await readConversation(file, { after: ids.rule })).filter(record => record.at >= T0 + DAY + 6),
+		);
 	});
 
 	it("reads one message whole by its entry", async () => {
@@ -292,7 +299,7 @@ describe("conversation layer of a session file", () => {
 				{ action: "messages", id: file, kinds: ["user", "answer"] },
 				{ session: tool, toolCallId: "archive-test" },
 			);
-			const messages = archived.details as ArchiveMessage[];
+			const messages = archived.details as ArchiveConversationMessage[];
 			const withNotices = await readConversation(file, { notices: true });
 			expect(messages.map(({ kind, entry, text, question, to }) => ({ kind, entry, text, question, to }))).toEqual(
 				withNotices.map(({ kind, entry, text, question, to }) => ({
@@ -308,7 +315,7 @@ describe("conversation layer of a session file", () => {
 				{ action: "messages", id: file, kinds: ["answer"], limit: 2 },
 				{ session: tool, toolCallId: "archive-test" },
 			);
-			expect((newest.details as ArchiveMessage[]).map(message => [message.entry, message.to])).toEqual(
+			expect((newest.details as ArchiveConversationMessage[]).map(message => [message.entry, message.to])).toEqual(
 				withNotices
 					.filter(record => record.kind === "answer")
 					.slice(-2)
