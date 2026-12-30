@@ -73,10 +73,9 @@ publish() {
 }
 
 # A new user's environment: nothing of this shell's, and a tmux of its own.
-# Without the client's input open: what these start and leave running must not keep that input from ending.
 fresh() {
 	env -i PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" TMPDIR="$work" TMUX_TMPDIR="$work" TERM=dumb \
-		OMOI_RELEASES="file://$work/releases" "$@" 3>&-
+		OMOI_RELEASES="file://$work/releases" "$@"
 }
 
 publish 0.0.1
@@ -84,12 +83,12 @@ fresh bash "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/l
 fresh omoi --version | grep -q '^omoi 0.0.1 (omp/' || fail "omoi --version after install: $(fresh omoi --version)"
 pass "the installer installs 0.0.1"
 
-# A client of 0.0.1 that stays connected, as the desktop app's is.
-mkfifo "$work/in"
-env -i PATH="$bin:/usr/bin:/bin" HOME="$home" TMPDIR="$work" TMUX_TMPDIR="$work" TERM=dumb "$bin/omoi" remote stdio \
-	<"$work/in" >"$work/client.out" 2>&1 &
+# A client of 0.0.1 that stays connected, as the desktop app's is: its input a pipe, as an app or ssh gives it,
+# held open by a writer of its own until the test lets go.
+(while [ -d "$work" ] && ! [ -e "$work/let-go" ]; do sleep 0.2; done) |
+	env -i PATH="$bin:/usr/bin:/bin" HOME="$home" TMPDIR="$work" TMUX_TMPDIR="$work" TERM=dumb "$bin/omoi" remote stdio \
+		>"$work/client.out" 2>&1 &
 client=$!
-exec 3>"$work/in"
 for _ in $(seq 1 100); do grep -q . "$work/client.out" && break; sleep 0.2; done
 kill -0 "$client" || fail "the connected client did not start: $(cat "$work/client.out")"
 
@@ -114,16 +113,17 @@ fresh omoi update >"$work/log" 2>&1 && grep -q "0.0.1 is the newest release" "$w
 pass "omoi update --rollback: 0.0.1 again, and 0.0.2 is not taken again"
 
 # The background look a session starts: a fresh install of 0.0.1 with 0.0.2 out.
-exec 3>&-
+touch "$work/let-go"
 for _ in $(seq 1 50); do kill -0 "$client" 2>/dev/null || break; sleep 0.2; done
 if kill -0 "$client" 2>/dev/null; then
-	# Who still holds its input, what it said, and how it stands: what to look at.
-	lsof "$work/in" 2>&1 | sed 's/^/     /' || true
+	# What else holds a pipe of its, what it said, and how it stands: what to look at.
+	lsof -p "$client" 2>&1 | grep -iE "pipe|fifo|COMMAND" | sed 's/^/     /' || true
 	ps -o pid,ppid,stat,command -p "$client" 2>&1 | sed 's/^/     /' || true
 	tail -c 600 "$work/client.out" | sed 's/^/     /'
 	fail "the client did not end with its input"
 fi
 client=""
+pass "the connected client ends as soon as its input, a pipe, does"
 fresh bash "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
 publish 0.0.1
 fresh bash "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1 again"
