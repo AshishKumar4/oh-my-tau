@@ -1035,7 +1035,8 @@ export class TmuxPane implements OpenPane {
 				"-u",
 				// A server that ended since the pane was listed is not started again, with the user's configuration.
 				"-N",
-				...target.server.flags,
+				"-S",
+				target.server.socket,
 				"-C",
 				"attach-session",
 				"-E",

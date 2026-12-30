@@ -24,6 +24,7 @@ import {
 	type Server,
 	sameFormat,
 	serverOf,
+	socketFolder,
 	type Target,
 	targetOf,
 	tmux,
@@ -351,6 +352,7 @@ export class TmuxWorkspace implements Workspace {
 		if (!path.isAbsolute(cwd) || !(await fs.promises.stat(cwd).catch(() => undefined))?.isDirectory())
 			throw new Error(`${cwd} is not a folder on this PC`);
 		const server = this.#servers[0]!;
+		await socketFolder(server);
 		const scope = inService() ? $which("systemd-run") : null;
 		// Outside the service's control group, or stopping the service would end a server this starts.
 		const wrap = scope ? [scope, "--user", "--scope", "--quiet", "--collect", "--"] : [];
@@ -411,7 +413,8 @@ export class TmuxWorkspace implements Workspace {
 
 /**
  * The windows of the default tmux server, of the one this process runs in, and of the old server of the phone's
- * sessions; or of `servers`, by label as with `tmux -L` or by socket path. New windows go to the first.
+ * sessions; or of `servers`, by label as with `tmux -L` or by socket path, each reached by its socket. New windows go
+ * to the first.
  */
 export function tmuxWorkspace(options: { servers?: readonly string[] } = {}): TmuxWorkspace {
 	return new TmuxWorkspace(options.servers ?? ["default", OLD_SERVER]);

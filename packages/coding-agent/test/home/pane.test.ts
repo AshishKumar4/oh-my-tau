@@ -721,7 +721,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 				megabytes.push(memory());
 			}
 			// Timed apart from this process, whose reading stands still while the terminal is slow.
-			const ended = `[ "$(tmux -L default display-message -p -t =work: '#{pane_current_command}')" = sh ]`;
+			const ended = `[ "$(tmux -S '${lab.socket()}' display-message -p -t =work: '#{pane_current_command}')" = sh ]`;
 			const timer = Bun.spawn(
 				["sh", "-c", `s=$(date +%s%N); until ${ended}; do :; done; echo $(( ($(date +%s%N) - s) / 1000000 ))`],
 				{ env: lab.env, stdout: "pipe" },

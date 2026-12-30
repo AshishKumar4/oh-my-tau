@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
 import type { TerminalPane, TerminalWindow } from "../../src/home/workspace";
+import { labEnv, socketOf } from "./lab-env";
 import { sizedSession } from "./sized-session";
 import { ServerWatch } from "./server-watch";
 
@@ -38,17 +39,8 @@ export class Lab implements AsyncDisposable {
 	#events = 0;
 
 	constructor() {
-		const home = this.#dir.path();
-		this.env = {
-			PATH: Bun.env.PATH ?? "",
-			HOME: home,
-			XDG_CONFIG_HOME: home,
-			TMUX_TMPDIR: home,
-			TERM: "xterm-256color",
-			LANG: "C.UTF-8",
-			SHELL: "/bin/sh",
-		};
-		this.#watch = new ServerWatch(label => ["tmux", "-L", label], this.env);
+		this.env = labEnv(this.#dir.path());
+		this.#watch = new ServerWatch(label => ["tmux", "-S", this.socket(label)], this.env);
 		fs.writeFileSync(this.path("tmux.conf"), "");
 	}
 
@@ -56,10 +48,15 @@ export class Lab implements AsyncDisposable {
 		return path.join(this.#dir.path(), name);
 	}
 
+	/** The socket of the server `label` of this test, by which alone it is reached. */
+	socket(label = "default"): string {
+		return socketOf(this.#dir.path(), label);
+	}
+
 	/** tmux on the server `label` of this test, which starts with only the configuration of the test. */
 	async tmux(args: string[], label = "default"): Promise<string> {
 		this.#labels.add(label);
-		const child = Bun.spawn(["tmux", "-f", this.path("tmux.conf"), "-L", label, ...sizedSession(args)], {
+		const child = Bun.spawn(["tmux", "-f", this.path("tmux.conf"), "-S", this.socket(label), ...sizedSession(args)], {
 			env: this.env,
 			stdout: "pipe",
 			stderr: "pipe",
@@ -109,7 +106,10 @@ export class Lab implements AsyncDisposable {
 
 	/** A client of the user's, in the terminal `pty`. */
 	attach(pty: Pty, session: string, label = "default") {
-		return Bun.spawn(["tmux", "-L", label, "attach", "-t", session], { env: this.env, terminal: pty.terminal });
+		return Bun.spawn(["tmux", "-S", this.socket(label), "attach", "-t", session], {
+			env: this.env,
+			terminal: pty.terminal,
+		});
 	}
 
 	/** Ends the servers of the test, which must not have crashed meanwhile. */

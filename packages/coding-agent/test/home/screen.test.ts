@@ -10,6 +10,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { tmuxWorkspace } from "../../src/home/tmux";
 import { columnsOf, tabsOf, type TmuxPane, writeCapture } from "../../src/home/tmux-pane";
+import { labEnv } from "./lab-env";
 import { ServerWatch } from "./server-watch";
 
 const COLUMNS = 100;
@@ -24,15 +25,7 @@ class Lab implements AsyncDisposable {
 	readonly #watch: ServerWatch;
 
 	constructor() {
-		const home = this.#dir.path();
-		this.env = {
-			PATH: Bun.env.PATH ?? "",
-			HOME: home,
-			XDG_CONFIG_HOME: home,
-			TERM: "xterm-256color",
-			LANG: "C.UTF-8",
-			SHELL: "/bin/sh",
-		};
+		this.env = labEnv(this.#dir.path());
 		this.#watch = new ServerWatch(() => ["tmux", "-S", this.socket], this.env);
 		fs.writeFileSync(this.path("tmux.conf"), "set -g default-terminal tmux-256color\nset -g history-limit 5000\n");
 	}
