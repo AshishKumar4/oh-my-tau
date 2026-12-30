@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Codex retries a response the gateway ends with `upstream_stream_truncated`, as it does a stream that ends before its terminal event
 - OpenAI Responses side requests that share the parent's prompt-cache key send the parent's `session_id`, so they land on its cache, while keeping their own thread and request ids
 - A finished side request on Antigravity CLI (such as a recap) stops its agy process instead of leaving it running for the rest of the session
 - An Antigravity CLI process that ran no step for 10 minutes stops; the next step continues the same conversation in a new one, so idle lanes no longer hold hundreds of MB each
