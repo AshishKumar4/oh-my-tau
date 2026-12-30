@@ -1,14 +1,14 @@
 /**
  * Updates in the background: at the start of a session, and in the phone service once a day, a detached
  * `omoi update --background` looks at the signed manifest when the last look is a day old. What it did, the next
- * session says in one line.
+ * session says in one line. It also copies a Mac app that was open during an update into place once it is closed.
  */
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
-import { currentVersion, type ReleaseInstall, releaseInstall } from "./install";
+import { currentVersion, macAppPending, placeMacApp, type ReleaseInstall, releaseInstall } from "./install";
 import { RELEASE_KEY } from "./release";
 import { cfgUpdateAuto } from "./settings";
 import { OfflineError, releasesUrl, update } from "./updater";
@@ -73,9 +73,12 @@ function lock(home: string): (() => void) | undefined {
 	return undefined;
 }
 
-/** Start `omoi update --background` on its own, unless a look is not due. Never waits for it. */
-export function startBackgroundUpdate(install: ReleaseInstall): void {
-	if (!checkDue(install.home)) return;
+/**
+ * Start `omoi update --background` on its own when it has something to do: a look that `auto` allows and is due, or
+ * a Mac app to copy into place. Never waits for it.
+ */
+export function startBackgroundUpdate(install: ReleaseInstall, auto: boolean): void {
+	if (!(auto && checkDue(install.home)) && !macAppPending(install.home)) return;
 	const child = spawn(process.execPath, ["update", "--background"], { detached: true, stdio: "ignore" });
 	child.unref();
 }
@@ -87,15 +90,20 @@ export function startBackgroundUpdate(install: ReleaseInstall): void {
 export function startupUpdate(auto: boolean): string | undefined {
 	const install = releaseInstall();
 	if (!install) return undefined;
-	if (auto) startBackgroundUpdate(install);
+	startBackgroundUpdate(install, auto);
 	return takeNotice(install.home);
 }
 
-/** The body of `omoi update --background`: one look, one install at most, one line left for the next session. */
+/**
+ * The body of `omoi update --background`: a Mac app put in place if it is closed now, then, when `update.auto` allows
+ * it and a day has passed, one look and one install at most, and one line left for the next session.
+ */
 export async function runBackgroundUpdate(install: ReleaseInstall): Promise<void> {
 	const unlock = lock(install.home);
 	if (!unlock) return;
 	try {
+		await placeMacApp(install.home);
+		if (!cfgUpdateAuto.get(await Settings.loadReadOnly()) || !checkDue(install.home)) return;
 		const updated = await update({
 			install,
 			key: RELEASE_KEY,
@@ -106,6 +114,7 @@ export async function runBackgroundUpdate(install: ReleaseInstall): Promise<void
 		// A day until the next look; without the network, the next start looks again.
 		fs.writeFileSync(path.join(stateDir(install.home), "checked"), `${new Date().toISOString()}\n`);
 		if (updated) {
+			await placeMacApp(install.home);
 			leaveNotice(
 				install.home,
 				`Omoi ${updated.to} now (it was ${updated.from}). \`omoi update --rollback\` goes back.`,
@@ -156,7 +165,7 @@ export function serviceUpdates(idle: () => boolean, unitFile: string): () => voi
 	const install = releaseInstall();
 	if (!install) return () => {};
 	const tick = async (): Promise<void> => {
-		if (cfgUpdateAuto.get(await Settings.loadReadOnly())) startBackgroundUpdate(install);
+		startBackgroundUpdate(install, cfgUpdateAuto.get(await Settings.loadReadOnly()));
 		if (currentVersion(install.home) === install.version || !idle()) return;
 		if (!(await restartStartsCurrent(unitFile, install.home))) return;
 		logger.info("omp remote: changing over to the installed update", { from: install.version });
