@@ -517,9 +517,9 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
-		"leaves the server running when the session of an open pane ends while Home is held up",
-		async () => {
+	it.each(["another session stays", "the server stays without one"])(
+		"leaves the server running when the session of an open pane ends while Home is held up, and %s",
+		async rest => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "ending", "--", "cat"]);
 			const server = (await lab.tmux(["display-message", "-p", "#{pid}"])).trim();
@@ -527,7 +527,9 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using home = new Home(lab, pty);
 			await home.listing("ending");
 			await home.open();
-			await lab.tmux(["new-session", "-d", "-s", "other", "-n", "staying", "--", "cat"]);
+			if (rest === "another session stays")
+				await lab.tmux(["new-session", "-d", "-s", "other", "-n", "staying", "--", "cat"]);
+			else await lab.tmux(["set-option", "-s", "exit-empty", "off"]);
 			const clients = tmuxChildren(home.child.pid);
 			expect(clients.length).toBeGreaterThan(0);
 			for (const client of clients) process.kill(client, "SIGSTOP");
@@ -539,7 +541,9 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 				// Home may have put away a client that did not answer.
 				for (const client of tmuxChildren(home.child.pid)) process.kill(client, "SIGCONT");
 			}
-			expect(await lab.tmux(["list-sessions", "-F", "#{session_name} #{pid}"])).toBe(`other ${server}\n`);
+			// A server that crashed would have been started anew by this.
+			await lab.tmux(["new-session", "-d", "-s", "after", "--", "cat"]);
+			expect((await lab.tmux(["display-message", "-p", "#{pid}"])).trim()).toBe(server);
 			await until(() => home.inSidebar(), "Home back in its sidebar");
 			await until(() => !tmuxChildren(home.child.pid).some(pid => clients.includes(pid)), "the client put away");
 			expect(home.child.exitCode).toBeNull();
