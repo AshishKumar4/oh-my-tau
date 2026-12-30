@@ -52,6 +52,7 @@ export const CAPABILITIES: TerminalCapabilities = {
 	styledUnderlines: false,
 	italics: true,
 	glyphs: false,
+	ambiguousNarrow: false,
 };
 
 type ResizeListener = (columns: number, rows: number) => void;

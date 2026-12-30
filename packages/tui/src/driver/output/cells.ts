@@ -46,11 +46,12 @@ const MARKS = /^(?:(?![\u{fe00}-\u{fe0f}\u{e0100}-\u{e01ef}])\p{Mn})*$/u;
  * nor characters of ambiguous width, which count narrow here as all widths do, but which a terminal set so draws wide:
  * what follows one on its row is drawn from it on, as the whole row would.
  */
-function isSure(glyph: string, width: number): boolean {
+function isSure(glyph: string, width: number, ambiguousNarrow: boolean): boolean {
 	if (glyph.length === 1 && glyph < "\u00a0") return true;
 	const codepoint = glyph.codePointAt(0)!;
 	const base = String.fromCodePoint(codepoint);
 	const isAmbiguous =
+		!ambiguousNarrow &&
 		Bun.stringWidth(base, { ambiguousIsNarrow: false }) !== Bun.stringWidth(base, { ambiguousIsNarrow: true });
 	return !isAmbiguous && MARKS.test(glyph.slice(base.length)) && tmuxWidth(codepoint) === width;
 }
@@ -66,7 +67,7 @@ function linkOf(sequence: string): string {
  * The cells of normalized row `text`, `width` wide; undefined for one holding escapes other than SGR and OSC 8,
  * whose effects only the whole row redraws as they were.
  */
-export function rowCells(text: string, width: number): RowCells | undefined {
+export function rowCells(text: string, width: number, ambiguousNarrow = false): RowCells | undefined {
 	const glyphs: string[] = [];
 	const looks: string[] = [];
 	const opens: string[] = [];
@@ -120,7 +121,9 @@ export function rowCells(text: string, width: number): RowCells | undefined {
 			ends.push(at);
 		}
 	}
-	const unsure = glyphs.map((glyph, column) => glyph !== TAIL && !isSure(glyph, glyphs[column + 1] === TAIL ? 2 : 1));
+	const unsure = glyphs.map(
+		(glyph, column) => glyph !== TAIL && !isSure(glyph, glyphs[column + 1] === TAIL ? 2 : 1, ambiguousNarrow),
+	);
 	// As the whole row is drawn: the blanks it ends in that show nothing are erased, with what is past its text.
 	let end = glyphs.length;
 	while (end > 0 && glyphs[end - 1] === " " && looks[end - 1] === "") end--;
@@ -151,15 +154,21 @@ export function changedColumns(before: RowCells, after: RowCells, row: number): 
 	while (same(before, after, last)) last--;
 	// A terminal may draw a grapheme wider or narrower than counted, which moves all after it, past the screen's edge
 	// too, where the last column holds what came last: what changed is drawn from the first such on, where the columns
-	// before it are sure. One within what changed may move all after it otherwise than before: then on to the end of
-	// the row, as the whole row would; else what follows stays where it was drawn, moved as it was.
+	// before it are sure. One within what changed may move all after it otherwise than before; and what is drawn may
+	// reach the edge, moved as far as the graphemes before it may move it, each of its characters two columns at most:
+	// then on to the end of the row, as the whole row would. Else what follows stays where it was drawn, moved as it was.
 	const isUnsure = (column: number) => after.unsure[column] === true || before.unsure[column] === true;
 	const unsure = after.unsure.findIndex((_, column) => isUnsure(column));
 	if (unsure >= 0 && unsure <= last) {
 		let moves = false;
-		for (let column = first; column <= last && !moves; column++) moves = isUnsure(column);
+		let reach = last;
+		for (let column = unsure; column <= last; column++) {
+			if (column >= first) moves ||= isUnsure(column);
+			const glyph = after.glyphs[column]!;
+			if (after.unsure[column]) reach += 2 * [...glyph].length - (after.glyphs[column + 1] === TAIL ? 2 : 1);
+		}
 		first = Math.min(first, unsure);
-		if (moves) last = width - 1;
+		if (moves || reach >= width - 1) last = width - 1;
 	}
 	// A flag joins into one grapheme only after a cell drawn just before it (kitty leaves it two after an erased
 	// cell): it is drawn after the column before it, as in the whole row.

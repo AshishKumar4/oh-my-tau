@@ -45,6 +45,7 @@ const caps: TerminalCapabilities = {
 	styledUnderlines: false,
 	italics: true,
 	glyphs: false,
+	ambiguousNarrow: false,
 };
 
 const cleanups: Array<() => void> = [];

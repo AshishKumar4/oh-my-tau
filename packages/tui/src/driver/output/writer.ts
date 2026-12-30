@@ -131,6 +131,8 @@ export interface FrameWriterOptions {
 	 * replays history instead of trusting the damaged copy.
 	 */
 	readonly growsBeforeResize?: () => boolean;
+	/** The terminal draws characters of ambiguous width narrow, as a probe found: they are as sure as any. */
+	readonly ambiguousNarrow?: () => boolean;
 	/** Initial {@link FrameWriter.setResizeScrollback} policy. Default `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
 	/** Quiet window ending a resize burst, in ms. Default 100. */
@@ -254,6 +256,8 @@ export class FrameWriter {
 	#altNormalized = new Map<string, NormalizedRow>();
 	/** The cells of rows on the alternate screen, by their normalized text, at the width and epoch of the above. */
 	#altCells = new Map<string, RowCells | undefined>();
+	/** Whether {@link #altCells} counted characters of ambiguous width as sure. */
+	#altCellsNarrow = false;
 	#altNormalizedWidth = 0;
 	#altNormalizedEpoch = widthEpoch();
 
@@ -969,10 +973,14 @@ export class FrameWriter {
 			}
 		}
 		this.#altShownGraphics = altGraphics;
-		const knownCells = prevNorm ? this.#altCells : undefined;
+		// What a probe learned since counts from now on: rows known before are known anew.
+		const ambiguousNarrow = this.#options.ambiguousNarrow?.() ?? false;
+		const knownCells = prevNorm && this.#altCellsNarrow === ambiguousNarrow ? this.#altCells : undefined;
+		this.#altCellsNarrow = ambiguousNarrow;
 		const cells = new Map<string, RowCells | undefined>();
 		const cellsOf = (text: string) => {
-			if (!cells.has(text)) cells.set(text, knownCells?.has(text) ? knownCells.get(text) : rowCells(text, width));
+			if (!cells.has(text))
+				cells.set(text, knownCells?.has(text) ? knownCells.get(text) : rowCells(text, width, ambiguousNarrow));
 			return cells.get(text);
 		};
 		for (let row = 0; row < height; row++) {

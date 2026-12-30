@@ -110,7 +110,10 @@ export class Lab implements AsyncDisposable {
 	}
 }
 
-/** A terminal, and what a person sees on it. A `rate` in bytes a second makes it as slow to take output as SSH. */
+/**
+ * A terminal, and what a person sees on it. A `rate` in bytes a second makes it as slow to take output as SSH. One
+ * that `answers` tells where its cursor is when asked, as terminals do, its characters of ambiguous width narrow.
+ */
 export class Pty implements AsyncDisposable {
 	readonly terminal: Bun.Terminal;
 	readonly #screen: VirtualTerminal;
@@ -122,8 +125,12 @@ export class Pty implements AsyncDisposable {
 	written = "";
 	readonly #decoder = new TextDecoder();
 
-	constructor(cols = 80, rows = 20, rate?: number) {
+	constructor(cols = 80, rows = 20, rate?: number, answers = false) {
 		this.#screen = new VirtualTerminal({ cols, rows, scrollback: 0 });
+		if (answers)
+			this.#screen.onData(data => {
+				if (/^\x1b\[\d+;\d+R$/.test(data)) this.terminal.write(data);
+			});
 		this.#screen.onString((kind, body) => {
 			const [, data] = /^52;[^;]*;([A-Za-z0-9+/=]*)$/.exec(kind === "osc" ? body : "") ?? [];
 			if (data !== undefined) this.copies.push(Buffer.from(data, "base64").toString("utf8"));

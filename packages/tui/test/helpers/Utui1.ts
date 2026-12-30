@@ -76,6 +76,7 @@ export function terminalCapabilities(overrides: Partial<TerminalCapabilities> = 
 		styledUnderlines: false,
 		italics: true,
 		glyphs: false,
+		ambiguousNarrow: false,
 		...overrides,
 	};
 }

@@ -114,6 +114,7 @@ describe("attachment band", () => {
 				styledUnderlines: false,
 				italics: true,
 				glyphs: false,
+				ambiguousNarrow: false,
 			});
 			const placeholders = signal(false);
 			const images = new TerminalImages({ capabilities: caps, placeholders });

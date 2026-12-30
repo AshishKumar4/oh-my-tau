@@ -61,6 +61,11 @@ export interface TerminalCapabilities {
 	readonly italics: boolean;
 	/** The terminal took the bundled private-use icons over the Glyph Protocol (they render without a patched font). */
 	readonly glyphs: boolean;
+	/**
+	 * Characters of ambiguous width are drawn narrow, as counted, as a probe at start found: a multiplexer answers for
+	 * its own grid. False until then, or when drawn wide: a row is drawn from such a character on, wherever it changes.
+	 */
+	readonly ambiguousNarrow: boolean;
 }
 
 /** Control sequences that must bracket one newly committed history row in the same write. */

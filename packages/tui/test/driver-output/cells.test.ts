@@ -357,9 +357,6 @@ describe.skipIf(!Bun.which("tmux"))("the alternate screen drawn by changed colum
 				]);
 				expect({ unsure, screen: changed }).toEqual({ unsure, screen: drawn });
 			}
-			// A terminal that draws characters of ambiguous width wide, as tmux does when told so: what changed before
-			// one, after one, or in place of one, goes where the whole row puts it.
-			await tmux("set-option", "-s", "codepoint-widths", "U+2500=2,U+2192=2,U+00E9=2");
 			const changes: [string, string][] = [
 				["a─b v1 tail", "a─b v2 tail"],
 				["x1 ─ after", "x2 ─ after"],
@@ -367,6 +364,26 @@ describe.skipIf(!Bun.which("tmux"))("the alternate screen drawn by changed colum
 				["ab ─ cd", "ab é cd"],
 				["é─→ one", "é─→ two"],
 			];
+			// A terminal that answered that it draws them narrow, as tmux does by default: only what changed is drawn,
+			// and it goes where the whole row puts it.
+			for (const [at, [before, after]] of changes.entries()) {
+				const vt = new Vt({ columns: 20, rows: 1, ambiguousNarrow: () => true });
+				show(vt, [before]);
+				const mark = vt.writes.length;
+				show(vt, [after]);
+				// None of them before what changed is drawn again.
+				const first = [...after].findIndex((char, column) => char !== [...before][column]);
+				for (const char of [...after].slice(0, first).filter(char => "─→é".includes(char)))
+					expect(vt.since(mark)).not.toContain(char);
+				const [changed, drawn] = await Promise.all([
+					shown(`narrow${at}`, vt.writes.join(""), 20, 1),
+					shown(`narrowWhole${at}`, wholeOn(20, 1, [after]).writes.join(""), 20, 1),
+				]);
+				expect({ after, screen: changed }).toEqual({ after, screen: drawn });
+			}
+			// A terminal that draws characters of ambiguous width wide, as tmux does when told so: what changed before
+			// one, after one, or in place of one, goes where the whole row puts it.
+			await tmux("set-option", "-s", "codepoint-widths", "U+2500=2,U+2192=2,U+00E9=2");
 			for (const [at, [before, after]] of changes.entries()) {
 				const vt = new Vt({ columns: 20, rows: 1 });
 				show(vt, [before]);
@@ -378,6 +395,15 @@ describe.skipIf(!Bun.which("tmux"))("the alternate screen drawn by changed colum
 				]);
 				expect({ after, screen: changed }).toEqual({ after, screen: drawn });
 			}
+			// What a wide one moves into the last column, which holds what came last there: the row's end drawn again.
+			const edge = new Vt({ columns: 10, rows: 1 });
+			show(edge, ["abcdef─g1Z"]);
+			show(edge, ["abcdef─g2Z"]);
+			const [changed, drawn] = await Promise.all([
+				shown("edge", edge.writes.join(""), 10, 1),
+				shown("edgeWhole", wholeOn(10, 1, ["abcdef─g2Z"]).writes.join(""), 10, 1),
+			]);
+			expect(changed).toEqual(drawn);
 		} finally {
 			await tmux("kill-server");
 			fs.rmSync(dir, { recursive: true, force: true });

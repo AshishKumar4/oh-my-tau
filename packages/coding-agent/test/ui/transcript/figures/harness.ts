@@ -49,6 +49,7 @@ export const KITTY: TerminalCapabilities = {
 	styledUnderlines: false,
 	italics: true,
 	glyphs: false,
+	ambiguousNarrow: false,
 };
 
 /** A block under test and how its model moves through the stages. */

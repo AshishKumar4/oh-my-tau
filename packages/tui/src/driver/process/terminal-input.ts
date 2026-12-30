@@ -168,8 +168,22 @@ const WEZTERM_UNICODE_PUSH = "\x1b]1337;UnicodeVersion=push omp\x1b\\\x1b]1337;U
 const WEZTERM_UNICODE_POP = "\x1b]1337;UnicodeVersion=pop omp\x1b\\";
 /** A text-default emoji with its presentation selector: two cells by our width table. */
 const EMOJI_WIDTH_SAMPLE = "\u2714\uFE0F";
-/** Cursor positions the emoji width probe reads (before and after printing the sample). */
-const EMOJI_PROBE_REPORTS = 2;
+/**
+ * Characters of ambiguous width, one of each kind a terminal may draw wide when set so: box drawing and block elements,
+ * punctuation, an arrow, Latin, Greek and Cyrillic letters, a symbol. Narrow here, as all widths are counted.
+ */
+const AMBIGUOUS_WIDTH_SAMPLE = "─│▎…→éαЖ°";
+/** How many cells the sample takes drawn wide, which the probe erases after it. */
+const AMBIGUOUS_SAMPLE_WIDE = [...AMBIGUOUS_WIDTH_SAMPLE].length * 2;
+
+/**
+ * A width probe: the cursor before and after printing its sample, as the terminal reported it, and which DA1 ends its
+ * batch, by count: the reports come before it, late too, and are the probe's until it came.
+ */
+interface WidthProbe {
+	readonly reports: { row: number; col: number }[];
+	readonly endsWith: number;
+}
 /**
  * How long, in a Herdr desktop terminal, an applied DEC 2048 report that
  * disagrees with the pty size waits for the SIGWINCH that makes them agree.
@@ -231,6 +245,9 @@ export class ProcessTerminalInput implements TerminalInput {
 	#sentinels: Sentinel[] = [];
 	/** Counts sent queries until the actual reply, even if its probe owner already timed out. */
 	#unansweredDa1 = 0;
+	/** DA1 queries sent, and DA1 replies heard, since start: the replies come in the order of the queries. */
+	#da1Sent = 0;
+	#da1Heard = 0;
 	#cancels = new Set<() => void>();
 
 	// Keyboard negotiation.
@@ -291,8 +308,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#graphemeStatus: number | null = null;
 	/** `start()` has not resolved yet: the emoji width probe may still print. */
 	#startup = false;
-	/** Cursor reports the emoji width probe collected; null when no probe is pending. */
-	#emojiProbe: { row: number; col: number }[] | null = null;
+	/** Width probes waiting for their cursor reports, the oldest first: reports come back in the order asked. */
+	#widthProbes: WidthProbe[] = [];
 
 	constructor(port: TerminalPort, options: ProcessInputOptions = {}) {
 		this.#port = port;
@@ -418,7 +435,14 @@ export class ProcessTerminalInput implements TerminalInput {
 		// CSI ?997 reply then outranks the forwarded OSC 11 background.
 		if (this.#schemeOwner) this.#port.write("\x1b[?996n");
 		const modes = this.#probe(this.#modeQueries(), () => this.#modesSettled());
-		this.#port.write(PROBE_GUARD_END);
+		// How wide characters of ambiguous width are drawn, which nothing waits for: until it is known, they are unsure.
+		// A multiplexer answers itself, from its own grid: tmux lays out a pane's cells by its own widths, which
+		// `codepoint-widths` sets, and draws the terminal outside from that grid, so its answer holds for our rows. One
+		// that answers no cursor report, or not before the reports of the batch, leaves them unsure.
+		this.#probeWidth(`\x1b[6n${AMBIGUOUS_WIDTH_SAMPLE}\x1b[6n`, AMBIGUOUS_SAMPLE_WIDE, cells => {
+			if (cells === [...AMBIGUOUS_WIDTH_SAMPLE].length) this.#update({ ambiguousNarrow: true });
+		});
+		this.#port.write(`${PROBE_GUARD_END}\x1b[${AMBIGUOUS_SAMPLE_WIDE}X`);
 
 		const { promise: timeout, resolve } = Promise.withResolvers<void>();
 		const cancel = this.#schedule(this.#probeTimeoutMs, resolve);
@@ -482,10 +506,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#cancelHerdrSettle = null;
 		while (this.#sentinels.length) this.#sentinels[0]!.settle();
 		this.#unansweredDa1 = 0;
+		this.#da1Sent = this.#da1Heard = 0;
 		this.#backgroundQuery = null;
 		this.#backgroundQueued = false;
 		this.#startup = false;
-		this.#emojiProbe = null;
+		this.#widthProbes = [];
 		if (this.#cpr) {
 			this.#cpr.resolve(null);
 			this.#cpr = null;
@@ -827,6 +852,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		const cancelExpiry = this.#schedule(this.#replyTimeoutMs, () => sentinel.settle());
 		this.#sentinels.push(sentinel);
 		this.#unansweredDa1++;
+		this.#da1Sent++;
 		this.#port.write(queries + DA1);
 		return promise;
 	}
@@ -943,18 +969,27 @@ export class ProcessTerminalInput implements TerminalInput {
 	 * Sent only before `start()` resolves, so it never lands inside a frame.
 	 */
 	#probeEmojiWidth(): void {
-		const reports: { row: number; col: number }[] = [];
-		this.#emojiProbe = reports;
-		this.#syncCprPending();
 		const sample = `${PROBE_GUARD_BEGIN}\x1b[6n${EMOJI_WIDTH_SAMPLE}\x1b[6n${PROBE_GUARD_END}\x1b[2X`;
-		void this.#probe(sample, () => {
-			if (this.#emojiProbe === reports) this.#emojiProbe = null;
-			this.#syncCprPending();
+		this.#probeWidth(sample, 2, cells => {
+			if (cells === 1 || cells === 2) this.#setVs16Wide(cells === 2);
+		});
+	}
+
+	/**
+	 * Sends `queries`, which print a sample between two cursor reports, and tells `advanced` how many cells it went,
+	 * unless the reports come late or not at all, or the edge of the screen, `room` cells on, may have held it back.
+	 */
+	#probeWidth(queries: string, room: number, advanced: (cells: number) => void): void {
+		const reports: { row: number; col: number }[] = [];
+		this.#widthProbes.push({ reports, endsWith: this.#da1Sent + 1 });
+		this.#syncCprPending();
+		// Its reports count as they came by the time it settles, which its time running out may be: what comes after
+		// that is still its own, and goes nowhere.
+		void this.#probe(queries, () => {
 			const [before, after] = reports;
 			// Autowrap is off while it prints: too close to the right edge the advance is clamped.
-			if (!before || !after || before.row !== after.row || before.col + 2 >= this.#size.columns) return;
-			const advance = after.col - before.col;
-			if (advance === 1 || advance === 2) this.#setVs16Wide(advance === 2);
+			if (!before || !after || before.row !== after.row || before.col + room >= this.#size.columns) return;
+			advanced(after.col - before.col);
 		});
 	}
 
@@ -964,7 +999,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	/** CPR replies are only told apart from F3 with modifiers while one is awaited. */
 	#syncCprPending(): void {
-		const probing = this.#emojiProbe !== null && this.#emojiProbe.length < EMOJI_PROBE_REPORTS;
+		const probing = this.#widthProbes.some(probe => probe.reports.length < 2);
 		this.#decoder.cprPending = this.#cpr !== null || probing;
 	}
 
@@ -1061,6 +1096,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		switch (reply.type) {
 			case "da1": {
 				if (this.#unansweredDa1 > 0) this.#unansweredDa1--;
+				this.#da1Heard++;
+				// A width probe whose batch ended has all the reports it gets.
+				this.#widthProbes = this.#widthProbes.filter(probe => probe.endsWith > this.#da1Heard);
+				this.#syncCprPending();
 				if (reply.attrs.includes(4)) {
 					this.#sixelAdvertised = true;
 					this.#decideSixel();
@@ -1137,9 +1176,9 @@ export class ProcessTerminalInput implements TerminalInput {
 			}
 			case "cpr": {
 				const position = { row: reply.row - 1, col: reply.col - 1 };
-				const probe = this.#emojiProbe;
-				if (probe && probe.length < EMOJI_PROBE_REPORTS) {
-					probe.push(position);
+				const probe = this.#widthProbes.find(each => each.reports.length < 2);
+				if (probe) {
+					probe.reports.push(position);
 					this.#syncCprPending();
 					return;
 				}
