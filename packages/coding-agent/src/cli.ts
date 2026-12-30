@@ -50,6 +50,7 @@ import {
 	STATS_ACTIVITY_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
+	SQLITE_READ_WORKER_ARG,
 	TRANSCRIPT_RENDER_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
@@ -169,6 +170,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestTranscriptRenderWorker } = await import("./session/transcript-render-client");
+	const { smokeTestSqliteReadWorker } = await import("./tools/sqlite-read-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
 	const { isolateDaemonForSmokeTest, smokeTestDaemon } = await import("./daemon/client");
@@ -181,6 +183,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestStatsActivityWorker();
 		await smokeTestTranscriptIndexWorker();
 		await smokeTestTranscriptRenderWorker();
+		await smokeTestSqliteReadWorker();
 
 		const statsServer = await startServer(0);
 		try {
@@ -323,6 +326,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./session/transcript-render-worker");
+		return true;
+	}
+	if (arg === SQLITE_READ_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./tools/sqlite-read-worker");
 		return true;
 	}
 	if (arg === PARENT_WATCHDOG_WORKER_ARG) {

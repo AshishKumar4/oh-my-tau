@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
@@ -13,9 +12,10 @@ import {
 	isRemoteMountPath,
 	type SuffixMatchCache,
 } from "./read-path-resolution";
+import { readSqliteOffThread } from "./sqlite-read-client";
 import * as sqlite from "./sqlite-reader";
 import { DEFAULT_MAX_LINES, truncateHead } from "./streaming-output";
-import { ToolError, throwIfAborted } from "./tool-errors";
+import { throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 interface ResolvedSqliteReadPath {
@@ -136,33 +136,47 @@ export function headTruncatedResult(
 	return resultBuilder.done();
 }
 
+/** What a SQLite read renders, off the host's event loop: a selection, or the table listing and whether it hit its limit. */
+export type SqliteReadText =
+	| { kind: "selection"; output: string }
+	| { kind: "list"; output: string; limitReached: number | undefined };
+
+/** The selection `subPath` and `queryString` name in the database at `absolutePath`, rendered as a read shows it. */
+export async function renderSqliteRead(
+	absolutePath: string,
+	subPath: string,
+	queryString: string,
+): Promise<SqliteReadText> {
+	const selector = sqlite.parseSqliteSelector(subPath, queryString);
+	const db = await sqlite.openSqliteReadConnection(absolutePath);
+	try {
+		if (selector.kind !== "list") return { kind: "selection", output: renderSelection(db, selector, absolutePath) };
+		const listLimit = applyListLimit(sqlite.listTables(db), { limit: 500 });
+		return {
+			kind: "list",
+			output: sqlite.renderTableList(listLimit.items),
+			limitReached: listLimit.meta.resultLimit?.reached,
+		};
+	} finally {
+		db.close();
+	}
+}
+
 export async function readSqlite(
 	resolvedSqlitePath: ResolvedSqliteReadPath,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedSqlitePath;
-	const selector = sqlite.parseSqliteSelector(resolvedSqlitePath.sqliteSubPath, resolvedSqlitePath.queryString);
 	const details: ReadToolDetails = { resolvedPath: absolutePath, suffixResolution };
-
-	let db: Database | null = null;
-	try {
-		db = await sqlite.openSqliteReadConnection(absolutePath);
-		throwIfAborted(signal);
-		if (selector.kind !== "list") {
-			const output = renderSelection(db, selector, absolutePath);
-			return toolResult<ReadToolDetails>(details)
-				.text(prependSuffixResolutionNotice(output, suffixResolution))
-				.sourcePath(absolutePath)
-				.done();
-		}
-		const listLimit = applyListLimit(sqlite.listTables(db), { limit: 500 });
-		const output = prependSuffixResolutionNotice(sqlite.renderTableList(listLimit.items), suffixResolution);
-		return headTruncatedResult(details, output, absolutePath, { resultLimit: listLimit.meta.resultLimit?.reached });
-	} catch (error) {
-		if (error instanceof ToolError) throw error;
-		throw new ToolError(errorMessage(error));
-	} finally {
-		db?.close();
+	// A query can scan for seconds: it runs on a thread of its own, which an abort stops.
+	const read = await readSqliteOffThread(
+		{ absolutePath, subPath: resolvedSqlitePath.sqliteSubPath, queryString: resolvedSqlitePath.queryString },
+		signal,
+	);
+	const output = prependSuffixResolutionNotice(read.output, suffixResolution);
+	if (read.kind === "selection") {
+		return toolResult<ReadToolDetails>(details).text(output).sourcePath(absolutePath).done();
 	}
+	return headTruncatedResult(details, output, absolutePath, { resultLimit: read.limitReached });
 }

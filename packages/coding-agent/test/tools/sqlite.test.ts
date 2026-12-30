@@ -372,6 +372,39 @@ describe("SQLite tool support", () => {
 		).rejects.toThrow(/readonly/i);
 	});
 
+	it("runs a slow query off the event loop, and an abort stops it at once", async () => {
+		// A scan of many seconds: counting a recursive sequence of a billion rows.
+		const sql =
+			"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000000) SELECT count(*) FROM n";
+		const controller = new AbortController();
+		const reading = readTool.execute(
+			"sqlite-read",
+			{ path: `${sqlitePath}?q=${encodeURIComponent(sql)}` },
+			controller.signal,
+		);
+		let settled: string | undefined;
+		const done = reading.then(
+			() => {
+				settled = "read";
+			},
+			() => {
+				settled = "rejected";
+			},
+		);
+		// The host's timers keep running while the query scans.
+		let ticks = 0;
+		const ticker = setInterval(() => ticks++, 20);
+		await Bun.sleep(500);
+		clearInterval(ticker);
+		expect(settled).toBeUndefined();
+		expect(ticks).toBeGreaterThan(10);
+		const aborted = performance.now();
+		controller.abort();
+		await done;
+		expect(settled).toBe("rejected");
+		expect(performance.now() - aborted).toBeLessThan(1_000);
+	});
+
 	it("caps raw ?q= queries at the row limit and surfaces a LIMIT hint", async () => {
 		const capDbPath = path.join(tmpDir, "rawcap.sqlite");
 		const db = new Database(capDbPath);
