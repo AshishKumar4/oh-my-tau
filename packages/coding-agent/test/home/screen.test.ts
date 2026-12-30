@@ -127,10 +127,8 @@ class Lab implements AsyncDisposable {
 
 	/** Ends the server, which must not have died meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
-		await this.#watch.watch(this.socket);
-		await this.tmux(["kill-server"]).catch(() => undefined);
 		try {
-			await this.#watch.check();
+			await this.#watch.end([this.socket]);
 		} finally {
 			this.#dir.removeSync();
 		}

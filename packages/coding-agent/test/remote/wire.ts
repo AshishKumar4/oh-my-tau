@@ -89,10 +89,8 @@ export class Home implements AsyncDisposable {
 
 	/** Ends the servers of the test, which must not have crashed meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
-		for (const label of this.#labels) await this.#watch.watch(label);
-		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
 		try {
-			await this.#watch.check();
+			await this.#watch.end(this.#labels);
 		} finally {
 			// The daemon the hub started ends once nothing holds it.
 			await this.#dir.remove();
