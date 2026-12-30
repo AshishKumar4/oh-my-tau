@@ -191,6 +191,49 @@ describe("the user's own words a compaction keeps", () => {
 		expect(block).toContain("RULE-ONE");
 	});
 
+	it("keeps the answers to several long questions apart from the questions, which are cut first", async () => {
+		const long = (tag: string) =>
+			`${tag}-HEAD ${"which of the listed options fits best, given all the constraints? ".repeat(60)}${tag}-TAIL`;
+		const session = sessionWith(OPUS, { "compaction.userWordsTokens": 1_000 }, manager => {
+			manager.appendMessage({
+				...assistant(OPUS, "Asking."),
+				content: [
+					{
+						type: "toolCall",
+						id: "ask-2",
+						name: "ask",
+						arguments: { questions: [{ question: long("FIRST") }, { question: long("SECOND") }] },
+					},
+				],
+				stopReason: "toolUse",
+			});
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "ask-2",
+				toolName: "ask",
+				content: [{ type: "text", text: "answered" }],
+				details: {
+					answers: [
+						{ question: long("FIRST"), answer: "ANSWER-ONE: the second option" },
+						{ question: long("SECOND"), answer: "ANSWER-TWO: none of them" },
+					],
+				},
+				isError: false,
+				timestamp: Date.now(),
+			});
+			say(manager, OPUS, "FILLER");
+		});
+		stubSummary();
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(block).toContain("1. ANSWER-ONE: the second option\n2. ANSWER-TWO: none of them");
+		expect(block).toContain("FIRST-HEAD");
+		expect(block).not.toContain(long("FIRST"));
+		expect(block).not.toContain(long("SECOND"));
+	});
+
 	it.each([1_000, 20_000])(
 		"keeps the rules around a pasted file whose fences leave most of it outside them, at a budget of %d",
 		async budget => {

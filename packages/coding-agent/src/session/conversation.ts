@@ -88,16 +88,21 @@ function askAnswerOf(message: ToolResultMessage): UserWords | undefined {
 	if (message.toolName !== ASK_TOOL || message.isError) return undefined;
 	const details = message.details;
 	if (!isRecord(details) || details.timedOut === true || !Array.isArray(details.answers)) return undefined;
-	const questions: string[] = [];
-	const answers: string[] = [];
-	for (const answer of details.answers) {
-		if (!isRecord(answer) || typeof answer.answer !== "string" || !answer.answer.trim()) continue;
-		const question = typeof answer.question === "string" ? answer.question.trim() : "";
-		questions.push(question);
-		answers.push(
-			details.answers.length > 1 && question ? `${question}: ${answer.answer.trim()}` : answer.answer.trim(),
-		);
-	}
+	// Several answers are numbered alike in the answer and the questions, which stay apart: the questions are cut
+	// before the answers.
+	const answered = details.answers.flatMap(answer =>
+		isRecord(answer) && typeof answer.answer === "string" && answer.answer.trim()
+			? [
+					{
+						answer: answer.answer.trim(),
+						question: typeof answer.question === "string" ? answer.question.trim() : "",
+					},
+				]
+			: [],
+	);
+	const number = (index: number, text: string) => (answered.length > 1 ? `${index + 1}. ${text}` : text);
+	const questions = answered.flatMap(({ question }, index) => (question ? [number(index, question)] : []));
+	const answers = answered.map(({ answer }, index) => number(index, answer));
 	if (Array.isArray(details.notes)) {
 		for (const note of details.notes) {
 			if (isRecord(note) && typeof note.text === "string" && note.text.trim()) {
@@ -106,8 +111,7 @@ function askAnswerOf(message: ToolResultMessage): UserWords | undefined {
 		}
 	}
 	if (answers.length === 0) return undefined;
-	const asked = questions.filter(Boolean);
-	return { text: answers.join("\n"), ...(asked.length > 0 ? { question: asked.join("\n") } : {}) };
+	return { text: answers.join("\n"), ...(questions.length > 0 ? { question: questions.join("\n") } : {}) };
 }
 
 /** The text of an assistant message, without thinking. */

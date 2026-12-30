@@ -5146,6 +5146,7 @@ export class SessionMaintenance {
 			tokens,
 			count: text => tokenizer.countTokens(text),
 			sessionId: this.#host.sessionManager.getSessionId(),
+			redact: text => this.#host.obfuscateTextForProvider(text) ?? text,
 		});
 		for (let index = path.length - 2; index >= 0 && collector.add(path[index], inContext(index)); index--);
 		return collector.render();

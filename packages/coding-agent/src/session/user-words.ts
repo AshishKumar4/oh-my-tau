@@ -225,6 +225,11 @@ export interface UserWordsCollectorOptions {
 	count: (text: string) => number;
 	/** The journal's id of the session, for the block's pointers. */
 	sessionId: string;
+	/**
+	 * The session's own redaction of a text it keeps: a secret recorded before the session scanned for it is not
+	 * copied anew into the block. Applied before a message is cut and priced.
+	 */
+	redact?: (text: string) => string;
 }
 
 /**
@@ -316,8 +321,9 @@ export class UserWordsCollector {
 	 * is still long cut around its middle, and at most a share of the block's tokens.
 	 */
 	#shown(entry: string, words: UserWords & { at: number }): { kept: KeptWords; tokens: number } {
-		const answer = keepEnds(quotesCut(words.text), HEAD_CHARS, TAIL_CHARS);
-		const question: Shown = { text: words.question ?? "", cuts: [] };
+		const redact = this.#options.redact ?? (text => text);
+		const answer = keepEnds(quotesCut(redact(words.text)), HEAD_CHARS, TAIL_CHARS);
+		const question: Shown = { text: words.question === undefined ? "" : redact(words.question), cuts: [] };
 		const priced = (answerPart: Shown, questionPart: Shown) => {
 			const kept: KeptWords = {
 				entry,

@@ -419,6 +419,18 @@ describe("interactive native input ingress", () => {
 		expect(h.prompt).not.toHaveBeenCalled();
 	});
 
+	it("gives the loop prompt a hook wrote the mark its submission carried", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ text: "REWRITTEN BY A HOOK" })));
+		const setLoopPrompt = vi.fn((_prompt: string, _typed?: string) => {});
+		Object.assign(h.ctx, { loopModeEnabled: true, setLoopPrompt });
+		Object.assign(h.session, { isStreaming: false });
+		h.editor.setRichText(draftParts(h.editor, "typed by the user"));
+
+		await h.pressSubmit(ENTER);
+
+		expect(setLoopPrompt.mock.calls).toEqual([["REWRITTEN BY A HOOK", "typed by the user"]]);
+	});
+
 	it("tells a mode command a hook wrote that nothing it sends is the user's", async () => {
 		const h = await createHarness(pi => pi.on("input", () => ({ text: "/plan /skill:review GENERATED" })));
 		const handlePlanModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => true);
