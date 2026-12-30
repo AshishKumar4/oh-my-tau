@@ -57,7 +57,6 @@ import {
 	createUserWordsMessage,
 	generateBranchSummary,
 	getMessageFromEntry,
-	isUserWordsMessage,
 	ManualCompactionNoOpError,
 	NativeCompactionError,
 	type ShakeConfig,
@@ -717,7 +716,7 @@ import {
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
-import { USER_WORDS_VERDICT_TYPE, userWordsTokens } from "./user-words";
+import { USER_WORDS_VERDICT_TYPE, userWordsOwed, userWordsTokens } from "./user-words";
 import { UserWordsJudge } from "./user-words-judge";
 import {
 	cfgTitleGenerator,
@@ -1533,11 +1532,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
 	#agentKind: "main" | "sub" = "main";
-	/**
-	 * The session whose conversation the provider compacted on its own (agy's checkpoint), until the block of the
-	 * user's words follows that compaction: at the run's next step boundary, or once the run ended.
-	 */
-	#providerCompacted: string | undefined;
 	/** What `isFusionLead` needs to know about this session, beyond its settings. */
 	readonly #fusionSession: Pick<FusionSessionLike, "taskDepth" | "agentDefinition">;
 	/** Fusion: the direct-edit nudge fires at most once per turn (reset on `turn_start`). */
@@ -1866,7 +1860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeDispatchLiveWaiters();
 		this.#wakeInFlightDrainWaiters();
 		this.#flushExcludedRows();
-		this.#recordProviderCompactionWords();
+		this.#recordOwedUserWords();
 		this.#settleInFlight();
 	}
 
@@ -2066,34 +2060,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Drops every block of the user's words but `newest` from the live context ({@link buildSessionContext}'s rule). */
-	#keepNewestUserWords(newest: AgentMessage): void {
-		const messages = this.agent.state.messages;
-		const kept = messages.filter(message => message === newest || !isUserWordsMessage(message));
-		if (kept.length !== messages.length) this.agent.replaceMessages(kept);
-	}
-
 	/**
-	 * The block of the user's words due after the provider's own compaction, once; undefined when none is due, or the
-	 * session it was due in is gone.
+	 * The block of the user's words owed after the provider compacted its own context ({@link userWordsOwed}), for the
+	 * context `messages` ends; undefined when none is owed, or in a subagent, whose requests come from its parent.
 	 */
-	#takeProviderCompactionWords(): CustomMessage | undefined {
-		const session = this.#providerCompacted;
-		this.#providerCompacted = undefined;
-		if (session === undefined || session !== this.sessionManager.getSessionId()) return undefined;
+	#owedUserWords(messages: readonly AgentMessage[]): CustomMessage | undefined {
+		if (this.#agentKind === "sub" || !userWordsOwed(messages)) return undefined;
 		const words = this.#maintenance.providerCompactionWords();
 		return words ? createUserWordsMessage(words, new Date().toISOString()) : undefined;
 	}
 
 	/**
-	 * Records the block due after the provider's own compaction that no step boundary took, the run having ended: no
-	 * turn starts for it, and the next request carries it.
+	 * Before a model call: the owed block goes into the request and the transcript at one place, ahead of the input
+	 * this request brings (its events follow), so the journal reads as the request was sent.
 	 */
-	#recordProviderCompactionWords(): void {
-		if (this.#providerCompacted === undefined || this.#unsubscribeAgent === undefined) return;
-		if (this.agent.state.isStreaming) return;
-		const words = this.#takeProviderCompactionWords();
-		if (words) this.#recordWithoutTurn([words]);
+	#bringOwedUserWords(context: AgentMessage[]): void {
+		// A transition has let go of the transcript: nothing could record the block where it is sent.
+		if (this.#unsubscribeAgent === undefined) return;
+		const block = this.#owedUserWords(context);
+		if (!block) return;
+		// The input not yet recorded trails the context; a reply or a tool result never is such input.
+		const recorded = new Set(this.agent.state.messages);
+		let at = context.length;
+		for (; at > 0; at--) {
+			const message = context[at - 1];
+			if (recorded.has(message) || message.role === "assistant" || message.role === "toolResult") break;
+		}
+		context.splice(at, 0, block);
+		this.#recordWithoutTurn([block]);
+	}
+
+	/** Records the owed block once a run ended, where the provider compacted: no turn starts for it. */
+	#recordOwedUserWords(): void {
+		if (this.#unsubscribeAgent === undefined || this.agent.state.isStreaming) return;
+		const block = this.#owedUserWords(this.agent.state.messages);
+		if (block) this.#recordWithoutTurn([block]);
 	}
 
 	/** Draw and save the rows kept out of context that a live run queued (see {@link #pendingExcludedRows}). */
@@ -2638,11 +2639,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.sessionManager = config.sessionManager;
 		// A step in the tree, a rewind or a retry leaves the branch a judging pass read: it ends, mid-chain too.
-		this.#stopJudgingOnNavigation = this.sessionManager.onBranchNavigation(() => {
-			this.#userWordsJudge.cancel();
-			// The branch the provider compacted is left: its conversation starts over from this one.
-			this.#providerCompacted = undefined;
-		});
+		this.#stopJudgingOnNavigation = this.sessionManager.onBranchNavigation(() => this.#userWordsJudge.cancel());
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -3176,6 +3173,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The queues the provider below drains at a work boundary, whatever their kind (advisor notes,
 		// MCP notices, late diagnostics). An agent client's live steering waits on it.
 		this.agent.hasAsideMessages = () => this.#irc.hasDrainable() || this.yieldQueue.hasDeliverable();
+		// Every model call, whatever starts it, carries the user's words a provider's own compaction lost.
+		this.agent.addBeforeModelCallHook((_signal, context) => this.#bringOwedUserWords(context.messages));
 		this.agent.setAsideMessageProvider(boundary => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
@@ -3187,9 +3186,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
-			// The provider's own compaction lost the user's words: the next model call brings them back. A finished turn
-			// is never extended for them; they wait for its end.
-			if (boundary === "work") queued.push(() => this.#takeProviderCompactionWords() ?? null);
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
 				if (message) hasDelivery = true;
@@ -5602,8 +5598,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "toolResult") {
 			this.#todo.onToolResult(event.message.toolName, event.message.isError);
 		}
-		// The newest block of the user's words stands alone in the live context, as in a rebuilt one.
-		if (event.type === "message_end" && isUserWordsMessage(event.message)) this.#keepNewestUserWords(event.message);
 		// Track the settled assistant turn synchronously as well: agent_end
 		// maintenance reads `#lastAssistantMessage`, and when a turn's events all
 		// land in one tick its handler can run before this handler's post-emit
@@ -5611,10 +5605,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// toolUse) assistant message and skipping settle-only work.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
-			const payload = event.message.providerPayload;
-			if (this.#agentKind !== "sub" && payload?.type === "antigravityCli" && payload.compacted) {
-				this.#providerCompacted = this.sessionManager.getSessionId();
-			}
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
@@ -11103,7 +11093,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#bash.flushPending();
 			this.#eval.flushPending();
 			this.#flushExcludedRows();
-			this.#recordProviderCompactionWords();
+			this.#recordOwedUserWords();
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
 			this.#ircAwaitingAssignment = false;
 			this.#foldIdleDeliveriesIntoPrompt();

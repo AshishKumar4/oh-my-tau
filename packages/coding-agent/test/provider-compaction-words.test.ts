@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { USER_WORDS_MESSAGE_TYPE } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -26,7 +27,7 @@ function blocks(context: Context | undefined): { count: number; newest: string }
 	return { count: texts.length, newest: texts.at(-1) ?? "" };
 }
 
-function session(responses: MockResponse[], kind: "main" | "sub" = "main") {
+function session(responses: MockHandler[], kind: "main" | "sub" = "main") {
 	const manager = SessionManager.inMemory();
 	setSystemTime(new Date(NOW - 86_400_000));
 	manager.appendMessage({ role: "user", content: "RULE-ALPHA: never push to main", timestamp: Date.now() });
@@ -96,7 +97,7 @@ describe("the user's words after a provider's own compaction", () => {
 		expect(carried.newest).toContain("first request");
 	});
 
-	it("replace the block before them, in the live context and in a rebuilt one", async () => {
+	it("stay where each was recorded, the same for the live context, a rebuild and every later request", async () => {
 		const {
 			manager,
 			mock,
@@ -110,15 +111,71 @@ describe("the user's words after a provider's own compaction", () => {
 		await agent.prompt("third request");
 		await agent.waitForIdle();
 
-		expect(recordedBlocks(manager)).toHaveLength(2);
-		const third = blocks(mock.calls[2]?.context);
-		expect(third.count).toBe(1);
-		expect(third.newest).toContain("RULE-GAMMA");
-		const rebuilt = buildSessionContext(manager.getBranch()).messages.filter(
-			message => message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE,
+		// One per compaction, each right after the reply that compacted.
+		const branch = manager.getBranch();
+		const recorded = recordedBlocks(manager);
+		expect(recorded).toHaveLength(2);
+		for (const entry of recorded) {
+			expect(branch[branch.indexOf(entry) - 1]).toMatchObject({ type: "message", message: { role: "assistant" } });
+		}
+		expect(blocks(mock.calls[2]?.context).count).toBe(2);
+		expect(blocks(mock.calls[2]?.context).newest).toContain("RULE-GAMMA");
+		const words = (messages: readonly AgentMessage[]) =>
+			messages.filter(message => message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE);
+		expect(words(buildSessionContext(manager.getBranch()).messages)).toEqual(words(agent.messages));
+	});
+
+	it("ride a follow-up that continues the run at once", async () => {
+		const handle: { agent?: AgentSession } = {};
+		const { mock, session: agent } = session([
+			() => {
+				handle.agent?.agent.followUp({ role: "user", content: "FOLLOW-UP: and the docs", timestamp: Date.now() });
+				return compacted({ content: ["first answer"] });
+			},
+			{ content: ["docs done"] },
+		]);
+		handle.agent = agent;
+
+		await agent.prompt("first request");
+		await agent.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		const sent = mock.calls[1]?.context.messages ?? [];
+		expect(blocks(mock.calls[1]?.context).count).toBe(1);
+		// Ahead of the follow-up, as the journal records the two.
+		const at = (needle: string) => sent.findIndex(message => JSON.stringify(message.content).includes(needle));
+		expect(at("<user-words>")).toBeLessThan(at("FOLLOW-UP"));
+	});
+
+	it("are owed to a resumed session whose last reply compacted", async () => {
+		const manager = SessionManager.inMemory();
+		setSystemTime(new Date(NOW - 3_600_000));
+		manager.appendMessage({ role: "user", content: "RULE-DELTA: keep the changelog", timestamp: Date.now() });
+		manager.appendMessage({
+			...assistant(MODEL, "working"),
+			providerPayload: { type: "antigravityCli", conversationId: "agy-conversation", compacted: true },
+			timestamp: Date.now() + 1,
+		});
+		setSystemTime(new Date(NOW));
+		const mock = createMockModel({ handler: { content: ["done"] }, id: MODEL.id, provider: MODEL.provider });
+		const resumed = harness.create(
+			MODEL,
+			{},
+			{
+				sessionManager: manager,
+				messages: buildSessionContext(manager.getBranch()).messages,
+				streamFn: mock.stream,
+				convertToLlm,
+			},
 		);
-		expect(rebuilt).toHaveLength(1);
-		expect(JSON.stringify(rebuilt[0])).toContain("RULE-GAMMA");
+
+		await resumed.prompt("go on");
+		await resumed.waitForIdle();
+
+		const carried = blocks(mock.calls[0]?.context);
+		expect(carried.count).toBe(1);
+		expect(carried.newest).toContain("RULE-DELTA");
+		expect(recordedBlocks(manager)).toHaveLength(1);
 	});
 
 	it("are not a subagent's", async () => {

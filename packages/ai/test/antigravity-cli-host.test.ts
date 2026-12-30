@@ -2016,6 +2016,28 @@ describe("several agy accounts", () => {
 		expect(state.instances).toHaveLength(2);
 	});
 
+	it("keeps agy's call log when the conversation moves to another account: a compaction before the move is told", async () => {
+		const state = await pool(["/accounts/alice", "/accounts/bob"]);
+		const run = step(state.host, [user("check the runs")], {}, undefined, state.options);
+		const alice = await state.started.next();
+		const prompt = await alice.prompts.next();
+		const log = conversationCallLogPath(state.dir, alice.created[0]!);
+		await mkdir(path.dirname(log), { recursive: true });
+		const checkpoint = { source: "SYSTEM", type: "CHECKPOINT", input_tokens: 780_000, output_tokens: 8_000 };
+		await appendFile(log, `${JSON.stringify({ ...checkpoint, created_at: new Date().toISOString() })}\n`);
+		alice.text("Checking the runs.");
+		alice.usage();
+		alice.text(QUOTA);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const bob = await state.started.next();
+		const resumed = await bob.prompts.next();
+		bob.text("All runs passed.");
+		resumed.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(run.writer.output.providerPayload).toMatchObject({ type: "antigravityCli", compacted: true });
+		expect(run.writer.output.usage).toMatchObject({ input: 780_000, output: 8_000 });
+	});
+
 	it("passes over an account that is signed out, and reports the quota when none is left", async () => {
 		const state = await pool(["/accounts/alice", "/accounts/bob", "/accounts/carol"], ["/accounts/bob"]);
 		const run = step(state.host, [user("check the runs")], {}, undefined, state.options);

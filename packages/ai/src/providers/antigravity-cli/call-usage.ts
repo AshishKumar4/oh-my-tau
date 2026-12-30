@@ -30,6 +30,7 @@ const LOG_WATCH_INTERVAL_MS = 250;
  * including calls of cancelled turns, and whether agy compacted the conversation on its own meanwhile.
  */
 export class CallUsageLog {
+	readonly conversationId: string;
 	readonly #file: string;
 	/** Calls created before attaching (the log records whole seconds) belong to history, never this host. */
 	readonly #since: number;
@@ -39,6 +40,7 @@ export class CallUsageLog {
 
 	/** Starts after the calls already logged, so attaching to a loaded conversation counts nothing twice. */
 	constructor(geminiDir: string, conversationId: string, now = Date.now()) {
+		this.conversationId = conversationId;
 		this.#file = conversationCallLogPath(geminiDir, conversationId);
 		this.#since = Math.floor(now / 1000) * 1000;
 		this.#offset = fileSize(this.#file) ?? 0;

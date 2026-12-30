@@ -306,10 +306,11 @@ export class AgyHost implements ProviderSessionState {
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
-	/** Per-call usage of the attached conversation; see {@link CallUsageLog}. */
+	/**
+	 * Per-call usage of the conversation; see {@link CallUsageLog}. A reload of the same conversation (another account,
+	 * a restore after a failure) keeps it, so what agy logged meanwhile still reaches the next step.
+	 */
 	#callUsage: CallUsageLog | undefined;
-	/** agy compacted the conversation in a step that failed; no step has reported it yet. */
-	#compactedUnreported = false;
 	#ledger: Ledger | undefined;
 	#pending: PendingCall | undefined;
 	#step: ActiveStep | undefined;
@@ -916,7 +917,7 @@ export class AgyHost implements ProviderSessionState {
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
 			};
-			this.#callUsage = new CallUsageLog(this.#geminiDir, id);
+			if (this.#callUsage?.conversationId !== id) this.#callUsage = new CallUsageLog(this.#geminiDir, id);
 			this.#contextTokens = 0;
 			return loading;
 		} finally {
@@ -1631,8 +1632,7 @@ export class AgyHost implements ProviderSessionState {
 	): void {
 		const reading = this.#callUsage?.take();
 		step.writer.usage(this.#contextTokens, reading?.usage ?? turnUsage);
-		const compacted = this.#compactedUnreported || reading?.compacted === true;
-		this.#compactedUnreported = false;
+		const compacted = reading?.compacted === true;
 		const transcript = [...step.messages, step.writer.output];
 		step.writer.finish(reason, {
 			type: "antigravityCli",
@@ -1657,9 +1657,6 @@ export class AgyHost implements ProviderSessionState {
 	#fail(error: unknown): void {
 		this.#ledger = undefined;
 		this.#conversation = undefined;
-		// The conversation goes on from agy's saved copy, compacted or not: the next step that ends reports it.
-		if (this.#callUsage?.take()?.compacted) this.#compactedUnreported = true;
-		this.#callUsage = undefined;
 		this.#closeReply();
 		const step = this.#step;
 		if (step) {
