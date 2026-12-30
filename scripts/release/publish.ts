@@ -24,7 +24,8 @@
  * Publishing a draft, which the release workflow made on GitHub's runners:
  *   0. searches the commits since the release before for personal details, as `--check` does;
  *   1. downloads its files, checks that each one was built by this repository's release workflow at the tag (build
- *      attestation, on GitHub's own runners) and matches SHA256SUMS;
+ *      attestation, on GitHub's own runners) and matches SHA256SUMS, and that no text in it, unpacked, names a private
+ *      word: a build that does stops the release, before anything is signed;
  *   2. writes manifest.txt, every file with its size, checksum and address, signs it with the release key, and checks
  *      the signature against the key scripts/install.sh carries;
  *   3. uploads the manifest and its signature to the draft and publishes it. From then on omoi.sh/install installs it,
@@ -138,6 +139,44 @@ async function assertNoPersonalDetails(range: string[]): Promise<void> {
 	process.stdout.write(`No personal details in ${range.join(" ")}\n`);
 }
 
+/**
+ * A run of printable characters this long is text in a build; a shorter one is as often a chance in its machine code
+ * or compressed parts, where a short private word turns up by itself (seen in the 0.0.0 builds at 4 and 6, never at 8).
+ */
+const SHORTEST_TEXT = 8;
+
+/** The bytes of what an archive of the release holds, unpacked: the tar inside a .tar.gz, every file of a .zip. */
+async function unpacked(file: string): Promise<Buffer> {
+	if (file.endsWith(".tar.gz")) return Buffer.from(Bun.gunzipSync(fs.readFileSync(file)));
+	if (file.endsWith(".zip")) return Buffer.from(await $`unzip -p ${file}`.quiet().arrayBuffer());
+	return fs.readFileSync(file);
+}
+
+/** The pieces of text in `file`, unpacked, that name a private word, as the owner sees them. */
+async function privateText(file: string): Promise<string[]> {
+	const words = new RegExp(
+		privateWords()
+			.map(word => `(?:${word.source})`)
+			.join("|"),
+		"gi",
+	);
+	const text = (await unpacked(file)).toString("latin1");
+	const printable = (at: number) => {
+		const code = text.charCodeAt(at);
+		return (code >= 0x20 && code < 0x7f) || code === 0x09;
+	};
+	const found: string[] = [];
+	for (const hit of text.matchAll(words)) {
+		let start = hit.index;
+		let end = hit.index + hit[0].length;
+		while (start > 0 && printable(start - 1)) start--;
+		while (end < text.length && printable(end)) end++;
+		if (end - start >= SHORTEST_TEXT)
+			found.push(text.slice(Math.max(start, hit.index - 60), Math.min(end, hit.index + 60)));
+	}
+	return found;
+}
+
 function sha256(file: string): string {
 	return new Bun.CryptoHasher("sha256").update(fs.readFileSync(file)).digest("hex");
 }
@@ -185,7 +224,21 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 		// The signing certificate names the workflow and the ref it ran at: this repository's release workflow, at the tag.
 		const identity = `https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${tag}`;
 		await $`gh attestation verify ${path.join(work, name)} --repo ${REPO} --cert-identity ${identity} --deny-self-hosted-runners`.quiet();
-		process.stdout.write(`  ${name}: built by ${REPO} at ${tag} on GitHub's runners, checksum matches\n`);
+		const named = await privateText(path.join(work, name));
+		if (named.length > 0) {
+			process.stderr.write(
+				`${named
+					.slice(0, 5)
+					.map(text => `  ${text}`)
+					.join("\n")}\n`,
+			);
+			fail(
+				`${name} holds ${named.length} piece(s) of text that name what is private; nothing was signed or published`,
+			);
+		}
+		process.stdout.write(
+			`  ${name}: built by ${REPO} at ${tag} on GitHub's runners, checksum matches, names nothing private\n`,
+		);
 	}
 
 	const base = `https://github.com/${REPO}/releases/download/${tag}`;
