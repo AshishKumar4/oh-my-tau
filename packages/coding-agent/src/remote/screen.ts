@@ -46,6 +46,10 @@ export interface Step {
 	clip?: string;
 	bell?: true;
 	sizes?: boolean;
+	/** The pane the view shows from now on: tmux made it the active one after the one before ended. */
+	pane?: { id: string; pid: number };
+	/** Something the client sent since the step before went nowhere. */
+	lost?: true;
 	end?: string;
 }
 

@@ -23,10 +23,10 @@ A frame the paired transport cannot take any more, as of a phone that reads noth
 ## The first frame
 
 ```json
-{"t":"ready","name":"workstation","v":1,"features":["terminals"],"home":"/home/me"}
+{"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream"],"home":"/home/me"}
 ```
 
-`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
+`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)). `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
 
 ## Sessions
 
@@ -75,7 +75,7 @@ A client that wants the terminals of the computer asks once. Clients that never 
 | `{op:"terminal", do:"rename", terminal, name}` | `{}` |
 | `{op:"terminal", do:"close", terminal, panes:[{id, pid}]}` | `{}`; refused unless the window has exactly these panes, each still with this process |
 | `{op:"terminal", do:"bindings", terminal}` | The user's prefix and key table, of the tmux server of `terminal` |
-| `{op:"terminal", do:"command", pane:{id, pid}, command}` | `{terminal, pane:{id, pid}}` once tmux ran one command of the key table on the pane, through the view of it this client has open: where the pane's tmux session has the keys then |
+| `{op:"terminal", do:"command", pane:{id, pid}, command}` | `{terminal, pane:{id, pid}}` once tmux ran one command of the key table on the pane, through the view of it this client has open, after all the client sent before: where the pane's tmux session has the keys then |
 
 ```
 Terminal = { id, server, group, index, name?, command?, cwd, activeAt, layout, panes: [{ id, pid, tty, active }] }
@@ -109,13 +109,13 @@ A client shows a pane without a terminal emulator of its own. The service keeps 
 | --- | --- |
 | `{v, op:"view", pane:{id, pid}, columns, rows, sizes}` | Opens a view; `v` is the client's name for it, a string or a number, new for each view |
 | `{v, ack:n}` | The client has step `n` |
-| `{v, input:[...]}` | What the user does, in order (below) |
+| `{v, input:[...], seen}` | What the user does, in order, and the last command whose outcome the user could see ([below](#one-stream)) |
 | `{v, size:[columns, rows]}` | The room changed |
 | `{v, sizes:true}` | Gives the window the size of the room again |
 | `{v, close:true}` | Closes the view. It has no answer. What was typed before still reaches the pane, also when the view closes before its first step, once the pane shows as the one named |
 | `{id, op:"lines", v, from, to}` | History lines `[from, to)`, at most 500: `{rows, styles?}` |
 
-`pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by now ends the view with `changed`. `columns` are 2 to 10000 and `rows` 1 to 10000: tmux sizes a window up to 10000 a side, and the screen the service keeps of a pane has two columns at least. A view asked or resized past that ends with a sentence saying so.
+`pane` is a pane of a terminal, with the `pid` the list gave. A pane that runs another program by the time the view opens ends it with `changed`. Once the view showed its pane, a pane that ends, or that another program takes over, takes with it what was addressed to it, and the view goes on with the pane tmux made active in its window: its next step says `pane`, with that pane's screen, and what the user types goes there. The view ends when its window does. No pane in another window is guessed. `columns` are 2 to 10000 and `rows` 1 to 10000: tmux sizes a window up to 10000 a side, and the screen the service keeps of a pane has two columns at least. A view asked or resized past that ends with a sentence saying so.
 
 With `sizes:false` the view only looks: nothing of the user's changes, and the pane keeps its size. With `sizes:true`, `columns` x `rows` is the size of the whole window, as Home gives it when the user goes in: the window takes it, and gets its own size and layout back once the last view that sized it closes. The latest view that asked has the window. This holds between services too, Home and `omp remote` on the same computer. A view that lost the window goes on as one that only looks and hears `sizes:false`; `{v, sizes:true}` takes it back. A view that asked for the size hears in its first step whether it has it: a window of several panes keeps its own size, and such a view hears `sizes:false`, also each time it asks again.
 
@@ -139,7 +139,9 @@ A view is a tmux client, attached to the pane's session as Home is. So tmux coun
 | `clip: text` | The program copied this, as tmux would pass it on (`set-clipboard`) |
 | `bell: true` | The program rang the bell |
 | `sizes: true \| false` | This view has the window's size now, or lost it |
-| `end: reason` | `closed`, `changed`, or a sentence for the user. Nothing follows |
+| `pane: {id, pid}` | The view shows this pane from now on: tmux made it the active one after the one before ended |
+| `lost: true` | Something this client sent since the step before went nowhere |
+| `end: reason` | `closed`, `changed`, or a sentence for the user, with `lost: true` beside it when something was dropped. Nothing follows |
 
 Steps of a view come in order; acknowledge each one as it arrives. A step holds everything that changed since the one before, and they come never more than 60 a second, and only as fast as the network takes them. Two may always be on the way. More may follow while the oldest one on the way left less than a round trip ago, and a quarter more (at least 1/60 s): the round trip is the shortest the acks measured in the last 10 s, none when none came in that time. So on a long but fast network steps flow as they come, and on a slow one the acks come later and the steps wait: either way the screen shows the newest state about a round trip later, never a backlog. Answers of `lines` wait for the same: while the connection takes nothing more, they wait their turn, 64 at most; one more is answered with a sentence saying so.
 
@@ -182,7 +184,20 @@ The screen is tmux's in what tmux keeps too: clearing the whole screen moves it 
 | `{k:"S-Enter"}` | A key by its tmux name: `C-`, `M-` and `S-` before a name such as `Enter`, `BSpace`, `Up`, `PPage`, `F5`, or one character. Other names are dropped |
 | `{p:"pasted"}` | Pasted text; it is bracketed if the program asked for that |
 | `{m:[action, button, y, x, mods]}` | The mouse on cell `x`, `y` of the pane. `action` is `press`, `release`, `move` or `drag`; `button` is `left`, `middle`, `right`, `wheel-up`, `wheel-down`, `wheel-left`, `wheel-right` or `none`; `mods` holds `S`, `M`, `C`. The program gets it only as it asked for the mouse |
+| `{c:"split-window -h", n}` | A tmux command as the user's key has it (`bindings`), numbered by the client: `n` counts up for the connection |
 
-Input reaches only this pane, and only while it runs what the list showed. tmux encodes keys the way the program asked. Selecting and copying is the client's: it has the lines, and `wrapped` tells which belong together.
+Input reaches only the pane it is meant for, and only while that pane runs what the service saw there. tmux encodes keys the way the program asked. Selecting and copying is the client's: it has the lines, and `wrapped` tells which belong together.
 
 What waits to reach the panes of one client's views, such as a paste while a pane opens, may hold 8 MiB less 32 KiB (8355840 bytes): text counts as UTF-8, a key by its name, a click as 16 bytes, a command as written. More ends the view it was sent to with a sentence saying so. A paste that long reaches its pane over every transport, in one frame: the paired transport carries frames of 16 MiB of JSON, and the paste fits in one with room for the frame around it even where each of its bytes takes two in JSON, as line ends, tabs, quotes and backslashes do. Other control characters take six bytes each in JSON (`\u0001`): text of many of those reaches the paired transport's bound sooner. A view's name, `v`, is a number or a string of 256 characters at most.
+
+### One stream
+
+What a client does in all its views is one stream, in the order it came, in front of the tmux windows that deliver it. A client never works out where a key goes after a split, a close or a change of pane: the service knows, because tmux told it.
+
+- What stands before a command goes to the pane of the view it was sent to, as the view's last step named it.
+- What comes behind a command of the client's own, with `seen` lower than that command's `n`, goes to the pane that has the keys after the command, as tmux answered, in whatever window that is. `seen` is the last command whose outcome the user could see; a frame without it follows no command. Commands of other clients never redirect it; between services (Home, `serve`, `stdio`) tmux orders.
+- `{v, ran:{n, terminal, pane:{id, pid}}}` or `{v, ran:{n, error}}` tells the outcome of command `n`, in a frame of its own, at once, before the step that shows its effect. After an error, what came behind that command and was not yet `seen` is dropped: a command meant for a new shell never runs in the old program. The next step of the view says `lost: true`.
+- A command runs with the view's window and pane current for it, and leaves the user's other terminals where they are: the session's current window is put back, and so is the active pane unless the command itself changed it.
+- A client that pastes puts the paste into the stream at once and holds what comes after it until its clipboard answered. That is the only thing a client ever holds.
+
+`{op:"terminal", do:"command"}` runs in the same stream, after all the client sent before it, on the pane it names.

@@ -30,7 +30,9 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
 import { tmuxWorkspace } from "../home/tmux";
-import { CHANGED } from "../home/tmux-server";
+import { InputStream, type Recipient, type Ticket } from "../home/input-stream";
+import { CHANGED, ChangedError } from "../home/tmux-server";
+import { isSamePane } from "../home/workspace";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -52,10 +54,10 @@ import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
-import { PaneView, type ViewName } from "./view";
+import { bytesOf, isCount, PaneView, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
-const FEATURES: readonly string[] = ["terminals"];
+const FEATURES: readonly string[] = ["terminals", "input-stream"];
 
 /** The longest name a client may give a view: what frames carry beside a paste stays small. */
 const VIEW_NAME_CHARS = 256;
@@ -142,12 +144,19 @@ const LINES_WAITING = 64;
  */
 const MAX_VIEWS = 32;
 
-/** One connected client. */
+/**
+ * One connected client. What it does in its views goes into one stream, in the order it came (CONTRACT 3b): typing
+ * goes to the pane of its view; what comes behind a command of its own whose outcome it had not seen goes where tmux
+ * has the keys after that command, in whatever window. Commands of other clients never redirect it.
+ */
 export class HubClient {
 	readonly #hub: Hub;
 	readonly #send: Send;
 	readonly #open = new Map<number, OpenSession>();
 	readonly #views = new Map<ViewName, PaneView>();
+	readonly #stream: InputStream<PaneView>;
+	/** The newest command the client numbered, which what comes behind it unseen follows. */
+	#latest: { n: number; ticket: Ticket } | undefined;
 	/** Answers of history lines that wait for the transport to take more, as the steps of views do. */
 	readonly #lines: (() => void)[] = [];
 	#closed: Promise<void> | undefined;
@@ -156,6 +165,10 @@ export class HubClient {
 	constructor(hub: Hub, send: Send) {
 		this.#hub = hub;
 		this.#send = send;
+		this.#stream = new InputStream<PaneView>(
+			pane => hub.workspace.port(pane),
+			view => view.dropped(),
+		);
 	}
 
 	send(frame: object): void {
@@ -167,11 +180,42 @@ export class HubClient {
 		return this.#flowing;
 	}
 
-	/** Bytes of input that wait to reach the panes of all this client's views. */
-	get waiting(): number {
-		let waiting = 0;
-		for (const view of this.#views.values()) waiting += view.waiting;
-		return waiting;
+	/**
+	 * What the user did in `view`, in order: each item to the pane of the view, or behind the newest command whose number
+	 * is above `seen`, the last one whose outcome the user could see. A client without `seen` numbers no commands.
+	 */
+	input(view: PaneView, input: readonly unknown[], seen: unknown): void {
+		for (const item of input) {
+			if (!isRecord(item)) continue;
+			if (this.#stream.waiting + bytesOf(item) > WAITING_INPUT) return view.tooMuch();
+			const latest = this.#latest;
+			const to: Recipient =
+				latest && typeof seen === "number" && seen < latest.n ? { behind: latest.ticket } : { pane: view.pane };
+			if (typeof item.c === "string") {
+				if (item.c && isCount(item.n)) this.#numbered(view, item.c, item.n, to);
+				continue;
+			}
+			const typed = typedOf(item);
+			if (typed) this.#stream.input(typed, to, view);
+		}
+	}
+
+	/** Runs command `n` of the client; it hears the outcome at once, in a frame of its own, while the view is open. */
+	#numbered(view: PaneView, command: string, n: number, to: Recipient): void {
+		const ticket = this.#stream.command(command, to, view);
+		this.#latest = { n, ticket };
+		const tell = (ran: object) => {
+			if (view.open && this.#views.get(view.v) === view) this.send({ v: view.v, ran: { n, ...ran } });
+		};
+		ticket.ran.then(
+			({ terminal, pane }) => tell({ terminal, pane: { id: pane.id, pid: pane.pid } }),
+			(error: unknown) => tell({ error: error instanceof ChangedError ? CHANGED : toError(error).message }),
+		);
+	}
+
+	/** Settles once all the stream took so far went out, was answered or was dropped. */
+	idle(): Promise<void> {
+		return this.#stream.idle();
 	}
 
 	#sendText(text: string): boolean {
@@ -217,6 +261,7 @@ export class HubClient {
 			const views = [...this.#views.values()];
 			for (const view of views) view.close();
 			await Promise.all(views.map(view => view.closed));
+			await this.#stream.close();
 		})();
 		return this.#closed;
 	}
@@ -245,24 +290,28 @@ export class HubClient {
 		this.#views.set(v, view);
 	}
 
-	/** A command bound to a key, on a pane this client has open: it runs through the view of that pane. */
+	/**
+	 * A command bound to a key, on a pane this client has open, after all it sent before: as a client without the
+	 * stream's numbers asks for it.
+	 */
 	async #command(request: Record<string, unknown>): Promise<void> {
 		const { id, command } = request;
 		const pane = paneNamed(request.pane);
 		// A view that closes runs nothing more; another of the same pane may.
-		const view = [...this.#views.values()].find(
-			view => view.open && view.pane.id === pane?.id && view.pane.pid === pane.pid,
-		);
+		const view = [...this.#views.values()].find(view => view.open && isSamePane(view.pane, pane));
 		try {
 			if (!pane) throw new Error("Name the pane and its pid");
 			if (typeof command !== "string" || !command) throw new Error("Name the command");
 			if (!view) throw new Error("Open the pane first");
-			const keys = await view.run(command);
-			if (!keys) throw new Error(CHANGED);
+			if (this.#stream.waiting + Buffer.byteLength(command) > WAITING_INPUT) {
+				view.tooMuch();
+				throw new Error(TOO_MUCH);
+			}
+			const { terminal, pane: at } = await this.#stream.command(command, { pane: view.pane }, view).ran;
 			// Where tmux has the keys now: a window or pane the command made, so the client need not guess.
-			this.send({ t: "result", id, data: keys });
+			this.send({ t: "result", id, data: { terminal, pane: { id: at.id, pid: at.pid } } });
 		} catch (error) {
-			this.send({ t: "result", id, error: toError(error).message });
+			this.send({ t: "result", id, error: error instanceof ChangedError ? CHANGED : toError(error).message });
 		}
 	}
 
