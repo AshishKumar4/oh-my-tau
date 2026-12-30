@@ -54,6 +54,7 @@ import {
 	TRANSCRIPT_RENDER_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
+import type { SqliteReadWorkerOutbound } from "./tools/sqlite-read-worker";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
@@ -329,9 +330,9 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		return true;
 	}
 	if (arg === SQLITE_READ_WORKER_ARG) {
-		const parentPort = getWorkerParentPort();
-		if (parentPort) installWorkerInbox(parentPort);
-		await import("./tools/sqlite-read-worker");
+		// The process says when it listens, so the host's read never races this import.
+		const { startSqliteReadProcess } = await import("./tools/sqlite-read-worker");
+		await runIpcSubprocessWorker<unknown, SqliteReadWorkerOutbound>(startSqliteReadProcess);
 		return true;
 	}
 	if (arg === PARENT_WATCHDOG_WORKER_ARG) {

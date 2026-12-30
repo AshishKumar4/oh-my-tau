@@ -12,7 +12,7 @@ import {
 	isRemoteMountPath,
 	type SuffixMatchCache,
 } from "./read-path-resolution";
-import { readSqliteOffThread } from "./sqlite-read-client";
+import { readSqliteApart } from "./sqlite-read-client";
 import * as sqlite from "./sqlite-reader";
 import { DEFAULT_MAX_LINES, truncateHead } from "./streaming-output";
 import { throwIfAborted } from "./tool-errors";
@@ -169,8 +169,8 @@ export async function readSqlite(
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedSqlitePath;
 	const details: ReadToolDetails = { resolvedPath: absolutePath, suffixResolution };
-	// A query can scan for seconds: it runs on a thread of its own, which an abort stops.
-	const read = await readSqliteOffThread(
+	// A query can scan for seconds: it runs in a process of its own, which an abort kills.
+	const read = await readSqliteApart(
 		{ absolutePath, subPath: resolvedSqlitePath.sqliteSubPath, queryString: resolvedSqlitePath.queryString },
 		signal,
 	);

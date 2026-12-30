@@ -1,60 +1,71 @@
 /**
- * Reads SQLite databases for `read` on a thread of its own (see `sqlite-read-worker.ts`), one per read: a query can
- * scan a large file for many seconds, and SQLite cannot be interrupted from outside its thread, so an abort ends the
- * thread.
+ * Reads SQLite databases for `read` in a process of its own (see `sqlite-read-worker.ts`), one per read: a query can
+ * scan a large file for many seconds, and SQLite cannot be interrupted from outside its thread, nor does ending a
+ * thread stop a query inside SQLite, so an abort kills the process.
  */
-import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SQLITE_READ_WORKER_ARG } from "../cli/worker-selectors";
+import {
+	createWorkerHandle,
+	createWorkerSubprocess,
+	resolveWorkerSpawnCmd,
+	SMOKE_TEST_TIMEOUT_MS,
+	type WorkerHandle,
+	workerEnvFromParent,
+} from "../subprocess/worker-client";
+import { safeSend } from "../utils/ipc";
 import type { SqliteReadText } from "./read-sqlite";
 import type { SqliteReadRequest, SqliteReadWorkerInbound, SqliteReadWorkerOutbound } from "./sqlite-read-worker";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 
-const SMOKE_TEST_TIMEOUT_MS = 30_000;
+type SqliteReadProcess = WorkerHandle<SqliteReadWorkerInbound, SqliteReadWorkerOutbound>;
 
 /** What `request` selects in its database, rendered as `read` shows it; rejects once `signal` aborts. */
-export function readSqliteOffThread(request: SqliteReadRequest, signal?: AbortSignal): Promise<SqliteReadText> {
+export function readSqliteApart(request: SqliteReadRequest, signal?: AbortSignal): Promise<SqliteReadText> {
 	throwIfAborted(signal);
-	const worker = spawnWorker();
+	const reader = spawnReader();
 	const { promise, resolve, reject } = Promise.withResolvers<SqliteReadText>();
 	const onAbort = () => reject(new ToolAbortError(undefined, { cause: signal?.reason }));
 	signal?.addEventListener("abort", onAbort, { once: true });
-	worker.addEventListener("message", (event: MessageEvent<SqliteReadWorkerOutbound>) => {
-		const message = event.data;
-		if (message.type === "read") resolve(message.read);
-		else if (message.type === "error") reject(new ToolError(message.error));
+	reader.onMessage(message => {
+		if (message.type === "ready") reader.send({ type: "read", ...request });
+		else if (message.type === "read") resolve(message.read);
+		else reject(new ToolError(message.error));
 	});
-	worker.addEventListener("error", (event: ErrorEvent) => reject(new ToolError(event.message)));
-	worker.addEventListener("close", () => reject(new ToolError("The SQLite read thread exited before it answered")));
-	worker.postMessage({ type: "read", ...request } satisfies SqliteReadWorkerInbound);
+	reader.onError(error => reject(new ToolError(error.message)));
 	return promise.finally(() => {
 		signal?.removeEventListener("abort", onAbort);
-		worker.terminate();
+		void reader.terminate();
 	});
 }
 
-function spawnWorker(): Worker {
-	const hostEntry = workerHostEntry();
-	return hostEntry
-		? new Worker(hostEntry, { type: "module", argv: [SQLITE_READ_WORKER_ARG] })
-		: new Worker(new URL("./sqlite-read-worker.ts", import.meta.url).href, { type: "module" });
+function spawnReader(): SqliteReadProcess {
+	const spawned = createWorkerSubprocess<SqliteReadWorkerOutbound>({
+		spawnCommand: resolveWorkerSpawnCmd(SQLITE_READ_WORKER_ARG),
+		env: workerEnvFromParent(),
+		exitLabel: "SQLite read process",
+		// It exits only when killed: any exit before its answer is a failure.
+		reportCleanExit: true,
+	});
+	return createWorkerHandle<SqliteReadWorkerInbound, SqliteReadWorkerOutbound>(spawned, message =>
+		safeSend(spawned.proc, message, "sqlite-read"),
+	);
 }
 
-/** `omp --smoke-test` probe: spawn the thread through the CLI host, ping, expect `pong`. */
+/** `omp --smoke-test` probe: start the process through the CLI, expect `ready`. */
 export async function smokeTestSqliteReadWorker({ timeoutMs = SMOKE_TEST_TIMEOUT_MS } = {}): Promise<void> {
-	const label = "sqlite read worker";
-	const probe = spawnWorker();
+	const label = "sqlite read process";
+	const probe = spawnReader();
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const timer = setTimeout(() => reject(new Error(`${label} did not pong within ${timeoutMs}ms`)), timeoutMs);
-	probe.addEventListener("message", (event: MessageEvent<SqliteReadWorkerOutbound>) => {
-		if (event.data.type === "pong") resolve();
-		else reject(new Error(`${label}: expected pong, got ${JSON.stringify(event.data)}`));
+	const timer = setTimeout(() => reject(new Error(`${label} was not ready within ${timeoutMs}ms`)), timeoutMs);
+	probe.onMessage(message => {
+		if (message.type === "ready") resolve();
+		else reject(new Error(`${label}: expected ready, got ${JSON.stringify(message)}`));
 	});
-	probe.addEventListener("error", (event: ErrorEvent) => reject(new Error(`${label}: ${event.message}`)));
+	probe.onError(error => reject(new Error(`${label}: ${error.message}`)));
 	try {
-		probe.postMessage({ type: "ping" } satisfies SqliteReadWorkerInbound);
 		await promise;
 	} finally {
 		clearTimeout(timer);
-		probe.terminate();
+		await probe.terminate();
 	}
 }
