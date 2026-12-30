@@ -158,7 +158,7 @@ describe("nameCard", () => {
 		expect(keepTitleCard(named, "Fix the lens")).toBe("🦗 VR G2  2: Fix the lens");
 		expect(nameCard(named, undefined)).toBe(named);
 		// Words before a colon are no name, whatever they are written in.
-		expect(nameCard("修正 テスト: パーサー", "dew")).toBe("修正 テスト: パーサー");
-		expect(nameCard("Fix: the parser", "dew")).toBe("Fix: the parser");
+		expect(nameCard("修正 テスト: パーサー", "atlas")).toBe("修正 テスト: パーサー");
+		expect(nameCard("Fix: the parser", "atlas")).toBe("Fix: the parser");
 	});
 });
