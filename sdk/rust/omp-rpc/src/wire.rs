@@ -5727,7 +5727,7 @@ pub struct RpcResponse {
 }
 
 /// How a refused supervisor's message may go: once the session answered, or at `at`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SupervisorSayPasses {
 	/// Unix ms when time alone ends the refusal; absent: it passes with the session's next answer.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6045,7 +6045,7 @@ pub struct SupervisorSayParams {
 	pub item: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SupervisorSayResult {
 	/// Why it was not let in; absent when it was.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
