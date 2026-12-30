@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- A finished side request on Antigravity CLI (such as a recap) stops its agy process instead of leaving it running for the rest of the session
 - An Antigravity CLI process that ran no step for 10 minutes stops; the next step continues the same conversation in a new one, so idle lanes no longer hold hundreds of MB each
 - Antigravity CLI no longer freezes a session with a long conversation for seconds at every tool call and steer: a step hashes only the messages it has not seen before
 - Claude Opus 5.6 and Sonnet 5.6 streams no longer stall out while the model reasons silently: the empty thinking deltas they send until a summary is ready now count as progress for up to an hour

@@ -14,6 +14,7 @@ import {
 	describeToolArguments,
 	type AgyConnection,
 	type AgyHostOptions,
+	type AgyHostSession,
 	type AgyScheduler,
 	type AgyStepOptions,
 	type AgyTransport,
@@ -27,6 +28,7 @@ import type {
 	LiveSteerClaim,
 	LiveSteering,
 	Message,
+	ProviderSessionState,
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
@@ -321,24 +323,28 @@ afterEach(async () => {
 	for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(options: AgyHostOptions = {}, roster?: readonly string[]) {
+async function fixture(options: AgyHostOptions = {}, roster?: readonly string[], session?: AgyHostSession) {
 	const dir = await mkdtemp(path.join(tmpdir(), "agy-host-test-"));
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
 	const instances: FakeAgy[] = [];
-	const host = new AgyHost(dir, {
-		startupTimeoutMs: 500,
-		cancelTimeoutMs: 60,
-		announcementTimeoutMs: 30,
-		schedule: clock.schedule,
-		startTransport: async input => {
-			const fake = new FakeAgy(input, roster);
-			instances.push(fake);
-			started.push(fake);
-			return fake;
+	const host = new AgyHost(
+		dir,
+		{
+			startupTimeoutMs: 500,
+			cancelTimeoutMs: 60,
+			announcementTimeoutMs: 30,
+			schedule: clock.schedule,
+			startTransport: async input => {
+				const fake = new FakeAgy(input, roster);
+				instances.push(fake);
+				started.push(fake);
+				return fake;
+			},
+			...options,
 		},
-		...options,
-	});
+		session,
+	);
 	cleanup.push(async () => {
 		await host.dispose();
 		await rm(dir, { recursive: true, force: true });
@@ -1021,6 +1027,38 @@ describe("AgyHost stateful steps", () => {
 		restarted.text("Image received.");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await next.done;
+	});
+
+	it("releasing a finished side request stops its agy and forgets it, while the main session continues", async () => {
+		const states = new Map<string, ProviderSessionState>();
+		const main = await fixture({}, undefined, { id: "main", key: "main-key", states });
+		const side = await fixture({}, undefined, { id: "main:side", key: "side-key", states });
+		states.set("main-key", main.host).set("side-key", side.host);
+		const answer = async (state: typeof main, messages: Message[]) => {
+			const run = step(state.host, messages);
+			const fake = await state.started.next();
+			const prompt = await fake.prompts.next();
+			fake.text("Answered.");
+			prompt.response.resolve({ stopReason: "end_turn" });
+			await run.done;
+			return { fake, output: run.writer.output };
+		};
+		const first = await answer(main, [user("hello")]);
+		const aside = await answer(side, [user("summarize this")]);
+
+		expect(main.host.releaseSession("main:side")).toBeUndefined();
+		const released = side.host.releaseSession("main:side");
+		expect([...states.keys()]).toEqual(["main-key"]);
+		await released;
+		expect(aside.fake.closed).toBe(true);
+		expect(first.fake.closed).toBe(false);
+
+		const next = step(main.host, [user("hello"), first.output, user("go on")]);
+		const prompt = await first.fake.prompts.next();
+		first.fake.text("Going on.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+		expect(replyText(next.writer.output)).toBe("Going on.");
 	});
 
 	it("stops an idle process and continues the same conversation in a new one, but never under a parked call", async () => {

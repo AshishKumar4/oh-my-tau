@@ -81,10 +81,12 @@ async function runStep(
 		elicit: options.elicit,
 	};
 	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${options.sessionId ?? "default"}`;
+	const sessionId = options.sessionId ?? "default";
+	const key = `antigravity-acp:${sessionId}`;
 	if (sessions) {
 		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
+		const host =
+			existing instanceof AgyHost ? existing : new AgyHost(directory, {}, { id: sessionId, key, states: sessions });
 		if (host !== existing) sessions.set(key, host);
 		await host.step(model, context, stepOptions, writer);
 		return;

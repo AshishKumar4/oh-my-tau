@@ -291,10 +291,18 @@ function isBusyRefusal(error: unknown): boolean {
 	return error instanceof Error && error.message.includes("waiting for a permission or question answer");
 }
 
+/** The session-state map entry holding a host, so the host can drop itself when its session is released. */
+export interface AgyHostSession {
+	id: string;
+	key: string;
+	states: Map<string, ProviderSessionState>;
+}
+
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
 	readonly #options: Required<AgyHostOptions>;
+	readonly #session: AgyHostSession | undefined;
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
@@ -331,8 +339,9 @@ export class AgyHost implements ProviderSessionState {
 	 * geminiDir is agy's configuration and conversation directory: its normal home, shared with the user's agy. Every
 	 * account's home links to the conversations there.
 	 */
-	constructor(geminiDir: string, options: AgyHostOptions = {}) {
+	constructor(geminiDir: string, options: AgyHostOptions = {}, session?: AgyHostSession) {
 		this.#geminiDir = geminiDir;
+		this.#session = session;
 		this.#options = {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
@@ -693,6 +702,16 @@ export class AgyHost implements ProviderSessionState {
 			if (!this.#idle || !this.#process) return;
 			logger.debug("Antigravity CLI stops an idle process");
 			this.#retireProcess();
+		});
+	}
+
+	/** A finished side request: forget this host's map entry and stop its agy. */
+	releaseSession(sessionId: string): Promise<void> | undefined {
+		const session = this.#session;
+		if (session?.id !== sessionId) return;
+		session.states.delete(session.key);
+		return this.dispose().catch(error => {
+			logger.debug("Antigravity CLI released session did not stop cleanly", { error: String(error) });
 		});
 	}
 
