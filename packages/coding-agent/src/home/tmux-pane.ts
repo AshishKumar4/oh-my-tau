@@ -48,6 +48,8 @@ const REFUSED = "omoi-refused";
  * every session it has (3.6, `control_check_subs_all_panes`).
  */
 const SUBSCRIPTION = "omoi-pane";
+/** How long a string of a program tmux before 3.6 reads, which has no `input-buffer-size`. */
+const INPUT_LIMIT_BEFORE_OPTION = 1_048_576;
 const SUBSCRIBED = "#{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_title}";
 const MARK_SUBSCRIPTION = "omoi-mark";
 const RESET = "\x1b[0m";
@@ -1024,7 +1026,8 @@ export class TmuxPane implements OpenPane {
 		};
 		this.#ids = ids;
 		this.#passes(known["set-clipboard"], known["allow-passthrough"]);
-		this.#limit = Number(known["input-buffer-size"]);
+		// tmux before 3.6 has no option for it, and bounds a string at 1 MiB.
+		this.#limit = Number(known["input-buffer-size"] || INPUT_LIMIT_BEFORE_OPTION);
 		this.#prefixes = [known.prefix, known.prefix2].filter(key => key && key !== "None");
 		const control = new TmuxControl(
 			[
@@ -1164,9 +1167,12 @@ export class TmuxPane implements OpenPane {
 		if (text) this.#copy(text, selections);
 	}
 
-	/** What the options of the server and the pane say now: tmux reads them at each write. */
+	/**
+	 * What the options of the server and the pane say now: tmux reads them at each write. `allow-passthrough` is off
+	 * as `off`, or as `0` while it was a flag (3.3); a tmux before 3.3 has none, and passes every passthrough on.
+	 */
 	#passes(clipboard: string | undefined, passthrough: string | undefined): void {
-		this.#passing = { clipboard: clipboard === "on", passthrough: passthrough === "on" || passthrough === "all" };
+		this.#passing = { clipboard: clipboard === "on", passthrough: passthrough !== "off" && passthrough !== "0" };
 	}
 
 	#output(pane: string, data: Uint8Array): void {

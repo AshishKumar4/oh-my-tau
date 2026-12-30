@@ -298,6 +298,8 @@ describe("a screen over the wire is what tmux shows", () => {
 					[
 						"scroll-on-clear off",
 						async (_client, home, target) => {
+							// A tmux before 3.3 has no such option, and always clears into the history.
+							if (!(await home.tmux(["show-options", "-g", "scroll-on-clear"]).catch(() => ""))) return;
 							await home.tmux(["set-option", "-p", "-t", target, "scroll-on-clear", "off"]);
 							// tmux tells a subscription what changed once a second.
 							await Bun.sleep(1_500);

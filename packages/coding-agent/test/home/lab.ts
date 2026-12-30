@@ -8,6 +8,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
 import type { TerminalPane, TerminalWindow } from "../../src/home/workspace";
 import { sizedSession } from "./sized-session";
+import { ServerWatch } from "./server-watch";
 
 export const FIXTURE = path.join(import.meta.dir, "fixtures", "workspace.ts");
 const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
@@ -33,6 +34,7 @@ export class Lab implements AsyncDisposable {
 	readonly #dir = TempDir.createSync("@omoi-tmux-");
 	readonly #labels = new Set(["default"]);
 	readonly env: Record<string, string>;
+	readonly #watch: ServerWatch;
 	#events = 0;
 
 	constructor() {
@@ -46,6 +48,7 @@ export class Lab implements AsyncDisposable {
 			LANG: "C.UTF-8",
 			SHELL: "/bin/sh",
 		};
+		this.#watch = new ServerWatch(label => ["tmux", "-L", label], this.env);
 		fs.writeFileSync(this.path("tmux.conf"), "");
 	}
 
@@ -66,6 +69,7 @@ export class Lab implements AsyncDisposable {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
+		await this.#watch.watch(label);
 		if (code !== 0) throw new Error(`tmux ${args.join(" ")}: ${stderr.trim()}`);
 		return stdout;
 	}
@@ -76,9 +80,12 @@ export class Lab implements AsyncDisposable {
 	}
 
 	/** One call of the workspace in a process of its own, as Home makes it. */
+	/** A call of the workspace; the servers it may have started are watched from then on. */
 	async call(op: string, args: string[] = [], env: Record<string, string> = this.env): Promise<Called> {
 		const child = Bun.spawn([process.execPath, FIXTURE, op, ...args], { env, stdout: "pipe", stderr: "inherit" });
-		return JSON.parse((await new Response(child.stdout).text()).trim());
+		const called = JSON.parse((await new Response(child.stdout).text()).trim());
+		for (const label of this.#labels) await this.#watch.watch(label);
+		return called;
 	}
 
 	async windows(): Promise<TerminalWindow[]> {
@@ -105,9 +112,15 @@ export class Lab implements AsyncDisposable {
 		return Bun.spawn(["tmux", "-L", label, "attach", "-t", session], { env: this.env, terminal: pty.terminal });
 	}
 
+	/** Ends the servers of the test, which must not have crashed meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
+		for (const label of this.#labels) await this.#watch.watch(label);
 		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
-		await this.#dir.remove();
+		try {
+			await this.#watch.check();
+		} finally {
+			await this.#dir.remove();
+		}
 	}
 }
 

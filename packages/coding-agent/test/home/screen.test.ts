@@ -10,16 +10,18 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { tmuxWorkspace } from "../../src/home/tmux";
 import { columnsOf, tabsOf, type TmuxPane, writeCapture } from "../../src/home/tmux-pane";
+import { ServerWatch } from "./server-watch";
 
 const COLUMNS = 100;
 const ROWS = 30;
 const TEST_MS = 120_000;
 
-/** A tmux server of its own, by socket path, with only the configuration of the test. */
+/** A tmux server of its own, by socket path, with only the configuration of the test, watched while it runs. */
 class Lab implements AsyncDisposable {
 	readonly #dir = TempDir.createSync("@omoi-screen-");
 	readonly socket = path.join(this.#dir.path(), "tmux");
 	readonly env: Record<string, string>;
+	readonly #watch: ServerWatch;
 
 	constructor() {
 		const home = this.#dir.path();
@@ -31,6 +33,7 @@ class Lab implements AsyncDisposable {
 			LANG: "C.UTF-8",
 			SHELL: "/bin/sh",
 		};
+		this.#watch = new ServerWatch(() => ["tmux", "-S", this.socket], this.env);
 		fs.writeFileSync(this.path("tmux.conf"), "set -g default-terminal tmux-256color\nset -g history-limit 5000\n");
 	}
 
@@ -49,6 +52,7 @@ class Lab implements AsyncDisposable {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
+		await this.#watch.watch(this.socket);
 		if (code !== 0) throw new Error(`tmux ${args.join(" ")}: ${stderr.trim()}`);
 		return stdout;
 	}
@@ -76,9 +80,15 @@ class Lab implements AsyncDisposable {
 		return { pane, id: id! };
 	}
 
+	/** Ends the server, which must not have died meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
+		await this.#watch.watch(this.socket);
 		await this.tmux(["kill-server"]).catch(() => undefined);
-		this.#dir.removeSync();
+		try {
+			await this.#watch.check();
+		} finally {
+			this.#dir.removeSync();
+		}
 	}
 }
 
