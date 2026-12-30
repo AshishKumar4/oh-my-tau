@@ -69,7 +69,7 @@ export class Lab implements AsyncDisposable {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
-		this.#watch.watch(label);
+		await this.#watch.watch(label);
 		if (code !== 0) throw new Error(`tmux ${args.join(" ")}: ${stderr.trim()}`);
 		return stdout;
 	}
@@ -80,9 +80,12 @@ export class Lab implements AsyncDisposable {
 	}
 
 	/** One call of the workspace in a process of its own, as Home makes it. */
+	/** A call of the workspace; the servers it may have started are watched from then on. */
 	async call(op: string, args: string[] = [], env: Record<string, string> = this.env): Promise<Called> {
 		const child = Bun.spawn([process.execPath, FIXTURE, op, ...args], { env, stdout: "pipe", stderr: "inherit" });
-		return JSON.parse((await new Response(child.stdout).text()).trim());
+		const called = JSON.parse((await new Response(child.stdout).text()).trim());
+		for (const label of this.#labels) await this.#watch.watch(label);
+		return called;
 	}
 
 	async windows(): Promise<TerminalWindow[]> {
@@ -111,6 +114,7 @@ export class Lab implements AsyncDisposable {
 
 	/** Ends the servers of the test, which must not have crashed meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
+		for (const label of this.#labels) await this.#watch.watch(label);
 		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
 		try {
 			await this.#watch.check();
