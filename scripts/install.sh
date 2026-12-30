@@ -1,30 +1,31 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Install, update, roll back or uninstall Omoi, a fork of oh-my-pi. Run with --help for the options.
 #
-#   curl -fsSL https://omoi.sh/install | bash
+#   curl -fsSL https://omoi.sh/install | sh
 #
-# Nothing runs before main() at the very end, so a download cut short does nothing.
+# POSIX sh, so that any sh runs it: dash on Debian and Ubuntu, bash on macOS, Fedora and Arch. Nothing runs before
+# main() at the very end, so a download cut short does nothing.
 
-set -euo pipefail
+set -eu
 
 # The public half of the key Omoi's releases are signed with (scripts/release/publish.ts). A release is installed
 # only when its manifest carries this key's signature. The builds take the key from this line too
 # (packages/coding-agent/scripts/compile-binary.ts), so it is written in one place.
-RELEASE_KEY=''
+RELEASE_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKKAXYdmGqdu1oRa3UGNRlrge6zBPNhlJ5S/VSCiY9JJ'
 RELEASE_REPO='https://github.com/AshishKumar4/omoi'
 
 usage() {
 	cat <<'EOF'
 Install or update Omoi (a fork of oh-my-pi): the finished build for this computer, checked against its signature.
 
-  curl -fsSL https://omoi.sh/install | bash
-  curl -fsSL https://omoi.sh/install | bash -s -- [options]
+  curl -fsSL https://omoi.sh/install | sh
+  curl -fsSL https://omoi.sh/install | sh -s -- [options]
 
 Run it again to update. Omoi also updates itself in the background (omoi update --help says how, and how to
 turn that off). It never writes over a program it did not install.
 
 Options:
-  --app             also install the Omoi app (macOS 27 on Apple silicon, or Linux with GTK 4.22), without asking
+  --app             also install the Omoi app (macOS 27, or Linux with GTK 4.22), without asking
   --no-app          leave the app out
   --version <v>     install release <v> instead of the newest
   --rollback        go back to the version installed before this one, without the network
@@ -70,7 +71,6 @@ WANT_VERSION=""
 DO_RECORD=1
 AGY=ask
 ASSUME_YES=0
-ARGS=("$@")
 # The PATH the user's shell has, before this script adds tool homes to it (kept across the re-exec below).
 ORIGINAL_PATH="${OMP_INSTALL_ORIGINAL_PATH:-$PATH}"
 
@@ -105,7 +105,8 @@ parse_args() {
 # ─── output and questions ───────────────────────────────────────────────────
 
 if [ -t 1 ]; then
-	BOLD=$'\033[1m' DIM=$'\033[2m' GREEN=$'\033[32m' YELLOW=$'\033[33m' RED=$'\033[31m' RESET=$'\033[0m'
+	ESC="$(printf '\033')"
+	BOLD="${ESC}[1m" DIM="${ESC}[2m" GREEN="${ESC}[32m" YELLOW="${ESC}[33m" RED="${ESC}[31m" RESET="${ESC}[0m"
 else
 	BOLD='' DIM='' GREEN='' YELLOW='' RED='' RESET=''
 fi
@@ -115,74 +116,83 @@ ok() { printf '    %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
 warn() { printf '    %s!%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
 die() { printf '\n%serror:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
 
-# `curl ... | bash` hands the script to bash on stdin, so questions read the terminal.
+# `curl ... | sh` hands the script to sh on stdin, so questions read the terminal.
 has_tty() { [ -t 1 ] && (: </dev/tty) 2>/dev/null; }
 
 # ask QUESTION DEFAULT(y|n): yes or no, from the terminal; --yes answers yes, no terminal answers the default.
 ask() {
-	local question="$1" default="$2" hint answer
 	[ "$ASSUME_YES" = 1 ] && return 0
-	if ! has_tty; then [ "$default" = y ]; return; fi
-	[ "$default" = y ] && hint="[Y/n]" || hint="[y/N]"
-	printf '    %s %s ' "$question" "$hint" >/dev/tty
+	if ! has_tty; then [ "$2" = y ]; return; fi
+	if [ "$2" = y ]; then printf '    %s [Y/n] ' "$1" >/dev/tty; else printf '    %s [y/N] ' "$1" >/dev/tty; fi
 	read -r answer </dev/tty || answer=""
-	case "${answer:-$default}" in [Yy]*) return 0 ;; *) return 1 ;; esac
+	case "${answer:-$2}" in [Yy]*) return 0 ;; *) return 1 ;; esac
 }
 
 # The command that runs this installer again with the given options.
 rerun_hint() {
 	if [ "$MODE" = source ] && [ -f "$SRC_DIR/scripts/install.sh" ]; then
-		printf '%s --from-source %s' "$SRC_DIR/scripts/install.sh" "$*"
+		printf 'sh %s --from-source %s' "$SRC_DIR/scripts/install.sh" "$*"
 	else
-		printf 'curl -fsSL https://omoi.sh/install | bash -s -- %s' "$*"
+		printf 'curl -fsSL https://omoi.sh/install | sh -s -- %s' "$*"
 	fi
 }
 
 # ─── versions ───────────────────────────────────────────────────────────────
 
-# Whether semantic version $1 is older than $2. Releases are x.y.z, and a prerelease (x.y.z-rc.1) comes before x.y.z.
+# Whether semantic version $1 is older than $2, by semver's order: x.y.z by number, a prerelease (x.y.z-rc.1) before
+# its release, prerelease identifiers by number where both are numbers, else by their characters.
 version_older() {
-	local a="$1" b="$2" a_core b_core a_pre="" b_pre="" i a_part b_part
-	a_core="${a%%-*}" b_core="${b%%-*}"
-	[ "$a_core" = "$a" ] || a_pre="${a#*-}"
-	[ "$b_core" = "$b" ] || b_pre="${b#*-}"
-	for i in 1 2 3; do
-		a_part="$(printf '%s' "$a_core" | cut -d. -f"$i")" b_part="$(printf '%s' "$b_core" | cut -d. -f"$i")"
-		[ "${a_part:-0}" -lt "${b_part:-0}" ] && return 0
-		[ "${a_part:-0}" -gt "${b_part:-0}" ] && return 1
-	done
-	[ -n "$a_pre" ] && [ -z "$b_pre" ] && return 0
-	[ -n "$a_pre" ] && [ -n "$b_pre" ] && [ "$a_pre" != "$b_pre" ] &&
-		[ "$(printf '%s\n%s\n' "$a_pre" "$b_pre" | LC_ALL=C sort | head -1)" = "$a_pre" ] && return 0
-	return 1
+	LC_ALL=C awk -v a="$1" -v b="$2" '
+		function order(x, y,   xs, ys, nx, ny, i, xn, yn) {
+			nx = split(x, xs, "."); ny = split(y, ys, ".")
+			for (i = 1; i <= nx && i <= ny; i++) {
+				xn = xs[i] ~ /^[0-9]+$/; yn = ys[i] ~ /^[0-9]+$/
+				if (xn && yn) { if (xs[i] + 0 != ys[i] + 0) return xs[i] + 0 < ys[i] + 0 ? -1 : 1 }
+				else if (xn != yn) return xn ? -1 : 1
+				else if (xs[i] != ys[i]) return xs[i] "" < ys[i] "" ? -1 : 1
+			}
+			return nx < ny ? -1 : nx > ny ? 1 : 0
+		}
+		function cut(v, part,   at) {
+			at = index(v, "-")
+			if (part == "core") return at ? substr(v, 1, at - 1) : v
+			return at ? substr(v, at + 1) : ""
+		}
+		BEGIN {
+			c = order(cut(a, "core"), cut(b, "core"))
+			if (c == 0) {
+				ap = cut(a, "pre"); bp = cut(b, "pre")
+				c = ap == "" ? (bp == "" ? 0 : 1) : (bp == "" ? -1 : order(ap, bp))
+			}
+			exit (c < 0 ? 0 : 1)
+		}'
 }
 
 # The version `current` points at, if this installer installed one.
 current_version() {
-	local target
-	target="$(readlink "$OMOI_HOME/current" 2>/dev/null)" || return 1
-	printf '%s' "${target##*/}"
+	cv_target="$(readlink "$OMOI_HOME/current" 2>/dev/null)" || return 1
+	printf '%s' "${cv_target##*/}"
 }
 
 # The newest installed version older than $1.
 version_before() {
-	local dir version best=""
-	for dir in "$OMOI_HOME"/versions/*/; do
-		version="$(basename "$dir")"
-		[ -x "$dir/omoi" ] || continue
-		version_older "$version" "$1" || continue
-		if [ -z "$best" ] || version_older "$best" "$version"; then best="$version"; fi
+	vb_best=""
+	for vb_dir in "$OMOI_HOME"/versions/*/; do
+		vb_version="$(basename "$vb_dir")"
+		[ -x "$vb_dir/omoi" ] || continue
+		version_older "$vb_version" "$1" || continue
+		if [ -z "$vb_best" ] || version_older "$vb_best" "$vb_version"; then vb_best="$vb_version"; fi
 	done
-	printf '%s' "$best"
+	printf '%s' "$vb_best"
 }
 
 # Point `current` at versions/$1 in one rename: a program that starts meanwhile finds one version or the other.
 switch_to() {
-	local next="$OMOI_HOME/.current-$$"
+	next="$OMOI_HOME/.current-$$"
 	rm -f "$next"
 	ln -s "versions/$1" "$next"
 	# Rename the link itself, not into the folder the old link points at (GNU mv -T, BSD mv -h).
-	if [ "$(uname -s)" = Darwin ]; then mv -f -h "$next" "$OMOI_HOME/current"; else mv -f -T "$next" "$OMOI_HOME/current"; fi
+	if [ "$OS" = darwin ]; then mv -f -h "$next" "$OMOI_HOME/current"; else mv -f -T "$next" "$OMOI_HOME/current"; fi
 }
 
 # ─── the receipt ────────────────────────────────────────────────────────────
@@ -195,11 +205,16 @@ record() {
 
 # ─── this computer ──────────────────────────────────────────────────────────
 
+case "$(uname -s)" in
+	Linux) OS=linux ;;
+	Darwin) OS=darwin ;;
+	*) OS="$(uname -s)" ;;
+esac
+
 detect_platform() {
-	case "$(uname -s)" in
-		Linux) OS=linux ;;
-		Darwin) OS=darwin ;;
-		*) die "Omoi's builds are for macOS and Linux. On $(uname -s), build it from source: --from-source" ;;
+	case "$OS" in
+		linux | darwin) ;;
+		*) die "Omoi's builds are for macOS and Linux. On $OS, build it from source: --from-source" ;;
 	esac
 	case "$(uname -m)" in
 		x86_64 | amd64) ARCH=x64 ;;
@@ -211,7 +226,6 @@ detect_platform() {
 		ARCH=arm64
 	fi
 	if [ "$OS" = linux ]; then
-		local glibc
 		glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')"
 		[ -n "$glibc" ] || die "Omoi's Linux builds need glibc, and this system has another C library. Build it from source: --from-source"
 		version_older "$glibc" 2.35 &&
@@ -221,7 +235,6 @@ detect_platform() {
 }
 
 need_tools() {
-	local tool
 	for tool in curl tar; do
 		command -v "$tool" >/dev/null || die "$tool is needed. Install it with your package manager, then run this again."
 	done
@@ -252,18 +265,17 @@ DL_DIR=""
 STAGE=""
 
 fetch_manifest() {
-	local base="$RELEASES"
+	base="$RELEASES"
 	[ -n "$WANT_VERSION" ] && [ -z "${OMOI_RELEASES:-}" ] && base="$RELEASE_REPO/releases/download/v$WANT_VERSION"
 	DL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omoi-install.XXXXXX")"
-	fetch "$base/manifest.txt" "$DL_DIR/manifest.txt" && fetch "$base/manifest.txt.sig" "$DL_DIR/manifest.txt.sig" ||
+	{ fetch "$base/manifest.txt" "$DL_DIR/manifest.txt" && fetch "$base/manifest.txt.sig" "$DL_DIR/manifest.txt.sig"; } ||
 		die "Could not fetch the release manifest from $base. Check the network, then run this again."
-	[ -n "$RELEASE_KEY" ] || die "This installer carries no release key, so it cannot check a release. Build from source instead: --from-source"
 	printf 'omoi-release %s\n' "$RELEASE_KEY" >"$DL_DIR/allowed_signers"
 	ssh-keygen -Y verify -f "$DL_DIR/allowed_signers" -I omoi-release -n omoi-release -s "$DL_DIR/manifest.txt.sig" \
 		<"$DL_DIR/manifest.txt" >"$DL_DIR/verify.log" 2>&1 ||
 		die "The release manifest does not carry Omoi's signature, so nothing was installed. ($(tr '\n' ' ' <"$DL_DIR/verify.log"))"
 	[ "$(head -1 "$DL_DIR/manifest.txt")" = "omoi-release 1" ] ||
-		die "This installer does not know the manifest's format. Run the newest one: curl -fsSL https://omoi.sh/install | bash"
+		die "This installer does not know the manifest's format. Run the newest one: curl -fsSL https://omoi.sh/install | sh"
 	VERSION="$(awk '$1 == "version" { print $2; exit }' "$DL_DIR/manifest.txt")"
 	# A version names a folder here: a semantic version, nothing else.
 	printf '%s' "$VERSION" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?' ||
@@ -277,7 +289,6 @@ has_file() { awk -v n="$1" '$1 == "file" && $2 == n { found = 1 } END { exit !fo
 
 # Download file $1 of the manifest to $2: its size and checksum must be the signed ones.
 download_checked() {
-	local size sum url
 	read -r size sum url <<EOF
 $(awk -v n="$1" '$1 == "file" && $2 == n { print $3, $4, $5; exit }' "$DL_DIR/manifest.txt")
 EOF
@@ -289,27 +300,25 @@ EOF
 
 # ─── omoi ───────────────────────────────────────────────────────────────────
 
-# Start a build once as on a new machine: an empty home, none of this shell's settings.
-start_check() {
-	local home="$DL_DIR/start-home"
-	mkdir -p "$home"
-	# A tmux of its own too: nothing the user runs is reached.
-	fresh() { env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$DL_DIR" TMUX_TMPDIR="$DL_DIR" TERM=dumb "$@"; }
-	fresh "$1" --version >"$DL_DIR/start.log" 2>&1 && fresh "$1" --smoke-test >>"$DL_DIR/start.log" 2>&1
+# Start a build once as on a new machine: an empty home and a tmux of its own, none of this shell's settings, so
+# nothing the user runs is reached.
+fresh() {
+	mkdir -p "$DL_DIR/start-home"
+	env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$DL_DIR/start-home" TMPDIR="$DL_DIR" TMUX_TMPDIR="$DL_DIR" TERM=dumb "$@" </dev/null
 }
+start_check() { fresh "$1" --version >"$DL_DIR/start.log" 2>&1 && fresh "$1" --smoke-test >>"$DL_DIR/start.log" 2>&1; }
 
 install_omoi() {
-	local name="omoi-$OS-$ARCH.tar.gz" target="$OMOI_HOME/versions/$VERSION" current with_app=0
+	name="omoi-$OS-$ARCH.tar.gz" target="$OMOI_HOME/versions/$VERSION"
 	current="$(current_version || true)"
-	linux_app_wanted && with_app=1
-	if [ "$current" = "$VERSION" ] && [ -x "$target/omoi" ] && { [ "$with_app" = 0 ] || [ -x "$target/app/omoi-desktop" ]; }; then
+	app_wanted && WITH_APP=1
+	if [ "$current" = "$VERSION" ] && [ -x "$target/omoi" ] && { [ "$WITH_APP" = 0 ] || [ -e "$target/$APP_DIR" ]; }; then
 		ok "Omoi $VERSION is installed, the newest release"
-		LINUX_APP=$with_app
 		return 0
 	fi
 	if ! [ -x "$target/omoi" ]; then
 		has_file "$name" ||
-			die "Omoi $VERSION has no finished build for $OS-$ARCH. Build it from source instead: curl -fsSL https://omoi.sh/install | bash -s -- --from-source"
+			die "Omoi $VERSION has no finished build for $OS-$ARCH. Build it from source instead: curl -fsSL https://omoi.sh/install | sh -s -- --from-source"
 		step "Downloading Omoi $VERSION for $OS-$ARCH"
 		download_checked "$name" "$DL_DIR/$name"
 		ok "the checksum is the signed one"
@@ -318,16 +327,15 @@ install_omoi() {
 		mkdir -p "$STAGE"
 		tar -xzf "$DL_DIR/$name" -C "$STAGE"
 		# The app comes in the same folder, so that one rename changes both over.
-		[ "$with_app" = 0 ] || fetch_linux_app "$STAGE" || with_app=0
+		[ "$WITH_APP" = 0 ] || fetch_app "$STAGE" || WITH_APP=0
 		info "Starting it once to see that it works here"
 		start_check "$STAGE/omoi" ||
 			die "Omoi $VERSION did not start on this computer, so nothing changed. It said: $(tail -5 "$DL_DIR/start.log")"
 		mv "$STAGE" "$target"
 		STAGE=""
-	elif [ "$with_app" = 1 ] && ! [ -x "$target/app/omoi-desktop" ]; then
-		fetch_linux_app "$target" || with_app=0
+	elif [ "$WITH_APP" = 1 ] && ! [ -e "$target/$APP_DIR" ]; then
+		fetch_app "$target" || WITH_APP=0
 	fi
-	LINUX_APP=$with_app
 	[ "$current" = "$VERSION" ] && return 0
 	switch_to "$VERSION"
 	# Installing a version by hand takes back an earlier rollback's hold.
@@ -337,7 +345,7 @@ install_omoi() {
 
 # Whether $BIN_DIR/$1 is free for a link to $2, or already this installer's link.
 name_free() {
-	local link="$BIN_DIR/$1"
+	link="$BIN_DIR/$1"
 	[ -L "$link" ] && [ "$(readlink "$link")" = "$2" ] && return 0
 	[ -e "$link" ] || [ -L "$link" ] || return 0
 	recorded link "$link" && [ -L "$link" ]
@@ -345,8 +353,8 @@ name_free() {
 
 # Put command $1 on the PATH as a link to $2, unless another program has that name.
 link_command() {
-	local link="$BIN_DIR/$1"
 	name_free "$1" "$2" || return 1
+	link="$BIN_DIR/$1"
 	if ! [ "$(readlink "$link" 2>/dev/null)" = "$2" ]; then
 		mkdir -p "$BIN_DIR"
 		ln -sfn "$2" "$link"
@@ -365,98 +373,87 @@ link_commands() {
 	# omp is oh-my-pi's name too: an oh-my-pi of its own keeps it, and Omoi answers to omoi alone.
 	link_command omp "$OMOI_HOME/current/omoi" || warn "$BIN_DIR/omp is another program, so it stays; start Omoi as omoi."
 	hash -r 2>/dev/null || true
-	ok "omoi$( [ -L "$BIN_DIR/omp" ] && recorded link "$BIN_DIR/omp" && printf ' and omp') in $BIN_DIR"
+	if [ -L "$BIN_DIR/omp" ] && recorded link "$BIN_DIR/omp"; then ok "omoi and omp in $BIN_DIR"; else ok "omoi in $BIN_DIR"; fi
 	path_hint "$BIN_DIR" omoi
 }
 
 # ─── the app ────────────────────────────────────────────────────────────────
+#
+# Each release's app lives in the release's own folder, beside omoi, so that it changes over with omoi in one rename
+# and the version before keeps its own: versions/<v>/app on Linux (the desktop entry starts current/app), and
+# versions/<v>/Omoi.app on a Mac, copied into ~/Applications while it is closed (Omoi's updater does the same).
 
+# Whether this run installed the app into the current version (install_omoi decides it).
+WITH_APP=0
 MAC_APP="$HOME/Applications/Omoi.app"
-# Whether this run installed the Linux app into the current version (install_omoi decides it).
-LINUX_APP=0
-
-want_app() {
-	case "$APP" in
-		yes) return 0 ;;
-		no) return 1 ;;
-	esac
-	# Asked once: an app installed before is updated without asking.
-	if [ "$OS" = darwin ] && recorded mac-app "$MAC_APP"; then return 0; fi
-	if [ "$OS" = linux ] && [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then return 1; fi
-	if [ "$OS" = darwin ]; then
-		ask "Also install the Omoi app, to see and answer every session in a window?" y
-	else
-		ask "Also install the Omoi app for GNOME, to see and answer every session in a window?" y
-	fi
-}
-
-install_mac_app() {
-	local name="omoi-app-darwin.zip" macos
-	macos="$(sw_vers -productVersion)"
-	if [ "${macos%%.*}" -lt 27 ]; then
-		info "The app needs macOS 27 or newer, and this Mac has $macos. Omoi itself works here."
-		return 0
-	fi
-	has_file "$name" || { info "Omoi $VERSION has no Mac app."; return 0; }
-	if [ -e "$MAC_APP" ] && ! recorded mac-app "$MAC_APP"; then
-		warn "$MAC_APP is not one this installer put there, so it stays."
-		return 0
-	fi
-	if [ -e "$MAC_APP" ]; then
-		# The app updates itself (Sparkle) and is changed only while it is closed.
-		if pgrep -f "$MAC_APP/Contents/MacOS/" >/dev/null 2>&1; then
-			info "Omoi.app is open; it updates itself when you quit it."
-			return 0
-		fi
-		local have
-		have="$(defaults read "$MAC_APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
-		if [ "$have" = "$VERSION" ]; then ok "Omoi.app $VERSION is installed"; return 0; fi
-	fi
-	step "Downloading the Omoi app"
-	download_checked "$name" "$DL_DIR/$name"
-	mkdir -p "$DL_DIR/app"
-	ditto -x -k "$DL_DIR/$name" "$DL_DIR/app"
-	[ -d "$DL_DIR/app/Omoi.app" ] || die "$name holds no Omoi.app."
-	mkdir -p "$(dirname "$MAC_APP")"
-	rm -rf "$MAC_APP"
-	mv "$DL_DIR/app/Omoi.app" "$MAC_APP"
-	record mac-app "$MAC_APP"
-	ok "Omoi.app in ~/Applications; it updates itself"
-}
-
-# The Linux app lives in the release's own folder (versions/<v>/app), so it changes over with omoi in one rename.
 LINUX_APP_ID=dev.omp_remote.Omoi
 DESKTOP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/$LINUX_APP_ID.desktop"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 
-# Whether this run brings the Linux app: one installed before always comes along, since its entry starts the
-# current version; a new one when asked.
-linux_app_wanted() {
-	[ "$OS" = linux ] || return 1
-	recorded linux-app && return 0
-	want_app
+# Whether this run brings the app: one installed before always comes along (its entry starts the current version);
+# a new one when asked, where it can run.
+app_wanted() {
+	if [ "$OS" = darwin ]; then
+		APP_DIR=Omoi.app APP_FILE=omoi-app-darwin.zip
+	else
+		APP_DIR=app APP_FILE="omoi-app-linux-$ARCH.tar.gz"
+	fi
+	recorded "$APP_KIND" && return 0
+	case "$APP" in
+		yes) ;;
+		no) return 1 ;;
+		*)
+			if [ "$OS" = darwin ]; then
+				ask "Also install the Omoi app, to see and answer every session in a window?" y || return 1
+			else
+				[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || return 1
+				ask "Also install the Omoi app for GNOME, to see and answer every session in a window?" y || return 1
+			fi
+			;;
+	esac
+	if [ "$OS" = darwin ]; then
+		macos="$(sw_vers -productVersion)"
+		if [ "${macos%%.*}" -lt 27 ]; then
+			info "The app needs macOS 27 or newer, and this Mac has $macos. Omoi itself works here."
+			return 1
+		fi
+		if [ -e "$MAC_APP" ]; then
+			warn "$MAC_APP is not one this installer put there, so it stays, and the app is not installed."
+			return 1
+		fi
+	fi
+	return 0
 }
+# The receipt's line for the app, once installed: `mac-app <path>` or `linux-app`.
+APP_KIND=linux-app
+[ "$OS" = darwin ] && APP_KIND="mac-app $MAC_APP"
 
-# Put this release's Linux app into folder $1/app: a version's folder, or the stage of one. Fails when this system
-# cannot run it, or when the release has none and no version before it had one.
-fetch_linux_app() {
-	local dir="$1" name="omoi-app-linux-$ARCH.tar.gz" before missing
-	if ! has_file "$name"; then
-		# A release without the app keeps the one of the version before, so the entry still starts an app.
+# Put this release's app into folder $1: a version's folder, or the stage of one. Fails when this system cannot run
+# it, or when the release has none and no version before it had one.
+fetch_app() {
+	dir="$1"
+	if ! has_file "$APP_FILE"; then
+		# A release without the app keeps the one of the version before, so the app still starts.
 		before="$(current_version || true)"
-		if [ -n "$before" ] && [ -x "$OMOI_HOME/versions/$before/app/omoi-desktop" ]; then
-			cp -R "$OMOI_HOME/versions/$before/app" "$dir/app"
+		if [ -n "$before" ] && [ -e "$OMOI_HOME/versions/$before/$APP_DIR" ]; then
+			cp -R "$OMOI_HOME/versions/$before/$APP_DIR" "$dir/$APP_DIR"
 			return 0
 		fi
-		info "Omoi $VERSION has no Linux app for $ARCH."
+		info "Omoi $VERSION has no app for $OS-$ARCH."
 		return 1
 	fi
 	step "Downloading the Omoi app"
-	download_checked "$name" "$DL_DIR/$name"
+	download_checked "$APP_FILE" "$DL_DIR/$APP_FILE"
 	rm -rf "$DL_DIR/app"
 	mkdir -p "$DL_DIR/app"
-	tar -xzf "$DL_DIR/$name" -C "$DL_DIR/app"
-	[ -x "$DL_DIR/app/app/omoi-desktop" ] || die "$name holds no app/omoi-desktop."
+	if [ "$OS" = darwin ]; then
+		ditto -x -k "$DL_DIR/$APP_FILE" "$DL_DIR/app"
+		[ -d "$DL_DIR/app/Omoi.app" ] || die "$APP_FILE holds no Omoi.app."
+		mv "$DL_DIR/app/Omoi.app" "$dir/Omoi.app"
+		return 0
+	fi
+	tar -xzf "$DL_DIR/$APP_FILE" -C "$DL_DIR/app"
+	[ -x "$DL_DIR/app/app/omoi-desktop" ] || die "$APP_FILE holds no app/omoi-desktop."
 	# Every library the app links, with every function it calls: an older GTK lacks some of them.
 	missing="$(ldd -r "$DL_DIR/app/app/omoi-desktop" 2>&1 | grep -E 'not found|undefined symbol' | head -3 || true)"
 	if [ -n "$missing" ]; then
@@ -467,11 +464,38 @@ fetch_linux_app() {
 	mv "$DL_DIR/app/app" "$dir/app"
 }
 
-# The app's entry, icons and command, for the app in the current version.
+# Whether the Mac app runs now: then it is not changed under it.
+mac_app_open() { pgrep -f "$MAC_APP/Contents/MacOS/" >/dev/null 2>&1; }
+
+# Copy the current version's Omoi.app into ~/Applications, unless it is open: then the updater does it after it
+# closes. The new copy is made beside the old one and renamed over it.
+place_mac_app() {
+	app="$OMOI_HOME/current/Omoi.app"
+	[ -d "$app" ] || return 0
+	if [ -d "$MAC_APP" ] && [ "$(cat "$OMOI_HOME/mac-app" 2>/dev/null)" = "$(current_version)" ]; then
+		ok "Omoi.app $(current_version) is in ~/Applications"
+		return 0
+	fi
+	if mac_app_open; then
+		info "Omoi.app is open, so it stays as it is for now: the new one replaces it when Omoi next starts with the app closed."
+		return 0
+	fi
+	mkdir -p "$(dirname "$MAC_APP")"
+	new="$(dirname "$MAC_APP")/.Omoi-$$.app" old="$(dirname "$MAC_APP")/.Omoi-old-$$.app"
+	rm -rf "$new" "$old"
+	ditto "$app" "$new"
+	[ -e "$MAC_APP" ] && mv "$MAC_APP" "$old"
+	mv "$new" "$MAC_APP"
+	rm -rf "$old"
+	current_version >"$OMOI_HOME/mac-app"
+	record "$APP_KIND"
+	ok "Omoi.app in ~/Applications; it updates with Omoi"
+}
+
+# The Linux app's entry, icons and command, for the app in the current version.
 integrate_linux_app() {
-	local app="$OMOI_HOME/current/app"
+	app="$OMOI_HOME/current/app"
 	record linux-app
-	local file icon
 	for icon in "scalable/apps/$LINUX_APP_ID.svg" "symbolic/apps/$LINUX_APP_ID-symbolic.svg"; do
 		file="$ICON_DIR/$icon"
 		if [ -e "$file" ] && ! recorded icon "$file"; then warn "$file is not this installer's, so it stays."; continue; fi
@@ -484,7 +508,7 @@ integrate_linux_app() {
 	else
 		# The entry names the program by its full path, quoted as the Desktop Entry spec says: a desktop's PATH may
 		# lack ~/.local/bin. It starts whichever version is current.
-		local exec_path="$OMOI_HOME/current/app/omoi-desktop" exec_value
+		exec_path="$OMOI_HOME/current/app/omoi-desktop"
 		case "$exec_path" in
 			*[!A-Za-z0-9/._+-]*) exec_value="$(printf '%s' "$exec_path" | sed -e 's/[\\"`$]/\\&/g' -e 's/^/"/' -e 's/$/"/' -e 's/\\/\\\\/g' -e 's/%/%%/g')" ;;
 			*) exec_value="$exec_path" ;;
@@ -495,23 +519,18 @@ integrate_linux_app() {
 		record desktop "$DESKTOP_FILE"
 	fi
 	link_command omoi-desktop "$OMOI_HOME/current/app/omoi-desktop" || warn "$BIN_DIR/omoi-desktop is another program, so it stays."
-	command -v update-desktop-database >/dev/null && update-desktop-database -q "$(dirname "$DESKTOP_FILE")" 2>/dev/null || true
+	if command -v update-desktop-database >/dev/null; then update-desktop-database -q "$(dirname "$DESKTOP_FILE")" 2>/dev/null || true; fi
 	ok "The Omoi app is in your applications"
 }
 
-
 install_app() {
-	if [ "$OS" = linux ]; then
-		[ "$LINUX_APP" = 0 ] || integrate_linux_app
-	elif want_app; then
-		install_mac_app
-	fi
+	[ "$WITH_APP" = 1 ] || return 0
+	if [ "$OS" = darwin ]; then place_mac_app; else integrate_linux_app; fi
 }
 
 # ─── rollback and uninstall ─────────────────────────────────────────────────
 
 rollback() {
-	local current previous
 	current="$(current_version)" || die "No Omoi release is installed in $OMOI_HOME."
 	previous="$(version_before "$current")"
 	[ -n "$previous" ] || die "No version before $current is kept in $OMOI_HOME to go back to."
@@ -519,6 +538,8 @@ rollback() {
 	printf '%s\n' "$current" >"$SKIP_FILE"
 	ok "Omoi $previous starts from now on. What runs now goes on as it is."
 	info "$current is not installed again by itself; the next newer release is."
+	if [ "$OS" = darwin ] && recorded "$APP_KIND"; then place_mac_app; fi
+	return 0
 }
 
 # Remove link $1 if it still points into OMOI_HOME.
@@ -530,25 +551,18 @@ remove_link() {
 uninstall() {
 	[ -f "$RECEIPT" ] || die "This installer installed nothing in $OMOI_HOME."
 	step "Uninstalling Omoi"
-	local unit="$HOME/.config/systemd/user/omp-remote.service"
+	if recorded "mac-app $MAC_APP" && mac_app_open; then die "Omoi.app is open. Quit it, then run this again."; fi
+	unit="$HOME/.config/systemd/user/omp-remote.service"
 	if [ -f "$unit" ] && grep -qF -e "$BIN_DIR/" -e "$OMOI_HOME/" "$unit" && [ -x "$OMOI_HOME/current/omoi" ]; then
-		"$OMOI_HOME/current/omoi" remote uninstall || warn "The phone service would not stop; run: omoi remote uninstall"
+		"$OMOI_HOME/current/omoi" remote uninstall </dev/null || warn "The phone service would not stop; run: omoi remote uninstall"
 	fi
-	local kind path
-	while read -r kind path; do
+	while read -r kind target; do
 		case "$kind" in
-			link) remove_link "$path" ;;
-			mac-app)
-				if pgrep -f "$path/Contents/MacOS/" >/dev/null 2>&1; then
-					warn "Omoi.app is open, so it stays. Quit it, then run this again."
-					return 1
-				fi
-				rm -rf "$path" && ok "removed $path"
-				;;
-			desktop | icon) rm -f "$path" && ok "removed $path" ;;
+			link) remove_link "$target" ;;
+			mac-app | desktop | icon) rm -rf "$target" && ok "removed $target" ;;
 		esac
 	done <"$RECEIPT"
-	command -v update-desktop-database >/dev/null && update-desktop-database -q "$(dirname "$DESKTOP_FILE")" 2>/dev/null || true
+	if command -v update-desktop-database >/dev/null; then update-desktop-database -q "$(dirname "$DESKTOP_FILE")" 2>/dev/null || true; fi
 	rm -rf "$OMOI_HOME"
 	ok "removed $OMOI_HOME"
 	info "Your sessions, settings and logins in ~/.omp stay. To remove them as well: rm -rf ~/.omp"
@@ -595,7 +609,7 @@ fetch_source() {
 }
 
 build_and_install() {
-	local started=$SECONDS
+	started="$(date +%s)"
 	step "Building omp (the first build takes a few minutes)"
 	info "Installing dependencies"
 	(cd "$SRC_DIR" && bun install --frozen-lockfile >/dev/null)
@@ -603,9 +617,10 @@ build_and_install() {
 	(cd "$SRC_DIR" && bun run build:native)
 	info "Compiling the omp binary"
 	(cd "$SRC_DIR/packages/coding-agent" && bun scripts/build-binary.ts)
-	local built="$SRC_DIR/packages/coding-agent/dist/omp"
+	built="$SRC_DIR/packages/coding-agent/dist/omp"
 	[ -x "$built" ] || die "The build produced no binary at $built"
-	ok "built in $(((SECONDS - started) / 60))m $(((SECONDS - started) % 60))s"
+	took=$(($(date +%s) - started))
+	ok "built in $((took / 60))m $((took % 60))s"
 
 	step "Installing"
 	# Replace the omp already on PATH, so the shell keeps finding the new one.
@@ -614,23 +629,19 @@ build_and_install() {
 	[ -n "$TARGET" ] || TARGET="$HOME/.local/bin/omp"
 	mkdir -p "$(dirname "$TARGET")"
 	if [ -f "$TARGET" ]; then
-		local backup
-		backup="$HOME/.omp/omp-backup-$("$TARGET" --version 2>/dev/null | sed 's#.*/##' || echo previous)"
+		backup="$HOME/.omp/omp-backup-$("$TARGET" --version 2>/dev/null </dev/null | sed 's#.*/##' || echo previous)"
 		mkdir -p "$HOME/.omp"
 		cp "$TARGET" "$backup"
 		info "${DIM}previous omp kept at $backup${RESET}"
 	fi
 	install -m 755 "$built" "$TARGET"
 	# Both names start the same program. Another program that is called omoi keeps its name.
-	local name
 	name="$(dirname "$TARGET")/omoi"
 	if [ -L "$name" ] || ! [ -e "$name" ]; then ln -sfn omp "$name"; else warn "$name is another program, so only 'omp' starts Omoi."; fi
 	hash -r 2>/dev/null || true
-	ok "$("$TARGET" --version) installed to $TARGET"
+	ok "$("$TARGET" --version </dev/null) installed to $TARGET"
 	path_hint "$(dirname "$TARGET")" omp
 }
-
-# Print $1 in single quotes, so POSIX shells read it literally.
 
 # ─── client profiles ────────────────────────────────────────────────────────
 #
@@ -649,9 +660,9 @@ with_timeout() {
 }
 
 wait_for_port() {
-	local port="$1" tries=0
+	tries=0
 	while [ "$tries" -lt 100 ]; do
-		python3 -c "import socket,sys;s=socket.socket();s.settimeout(0.2);sys.exit(0 if s.connect_ex(('127.0.0.1',$port))==0 else 1)" && return 0
+		python3 -c "import socket,sys;s=socket.socket();s.settimeout(0.2);sys.exit(0 if s.connect_ex(('127.0.0.1',$1))==0 else 1)" && return 0
 		sleep 0.3
 		tries=$((tries + 1))
 	done
@@ -680,6 +691,10 @@ cleanup() {
 	rm -f "$OMOI_HOME/.current-$$"
 }
 trap cleanup EXIT
+# A shell stopped by a signal runs no EXIT trap of its own (dash): it exits, which does.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Claude Code refuses to run in an untrusted directory and its trust prompt is interactive. Pre-accept it
 # for the throwaway directory, keeping a byte-exact backup so the user's config is restored verbatim.
@@ -776,16 +791,19 @@ recorded_since_mark() {
 	find "$CACHE_DIR/$1" -maxdepth 1 -name "*$2.json" -newer "$WORK_DIR/.record-start" 2>/dev/null | grep -q .
 }
 
-RECORDED=()
-FAILED_CAPTURES=()
+# The clients recorded, one a line; whether any recording failed.
+RECORDED=""
+CAPTURE_FAILED=0
+recorded_client() { RECORDED="$RECORDED$1
+"; }
 
 record_profiles() {
-	local omp="$1" clients=()
-	command -v claude >/dev/null && clients+=("Claude Code")
-	command -v codex >/dev/null && clients+=("Codex")
-	command -v gemini >/dev/null && clients+=("Gemini CLI")
+	omp="$1" clients=""
+	command -v claude >/dev/null && clients="${clients}Claude Code, "
+	command -v codex >/dev/null && clients="${clients}Codex, "
+	command -v gemini >/dev/null && clients="${clients}Gemini CLI, "
 	step "Recording client profiles"
-	if [ "${#clients[@]}" -eq 0 ]; then
+	if [ -z "$clients" ]; then
 		info "No Claude Code, Codex or Gemini CLI on PATH; skipping. Every model still works with Omoi's own prompt."
 		return 0
 	fi
@@ -793,21 +811,20 @@ record_profiles() {
 		warn "python3 is needed to record profiles; skipping. Install it, then run: $(rerun_hint --record-only)"
 		return 0
 	fi
-	printf -v found '%s, ' "${clients[@]}"
-	info "Found ${found%, }. Recording each one's system prompt through a local gateway."
+	info "Found ${clients%, }. Recording each one's system prompt through a local gateway."
 
 	BROKER_PORT="$(free_port)"
 	GATEWAY_PORT="$(free_port)"
 	WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omp-install.XXXXXX")"
 
-	"$omp" auth-broker serve --bind "127.0.0.1:$BROKER_PORT" >"$WORK_DIR/broker.log" 2>&1 &
+	"$omp" auth-broker serve --bind "127.0.0.1:$BROKER_PORT" </dev/null >"$WORK_DIR/broker.log" 2>&1 &
 	BROKER_PID=$!
 	if ! wait_for_port "$BROKER_PORT"; then
 		warn "The local auth broker did not start; skipping. Its log:"
 		tail -5 "$WORK_DIR/broker.log" >&2 || true
 		return 0
 	fi
-	local token_file="$HOME/.omp/auth-broker.token"
+	token_file="$HOME/.omp/auth-broker.token"
 	[ -f "$token_file" ] || { warn "The auth broker wrote no token at $token_file; skipping."; return 0; }
 
 	# --no-auth is refused on a non-loopback bind, which is why this stays on 127.0.0.1:
@@ -815,7 +832,7 @@ record_profiles() {
 	OMP_AUTH_BROKER_URL="http://127.0.0.1:$BROKER_PORT" \
 	OMP_AUTH_BROKER_TOKEN="$(tr -d '\n' <"$token_file")" \
 		"$omp" auth-gateway serve --record-harness --no-auth --bind "127.0.0.1:$GATEWAY_PORT" \
-		>"$WORK_DIR/gateway.log" 2>&1 &
+		</dev/null >"$WORK_DIR/gateway.log" 2>&1 &
 	GATEWAY_PID=$!
 	if ! wait_for_port "$GATEWAY_PORT"; then
 		warn "The recording gateway did not start; skipping. Its log:"
@@ -828,22 +845,20 @@ record_profiles() {
 		# Claude Code refuses to start without a login of its own, though the gateway answers it with omp's
 		# credentials. Lend it an access token from omp's pool for this run: an access token only, so it can
 		# never refresh, and so rotate, the login omp stores. Without one, Claude Code's own login is used.
-		local lent
-		lent="$("$omp" token anthropic 2>/dev/null || true)"
-		case "$lent" in sk-ant-oat*) export CLAUDE_CODE_OAUTH_TOKEN="$lent" ;; esac
+		lent="$("$omp" token anthropic </dev/null 2>/dev/null || true)"
+		case "$lent" in sk-ant-oat*) CLAUDE_CODE_OAUTH_TOKEN="$lent" && export CLAUDE_CODE_OAUTH_TOKEN ;; esac
 		# The capture is written from the INBOUND request, before omp calls Anthropic, so a rate-limited or
 		# out-of-quota account still produces a valid capture.
-		local model
 		for model in ${OMP_HARNESS_CLAUDE_MODELS:-claude-fable-5-1 claude-opus-5 claude-opus-5-5}; do
 			touch "$WORK_DIR/.record-start"
 			drive_claude_tui "$model" || true
 			if recorded_since_mark claude-code "-$model"; then
 				ok "Claude Code ($model)"
-				RECORDED+=("Claude Code")
+				recorded_client "Claude Code"
 			else
 				warn "No Claude Code profile for $model. The client's last output:"
 				client_tail "$WORK_DIR/claude-$model.log" >&2 || true
-				FAILED_CAPTURES+=("Claude Code ($model)")
+				CAPTURE_FAILED=1
 			fi
 		done
 		restore_claude_config
@@ -857,14 +872,14 @@ record_profiles() {
 			-c 'model_providers.omprec.name="omprec"' \
 			-c "model_providers.omprec.base_url=\"http://127.0.0.1:$GATEWAY_PORT/v1\"" \
 			-c 'model_providers.omprec.wire_api="responses"' \
-			"hi" >"$WORK_DIR/codex.log" 2>&1) || true
+			"hi" </dev/null >"$WORK_DIR/codex.log" 2>&1) || true
 		if recorded_since_mark codex ""; then
 			ok "Codex"
-			RECORDED+=("Codex")
+			recorded_client "Codex"
 		else
 			warn "No Codex profile. The client's last output:"
 			client_tail "$WORK_DIR/codex.log" >&2 || true
-			FAILED_CAPTURES+=("Codex")
+			CAPTURE_FAILED=1
 		fi
 	fi
 
@@ -874,29 +889,28 @@ record_profiles() {
 	# Node's version in the User-Agent, so pass the CLI's own.
 	if command -v gemini >/dev/null; then
 		touch "$WORK_DIR/.record-start"
-		local gemini_home="$WORK_DIR/gemini-home"
+		gemini_home="$WORK_DIR/gemini-home"
 		mkdir -p "$gemini_home/.gemini" "$WORK_DIR/gemini-work"
 		cat >"$gemini_home/.gemini/settings.json" <<'JSON'
 {"privacy":{"usageStatisticsEnabled":false},"general":{"disableAutoUpdate":true,"disableUpdateNag":true},"security":{"auth":{"selectedType":"gemini-api-key"}}}
 JSON
-		local gemini_version
-		gemini_version="$(gemini --version 2>/dev/null | tail -1 | tr -d '[:space:]')"
+		gemini_version="$(gemini --version </dev/null 2>/dev/null | tail -1 | tr -d '[:space:]')"
 		(cd "$WORK_DIR/gemini-work" && env -u GOOGLE_API_KEY -u GOOGLE_GENAI_USE_VERTEXAI -u GOOGLE_CLOUD_PROJECT \
 			-u GOOGLE_CLOUD_LOCATION -u GOOGLE_APPLICATION_CREDENTIALS -u GOOGLE_VERTEX_BASE_URL -u GEMINI_SYSTEM_MD \
 			HOME="$gemini_home" GEMINI_API_KEY="omp-harness-recording" CLI_VERSION="$gemini_version" \
 			GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:$GATEWAY_PORT" \
-			with_timeout 120 gemini --yolo --prompt "hi" >"$WORK_DIR/gemini.log" 2>&1) || true
+			with_timeout 120 gemini --yolo --prompt "hi" </dev/null >"$WORK_DIR/gemini.log" 2>&1) || true
 		if recorded_since_mark gemini-cli ""; then
 			ok "Gemini CLI"
-			RECORDED+=("Gemini CLI")
+			recorded_client "Gemini CLI"
 		else
 			warn "No Gemini CLI profile. The client's last output:"
 			client_tail "$WORK_DIR/gemini.log" >&2 || true
-			FAILED_CAPTURES+=("Gemini CLI")
+			CAPTURE_FAILED=1
 		fi
 	fi
 
-	if [ "${#FAILED_CAPTURES[@]}" -gt 0 ]; then
+	if [ "$CAPTURE_FAILED" = 1 ]; then
 		warn "Older profiles keep serving until a new one records. Fix what each client printed, then run:"
 		printf '\n        %s\n\n' "$(rerun_hint --record-only)"
 		info "${DIM}Gateway log (last lines):${RESET}"
@@ -911,13 +925,13 @@ JSON
 # never signs in for you, never reads agy's credentials and never changes agy's settings.
 
 # Whether OMP has the provider enabled: `omp login antigravity-cli` stores a marker row, never a credential.
-agy_enabled() { "$1" auth keys list antigravity-cli --json 2>/dev/null | grep -q '"keys":\[{'; }
+agy_enabled() { "$1" auth keys list antigravity-cli --json </dev/null 2>/dev/null | grep -q '"keys":\[{'; }
 
 setup_agy() {
-	local omp="$1"
+	omp="$1"
 	step "Antigravity CLI (agy)"
 	if command -v agy >/dev/null && agy_enabled "$omp"; then
-		ok "agy is set up: $(agy --version 2>/dev/null | head -1)"
+		ok "agy is set up: $(agy --version </dev/null 2>/dev/null | head -1)"
 		return 0
 	fi
 	info "agy runs Gemini and other models on your own Google sign-in. Omoi drives it as an agent."
@@ -938,7 +952,7 @@ setup_agy() {
 			info "Omoi will download Google's release of agy itself when you enable it."
 		fi
 	fi
-	command -v agy >/dev/null && ok "$(agy --version 2>/dev/null | head -1) at $(command -v agy)"
+	if command -v agy >/dev/null; then ok "$(agy --version </dev/null 2>/dev/null | head -1) at $(command -v agy)"; fi
 
 	if grep -A6 '^disabledProviders:' "$HOME/.omp/agent/config.yml" 2>/dev/null | grep -q 'antigravity-cli'; then
 		warn "antigravity-cli is listed under disabledProviders in ~/.omp/agent/config.yml. Remove it there to use agy."
@@ -965,21 +979,21 @@ sh_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 # Tell the user how to put DIR, where command NAME was installed, on PATH: one command for their login shell that
 # adds it to the startup file it reads.
 path_hint() {
-	local dir="$1" name="$2" active rc_file="" load_cmd="source" line
-	active="$(command -v "$name" 2>/dev/null || true)"
-	if [ -n "$active" ] && ! [ "$active" -ef "$dir/$name" ]; then
-		warn "'$name' still starts $active. Remove that install or put $dir ahead of it on PATH."
-		return
+	dir="$1" rc_file="" load_cmd="source"
+	active="$(command -v "$2" 2>/dev/null || true)"
+	if [ -n "$active" ] && ! [ "$active" -ef "$dir/$2" ]; then
+		warn "'$2' still starts $active. Remove that install or put $dir ahead of it on PATH."
+		return 0
 	fi
-	case ":$ORIGINAL_PATH:" in *":$dir:"*) return ;; esac
+	case ":$ORIGINAL_PATH:" in *":$dir:"*) return 0 ;; esac
 	case "$(basename "${SHELL:-sh}")" in
 		zsh) rc_file="${ZDOTDIR:-$HOME}/.zshrc" ;;
 		bash)
-			if [ "$(uname -s)" = Darwin ]; then
+			if [ "$OS" = darwin ]; then
 				# macOS terminals start bash as a login shell, which reads only the first of these that exists.
 				rc_file="$HOME/.bash_profile"
 				for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
-					[ -f "$f" ] && { rc_file="$f"; break; }
+					if [ -f "$f" ]; then rc_file="$f" && break; fi
 				done
 			else
 				rc_file="$HOME/.bashrc"
@@ -994,7 +1008,7 @@ path_hint() {
 	else
 		# Write $HOME, not the expanded home, so the line survives a moved home directory. The startup file
 		# reads the path inside double quotes, so escape what those quotes expand.
-		local base="" rest="$dir"
+		base="" rest="$dir"
 		case "$dir" in "$HOME"/*) base='$HOME/' rest="${dir#"$HOME"/}" ;; esac
 		rest="$(printf '%s' "$rest" | sed 's/[\\"$`]/\\&/g')"
 		line="export PATH=\"$base$rest:\$PATH\""
@@ -1005,13 +1019,13 @@ path_hint() {
 # ─── summary ────────────────────────────────────────────────────────────────
 
 summary() {
-	local omp="$1" name=omp session=omp
+	omp="$1" name=omp session=omp
 	if [ "$MODE" != source ]; then
 		name=omoi
 		# Where omp is oh-my-pi's own, a session in this folder is `omoi launch`.
 		recorded link "$BIN_DIR/omp" || session="omoi launch"
 	fi
-	printf '\n%s%s✓ Omoi is ready.%s %s\n' "$BOLD" "$GREEN" "$RESET" "$("$omp" --version 2>/dev/null)"
+	printf '\n%s%s✓ Omoi is ready.%s %s\n' "$BOLD" "$GREEN" "$RESET" "$("$omp" --version </dev/null 2>/dev/null)"
 	command -v tmux >/dev/null || warn "Home, Omoi's view of every session, runs in tmux 3.2 or newer. Install tmux with your package manager (on a Mac: brew install tmux)."
 	cat <<EOF
 
@@ -1043,10 +1057,8 @@ ${BOLD}Add Gemini through Antigravity CLI (agy)${RESET}
 
 EOF
 	fi
-	if [ "${#RECORDED[@]}" -gt 0 ]; then
-		local unique
-		unique="$(printf '%s\n' "${RECORDED[@]}" | sort -u | paste -sd, - | sed 's/,/, /g')"
-		info "Client profiles recorded: $unique. Record again after updating those clients:"
+	if [ -n "$RECORDED" ]; then
+		info "Client profiles recorded: $(printf '%s' "$RECORDED" | sort -u | paste -sd, - | sed 's/,/, /g'). Record again after updating those clients:"
 		info "    $(rerun_hint --record-only)"
 		echo
 	fi
@@ -1073,7 +1085,6 @@ EOF
 
 # Tools installed earlier into their default homes, even when this shell's PATH lacks them.
 add_tool_homes() {
-	local dir
 	for dir in "$HOME/.bun/bin" "$HOME/.cargo/bin" "$BIN_DIR"; do
 		case ":$PATH:" in *":$dir:"*) ;; *) [ -d "$dir" ] && PATH="$PATH:$dir" ;; esac
 	done
@@ -1091,31 +1102,29 @@ main_release() {
 	install_omoi
 	link_commands
 	install_app
-	local omoi="$OMOI_HOME/current/omoi"
-	[ "$DO_RECORD" = 1 ] && record_profiles "$omoi"
-	[ "$AGY" != no ] && setup_agy "$omoi"
+	omoi="$OMOI_HOME/current/omoi"
+	[ "$DO_RECORD" = 0 ] || record_profiles "$omoi"
+	[ "$AGY" = no ] || setup_agy "$omoi"
 	summary "$omoi"
 }
 
 main_source() {
 	[ -f "$RECEIPT" ] &&
-		die "Omoi is installed from a release in $OMOI_HOME. To build from source instead, take that away first: curl -fsSL https://omoi.sh/install | bash -s -- --uninstall"
+		die "Omoi is installed from a release in $OMOI_HOME. To build from source instead, take that away first: curl -fsSL https://omoi.sh/install | sh -s -- --uninstall"
 	if [ "${OMP_INSTALL_FETCHED:-0}" != 1 ]; then
 		printf '%sOmoi installer (from source)%s\n' "$BOLD" "$RESET"
 		fetch_source
 		# Continue with the installer just fetched, so an update always runs the newest steps.
-		OMP_INSTALL_FETCHED=1 OMP_INSTALL_ORIGINAL_PATH="$ORIGINAL_PATH" \
-			exec bash "$SRC_DIR/scripts/install.sh" ${ARGS[@]+"${ARGS[@]}"}
+		OMP_INSTALL_FETCHED=1 OMP_INSTALL_ORIGINAL_PATH="$ORIGINAL_PATH" exec sh "$SRC_DIR/scripts/install.sh" "$@"
 	fi
 	check_prerequisites
 	build_and_install
-	[ "$DO_RECORD" = 1 ] && record_profiles "$TARGET"
-	[ "$AGY" != no ] && setup_agy "$TARGET"
+	[ "$DO_RECORD" = 0 ] || record_profiles "$TARGET"
+	[ "$AGY" = no ] || setup_agy "$TARGET"
 	summary "$TARGET"
 }
 
 main_record() {
-	local omp
 	omp="$(command -v omoi || command -v omp || true)"
 	[ -n "$omp" ] && [ -x "$omp" ] || die "Omoi is not installed yet. Run this installer without --record-only first."
 	record_profiles "$omp"
@@ -1126,7 +1135,7 @@ main() {
 	add_tool_homes
 	case "$MODE" in
 		release) main_release ;;
-		source) main_source ;;
+		source) main_source "$@" ;;
 		rollback) rollback ;;
 		uninstall) uninstall ;;
 		record) main_record ;;

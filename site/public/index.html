@@ -52,7 +52,7 @@ footer a { display:inline-flex; min-height:32px; align-items:center }
 </div>
 <h1>A coding agent for your terminal</h1>
 <p class="lead">Omoi is my fork of <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. It gives each model the tools it already knows, and lets agents share what you have told one of them. Omoi (思い) is Japanese for a thought or a feeling.</p>
-<div class="run"><code id="cmd">curl -fsSL https://omoi.sh/install | bash</code><button type="button" id="copy">Copy</button></div>
+<div class="run"><code id="cmd">curl -fsSL https://omoi.sh/install | sh</code><button type="button" id="copy">Copy</button></div>
 <p class="small">For macOS and Linux (x64 and arm64), and WSL. It installs the finished build for your computer, checked against its signature, and keeps it up to date by itself. Then you start it with <code>omoi</code>, or <code>omp</code> for one session in the current folder. You need <a href="https://github.com/tmux/tmux">tmux</a> and an account with a model provider. <a href="https://github.com/AshishKumar4/omoi#install">Pairing your phone, turning updates off, uninstalling</a>.</p>
 <figure><picture><source media="(max-width: 560px)" srcset="/home-narrow.png" width="1362" height="1296"><img src="/home.png" width="2376" height="1336" alt="Omoi Home: a sidebar with every session by what it needs, beside the window of the selected one and the question it asks"></picture><figcaption>Type <code>omoi</code> and every session of your computer is on one screen, the ones that need you first. The list stays while you work in one of them, and <code>Ctrl+\</code> goes back and forth. They keep running when you close the terminal, so <code>ssh yourpc -t omoi</code> brings you back from anywhere.</figcaption></figure>
 <dl>
