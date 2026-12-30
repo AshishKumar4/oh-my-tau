@@ -280,28 +280,50 @@ export interface UserWordsCollectorOptions {
 	frame?: { template: string; context: Record<string, unknown> };
 }
 
+/** A message the block may hold, as it shows it, and the tokens it adds. */
+interface Candidate {
+	kept: KeptWords;
+	tokens: number;
+	/** How many entries the walk read before it: the block shows the highest first, the oldest. */
+	read: number;
+}
+
 /**
- * Collects the block from a branch, newest entry first, from the compaction back. A `/clear` ends it, and so does the
- * first message that no longer fits the budget.
+ * Collects the block from a branch in two steps. The walk, newest entry first from the compaction back, gathers the
+ * user's messages and the agent's answers as the block shows them, each side up to the whole budget: a `/clear` ends
+ * it, and so does the first message of the user's that no longer fits. {@link render} then shares the budget once: the
+ * answers keep their floor, as far as they need it, the user's words take what is left, newest first, and the answers
+ * what the words leave.
  */
 export class UserWordsCollector {
 	readonly #options: UserWordsCollectorOptions;
-	#remaining: number;
-	readonly #kept: KeptWords[] = [];
+	/** Tokens the messages may take: the budget less the block's frame. */
+	readonly #budget: number;
+	/** The user's messages and the answers gathered, newest first. */
+	readonly #words: Candidate[] = [];
+	readonly #answers: Candidate[] = [];
+	#wordsTokens = 0;
+	#answersTokens = 0;
+	/** What the block holds after {@link render}. */
+	#kept: KeptWords[] = [];
 	/** What the block holds that no verdict judged yet, newest first. */
 	readonly unjudged: UnjudgedWords[] = [];
 	/** Verdicts are written after their message, so a newest-first walk meets each before the message it judges. */
 	readonly #verdicts = new Map<string, boolean>();
 	#left = 0;
+	/** The budget ended the walk: older words of the user's are left out. */
 	#full = false;
 	#ended = false;
 	/** Tells which replies answered the user, newest first. */
 	readonly #sorter = new ConversationSorter();
-	/** Answers read since the user's words last read: whom they answered is settled by the words before them. */
-	#unsettled: (UserWords & { at: number; entry: string; to?: "user" | "notice" })[] = [];
-	/** Tokens the kept answers take ({@link UserWordsCollectorOptions.answers}). */
-	#answersTokens = 0;
-	/** Set once an answer did not fit: none older is taken, and the block points to them. */
+	/**
+	 * The oldest answer read: whom it answered is settled by the user's words before it, or by an older answer, which
+	 * leaves it answering what else started a turn.
+	 */
+	#pending: { answer: UserWords & { at: number; entry: string; to?: "user" | "notice" }; read: number } | undefined;
+	/** Entries the walk has read. */
+	#read = 0;
+	/** Set once the answers gathered take the whole budget: none older is read, and the block points to them. */
 	#answersOlder: number | undefined;
 	#noticeAnswers = 0;
 	/** Tokens of the block with no message in it. */
@@ -310,7 +332,7 @@ export class UserWordsCollector {
 	constructor(options: UserWordsCollectorOptions) {
 		this.#options = options;
 		this.#empty = options.count(this.#frame([]));
-		// The budget holds the whole block: its lead with the left-out count and the pointer to older words.
+		// The budget holds the whole block: its lead with the left-out counts and the pointers to older messages.
 		const frame = this.#render({
 			session: options.sessionId,
 			left: Number.MAX_SAFE_INTEGER,
@@ -322,7 +344,7 @@ export class UserWordsCollector {
 				noticeAnswers: Number.MAX_SAFE_INTEGER,
 			}),
 		});
-		this.#remaining = options.tokens - options.count(frame);
+		this.#budget = options.tokens - options.count(frame);
 	}
 
 	/**
@@ -331,6 +353,7 @@ export class UserWordsCollector {
 	 */
 	add(entry: SessionEntry, inContext: boolean): boolean {
 		if (this.#ended) return false;
+		const read = this.#read++;
 		if (entry.type === "reset_boundary") return this.#end();
 		const since = this.#options.since;
 		if (since !== undefined && (entry.type === "message" || entry.type === "custom_message")) {
@@ -352,26 +375,27 @@ export class UserWordsCollector {
 		const record = answering ? this.#sorter.add(entry.id, message) : undefined;
 		if (inContext) return true;
 		if (record?.kind === "answer") {
-			this.#unsettled.push(record);
+			// An older answer settles the one before it: that one answered something else than the user's words.
+			this.#settle();
+			this.#pending = { answer: record, read };
 			return true;
 		}
 		const userWords = userWordsOf(message);
 		if (!userWords) return true;
-		// The user's words settle whom the answers after them answered: those take their room first.
-		this.#settleAnswers();
+		this.#settle();
 		const words = { ...userWords, at: Date.parse(entry.timestamp) };
 		const verdict = this.#verdicts.get(entry.id);
 		if (verdict === false) {
 			this.#left++;
 			return true;
 		}
-		const { kept, tokens } = this.#shown(entry.id, words);
-		if (!this.#roomForWords(tokens)) {
+		const candidate = this.#shown(entry.id, words, [HEAD_CHARS, TAIL_CHARS], false, read);
+		if (this.#wordsTokens + candidate.tokens > this.#budget) {
 			this.#full = true;
 			return this.#end();
 		}
-		this.#remaining -= tokens;
-		this.#kept.push(kept);
+		this.#wordsTokens += candidate.tokens;
+		this.#words.push(candidate);
 		if (verdict === undefined) {
 			this.unjudged.push({ entry: entry.id, text: words.text, answers: words.question !== undefined });
 		}
@@ -379,113 +403,110 @@ export class UserWordsCollector {
 	}
 
 	/**
-	 * The block as the model reads it, "" when no word of the user's is kept. Each message was priced alone; the whole
-	 * block is counted once more, and the oldest messages go while it is over its tokens.
+	 * The block as the model reads it, "" when it holds no message. The answers keep their floor as far as they need
+	 * it; the user's words take what is left, newest first, and the answers what the words leave. The whole block is
+	 * counted once more, and while it is over its tokens the oldest message goes of the side past its share.
 	 */
 	render(): string {
-		// The oldest answers read have no words of the user's before them on this walk: whom they answered stays as read.
-		this.#settleAnswers();
+		this.#settle();
+		const answersFloor = Math.min(this.#options.answers?.floor ?? 0, this.#answersTokens);
+		const words = newestWithin(this.#words, this.#budget - answersFloor);
+		const answers = newestWithin(this.#answers, this.#budget - tokensOf(words));
+		let wordsOlder = this.#full || words.length < this.#words.length;
+		let answersCut = answers.length < this.#answers.length;
 		for (;;) {
-			if (this.#kept.length === 0) return "";
-			const messages = this.#kept.toReversed();
-			// Only a full budget leaves older words of this conversation out; a `/clear` or its start ends it.
-			const older = this.#full ? messages[0].at : undefined;
-			const answersOlder =
-				this.#answersOlder !== undefined && (older === undefined || this.#answersOlder > older)
-					? new Date(this.#answersOlder).toISOString()
-					: undefined;
+			const kept = [...words, ...answers].sort((a, b) => b.read - a.read).map(candidate => candidate.kept);
+			this.#kept = kept;
+			if (kept.length === 0) return "";
+			// Each pointer starts where its side stops: at its oldest message kept, or past its newest when none is.
+			const oldestWords = words.at(-1)?.kept.at ?? (this.#words[0] && this.#words[0].kept.at + 1);
+			const oldestAnswers =
+				answers.at(-1)?.kept.at ?? (this.#answers[0] ? this.#answers[0].kept.at + 1 : this.#answersOlder);
+			const answersOlder = answersCut || this.#answersOlder !== undefined ? oldestAnswers : undefined;
 			const block = this.#render({
 				session: this.#options.sessionId,
 				left: this.#left,
-				messages,
-				older: older === undefined ? undefined : new Date(older).toISOString(),
-				answers: messages.some(message => message.answer),
-				answersOlder,
+				messages: kept,
+				older: wordsOlder && oldestWords !== undefined ? new Date(oldestWords).toISOString() : undefined,
+				answers: answers.length > 0,
+				answersOlder: answersOlder === undefined ? undefined : new Date(answersOlder).toISOString(),
 				noticeAnswers: this.#noticeAnswers,
 			});
 			if (this.#options.count(block) <= this.#options.tokens) return block;
-			this.#kept.pop();
-			this.#full = true;
+			if (answers.length > 0 && (tokensOf(answers) > answersFloor || words.length === 0)) {
+				answers.pop();
+				answersCut = true;
+			} else {
+				words.pop();
+				wordsOlder = true;
+			}
 		}
 	}
 
 	/**
-	 * A message of the user's as the block shows it, and the tokens it adds: quotes cut to their start and end, what
-	 * is still long cut around its middle, and at most a share of the block's tokens.
+	 * A message as the block shows it, and the tokens it adds: quotes cut to their start and end, what is still long
+	 * cut to its `ends`, and at most a share of the block's tokens. The question it answers, or asks, is cut alike.
 	 */
 	#shown(
 		entry: string,
 		words: UserWords & { at: number },
-		ends: readonly [number, number] = [HEAD_CHARS, TAIL_CHARS],
-	): { kept: KeptWords; tokens: number } {
+		ends: readonly [number, number],
+		answer: boolean,
+		read: number,
+	): Candidate {
 		const redact = this.#options.redact ?? (text => text);
-		const answer = keepEnds(quotesCut(redact(words.text)), ends[0], ends[1]);
-		const question: Shown = { text: words.question === undefined ? "" : redact(words.question), cuts: [] };
-		const priced = (answerPart: Shown, questionPart: Shown) => {
+		const text = keepEnds(quotesCut(redact(words.text)), ends[0], ends[1]);
+		const question = keepEnds(
+			quotesCut(words.question === undefined ? "" : redact(words.question)),
+			ends[0],
+			ends[1],
+		);
+		const priced = (textPart: Shown, questionPart: Shown): Candidate => {
+			const shownText = shownWords(textPart);
+			const shownQuestion = shownWords(questionPart);
 			const kept: KeptWords = {
 				entry,
 				at: words.at,
 				when: localMinute(words.at),
-				...shownWords(answerPart),
-				question: questionPart.text ? shownWords(questionPart).text : undefined,
+				text: shownText.text,
+				cut: shownText.cut + shownQuestion.cut,
+				question: questionPart.text ? shownQuestion.text : undefined,
+				...(answer && { answer: true }),
 			};
-			return { kept, tokens: this.#options.count(this.#frame([kept])) - this.#empty };
+			return { kept, tokens: this.#options.count(this.#frame([kept])) - this.#empty, read };
 		};
 		const share = this.#options.tokens / MESSAGE_SHARE;
-		const whole = priced(answer, question);
+		const whole = priced(text, question);
 		if (whole.tokens <= share) return whole;
-		// The question the user answered shares the message's room with their answer and is cut first; then the answer.
+		// The question shares the message's room with what was said and is cut first; then the rest.
 		const noQuestion: Shown = { text: "", cuts: [] };
-		if (question.text && priced(answer, noQuestion).tokens <= share) {
-			return mostWithin(question.text.length, chars => priced(answer, keepChars(question, chars)), share);
+		if (question.text && priced(text, noQuestion).tokens <= share) {
+			return mostWithin(question.text.length, chars => priced(text, keepChars(question, chars)), share);
 		}
-		return mostWithin(answer.text.length, chars => priced(keepChars(answer, chars), noQuestion), share);
+		return mostWithin(text.text.length, chars => priced(keepChars(text, chars), noQuestion), share);
 	}
 
 	/**
-	 * Takes the answers read since the user's words last read, newest first, sized as the user's messages are: whom
-	 * each answered is settled now. Answers to notices are only counted unless they show. The first answer that does
-	 * not fit ends them, and the block points to the older ones; no verdict judges them.
+	 * Settles the pending answer: one to the user joins the answers gathered, up to the whole budget, past which none
+	 * older is read; one to a notice is only counted unless notices show. No verdict judges them.
 	 */
-	#settleAnswers(): void {
+	#settle(): void {
+		const pending = this.#pending;
+		this.#pending = undefined;
 		const answers = this.#options.answers;
-		const unsettled = this.#unsettled;
-		this.#unsettled = [];
-		if (!answers) return;
-		for (const answer of unsettled) {
-			if (this.#answersOlder !== undefined) return;
-			if (answer.to === "notice" && !answers.notices) {
-				this.#noticeAnswers++;
-				continue;
-			}
-			const { kept, tokens } = this.#shown(answer.entry, answer, ANSWER_ENDS);
-			if (tokens > this.#remaining) {
-				this.#answersOlder = answer.at + 1;
-				return;
-			}
-			this.#remaining -= tokens;
-			this.#answersTokens += tokens;
-			this.#kept.push({ ...kept, answer: true });
+		if (!pending || !answers || this.#answersOlder !== undefined) return;
+		const { answer, read } = pending;
+		if (answer.to === "notice" && !answers.notices) {
+			this.#noticeAnswers++;
+			return;
 		}
-	}
-
-	/**
-	 * Whether a message of the user's of `tokens` fits, the user's words coming first: while answers are still read,
-	 * their floor stays theirs, and answers past it make room for the words, the oldest first.
-	 */
-	#roomForWords(tokens: number): boolean {
-		const floor = this.#options.answers?.floor ?? 0;
-		// The floor's unused part waits for answers still to be read.
-		const reserved = () => (this.#answersOlder === undefined ? Math.max(0, floor - this.#answersTokens) : 0);
-		while (tokens > this.#remaining - reserved() && this.#answersTokens > floor) {
-			const index = this.#kept.findLastIndex(message => message.answer);
-			const [evicted] = this.#kept.splice(index, 1);
-			const freed = this.#options.count(this.#frame([evicted])) - this.#empty;
-			this.#remaining += freed;
-			this.#answersTokens -= freed;
-			this.#answersOlder = evicted.at + 1;
+		const candidate = this.#shown(answer.entry, answer, ANSWER_ENDS, true, read);
+		if (this.#answersTokens + candidate.tokens > this.#budget) {
+			this.#answersOlder = answer.at + 1;
+			return;
 		}
-		return tokens <= this.#remaining - reserved();
+		this.#answersTokens += candidate.tokens;
+		this.#answers.push(candidate);
 	}
 
 	/** The block of `context`, in the collector's frame. */
@@ -494,7 +515,7 @@ export class UserWordsCollector {
 		return prompt.render(frame?.template ?? userWordsTemplate, { ...frame?.context, ...context });
 	}
 
-	/** How many messages the block holds now. */
+	/** How many messages the block holds after {@link render}. */
 	get size(): number {
 		return this.#kept.length;
 	}
@@ -508,4 +529,20 @@ export class UserWordsCollector {
 		this.#ended = true;
 		return false;
 	}
+}
+
+/** The newest of `candidates` (newest first) whose tokens fit `room` together; the first that does not ends them. */
+function newestWithin(candidates: readonly Candidate[], room: number): Candidate[] {
+	const taken: Candidate[] = [];
+	let used = 0;
+	for (const candidate of candidates) {
+		if (used + candidate.tokens > room) break;
+		used += candidate.tokens;
+		taken.push(candidate);
+	}
+	return taken;
+}
+
+function tokensOf(candidates: readonly Candidate[]): number {
+	return candidates.reduce((sum, candidate) => sum + candidate.tokens, 0);
 }

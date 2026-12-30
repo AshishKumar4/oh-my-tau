@@ -103,9 +103,10 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
 	});
 	const { branch } = source;
 	for (let index = branch.length - 1; index >= 0 && collector.add(branch[index], false); index--);
+	const rendered = collector.render();
 	const messages = collector.size;
 	if (messages === 0 && context.focus === undefined) return { kind: "empty" };
-	const content = messages > 0 ? collector.render() : bare;
+	const content = messages > 0 ? rendered : bare;
 	const details: RegroundDetails = {
 		messages,
 		tokens: messages > 0 ? source.count(content) : bareTokens,
