@@ -7,9 +7,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use omoi_core::conversation::Change;
 use omoi_core::copy::Found;
-use omoi_core_ffi::{Conversation, Update, View};
+use omoi_core_ffi::{Change, Core, Update, View};
 
 fn read(folder: &Path, name: &str) -> Vec<u8> {
 	fs::read(folder.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -31,7 +30,7 @@ fn hash(view: &View) -> u64 {
 }
 
 fn changed(update: &Update) -> usize {
-	update.changes.iter().filter(|change| !matches!(change, Change::Reply(None))).count()
+	update.changes.iter().filter(|change| !matches!(change, Change::Reply { reply: None })).count()
 }
 
 fn main() {
@@ -46,7 +45,7 @@ fn main() {
 	let mut view = None;
 	for _ in 0..rounds {
 		let start = Instant::now();
-		let conversation = Conversation::new(1, session.clone(), Found::Bytes(copy.clone()));
+		let conversation = Core::new(1, session.clone(), Found::Bytes(copy.clone()));
 		conversation.read(open.clone()).expect("the first snapshot");
 		view = Some(conversation.view());
 		opening.push(start.elapsed());
@@ -58,7 +57,7 @@ fn main() {
 	let mut conversation = None;
 	for _ in 0..rounds.min(5) {
 		let start = Instant::now();
-		let opened = Conversation::new(1, session.clone(), Found::Nothing);
+		let opened = Core::new(1, session.clone(), Found::Nothing);
 		opened.read(long.clone()).expect("the long snapshot");
 		let view = opened.view();
 		whole.push(start.elapsed());
