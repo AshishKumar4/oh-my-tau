@@ -2,7 +2,7 @@
 
 For what a supervisor does for you, how to begin and what it costs, see [Supervising your sessions](./supervising.md).
 
-A supervisor is an ordinary terminal session that owns other sessions and keeps them on what the user asked, as the user would by hand: it asks for status, has them reread the user's words, tells them to go on, and corrects their course with the user's own words. There are no chains: a session that supervises is supervised by nobody, and one that is supervised supervises nobody.
+A supervisor is an ordinary terminal session that owns other sessions and keeps them on what the user asked, as the user would by hand: it asks for status, has them reread the user's words, tells them to go on, and corrects their course with the user's own words. A supervisor is a session like any other: it may have a supervisor of its own, whose wakes it answers like any session.
 
 ## Who supervises whom
 
@@ -14,7 +14,7 @@ The supervised session knows; nobody else decides. `/supervise` in the superviso
 - as the newest in its file, whatever branch the session is on: going back to a branch from before a release brings no supervisor back;
 - for one supervisor at a time: a new assignment replaces the one before, and the room shows it (`supervisedBy` with its time in the mesh state). A supervisor that sees another hold its session since after its own assignment lets it go and tells the user;
 - for that supervisor's conversation only: its messages carry its conversation id beside the token, so a fork of the supervisor, which copied the token, is not it;
-- without chains: a session that supervises others refuses to be supervised, and a supervised one refuses to supervise, each by its own journal, whether the other side runs or not.
+- never for itself: a session refuses a supervisor it stands above, as the room's `supervisedBy` shows the line up from that supervisor, checked when it is assigned. A circle through a session that does not run is not seen.
 
 The supervisor keeps what it owns, with each token, in a `supervision` entry bound to its own conversation id; a fork of the supervisor takes up nothing of it. A session it let go of while that did not run is told once it runs again. Every client connected to a session is the user's, so assigning needs nothing more: any of their clients may do it (Home later), a model only through raw shell, as with any file it can edit.
 
@@ -32,15 +32,15 @@ The small model (the `smol` role, within the auxiliary-model policy: with `model
 
 ## When it wakes
 
-At once when an owned session asks the user something (its `ask` tool) or has compacted, and for what the ledger flags; findings come by what the user asked for last and most often, a newer one first. Else every 30 minutes, if answers have collected or a session stands still with work open: idle, and the last thing in it is the user's words, the supervisor's message without an answer, or a question to the user. It is told of each standstill once.
+At once when an owned session asks the user something (its `ask` tool) or has compacted, and for what the ledger flags of a request the user made in the last day; a finding of an older item and a risky step come with the next beat. Findings come by what the user asked for last and most often, a newer one first. What goes in is only what is new: a wake shows the ledger items that moved since the supervisor last saw them whole, never the ledger again; the whole ledger comes only when it starts owning and after its own compaction, which it makes once its context fills a quarter of its model's window. Else every 30 minutes, if answers have collected or a session stands still with work open: idle, and the last thing in it is the user's words, the supervisor's message without an answer, or a question to the user. It is told of each standstill once.
 
 ## What it does
 
 One tool, `supervise`, behind the session's approval gate:
 
-- `status`: the owned sessions, what each does, and their ledgers.
+- `status`: the owned sessions, what each does, and their ledgers in short, an item in a line, the closed ones counted; with a session and an `item`, that item whole.
 - `read`: one session's conversation in a time, or its newest messages, whole.
-- `note`: change a session's ledger: an item with the user's request, the session's claim (its words as the supervisor was shown them, a question it asked the user too), the proof seen; `merge` it into another item; `close` it, with why. Checked whole before anything changes.
+- `note`: change a session's ledger: an item with the user's request, the session's claim (its words as the supervisor was shown them, a question it asked the user too), the proof seen; `merge` it into another item; `close` it, with why. All changes in one call (`notes`), checked whole before anything changes; it answers with the items it changed.
 - `say`: write into a session, in the supervisor's own words: `status`, `reground` (reread the user's words and realign), `continue`, `proof` (ask for the proof of a claim, about a ledger `item`), or `correct` (about an `item`, with `quote`, the user's own words exactly).
 
 The owned session's model gets an ordinary user message; never a command, a template or a skill, whatever it begins with. The session itself marks it `sentBy`, the supervisor's conversation id, from its record, and shows it in its terminal as the supervisor's: nothing of it counts as the user's words. A client's own `sentBy` is no supervisor's. A session whose socket does not tell `ready.supportsSupervision` is read only for a supervisor.

@@ -246,7 +246,11 @@ export class SessionClient {
 				return this.#removeNumbered(id, command.submission);
 
 			case "supervise_assign": {
-				const held = await this.#supervised(command).assign(command);
+				const room = agentMesh()?.peers({ allProjects: true }) ?? [];
+				const held = await this.#supervised(command).assign(
+					command,
+					conversation => room.find(peer => peer.sessionId === conversation)?.supervisedBy?.supervisor,
+				);
 				agentMesh()?.republish();
 				this.#ctx.showStatus(`Supervised by ${this.#supervisorName(command.supervisor)} from now on.`);
 				return rpcSuccess(id, command.type, held);

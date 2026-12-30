@@ -692,7 +692,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		}
 	});
 
-	it("keeps who supervises a session in the session itself: not in a fork, not back on an older branch, no chains", async () => {
+	it("keeps who supervises a session in the session itself: not in a fork, not back on an older branch, never itself", async () => {
 		const cwd = home.join("supervised");
 		const authStorage = createInMemoryAuthStorage();
 		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
@@ -723,21 +723,26 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			session.sessionManager.branch(before);
 			expect(supervisedSide.held?.supervisor).toBeUndefined();
 
-			// No chains, by its own journal alone: a session that supervises others is supervised by nobody.
+			// A session that supervises others is a session like any: it may have a supervisor of its own.
 			session.sessionManager.appendCustomEntry(SUPERVISION_TYPE, {
 				supervisor: conversation(),
 				owns: [{ sessionId: "child", token: "t", since: 1 }],
 				releasing: [],
 			});
+			// Only nobody supervises itself: not directly, not through the supervisors above its supervisor.
+			const room = new Map([
+				["supervisor-b", "supervisor-c"],
+				["supervisor-c", conversation()],
+			]);
+			const above = (id: string) => room.get(id);
 			await expect(
-				supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null }),
-			).rejects.toThrow("cannot be supervised");
-			session.sessionManager.appendCustomEntry(SUPERVISION_TYPE, {
-				supervisor: conversation(),
-				owns: [],
-				releasing: [],
-			});
-			await supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null });
+				supervisedSide.assign({ supervisor: conversation(), conversation: conversation(), prior: null }, above),
+			).rejects.toThrow("supervise itself");
+			await expect(
+				supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null }, above),
+			).rejects.toThrow("supervise itself");
+			room.delete("supervisor-c");
+			await supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null }, above);
 			expect(supervisedSide.held?.supervisor).toBe("supervisor-b");
 			// A fork is another conversation: nobody supervises it.
 			await session.fork();
@@ -1692,7 +1697,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			}
 		});
 
-		it("assigns from the holder the owner confirmed, and lets go again of what it assigned once it is supervised meanwhile", async () => {
+		it("assigns from the holder the owner confirmed, and owns as before when it is supervised meanwhile", async () => {
 			const session = scripted([words("u1", "Indent with tabs.", Date.now() - 60_000)]);
 			const { session: agent, authStorage } = supervisorSession(home);
 			const supervisor = new Supervisor(agent, {
@@ -1707,7 +1712,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				await supervisor.own([{ sessionId: "child", title: "Child", prior: "the-one-confirmed" }]);
 				expect(session.assigned.at(-1)).toEqual({ conversation: "child", prior: "the-one-confirmed" });
 				await supervisor.own([]);
-				// Another supervisor takes this one while it asks the session.
+				// Another supervisor takes this one while it asks the session: a supervisor is a session like any.
 				session.whileAssigning(() =>
 					agent.sessionManager.appendCustomEntry(SUPERVISED_BY_TYPE, {
 						supervised: agent.sessionManager.getSessionId(),
@@ -1716,11 +1721,9 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 					}),
 				);
 				const released = session.released.length;
-				await expect(supervisor.own([{ sessionId: "child", title: "Child" }])).rejects.toThrow(
-					"supervised itself now",
-				);
-				expect(session.released.slice(released)).toEqual(["child"]);
-				expect(supervisor.owned).toHaveLength(0);
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				expect(session.released.slice(released)).toEqual([]);
+				expect(supervisor.owned.map(each => each.sessionId)).toEqual(["child"]);
 			} finally {
 				supervisor.close();
 				await agent.dispose();
@@ -1747,13 +1750,14 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				session.setRunning(true);
 				await until(() => session.released.includes("child"), "the release once it runs");
 
-				// No chains: by its own journal, a supervised session supervises nobody.
+				// A supervisor that has a supervisor of its own supervises as any.
 				agent.sessionManager.appendCustomEntry(SUPERVISED_BY_TYPE, {
 					supervised: agent.sessionManager.getSessionId(),
 					supervisor: "boss",
 					since: Date.now(),
 				});
-				await expect(supervisor.own([{ sessionId: "child", title: "Child" }])).rejects.toThrow("supervised itself");
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				expect(supervisor.owned.map(each => each.sessionId)).toEqual(["child"]);
 			} finally {
 				supervisor.close();
 				await agent.dispose();

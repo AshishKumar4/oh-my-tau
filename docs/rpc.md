@@ -1134,11 +1134,11 @@ Pi-family adapter must dialect around.
 
 ```json
 {
-  "entries": [],
-  "reset": true,
-  "hasMore": true,
-  "status": { "title": "Fix the parser", "working": true, "contextPercent": 41 },
-  "reply": [{ "type": "live", "phase": "thinking", "thinking": "The test fails because" }]
+	"entries": [],
+	"reset": true,
+	"hasMore": true,
+	"status": { "title": "Fix the parser", "working": true, "contextPercent": 41 },
+	"reply": [{ "type": "live", "phase": "thinking", "thinking": "The test fails because" }]
 }
 ```
 
@@ -1150,14 +1150,14 @@ Pi-family adapter must dialect around.
 
 After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 16). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
 
-| Frame | Meaning |
-| --- | --- |
-| `{ type: "entry", entry }` | A saved entry. An assistant message replaces the live text |
-| `{ type: "status", status }` | The status fields that changed; `null` for one that is gone |
+| Frame                                                                       | Meaning                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `{ type: "entry", entry }`                                                  | A saved entry. An assistant message replaces the live text                                                                                                                                                                                                                                                                                                                         |
+| `{ type: "status", status }`                                                | The status fields that changed; `null` for one that is gone                                                                                                                                                                                                                                                                                                                        |
 | `{ type: "live", phase?, text?, thinking?, tool?, intent?, code?, lines? }` | The running reply: `text` or `thinking` to append, or a new phase (`start`, `thinking`, `text`, `tool`, `end`). The parts come in the order the model writes them. `start` clears the reply, and can come twice in one. While a tool call is written, `intent` says what it is for, and `code` is the last 420 characters of its `lines` lines; each frame replaces the one before |
-| `{ type: "notice", level, message }` | Something to know that no entry keeps |
-| `{ type: "tool", toolCallId, output?, done?, isError? }` | The end of a running tool's output so far, or its end |
-| `{ type: "snapshot", snapshot }` | Another conversation, or a rewound one, is on screen now |
+| `{ type: "notice", level, message }`                                        | Something to know that no entry keeps                                                                                                                                                                                                                                                                                                                                              |
+| `{ type: "tool", toolCallId, output?, done?, isError? }`                    | The end of a running tool's output so far, or its end                                                                                                                                                                                                                                                                                                                              |
+| `{ type: "snapshot", snapshot }`                                            | Another conversation, or a rewound one, is on screen now                                                                                                                                                                                                                                                                                                                           |
 
 #### Numbered messages
 
@@ -1182,7 +1182,7 @@ So at an answer without `cancelled`, a number not in `taken` is in the conversat
 
 A supervisor session writes into the sessions it owns as if the user had typed it (see [Supervisor sessions](./supervisor.md)), through their own sockets, which tell `ready.supportsSupervision: true`; a session that does not is read only for a supervisor.
 
-- `supervise_assign { supervisor, conversation, prior }` makes the conversation `supervisor` the supervisor of the session's conversation `conversation`, in place of `prior` (`null` for none), and answers `{ token, since }`. It is refused when another conversation is open there, when another supervisor holds it than `prior`, when the session supervises others itself, and for the session itself: no chains. The session writes it in its own journal, bound to its conversation.
+- `supervise_assign { supervisor, conversation, prior }` makes the conversation `supervisor` the supervisor of the session's conversation `conversation`, in place of `prior` (`null` for none), and answers `{ token, since }`. It is refused when another conversation is open there, when another supervisor holds it than `prior`, and when the session would supervise itself: it is `supervisor`, or stands above it in the room's `supervisedBy`. The session writes it in its own journal, bound to its conversation.
 - `supervise_release { supervisor, conversation, token }` ends it, and the session's terminal says so as quietly as it said when it began; nothing when another holds it now.
 - `supervisor_say { supervisor, token, conversation, read?, item?, message, submission }` is a message of the supervisor's, let in only now, as plain words, never a command or a skill: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the user is not writing there and nothing of theirs waits for the agent, they wrote nothing there in the last 5 minutes, `read` is their newest words there, no question of the agent's waits for them, and the supervisor's last message about `item` had its answer. A refusal is an answer, not a failure: `{ refused, passes? }`, why, and `passes` when it passes by itself: with the session's next answer, or at `passes.at` (Unix ms) when time alone ends it (the user's quiet time, a draft left alone); the message is not kept and goes only when sent again. A `submission` the session knows already is answered as taken, once. The entry keeps `message.sentBy`, the supervisor's conversation, which no provider sees; every reader of the user's own words (the block a compaction keeps, `session://<id>/conversation`, `archive.messages`) leaves the message out. A client's own `sentBy` on `prompt`, `steer` or `follow_up` is no supervisor's: it is not taken.
 
@@ -1194,15 +1194,15 @@ A supervisor session writes into the sessions it owns as if the user had typed i
 
 Entries are compact. `get_entry` returns the whole one, and `elided` counts the characters missing from a block.
 
-| Part | What is kept |
-| --- | --- |
-| Text | The first 20,000 characters |
-| Thinking | The first 6,000 characters of a block |
-| Tool call | Its arguments, each cut at 240 characters; a command, code or message at 700. `lines` counts the lines of a longer one. `changes` says what an edit of agy changes, since its result does not |
-| Output | The last 360 characters, in `tail` when more came before |
-| `details` | The same names for every tool, each only when it has a value: `ms`, `exitCode`, `timedOut`, `language`, `totalLines`, `matchCount`, `job`, `to`, `changes` (`path`, `diff`, `added`, `removed`), `todos`, `agents`, `jobs`, `sources`, `answers` |
-| `notice` of a `custom_message` | `jobs` with the output of each, or the first 5,000 characters of a subagent's report; `from` and `message` of another agent; `notes` of the advisor; `files` with late diagnostics |
-| Images | Their type, without the data |
+| Part                           | What is kept                                                                                                                                                                                                                                     |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Text                           | The first 20,000 characters                                                                                                                                                                                                                      |
+| Thinking                       | The first 6,000 characters of a block                                                                                                                                                                                                            |
+| Tool call                      | Its arguments, each cut at 240 characters; a command, code or message at 700. `lines` counts the lines of a longer one. `changes` says what an edit of agy changes, since its result does not                                                    |
+| Output                         | The last 360 characters, in `tail` when more came before                                                                                                                                                                                         |
+| `details`                      | The same names for every tool, each only when it has a value: `ms`, `exitCode`, `timedOut`, `language`, `totalLines`, `matchCount`, `job`, `to`, `changes` (`path`, `diff`, `added`, `removed`), `todos`, `agents`, `jobs`, `sources`, `answers` |
+| `notice` of a `custom_message` | `jobs` with the output of each, or the first 5,000 characters of a subagent's report; `from` and `message` of another agent; `notes` of the advisor; `files` with late diagnostics                                                               |
+| Images                         | Their type, without the data                                                                                                                                                                                                                     |
 
 Signatures and provider payloads are left out.
 

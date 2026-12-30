@@ -15,7 +15,7 @@ A supervisor is one terminal session that keeps other sessions on what you asked
 2. Type `/supervise`. It lists the sessions running on this computer, with numbers, and says which are idle or working.
 3. Type `/supervise 1, 3`, or the names, to take those sessions. `/supervise off` lets go of all. Taking a session another supervisor holds asks you first.
 
-Take the sessions doing long work you would otherwise check on yourself. A supervised session cannot supervise others, and a supervisor cannot be supervised.
+Take the sessions doing long work you would otherwise check on yourself.
 
 It thinks on the model of the `supervisor` role, else of the `slow` role, whatever you set there. A small model reads each answer against your requests, on the `smol` role, whatever you set there. To give the supervisor a model of its own, set `modelRoles.supervisor`.
 

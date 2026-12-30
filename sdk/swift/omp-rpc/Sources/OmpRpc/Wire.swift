@@ -8794,7 +8794,7 @@ extension Wire {
 			}
 		}
 
-		/// Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
+		/// Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, and when this session would supervise itself: it is `supervisor`, or stands above it in the room's `supervisedBy`. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
 		public struct SuperviseAssign: WireCommand {
 			public typealias Response = Wire.SuperviseAssignResult
 			public static let name = "supervise_assign"

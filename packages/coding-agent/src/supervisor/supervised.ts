@@ -7,8 +7,8 @@
  * holds, on whatever branch the session is, so going back to an older one does not bring back a revoked supervisor.
  * The supervisor gets a token here, and only a message with it and the supervisor's own conversation id is a
  * supervisor's: this session sets `sentBy` itself, from the record; a fork of the supervisor, another conversation, has
- * none. No chains: a session that supervises others cannot be supervised, and one that is supervised cannot supervise,
- * each side knowing it from its own records, whether the other runs or not.
+ * none. A supervisor is a session like any other, and may have its own: only nobody supervises itself, also not
+ * through the supervisors above its own.
  */
 import * as crypto from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -16,7 +16,6 @@ import type { AgentSession } from "../session/agent-session";
 import { conversationEntryMessage, userWordsOf } from "../session/conversation";
 import type { SupervisorSayPasses } from "../modes/rpc/wire/rpc-wire.generated";
 import type { SessionEntry } from "../session/session-entries";
-import { supervisionOf } from "./supervision";
 
 /** Custom entry: who supervises the conversation `supervised` from `since`; `supervisor: null` ends it. */
 export const SUPERVISED_BY_TYPE = "supervised-by";
@@ -191,20 +190,22 @@ export class Supervised {
 	/**
 	 * Makes `supervisor` the supervisor of `conversation`, this session's, in place of `prior` (null: none), and gives
 	 * it its token and since when it holds. Refused when another conversation is open, when another holds it than
-	 * `prior`, when this session supervises others, and for itself: no chains, by this session's own records. Checked
-	 * again once the file is there, right before the record is written.
+	 * `prior`, and when this session is `supervisor` or stands above it: `supervisorOf` tells who supervises a running
+	 * conversation, as the room shows it. Checked again once the file is there, right before the record is written.
 	 */
-	async assign(request: { supervisor: string; conversation: string; prior: string | null }): Promise<{
-		token: string;
-		since: number;
-	}> {
+	async assign(
+		request: { supervisor: string; conversation: string; prior: string | null },
+		supervisorOf: (conversation: string) => string | undefined = () => undefined,
+	): Promise<{ token: string; since: number }> {
 		const check = () => {
 			const { supervisor, conversation, prior } = request;
 			if (conversation !== this.#conversation) throw new Error("Another conversation is open there now.");
-			if (supervisor === conversation) throw new Error("A session cannot supervise itself.");
-			const own = supervisionOf(this.#session.sessionManager.getEntriesView(), conversation);
-			if (own && own.owns.length > 0)
-				throw new Error("It supervises other sessions itself: it cannot be supervised.");
+			// Nobody supervises itself, also not through the supervisors above its supervisor.
+			const seen = new Set<string>();
+			for (let above: string | undefined = supervisor; above && !seen.has(above); above = supervisorOf(above)) {
+				if (above === conversation) throw new Error("It would supervise itself: it stands above that supervisor.");
+				seen.add(above);
+			}
 			const holder = this.#record()?.supervisor ?? null;
 			if (holder !== prior) {
 				throw new Error(
