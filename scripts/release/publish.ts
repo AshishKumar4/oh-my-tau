@@ -2,8 +2,9 @@
 /**
  * Publish a drafted Omoi release from the owner's computer, the one place its signing keys are.
  *
- *   bun scripts/release/publish.ts v0.1.0 [--keys <dir>] [--dry-run]
+ *   bun scripts/release/publish.ts v0.1.0 [--keys <dir>] [--dry-run] [--accept <sha>]...
  *   bun scripts/release/publish.ts --new-keys [--keys <dir>]
+ *   bun scripts/release/publish.ts --check <range> [--keys <dir>] [--accept <sha>]...
  *
  * The keys are two files in <dir> (default ~/.config/omoi-release), each readable by the owner alone:
  *   release-key   the Ed25519 key manifests are signed with (OpenSSH format; `ssh-keygen` asks for its passphrase)
@@ -11,7 +12,16 @@
  * `--new-keys` makes both and prints their public halves: the release key's goes into scripts/install.sh
  * (RELEASE_KEY), the Sparkle key's into the Mac app's Info.plist (SUPublicEDKey).
  *
+ * Beside them, `private-words`: what must never be public, one pattern a line (a regular expression, any case): the
+ * owner's names, user and host names, private projects. It stays on this computer, since a list of them in the
+ * repository would publish them. `--check <range>` searches the messages and the added lines of the range's own
+ * commits (not upstream's) for those and for home folders, mail addresses and 100.64/10 addresses; run it before
+ * any push. Publishing runs it on everything since the release before, and stops at a hit; `--accept <sha>` takes a
+ * commit whose hits the owner has seen and lets stand. Upstream's commits are oh-my-pi's main, fetched, or
+ * `--upstream <rev>` when a checkout has it already.
+ *
  * Publishing a draft, which the release workflow made on GitHub's runners:
+ *   0. searches the commits since the release before for personal details, as `--check` does;
  *   1. downloads its files, checks that each one was built by this repository's release workflow at the tag (build
  *      attestation, on GitHub's own runners) and matches SHA256SUMS;
  *   2. writes manifest.txt, every file with its size, checksum and address, signs it with the release key, and checks
@@ -79,6 +89,77 @@ The Mac app's Info.plist:
 `);
 }
 
+// ─── personal details ─────────────────────────────────────────────────────────
+
+const UPSTREAM = "https://github.com/can1357/oh-my-pi.git";
+
+/** Patterns for what is personal anywhere: home folders but the usual stand-ins, mail addresses, Tailscale's addresses. */
+const GENERIC_PATTERNS = [
+	/\/home\/(?!me\b|runner\b|user\b|linuxbrew\b)[a-z_][a-z0-9_.-]*/i,
+	/\/Users\/(?!runner\b|me\b|user\b|Shared\b)[A-Za-z][A-Za-z0-9_.-]*/,
+	/[A-Za-z0-9._%+-]+@(?!(?:users\.)?noreply\.github\.com\b|example\.(?:com|org)\b)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/,
+	/\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?!0\.0\/10\b)\d{1,3}\.\d{1,3}\b/,
+];
+
+function privateWords(): RegExp[] {
+	const file = path.join(keysDir, "private-words");
+	if (!fs.existsSync(file)) {
+		fail(
+			`${file} is missing: write there what must never be public, one pattern a line (names, hosts, private projects)`,
+		);
+	}
+	return fs
+		.readFileSync(file, "utf8")
+		.split("\n")
+		.map(line => line.trim())
+		.filter(line => line && !line.startsWith("#"))
+		.map(line => new RegExp(line, "i"));
+}
+
+/** What the commits of `range` that upstream does not have say, in their messages and added lines, that is personal. */
+async function personalDetails(range: string[], accepted: Set<string>): Promise<string[]> {
+	const patterns = [...GENERIC_PATTERNS, ...privateWords()];
+	let upstream = option("--upstream");
+	if (!upstream) {
+		await $`git fetch -q --no-tags ${UPSTREAM} main`.quiet();
+		upstream = (await $`git rev-parse FETCH_HEAD`.text()).trim();
+	}
+	const commits = (await $`git rev-list ${range} ^${upstream}`.text()).split("\n").filter(Boolean);
+	const hits: string[] = [];
+	for (const commit of commits) {
+		if ([...accepted].some(sha => commit.startsWith(sha))) continue;
+		const message = await $`git log -1 --format=%B ${commit}`.text();
+		const added = (await $`git show --format= --no-color ${commit}`.text())
+			.split("\n")
+			.filter(line => line.startsWith("+") && !line.startsWith("+++"));
+		for (const [where, lines] of [
+			["message", message.split("\n")],
+			["added", added],
+		] as const) {
+			for (const line of lines) {
+				if (patterns.some(pattern => pattern.test(line)))
+					hits.push(`${commit.slice(0, 10)} ${where}: ${line.trim().slice(0, 160)}`);
+			}
+		}
+	}
+	return hits;
+}
+
+function accepted(): Set<string> {
+	return new Set(process.argv.flatMap((arg, at) => (arg === "--accept" ? [process.argv[at + 1]] : [])));
+}
+
+async function assertNoPersonalDetails(range: string[]): Promise<void> {
+	const hits = await personalDetails(range, accepted());
+	if (hits.length > 0) {
+		process.stderr.write(`${hits.join("\n")}\n`);
+		fail(
+			`${hits.length} line(s) of ${range.join(" ")} name what is personal; reword them, or --accept <sha> what the owner lets stand`,
+		);
+	}
+	process.stdout.write(`No personal details in ${range.join(" ")}\n`);
+}
+
 function sha256(file: string): string {
 	return new Bun.CryptoHasher("sha256").update(fs.readFileSync(file)).digest("hex");
 }
@@ -116,6 +197,12 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 		assets: { name: string }[];
 	};
 	if (!draft.isDraft) fail(`${tag} is published already`);
+	// Everything since the release before (or the fork's whole history, for the first) is published with this one.
+	const previous = (
+		await $`gh release list --repo ${REPO} --exclude-drafts --limit 1 --json tagName --jq .[0].tagName`.text()
+	).trim();
+	await $`git fetch -q origin tag ${tag}`.quiet();
+	await assertNoPersonalDetails(previous ? [`${previous}..${tag}`] : [tag]);
 	const work = fs.mkdtempSync(path.join(os.tmpdir(), `omoi-publish-${version}-`));
 	process.stdout.write(`Downloading ${tag} into ${work}\n`);
 	await $`gh release download ${tag} --repo ${REPO} --dir ${work}`.quiet();
@@ -147,7 +234,10 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 		[
 			"omoi-release 1",
 			`version ${version}`,
-			...files.map(name => `file ${name} ${fs.statSync(path.join(work, name)).size} ${sha256(path.join(work, name))} ${base}/${name}`),
+			...files.map(
+				name =>
+					`file ${name} ${fs.statSync(path.join(work, name)).size} ${sha256(path.join(work, name))} ${base}/${name}`,
+			),
 			"",
 		].join("\n"),
 	);
@@ -155,9 +245,10 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 	await $`ssh-keygen -q -Y sign -n omoi-release -f ${releaseKeyFile} ${manifest}`;
 	const allowed = path.join(work, "allowed_signers");
 	fs.writeFileSync(allowed, `omoi-release ${installerKey()}\n`);
-	const verified = await $`ssh-keygen -Y verify -f ${allowed} -I omoi-release -n omoi-release -s ${manifest}.sig < ${manifest}`
-		.quiet()
-		.nothrow();
+	const verified =
+		await $`ssh-keygen -Y verify -f ${allowed} -I omoi-release -n omoi-release -s ${manifest}.sig < ${manifest}`
+			.quiet()
+			.nothrow();
 	if (verified.exitCode !== 0) fail("the release key is not the one scripts/install.sh carries");
 	const uploads = [manifest, `${manifest}.sig`];
 
@@ -165,7 +256,10 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 		const key = ed25519FromSeed(Buffer.from(fs.readFileSync(sparkleKeyFile, "utf8").trim(), "base64"));
 		const zip = path.join(work, MAC_APP);
 		const signature = crypto.sign(null, fs.readFileSync(zip), key).toString("base64");
-		fs.writeFileSync(path.join(work, "appcast.xml"), appcast(version, `${base}/${MAC_APP}`, fs.statSync(zip).size, signature));
+		fs.writeFileSync(
+			path.join(work, "appcast.xml"),
+			appcast(version, `${base}/${MAC_APP}`, fs.statSync(zip).size, signature),
+		);
 		uploads.push(path.join(work, "appcast.xml"));
 		process.stdout.write(`Signed ${MAC_APP} for Sparkle (public key ${sparklePublicKey(key)})\n`);
 	}
@@ -185,8 +279,11 @@ async function publish(tag: string, dryRun: boolean): Promise<void> {
 
 if (process.argv.includes("--new-keys")) {
 	await newKeys();
+} else if (option("--check")) {
+	await assertNoPersonalDetails([option("--check") as string]);
 } else {
 	const tag = process.argv[2];
-	if (!tag || tag.startsWith("--")) fail("usage: bun scripts/release/publish.ts v<version> [--keys <dir>] [--dry-run]");
+	if (!tag || tag.startsWith("--"))
+		fail("usage: bun scripts/release/publish.ts v<version> [--keys <dir>] [--dry-run]");
 	await publish(tag, process.argv.includes("--dry-run"));
 }
