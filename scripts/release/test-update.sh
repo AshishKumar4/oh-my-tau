@@ -14,12 +14,19 @@ home="$work/home" data="$work/home/.local/share/omoi" bin="$work/home/.local/bin
 mkdir -p "$home" "$work/releases"
 installer="$repo/scripts/install.sh"
 cp "$installer" "$work/install.sh.orig"
+# End what the builds under test left running, and wait until it has: it writes into the folder this removes.
+stop_left() {
+	pkill -f "$1" 2>/dev/null || true
+	for _ in $(seq 1 50); do pgrep -f "$1" >/dev/null || return 0; sleep 0.1; done
+	pkill -9 -f "$1" 2>/dev/null || true
+	sleep 0.2
+}
 client=""
 cleanup() {
 	cp "$work/install.sh.orig" "$installer"
 	[ -n "$client" ] && kill "$client" 2>/dev/null
 	# What the versions under test started and left running.
-	pkill -f "$work/home/.local/share/omoi/" 2>/dev/null
+	stop_left "$work/home/.local/share/omoi/"
 	rm -rf "$work"
 }
 trap cleanup EXIT
