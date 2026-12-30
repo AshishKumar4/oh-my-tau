@@ -12,7 +12,7 @@ trap 'rm -rf "$work"' EXIT
 case "$(uname -s)" in Darwin) os=darwin ;; *) os=linux ;; esac
 case "$(uname -m)" in x86_64 | amd64) arch=x64 ;; *) arch=arm64 ;; esac
 [ "$os" = darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ] && arch=arm64
-name="omoi-$os-$arch.tar.gz"
+name="omoi-$os-$arch.tar.gz" app_name="omoi-app-linux-$arch.tar.gz"
 
 home="$work/home"
 mkdir -p "$home" "$work/releases"
@@ -23,15 +23,18 @@ sed "s|^RELEASE_KEY=.*|RELEASE_KEY='$key'|" "$repo/scripts/install.sh" >"$work/i
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
-# release VERSION ARCHIVE: a signed manifest for VERSION in releases/VERSION, and as the newest in releases/.
+# release VERSION ARCHIVE [APP]: a signed manifest for VERSION in releases/VERSION, and as the newest in releases/.
 release() {
-	local version="$1" file="$2" dir="$work/releases/$1"
+	local version="$1" file="$2" app="${3:-}" dir="$work/releases/$1" f
 	mkdir -p "$dir"
 	cp "$file" "$dir/$name"
+	[ -z "$app" ] || cp "$app" "$dir/$app_name"
 	{
 		echo "omoi-release 1"
 		echo "version $version"
-		echo "file $name $(wc -c <"$dir/$name" | tr -d ' ') $(sha "$dir/$name") file://$dir/$name"
+		for f in "$name" ${app:+"$app_name"}; do
+			echo "file $f $(wc -c <"$dir/$f" | tr -d ' ') $(sha "$dir/$f") file://$dir/$f"
+		done
 	} >"$dir/manifest.txt"
 	rm -f "$dir/manifest.txt.sig"
 	ssh-keygen -q -Y sign -n omoi-release -f "$work/key" "$dir/manifest.txt"
@@ -146,5 +149,26 @@ run_installer >"$work/log" 2>&1 && fail "installed over a foreign omoi"
 [ "$("$bin/omoi")" = "other omoi" ] && ! [ -L "$bin/omp" ] || fail "foreign omoi"
 ! [ -e "$home/.local/share/omoi" ] || fail "an omoi of its own: the installer wrote $home/.local/share/omoi"
 pass "an omoi of its own: refused before writing anything"
+
+# The Linux app, when its archive is given: installed with --app, kept through an update, taken away again.
+if [ -n "${2:-}" ]; then
+	app_archive="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+	rm -rf "$home" && mkdir -p "$home"
+	desktop="$home/.local/share/applications/dev.omp_remote.Omoi.desktop"
+	icon="$home/.local/share/icons/hicolor/scalable/apps/dev.omp_remote.Omoi.svg"
+	release 0.1.0 "$archive" "$app_archive"
+	run_installer --app >"$work/log" 2>&1 || { cat "$work/log"; fail "install with --app"; }
+	[ -x "$data/versions/0.1.0/app/omoi-desktop" ] && [ -f "$icon" ] || { cat "$work/log"; fail "the app was not installed"; }
+	grep -qx "Exec=$data/current/app/omoi-desktop" "$desktop" || fail "the entry's Exec line: $(grep ^Exec "$desktop")"
+	[ "$(readlink "$bin/omoi-desktop")" = "$data/current/app/omoi-desktop" ] && grep -qx linux-app "$data/installed" || fail "app link or receipt"
+	pass "--app installs the Linux app: its entry starts the current version, its icon, omoi-desktop on the PATH"
+	release 0.1.1 "$archive" "$app_archive"
+	run_installer >"$work/log" 2>&1 || { cat "$work/log"; fail "update with the app"; }
+	[ "$(current)" = 0.1.1 ] && [ -x "$data/versions/0.1.1/app/omoi-desktop" ] || fail "the update left the app behind"
+	pass "an update brings the app along without asking again"
+	run_installer --uninstall >"$work/log" 2>&1 || { cat "$work/log"; fail "uninstall with the app"; }
+	! [ -e "$desktop" ] && ! [ -e "$icon" ] && ! [ -L "$bin/omoi-desktop" ] && ! [ -e "$data" ] || fail "uninstall left the app's files"
+	pass "--uninstall takes the app's entry, icon and command away too"
+fi
 
 echo "installer: all passed"
