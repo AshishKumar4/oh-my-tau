@@ -57,7 +57,7 @@ if "__omp_prelude_loaded__" not in globals():
         return f"{start}-{start + limit - 1}"
 
     def _read_tool_text(path: str) -> str:
-        result = _bridge_call("read", {"path": path})
+        result = _bridge_call("__native_tool__", {"name": "read", "args": {"path": path}})
         if isinstance(result, dict) and "text" in result:
             return result["text"]
         return result
@@ -127,7 +127,7 @@ if "__omp_prelude_loaded__" not in globals():
     def write(path: str | Path, content: str) -> Path | str:
         """Write file contents (create parents). `scheme://` paths without an on-disk root go through the write tool."""
         if _should_delegate_read(path):
-            _bridge_call("write", {"path": path, "content": content})
+            _bridge_call("__native_tool__", {"name": "write", "args": {"path": path, "content": content}})
             _emit_status("write", path=str(path), chars=len(content))
             return path
         p = _resolve_omp_path(path)

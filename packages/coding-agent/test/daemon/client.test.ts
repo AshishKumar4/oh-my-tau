@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process } from "@oh-my-pi/pi-natives";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import {
@@ -71,6 +72,13 @@ function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promi
 }
 
 describe("daemon client", () => {
+	it.skipIf(process.platform === "win32")("starts the daemon outside the spawning process's tree", async () => {
+		// PPID-walking tree killers (`pgrep -P`) would otherwise take the shared daemon down with one session.
+		const { pid } = (await client()).welcome.daemon;
+		const ppid = Process.fromPid(pid)?.ppid;
+		expect(ppid).toBeNumber();
+		expect(ppid).not.toBe(process.pid);
+	});
 	it("converges two processes that start at once with no daemon on one daemon", async () => {
 		const children = [0, 1].map(() =>
 			Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-client-pid.ts")], {

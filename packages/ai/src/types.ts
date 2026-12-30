@@ -1454,8 +1454,6 @@ export interface AntigravityCliPayload {
 	type: "antigravityCli";
 	/** agy conversation (ACP session) the step ran in. */
 	conversationId: string;
-	/** Structural digest of the transcript through this message. */
-	digest: string;
 	/**
 	 * Text blocks the conversation had received when the step ended. A later process resumes the conversation
 	 * only when agy's saved copy holds this many, and any block after them is input the transcript records after

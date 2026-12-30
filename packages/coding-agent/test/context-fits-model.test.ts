@@ -433,7 +433,6 @@ describe("SessionMaintenance.switchCompaction", () => {
 				providerPayload: {
 					type: "antigravityCli",
 					conversationId: "agy-conversation",
-					digest: "d",
 					textBlocks: 41,
 				},
 			});

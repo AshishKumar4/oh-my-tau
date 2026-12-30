@@ -132,14 +132,14 @@ describe("eval js wait() timeout (issue #12549)", () => {
 
 describe("eval js read() URI delegation", () => {
 	it("asks delegated URI paths for raw content, with line selectors", async () => {
-		const { sandbox, calls, run } = prelude({ read: () => ({ text: "resource contents" }) });
+		const { sandbox, calls, run } = prelude({ __native_tool__: () => ({ text: "resource contents" }) });
 		sandbox.__omp_helpers__ = { hasRoot: () => false };
 
 		expect(await run(`read("skill://demo/notes.md", { offset: 10, limit: 5 })`)).toBe("resource contents");
 		await run(`read("skill://demo/notes.md")`);
 		expect(calls).toEqual([
-			{ name: "read", args: { path: "skill://demo/notes.md:raw:10-14" } },
-			{ name: "read", args: { path: "skill://demo/notes.md:raw" } },
+			{ name: "__native_tool__", args: { name: "read", args: { path: "skill://demo/notes.md:raw:10-14" } } },
+			{ name: "__native_tool__", args: { name: "read", args: { path: "skill://demo/notes.md:raw" } } },
 		]);
 	});
 

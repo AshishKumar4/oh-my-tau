@@ -199,7 +199,7 @@ export function acpRuntime(options: {
 	const outputs: string[] = [];
 	const waiters: Array<{ predicate: (line: string) => boolean; resolve: (line: string) => void }> = [];
 	const runtime = {
-		session: { modelRegistry: { authStorage: options.authStorage ?? {} } },
+		session: { modelRegistry: { authStorage: options.authStorage ?? freshAuthStorage() } },
 		sessionManager: {},
 		settings: Settings.isolated(),
 		cwd: options.cwd,
