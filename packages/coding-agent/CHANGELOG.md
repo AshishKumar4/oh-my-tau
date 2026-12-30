@@ -43,6 +43,7 @@
 - `read` of a SQLite database shows INTEGER values past 2^53 exactly instead of rounded
 - The browser tool attaches to the tab a full URL from `browser.targets()` names, not to an earlier tab whose longer URL contains it
 - Ctrl+R history search stays responsive while you type in a long history: it searches after a short pause, in slices, and drops a search the next keystroke replaces
+- A pasted text that starts with `!` or `$ ` (such as Markdown opening with an image) goes out as a message instead of running every line in the shell or Python; a typed multi-line `!` or `$` command runs on a second Enter
 - Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 
 ## [19.4.5] - 2026-12-05
