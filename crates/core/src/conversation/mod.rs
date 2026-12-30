@@ -1276,13 +1276,14 @@ impl Conversation {
 			let after = older.iter().position(|entry| entry.id == end).map_or(&older[..], |at| &older[at + 1..]);
 			self.arrived(after);
 		}
-		// A number found later always wins.
-		let numbers: HashSet<&str> = older.iter().filter_map(|entry| entry.message.as_ref()?.submission.as_deref()).collect();
-		let waiting = self.outbox.len();
-		self.outbox.retain(|message| !numbers.contains(message.id.as_str()));
-		if self.outbox.len() < waiting {
-			self.save();
-		}
+		// A number found later always wins, also before the entry known last: its message is there, and its entry tells of
+		// an open change of it, as when it came.
+		let numbered: Vec<Entry> = older
+			.iter()
+			.filter(|entry| entry.message.as_ref().and_then(|message| message.submission.as_ref()).is_some_and(|number| self.outbox.iter().any(|message| message.id == *number)))
+			.cloned()
+			.collect();
+		self.arrived(&numbered);
 		// What came during the break is all here now: what waited for it is decided.
 		if let Some(end) = self.gap.clone() {
 			if !self.has_more || self.entries.iter().any(|entry| entry.id == end) {
