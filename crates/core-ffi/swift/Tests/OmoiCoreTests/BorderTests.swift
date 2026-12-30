@@ -61,6 +61,13 @@ import Testing
 	conversation.read(Data(#"{"type":"live","text":"!"}"#.utf8))
 	try await until("a word") { conversation.reply?.blocks.first?.text == "Hello!" }
 	#expect(conversation.entriesRevision == revision)
+	// An entry written again changes no turn's place, yet its turn has a new revision.
+	conversation.read(Data(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"a"}]}}}"#.utf8))
+	try await until("an entry") { conversation.entries.count == 2 }
+	let (once, written) = (conversation.turns, conversation.entriesRevision)
+	conversation.read(Data(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"ab"}]}}}"#.utf8))
+	try await until("the entry written again") { conversation.entriesRevision > written }
+	#expect(conversation.turns.map(\.bounds) == once.map(\.bounds) && conversation.turns.map(\.revision) != once.map(\.revision))
 
 	conversation.send("look")
 	try await until("it is taken") { conversation.outbox.first?.taken == true }
