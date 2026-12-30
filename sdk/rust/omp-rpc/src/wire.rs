@@ -3035,7 +3035,7 @@ pub struct GoalModeState {
 }
 
 /// Outcome of every `goal` op; both fields are null when the session has no goal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GoalResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub goal: Option<Goal>,
@@ -3534,7 +3534,7 @@ pub struct MessagesPage {
 	pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SlashCommandInput {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub hint: Option<String>,
@@ -3643,7 +3643,7 @@ pub struct FollowWaiting {
 }
 
 /// What a phone shows of a session around its transcript; a field without a value is absent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FollowStatus {
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
@@ -3986,14 +3986,14 @@ pub struct LogoutAccountLink {
 	pub url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffResult {
 	#[serde(rename = "savedPath", default, skip_serializing_if = "Option::is_none")]
 	pub saved_path: Option<String>,
 }
 
 /// `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PromptAck {
 	#[serde(rename = "agentInvoked", default, skip_serializing_if = "Option::is_none")]
 	pub agent_invoked: Option<bool>,
@@ -4137,7 +4137,7 @@ impl NotifyType {
 	}
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AgentStartEvent {
 	/// Calls of an unpaired assistant tail a continued run executes before its first model request.
 	#[serde(rename = "resumedToolCallIds", default, skip_serializing_if = "Option::is_none")]
@@ -4166,7 +4166,7 @@ pub struct AgentEndEvent {
 	pub coverage: Option<Map<String, Value>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TurnStartEvent {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4270,7 +4270,7 @@ pub struct AutoCompactionEndEvent {
 }
 
 /// A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ManualCompactionStartEvent {
 	/// The `/compact <mode>` subcommand, when one was given.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4359,16 +4359,16 @@ pub struct RetryFallbackSucceededEvent {
 	pub role: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ModelChangedEvent {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ConfigWarningsChangedEvent {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AdvisorCostChangedEvent {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AdvisorYieldedEvent {}
 
 /// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
@@ -4385,7 +4385,7 @@ pub struct TodoReminderEvent {
 	pub max_attempts: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TodoAutoClearEvent {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4402,7 +4402,7 @@ pub struct NoticeEvent {
 }
 
 /// The effective thinking level changed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ThinkingLevelChangedEvent {
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<ThinkingLevel>,
@@ -4415,7 +4415,7 @@ pub struct ThinkingLevelChangedEvent {
 }
 
 /// Goal mode changed, by a host `goal` command or the agent's `goal` tool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GoalUpdatedEvent {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub goal: Option<Goal>,
@@ -4572,7 +4572,7 @@ impl<'de> Deserialize<'de> for RpcAgentEvent {
 }
 
 /// First frame after startup; transport fields are absent on servers without protocol v2.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ReadyEvent {
 	#[serde(rename = "protocolVersion", default, skip_serializing_if = "Option::is_none")]
 	pub protocol_version: Option<i64>,
@@ -4647,7 +4647,7 @@ pub struct PromptResultEvent {
 }
 
 /// The session went quiet: the last run yielded and no background work can wake it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionSettledEvent {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4820,7 +4820,7 @@ pub struct LiveTranscriptEvent {
 }
 
 /// Sent exactly once when a live session ends; `error` carries the failure cause.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveEndEvent {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub error: Option<String>,
@@ -4885,7 +4885,7 @@ pub struct SessionInfoUpdateEvent {
 }
 
 /// A builtin slash command changed the model configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ConfigUpdateEvent {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<ModelInfo>,
@@ -6045,7 +6045,7 @@ pub struct AbortAndDeliverQueueResult {
 	pub aborted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct NewSessionParams {
 	#[serde(rename = "parentSession", default, skip_serializing_if = "Option::is_none")]
 	pub parent_session: Option<String>,
@@ -6059,7 +6059,7 @@ pub struct ClearContextResult {
 	pub dropped_count: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OpenSessionParams {
 	#[serde(rename = "sessionDir", default, skip_serializing_if = "Option::is_none")]
 	pub session_dir: Option<String>,
@@ -6120,13 +6120,13 @@ pub struct GetAvailableCommandsResult {
 	pub commands: Vec<AvailableSlashCommand>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetEntriesParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub since: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetHistoryPageParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub before: Option<String>,
@@ -6143,7 +6143,7 @@ pub struct GetEntryParams {
 	pub entry_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FollowParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub after: Option<String>,
@@ -6196,7 +6196,7 @@ pub struct SetSubagentSubscriptionResult {
 	pub level: SubagentSubscriptionLevel,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SetEventFilterParams {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub events: Option<Vec<String>>,
@@ -6204,7 +6204,7 @@ pub struct SetEventFilterParams {
 	pub message_updates: Option<MessageUpdates>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SetEventFilterResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub events: Option<Vec<String>>,
@@ -6217,7 +6217,7 @@ pub struct GetSubagentsResult {
 	pub subagents: Vec<SubagentSnapshot>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetSubagentMessagesParams {
 	#[serde(rename = "subagentId", default, skip_serializing_if = "Option::is_none")]
 	pub subagent_id: Option<String>,
@@ -6248,7 +6248,7 @@ pub struct SteerSubagentParams {
 	pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveStartParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub voice: Option<String>,
@@ -6278,7 +6278,7 @@ pub struct LiveConnectResult {
 	pub sdp_answer: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveMuteParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub muted: Option<bool>,
@@ -6318,7 +6318,7 @@ pub struct GetAvailableModelsResult {
 	pub models: Vec<ModelInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetModelPickerParams {
 	/// Search text; blank browses every model, `provider/` limits matches to a provider.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6354,7 +6354,7 @@ pub struct SetInterruptModeParams {
 	pub mode: InterruptMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CompactParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
@@ -6399,7 +6399,7 @@ pub struct GetSessionLeaseResult {
 	pub unknown: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ExportHtmlParams {
 	#[serde(rename = "outputPath", default, skip_serializing_if = "Option::is_none")]
 	pub output_path: Option<String>,
@@ -6410,7 +6410,7 @@ pub struct ExportHtmlResult {
 	pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SwitchSessionParams {
 	#[serde(rename = "sessionPath", default, skip_serializing_if = "Option::is_none")]
 	pub session_path: Option<String>,
@@ -6428,7 +6428,7 @@ pub struct BranchParams {
 	pub entry_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ForkParams {
 	#[serde(rename = "entryId", default, skip_serializing_if = "Option::is_none")]
 	pub entry_id: Option<String>,
@@ -6459,7 +6459,7 @@ pub struct GetBranchMessagesResult {
 	pub messages: Vec<BranchMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetLastAssistantTextResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub text: Option<String>,
@@ -6470,7 +6470,7 @@ pub struct SetSessionNameParams {
 	pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
@@ -6481,7 +6481,7 @@ pub struct GetMessagesResult {
 	pub messages: Vec<AgentMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetMessagesPageParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cursor: Option<String>,
@@ -6525,7 +6525,7 @@ pub struct LogoutParams {
 	pub credential_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LogoutResult {
 	#[serde(rename = "remainingSource", default, skip_serializing_if = "Option::is_none")]
 	pub remaining_source: Option<String>,
@@ -6539,7 +6539,7 @@ pub struct PredictWordParams {
 	pub cursor: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PredictWordResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub suffix: Option<String>,
@@ -6568,7 +6568,7 @@ pub struct BtwResult {
 	pub record: BtwHistoryRecord,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct BtwCancelParams {
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
