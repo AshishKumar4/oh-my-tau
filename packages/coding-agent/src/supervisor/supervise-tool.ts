@@ -1,6 +1,6 @@
 /**
- * The one tool of a supervisor (SUPERVISOR-BUILD.md 4): look at the owned sessions, read their conversation, and say
- * something into one as if the owner had typed it.
+ * The one tool of a supervisor (SUPERVISOR-BUILD.md 4): look at the owned sessions, read their conversation, keep the
+ * ledger of what each was asked and claims, and say something into one as if the owner had typed it.
  */
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
@@ -10,11 +10,16 @@ import { ToolError } from "../tools/tool-errors";
 import type { Supervisor } from "./supervisor";
 
 const superviseSchema = type({
-	action: type("'status' | 'read' | 'say'").describe(
-		"status: the owned sessions; read: one's conversation; say: write into one",
+	action: type("'status' | 'read' | 'note' | 'say'").describe(
+		"status: the owned sessions and ledgers; read: one's conversation; note: change its ledger; say: write into it",
 	),
-	"session?": type("string").describe("an owned session, by its title or id (read, say)"),
-	"kind?": type("'status' | 'reground' | 'continue' | 'correct'").describe("what you say (say)"),
+	"session?": type("string").describe("an owned session, by its title or id (read, note, say)"),
+	"item?": type("string").describe("the ledger item, by your short name for it (note)"),
+	"request?": type("string").describe("the owner's own words that ask for the item, exactly (note: a new item)"),
+	"claim?": type("string").describe("what the session says of the item, its own words exactly (note)"),
+	"proof?": type("string").describe("what you saw yourself that bears the claim out (note)"),
+	"drop?": type("boolean").describe("remove the item (note)"),
+	"kind?": type("'status' | 'reground' | 'continue' | 'proof' | 'correct'").describe("what you say (say)"),
 	"text?": type("string").describe("the message, in the owner's manner (say; not for reground)"),
 	"quote?": type("string").describe("the owner's own words, exactly, that a correction rests on (say correct)"),
 	"since?": type("string").describe("from when: an age (90m, 36h, 8d) or an ISO date (read)"),
@@ -30,7 +35,7 @@ export class SuperviseTool implements AgentTool<typeof superviseSchema> {
 	readonly strict = false;
 	readonly approval = (args: unknown): ToolApprovalDecision =>
 		typeof args === "object" && args !== null && "action" in args && args.action === "say" ? "write" : "read";
-	readonly summary = "Look at, read and speak into the sessions this supervisor owns";
+	readonly summary = "Look at, keep the ledger of, and speak into the sessions this supervisor owns";
 	readonly #supervisor: Supervisor;
 
 	constructor(supervisor: Supervisor) {
@@ -50,7 +55,13 @@ export class SuperviseTool implements AgentTool<typeof superviseSchema> {
 			const window = parseTimeWindow({ since: params.since, until: params.until });
 			return this.#supervisor.read(session, { ...window, limit: params.limit });
 		}
-		if (!params.kind) throw new ToolError("Say what kind of message it is: status, reground, continue or correct.");
+		if (params.action === "note") {
+			if (!params.item) throw new ToolError("Name the ledger item to note.");
+			const { request, claim, proof, drop } = params;
+			return this.#supervisor.note(session, params.item, { request, claim, proof, drop });
+		}
+		if (!params.kind)
+			throw new ToolError("Say what kind of message it is: status, reground, continue, proof or correct.");
 		return this.#supervisor.say(session, params.kind, params.text, params.quote);
 	}
 }

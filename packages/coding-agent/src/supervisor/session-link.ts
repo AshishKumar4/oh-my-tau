@@ -7,6 +7,7 @@ import { createConnection, type Socket } from "node:net";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { lineReader } from "../irc/mesh-protocol";
 import { sessionEndpoint } from "../remote/session-endpoint";
+import { ToolError } from "../tools/tool-errors";
 
 type Frame = Record<string, unknown>;
 
@@ -75,3 +76,24 @@ export class SessionLink implements Disposable {
 		this.#socket.destroy();
 	}
 }
+
+/** How a supervisor's words reach an owned session. */
+export interface Courier {
+	/** Writes `message` into the session of process `pid`, called `name`, as the owner would, marked `sentBy`. */
+	send(pid: number, name: string, message: string, sentBy: string): Promise<void>;
+}
+
+/** Through the session's own socket, as a prompt that steers a running turn; refused where `sentBy` is not kept. */
+export const socketCourier: Courier = {
+	async send(pid, name, message, sentBy) {
+		using link = new SessionLink(pid);
+		const { supportsSentBy } = await link.ready();
+		if (!supportsSentBy) {
+			throw new ToolError(
+				`${name} runs an omp that cannot tell your messages from the owner's: it is read only for you.`,
+			);
+		}
+		const answer = await link.call({ type: "prompt", message, streamingBehavior: "steer", sentBy });
+		if (!answer.success) throw new ToolError(`${name} did not take it: ${answer.error}`);
+	},
+};

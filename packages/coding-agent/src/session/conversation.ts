@@ -320,19 +320,20 @@ export async function readConversationEntry(
 }
 
 /**
- * The newest of the user's own words on the branch of `file` that `matches`, with its entry and when the session took
- * it in; none when no message of theirs does. Reads from the end, only as far back as it must.
+ * The newest record of `kind` on the branch of `file` whose text `matches`: the user's own words, or an answer; none
+ * when no such record does. Reads from the end, only as far back as it must.
  */
-export async function findUserWords(
+export async function findConversation(
 	file: string,
+	kind: ConversationKind,
 	matches: (text: string) => boolean,
 	signal?: AbortSignal,
-): Promise<(UserWords & { entry: string; at: number }) | undefined> {
+): Promise<ConversationRecord | undefined> {
+	const sorter = new ConversationSorter();
 	for await (const line of branchLines(file, signal)) {
 		const message = conversationLineMessage(line);
-		if (!message || message.role === "assistant") continue;
-		const words = userWordsOf(message);
-		if (words && matches(words.text)) return { ...words, entry: line.id, at: message.timestamp };
+		const record = message && sorter.add(line.id, message);
+		if (record?.kind === kind && matches(record.text)) return record;
 	}
 	return undefined;
 }

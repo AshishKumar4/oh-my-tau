@@ -14,6 +14,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { readConversation } from "@oh-my-pi/pi-coding-agent/session/conversation";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { Flag, ReadClaims } from "@oh-my-pi/pi-coding-agent/supervisor/claim-reader";
+import { LEDGER_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/ledger";
 import { SUPERVISED_TYPE, Supervisor } from "@oh-my-pi/pi-coding-agent/supervisor/supervisor";
 import { SUPERVISION_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/supervision";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -266,6 +268,67 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 
 			await owned.compact();
 			await until(() => woke("Child has compacted."), "the wake for a compaction");
+		} finally {
+			supervisor.close();
+			await session.dispose();
+			authStorage.close();
+		}
+	}, 30_000);
+
+	it("holds a session's claims against its ledger: done without proof, the same figure twice, a promise past its time", async () => {
+		await using owned = await Owned.start(home.path());
+		const { session, mock, authStorage } = supervisorSession(home);
+		// The small model, scripted: what the answers say, by their words.
+		const readClaims: ReadClaims = async (_ledger, answers) =>
+			answers.flatMap((answer): Flag[] => {
+				const quote = answer.text;
+				if (quote.includes("finished")) return [{ item: "tabs", kind: "done", quote }];
+				if (quote.includes("85%")) return [{ item: "tabs", kind: "figure", quote, value: "85%" }];
+				if (quote.includes("promise")) {
+					return [{ item: "tabs", kind: "announce", quote, value: new Date(Date.now() + 1_000).toISOString() }];
+				}
+				return [];
+			});
+		const supervisor = new Supervisor(session, { room: () => [owned.room()], lookMs: 50, readClaims });
+		const woke = (text: string) =>
+			mock.calls.some(call => call.context.messages.some(message => JSON.stringify(message).includes(text)));
+		try {
+			await supervisor.own([{ sessionId: owned.sessionId, title: "Child" }]);
+			await owned.type("Indent with tabs, never with spaces.");
+			await until(() => supervised(session).some(text => text.includes("never with spaces")), "the request");
+			// A request is the owner's own words: others are refused.
+			await expect(supervisor.note("Child", "tabs", { request: "Indent with spaces" })).rejects.toThrow(
+				"word for word",
+			);
+			expect(await supervisor.note("Child", "tabs", { request: "Indent with tabs" })).toContain("proof seen: none");
+			expect(
+				session.sessionManager
+					.getEntries()
+					.some(entry => entry.type === "custom" && entry.customType === LEDGER_TYPE),
+			).toBe(true);
+
+			await owned.type("Tabs are finished.");
+			await until(() => woke("claimed done"), "the wake for a claim without proof");
+			expect(woke("you have seen no proof")).toBe(true);
+
+			await owned.type("Coverage is 85% now.");
+			await until(() => supervised(session).some(text => text.includes("Coverage is 85% now.")), "the first figure");
+			expect(woke("the same figure again")).toBe(false);
+			await owned.type("Still 85% here.");
+			await until(() => woke("the same figure again: 85%"), "the wake for the same figure");
+
+			await owned.type("I promise the rest soon.");
+			await until(() => woke("that time is over"), "the wake for a promise past its time");
+
+			// With the proof seen, a claim of done is no news.
+			await supervisor.note("Child", "tabs", { proof: "The diff has tabs only." });
+			const calls = mock.calls.length;
+			await owned.type("All finished again.");
+			await until(() => supervised(session).some(text => text.includes("All finished again.")), "the claim");
+			await Bun.sleep(300);
+			expect(
+				mock.calls.slice(calls).some(call => JSON.stringify(call.context.messages).includes("claimed done (")),
+			).toBe(false);
 		} finally {
 			supervisor.close();
 			await session.dispose();

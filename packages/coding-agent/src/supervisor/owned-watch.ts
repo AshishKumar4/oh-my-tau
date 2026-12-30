@@ -6,10 +6,16 @@
 import * as fs from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { branchLines } from "../session/branch-file";
-import { type ConversationRecord, readConversation } from "../session/conversation";
+import {
+	type ConversationKind,
+	type ConversationRead,
+	type ConversationRecord,
+	findConversation,
+	readConversation,
+} from "../session/conversation";
 import { ToolError } from "../tools/tool-errors";
 
-/** What a look at the file found since the one before. */
+/** What a look at an owned session found since the one before. */
 export interface Seen {
 	/** New records of the conversation layer, oldest first. */
 	records: ConversationRecord[];
@@ -17,7 +23,17 @@ export interface Seen {
 	compacted: boolean;
 }
 
-export class OwnedWatch {
+/** Where a supervisor reads an owned session: its file as it grows, or (to replay) its records as time passes. */
+export interface OwnedSource {
+	/** What came since the last look; nothing when nothing did. The first look only marks where reading starts. */
+	look(): Promise<Seen | undefined>;
+	/** Its conversation as `read` selects it, oldest first. */
+	read(read: ConversationRead): Promise<ConversationRecord[]>;
+	/** The newest record of `kind` whose text `matches`. */
+	find(kind: ConversationKind, matches: (text: string) => boolean): Promise<ConversationRecord | undefined>;
+}
+
+export class OwnedWatch implements OwnedSource {
 	readonly file: string;
 	/** The newest record read: a record is final once made, and what may still become one comes after it. */
 	#after: string | undefined;
@@ -36,12 +52,14 @@ export class OwnedWatch {
 		this.file = file;
 	}
 
-	/** The newest `limit` records of the conversation, oldest first: what the supervisor is shown at the start. */
-	newest(limit: number): Promise<ConversationRecord[]> {
-		return readConversation(this.file, { limit });
+	read(read: ConversationRead): Promise<ConversationRecord[]> {
+		return readConversation(this.file, read);
 	}
 
-	/** What the file gained since the last look; nothing when it did not grow. */
+	find(kind: ConversationKind, matches: (text: string) => boolean): Promise<ConversationRecord | undefined> {
+		return findConversation(this.file, kind, matches);
+	}
+
 	async look(): Promise<Seen | undefined> {
 		const size = await sizeOf(this.file);
 		if (size === this.#size) return undefined;
@@ -49,25 +67,25 @@ export class OwnedWatch {
 		if (size < this.#size) this.#after = this.#leaf = undefined;
 		const isFirst = this.#size < 0;
 		this.#size = size;
-		const records = await this.#records();
+		const records = await this.#records(isFirst);
 		const compacted = await this.#compacted();
 		if (isFirst) return undefined;
 		return { records, compacted };
 	}
 
-	async #records(): Promise<ConversationRecord[]> {
-		if (this.#after === undefined) {
-			const records = await readConversation(this.file, { limit: 1 });
-			this.#after = records.at(-1)?.entry;
-			return records;
-		}
+	async #records(isFirst: boolean): Promise<ConversationRecord[]> {
 		let records: ConversationRecord[];
-		try {
-			records = await readConversation(this.file, { after: this.#after });
-		} catch (error) {
-			if (!(error instanceof ToolError)) throw error;
-			// The session went on from another entry: what it shows now is its newest.
-			records = await readConversation(this.file, { limit: 1 });
+		if (this.#after === undefined) {
+			// The first look marks the newest record; a file that had none yet is read whole once it has.
+			records = await readConversation(this.file, isFirst ? { limit: 1 } : {});
+		} else {
+			try {
+				records = await readConversation(this.file, { after: this.#after });
+			} catch (error) {
+				if (!(error instanceof ToolError)) throw error;
+				// The session went on from another entry: what it shows now is its newest.
+				records = await readConversation(this.file, { limit: 1 });
+			}
 		}
 		this.#after = records.at(-1)?.entry ?? this.#after;
 		return records;

@@ -47,8 +47,11 @@ const session = new AgentSession({
 		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 		streamFn: mock.stream,
 	}),
+	// A compaction's summary asks the same model.
+	sideStreamFn: mock.stream,
 	sessionManager: SessionManager.create(cwd, cwd),
-	settings: Settings.isolated({ "compaction.enabled": false }),
+	// It compacts only when told, and keeps little: a short conversation has something to compact.
+	settings: Settings.isolated({ "compaction.enabled": false, "compaction.keepRecentTokens": 1 }),
 	modelRegistry: new ModelRegistry(authStorage),
 });
 const terminal = createModeTerminal();
