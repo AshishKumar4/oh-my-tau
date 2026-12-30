@@ -296,10 +296,12 @@ start_check() {
 }
 
 install_omoi() {
-	local name="omoi-$OS-$ARCH.tar.gz" target="$OMOI_HOME/versions/$VERSION" current
+	local name="omoi-$OS-$ARCH.tar.gz" target="$OMOI_HOME/versions/$VERSION" current with_app=0
 	current="$(current_version || true)"
-	if [ "$current" = "$VERSION" ] && [ -x "$target/omoi" ]; then
+	linux_app_wanted && with_app=1
+	if [ "$current" = "$VERSION" ] && [ -x "$target/omoi" ] && { [ "$with_app" = 0 ] || [ -x "$target/app/omoi-desktop" ]; }; then
 		ok "Omoi $VERSION is installed, the newest release"
+		LINUX_APP=$with_app
 		return 0
 	fi
 	if ! [ -x "$target/omoi" ]; then
@@ -311,12 +313,18 @@ install_omoi() {
 		rm -rf "$STAGE"
 		mkdir -p "$STAGE"
 		tar -xzf "$DL_DIR/$name" -C "$STAGE"
+		# The app comes in the same folder, so that one rename changes both over.
+		[ "$with_app" = 0 ] || fetch_linux_app "$STAGE" || with_app=0
 		info "Starting it once to see that it works here"
 		start_check "$STAGE/omoi" ||
 			die "Omoi $VERSION did not start on this computer, so nothing changed. It said: $(tail -5 "$DL_DIR/start.log")"
 		mv "$STAGE" "$target"
 		STAGE=""
+	elif [ "$with_app" = 1 ] && ! [ -x "$target/app/omoi-desktop" ]; then
+		fetch_linux_app "$target" || with_app=0
 	fi
+	LINUX_APP=$with_app
+	[ "$current" = "$VERSION" ] && return 0
 	switch_to "$VERSION"
 	# Installing a version by hand takes back an earlier rollback's hold.
 	rm -f "$SKIP_FILE"
@@ -360,6 +368,8 @@ link_commands() {
 # ─── the app ────────────────────────────────────────────────────────────────
 
 MAC_APP="$HOME/Applications/Omoi.app"
+# Whether this run installed the Linux app into the current version (install_omoi decides it).
+LINUX_APP=0
 
 want_app() {
 	case "$APP" in
@@ -368,7 +378,6 @@ want_app() {
 	esac
 	# Asked once: an app installed before is updated without asking.
 	if [ "$OS" = darwin ] && recorded mac-app "$MAC_APP"; then return 0; fi
-	if [ "$OS" = linux ] && recorded linux-app ""; then return 0; fi
 	if [ "$OS" = linux ] && [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then return 1; fi
 	if [ "$OS" = darwin ]; then
 		ask "Also install the Omoi app, to see and answer every session in a window?" y
@@ -416,23 +425,47 @@ LINUX_APP_ID=dev.omp_remote.Omoi
 DESKTOP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/$LINUX_APP_ID.desktop"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 
-install_linux_app() {
-	local name="omoi-app-linux-$ARCH.tar.gz" app="$OMOI_HOME/versions/$VERSION/app" missing
-	has_file "$name" || { info "Omoi $VERSION has no Linux app for $ARCH."; return 0; }
-	if ! [ -x "$app/omoi-desktop" ]; then
-		step "Downloading the Omoi app"
-		download_checked "$name" "$DL_DIR/$name"
-		rm -rf "$DL_DIR/app"
-		mkdir -p "$DL_DIR/app"
-		tar -xzf "$DL_DIR/$name" -C "$DL_DIR/app"
-		[ -x "$DL_DIR/app/app/omoi-desktop" ] || die "$name holds no app/omoi-desktop."
-		missing="$(ldd "$DL_DIR/app/app/omoi-desktop" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')"
-		if [ -n "$missing" ]; then
-			info "The app needs GTK 4.22 and libadwaita 1.9 (Ubuntu 26.04, Fedora 44 and later); this system lacks $missing. Omoi itself works here."
+# Whether this run brings the Linux app: one installed before always comes along, since its entry starts the
+# current version; a new one when asked.
+linux_app_wanted() {
+	[ "$OS" = linux ] || return 1
+	recorded linux-app && return 0
+	want_app
+}
+
+# Put this release's Linux app into folder $1/app: a version's folder, or the stage of one. Fails when this system
+# cannot run it, or when the release has none and no version before it had one.
+fetch_linux_app() {
+	local dir="$1" name="omoi-app-linux-$ARCH.tar.gz" before missing
+	if ! has_file "$name"; then
+		# A release without the app keeps the one of the version before, so the entry still starts an app.
+		before="$(current_version || true)"
+		if [ -n "$before" ] && [ -x "$OMOI_HOME/versions/$before/app/omoi-desktop" ]; then
+			cp -R "$OMOI_HOME/versions/$before/app" "$dir/app"
 			return 0
 		fi
-		mv "$DL_DIR/app/app" "$app"
+		info "Omoi $VERSION has no Linux app for $ARCH."
+		return 1
 	fi
+	step "Downloading the Omoi app"
+	download_checked "$name" "$DL_DIR/$name"
+	rm -rf "$DL_DIR/app"
+	mkdir -p "$DL_DIR/app"
+	tar -xzf "$DL_DIR/$name" -C "$DL_DIR/app"
+	[ -x "$DL_DIR/app/app/omoi-desktop" ] || die "$name holds no app/omoi-desktop."
+	# Every library the app links, with every function it calls: an older GTK lacks some of them.
+	missing="$(ldd -r "$DL_DIR/app/app/omoi-desktop" 2>&1 | grep -E 'not found|undefined symbol' | head -3 || true)"
+	if [ -n "$missing" ]; then
+		info "The app needs GTK 4.22 and libadwaita 1.9 (Ubuntu 26.04, Fedora 44 and later), which this system lacks. Omoi itself works here."
+		info "${DIM}$(printf '%s' "$missing" | tr '\n\t' '  ')${RESET}"
+		return 1
+	fi
+	mv "$DL_DIR/app/app" "$dir/app"
+}
+
+# The app's entry, icons and command, for the app in the current version.
+integrate_linux_app() {
+	local app="$OMOI_HOME/current/app"
 	record linux-app
 	local file icon
 	for icon in "scalable/apps/$LINUX_APP_ID.svg" "symbolic/apps/$LINUX_APP_ID-symbolic.svg"; do
@@ -464,8 +497,11 @@ install_linux_app() {
 
 
 install_app() {
-	want_app || return 0
-	if [ "$OS" = darwin ]; then install_mac_app; else install_linux_app; fi
+	if [ "$OS" = linux ]; then
+		[ "$LINUX_APP" = 0 ] || integrate_linux_app
+	elif want_app; then
+		install_mac_app
+	fi
 }
 
 # ─── rollback and uninstall ─────────────────────────────────────────────────
