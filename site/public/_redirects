@@ -1,1 +1,5 @@
-/install https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh 302
+# The newest release's signed manifest and the Mac app's feed, from GitHub, so that publishing a release changes
+# nothing here. The installer itself (install) is served from this site, not from GitHub.
+/manifest.txt https://github.com/AshishKumar4/omoi/releases/latest/download/manifest.txt 302
+/manifest.txt.sig https://github.com/AshishKumar4/omoi/releases/latest/download/manifest.txt.sig 302
+/appcast.xml https://github.com/AshishKumar4/omoi/releases/latest/download/appcast.xml 302
