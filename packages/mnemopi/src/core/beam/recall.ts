@@ -21,6 +21,7 @@ import { isQueryCacheEnabled, QueryCache } from "../query-cache";
 import { adjustWeights, classifyIntent } from "../query-intent";
 import { getSynonyms, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
 import { extractTemporal } from "../temporal-parser";
+import { analyzedText, RECALL_ANALYZED_CHARS } from "../text-window";
 import { cosineSimilarity } from "../vector-math";
 import type { BeamMemoryState, RecallEnhancedOptions, RecallOptions, RecallResult } from "./types";
 
@@ -111,19 +112,6 @@ function resolveTrustWeights(): TrustWeights {
  * call via {@link RecallOptions.contentPreviewChars}.
  */
 export const RECALL_CONTENT_PREVIEW_CHARS = 500;
-/**
- * The most of one row recall reads to score its words and center its preview. Retention keeps whole transcripts
- * in one row (tens of megabytes); reading all of one on every recall froze the host for seconds. A longer row is
- * scored on its start and its end: a transcript's opening ask and its latest work.
- */
-const RECALL_ANALYZED_CHARS = 256_000;
-
-/** The text recall scores for `text`: all of it, or its start and end within {@link RECALL_ANALYZED_CHARS}. */
-function analyzedText(text: string): string {
-	if (text.length <= RECALL_ANALYZED_CHARS) return text;
-	const half = RECALL_ANALYZED_CHARS / 2;
-	return `${text.slice(0, half)}\n${text.slice(text.length - half)}`;
-}
 
 /**
  * Clip `content` to at most `limit` characters, marking each cut end with `…` so
