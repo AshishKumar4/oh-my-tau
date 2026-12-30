@@ -1,5 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, test } from "bun:test";
+import { KittyTerminal } from "kitty-vt-wasm";
 import { createRoot, createSurface, isUiNode, type JSXNode, settle, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
@@ -178,7 +179,10 @@ test("a settled block waits for its kitty PNG conversion before going to in-plac
 		await term.driver.images.whenEncoded();
 		backend.renderNow();
 		const bytes = term.output.join("");
-		expect(bytes).toContain("later row 0");
+		// The row went on screen: a row drawn over one that differs only in some columns sends only those.
+		const shown = KittyTerminal.createSync({ columns: term.driver.columns, rows: term.driver.rows, scrollback: 100 });
+		shown.write(bytes);
+		expect(shown.dump({ history: true })).toContain("later row 0");
 		expect(bytes).toMatch(/\x1b_Ga=p,U=1,/);
 		expect(bytes).toContain(String.fromCodePoint(0x10eeee));
 	} finally {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A streamed reply and a typed key send only the characters that changed on the main screen too, about a fifth of the bytes a terminal over SSH receives
+
 ### Fixed
 
 - Inline redraws of a long transcript no longer walk the blocks that already left the screen

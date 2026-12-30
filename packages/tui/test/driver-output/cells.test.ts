@@ -308,6 +308,84 @@ describe("the alternate screen drawn by changed columns", () => {
 	});
 });
 
+/** The viewport of the main screen, drawn on a terminal of its own that showed nothing before: every row whole. */
+function inlineWholeOn(columns: number, rows: number, viewport: readonly string[], sync: boolean): Vt {
+	const vt = new Vt({ columns, rows, sync });
+	vt.present({ viewport, cursor: null });
+	return vt;
+}
+
+describe("the main screen's viewport drawn by changed columns", () => {
+	it.each([
+		["with synchronized output, row by row", true],
+		["without it, its rows shifted into place", false],
+	])(
+		"looks as each frame drawn whole, over random sequences, cell by cell, %s",
+		(_, sync) => {
+			for (let seed = 300; seed < 340; seed++) {
+				const [columns, rows] = [12 + (seed % 23), 3 + (seed % 5)];
+				const vt = new Vt({ columns, rows, sync });
+				for (const [at, viewport] of frames(seed, columns, rows, 25).entries()) {
+					vt.present({ viewport, cursor: null });
+					const whole = inlineWholeOn(columns, rows, viewport, sync);
+					expect({ seed, at, looks: looks(vt.term) }).toEqual({ seed, at, looks: looks(whole.term) });
+				}
+			}
+		},
+		120_000,
+	);
+
+	it.each([
+		["with synchronized output", true],
+		["without it", false],
+	])("streams a reply taller than the screen, %s: what shows is the frame drawn whole", (_, sync) => {
+		for (let seed = 400; seed < 410; seed++) {
+			const [columns, rows] = [14 + (seed % 9), 4];
+			const next = random(seed);
+			const vt = new Vt({ columns, rows, sync });
+			const lines: Row[] = [[]];
+			for (let at = 0; at < 40; at++) {
+				// A word more on the last line, or a new line: the reply grows below the rows that scrolled away.
+				const last = lines.at(-1)!;
+				if (next(4) === 0 || last.length > columns / 3) lines.push(randomRow(next, columns / 3, ALL).slice(0, 2));
+				else
+					lines[lines.length - 1] = [
+						...last,
+						...(next(3) === 0 ? [STYLES[next(STYLES.length)]!] : []),
+						TEXTS[next(TEXTS.length)]!,
+					];
+				const viewport = [...lines.map(line => line.join("")), "dock"];
+				vt.present({ viewport, cursor: null });
+				const whole = inlineWholeOn(columns, rows, viewport, sync);
+				expect({ seed, at, looks: looks(vt.term) }).toEqual({ seed, at, looks: looks(whole.term) });
+			}
+		}
+	});
+
+	it("sends only the words a streamed line gained, and a typed key alone", () => {
+		// The prompt's box lines are of ambiguous width: a terminal that answered it draws them narrow.
+		const vt = new Vt({ columns: 60, rows: 4, ambiguousNarrow: () => true });
+		const prompt = "\x1b[38;2;141;148;163m╰─ \x1b[39m\x1b[38;2;229;229;231m";
+		vt.present({ viewport: ["\x1b[1mThe answer\x1b[22m so far", "", `${prompt}hel\x1b[39m`], cursor: null });
+		let mark = vt.writes.length;
+		vt.present({ viewport: ["\x1b[1mThe answer\x1b[22m so far and more", "", `${prompt}hel\x1b[39m`], cursor: null });
+		expect(vt.since(mark)).toContain(" and more");
+		expect(vt.since(mark)).not.toContain("so far");
+		mark = vt.writes.length;
+		vt.present({
+			viewport: ["\x1b[1mThe answer\x1b[22m so far and more", "", `${prompt}hell\x1b[39m`],
+			cursor: null,
+		});
+		expect(vt.since(mark)).toContain("l");
+		expect(vt.since(mark)).not.toContain("hel");
+		expect(looks(vt.term)).toEqual(
+			looks(
+				inlineWholeOn(60, 4, ["\x1b[1mThe answer\x1b[22m so far and more", "", `${prompt}hell\x1b[39m`], true).term,
+			),
+		);
+	});
+});
+
 describe.skipIf(!Bun.which("tmux"))("the alternate screen drawn by changed columns, in tmux", () => {
 	it("looks in tmux as the last frame drawn whole", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cells-"));
