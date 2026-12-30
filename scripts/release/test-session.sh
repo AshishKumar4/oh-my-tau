@@ -14,6 +14,8 @@ server="" service=""
 cleanup() {
 	[ -n "$service" ] && kill "$service" 2>/dev/null
 	[ -n "$server" ] && kill "$server" 2>/dev/null
+	# What the sessions started and left running, the shared daemon above all.
+	pkill -f "$work/bin/omoi" 2>/dev/null
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -80,4 +82,28 @@ done
 grep -q "omp-remote://pair?host=127.0.0.1" "$work/pair.out" || fail "no pairing offer: $(cat "$work/pair.out" "$work/serve.out")"
 kill -0 "$service" || fail "the phone service ended"
 pass "the phone service runs and offers a pairing"
+# The terminal session a user starts, in a tmux pane, where the systemd user manager is reachable (a desktop's
+# session bus kept): it starts, takes what is typed, and shows the stand-in's answer. Where systemd-run is, the tmux
+# server runs in a user scope of its own, as a terminal's does, so the session's way out of such a scope runs too.
+if command -v tmux >/dev/null; then
+	fresh omoi config set startup.setupWizard false >/dev/null
+	user_bus=()
+	[ -n "${XDG_RUNTIME_DIR:-}" ] && user_bus+=(XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR")
+	[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && user_bus+=(DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS")
+	scope=()
+	if command -v systemd-run >/dev/null && systemctl --user show --property=Version >/dev/null 2>&1; then
+		scope=(systemd-run --user --scope --quiet --)
+		echo "     (systemd $(systemctl --user show --property=Version --value) user manager; the tmux server in a scope of its own)"
+	fi
+	pane() { "${clean[@]}" "${user_bus[@]}" tmux -S "$work/tmux.sock" "$@"; }
+	"${clean[@]}" "${user_bus[@]}" "${scope[@]}" tmux -S "$work/tmux.sock" -f /dev/null new-session -d -x 140 -y 40 "omoi --model standin/echo"
+	for _ in $(seq 1 60); do pane capture-pane -p -t 0 | grep -q "standin\|Stand-in\|echo" && break; sleep 0.5; done
+	pane send-keys -t 0 "Say hello from tmux" Enter
+	for _ in $(seq 1 120); do pane capture-pane -p -t 0 | grep -q "The stand-in says hello." && break; sleep 0.5; done
+	pane capture-pane -p -t 0 >"$work/pane.txt"
+	pane kill-server 2>/dev/null || true
+	grep -q "The stand-in says hello." "$work/pane.txt" || { cat "$work/pane.txt"; fail "the terminal session did not show the answer"; }
+	grep -q "Say hello from tmux" "$work/prompt.json" || fail "the terminal session did not send what was typed"
+	pass "a terminal session in tmux starts, takes what is typed and shows the stand-in's answer"
+fi
 echo "session: all passed"
