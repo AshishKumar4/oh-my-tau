@@ -55,7 +55,9 @@ export default class Update extends Command {
 		// A Mac app is copied into place after a change of version, unless it is open.
 		const placeApp = async (): Promise<void> => {
 			if ((await placeMacApp(install.home)) === "open") {
-				process.stdout.write("Omoi.app is open, so it stays as it is for now: the new one replaces it when Omoi next starts with the app closed.\n");
+				process.stdout.write(
+					"Omoi.app is open, so it stays as it is for now: the new one replaces it when Omoi next starts with the app closed.\n",
+				);
 			}
 		};
 		if (flags.rollback) {
