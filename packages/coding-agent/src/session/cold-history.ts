@@ -12,6 +12,7 @@
  * copies a cold entry's line as it stands instead of reading the payload back (see {@link persistedLine}).
  */
 import * as fs from "node:fs";
+import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import type { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";
 import { resolveBlobRefsInEntriesSync } from "./session-loader";
@@ -64,6 +65,11 @@ const closeOnCollect = new FinalizationRegistry<number>(fd => {
 /** One published version of a session file, readable for as long as an entry still points into it. */
 class SourceFile {
 	readonly fd: number;
+	/**
+	 * Whether every line paired so far is one whole record. A writer may split a record over lines, and a piece that
+	 * names an entry is not its record: neither read back nor copied, it would lose the entry.
+	 */
+	wholeRecords = true;
 
 	constructor(readonly path: string) {
 		this.fd = fs.openSync(path, "r");
@@ -131,7 +137,7 @@ function warmFingerprint(entry: SessionEntry, holder: object, keys: readonly str
 		holder === entry
 			? warmFields(entry, keys)
 			: { ...warmFields(entry, ["message"]), message: warmFields(holder, keys) };
-	return Bun.hash(JSON.stringify(fields));
+	return Bun.hash(stringifyJson(fields) ?? "");
 }
 
 /**
@@ -143,7 +149,7 @@ function warmFingerprint(entry: SessionEntry, holder: object, keys: readonly str
 export function persistedLine(entry: SessionEntry): { text: string; bytes: number } | undefined {
 	const fields = coldFieldsOf(entry);
 	const ref = fields && coldRefs.get(fields.holder);
-	if (!ref || warmFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
+	if (!fields || !ref || warmFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
 	const line = ref.file.read(ref.offset, ref.length).toString("utf8");
 	// As the pairing that recorded the position matched it.
 	if (!line.includes(`"id":"${ref.id}"`)) return undefined;
@@ -219,10 +225,22 @@ export function materializeEntry(entry: SessionEntry): SessionEntry {
 	return parsed;
 }
 
+/** Whether `line` is a session file's title slot or header, the lines ahead of its entries. */
+function isFilePrefix(line: Buffer): boolean {
+	let value: unknown;
+	try {
+		value = JSON.parse(line.toString("utf8"));
+	} catch {
+		return false;
+	}
+	return isRecord(value) && (value.type === "title" || value.type === "session");
+}
+
 /** Pairs a source file's lines with the entries they were written from, in file order. */
 class LinePairing {
 	#bytes = 0;
 	#next = 0;
+	#paired = false;
 	#carry = Buffer.alloc(0);
 	readonly #positions = new WeakMap<SessionEntry, LineRef>();
 
@@ -264,9 +282,15 @@ class LinePairing {
 			if (line.indexOf(`"id":"${entry.id}"`) === -1) continue;
 			this.#positions.set(entry, { file: this.file, offset, length: line.length });
 			this.#next = index + 1;
+			this.#paired = true;
+			// A whole record opens and closes the line. One split over lines cannot pass this and the rule below: a
+			// line closing a value followed by one opening a value only happens between records.
+			if (line[0] !== 0x7b || line[line.length - 1] !== 0x7d) this.file.wholeRecords = false;
 			return;
 		}
-		// Title slot, header, blank or foreign lines pair with nothing.
+		// Blank lines, and the title slot and header ahead of the entries, pair with nothing; any other line is a
+		// record the entries do not hold as it stands, or a piece of one.
+		if (line.length > 0 && (this.#paired || !isFilePrefix(line))) this.file.wholeRecords = false;
 	}
 }
 
@@ -292,10 +316,12 @@ export class ColdHistory {
 	/**
 	 * Leave the payload of every warm entry `isHot` rejects on disk, and re-point cold entries still reading a
 	 * previous file. Entries a read warmed go cold again. Entries without a complete line in the file (still
-	 * buffered, or never written) stay warm. `isHot` only ever sees warm entries, so it may read any field.
+	 * buffered, or never written) stay warm, and so does everything while the file holds a record split over lines
+	 * (see {@link SourceFile.wholeRecords}). `isHot` only ever sees warm entries, so it may read any field.
 	 */
 	cool(entries: readonly SessionEntry[], isHot: (entry: SessionEntry) => boolean): void {
 		this.#pairing.advance(entries);
+		if (!this.#pairing.file.wholeRecords) return;
 		for (const entry of entries) {
 			const fields = coldFieldsOf(entry);
 			if (!fields) continue;

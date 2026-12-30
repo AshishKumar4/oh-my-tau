@@ -157,3 +157,63 @@ it("rewrites cold history from the lines the file holds, with the fields edited 
 	expect(JSON.stringify(reread.message.content)).toContain(`answer 3 ${"a".repeat(2000)}`);
 	await reopened.close();
 });
+
+it("keeps history warm while its file holds a record split over lines, and rewrites it whole", async () => {
+	await using root = await TempDir.create("@pi-cold-split-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const users: string[] = [];
+	const replies: string[] = [];
+	for (let turn = 0; turn < 30; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+	}
+	writer.appendCompaction("summary of turns 0-24", undefined, users[25]!, 1000);
+	await writer.close();
+	// Another writer split an early reply over two lines, between two of its tokens; the reader joins them.
+	const split = replies[3]!;
+	const lines = fs.readFileSync(sessionFile, "utf8").split("\n");
+	const at = lines.findIndex(line => line.includes(`"id":"${split}"`));
+	lines[at] = lines[at]!.replace(',"message":', ',\n"message":');
+	fs.writeFileSync(sessionFile, lines.join("\n"));
+
+	const reader = await SessionManager.open(sessionFile);
+	expect(coldCount(reader)).toBe(0);
+	await reader.rewriteEntries();
+	await reader.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntriesView()).toHaveLength(61);
+	expect(JSON.stringify(reopened.getEntry(split))).toContain(`answer 3 ${"a".repeat(2000)}`);
+	// Rewritten whole, the file lets history go cold again.
+	expect(coldCount(reopened)).toBeGreaterThan(0);
+	await reopened.close();
+});
+
+it("leaves history cold and rewrites it when a task result's details hold a bigint", async () => {
+	await using root = await TempDir.create("@pi-cold-bigint-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const first = writer.appendMessage(userMsg("start"));
+	const task = writer.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-task",
+		toolName: "task",
+		content: [{ type: "text", text: `task output ${"t".repeat(4000)}` }],
+		details: { rows: 12345678901234567890n },
+		isError: false,
+		timestamp: Date.now(),
+	});
+	const later = writer.appendMessage(userMsg("later"));
+	writer.appendMessage(assistantMsg("reply"));
+	writer.appendCompaction("summary", undefined, later, 1000);
+	await writer.rewriteEntries();
+	expect(isColdEntry(writer.getEntry(task)!)).toBe(true);
+	await writer.rewriteEntries();
+	await writer.close();
+
+	const reopened = await SessionManager.open(sessionFile);
+	expect(reopened.getEntry(first)).toBeDefined();
+	expect(JSON.stringify(reopened.getEntry(task))).toContain("12345678901234567890");
+	await reopened.close();
+});
