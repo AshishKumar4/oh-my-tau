@@ -76,13 +76,18 @@ class SourceFile {
 
 	read(offset: number, length: number): Buffer {
 		const bytes = Buffer.allocUnsafe(length);
+		this.readInto(bytes, 0, offset, length);
+		return bytes;
+	}
+
+	/** Fill `bytes` from `at` with the `length` bytes the file holds from `offset`. */
+	readInto(bytes: Buffer, at: number, offset: number, length: number): void {
 		let done = 0;
 		while (done < length) {
-			const read = fs.readSync(this.fd, bytes, done, length - done, offset + done);
+			const read = fs.readSync(this.fd, bytes, at + done, length - done, offset + done);
 			if (read === 0) throw new Error(`Session file ${this.path} ended before a cold entry's line`);
 			done += read;
 		}
-		return bytes;
 	}
 }
 
@@ -236,9 +241,12 @@ class LinePairing {
 		const end = this.file.size();
 		while (this.#bytes < end) {
 			const length = Math.min(READ_CHUNK_BYTES, end - this.#bytes);
-			const chunk = this.file.read(this.#bytes, length);
-			const base = this.#bytes - this.#carry.length;
-			const bytes = this.#carry.length > 0 ? Buffer.concat([this.#carry, chunk]) : chunk;
+			// The chunk is read in after the line the last one left open, so no chunk is copied twice.
+			const carry = this.#carry.length;
+			const bytes = Buffer.allocUnsafe(carry + length);
+			this.#carry.copy(bytes);
+			this.file.readInto(bytes, carry, this.#bytes, length);
+			const base = this.#bytes - carry;
 			this.#bytes += length;
 			let lineStart = 0;
 			for (let newline = bytes.indexOf(0x0a); newline !== -1; newline = bytes.indexOf(0x0a, lineStart)) {
