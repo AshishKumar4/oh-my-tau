@@ -7,8 +7,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	appDir,
+	appInstalled,
 	currentVersion,
-	installed,
 	prune,
 	type ReleaseInstall,
 	skippedVersion,
@@ -16,7 +17,7 @@ import {
 	versionOlder,
 } from "./install";
 import {
-	linuxAppFileName,
+	appFileName,
 	omoiFileName,
 	parseManifest,
 	type ReleaseFile,
@@ -184,18 +185,24 @@ async function startCheck(binary: string, version: string, scratch: string): Pro
 	}
 }
 
+/** Unpack `archive` into `folder`: a Mac app's zip with ditto, as macOS packs it; the rest are gzip tars. */
+async function unpack(archive: string, folder: string): Promise<void> {
+	const command = archive.endsWith(".zip") ? ["ditto", "-x", "-k", archive, folder] : ["tar", "-xzf", archive, "-C", folder];
+	await run(command, { timeoutMs: START_TIMEOUT_MS });
+}
+
 /**
- * Install `manifest`'s version beside the running one and make it current. The Linux app comes along, into the same
+ * Install `manifest`'s version beside the running one and make it current. The app comes along, into the same
  * folder, when the installer installed it; a release without it keeps the app of the version before.
  */
 export async function installVersion(options: UpdaterOptions, manifest: ReleaseManifest): Promise<void> {
 	const { home } = options.install;
 	const { version } = manifest;
 	const target = path.join(home, "versions", version);
+	const appFolder = appDir(options.platform);
 	const say = options.say ?? (() => {});
 	const withOmoi = !fs.existsSync(path.join(target, "omoi"));
-	const withApp =
-		options.platform === "linux" && installed(home, "linux-app") && !fs.existsSync(path.join(target, "app"));
+	const withApp = appInstalled(home, options.platform) && !fs.existsSync(path.join(target, appFolder));
 	if (withOmoi || withApp) {
 		const files: ReleaseFile[] = [];
 		if (withOmoi) {
@@ -204,7 +211,7 @@ export async function installVersion(options: UpdaterOptions, manifest: ReleaseM
 				throw new RefusedUpdateError(`Omoi ${version} has no build for ${options.platform}-${options.arch}`);
 			files.push(omoi);
 		}
-		const app = withApp ? manifest.files.get(linuxAppFileName(options.arch)) : undefined;
+		const app = withApp ? manifest.files.get(appFileName(options.platform, options.arch)) : undefined;
 		if (app) files.push(app);
 		const stage = path.join(home, "versions", `.new-${version}-${process.pid}`);
 		const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "omoi-update-"));
@@ -215,20 +222,20 @@ export async function installVersion(options: UpdaterOptions, manifest: ReleaseM
 				say(`Downloading ${file.name}`);
 				const archive = path.join(scratch, file.name);
 				await download(file, archive, options.releases);
-				await run(["tar", "-xzf", archive, "-C", stage], { timeoutMs: START_TIMEOUT_MS });
+				await unpack(archive, stage);
 				fs.rmSync(archive);
 			}
 			const before = currentVersion(home);
-			const previousApp = before && path.join(home, "versions", before, "app");
+			const previousApp = before && path.join(home, "versions", before, appFolder);
 			if (withApp && !app && previousApp && fs.existsSync(previousApp)) {
-				fs.cpSync(previousApp, path.join(stage, "app"), { recursive: true });
+				fs.cpSync(previousApp, path.join(stage, appFolder), { recursive: true, verbatimSymlinks: true });
 			}
 			if (withOmoi) {
 				say(`Starting Omoi ${version} once to see that it works here`);
 				await startCheck(path.join(stage, "omoi"), version, scratch);
 				fs.renameSync(stage, target);
-			} else if (fs.existsSync(path.join(stage, "app"))) {
-				fs.renameSync(path.join(stage, "app"), path.join(target, "app"));
+			} else if (fs.existsSync(path.join(stage, appFolder))) {
+				fs.renameSync(path.join(stage, appFolder), path.join(target, appFolder));
 			}
 		} finally {
 			fs.rmSync(stage, { recursive: true, force: true });
