@@ -16,8 +16,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd "$repo"
 # The toolchain rust-toolchain.toml names: the workspace's cargo configuration asks for its nightly.
 rustup toolchain install --profile minimal
-cd apps/linux
 cargo test --locked -p omoi-core
+cd apps/linux
 cargo build --locked --release -p omoi-desktop
 cd "$repo"
 bash scripts/release/package-linux-app.sh apps/linux/target/release/omoi-desktop "dist/omoi-app-linux-$arch.tar.gz"

@@ -6,6 +6,7 @@
 members = [
    "crates/ast",
    "crates/builtins",
+   "crates/core",
    "crates/diff",
    "crates/edit",
    "crates/iso",
@@ -24,6 +25,8 @@ members = [
    "crates/vendor/napi",
    "crates/vendor/tree-sitter-go",
 ]
+# The RPC client keeps a workspace and lock of its own; the core depends on it by path.
+exclude = ["sdk/rust/omp-rpc"]
 resolver = "3"
 
 [workspace.package]

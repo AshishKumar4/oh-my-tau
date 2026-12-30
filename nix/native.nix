@@ -60,9 +60,14 @@ let
           "rust-toolchain.toml"
           ".cargo"
           "crates"
+          # The core reads the wire through the RPC client's types.
+          "sdk"
+          "sdk/rust"
+          "sdk/rust/omp-rpc"
         ]
         || lib.hasPrefix ".cargo/" relative
-        || lib.hasPrefix "crates/" relative;
+        || lib.hasPrefix "crates/" relative
+        || lib.hasPrefix "sdk/rust/omp-rpc/" relative;
     };
 
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLockContents = lockText; };
