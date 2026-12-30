@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -106,37 +107,12 @@ describe("AgentSession retry recovery", () => {
 	}
 
 	it("waitForIdle waits for retry recovery event delivery", async () => {
-		const { session, sessionManager, retryEndEvents } = start({
+		const { session, retryEndEvents } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Recovered after retry."] }] },
 			retry: { "features.unexpectedStopDetection": "none" },
 		});
-		const rewriteStarted = Promise.withResolvers<void>();
-		const resumeRewrite = Promise.withResolvers<void>();
-		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
-		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
-			rewriteStarted.resolve();
-			await resumeRewrite.promise;
-			await rewriteEntries();
-		});
-		let idleResolved = false;
-		const completion = (async () => {
-			await session.prompt("Recover from the transient failure.");
-			await session.waitForIdle();
-			idleResolved = true;
-		})();
-
-		try {
-			await Promise.race([rewriteStarted.promise, completion]);
-			// Drain runnable work without releasing the recovery persistence gate.
-			const nextImmediate = Promise.withResolvers<void>();
-			setImmediate(nextImmediate.resolve);
-			await nextImmediate.promise;
-			expect(idleResolved).toBe(false);
-			expect(retryEndEvents).toEqual([]);
-		} finally {
-			resumeRewrite.resolve();
-			await completion;
-		}
+		await session.prompt("Recover from the transient failure.");
+		await session.waitForIdle();
 		expect(retryEndEvents).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
 	});
 
@@ -198,6 +174,45 @@ describe("AgentSession retry recovery", () => {
 			note: CREDENTIAL_NOTE,
 		});
 		expectRecoveredExcludedFromModelContext(reloaded);
+	});
+
+	it("saves a retry's mark by appending to the session file, and a reopened session still knows it", async () => {
+		const { session, sessionManager, prompt } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered after credential switch"] }] },
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
+		let beforeMark: { bytes: Buffer; inode: number } | undefined;
+		session.subscribe(event => {
+			if (event.type !== "auto_retry_start") return;
+			const file = sessionManager.getSessionFile()!;
+			beforeMark = { bytes: fs.readFileSync(file), inode: fs.statSync(file).ino };
+		});
+		await prompt("Recover from the transient failure.");
+
+		const file = sessionManager.getSessionFile()!;
+		if (!beforeMark) throw new Error("Expected an automatic retry");
+		expect(beforeMark.bytes.includes(Buffer.from(RETRIABLE_SERVER_ERROR))).toBe(true);
+		expect(fs.statSync(file).ino).toBe(beforeMark.inode);
+		const after = fs.readFileSync(file);
+		expect(after.subarray(0, beforeMark.bytes.length).equals(beforeMark.bytes)).toBe(true);
+
+		const reloaded = await SessionManager.open(file, harness.dir.join("sessions"), undefined, {
+			suppressBreadcrumb: true,
+		});
+		harness.defer(() => reloaded.close());
+		expectRecoveredExcludedFromModelContext(reloaded);
+		expect(resolveAssistantErrorPresentation(errorEntries(reloaded)[0].message)).toMatchObject({
+			kind: "compact-recovered",
+		});
+
+		// A branch made at the retried reply leaves the mark's entry behind and still knows the mark.
+		const reply = expectAssistantText(reloaded, "recovered after credential switch");
+		const branchFile = reloaded.createBranchedSession(reply.entry.id)!;
+		const branched = await SessionManager.open(branchFile, harness.dir.join("sessions"), undefined, {
+			suppressBreadcrumb: true,
+		});
+		harness.defer(() => branched.close());
+		expectRecoveredExcludedFromModelContext(branched);
 	});
 
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {

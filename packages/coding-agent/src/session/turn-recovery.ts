@@ -89,6 +89,7 @@ import {
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
+import { RETRY_RECOVERY_ENTRY_TYPE, type RetryRecoveryEntryData } from "./retry-marks";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -1099,7 +1100,7 @@ export class TurnRecovery {
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			if (record.retryErrors) retryErrors = this.#markPendingRetryErrors(record.retryErrors);
 		} finally {
 			try {
 				await this.#host.emitSessionEvent({
@@ -1196,7 +1197,7 @@ export class TurnRecovery {
 		});
 	}
 
-	async #markPendingRetryErrors(completion: RetryErrorCompletion): Promise<RetryErrorUpdate[]> {
+	#markPendingRetryErrors(completion: RetryErrorCompletion): RetryErrorUpdate[] {
 		if (this.#pendingRetryErrors.length === 0) return [];
 		const branch = this.#host.sessionManager.getBranchView();
 		const branchById = new Map<string, SessionEntry>();
@@ -1250,8 +1251,12 @@ export class TurnRecovery {
 				retryRecovery,
 			});
 		}
+		// The marks are a line of their own: the replies' lines stay as written, and no rewrite of the file follows.
 		if (retryErrors.length > 0) {
-			await this.#host.sessionManager.rewriteEntries();
+			const data: RetryRecoveryEntryData = {
+				marks: retryErrors.map(({ entryId, retryRecovery }) => ({ entryId, retryRecovery })),
+			};
+			this.#host.sessionManager.appendCustomEntry(RETRY_RECOVERY_ENTRY_TYPE, data);
 		}
 		return retryErrors;
 	}

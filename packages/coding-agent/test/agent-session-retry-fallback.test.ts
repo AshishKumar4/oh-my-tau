@@ -19,6 +19,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RETRY_RECOVERY_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/retry-marks";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
@@ -511,10 +512,10 @@ interface SagaWriteFailure {
 	responses: MockResponse[];
 	settings: Record<string, unknown>;
 	chains?: Record<string, string[]>;
-	// "rewrite": the transcript rewrite annotating retried attempts. "error-turn": the append of an
+	// "mark": the append of the marks annotating retried attempts. "error-turn": the append of an
 	// empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
 	// announced its first retry, so the attempt before it still records.
-	failingWrite: "rewrite" | "error-turn" | "error-turn-after-first-retry";
+	failingWrite: "mark" | "error-turn" | "error-turn-after-first-retry";
 	end: { success: boolean; attempt: number; finalError?: unknown };
 }
 
@@ -525,14 +526,14 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 		name: "closes a saga that exhausted its retry budget",
 		responses: [{ throw: OVERLOADED_503 }, { throw: OVERLOADED_503 }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "mark",
 		end: { success: false, attempt: 1, finalError: OVERLOADED_503 },
 	},
 	{
 		name: "closes a saga whose retry succeeded",
 		responses: [{ throw: OVERLOADED_503 }, { content: ["Recovered after one retry."] }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "mark",
 		end: { success: true, attempt: 1 },
 	},
 	{
@@ -3476,10 +3477,9 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	describe("when a retry saga's session write throws", () => {
-		// Once SessionManager has recorded a disk failure, rewriteEntries rejects on every call, and a
-		// saga rewrites the attempts it annotates on its way out ("rewrite" rows). appendMessage records
-		// its own write failures instead of throwing, so the "error-turn" rows inject a throw there to
-		// cover every other exit. The saga must close anyway and publish its auto_retry_end. Left open,
+		// A saga appends the marks of the attempts it annotates on its way out ("mark" rows), and
+		// an empty error turn on other exits ("error-turn" rows). Both appends record their own write
+		// failures instead of throwing, so the rows inject a throw there. The saga must close anyway and publish its auto_retry_end. Left open,
 		// prompt() hangs as in #5382, `isStreaming` stays true, and every later message (an extension's
 		// wake-up) is queued as a steer that never drains.
 		const delivery = "DELIVERY-1 from an extension";
@@ -3499,10 +3499,12 @@ describe("AgentSession retry fallback", () => {
 			});
 
 			let failedWrites = 0;
-			if (scenario.failingWrite === "rewrite") {
-				vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			if (scenario.failingWrite === "mark") {
+				const appendCustomEntry = sessionManager.appendCustomEntry.bind(sessionManager);
+				vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
+					if (customType !== RETRY_RECOVERY_ENTRY_TYPE) return appendCustomEntry(customType, data);
 					failedWrites++;
-					throw new Error("EACCES: permission denied, open 'session.jsonl.tmp'");
+					throw new Error("EACCES: permission denied, open 'session.jsonl'");
 				});
 			} else {
 				let armed = scenario.failingWrite === "error-turn";
