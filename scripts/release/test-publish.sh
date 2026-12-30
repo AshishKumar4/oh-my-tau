@@ -28,7 +28,7 @@ gitc() { git commit -q --allow-empty -m "$1"; }
 somehome="/home"/someone
 gitc "upstream: mentions $somehome and secret-project, and is not the fork's"
 upstream="$(git rev-parse HEAD)"
-echo "a change" >file && git add file && gitc "feat: a change"
+printf 'a change, tested as someone@example.test\n' >file && git add file && gitc "feat: a change"
 git tag v0.1.0
 git remote add origin "$work/git"
 
