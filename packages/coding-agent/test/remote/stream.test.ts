@@ -150,7 +150,8 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 		view.send([{ c: "run-shell 'sleep 1'", n: 1 }, { t: "echo after-the-end" }, { k: "Enter" }], 0);
 		await home.tmux(["kill-window", "-t", pane.window]);
 		await view.until(() => view.ended !== undefined);
-		expect(view.steps.at(-1)).toMatchObject({ end: "closed", lost: true });
+		// Told once, beside its end or in a step just before it.
+		expect(view.steps.at(-1)).toMatchObject({ end: "closed" });
 		expect(view.lost).toBe(1);
 	}, 60_000);
 
@@ -179,5 +180,69 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 		await home.tmux(["kill-window", "-t", pane.window]);
 		await view.until(() => view.ended !== undefined);
 		expect(view.ended).toBe("closed");
+	}, 60_000);
+
+	it.each(["command", "numbered"] as const)(
+		"makes the pane of a view that is not active the active one with select-pane, through %s, and it stays so",
+		async how => {
+			await using home = new Home();
+			const pane = await home.shell(["sleep", "600"]);
+			// The split is the active pane; the view shows the first.
+			await home.tmux(["split-window", "-t", pane.pane, "--", "sleep", "600"]);
+			const active = async () =>
+				(await home.tmux(["list-panes", "-t", pane.window, "-F", "#{pane_id}#{?pane_active, active,}"]))
+					.trim()
+					.split("\n");
+			expect(await active()).not.toContain(`${pane.pane} active`);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const view = new ScreenClient(wire, "a");
+			view.open(pane, 50, 30, false);
+			await view.until(() => view.rows > 0);
+			if (how === "command") {
+				const answer = await wire.ask("terminal", { do: "command", pane, command: "select-pane" });
+				expect(answer.error).toBeUndefined();
+			} else {
+				view.send([{ c: "select-pane", n: 1 }], 0);
+				await wire.next(ranOf(1));
+			}
+			expect(await active()).toContain(`${pane.pane} active`);
+			await Bun.sleep(500);
+			expect(await active()).toContain(`${pane.pane} active`);
+		},
+		60_000,
+	);
+
+	it("types through each view into its own pane, of windows in sessions of their own", async () => {
+		await using home = new Home();
+		const [one, two] = [await home.shell(), await home.shell()];
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const [a, b] = [new ScreenClient(wire, "a"), new ScreenClient(wire, "b")];
+		a.open(one, 100, 30, false);
+		b.open(two, 100, 30, false);
+		await a.until(() => a.rows > 0);
+		await b.until(() => b.rows > 0);
+		b.send([{ t: "echo into-two" }, { k: "Enter" }]);
+		a.send([{ t: "echo into-one" }, { k: "Enter" }]);
+		await until(async () => (await screenOf(home, two.id)).includes("into-two"), "the typing of the second view");
+		await until(async () => (await screenOf(home, one.id)).includes("into-one"), "the typing of the first view");
+		expect(b.ended).toBeUndefined();
+	}, 60_000);
+
+	it("takes no window's size for a view closed before its window opened, from a view of another client that holds it", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using first = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const holds = new ScreenClient(first, "a");
+		holds.open(pane, 60, 20);
+		await holds.until(() => holds.steps.some(step => step.sizes === true));
+		// Another client, whose window opens anew: its view asks for the size, and closes before the window opened.
+		await using second = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		await second.next(frame => frame.t === "ready");
+		const leaves = new ScreenClient(second, "b");
+		leaves.open(pane, 80, 24);
+		second.send({ v: "b", close: true });
+		await Bun.sleep(1500);
+		expect(await home.windowSize(pane.window)).toBe("60x20");
+		expect(holds.steps.some(step => step.sizes === false)).toBe(false);
 	}, 60_000);
 });

@@ -1,6 +1,6 @@
 /** What Home does for the commands the user bound to keys of tmux, and how it reads and writes tmux's layouts. */
 import { describe, expect, it } from "bun:test";
-import { commandList, runnable } from "../../../../src/home/tmux-keys";
+import { commandGroups, commandList, detachedMaking } from "../../../../src/home/tmux-keys";
 import { layoutText, panePlaces, parseLayout, scaleLayout, smallest } from "../../../../src/home/tmux-layout";
 import { actionOf, describe as wordsOf } from "../../../../src/ui/apps/home/tmux-actions";
 
@@ -67,13 +67,29 @@ describe("commands as list-keys writes them", () => {
 			"send-keys",
 		]);
 		expect(commandList(written)?.[1]?.args).toEqual(["a;b"]);
-		expect(runnable(written)).toBe(String.raw`split-window -h ; display-message "a;b" ; send-keys "x \; y"`);
+		// A line a group, as tmux sources them: an error ends no more than its own.
+		expect(commandGroups(written)).toEqual([
+			String.raw`split-window -h ; display-message "a;b"`,
+			String.raw`send-keys "x \; y"`,
+		]);
 		const block = String.raw`command-prompt -I "#W" { rename-window -- "%%" }`;
 		expect(commandList(block)?.[0]?.args.at(-1)).toEqual([
-			{ name: "rename-window", args: ["--", "%%"], text: 'rename-window -- "%%"' },
+			{ name: "rename-window", args: ["--", "%%"], text: 'rename-window -- "%%"', group: 0 },
 		]);
-		expect(runnable(block)).toBe(block);
+		expect(commandGroups(block)).toEqual([block]);
 		expect(commandList("split-window {")).toBeUndefined();
+	});
+
+	it("runs a window made by one command alone with the session's current window left as it is, naming it", () => {
+		expect(detachedMaking('new-window -c "$HOME"', "made #{window_id}")).toBe(
+			`new-window -d -P -F 'made #{window_id}' -c "$HOME"`,
+		);
+		expect(detachedMaking("break-pane", "made")).toBe("break-pane -d -P -F 'made'");
+		// Already left as it is, already naming what it made, or within a list: as written.
+		expect(detachedMaking("new-window -d", "made")).toBeUndefined();
+		expect(detachedMaking("new-window -P -F x", "made")).toBeUndefined();
+		expect(detachedMaking(String.raw`new-window \; split-window`, "made")).toBeUndefined();
+		expect(detachedMaking("split-window", "made")).toBeUndefined();
 	});
 });
 

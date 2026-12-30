@@ -23,7 +23,10 @@ const RESET = "\x1b[0m";
 /** What a pane shows in the room it has: styled rows, and the cursor where it is in view. */
 export interface PaneView {
 	rows: string[];
+	/** The cursor, as the program shows it: none while it hides it, or the view shows history. */
 	cursor?: { row: number; col: number };
+	/** Where the cursor is, shown or not: what of the pane a view smaller than it follows. */
+	focus?: { row: number; col: number };
 	/** Whether it shows the pane's screen as it is now: a picture of it, not its history. */
 	isLive: boolean;
 	/** Whether a picture of the pane is there at all. */
@@ -92,8 +95,14 @@ type Gesture =
 			readonly y: number;
 			readonly program: boolean;
 	  }
-	/** A selection being made. */
-	| { readonly kind: "select" };
+	/** A selection being made, from a cell of the view to the cell the mouse is at, in `unit`s. */
+	| {
+			readonly kind: "select";
+			readonly from: { readonly row: number; readonly col: number };
+			to: { row: number; col: number };
+			readonly unit: Unit;
+			readonly block: boolean;
+	  };
 
 /** Whether two spans are the same columns of the same line. */
 function same(a: Span, b: Span): boolean {
@@ -195,16 +204,24 @@ export class PaneScreen {
 		}
 		this.#composed = { terminal, shown, drawn, first, left, top };
 		const isLive = this.#scroll === 0;
-		const seen = isLive && terminal.modes.cursorVisible;
-		const cursor = seen ? { row: cursorY - top, col: cursorX - left } : undefined;
-		return cursor && cursor.row < rows && cursor.col < columns
-			? { rows: texts, cursor, isLive, hasPicture: true }
-			: { rows: texts, isLive, hasPicture: true };
+		const focus = { row: cursorY - top, col: cursorX - left };
+		const seen = isLive && terminal.modes.cursorVisible && focus.row < rows && focus.col < columns;
+		return seen
+			? { rows: texts, cursor: focus, focus, isLive, hasPicture: true }
+			: { rows: texts, focus, isLive, hasPicture: true };
 	}
 
-	/** The last view went to the terminal: what the mouse points at and what is copied are of it from now on. */
+	/**
+	 * The last view went to the terminal: what the mouse points at and what is copied are of it from now on. A
+	 * selection being made on a picture that another took the place of goes on in that one, at the same cells.
+	 */
 	commit(): void {
 		this.#seen = this.#composed;
+		const gesture = this.#gesture;
+		const buffer = this.#seen.terminal?.buffer.active;
+		if (gesture?.kind !== "select" || !buffer || this.#selection?.buffer === buffer) return;
+		this.#select(gesture.from.row, gesture.from.col, gesture.unit, gesture.block);
+		this.#extend(gesture.to.row, gesture.to.col);
 	}
 
 	/** It is not shown any more: nothing goes on of it, a drag past its edge and its selection neither. */
@@ -398,17 +415,19 @@ export class PaneScreen {
 
 	#select(row: number, col: number, unit: Unit, block: boolean): void {
 		const shown = this.#lineAt(row);
-		const buffer = this.#terminal?.buffer.active;
+		// Of the picture the user saw, a later one taking its place or not: its lines are those they pressed on.
+		const buffer = this.#seen.terminal?.buffer.active;
 		if (!shown || !buffer) return;
 		const anchor = this.#spanAt(shown.line, col, unit);
 		this.#selection = { buffer, anchor, focus: anchor, unit, block, at: { anchor: shown.at, focus: shown.at } };
-		this.#gesture = { kind: "select" };
+		this.#gesture = { kind: "select", from: { row, col }, to: { row, col }, unit, block };
 		this.#selections.take(this);
 		this.#changed();
 	}
 
 	/** The selection goes on to `row`, `col`; at the top or bottom edge, the view scrolls on while it stays there. */
 	#extend(row: number, col: number): void {
+		if (this.#gesture?.kind === "select") this.#gesture.to = { row, col };
 		const selection = this.#selection;
 		const shown = this.#lineAt(row);
 		if (!selection || !shown) return;

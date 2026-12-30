@@ -164,3 +164,88 @@ export function scaleLayout(cell: LayoutCell, columns: number, rows: number, lef
 	});
 	return { ...cell, left, top, columns, rows, cells };
 }
+
+/** A cell as tmux's `layout_resize` changes it in place: its size, and its parts. */
+interface Resized {
+	readonly kind: LayoutCell["kind"];
+	readonly pane?: number;
+	columns: number;
+	rows: number;
+	readonly cells: Resized[];
+}
+
+/** How many cells `cell` can give along `across` (columns) or not (rows), as tmux's `layout_resize_check` counts it. */
+function spare(cell: Resized, across: boolean): number {
+	if (cell.kind === "pane") {
+		const size = across ? cell.columns : cell.rows;
+		return size > PANE_MINIMUM ? size - PANE_MINIMUM : 0;
+	}
+	const each = cell.cells.map(child => spare(child, across));
+	return (cell.kind === "across") === across ? each.reduce((total, one) => total + one, 0) : Math.min(...each);
+}
+
+/**
+ * `change` cells more or fewer for `cell` along `across`, as tmux's `layout_resize_adjust` gives them: to parts split
+ * the other way, all the same; to parts split this way, one at a time in turn, taken only from those that can spare one.
+ */
+function adjust(cell: Resized, across: boolean, change: number): void {
+	if (across) cell.columns += change;
+	else cell.rows += change;
+	if (cell.kind === "pane") return;
+	if ((cell.kind === "across") !== across) {
+		for (const child of cell.cells) adjust(child, across, change);
+		return;
+	}
+	let left = change;
+	while (left !== 0) {
+		for (const child of cell.cells) {
+			if (left === 0) break;
+			if (left > 0) {
+				adjust(child, across, 1);
+				left--;
+			} else if (spare(child, across) > 0) {
+				adjust(child, across, -1);
+				left++;
+			}
+		}
+	}
+}
+
+/** `cell` placed from `left`, `top`: each part after the one before it and the line between them. */
+function placed(cell: Resized, left: number, top: number): LayoutCell {
+	const { columns, rows } = cell;
+	if (cell.kind === "pane") return { kind: "pane", pane: cell.pane!, left, top, columns, rows };
+	let at = cell.kind === "across" ? left : top;
+	const cells = cell.cells.map(child => {
+		const done = cell.kind === "across" ? placed(child, at, top) : placed(child, left, at);
+		at += (cell.kind === "across" ? child.columns : child.rows) + 1;
+		return done;
+	});
+	return { kind: cell.kind, left, top, columns, rows, cells };
+}
+
+/**
+ * The layout tmux makes of `cell` as it resizes its window to `columns` by `rows` without a layout of its own, as tmux
+ * 3.6's `layout_resize` does: no smaller than the panes allow, and a window below that grown to what it asks for. A
+ * pane's least is one cell, as without pane borders or scrollbars, which take one more.
+ */
+export function tmuxResize(cell: LayoutCell, columns: number, rows: number): LayoutCell {
+	const copy = (each: LayoutCell): Resized => ({
+		kind: each.kind,
+		...(each.kind === "pane" ? { pane: each.pane } : {}),
+		columns: each.columns,
+		rows: each.rows,
+		cells: each.kind === "pane" ? [] : each.cells.map(copy),
+	});
+	const root = copy(cell);
+	for (const across of [true, false]) {
+		const size = across ? root.columns : root.rows;
+		const room = across ? columns : rows;
+		const limit = spare(root, across);
+		let change = room - size;
+		if (change < 0 && change < -limit) change = -limit;
+		if (limit === 0 && room <= size) change = 0;
+		if (change !== 0) adjust(root, across, change);
+	}
+	return placed(root, cell.left, cell.top);
+}

@@ -290,12 +290,13 @@ describe("a view of a pane over the wire", () => {
 		// Lists run whole, targets of their own too; what tmux refuses comes in its own words, and nothing of it runs.
 		await command("split-window -h \\; select-layout even-vertical");
 		expect(await panes()).toHaveLength(3);
+		// What changes the session's current window by itself does so for all of the session's clients, as in tmux.
 		expect(
 			(await command(`select-window -t ${made.terminal.slice(made.terminal.lastIndexOf("@"))}`)).data,
 		).toMatchObject({
 			terminal: made.terminal,
 		});
-		expect(await current()).toBe(before);
+		expect(await current()).toBe(made.terminal.slice(made.terminal.lastIndexOf("@")));
 		expect((await command("split-window \\; no-such-command")).error).toContain("unknown command");
 		expect(await panes()).toHaveLength(3);
 	}, 60_000);

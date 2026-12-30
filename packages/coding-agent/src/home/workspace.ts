@@ -82,11 +82,11 @@ export interface WindowPort {
 	deliver(pane: PaneRef, typed: readonly Typed[]): Promise<boolean>;
 	/**
 	 * Runs `written`, commands of a key as `list-keys` writes them, for the user at `pane`, as tmux runs them for a client
-	 * with that pane before it, other clients of the session left where they are: resolves with where tmux has the keys
-	 * after them. Rejects with a {@link ChangedError} when the pane is not that one any more, and with tmux's own words
-	 * when it refused one of them. tmux may take its time, as for a script.
+	 * with that pane before it: resolves with where tmux has the keys after them. Rejects with a {@link ChangedError}
+	 * when the pane is not that one any more, and with tmux's own words when it refused one of them. tmux may take its
+	 * time, as for a script, until `signal` gives it up.
 	 */
-	run(written: string, pane: PaneRef): Promise<Answer>;
+	run(written: string, pane: PaneRef, signal?: AbortSignal): Promise<Answer>;
 }
 
 /** How tmux lays out an open window now. */
@@ -120,6 +120,15 @@ export interface KeyFacts {
 	readonly prefix2?: string;
 	/** In ms. */
 	readonly repeatTime: number;
+	/** What the keys after the prefix need that this tmux has not, as the user is told. */
+	readonly missing?: string;
+}
+
+/** A window of a session, in tmux's order: its number there, and the pane tmux has the keys in. */
+export interface SessionWindow {
+	readonly id: string;
+	readonly index: number;
+	readonly active: PaneRef;
 }
 
 /**
@@ -137,8 +146,8 @@ export interface OpenWindow extends WindowPort {
 	readonly keys: Accessor<KeyFacts | undefined>;
 	/** What the keys after the prefix run, as the session's server has them now. */
 	keyTable(): Promise<ReadonlyMap<string, Binding>>;
-	/** The windows of its session, in tmux's order, with their numbers there. */
-	sessionWindows(): Promise<readonly { readonly id: string; readonly index: number }[]>;
+	/** The windows of its session, in tmux's order. */
+	sessionWindows(): Promise<readonly SessionWindow[]>;
 	/** Makes `pane` the active one, as a click there does. */
 	select(pane: PaneRef): Promise<Answer>;
 	/** Sizes `pane` along `axis` to `size` cells, as dragging the edge after it does. */
@@ -174,7 +183,7 @@ export interface Workspace {
 	 * alone takes the size of the room while it is open.
 	 */
 	openWindow(window: TerminalWindow, room: { columns: number; rows: number }, copy: PassCopy): OpenWindow;
-	/** What delivers to `pane`: an open window of its server. */
+	/** What delivers to `pane`: the window it is in, opened for that while Home holds it open nowhere. */
 	port(pane: PaneRef): WindowPort;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;

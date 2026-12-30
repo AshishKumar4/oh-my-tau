@@ -516,7 +516,10 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		async () => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "left", "-x", "120", "-y", "40", "--", "cat"]);
-			await lab.tmux(["set-option", "-w", "-t", "=work:", "@omoi-layout", "1.1 - c0de,120x40,0,0,0"]);
+			// Of a Home whose process ended.
+			const ended = Bun.spawn(["true"]);
+			await ended.exited;
+			await lab.tmux(["set-option", "-w", "-t", "=work:", "@omoi-layout", `${ended.pid}.1 - c0de,120x40,0,0,0`]);
 			await using pty = new Pty(160, 40);
 			await using home = new Home(lab, pty);
 			await home.listing("left");

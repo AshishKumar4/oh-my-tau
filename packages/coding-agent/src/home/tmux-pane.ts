@@ -41,9 +41,11 @@ export class TmuxPane {
 			});
 			return dispose;
 		});
-		this.closed = Promise.race([this.#view.closed, this.#ended.promise]).finally(() => {
+		// Settles once the view gave back the size it took and let go of its window.
+		this.closed = Promise.race([this.#view.closed, this.#ended.promise]).finally(async () => {
 			this.#stopWatching();
 			this.#view.close();
+			await this.#view.closed.catch(() => undefined);
 		});
 		this.closed.catch(() => undefined);
 	}

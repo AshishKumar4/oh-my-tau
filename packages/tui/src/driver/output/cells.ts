@@ -42,15 +42,17 @@ const MARKS = /^(?:(?![\u{fe00}-\u{fe0f}\u{e0100}-\u{e01ef}])\p{Mn})*$/u;
 
 /**
  * Whether every terminal draws `glyph` `width` columns wide: one codepoint, with marks on it at most, of a width the
- * tables of terminals and tmux agree on (not one tmux widens, nor a soft hyphen). Joined emoji and skin tones are not.
- * Characters of ambiguous width count narrow, as all widths here do: a terminal that draws them wide moves every row
- * that holds one, drawn whole too.
+ * tables of terminals and tmux agree on (not one tmux widens, nor a soft hyphen). Joined emoji and skin tones are not,
+ * nor characters of ambiguous width, which count narrow here as all widths do, but which a terminal set so draws wide:
+ * what follows one on its row is drawn from it on, as the whole row would.
  */
 function isSure(glyph: string, width: number): boolean {
 	if (glyph.length === 1 && glyph < "\u00a0") return true;
 	const codepoint = glyph.codePointAt(0)!;
 	const base = String.fromCodePoint(codepoint);
-	return MARKS.test(glyph.slice(base.length)) && tmuxWidth(codepoint) === width;
+	const isAmbiguous =
+		Bun.stringWidth(base, { ambiguousIsNarrow: false }) !== Bun.stringWidth(base, { ambiguousIsNarrow: true });
+	return !isAmbiguous && MARKS.test(glyph.slice(base.length)) && tmuxWidth(codepoint) === width;
 }
 
 /** The link an OSC 8 sequence opens, as the sequence itself, or "" for one that closes it. */

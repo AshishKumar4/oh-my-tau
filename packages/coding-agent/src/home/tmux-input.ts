@@ -9,7 +9,7 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { getDaemonDir } from "@oh-my-pi/pi-utils";
 import type { Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { commands, type Expecting, type Reply, type TmuxControl } from "./tmux-control";
-import { commandText, quote } from "./tmux-server";
+import { commandText } from "./tmux-server";
 import type { Typed } from "./workspace";
 
 /** tmux's names of keys, where Home's differ. */
@@ -314,13 +314,35 @@ export interface Stepping {
 	readonly step: number;
 }
 
-/** The words that begin the answer of a step, and those of the reply that ends it, which nothing makes fail. */
-function wordsOf({ name, step }: Stepping): { answer: string; refused: string; end: string } {
+/** The words that begin the replies of a step Home tells apart, of which the end is one that nothing makes fail. */
+interface Words {
+	readonly answer: string;
+	readonly refused: string;
+	readonly end: string;
+	/** The session's current window before what the user wrote ran, and the replies of that around it. */
+	readonly noted: string;
+	readonly start: string;
+	readonly stop: string;
+	/** The window a command of the user's made, as it names it. */
+	readonly made: string;
+}
+
+function wordsOf({ name, step }: Stepping): Words {
+	const word = (what: string) => `omoi-${what}-${name}-${step}`;
 	return {
-		answer: `omoi-answer-${name}-${step}`,
-		refused: `omoi-refused-${name}-${step}`,
-		end: `omoi-done-${name}-${step}`,
+		answer: word("answer"),
+		refused: word("refused"),
+		end: word("done"),
+		noted: word("noted"),
+		start: word("start"),
+		stop: word("stop"),
+		made: word("made"),
 	};
+}
+
+/** The format that names the window a command of the user's made in step `stepping`, for `-P -F`. */
+export function madeFormat(stepping: Stepping): string {
+	return `${wordsOf(stepping).made} ${ANSWER}`;
 }
 
 /** Replies up to the one that ends the step. */
@@ -378,70 +400,111 @@ export async function runOwn(
 }
 
 /**
- * Runs `written`, commands of the user's keys as one command line of tmux, then `after`, as tmux would for a client of `session`
- * that has `pane` of `window` before it, which `target` names in that session. One step, while the pane runs what Home
- * saw: the session's current window and the window's active pane noted; `window` made the current one and `pane` the
- * active one; what is written run as it is; where tmux has the keys then read; and the noted pane made the active one
- * again unless what ran changed it, and the noted window the current one again, if they are still there. A client of
- * the user attached to the session draws nothing in between, and stays where it was. tmux may take its time.
+ * Runs `groups`, the commands of a key of the user's tmux a line a group, for the user at `pane` of `session`'s window
+ * `window`, as tmux runs them for a client with that pane before it: sourced from a file of Home's own with that pane
+ * as theirs (`source-file -t`), while it runs the program Home saw. Nothing of the session is borrowed for it, nor put
+ * back after. `before` and `after` go on either side, each a line of its own, so that an error in what the user wrote
+ * ends no more than its own group; what tmux could not read of it, `errors` hears of, by the file's name. Answers where
+ * tmux has the keys after it, for a client that had that pane before it: in the window that a command which names it
+ * made, `made`; in the session's current window, if what ran changed it; else in `window`, if it is still there: in
+ * the pane it made the active one, else in that pane. tmux may take its time, as for a script; `signal` gives up on
+ * it, ending `control`.
  */
 export async function runWritten(
 	control: TmuxControl,
 	stepping: Stepping,
 	pane: { readonly id: string; readonly pid: number },
-	target: string,
 	session: string,
 	window: string,
-	written: string,
-	after: readonly string[] = [],
-): Promise<Ran> {
+	groups: readonly string[],
+	before: readonly string[],
+	after: readonly string[],
+	errors: Map<string, string>,
+	signal?: AbortSignal,
+): Promise<Ran & { readonly made?: boolean }> {
 	const words = wordsOf(stepping);
-	const noted = `@omoi-noted-${stepping.name}`;
-	const notedPane = `@omoi-pane-${stepping.name}`;
-	const inWindow = `${session}:${window}`;
-	const exists = `#{W:#{?#{==:#{window_id},#{${noted}}},1,}}`;
-	const ready = all(typingGuard(pane.pid), "#{window_active}", "#{pane_active}", `#{${noted}}`);
-	// The pane Home made active is still the active one, and another was before.
-	const putBack = all(`#{==:#{pane_id},${pane.id}}`, `#{${notedPane}}`, `#{!=:#{${notedPane}},${pane.id}}`);
-	const lines = [
-		commandText([
-			"if-shell",
-			"-F",
-			"-t",
-			target,
-			typingGuard(pane.pid),
-			commandText(
-				["set-option", "-F", "-t", session, noted, "#{window_id}"],
-				["set-option", "-w", "-F", "-t", inWindow, notedPane, "#{pane_id}"],
-				["select-window", "-t", inWindow],
-				["select-pane", "-t", pane.id],
-			),
-		]),
-		// A group of its own, which tmux ends at an error: the answer and the way back come all the same.
-		`if-shell -F -t ${quote(target)} ${quote(ready)} { ${written} }`,
-		...after,
-		commandText(["display-message", "-p", "-t", session, `${words.answer} #{${noted}} ${ANSWER}`]),
-		commandText([
-			"run-shell",
-			"-C",
-			"-t",
-			inWindow,
-			`#{?${putBack},select-pane -t #{${notedPane}},refresh-client -S}`,
-		]),
-		commandText([
-			"run-shell",
-			"-C",
-			"-t",
-			session,
-			`#{?#{&&:#{${noted}},${exists}},select-window -t ${session}:#{${noted}},refresh-client -S}`,
-		]),
-		commandText(["set-option", "-u", "-t", session, noted]),
-		commandText(["set-option", "-w", "-u", "-t", inWindow, notedPane]),
-		commandText(["display-message", "-p", words.end]),
-	];
-	return ranOf(
-		await control.send(lines.join("\n"), upToEnd(words.end), { patient: true }),
-		words.answer,
-		words.refused,
+	const target = `${session}:${window}.${pane.id}`;
+	const file = inputFile(`${stepping.name}-${stepping.step}.conf`);
+	const opened = fs.openSync(file, "wx", 0o600);
+	try {
+		try {
+			fs.writeFileSync(opened, `${groups.join("\n")}\n`);
+		} finally {
+			fs.closeSync(opened);
+		}
+		const lines = [
+			commandText(["display-message", "-p", "-t", session, `${words.noted} #{window_id}`]),
+			commandText(["display-message", "-p", "-t", `${session}:${window}`, `${words.noted}-pane #{pane_id}`]),
+			...before,
+			commandText(["display-message", "-p", words.start]),
+			commandText([
+				"if-shell",
+				"-F",
+				"-t",
+				target,
+				typingGuard(pane.pid),
+				commandText(["source-file", "-t", target, file]),
+				commandText(["display-message", "-p", words.refused]),
+			]),
+			commandText(["display-message", "-p", words.stop]),
+			...after,
+			commandText(["display-message", "-p", "-t", session, `${words.answer} session ${ANSWER}`]),
+			commandText(["display-message", "-p", "-t", `${session}:${window}`, `${words.answer} window ${ANSWER}`]),
+			commandText(["display-message", "-p", words.end]),
+		];
+		const give = () => control.abandon("Given up, as its window was left");
+		signal?.throwIfAborted();
+		signal?.addEventListener("abort", give, { once: true });
+		try {
+			const replies = await control.send(lines.join("\n"), upToEnd(words.end), { patient: true });
+			const ran = writtenRan(replies, words, window, pane);
+			const unread = errors.get(file);
+			errors.delete(file);
+			return unread === undefined ? ran : { answer: undefined, refused: false, refusal: unread };
+		} finally {
+			signal?.removeEventListener("abort", give);
+		}
+	} finally {
+		fs.rmSync(file, { force: true });
+	}
+}
+
+/** What the user's commands did, from the replies of {@link runWritten}. */
+function writtenRan(
+	replies: readonly Reply[],
+	words: Words,
+	window: string,
+	pane: { readonly id: string; readonly pid: number },
+): Ran & { readonly made?: boolean } {
+	const first = (word: string) => replies.find(reply => reply.lines[0]?.startsWith(`${word} `));
+	if (replies.some(reply => reply.lines[0] === words.refused)) return { answer: undefined, refused: true };
+	const answerOf = (line: string | undefined): TmuxAnswer | undefined => {
+		const [window = "", pane = "", pid = "", zoomed = ""] = (line ?? "").split(" ");
+		return window && pane ? { window, pane, pid: Number(pid), zoomed: zoomed === "1" } : undefined;
+	};
+	const rest = (word: string) => first(word)?.lines[0]?.slice(word.length + 1);
+	const noted = rest(words.noted);
+	const activeBefore = rest(`${words.noted}-pane`);
+	const inSession = answerOf(rest(`${words.answer} session`));
+	const inWindow = answerOf(rest(`${words.answer} window`));
+	const made = answerOf(
+		replies
+			.flatMap(reply => reply.lines)
+			.find(line => line.startsWith(`${words.made} `))
+			?.slice(words.made.length + 1),
 	);
+	// What the user's commands said against them, between the guard and its end.
+	const start = replies.findIndex(reply => reply.lines[0] === words.start);
+	const stop = replies.findIndex(reply => reply.lines[0] === words.stop);
+	const failed = replies.slice(start + 1, stop < 0 ? replies.length : stop).find(reply => !reply.ok);
+	// In the window: the pane what ran made the active one, or the pane it ran for, as if that had been the active one.
+	const stayed =
+		inWindow?.window !== window
+			? undefined
+			: inWindow.pane !== activeBefore
+				? inWindow
+				: { ...inWindow, pane: pane.id, pid: pane.pid };
+	const answer = made ?? (inSession && inSession.window !== noted ? inSession : stayed);
+	const refusal = failed && (failed.lines.join(" ").trim() || "tmux refused it");
+	return { answer, refused: false, ...(refusal ? { refusal } : {}), ...(made ? { made: true } : {}) };
 }

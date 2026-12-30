@@ -1,0 +1,436 @@
+/**
+ * The user's own tmux keys in the real Home (`omp home` on a PTY), against a real tmux: run for the pane in view with
+ * nothing of the session borrowed, a script given up as the user leaves, and what the user types or clicks after a
+ * key going where it went as Home took it; the owner's layouts across Home's own commands, and after an older Home.
+ */
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import { layoutText, parseLayout, tmuxResize } from "../../src/home/tmux-layout";
+import { Home, Lab, Pty, showing, until, windowState } from "./lab";
+
+const TEST_MS = 60_000;
+/** The prefix key of tmux, as the lab's server has it. */
+const PREFIX = "\x02";
+const press = (x: number, y: number) => `\x1b[<0;${x};${y}M`;
+const release = (x: number, y: number) => `\x1b[<0;${x};${y}m`;
+
+/** A program that shows `name`, then what it reads, Enter as `^M`, nothing of it echoed by the terminal. */
+const program = (name: string) => ["sh", "-c", `printf '${name}'; stty raw -echo; exec cat -v`];
+
+/** The clients of tmux the process `pid` started: an attached one names itself `tmux: client`. */
+function tmuxChildren(pid: number): number[] {
+	return fs.readdirSync("/proc").flatMap(name => {
+		let stat: string;
+		try {
+			stat = fs.readFileSync(`/proc/${name}/stat`, "utf8");
+		} catch {
+			// Not a process, or one that ended meanwhile.
+			return [];
+		}
+		const command = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
+		const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+		return /^tmux\b/.test(command) && parent === pid ? [Number(name)] : [];
+	});
+}
+
+const current = async (lab: Lab, session: string) =>
+	(await lab.tmux(["display-message", "-p", "-t", `=${session}:`, "#{window_name}"])).trim();
+const panes = async (lab: Lab, target: string) =>
+	(await lab.tmux(["list-panes", "-t", target, "-F", "#{pane_id}#{?pane_active, active,}"])).trim().split("\n");
+const layoutOf = async (lab: Lab, target: string) =>
+	(await lab.tmux(["display-message", "-p", "-t", target, "#{window_layout}"])).trim();
+
+describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
+	it(
+		"runs a key's script for the pane in view with the owner's client left on its window, all the while",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), 'bind-key R run-shell "sleep 2"\n');
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "first", "-x", "100", "-y", "30", "--", "cat"]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "second", "--", ...program("SECOND")]);
+			await using user = new Pty(100, 31);
+			const client = lab.attach(user, "work");
+			await until(
+				async () => (await lab.tmux(["list-clients", "-F", "#{client_name}"])).trim() !== "",
+				"the client",
+			);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.select("second");
+			await home.open();
+			await until(() => pty.sees("SECOND"), "the second window in Home");
+			pty.type(`${PREFIX}R`);
+			pty.type("after-script");
+			// While the script runs, the session's current window is the owner's, the first.
+			for (let at = 0; at < 6; at++) {
+				expect(await current(lab, "work")).toBe("first");
+				await Bun.sleep(250);
+			}
+			await until(() => showing(lab, "=work:second", "after-script"), "what was typed after the script");
+			expect(await current(lab, "work")).toBe("first");
+			client.kill();
+			await client.exited;
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives up a key's script that never ends once the user leaves the window, and quits",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), 'bind-key R run-shell "sleep 600"\n');
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "hangs", "-x", "120", "-y", "40", "--", "cat"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("hangs");
+			await home.open();
+			pty.type(`${PREFIX}R`);
+			pty.type("behind-it\r");
+			await Bun.sleep(500);
+			await home.back();
+			pty.type("q");
+			const quit = await Promise.race([home.child.exited.then(() => true), Bun.sleep(8_000).then(() => false)]);
+			expect(quit).toBe(true);
+			expect(await showing(lab, "=work:", "behind-it")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"goes to the sidebar when the last pane of a window among others closes, and types into no other window",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "first", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "closing", "--", "cat"]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "third", "--", "cat"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.select("closing");
+			await home.open();
+			pty.type(`${PREFIX}x`);
+			await until(() => pty.sees("Close this pane"), "the question");
+			await Bun.sleep(400);
+			// Typed right behind the answer: for where tmux has the keys after the pane closed, which is nowhere.
+			pty.type("ystray\r");
+			await until(() => home.inSidebar(), "the sidebar, the window gone");
+			await Bun.sleep(800);
+			for (const window of ["first", "third"]) expect(await showing(lab, `=work:${window}`, "stray")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"types what comes right after the prefix and n into the next window, and after c into the new one",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), 'bind-key c new-window -c "$HOME"\n');
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "first", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "second", "--", "cat"]);
+			await using user = new Pty(100, 31);
+			const client = lab.attach(user, "work");
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("first");
+			await home.open();
+			pty.type(`${PREFIX}nto-second\r`);
+			await until(() => showing(lab, "=work:second", "to-second"), "the typing in the next window");
+			expect(await showing(lab, "=work:first", "to-second")).toBe(false);
+			pty.type(`${PREFIX}cto-new\r`);
+			await until(
+				async () =>
+					(await lab.tmux(["list-windows", "-t", "=work", "-F", "#{window_id}"])).trim().split("\n").length === 3,
+				"the new window",
+			);
+			await until(() => showing(lab, "=work:2", "to-new").catch(() => false), "the typing in the new window");
+			expect(await showing(lab, "=work:second", "to-new")).toBe(false);
+			// The owner's client stays where it was.
+			expect(await current(lab, "work")).toBe("first");
+			client.kill();
+			await client.exited;
+		},
+		TEST_MS,
+	);
+
+	it(
+		"after the prefix and x, takes Enter typed with it for the question, which reaches no program",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"asks",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("ASKS"),
+			]);
+			await lab.tmux(["split-window", "-d", "-t", "=work:", "--", ...program("OTHER")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("asks");
+			await home.open();
+			await until(() => pty.sees("ASKS"), "the program");
+			// The keys after the prefix are read as it comes: x and Enter wait for them, in their places.
+			pty.type(`${PREFIX}x\r`);
+			await until(() => pty.sees("Close this pane"), "the question");
+			await Bun.sleep(500);
+			expect(await showing(lab, "=work:.0", "^M")).toBe(false);
+			expect(pty.sees("Close this pane")).toBe(true);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"makes the pane in view active with a key bound to select-pane, as it stays, though another client moved since",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key S select-pane\n");
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"two",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("LEFT"),
+			]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:", "--", ...program("RIGHT")]);
+			const [left, right] = (await panes(lab, "=work:")).map(pane => pane.split(" ")[0]!);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("two");
+			await home.open();
+			await until(() => pty.sees("RIGHT"), "both panes");
+			// The prefix, and Home's keys read for it.
+			pty.type(PREFIX);
+			await Bun.sleep(1000);
+			// Home's client of the window hears nothing more: another client makes the right pane active, which Home has
+			// not drawn when the user's key comes.
+			const clients = tmuxChildren(home.child.pid);
+			expect(clients.length).toBeGreaterThan(0);
+			for (const client of clients) process.kill(client, "SIGSTOP");
+			try {
+				await lab.tmux(["select-pane", "-t", right!]);
+				pty.type("S");
+				await until(async () => (await panes(lab, "=work:")).includes(`${left} active`), "the pane in view active");
+			} finally {
+				for (const client of clients) process.kill(client, "SIGCONT");
+			}
+			await Bun.sleep(800);
+			expect(await panes(lab, "=work:")).toContain(`${left} active`);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"runs a key of two groups as tmux does: an error in the first, and the second runs all the same",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key G {\n  select-pane -t %999\n  split-window\n}\n");
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "groups", "-x", "120", "-y", "40", "--", "cat"]);
+			expect(await lab.tmux(["list-keys", "-T", "prefix", "G"])).toContain("\\;\\;");
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("groups");
+			await home.open();
+			pty.type(`${PREFIX}G`);
+			await until(async () => (await panes(lab, "=work:")).length === 2, "the split of the second group");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"keeps the layout the owner gave the panes elsewhere, across a click of the user's in Home, as Home leaves",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "split", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:", "--", "cat"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("split");
+			await home.open();
+			await until(async () => (await windowState(lab, "=work:")) === "123x40 marked manual", "Home's size");
+			// The owner moves the edge between the panes in a terminal of their own.
+			await lab.tmux(["resize-pane", "-t", "=work:.0", "-x", "30"]);
+			const theirs = await layoutOf(lab, "=work:");
+			await Bun.sleep(500);
+			// The user clicks into the right pane in Home.
+			const row = pty.rows().findIndex(line => line.includes("│")) + 1;
+			const x = 37 + 1 + 31 + 5;
+			pty.type(press(x, row) + release(x, row));
+			await until(async () => (await panes(lab, "=work:"))[1]!.endsWith(" active"), "the right pane active");
+			await home.quit();
+			// Back at the window's own size, the owner's edge where tmux puts it, not the layout before Home.
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
+			expect(await layoutOf(lab, "=work:")).toBe(layoutText(tmuxResize(parseLayout(theirs)!, 120, 40)));
+		},
+		TEST_MS,
+	);
+
+	it(
+		"lays the owner's panes out as before again after an older Home gave back only the size of one that was killed",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "big", "-n", "big", "-x", "239", "-y", "65", "--", "cat"]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=big:", "--", "cat"]);
+			const ids = (await panes(lab, "=big:")).map(pane => Number(pane.split(" ")[0]!.slice(1)));
+			await lab.tmux([
+				"select-layout",
+				"-t",
+				"=big:",
+				layoutText(parseLayout(`0000,239x65,0,0{82x65,0,0,${ids[0]},156x65,83,0,${ids[1]}}`)!),
+			]);
+			const before = await layoutOf(lab, "=big:");
+			await using pty = new Pty(180, 45);
+			let home = new Home(lab, pty);
+			await home.listing("big");
+			await home.open();
+			await until(async () => (await windowState(lab, "=big:")).startsWith("143x45 marked"), "Home's size");
+			home.child.kill("SIGKILL");
+			await home.child.exited;
+			await home[Symbol.asyncDispose]();
+			// What the installed Home does for a sizer that ended: the size and the policy back, its marks gone, no more.
+			await lab.tmux(["resize-window", "-t", "=big:", "-x", "239", "-y", "65"]);
+			await lab.tmux(["set-option", "-wu", "-t", "=big:", "window-size"]);
+			await lab.tmux(["set-option", "-wu", "-t", "=big:", "@omoi-home"]);
+			await lab.tmux(["set-option", "-wu", "-t", "=big:", "@omoi-sizer"]);
+			expect(await layoutOf(lab, "=big:")).not.toBe(before);
+			home = new Home(lab, pty);
+			await using _next = home;
+			await until(async () => (await layoutOf(lab, "=big:")) === before, "the owner's split back");
+			expect((await lab.tmux(["show-options", "-wqv", "-t", "=big:", "@omoi-layout"])).trim()).toBe("");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"takes no picture after picture of a pane one column wide, nor of panes under a border line",
+		async () => {
+			await using lab = new Lab();
+			const captures = lab.path("captures");
+			fs.writeFileSync(
+				lab.path("tmux.conf"),
+				`set -g pane-border-status top\nset-hook -g after-capture-pane "run-shell 'echo c >> ${captures}'"\n`,
+			);
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "thin", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["set-option", "-w", "-t", "=work:", "window-size", "manual"]);
+			await lab.tmux(["split-window", "-h", "-l", "1", "-t", "=work:", "--", "cat"]);
+			await using pty = new Pty(160, 45);
+			await using home = new Home(lab, pty);
+			await home.listing("thin");
+			await home.open();
+			await Bun.sleep(1500);
+			const count = () => (fs.existsSync(captures) ? fs.readFileSync(captures, "utf8").split("\n").length - 1 : 0);
+			const settled = count();
+			await Bun.sleep(2000);
+			expect(count() - settled).toBe(0);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"takes no new picture of panes whose cells a change of the layout kept, as one zooms and back",
+		async () => {
+			await using lab = new Lab();
+			const captures = lab.path("captures");
+			fs.writeFileSync(
+				lab.path("tmux.conf"),
+				`set-hook -g after-capture-pane "run-shell 'echo c >> ${captures}'"\n`,
+			);
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "three", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:", "--", "cat"]);
+			await lab.tmux(["split-window", "-d", "-t", "=work:.1", "--", "cat"]);
+			await using pty = new Pty(160, 45);
+			await using home = new Home(lab, pty);
+			await home.listing("three");
+			await home.open();
+			await Bun.sleep(1500);
+			const count = () => (fs.existsSync(captures) ? fs.readFileSync(captures, "utf8").split("\n").length - 1 : 0);
+			const settled = count();
+			// The panes swap places, each the same size as the other was: the cells stay.
+			await lab.tmux(["swap-pane", "-d", "-s", "=work:.1", "-t", "=work:.2"]);
+			await Bun.sleep(1500);
+			expect(count() - settled).toBeLessThanOrEqual(3 * 2);
+			// No capture-pane for a pane whose cell stayed: two of the three moved, and each is a picture of 3.
+			expect(count() - settled).toBeLessThan(3 * 3);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"stays in a window that another session lets go of, linked into its own",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "alpha", "-n", "linked", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["new-session", "-d", "-s", "zulu", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["link-window", "-s", "=alpha:linked", "-t", "=zulu:"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("linked");
+			await home.open();
+			await lab.tmux(["unlink-window", "-t", "=zulu:linked"]);
+			await Bun.sleep(1000);
+			expect(home.inSidebar()).toBe(false);
+			pty.type("still-in\r");
+			await until(() => showing(lab, "=alpha:linked", "still-in"), "typing in the window still");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"keeps the window's view of a program that hides its cursor where that program is, on its right",
+		async () => {
+			await using lab = new Lab();
+			const hidden = ["sh", "-c", "printf '\\033[?25lRIGHT-PANE'; exec cat"];
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "wide", "-x", "400", "-y", "30", "--", "cat"]);
+			await lab.tmux(["set-option", "-w", "-t", "=work:", "window-size", "manual"]);
+			await lab.tmux(["split-window", "-h", "-t", "=work:", "--", ...hidden]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("wide");
+			await home.open();
+			await until(() => pty.sees("RIGHT-PANE"), "the active pane's program in view");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"learns of the session's prefix also when a pane closed as Home attached, which ended its first picture",
+		async () => {
+			await using lab = new Lab();
+			const real = Bun.which("tmux")!;
+			const bin = lab.path("bin");
+			const closed = lab.path("closed");
+			fs.mkdirSync(bin);
+			fs.writeFileSync(
+				`${bin}/tmux`,
+				`#!/bin/sh\ncase " $* " in *" -C "*) if [ ! -e '${closed}' ]; then : > '${closed}'; '${real}' -L default kill-pane -t %1; fi ;; esac\nexec '${real}' "$@"\n`,
+				{ mode: 0o755 },
+			);
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key Y split-window -h\n");
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "closing", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["split-window", "-d", "-t", "=work:", "--", "cat"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty, undefined, { PATH: `${bin}:${lab.env.PATH}` });
+			await home.listing("closing");
+			await home.open();
+			await until(() => fs.existsSync(closed), "the pane closed as Home attached");
+			await lab.tmux(["set-option", "-t", "work", "prefix", "C-a"]);
+			// tmux tells of a changed option within a second.
+			await Bun.sleep(1500);
+			pty.type("\x01Y");
+			await until(async () => (await panes(lab, "=work:")).length === 2, "the split of the session's prefix");
+		},
+		TEST_MS,
+	);
+});

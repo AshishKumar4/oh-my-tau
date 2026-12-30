@@ -3,16 +3,26 @@
  * named with its process, or to the pane where tmux has the keys after a command before it, in whatever window that
  * is. One entry at a time, across panes and windows: what comes after a command waits for its answer. What cannot reach
  * where it was meant to go is dropped, and the one it came from hears of it; nothing goes anywhere else in its place.
+ *
+ * Every entry takes its place, and where it goes, as the client hands it over: something whose meaning the client
+ * learns only later, such as a key after tmux's prefix while the keys are read, takes a place reserved for it, which
+ * the client fills. So no entry ever waits for one behind it.
  */
 import { type Answer, isSamePane, type PaneRef, type Typed, type WindowPort } from "./workspace";
 
-/** A command in the stream, as what comes behind it names it: its outcome, where tmux has the keys after it. */
+/** A command in the stream, or a place reserved for what the client does, as what comes behind it names it. */
 export interface Ticket {
+	/** Its outcome: where tmux has the keys after the command. Fails with {@link NoCommandError} for what was none. */
 	readonly ran: Promise<Answer>;
+	/** Where what stands behind it goes: where tmux has the keys after it; none when it failed or went nowhere. */
+	readonly keys: Promise<PaneRef | undefined>;
 }
 
 /** Where an entry goes: to a pane, or to the pane tmux answers for a command before it. */
 export type Recipient = { readonly pane: PaneRef } | { readonly behind: Ticket };
+
+/** A command, as the stream runs it on the pane its recipient resolves to; `signal` gives it up. */
+export type Run = (pane: PaneRef, signal: AbortSignal) => Promise<Answer>;
 
 /** What a command that stood behind one that failed hears: it went nowhere, as what was typed there does. */
 export class LostError extends Error {
@@ -21,22 +31,55 @@ export class LostError extends Error {
 	}
 }
 
+/** What a command of a client that left hears: it was given up, or never ran. */
+export class LeftError extends Error {
+	constructor() {
+		super("Given up, as its window was left");
+	}
+}
+
+/** The outcome of a reserved place that held no command. */
+export class NoCommandError extends Error {
+	constructor() {
+		super("No command ran there");
+	}
+}
+
+/** A place in the stream reserved for what the client does, which it fills once, when it knows what that is. */
+export interface Slot {
+	readonly ticket: Ticket;
+	input(typed: Typed): void;
+	command(written: string): void;
+	act(run: Run): void;
+	/** Nothing goes there: what stands behind it goes where it would have gone. */
+	skip(): void;
+}
+
 /** How much of a mouse event waits, as the bytes of its report at most. */
 const MOUSE_BYTES = 16;
 
-interface Kept<Origin> {
-	readonly to: Recipient;
-	readonly origin: Origin;
-	readonly bytes: number;
+/** A ticket's resolvers, as the stream tells it. */
+interface Told {
+	readonly ran: PromiseWithResolvers<Answer>;
+	readonly keys: PromiseWithResolvers<PaneRef | undefined>;
 }
 
-type Entry<Origin> =
-	| (Kept<Origin> & { readonly kind: "typed"; readonly typed: Typed })
-	| (Kept<Origin> & {
-			readonly kind: "command";
-			readonly run: (pane: PaneRef) => Promise<Answer>;
-			readonly done: PromiseWithResolvers<Answer>;
-	  });
+type Body =
+	| { readonly kind: "typed"; readonly typed: Typed }
+	| { readonly kind: "command"; readonly run: Run }
+	| { readonly kind: "skip" }
+	| { readonly kind: "slot"; readonly filled: PromiseWithResolvers<void> };
+
+interface Entry<Origin> {
+	readonly to: Recipient;
+	readonly origin: Origin;
+	body: Body;
+	bytes: number;
+	/** The ticket that stands for it, if one does. */
+	readonly told?: Told;
+	/** Its client left before it ran: a command of it runs no more. */
+	left?: boolean;
+}
 
 function bytesOf(typed: Typed): number {
 	return typed.kind === "key"
@@ -46,17 +89,26 @@ function bytesOf(typed: Typed): number {
 			: Buffer.byteLength(typed.text);
 }
 
+function toldOf(): { told: Told; ticket: Ticket } {
+	const told: Told = { ran: Promise.withResolvers<Answer>(), keys: Promise.withResolvers<PaneRef | undefined>() };
+	// Who waits for it hears how it went; what stands behind it hears through the stream.
+	told.ran.promise.catch(() => undefined);
+	return { told, ticket: { ran: told.ran.promise, keys: told.keys.promise } };
+}
+
 export class InputStream<Origin> {
 	readonly #port: (pane: PaneRef) => WindowPort;
 	readonly #dropped: (origin: Origin) => void;
 	readonly #queue: Entry<Origin>[] = [];
 	readonly #drained = Promise.withResolvers<void>();
+	/** The command that runs now, and its client, which can give it up. */
+	#running: { readonly origin: Origin; readonly controller: AbortController } | undefined;
 	#waiting = 0;
-	#running = false;
+	#pumping = false;
 	#idle: PromiseWithResolvers<void> | undefined;
 	#closing = false;
 
-	/** Delivers through `port`, a window of the pane's server; tells `dropped` of each entry that went nowhere. */
+	/** Delivers through `port`, the window of the pane; tells `dropped` of each entry that went nowhere. */
 	constructor(port: (pane: PaneRef) => WindowPort, dropped: (origin: Origin) => void) {
 		this.#port = port;
 		this.#dropped = dropped;
@@ -68,22 +120,65 @@ export class InputStream<Origin> {
 	}
 
 	input(typed: Typed, to: Recipient, origin: Origin): void {
-		this.#push({ kind: "typed", typed, to, origin, bytes: bytesOf(typed) });
+		this.#push({ body: { kind: "typed", typed }, to, origin, bytes: bytesOf(typed) });
 	}
 
 	/** Runs `written`, commands of a key as `list-keys` writes them, on the pane `on` resolves to. */
 	command(written: string, on: Recipient, origin: Origin): Ticket {
-		return this.#command(pane => this.#port(pane).run(written, pane), Buffer.byteLength(written), on, origin);
+		return this.#withTicket(this.#written(written), Buffer.byteLength(written), on, origin);
 	}
 
 	/** Runs a step of Home's own, `run`, on the pane `on` resolves to, in its place in the stream. */
-	act(run: (pane: PaneRef) => Promise<Answer>, on: Recipient, origin: Origin): Ticket {
-		return this.#command(run, 0, on, origin);
+	act(run: Run, on: Recipient, origin: Origin): Ticket {
+		return this.#withTicket({ kind: "command", run }, 0, on, origin);
+	}
+
+	/** A place for what the client did now, going to `on`, which it fills once it knows what that is. */
+	reserve(on: Recipient, origin: Origin): Slot {
+		const filled = Promise.withResolvers<void>();
+		const { told, ticket } = toldOf();
+		const entry: Entry<Origin> = { body: { kind: "slot", filled }, to: on, origin, bytes: 0, told };
+		this.#push(entry);
+		const fill = (body: Body, bytes: number) => {
+			// Its client left, which skipped it.
+			if (entry.left) return;
+			if (entry.body.kind !== "slot") throw new Error("This place in the stream was filled already");
+			entry.body = body;
+			entry.bytes = bytes;
+			this.#waiting += bytes;
+			filled.resolve();
+		};
+		return {
+			ticket,
+			input: typed => fill({ kind: "typed", typed }, bytesOf(typed)),
+			command: written => fill(this.#written(written), Buffer.byteLength(written)),
+			act: run => fill({ kind: "command", run }, 0),
+			skip: () => fill({ kind: "skip" }, 0),
+		};
+	}
+
+	/**
+	 * `origin` left, or every client without one: a command of its that runs is given up, and those that wait run no
+	 * more; what it typed still goes where it was meant to.
+	 */
+	leave(origin?: Origin): void {
+		const isOf = (of: Origin) => origin === undefined || of === origin;
+		for (const entry of this.#queue) {
+			if (!isOf(entry.origin)) continue;
+			// A place it never filled goes, what stands behind it going where it would have gone.
+			if (entry.body.kind === "slot") {
+				const { filled } = entry.body;
+				entry.body = { kind: "skip" };
+				filled.resolve();
+			}
+			entry.left = true;
+		}
+		if (this.#running && isOf(this.#running.origin)) this.#running.controller.abort(new LeftError());
 	}
 
 	/** Whether nothing it took waits or is on its way. */
 	get isIdle(): boolean {
-		return !this.#running && this.#queue.length === 0;
+		return !this.#pumping && this.#queue.length === 0;
 	}
 
 	/** Settles once all it took so far, and what it takes meanwhile, went out, was answered or was dropped. */
@@ -96,16 +191,18 @@ export class InputStream<Origin> {
 	/** Takes nothing more; settles once all it took went out, was answered or was dropped. */
 	close(): Promise<void> {
 		this.#closing = true;
-		if (!this.#running && this.#queue.length === 0) this.#drained.resolve();
+		if (this.isIdle) this.#drained.resolve();
 		return this.#drained.promise;
 	}
 
-	#command(run: (pane: PaneRef) => Promise<Answer>, bytes: number, on: Recipient, origin: Origin): Ticket {
-		const done = Promise.withResolvers<Answer>();
-		// Who waits for it hears how it went; what stands behind it hears through the stream.
-		done.promise.catch(() => undefined);
-		this.#push({ kind: "command", run, done, to: on, origin, bytes });
-		return { ran: done.promise };
+	#written(written: string): Body {
+		return { kind: "command", run: (pane, signal) => this.#port(pane).run(written, pane, signal) };
+	}
+
+	#withTicket(body: Body, bytes: number, on: Recipient, origin: Origin): Ticket {
+		const { told, ticket } = toldOf();
+		this.#push({ body, to: on, origin, bytes, told });
+		return ticket;
 	}
 
 	#push(entry: Entry<Origin>): void {
@@ -115,56 +212,66 @@ export class InputStream<Origin> {
 		void this.#pump();
 	}
 
-	/** Where `to` goes now: none when it stands behind a command that failed. Its command came before, so it ran. */
+	/** Where `to` goes now: none when it stands behind what failed. What it stands behind came before, so it went. */
 	async #paneOf(to: Recipient): Promise<PaneRef | undefined> {
-		if ("pane" in to) return to.pane;
-		return to.behind.ran.then(
-			answer => answer.pane,
-			() => undefined,
-		);
+		return "pane" in to ? to.pane : to.behind.keys;
 	}
 
 	async #pump(): Promise<void> {
-		if (this.#running) return;
-		this.#running = true;
+		if (this.#pumping) return;
+		this.#pumping = true;
 		try {
 			for (let head = this.#queue[0]; head; head = this.#queue[0]) {
+				// A place the client has not filled yet: what stands behind it waits with it.
+				if (head.body.kind === "slot") await head.body.filled.promise;
 				const pane = await this.#paneOf(head.to);
-				if (head.kind === "command") {
-					this.#take(1);
-					await this.#runCommand(head, pane).finally(() => this.#went([head]));
+				const { body } = head;
+				if (body.kind === "command") {
+					this.#queue.shift();
+					await this.#runCommand(head, body.run, pane).finally(() => this.#went([head]));
+					continue;
+				}
+				if (body.kind === "skip") {
+					this.#queue.shift();
+					this.#settleTyped([head], pane);
 					continue;
 				}
 				// What follows it and goes to the same pane goes with it.
 				let count = 1;
 				while (true) {
 					const next = this.#queue[count];
-					if (next?.kind !== "typed" || !(await this.#isSameRecipient(next.to, head.to, pane))) break;
+					if (next?.body.kind !== "typed" || !(await this.#isSameRecipient(next.to, head.to, pane))) break;
 					count++;
 				}
-				const batch = this.#take(count) as Extract<Entry<Origin>, { kind: "typed" }>[];
-				// A pane no port reaches, as no window of its server is open, takes nothing, as one that ended.
+				const batch = this.#queue.splice(0, count);
+				const typed = batch.flatMap(entry => (entry.body.kind === "typed" ? [entry.body.typed] : []));
+				// A pane no port reaches, as no window of it is open, takes nothing, as one that ended.
 				const delivered =
 					pane !== undefined &&
-					(await Promise.try(() =>
-						this.#port(pane).deliver(
-							pane,
-							batch.map(entry => entry.typed),
-						),
-					).catch(() => false));
+					(await Promise.try(() => this.#port(pane).deliver(pane, typed)).catch(() => false));
 				this.#went(batch);
+				this.#settleTyped(batch, delivered ? pane : undefined);
 				if (delivered) continue;
-				for (const entry of batch) this.#dropped(entry.origin);
+				// Each it came from hears of it once.
+				for (const origin of new Set(batch.map(entry => entry.origin))) this.#dropped(origin);
 				// Without what came before it, what waits for the same pane would mean something else: half a line.
 				if (pane) this.#dropFor(pane);
 			}
 		} finally {
-			this.#running = false;
+			this.#pumping = false;
 			if (this.#queue.length === 0) {
 				this.#idle?.resolve();
 				this.#idle = undefined;
 				if (this.#closing) this.#drained.resolve();
 			}
+		}
+	}
+
+	/** What was typed, or nothing, in places reserved for it: what stands behind them goes to `pane`, or nowhere. */
+	#settleTyped(entries: readonly Entry<Origin>[], pane: PaneRef | undefined): void {
+		for (const { told } of entries) {
+			told?.ran.reject(new NoCommandError());
+			told?.keys.resolve(pane);
 		}
 	}
 
@@ -179,20 +286,16 @@ export class InputStream<Origin> {
 	#dropFor(pane: PaneRef): void {
 		const kept: Entry<Origin>[] = [];
 		for (const entry of this.#queue) {
-			const isFor = entry.kind === "typed" && "pane" in entry.to && isSamePane(entry.to.pane, pane);
+			const isFor = entry.body.kind === "typed" && "pane" in entry.to && isSamePane(entry.to.pane, pane);
 			if (!isFor) {
 				kept.push(entry);
 				continue;
 			}
 			this.#waiting -= entry.bytes;
+			this.#settleTyped([entry], undefined);
 			this.#dropped(entry.origin);
 		}
 		this.#queue.splice(0, this.#queue.length, ...kept);
-	}
-
-	/** Takes `count` entries off the front, to go out now: they wait until they went. */
-	#take(count: number): Entry<Origin>[] {
-		return this.#queue.splice(0, count);
 	}
 
 	/** `entries` went out, or nowhere: they wait no more. */
@@ -201,15 +304,30 @@ export class InputStream<Origin> {
 	}
 
 	/**
-	 * Runs a command on `pane`. One behind a command that failed is dropped, as typing there is; one tmux refuses, or
-	 * that finds its pane changed, says so through its ticket alone.
+	 * Runs a command on `pane`. One behind a command that failed is dropped, as typing there is; one tmux refuses, that
+	 * finds its pane changed, or whose client left, says so through its ticket alone.
 	 */
-	async #runCommand(entry: Extract<Entry<Origin>, { kind: "command" }>, pane: PaneRef | undefined): Promise<void> {
+	async #runCommand(entry: Entry<Origin>, run: Run, pane: PaneRef | undefined): Promise<void> {
+		const told = entry.told!;
+		const fail = (error: unknown) => {
+			told.ran.reject(error);
+			told.keys.resolve(undefined);
+		};
 		if (!pane) {
-			entry.done.reject(new LostError());
-			this.#dropped(entry.origin);
-			return;
+			fail(new LostError());
+			return this.#dropped(entry.origin);
 		}
-		await Promise.try(() => entry.run(pane)).then(entry.done.resolve, entry.done.reject);
+		if (entry.left) return fail(new LeftError());
+		const controller = new AbortController();
+		this.#running = { origin: entry.origin, controller };
+		try {
+			const answer = await Promise.try(() => run(pane, controller.signal));
+			told.ran.resolve(answer);
+			told.keys.resolve(answer.pane);
+		} catch (error) {
+			fail(error);
+		} finally {
+			this.#running = undefined;
+		}
 	}
 }

@@ -260,6 +260,18 @@ describe("the alternate screen drawn by changed columns", () => {
 		}
 	});
 
+	it("draws from a character of ambiguous width on, which a terminal set so draws wide", () => {
+		// Box lines, arrows, Greek and accented letters: narrow here and in tmux, wide where the terminal says so.
+		for (const ambiguous of ["─", "→", "α", "é"]) {
+			const vt = new Vt({ columns: 20, rows: 1 });
+			show(vt, [`a${ambiguous}v1`]);
+			const mark = vt.writes.length;
+			show(vt, [`a${ambiguous}v2`]);
+			expect(vt.since(mark)).toContain(`${ambiguous}v2`);
+			expect(vt.since(mark)).not.toContain("a");
+		}
+	});
+
 	it("draws a row whole whose style the state cannot tell, such as a font", () => {
 		const vt = new Vt({ columns: 20, rows: 1 });
 		show(vt, ["\x1b[11mfancy\x1b[10m text 1"]);

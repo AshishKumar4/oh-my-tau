@@ -8,7 +8,7 @@ import type { Signal } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import { commands, type Reply, type TmuxControl } from "./tmux-control";
 import { all, guardedLine } from "./tmux-input";
-import { layoutText, panePlaces, parseLayout, scaleLayout, smallest } from "./tmux-layout";
+import { layoutText, panePlaces, parseLayout, scaleLayout, smallest, tmuxResize } from "./tmux-layout";
 import { commandText, FIELD, type Target, tmux } from "./tmux-server";
 
 /**
@@ -30,6 +30,8 @@ const LAYOUT_IS_ITS = `#{&&:#{${SIZED_LAYOUT}},#{==:#{s/ .*//:${SIZED_LAYOUT}},#
 const LAYOUT_BEFORE = `#{s/^[^ ]* ([^ ]*).*/\\1/:${SIZED_LAYOUT}}`;
 /** Whether the panes are as the sizer's size laid them out, as its layouts name it. */
 const AS_LAID_OUT = `#{==:#{window_layout},#{s/^[^ ]* [^ ]* //:${SIZED_LAYOUT}}}`;
+/** Whether the sizer's layouts still hold its own: once the user laid the panes out anew, they are theirs. */
+const LAYOUT_HELD = `#{!=:#{s/^[^ ]* [^ ]* //:${SIZED_LAYOUT}},-}`;
 /** The window's size of a sizer's, as the third part of its mark names it. */
 const MARKED_SIZE = `#{&&:#{==:#{window-size},manual},#{==:#{window_width}x#{window_height},#{s/^[^ ]+ [^ ]+ ([^ ]+).*/\\1/:${SIZED_BY}}}}`;
 /** The size the window had before the first sizer, as the second part of its mark names it. */
@@ -49,6 +51,11 @@ function inOrder(ids: readonly string[]): string {
 }
 
 const isSameOrder = (a: readonly string[], b: readonly string[]) => a.join(" ") === b.join(" ");
+
+/** `text` as a format takes it as it is: its `#`, `,` and `}` escaped, which a layout holds. */
+function literal(text: string): string {
+	return text.replace(/[#,}]/g, char => `#${char}`);
+}
 
 /**
  * The commands that give a window the sizer `sizer` sized, by its mark `mark` and its layouts `layouts`, its own size
@@ -111,15 +118,36 @@ export function unsizing(window: string, serverPid: string, mark: string, sizer:
 	return ["if-shell", "-F", "-t", window, same, back, onlyMark];
 }
 
-/** The commands that take away layouts an older Home left beside no mark of its own, on `window`. */
-export function unlayout(window: string): string[] {
+/**
+ * The commands that take away the layouts a Home left beside no mark of its own on `window`, as an older Home leaves
+ * them when it gave back the size of a sizer that ended, but not the layout: knowing nothing of it. The panes are laid
+ * out as before that sizer too, when they are still just what tmux made of the sizer's layout as the size went back,
+ * the same panes in the same order.
+ */
+export function unlayout(window: string, layouts: string): string[] {
+	const [, before = "-", ours = "-"] = layouts.split(" ");
+	const unset = commandText(["set-option", "-wu", "-t", window, SIZED_LAYOUT]);
+	const noMark = `#{?#{${SIZED_BY}},0,#{?#{${SIZER}},0,1}}`;
+	const back = before !== "-" && ours !== "-" ? parseLayout(before) : undefined;
+	const sized = ours !== "-" ? parseLayout(ours) : undefined;
+	if (!back || !sized) return ["if-shell", "-F", "-t", window, noMark, unset];
+	// What tmux made of the sizer's layout as the older Home gave back the size before it.
+	const givenBack = layoutText(tmuxResize(sized, back.columns, back.rows));
 	return [
 		"if-shell",
 		"-F",
 		"-t",
 		window,
-		`#{?#{${SIZED_BY}},0,1}`,
-		commandText(["set-option", "-wu", "-t", window, SIZED_LAYOUT]),
+		noMark,
+		commandText([
+			"if-shell",
+			"-F",
+			"-t",
+			window,
+			all(`#{==:#{window_layout},${literal(givenBack)}}`, inOrder(orderOf(before))),
+			commandText(["select-layout", "-t", window, before], ["set-option", "-wu", "-t", window, SIZED_LAYOUT]),
+			unset,
+		]),
 	];
 }
 
@@ -188,8 +216,34 @@ export class WindowSize {
 	}
 
 	/**
+	 * What a step that may change the panes does first while this sizer holds the window: if the user laid them out
+	 * anew since, elsewhere, the layouts are theirs from then on, and nothing gives back those before.
+	 */
+	beforeCommand(): string[] {
+		const mark = this.#mark;
+		if (!this.#holding.peek() || !mark) return [];
+		const window = this.#window;
+		return [
+			commandText([
+				"if-shell",
+				"-F",
+				"-t",
+				window,
+				all(
+					`#{==:#{${SIZER}},${this.owner}}`,
+					`#{==:#{${SIZED_BY}},${mark}}`,
+					LAYOUT_IS_ITS,
+					LAYOUT_HELD,
+					`#{?${AS_LAID_OUT},0,1}`,
+				),
+				commandText(["set-option", "-w", "-t", window, SIZED_LAYOUT, `${this.owner} - -`]),
+			]),
+		];
+	}
+
+	/**
 	 * What a step that changes the panes adds while this sizer holds the window: how its command laid them out is the
-	 * sizer's from then on, as long as its marks are still there.
+	 * sizer's from then on, as long as its marks are still there, and the layouts its own.
 	 */
 	afterCommand(): string[] {
 		const mark = this.#mark;
@@ -201,7 +255,7 @@ export class WindowSize {
 				"-F",
 				"-t",
 				window,
-				all(`#{==:#{${SIZER}},${this.owner}}`, `#{==:#{${SIZED_BY}},${mark}}`, LAYOUT_IS_ITS),
+				all(`#{==:#{${SIZER}},${this.owner}}`, `#{==:#{${SIZED_BY}},${mark}}`, LAYOUT_IS_ITS, LAYOUT_HELD),
 				commandText([
 					"set-option",
 					"-w",
