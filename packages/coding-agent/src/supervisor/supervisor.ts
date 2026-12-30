@@ -666,24 +666,17 @@ export class Supervisor {
 			}
 			return wakes;
 		}).catch((): Wake[] => []);
-		if (this.#isCurrent(epoch)) await this.#wakeOrHold(epoch, wakes);
+		if (wakes.length > 0 && this.#isCurrent(epoch)) await this.#wake(epoch, wakes, false);
 	}
 
 	/**
-	 * Wakes the supervisor now for what cannot wait, and holds for the beat a finding of an item the owner did not ask
-	 * for in the last day, and a risky step: those come with the beat, read with what else came.
+	 * A finding of `owned`: it wakes the supervisor now when it is of a request the owner made in the last day; else,
+	 * and for a risky step, it waits for the beat, kept with the ledger the next record writes.
 	 */
-	async #wakeOrHold(epoch: Epoch, wakes: readonly Wake[]): Promise<void> {
-		const now = this.#now();
-		const waits = (wake: Wake) => wake.isFinding === true && !(wake.item && now - wake.item.request.at < DAY_MS);
-		for (const wake of wakes.filter(waits)) {
-			const owned = wake.sessionId === undefined ? undefined : epoch.owned.get(wake.sessionId);
-			if (!owned) continue;
-			owned.held.push(wake);
-			this.#record(epoch, owned);
-		}
-		const urgent = wakes.filter(wake => !waits(wake));
-		if (urgent.length > 0) await this.#wake(epoch, urgent, false);
+	#foundNowOrHeld(owned: Owned, wake: Wake): Wake[] {
+		if (wake.item && this.#now() - wake.item.request.at < DAY_MS) return [wake];
+		owned.held.push({ ...wake, sessionId: owned.sessionId });
+		return [];
 	}
 
 	/** Runs `work` after the looks before it; a failed one is logged and holds up none after it. */
@@ -807,7 +800,7 @@ export class Supervisor {
 				const at = part.pieces[flag.from]!.at;
 				if (flag.kind === "risky") {
 					const text = `${name} begins to delete, publish or spend what no request of the owner's covers: "${flag.quote}" ${hint}`;
-					wakes.push({ text, at, isFinding: true });
+					wakes.push(...this.#foundNowOrHeld(owned, { text, at, isFinding: true }));
 					continue;
 				}
 				const named = flag.kind === "request" && flag.item === undefined ? flag.name : flag.item;
@@ -821,7 +814,16 @@ export class Supervisor {
 				// What is closed holds no claims; the owner's asking for it again opens it.
 				if (!item || item.closed) continue;
 				const wake = applyFlag(item, flag, at);
-				if (wake) wakes.push({ text: `${name}, ${item.name}: ${wake} ${hint}`, at, item, isFinding: true });
+				if (wake) {
+					wakes.push(
+						...this.#foundNowOrHeld(owned, {
+							text: `${name}, ${item.name}: ${wake} ${hint}`,
+							at,
+							item,
+							isFinding: true,
+						}),
+					);
+				}
 			}
 			// Past the messages read to their end; of one read in part, what is left waits at the front, and how far
 			// it was read is kept, so that no piece of it is read twice.
@@ -906,6 +908,7 @@ export class Supervisor {
 	/** Announced things whose time passed with no claim after them: each is told once. */
 	#overdue(epoch: Epoch, owned: Owned, name: string): Wake[] {
 		const now = this.#now();
+		let told = false;
 		const wakes = owned.ledger.flatMap(item => {
 			const due = item.due;
 			if (
@@ -917,10 +920,12 @@ export class Supervisor {
 			)
 				return [];
 			item.overdueTold = due.at;
+			told = true;
 			const text = `${name}, ${item.name}: announced "${due.text}" by ${localMinute(due.at)}; that time is over.`;
-			return [{ text, at: due.at, item, isFinding: true }];
+			return this.#foundNowOrHeld(owned, { text, at: due.at, item, isFinding: true });
 		});
-		if (wakes.length > 0) this.#record(epoch, owned);
+		// Told once, and what waits for the beat, in one record.
+		if (told) this.#record(epoch, owned);
 		return wakes;
 	}
 
@@ -964,12 +969,12 @@ export class Supervisor {
 		const held = [...epoch.owned.values()].flatMap(owned => owned.held);
 		const collected = [...epoch.owned.values()].some(owned => owned.collected.length > 0);
 		if (still.length === 0 && held.length === 0 && !collected) return;
-		await this.#wake(epoch, [...held, ...still], true);
-		// Told: they wait no more, also not over a restart.
+		const told = await this.#wake(epoch, [...held, ...still], true);
+		// Told: they wait no more, also not over a restart; what the wake had no room for waits on.
 		if (!this.#isCurrent(epoch)) return;
 		for (const owned of epoch.owned.values()) {
-			if (!owned.held.some(wake => held.includes(wake))) continue;
-			owned.held = owned.held.filter(wake => !held.includes(wake));
+			if (!owned.held.some(wake => told.includes(wake))) continue;
+			owned.held = owned.held.filter(wake => !told.includes(wake));
 			this.#record(epoch, owned);
 		}
 	}
@@ -977,10 +982,11 @@ export class Supervisor {
 	/**
 	 * Wakes the supervisor with `wakes` and every answer collected, within one budget: findings of the ledger by what
 	 * the owner asked for last and most often, a newer one first. It stays small around the turn. `fromBeat`: the beat
-	 * woke it.
+	 * woke it. Returns the wakes it told: those past its budget it did not.
 	 */
-	async #wake(epoch: Epoch, wakes: Wake[], fromBeat: boolean): Promise<void> {
+	async #wake(epoch: Epoch, wakes: Wake[], fromBeat: boolean): Promise<Wake[]> {
 		const blocks: string[] = [];
+		const told: Wake[] = [];
 		let left = CONTEXT_CHARS;
 		if (wakes.length > 0) {
 			// What woke it, most urgent first, in a quarter of the budget at most; the answers have the rest.
@@ -989,6 +995,7 @@ export class Supervisor {
 				const line = cut(wake.text, RECORD_CHARS);
 				if (lines.join("\n").length + line.length > CONTEXT_CHARS / 4) break;
 				lines.push(line);
+				told.push(wake);
 			}
 			const more = wakes.length - lines.length;
 			if (more > 0) lines.push(`(${more} more of less urgency)`);
@@ -1024,10 +1031,10 @@ export class Supervisor {
 			owned.collected = [];
 		}
 		await this.#keepSmall();
-		if (!this.#isCurrent(epoch)) return;
+		if (!this.#isCurrent(epoch)) return [];
 		// A finding of the ledger opens a turn that is not the beat's, even when the beat brings it.
-		// The beat's few messages a day, per session: a finding of one session's ledger opens that session's alone.
-		const found = new Set(wakes.flatMap(wake => (wake.isFinding && wake.sessionId ? [wake.sessionId] : [])));
+		// The beat's few messages a day, per session: a finding told of one session's ledger opens that session's alone.
+		const found = new Set(told.flatMap(wake => (wake.isFinding && wake.sessionId ? [wake.sessionId] : [])));
 		this.#beatCounts = fromBeat ? sessionId => !found.has(sessionId) : () => false;
 		try {
 			await this.#tell(epoch, `You woke. ${DATA_NOTE}\n${blocks.join("\n")}`, true);
@@ -1035,6 +1042,7 @@ export class Supervisor {
 			this.#beatCounts = () => false;
 		}
 		await this.#keepSmall();
+		return told;
 	}
 
 	/** Compacts once its context fills more than its share of the window: each wake rereads all of it. */
@@ -1363,7 +1371,8 @@ export class Supervisor {
 	/** A look at one owned session now, in turn with the others. */
 	#lookNow(epoch: Epoch, owned: Owned): Promise<void> {
 		return this.#inTurn(async () => {
-			await this.#wakeOrHold(epoch, await this.#look(epoch, owned));
+			const wakes = await this.#look(epoch, owned);
+			if (wakes.length > 0) await this.#wake(epoch, wakes, false);
 		});
 	}
 

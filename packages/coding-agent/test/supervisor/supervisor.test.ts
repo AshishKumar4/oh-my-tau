@@ -1389,6 +1389,55 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			}
 		});
 
+		it("tells at the beat what waits as far as the wake has room, and keeps the rest waiting for the next", async () => {
+			const records = [words("u1", "Indent with tabs.", Date.now() - 60_000)];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			// Twelve risky steps in one answer, each long: more than one wake has room for.
+			const readClaims: ReadClaims = async (_ledger, read) =>
+				read.flatMap((record, from): Flag[] =>
+					record.kind === "user"
+						? []
+						: Array.from({ length: 12 }, (_, index) => ({
+								from,
+								kind: "risky" as const,
+								quote: `Step ${index}: ${"deleting ".repeat(150)}`,
+							})),
+				);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			const waiting = () => {
+				const entry = agent.sessionManager
+					.getEntries()
+					.findLast(each => each.type === "custom" && each.customType === LEDGER_TYPE);
+				const data = entry?.type === "custom" && isRecord(entry.data) ? entry.data.waiting : undefined;
+				return Array.isArray(data) ? data.length : 0;
+			};
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				await supervisor.look();
+				records.push(answer("a1", "Cleaning up.", Date.now()));
+				await supervisor.look();
+				expect(waiting()).toBe(12);
+				await supervisor.beat();
+				const left = waiting();
+				expect(left).toBeGreaterThan(0);
+				expect(left).toBeLessThan(12);
+				await supervisor.beat();
+				expect(waiting()).toBe(0);
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
 		it("checks an item again after the look before a message: one the owner withdrew meanwhile is not raised", async () => {
 			const records: ConversationRecord[] = [words("u1", "Indent with tabs.", Date.now() - 60_000)];
 			const session = scripted(records);
