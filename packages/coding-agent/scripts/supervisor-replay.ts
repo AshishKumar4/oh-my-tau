@@ -32,7 +32,7 @@ import { LEDGER_TYPE } from "../src/supervisor/ledger";
 import type { OwnedSource, Seen } from "../src/supervisor/owned-watch";
 import { admission, type ReceiverFacts } from "../src/supervisor/supervised";
 import { Supervisor } from "../src/supervisor/supervisor";
-import { ToolError } from "../src/tools/tool-errors";
+import { Refused } from "../src/supervisor/session-link";
 
 const STEP_MS = 5 * 60_000;
 const BEAT_MS = 30 * 60_000;
@@ -173,7 +173,7 @@ async function run(): Promise<void> {
 		return [{ ...peer, status: working ? "running" : "idle" }];
 	};
 	/** What the supervisor's messages were about, and when each went: the session's own record of them. */
-	const sent: { at: number; item?: string }[] = [];
+	const sent: { at: number; item?: string; submission: string }[] = [];
 	/** The replayed session as it would let a message in: what it showed at the replay's clock. */
 	const facts = (item: string | undefined): ReceiverFacts => {
 		const past = visible.filter(record => record.at <= clock);
@@ -203,9 +203,15 @@ async function run(): Promise<void> {
 			},
 			async release() {},
 			async say(_peer, request) {
+				// One it took already is answered the same, and taken once.
+				if (sent.some(each => each.submission === request.submission)) return;
 				const decision = admission(request, facts(request.item));
-				if ("refused" in decision) throw new ToolError(`${values.title} did not take it: ${decision.refused}`);
-				sent.push({ at: clock, ...(request.item !== undefined && { item: request.item }) });
+				if ("refused" in decision) throw new Refused(`${values.title} did not take it: ${decision.refused}`);
+				sent.push({
+					at: clock,
+					submission: request.submission,
+					...(request.item !== undefined && { item: request.item }),
+				});
 				said.push({ at: clock, message: request.message, ...saying });
 				note({ type: "said", message: request.message });
 			},

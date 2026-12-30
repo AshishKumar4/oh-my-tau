@@ -5,15 +5,17 @@
  * The owner assigns a supervisor through this session's own socket (`/supervise` in the supervisor, Home later). The
  * record names this conversation, so a fork, which is another conversation, has none; the newest record in the file
  * holds, on whatever branch the session is, so going back to an older one does not bring back a revoked supervisor.
- * The supervisor gets a token here, and only a message with it is a supervisor's: this session sets `sentBy` itself,
- * from the record. A supervisor that this session supervises, however far up, is refused: no cycle.
+ * The supervisor gets a token here, and only a message with it and the supervisor's own conversation id is a
+ * supervisor's: this session sets `sentBy` itself, from the record; a fork of the supervisor, another conversation, has
+ * none. No chains: a session that supervises others cannot be supervised, and one that is supervised cannot supervise,
+ * each side knowing it from its own records, whether the other runs or not.
  */
 import * as crypto from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { MeshPeer } from "../irc/mesh-protocol";
 import type { AgentSession } from "../session/agent-session";
 import { conversationEntryMessage, userWordsOf } from "../session/conversation";
 import type { SessionEntry } from "../session/session-entries";
+import { supervisionOf } from "./supervision";
 
 /** Custom entry: who supervises the conversation `supervised` from `since`; `supervisor: null` ends it. */
 export const SUPERVISED_BY_TYPE = "supervised-by";
@@ -54,6 +56,16 @@ function isSupervisorMessage(value: unknown): value is SupervisorMessage {
 		typeof value.submission === "string" &&
 		(value.item === undefined || typeof value.item === "string")
 	);
+}
+
+/** Who supervises the conversation `conversation` by the journal `entries`: the newest record; none for nobody. */
+export function supervisorOfEntries(entries: readonly SessionEntry[], conversation: string): string | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom" || entry.customType !== SUPERVISED_BY_TYPE || !isSupervisedBy(entry.data)) continue;
+		if (entry.data.supervised === conversation) return entry.data.supervisor ?? undefined;
+	}
+	return undefined;
 }
 
 const digest = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
@@ -127,7 +139,6 @@ export interface Terminal {
 
 export class Supervised {
 	readonly #session: AgentSession;
-	readonly #room: () => readonly MeshPeer[];
 	/** How long nothing of a supervisor's goes in after the owner's last message. */
 	readonly quietMs: number;
 	/** The record found in the entries read so far: what is appended is read when asked, entries read anew anew. */
@@ -135,9 +146,8 @@ export class Supervised {
 		| { entries: readonly SessionEntry[]; conversation: string; scanned: number; record?: SupervisedBy }
 		| undefined;
 
-	constructor(session: AgentSession, room: () => readonly MeshPeer[], quietMs = OWNER_QUIET_MS) {
+	constructor(session: AgentSession, quietMs = OWNER_QUIET_MS) {
 		this.#session = session;
-		this.#room = room;
 		this.quietMs = quietMs;
 	}
 
@@ -171,52 +181,97 @@ export class Supervised {
 	}
 
 	/**
-	 * Makes `supervisor` this session's supervisor, in place of one before, and gives it its token and since when it
-	 * holds. Refused for this session itself and for a supervisor this session supervises, however far up.
+	 * Makes `supervisor` the supervisor of `conversation`, this session's, in place of `prior` (null: none), and gives
+	 * it its token and since when it holds. Refused when another conversation is open, when another holds it than
+	 * `prior`, when this session supervises others, and for itself: no chains, by this session's own records. Checked
+	 * again once the file is there, right before the record is written.
 	 */
-	async assign(supervisor: string): Promise<{ token: string; since: number }> {
-		const conversation = this.#conversation;
-		if (supervisor === conversation) throw new Error("A session cannot supervise itself.");
-		const room = this.#room();
-		const seen = new Set<string>();
-		for (let above: string | undefined = supervisor; above !== undefined && !seen.has(above);) {
-			seen.add(above);
-			above = room.find(peer => peer.sessionId === above)?.supervisedBy?.supervisor;
-			if (above === conversation) throw new Error("This session supervises that one: it cannot supervise this.");
-		}
+	async assign(request: { supervisor: string; conversation: string; prior: string | null }): Promise<{
+		token: string;
+		since: number;
+	}> {
+		const check = () => {
+			const { supervisor, conversation, prior } = request;
+			if (conversation !== this.#conversation) throw new Error("Another conversation is open there now.");
+			if (supervisor === conversation) throw new Error("A session cannot supervise itself.");
+			const own = supervisionOf(this.#session.sessionManager.getEntriesView(), conversation);
+			if (own && own.owns.length > 0)
+				throw new Error("It supervises other sessions itself: it cannot be supervised.");
+			const holder = this.#record()?.supervisor ?? null;
+			if (holder !== prior) {
+				throw new Error(
+					holder === null ? "Nobody supervises it now: ask again." : "Another supervisor holds it now: ask again.",
+				);
+			}
+		};
+		check();
+		await this.#session.sessionManager.ensureOnDisk();
+		check();
 		const token = crypto.randomUUID();
 		const since = Date.now();
-		await this.#write({ supervised: conversation, supervisor, since, token: digest(token) });
+		await this.#write({
+			supervised: request.conversation,
+			supervisor: request.supervisor,
+			since,
+			token: digest(token),
+		});
 		return { token, since };
 	}
 
-	/** Ends the supervision `token` belongs to; nothing when another supervisor holds this session now. */
-	async release(token: string): Promise<void> {
-		const record = this.#record();
-		if (!record?.supervisor || record.token !== digest(token)) return;
-		await this.#write({ supervised: this.#conversation, supervisor: null, since: Date.now() });
+	/**
+	 * Ends the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another holds it now,
+	 * or another conversation is open. Checked again once the file is there.
+	 */
+	async release(request: { supervisor: string; conversation: string; token: string }): Promise<void> {
+		const holds = () => {
+			const record = this.#record();
+			return (
+				request.conversation === this.#conversation &&
+				record?.supervisor === request.supervisor &&
+				record.token === digest(request.token)
+			);
+		};
+		if (!holds()) return;
+		await this.#session.sessionManager.ensureOnDisk();
+		if (!holds()) return;
+		await this.#write({ supervised: request.conversation, supervisor: null, since: Date.now() });
 	}
 
-	/** On disk before anyone is told: a session without a file gets one now. */
+	/** Appended and on disk before anyone is told. */
 	async #write(record: SupervisedBy): Promise<void> {
 		const manager = this.#session.sessionManager;
-		await manager.ensureOnDisk();
 		manager.appendCustomEntry(SUPERVISED_BY_TYPE, record);
 		await manager.flush();
+	}
+
+	/** Whether a supervisor's message numbered `submission` was let in here already. */
+	knows(submission: string): boolean {
+		return this.#session.sessionManager
+			.getEntriesView()
+			.some(
+				entry =>
+					entry.type === "custom" &&
+					entry.customType === SUPERVISOR_MESSAGE_TYPE &&
+					isSupervisorMessage(entry.data) &&
+					entry.data.submission === submission,
+			);
 	}
 
 	/**
 	 * Lets a supervisor's message in, in one step with nothing between the check and its entry: the id of the
 	 * supervisor the token belongs to, or why not. The message has to go in at once after this.
 	 */
-	admit(request: Admission & { token: string; submission: string }, terminal: Terminal): Decision {
+	admit(request: Admission & { supervisor: string; token: string; submission: string }, terminal: Terminal): Decision {
 		const record = this.#record();
 		const branch = this.#session.sessionManager.getBranch();
 		const decision = admission(
 			request,
 			{
 				conversation: this.#conversation,
-				supervisor: record?.token === digest(request.token) ? (record.supervisor ?? undefined) : undefined,
+				supervisor:
+					record?.supervisor === request.supervisor && record.token === digest(request.token)
+						? request.supervisor
+						: undefined,
 				now: Date.now(),
 				typing: terminal.typing(),
 				waiting: terminal.pending() || this.#isOnItsWay(),
@@ -237,16 +292,12 @@ export class Supervised {
 	}
 
 	/**
-	 * A message is on its way into the conversation: a steer being prepared or queued, the owner's words queued to follow,
-	 * or a numbered message a client sent (`taken`).
+	 * A message waits for the agent: in its line as the session tells it (`status.waiting`: taken for the running
+	 * response, delivering, held aside, queued), a steer still being prepared, or a numbered one on its way (`taken`).
 	 */
 	#isOnItsWay(): boolean {
 		const session = this.#session;
-		return (
-			session.hasQueuedSteering() ||
-			session.agent.peekFollowUpQueue().some(message => userWordsOf(message) !== undefined) ||
-			session.taken.list().length > 0
-		);
+		return session.getWaitingMessages().length > 0 || session.hasQueuedSteering() || session.taken.list().length > 0;
 	}
 
 	/** The agent's `ask` runs. */
@@ -308,8 +359,8 @@ export function supervisedOf(session: AgentSession): Supervised | undefined {
 }
 
 /** Lets `session` be supervised through its socket; returns the undoing. */
-export function bindSupervised(session: AgentSession, room: () => readonly MeshPeer[], quietMs?: number): Supervised {
-	const bound = new Supervised(session, room, quietMs);
+export function bindSupervised(session: AgentSession, quietMs?: number): Supervised {
+	const bound = new Supervised(session, quietMs);
 	supervised.set(session, bound);
 	return bound;
 }

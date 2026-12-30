@@ -225,7 +225,7 @@ export class SessionClient {
 				return this.#edit(command);
 
 			case "supervise_assign": {
-				const held = await this.#supervised(command).assign(command.supervisor);
+				const held = await this.#supervised(command).assign(command);
 				agentMesh()?.republish();
 				const by = agentMesh()
 					?.peers({ allProjects: true })
@@ -234,7 +234,7 @@ export class SessionClient {
 				return rpcSuccess(id, command.type, held);
 			}
 			case "supervise_release":
-				await this.#supervised(command).release(command.token);
+				await this.#supervised(command).release(command);
 				agentMesh()?.republish();
 				return rpcSuccess(id, command.type);
 			case "supervisor_say":
@@ -303,7 +303,10 @@ export class SessionClient {
 		return this.#gate.enqueue(async () => {
 			const { id, type, message, submission } = command;
 			if (!message.trim()) return rpcError(id, type, "An empty message has nothing to say");
-			const admitted = this.#supervised(command).admit(command, this.#terminal);
+			const supervised = this.#supervised(command);
+			// One the session took already, on its way or let in: the same answer, and nothing more (CONTRACT 3c).
+			if (this.#ctx.session.taken.knows(submission) || supervised.knows(submission)) return rpcSuccess(id, type);
+			const admitted = supervised.admit(command, this.#terminal);
 			if ("refused" in admitted) return rpcError(id, type, admitted.refused);
 			// Taken as a numbered message is (CONTRACT 3c): on its way until its entry is written, or it is dropped.
 			const release = this.#ctx.session.taken.take(submission, message);

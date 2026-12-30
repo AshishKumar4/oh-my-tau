@@ -1,29 +1,30 @@
 # Supervisor sessions
 
-A supervisor is an ordinary terminal session that owns other sessions and keeps them on what the user asked, as the user would by hand: it asks for status, has them reread the user's words, tells them to go on, and corrects their course with the user's own words. Another supervisor can own it, but never one it supervises itself.
+A supervisor is an ordinary terminal session that owns other sessions and keeps them on what the user asked, as the user would by hand: it asks for status, has them reread the user's words, tells them to go on, and corrects their course with the user's own words. There are no chains: a session that supervises is supervised by nobody, and one that is supervised supervises nobody.
 
 ## Who supervises whom
 
-The supervised session knows; nobody else decides. `/supervise` in the supervisor lists the running sessions; `/supervise 1, 3` or `/supervise api, web` asks each of those, through its own socket (`supervise_assign`), to take this conversation as its supervisor, in place of the ones before; `/supervise off` lets go of all (`supervise_release`). The session writes a `supervised-by` entry naming its own conversation id, the supervisor's, and since when, and gives the supervisor a token. That record holds:
+The supervised session knows; nobody else decides. `/supervise` in the supervisor lists the running sessions; `/supervise 1, 3` or `/supervise api, web` asks each of those, through its own socket (`supervise_assign`), to take this conversation as its supervisor, naming the conversation it means and the supervisor it takes over from, as the user saw them; `/supervise off` lets go of all (`supervise_release`). The session checks both, and again once its file is there, then writes a `supervised-by` entry naming its own conversation id, the supervisor's, and since when, and gives the supervisor a token. That record holds:
 
 - for that conversation only: a fork is another conversation, which nobody supervises;
 - as the newest in its file, whatever branch the session is on: going back to a branch from before a release brings no supervisor back;
 - for one supervisor at a time: a new assignment replaces the one before, and the room shows it (`supervisedBy` with its time in the mesh state). A supervisor that sees another hold its session since after its own assignment lets it go and tells the user;
-- never in a cycle: a session refuses a supervisor that it supervises, however far up.
+- for that supervisor's conversation only: its messages carry its conversation id beside the token, so a fork of the supervisor, which copied the token, is not it;
+- without chains: a session that supervises others refuses to be supervised, and a supervised one refuses to supervise, each by its own journal, whether the other side runs or not.
 
-The supervisor keeps what it owns, with each token, in a `supervision` entry bound to its own conversation id; a fork of the supervisor takes up nothing of it. Assigning is the user's act: any of their clients may do it (Home later), a model only through raw shell, as with any file it can edit.
+The supervisor keeps what it owns, with each token, in a `supervision` entry bound to its own conversation id; a fork of the supervisor takes up nothing of it. A session it let go of while that did not run is told once it runs again. Every client connected to a session is the user's, so assigning needs nothing more: any of their clients may do it (Home later), a model only through raw shell, as with any file it can edit.
 
 ## What it sees
 
 Of each owned session only its conversation layer: the user's words and the session's main answers, read from its file as it grows, on from the last entry read, also across a file written anew and a session that moved. No tool calls, no interim text, so its context fills slowly. When it starts owning, and after its own compaction, it is shown the newest of each session and its ledger within one budget. The user's words to an owned session come into its context as they are sent, and wake nothing; the answers are collected.
 
-All of it is data: it reaches the supervisor's model as a user turn written by an agent, like another agent's message, never as developer or system instructions, and every word of the sessions stands inside `<supervised session=… part=…>` delimiters that no word of theirs can close. Every message to the model is bounded before it is built.
+All of it is data: it reaches the supervisor's model as a user turn written by an agent, like another agent's message, never as developer or system instructions, and every word of the sessions stands inside `<supervised session=… part=…>` delimiters that no word of theirs can close. One budget bounds every input before it is built: the view and its ledger, the user's words, the wakes, a `read`, and the small model's input, which reads long stretches in parts. The user's newest words to a session stand in the view however old they are; the supervisor has read them only once they stood in its model's input.
 
 ## The ledger
 
-What goes wrong in a long session is less that it forgets than that nobody holds its claims against the request and its proof. So the supervisor keeps a ledger of each owned session (`supervision-ledger` entries in its journal, the newest per session holding): each request of the user's in their own words, checked word for word, and how often they asked; what the session last claimed of it, in its own words, checked against its answers; the proof the supervisor saw itself; the figures the session gave; and what it announced by when. The ledger comes with the view at the start and after the supervisor's own compaction.
+What goes wrong in a long session is less that it forgets than that nobody holds its claims against the request and its proof. So each owned session has a ledger (`supervision-ledger` entries in the supervisor's journal, the newest per session holding): each request of the user's in their own words, and how often they asked; what the session last claimed of it, in its own words; the proof the supervisor saw itself; the figures the session gave; and what it announced, when, and by when. The requests come in by code, not by the supervisor's memory: a small model reads every message of the user's to the session, also those before the supervision in its first view, and each request goes in, new under a name it gives, or as an item asked again (which counts, and opens a closed one); what the user withdraws closes. The supervisor merges items that are one request and closes what is settled, but leaves none out: a closed item leaves the view, and older items sink to a line of names. The ledger comes with the view at the start and after the supervisor's own compaction.
 
-A small model (the `smol` role, within the auxiliary-model policy: with `models.offline` only the supervisor's own provider) reads what a session with a ledger says against it: the user's words and an answer to them at once, answers to notices together, 20 of them or after 10 minutes, whichever comes first. It flags a claim of done, a figure (and whether it is the last one again in other words), an announcement with its time, a comparison with another baseline, the user asking for an item again, and the session beginning to delete, publish or spend what no request covers. A flag is kept only where the words hold its quote. Code wakes the supervisor for done without a proof it has seen, the same figure twice, another baseline, an announced thing whose time is over (once), and a risky step. The flags are hints: the supervisor looks itself before it says anything. A failed model flags nothing; the beat catches the rest.
+The small model (the `smol` role, within the auxiliary-model policy: with `models.offline` only the supervisor's own provider) reads the session's answers against the ledger too: an answer to the user at once, answers to notices together, 20 of them or after 10 minutes, whichever comes first. It flags a claim of done, a figure (and whether it is the last one again in other words), an announcement with its time, a comparison with another baseline, and the session beginning to delete, publish or spend what no request covers. A flag is kept only where the words hold its quote: the user's own words, never a question they answered or an option label they chose. Code wakes the supervisor for done without a proof it has seen, the same figure twice, another baseline, an announced thing whose time is over (once), and a risky step. The flags are hints: the supervisor looks itself before it says anything. A failed model flags nothing; the beat catches the rest.
 
 ## When it wakes
 
@@ -35,7 +36,7 @@ One tool, `supervise`, behind the session's approval gate:
 
 - `status`: the owned sessions, what each does, and their ledgers.
 - `read`: one session's conversation in a time, or its newest messages, whole.
-- `note`: change a session's ledger: an item with the user's request, the session's claim, the proof seen, or drop it. Checked whole before anything changes.
+- `note`: change a session's ledger: an item with the user's request, the session's claim, the proof seen; `merge` it into another item; `close` it, with why. Checked whole before anything changes.
 - `say`: write into a session, in the supervisor's own words: `status`, `reground` (reread the user's words and realign), `continue`, `proof` (ask for the proof of a claim, about a ledger `item`), or `correct` (about an `item`, with `quote`, the user's own words exactly).
 
 The owned session's model gets an ordinary user message; never a command, a template or a skill, whatever it begins with. The session itself marks it `sentBy`, the supervisor's conversation id, from its record, and shows it in its terminal as the supervisor's: nothing of it counts as the user's words. A client's own `sentBy` is no supervisor's. A session whose socket does not tell `ready.supportsSupervision` is read only for a supervisor.
@@ -44,18 +45,20 @@ The owned session's model gets an ordinary user message; never a command, a temp
 
 The session lets a message in only now, in one step with its going in (`supervisor_say`):
 
-- from its supervisor's token, for the conversation the supervisor means;
-- while the user is not writing there (a draft changed in the last 5 minutes) and nothing waits to be taken there;
+- from its supervisor, by its conversation id and its token, for the conversation the supervisor means;
+- while the user is not writing there (a draft changed in the last 5 minutes) and nothing waits for the agent there: the line `status.waiting` tells (held and delivering messages too), a steer being prepared, or a numbered message on its way;
 - not within 5 minutes of the user's last message there, and only once the supervisor has read it;
 - not while its agent waits for the user's answer to a question; a supervisor's queued message never closes such a dialog;
 - not while the supervisor's last message about the same ledger item has had no answer: a turn that ended after it.
 
+A message has its number on every try: one the session knows already is answered as taken, once. One whose answer was lost goes again with its number before anything new.
+
 The supervisor holds the rest:
 
 - A correction quotes the user: the quote must stand word for word (whitespace aside) in what they wrote themselves, never in the question they answered or an option they picked, in an owned session or to the supervisor. When they wrote to that session after it, those later words come back and nothing is sent; said again with `checked: true` it goes.
-- An item is raised once: again only after the session answered it (a claim, a figure, an announcement after it), or after 4 hours of silence.
+- An item is raised once: again only after the session answered it (a claim, a figure, an announcement made after it), or the user asked for it again. Time alone does not.
 - What the beat brings opens at most 3 messages a day into a session; a safety stop at 12 a day, whatever brought them. Its messages are kept in its journal (`supervisor-said`), so a restart counts them.
-- A session change, a new assignment or the end cancels whatever of the one before still runs.
+- A session change, a new assignment or the end cancels whatever of the one before still runs, and nothing of it is written once the journal is open on another conversation.
 
 ## Replay
 

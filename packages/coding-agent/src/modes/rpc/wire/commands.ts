@@ -69,19 +69,20 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "supervise_assign",
-		doc: "Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.",
-		params: { supervisor: "string" },
+		doc: "Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.",
+		params: { supervisor: "string", conversation: "string", prior: "string | null" },
 		result: { token: "string", since: "number" },
 	},
 	{
 		name: "supervise_release",
-		doc: "End the supervision `token` belongs to; nothing when another supervisor holds the session now.",
-		params: { token: "string" },
+		doc: "End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.",
+		params: { supervisor: "string", conversation: "string", token: "string" },
 	},
 	{
 		name: "supervisor_say",
-		doc: "A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.",
+		doc: "A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.",
 		params: {
+			supervisor: "string",
 			token: "string",
 			conversation: "string",
 			"read?": "string",

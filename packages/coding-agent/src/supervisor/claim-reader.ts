@@ -14,7 +14,8 @@ import { resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import readerPrompt from "../prompts/system/supervisor-claims.md" with { type: "text" };
 import { type ConversationRecord, ownWords } from "../session/conversation";
-import type { LedgerItem } from "./ledger";
+import { CONTEXT_CHARS, cut, QUOTE_CHARS, RECORD_CHARS } from "./budget";
+import { byPriority, type LedgerItem } from "./ledger";
 
 /**
  * A flag of the small model, with the words that bear it: the owner's for `request` and `withdrawn`, the session's
@@ -89,21 +90,35 @@ async function complete(
 	return response.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 }
 
-/** What the model reads: the ledger, and what was said in order, by whom. */
+/**
+ * What the model reads, bounded: the ledger in half the budget, open items first by what the owner asked for last and
+ * most often, quotes cut, closed ones by name; and what was said in order, by whom, each message cut as it is shown.
+ */
 function request(ledger: readonly LedgerItem[], records: readonly ConversationRecord[], now: number): string {
+	const items: object[] = [];
+	let used = 0;
+	for (const item of ledger.toSorted(
+		(a, b) => Number(Boolean(a.closed)) - Number(Boolean(b.closed)) || byPriority(a, b),
+	)) {
+		const shown = item.closed
+			? { item: item.name, closed: true }
+			: {
+					item: item.name,
+					request: cut(item.request.text, QUOTE_CHARS),
+					claim: item.claim && cut(item.claim.text, QUOTE_CHARS),
+					lastFigure: item.figures?.at(-1)?.text,
+				};
+		used += JSON.stringify(shown).length;
+		if (used > CONTEXT_CHARS / 2) break;
+		items.push(shown);
+	}
 	return JSON.stringify({
 		now: new Date(now).toISOString(),
-		ledger: ledger.map(item => ({
-			item: item.name,
-			request: item.request.text,
-			claim: item.claim?.text,
-			lastFigure: item.figures?.at(-1)?.text,
-			...(item.closed && { closed: true }),
-		})),
+		ledger: items,
 		said: records.map(record => ({
 			at: new Date(record.at).toISOString(),
 			by: record.kind === "user" ? "owner" : "agent",
-			text: record.text,
+			text: cut(record.text, RECORD_CHARS),
 		})),
 	});
 }

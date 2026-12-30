@@ -5997,6 +5997,9 @@ pub struct FollowUpParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseAssignParams {
 	pub supervisor: String,
+	pub conversation: String,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6007,11 +6010,14 @@ pub struct SuperviseAssignResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseReleaseParams {
+	pub supervisor: String,
+	pub conversation: String,
 	pub token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SupervisorSayParams {
+	pub supervisor: String,
 	pub token: String,
 	pub conversation: String,
 	pub message: String,
@@ -7234,10 +7240,13 @@ impl Command for FollowUpCommand {
 	}
 }
 
-/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.
+/// Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseAssignCommand {
 	pub supervisor: String,
+	pub conversation: String,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
 }
 
 impl Command for SuperviseAssignCommand {
@@ -7250,9 +7259,11 @@ impl Command for SuperviseAssignCommand {
 	}
 }
 
-/// End the supervision `token` belongs to; nothing when another supervisor holds the session now.
+/// End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseReleaseCommand {
+	pub supervisor: String,
+	pub conversation: String,
 	pub token: String,
 }
 
@@ -7267,9 +7278,10 @@ impl Command for SuperviseReleaseCommand {
 	}
 }
 
-/// A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SupervisorSayCommand {
+	pub supervisor: String,
 	pub token: String,
 	pub conversation: String,
 	pub message: String,

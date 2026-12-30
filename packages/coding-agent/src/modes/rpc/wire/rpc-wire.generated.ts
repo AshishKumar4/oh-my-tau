@@ -2011,6 +2011,8 @@ export interface FollowUpParams {
 
 export interface SuperviseAssignParams {
 	supervisor: string;
+	conversation: string;
+	prior: string | null;
 }
 
 export interface SuperviseAssignResult {
@@ -2019,10 +2021,13 @@ export interface SuperviseAssignResult {
 }
 
 export interface SuperviseReleaseParams {
+	supervisor: string;
+	conversation: string;
 	token: string;
 }
 
 export interface SupervisorSayParams {
+	supervisor: string;
 	token: string;
 	conversation: string;
 	message: string;

@@ -131,7 +131,8 @@ describe("AskTool form dialog", () => {
 		expect(result.details).toEqual({
 			answers: [
 				{ name: "store", question: "Session store", answer: "Redis" },
-				{ name: "ttl", question: "Lifetime (days)", answer: "7" },
+				// What the user typed, apart from a label they chose.
+				{ name: "ttl", question: "Lifetime (days)", answer: "7", typed: "7" },
 			],
 			notes: [note],
 		});
@@ -367,7 +368,9 @@ describe("AskTool without a form surface", () => {
 		);
 
 		expect(input.mock.calls.map(([title]) => title)).toEqual(["Anything to add?"]);
-		expect(result.details?.answers).toEqual([{ name: "probe", question: "Anything to add?", answer: "Ship it" }]);
+		expect(result.details?.answers).toEqual([
+			{ name: "probe", question: "Anything to add?", answer: "Ship it", typed: "Ship it" },
+		]);
 	});
 
 	it("asks each named field in order and builds the form data", async () => {
@@ -528,7 +531,7 @@ describe("AskTool without a form surface", () => {
 		expect(titles[0]).toBe("Port");
 		expect(titles[1]).not.toBe("Port");
 		expect(titles[2]).not.toBe("Port");
-		expect(result.details?.answers).toEqual([{ name: "port", question: "Port", answer: "12" }]);
+		expect(result.details?.answers).toEqual([{ name: "port", question: "Port", answer: "12", typed: "12" }]);
 	});
 
 	it("omits a lone checkbox the user leaves unchecked", async () => {

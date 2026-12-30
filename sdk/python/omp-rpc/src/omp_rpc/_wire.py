@@ -4351,21 +4351,26 @@ class WireClient:
             params["submission"] = submission
         return parse_prompt_ack(self._command("follow_up", params), "follow_up")
 
-    def supervise_assign(self, supervisor: str) -> SuperviseAssignResult:
-        """Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act."""
+    def supervise_assign(self, supervisor: str, conversation: str, prior: str | None) -> SuperviseAssignResult:
+        """Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only."""
         params: dict[str, object] = {}
         params["supervisor"] = supervisor
+        params["conversation"] = conversation
+        params["prior"] = prior
         return parse_supervise_assign_result(self._command("supervise_assign", params), "supervise_assign")
 
-    def supervise_release(self, token: str) -> None:
-        """End the supervision `token` belongs to; nothing when another supervisor holds the session now."""
+    def supervise_release(self, supervisor: str, conversation: str, token: str) -> None:
+        """End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now."""
         params: dict[str, object] = {}
+        params["supervisor"] = supervisor
+        params["conversation"] = conversation
         params["token"] = token
         self._command("supervise_release", params)
 
-    def supervisor_say(self, token: str, conversation: str, message: str, submission: str, *, read: str | None = None, item: str | None = None) -> None:
-        """A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out."""
+    def supervisor_say(self, supervisor: str, token: str, conversation: str, message: str, submission: str, *, read: str | None = None, item: str | None = None) -> None:
+        """A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out."""
         params: dict[str, object] = {}
+        params["supervisor"] = supervisor
         params["token"] = token
         params["conversation"] = conversation
         params["message"] = message

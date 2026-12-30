@@ -10,7 +10,6 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft } from "@oh-my-pi/pi-wire";
 import type { CollabGuestUiResult, GuestDialogHost } from "../collab/host";
 import type { ExtensionFormDialogResult } from "../extensibility/extensions";
-import { agentMesh } from "../irc/mesh";
 import type { InteractiveModeContext } from "../modes/types";
 import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import { bindSupervised, type Terminal, unbindSupervised } from "../supervisor/supervised";
@@ -43,11 +42,7 @@ export class SessionServer implements GuestDialogHost {
 	constructor(ctx: InteractiveModeContext, options: { ownerQuietMs?: number } = {}) {
 		this.#ctx = ctx;
 		this.#subagents = ctx.subagentEventBus && new RpcSubagentRegistry(ctx.subagentEventBus, () => {});
-		const { quietMs } = bindSupervised(
-			ctx.session,
-			() => agentMesh()?.peers({ allProjects: true }) ?? [],
-			options.ownerQuietMs,
-		);
+		const { quietMs } = bindSupervised(ctx.session, options.ownerQuietMs);
 		// A draft left alone for the owner's quiet time is no longer writing.
 		this.#terminal = {
 			typing: () => ctx.composer.text().trim() !== "" && Date.now() - this.#typedAt < quietMs,

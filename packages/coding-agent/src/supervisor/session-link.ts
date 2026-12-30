@@ -82,33 +82,47 @@ export class SessionLink implements Disposable {
 
 /** A supervisor's message, as the supervised session lets it in (`supervisor_say`). */
 export interface SayRequest extends Admission {
+	/** The supervisor's own conversation, which the session's record names. */
+	supervisor: string;
 	token: string;
 	message: string;
 	/** Its number: the supervised session keeps it, and an answer to it is known by it. */
 	submission: string;
 }
 
-/** How a supervisor reaches the sessions it owns. Each refusal of theirs is a {@link ToolError} with their reason. */
+/** A session's answer that refuses what a supervisor asked, with its reason. */
+export class Refused extends ToolError {}
+
+/**
+ * How a supervisor reaches the sessions it owns. A refusal of theirs is {@link Refused}; any other failure means no
+ * answer came.
+ */
 export interface Courier {
-	/** Asks `peer` to take the conversation `supervisor` as its supervisor; its token, and since when, come back. */
-	assign(peer: MeshPeer, supervisor: string): Promise<{ token: string; since: number }>;
-	/** Lets go of `peer`, whose token is `token`. */
-	release(peer: MeshPeer, token: string): Promise<void>;
+	/**
+	 * Asks `peer` to take the conversation `supervisor` as the supervisor of its conversation `conversation`, in place
+	 * of `prior`; its token, and since when, come back.
+	 */
+	assign(
+		peer: MeshPeer,
+		request: { supervisor: string; conversation: string; prior: string | null },
+	): Promise<{ token: string; since: number }>;
+	/** Lets go of `conversation` in `peer`, whose token is `token`. */
+	release(peer: MeshPeer, request: { supervisor: string; conversation: string; token: string }): Promise<void>;
 	/** Writes a message into `peer`, as the owner would, marked as the supervisor's by `peer` itself. */
 	say(peer: MeshPeer, request: SayRequest): Promise<void>;
 }
 
 /** Through each session's own socket. */
 export const socketCourier: Courier = {
-	async assign(peer, supervisor) {
-		const data = await exchange(peer, { type: "supervise_assign", supervisor });
+	async assign(peer, request) {
+		const data = await exchange(peer, { type: "supervise_assign", ...request });
 		if (!isRecord(data) || typeof data.token !== "string" || typeof data.since !== "number") {
 			throw new ToolError(`${nameOf(peer)} gave no token.`);
 		}
 		return { token: data.token, since: data.since };
 	},
-	async release(peer, token) {
-		await exchange(peer, { type: "supervise_release", token });
+	async release(peer, request) {
+		await exchange(peer, { type: "supervise_release", ...request });
 	},
 	async say(peer, request) {
 		await exchange(peer, { type: "supervisor_say", ...request });
@@ -119,10 +133,10 @@ async function exchange(peer: MeshPeer, command: Frame & { type: string }): Prom
 	using link = new SessionLink(peer.pid);
 	const { supportsSupervision } = await link.ready();
 	if (!supportsSupervision) {
-		throw new ToolError(`${nameOf(peer)} runs an omp that takes no supervisor: it is read only for you.`);
+		throw new Refused(`${nameOf(peer)} runs an omp that takes no supervisor: it is read only for you.`);
 	}
 	const answer = await link.call(command);
-	if (!answer.success) throw new ToolError(`${nameOf(peer)} did not take it: ${answer.error}`);
+	if (!answer.success) throw new Refused(`${nameOf(peer)} did not take it: ${answer.error}`);
 	return answer.data;
 }
 

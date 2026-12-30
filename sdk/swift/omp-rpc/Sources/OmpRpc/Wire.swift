@@ -8731,44 +8731,57 @@ extension Wire {
 			}
 		}
 
-		/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.
+		/// Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
 		public struct SuperviseAssign: WireCommand {
 			public typealias Response = Wire.SuperviseAssignResult
 			public static let name = "supervise_assign"
 			public var supervisor: String
+			public var conversation: String
+			public var prior: String?
 
-			public init(supervisor: String) {
+			public init(supervisor: String, conversation: String, prior: String? = nil) {
 				self.supervisor = supervisor
+				self.conversation = conversation
+				self.prior = prior
 			}
 
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(supervisor, forKey: "supervisor")
+				try object.encode(conversation, forKey: "conversation")
+				try object.encodeIfPresent(prior, forKey: "prior")
 			}
 		}
 
-		/// End the supervision `token` belongs to; nothing when another supervisor holds the session now.
+		/// End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.
 		public struct SuperviseRelease: WireCommand {
 			public typealias Response = NoData
 			public static let name = "supervise_release"
+			public var supervisor: String
+			public var conversation: String
 			public var token: String
 
-			public init(token: String) {
+			public init(supervisor: String, conversation: String, token: String) {
+				self.supervisor = supervisor
+				self.conversation = conversation
 				self.token = token
 			}
 
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
+				try object.encode(supervisor, forKey: "supervisor")
+				try object.encode(conversation, forKey: "conversation")
 				try object.encode(token, forKey: "token")
 			}
 		}
 
-		/// A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+		/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
 		public struct SupervisorSay: WireCommand {
 			public typealias Response = NoData
 			public static let name = "supervisor_say"
+			public var supervisor: String
 			public var token: String
 			public var conversation: String
 			public var message: String
@@ -8776,7 +8789,8 @@ extension Wire {
 			public var read: String?
 			public var item: String?
 
-			public init(token: String, conversation: String, message: String, submission: String, read: String? = nil, item: String? = nil) {
+			public init(supervisor: String, token: String, conversation: String, message: String, submission: String, read: String? = nil, item: String? = nil) {
+				self.supervisor = supervisor
 				self.token = token
 				self.conversation = conversation
 				self.message = message
@@ -8788,6 +8802,7 @@ extension Wire {
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
+				try object.encode(supervisor, forKey: "supervisor")
 				try object.encode(token, forKey: "token")
 				try object.encode(conversation, forKey: "conversation")
 				try object.encode(message, forKey: "message")

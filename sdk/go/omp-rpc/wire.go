@@ -9456,10 +9456,12 @@ func (c Commands) FollowUp(ctx context.Context, p FollowUpCommand) (PromptAck, e
 
 // SuperviseAssignCommand holds the parameters of "supervise_assign".
 type SuperviseAssignCommand struct {
-	Supervisor string `json:"supervisor"`
+	Supervisor   string  `json:"supervisor"`
+	Conversation string  `json:"conversation"`
+	Prior        *string `json:"prior"`
 }
 
-// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.
+// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
 func (c Commands) SuperviseAssign(ctx context.Context, p SuperviseAssignCommand) (SuperviseAssignResult, error) {
 	var out SuperviseAssignResult
 	err := c.call(ctx, "supervise_assign", p, 0, &out)
@@ -9468,16 +9470,19 @@ func (c Commands) SuperviseAssign(ctx context.Context, p SuperviseAssignCommand)
 
 // SuperviseReleaseCommand holds the parameters of "supervise_release".
 type SuperviseReleaseCommand struct {
-	Token string `json:"token"`
+	Supervisor   string `json:"supervisor"`
+	Conversation string `json:"conversation"`
+	Token        string `json:"token"`
 }
 
-// SuperviseRelease sends "supervise_release": End the supervision `token` belongs to; nothing when another supervisor holds the session now.
+// SuperviseRelease sends "supervise_release": End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.
 func (c Commands) SuperviseRelease(ctx context.Context, p SuperviseReleaseCommand) error {
 	return c.call(ctx, "supervise_release", p, 0, nil)
 }
 
 // SupervisorSayCommand holds the parameters of "supervisor_say".
 type SupervisorSayCommand struct {
+	Supervisor   string  `json:"supervisor"`
 	Token        string  `json:"token"`
 	Conversation string  `json:"conversation"`
 	Message      string  `json:"message"`
@@ -9486,7 +9491,7 @@ type SupervisorSayCommand struct {
 	Item         *string `json:"item,omitempty"`
 }
 
-// SupervisorSay sends "supervisor_say": A supervisor's message, let in only now and as plain words, never a command: refused unless `token` is the supervisor's, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+// SupervisorSay sends "supervisor_say": A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
 func (c Commands) SupervisorSay(ctx context.Context, p SupervisorSayCommand) error {
 	return c.call(ctx, "supervisor_say", p, 0, nil)
 }

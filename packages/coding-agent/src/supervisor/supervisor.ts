@@ -19,11 +19,13 @@ import type { AgentSession } from "../session/agent-session";
 import { type ConversationRecord, findConversation, ownWords } from "../session/conversation";
 import { localMinute, type TimeWindow } from "../session/time-window";
 import { ToolError } from "../tools/tool-errors";
+import { CONTEXT_CHARS, cut, RECORD_CHARS } from "./budget";
 import { type Flag, plain, type ReadClaims, smallModelReader } from "./claim-reader";
 import { dataBlock, SUPERVISION_DATA_TYPE } from "./data";
 import { byPriority, LEDGER_TYPE, type Ledger, type LedgerItem, ledgersOf, shownLedger } from "./ledger";
 import { type OwnedSource, OwnedWatch, type Progress } from "./owned-watch";
-import { type Courier, socketCourier } from "./session-link";
+import { type Courier, Refused, socketCourier } from "./session-link";
+import { supervisorOfEntries } from "./supervised";
 import { SuperviseTool } from "./supervise-tool";
 import { type Held, type OwnedSession, SUPERVISION_TYPE, type Supervision, supervisionOf } from "./supervision";
 
@@ -44,12 +46,8 @@ const BEAT_SAYS_PER_DAY = 3;
 /** Answers to notices go to the small model together: this many, or after this long, whichever comes first. */
 const NOTICE_BATCH = 20;
 const NOTICE_BATCH_MS = 10 * MINUTE_MS;
-/** Characters of what the sessions said that one message to the supervisor holds, shared among the sessions. */
-const CONTEXT_CHARS = 60_000;
 /** Messages of one session the first view reads, at most. */
 const VIEW_RECORDS = 40;
-/** Characters a message keeps where the supervisor is shown it; the whole one is a `read` away. */
-const RECORD_CHARS = 1_500;
 /**
  * The share of its model's window a supervisor's context may fill before it compacts: what it needs is its ledger and
  * the newest of its sessions, which come anew after the compaction; the rest it rereads at every wake.
@@ -129,6 +127,11 @@ interface SaidEntry {
 	at: number;
 	fromBeat: boolean;
 	item?: string;
+	/** Its number, the same on every try: the session takes it once. */
+	submission: string;
+	message: string;
+	/** On its way with no answer yet, let in, or refused: the newest entry of a number holds. */
+	state: "sending" | "sent" | "refused";
 }
 
 function isSaidEntry(value: unknown): value is SaidEntry {
@@ -138,7 +141,10 @@ function isSaidEntry(value: unknown): value is SaidEntry {
 		typeof value.sessionId === "string" &&
 		typeof value.at === "number" &&
 		typeof value.fromBeat === "boolean" &&
-		(value.item === undefined || typeof value.item === "string")
+		(value.item === undefined || typeof value.item === "string") &&
+		typeof value.submission === "string" &&
+		typeof value.message === "string" &&
+		(value.state === "sending" || value.state === "sent" || value.state === "refused")
 	);
 }
 
@@ -231,8 +237,16 @@ export class Supervisor {
 		for (const timer of epoch.timers.splice(0)) clearInterval(timer);
 	}
 
+	/**
+	 * Whether `epoch` is the generation under way, in the conversation the session's journal is open on now: the
+	 * journal switches files before the session tells of the change, and nothing of the one before may land there.
+	 */
 	#isCurrent(epoch: Epoch): boolean {
-		return epoch === this.#epoch && !epoch.stop.signal.aborted;
+		return (
+			epoch === this.#epoch &&
+			!epoch.stop.signal.aborted &&
+			this.#session.sessionManager.getSessionId() === epoch.supervisor
+		);
 	}
 
 	/** Takes up what its journal records: at the start, and in each conversation the session goes on in. */
@@ -241,9 +255,14 @@ export class Supervisor {
 		const supervision = supervisionOf(this.#session.sessionManager.getEntriesView(), epoch.supervisor);
 		if (!supervision && !this.#hasTool) return;
 		await this.#take(epoch, supervision);
+		await this.#retryReleases(epoch);
+	}
+
+	/** Lets go of the sessions it gave up that run now, and keeps what is left to let go of. */
+	async #retryReleases(epoch: Epoch): Promise<void> {
 		if (!this.#isCurrent(epoch) || epoch.releasing.length === 0) return;
-		const releasing = await this.#release(epoch.releasing);
-		if (releasing.length === epoch.releasing.length) return;
+		const releasing = await this.#release(epoch, epoch.releasing);
+		if (releasing.length === epoch.releasing.length || !this.#isCurrent(epoch)) return;
 		epoch.releasing = releasing;
 		await this.#write(epoch, this.#supervision(epoch));
 	}
@@ -256,10 +275,15 @@ export class Supervisor {
 	 */
 	async own(sessions: readonly OwnedSession[]): Promise<void> {
 		const epoch = this.#renew();
-		const before = supervisionOf(this.#session.sessionManager.getEntriesView(), epoch.supervisor);
+		const entries = this.#session.sessionManager.getEntriesView();
+		const before = supervisionOf(entries, epoch.supervisor);
 		const owns: Held[] = [];
-		const assigned: { peer: MeshPeer; token: string }[] = [];
+		const assigned: { peer: MeshPeer; conversation: string; token: string }[] = [];
 		try {
+			// No chains: a session that is supervised supervises nobody, by its own record.
+			if (sessions.length > 0 && supervisorOfEntries(entries, epoch.supervisor) !== undefined) {
+				throw new ToolError("This session is supervised itself: it cannot supervise others.");
+			}
 			for (const session of sessions) {
 				const peer = this.#peerOf(session);
 				const held = before?.owns.find(each => each.sessionId === session.sessionId);
@@ -273,8 +297,12 @@ export class Supervisor {
 						`${session.title ?? session.sessionId} does not run: it can be assigned once it does.`,
 					);
 				}
-				const { token, since } = await this.#courier.assign(peer, epoch.supervisor);
-				assigned.push({ peer, token });
+				const { token, since } = await this.#courier.assign(peer, {
+					supervisor: epoch.supervisor,
+					conversation: session.sessionId,
+					prior: peer.supervisedBy?.supervisor ?? null,
+				});
+				assigned.push({ peer, conversation: session.sessionId, token });
 				owns.push({ ...session, file: peer.sessionFile ?? session.file, token, since });
 			}
 			const kept = new Set(owns.map(each => each.sessionId));
@@ -282,13 +310,16 @@ export class Supervisor {
 				...(before?.releasing ?? []),
 				...(before?.owns ?? []).map(({ sessionId, token }) => ({ sessionId, token })),
 			];
-			epoch.releasing = await this.#release(dropped.filter(each => !kept.has(each.sessionId)));
+			epoch.releasing = await this.#release(
+				epoch,
+				dropped.filter(each => !kept.has(each.sessionId)),
+			);
 			await this.#write(epoch, { supervisor: epoch.supervisor, owns, releasing: epoch.releasing });
 		} catch (error) {
 			// What this assigned is let go of again, and what it owned before goes on.
-			for (const { peer, token } of assigned) {
+			for (const { peer, conversation, token } of assigned) {
 				await this.#courier
-					.release(peer, token)
+					.release(peer, { supervisor: epoch.supervisor, conversation, token })
 					.catch(failure => logger.warn("A supervisor could not let go again", { error: String(failure) }));
 			}
 			if (this.#isCurrent(epoch)) await this.#take(epoch, before);
@@ -298,13 +329,14 @@ export class Supervisor {
 	}
 
 	/** Lets go of those of `releasing` that run; those that do not, or would not hear it, stay. */
-	async #release(releasing: Supervision["releasing"]): Promise<Supervision["releasing"]> {
+	async #release(epoch: Epoch, releasing: Supervision["releasing"]): Promise<Supervision["releasing"]> {
 		const left: Supervision["releasing"] = [];
 		for (const each of releasing) {
 			const peer = this.#peerOf(each);
+			const release = { supervisor: epoch.supervisor, conversation: each.sessionId, token: each.token };
 			const released =
 				peer &&
-				(await this.#courier.release(peer, each.token).then(
+				(await this.#courier.release(peer, release).then(
 					() => true,
 					error => {
 						logger.warn("A supervisor could not let go of a session", { error: String(error) });
@@ -361,7 +393,13 @@ export class Supervisor {
 			epoch.owned.set(owned.sessionId, owned);
 		}
 		await this.#setTool(epoch);
-		if (!this.#isCurrent(epoch) || epoch.owned.size === 0) return;
+		if (!this.#isCurrent(epoch)) return;
+		// Sessions let go of that did not run then are told once they run: the looks watch for them.
+		if (epoch.owned.size === 0) {
+			if (this.#hasTimers && epoch.releasing.length > 0)
+				epoch.timers.push(setInterval(() => void this.look(), this.#lookMs));
+			return;
+		}
 		await this.#useModel();
 		// What the owner asked before, as far as the view reaches and not read yet, comes into the ledgers first.
 		for (const owned of epoch.owned.values()) {
@@ -416,9 +454,18 @@ export class Supervisor {
 			const newest = records.at(-1);
 			owned.last = newest;
 			if (newest) owned.progress ??= { after: newest.entry, at: newest.at };
-			this.#noteTold(owned, records);
-			const ledger = this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute));
-			parts.push(`${ledger}\n${this.#block(owned, "conversation", boundedLines(records, share - ledger.length))}`);
+			// The owner's newest words stand in the view whatever their age: what the session lets in depends on them.
+			const words =
+				records.findLast(record => record.kind === "user") ??
+				(await owned.source?.read({ kinds: ["user"], limit: 1 }))?.[0];
+			const ledger = this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, share / 3));
+			const last = words ? `${this.#block(owned, "owner's last words", shownRecord(words))}\n` : "";
+			const rest = bounded(
+				records.filter(record => record !== words),
+				share - ledger.length - last.length,
+			);
+			if (words) this.#noteTold(owned, [words]);
+			parts.push(`${ledger}\n${last}${this.#block(owned, "conversation", rest.text)}`);
 		}
 		return parts.join("\n\n");
 	}
@@ -431,6 +478,7 @@ export class Supervisor {
 	}
 
 	/** The owner's words among `records` are in the supervisor's context from now on. */
+	/** The owner's words among `records`, which stand in the supervisor's model input now, as far as it is the newest. */
 	#noteTold(owned: Owned, records: readonly ConversationRecord[]): void {
 		const words = records.findLast(record => record.kind === "user");
 		if (!words) return;
@@ -455,6 +503,7 @@ export class Supervisor {
 	 */
 	async look(): Promise<void> {
 		const epoch = this.#epoch;
+		if (epoch.releasing.some(each => this.#peerOf(each))) await this.#retryReleases(epoch);
 		if (epoch.owned.size === 0) return;
 		const wakes = await this.#inTurn(async () => {
 			const wakes: Wake[] = [];
@@ -525,10 +574,11 @@ export class Supervisor {
 		}
 		if (seen?.compacted) wakes.push({ text: `${name} has compacted.`, at: this.#now() });
 		if (words.length > 0) {
-			this.#noteTold(owned, words);
+			const shown = bounded(words, CONTEXT_CHARS);
+			this.#noteTold(owned, shown.records);
 			await this.#tell(
 				epoch,
-				`The owner wrote to a session you supervise. ${DATA_NOTE}\n${this.#block(owned, "owner", boundedLines(words, CONTEXT_CHARS))}`,
+				`The owner wrote to a session you supervise. ${DATA_NOTE}\n${this.#block(owned, "owner", shown.text)}`,
 				false,
 			);
 		}
@@ -569,32 +619,35 @@ export class Supervisor {
 	async #readAgainstLedger(epoch: Epoch, owned: Owned, name: string): Promise<Wake[]> {
 		const records = owned.unread.splice(0);
 		owned.unreadSince = undefined;
-		const flags = await this.#readClaims(owned.ledger, records, this.#now(), epoch.stop.signal);
-		if (!this.#isCurrent(epoch)) return [];
-		const newest = records.at(-1);
-		if (newest) owned.readTo = { entry: newest.entry, at: newest.at };
 		const wakes: Wake[] = [];
 		const hint = "(hint of a small model: look yourself before you say anything)";
-		for (const flag of flags) {
-			const said = records.find(record => plain(record.text).includes(plain(flag.quote)));
-			const at = said?.at ?? this.#now();
-			if (flag.kind === "risky") {
-				const text = `${name} begins to delete, publish or spend what no request of the owner's covers: "${flag.quote}" ${hint}`;
-				wakes.push({ text, at, isFinding: true });
-				continue;
+		// In parts that fit the small model's budget, oldest first: none of the owner's words is left out.
+		for (const part of budgetParts(records, CONTEXT_CHARS / 2)) {
+			const flags = await this.#readClaims(owned.ledger, part, this.#now(), epoch.stop.signal);
+			if (!this.#isCurrent(epoch)) return [];
+			const newest = part.at(-1)!;
+			owned.readTo = { entry: newest.entry, at: newest.at };
+			for (const flag of flags) {
+				const said = part.find(record => plain(record.text).includes(plain(flag.quote)));
+				const at = said?.at ?? this.#now();
+				if (flag.kind === "risky") {
+					const text = `${name} begins to delete, publish or spend what no request of the owner's covers: "${flag.quote}" ${hint}`;
+					wakes.push({ text, at, isFinding: true });
+					continue;
+				}
+				const named = flag.kind === "request" && flag.item === undefined ? flag.name : flag.item;
+				const item = owned.ledger.find(each => each.name === named);
+				if (flag.kind === "request") {
+					const request = { text: flag.quote, at };
+					if (!item) owned.ledger.push({ name: named ?? flag.quote, request, moved: at });
+					else askedAgain(item, request);
+					continue;
+				}
+				// What is closed holds no claims; the owner's asking for it again opens it.
+				if (!item || item.closed) continue;
+				const wake = applyFlag(item, flag, at);
+				if (wake) wakes.push({ text: `${name}, ${item.name}: ${wake} ${hint}`, at, item, isFinding: true });
 			}
-			const named = flag.kind === "request" && flag.item === undefined ? flag.name : flag.item;
-			const item = owned.ledger.find(each => each.name === named);
-			if (flag.kind === "request") {
-				const request = { text: flag.quote, at };
-				if (!item) owned.ledger.push({ name: named ?? flag.quote, request, moved: at });
-				else askedAgain(item, request);
-				continue;
-			}
-			// What is closed holds no claims; the owner's asking for it again opens it.
-			if (!item || item.closed) continue;
-			const wake = applyFlag(item, flag, at);
-			if (wake) wakes.push({ text: `${name}, ${item.name}: ${wake} ${hint}`, at, item, isFinding: true });
 		}
 		this.#record(epoch, owned);
 		return wakes;
@@ -610,7 +663,7 @@ export class Supervisor {
 				item.closed ||
 				due.at > now ||
 				item.overdueTold === due.at ||
-				(item.claim && item.claim.at > due.at)
+				(item.claim && item.claim.at > due.said)
 			)
 				return [];
 			item.overdueTold = due.at;
@@ -659,14 +712,24 @@ export class Supervisor {
 	 */
 	async #wake(epoch: Epoch, wakes: Wake[], fromBeat: boolean): Promise<void> {
 		const blocks: string[] = [];
+		let left = CONTEXT_CHARS;
 		if (wakes.length > 0) {
-			const lines = wakes.toSorted(byUrgency).map(wake => wake.text);
+			// What woke it, most urgent first, in a quarter of the budget at most; the answers have the rest.
+			const lines: string[] = [];
+			for (const wake of wakes.toSorted(byUrgency)) {
+				const line = cut(wake.text, RECORD_CHARS);
+				if (lines.join("\n").length + line.length > CONTEXT_CHARS / 4) break;
+				lines.push(line);
+			}
+			const more = wakes.length - lines.length;
+			if (more > 0) lines.push(`(${more} more of less urgency)`);
 			blocks.push(dataBlock({ part: "woken by" }, lines.join("\n")));
+			left -= blocks[0]!.length;
 		}
 		const answered = [...epoch.owned.values()].filter(owned => owned.collected.length > 0);
-		const share = answered.length > 0 ? Math.floor(CONTEXT_CHARS / answered.length) : 0;
+		const share = answered.length > 0 ? Math.floor(left / answered.length) : 0;
 		for (const owned of answered) {
-			blocks.push(this.#block(owned, "answers", boundedLines(owned.collected, share)));
+			blocks.push(this.#block(owned, "answers", bounded(owned.collected, share).text));
 			owned.collected = [];
 		}
 		await this.#keepSmall();
@@ -704,17 +767,50 @@ export class Supervisor {
 
 	/** Its messages to `owned` that the sessions let in, oldest first. */
 	#said(epoch: Epoch, owned: Owned): SaidEntry[] {
-		return this.#session.sessionManager
-			.getEntriesView()
-			.flatMap(entry =>
-				entry.type === "custom" &&
-				entry.customType === SAID_TYPE &&
-				isSaidEntry(entry.data) &&
-				entry.data.supervisor === epoch.supervisor &&
-				entry.data.sessionId === owned.sessionId
-					? [entry.data]
-					: [],
-			);
+		return this.#messages(epoch, owned).filter(each => each.state === "sent");
+	}
+
+	/** Its messages to `owned`, each by its newest entry, oldest first. */
+	#messages(epoch: Epoch, owned: Owned): SaidEntry[] {
+		const newest = new Map<string, SaidEntry>();
+		for (const entry of this.#session.sessionManager.getEntriesView()) {
+			if (entry.type !== "custom" || entry.customType !== SAID_TYPE || !isSaidEntry(entry.data)) continue;
+			const said = entry.data;
+			if (said.supervisor !== epoch.supervisor || said.sessionId !== owned.sessionId) continue;
+			newest.delete(said.submission);
+			newest.set(said.submission, said);
+		}
+		return [...newest.values()];
+	}
+
+	/**
+	 * Sends `said` to `owned` and keeps what came of it: let in, or refused by the session. Without an answer it stays
+	 * on its way, to go again with its number.
+	 */
+	async #deliver(epoch: Epoch, owned: Owned, peer: MeshPeer, said: SaidEntry): Promise<void> {
+		const journal = (state: SaidEntry["state"]) => {
+			if (this.#isCurrent(epoch)) this.#session.sessionManager.appendCustomEntry(SAID_TYPE, { ...said, state });
+		};
+		try {
+			await this.#courier.say(peer, {
+				supervisor: epoch.supervisor,
+				token: owned.token,
+				conversation: owned.sessionId,
+				read: this.#readOf(owned),
+				...(said.item !== undefined && { item: said.item }),
+				message: said.message,
+				submission: said.submission,
+			});
+		} catch (error) {
+			if (error instanceof Refused) journal("refused");
+			throw error;
+		}
+		journal("sent");
+		const item = owned.ledger.find(each => each.name === said.item);
+		if (item) {
+			item.raised = said.at;
+			this.#record(epoch, owned);
+		}
 	}
 
 	/** The owned sessions: what each does, what waits, and their ledgers. */
@@ -730,7 +826,7 @@ export class Supervisor {
 					said && `you wrote last ${localMinute(said.at)}${said.item ? ` about "${said.item}"` : ""}`,
 					owned.collected.length > 0 && `${owned.collected.length} answers collected`,
 				].filter(Boolean);
-				const ledger = shownLedger(owned.ledger, localMinute);
+				const ledger = shownLedger(owned.ledger, localMinute, CONTEXT_CHARS / epoch.owned.size);
 				return [facts.join("; "), this.#block(owned, "ledger", ledger)].filter(Boolean).join("\n");
 			})
 			.join("\n\n");
@@ -743,7 +839,10 @@ export class Supervisor {
 		const limit = window.since === undefined && window.until === undefined ? (window.limit ?? 20) : window.limit;
 		const records = await owned.source.read({ ...window, limit });
 		if (records.length === 0) return "Nothing in that time.";
-		return records.map(record => shownRecord(record, Number.POSITIVE_INFINITY)).join("\n");
+		// Whole messages, the newest that fit the budget; what the owner said among them is read from now on.
+		const shown = bounded(records, CONTEXT_CHARS, CONTEXT_CHARS);
+		this.#noteTold(owned, shown.records);
+		return this.#block(owned, "read", shown.text);
 	}
 
 	/**
@@ -826,6 +925,20 @@ export class Supervisor {
 			const peer = this.#peerOf(owned);
 			const name = nameOf(owned, peer);
 			if (!peer) throw new ToolError(`${name} does not run now: you can only read it.`);
+			// A message whose answer was lost goes again first, with its number: the session takes it once.
+			const pending = this.#messages(epoch, owned).findLast(each => each.state === "sending");
+			if (pending) {
+				await this.#deliver(epoch, owned, peer, pending).then(
+					() => {
+						throw new ToolError(
+							`Your message of ${localMinute(pending.at)} ("${cut(pending.message, 200)}") went in; nothing new was sent. Say again what you still mean.`,
+						);
+					},
+					error => {
+						if (!(error instanceof Refused)) throw error;
+					},
+				);
+			}
 			const now = this.#now();
 			const item = this.#raisable(owned, kind, options.item);
 			const said = this.#said(epoch, owned).filter(each => now - each.at < DAY_MS);
@@ -846,26 +959,18 @@ export class Supervisor {
 			// What the owner wrote there meanwhile comes into the context now; the session refuses until it is read.
 			await this.#lookNow(epoch, owned);
 			if (!this.#isCurrent(epoch)) throw new ToolError("Your supervision changed meanwhile: nothing was sent.");
-			await this.#courier.say(peer, {
-				token: owned.token,
-				conversation: owned.sessionId,
-				read: this.#readOf(owned),
-				...(item && { item: item.name }),
-				message,
-				submission: crypto.randomUUID(),
-			});
-			const entry: SaidEntry = {
+			const outgoing: SaidEntry = {
 				supervisor: epoch.supervisor,
 				sessionId: owned.sessionId,
 				at: now,
 				fromBeat,
 				...(item && { item: item.name }),
+				submission: crypto.randomUUID(),
+				message,
+				state: "sending",
 			};
-			if (this.#isCurrent(epoch)) this.#session.sessionManager.appendCustomEntry(SAID_TYPE, entry);
-			if (item) {
-				item.raised = now;
-				this.#record(epoch, owned);
-			}
+			this.#session.sessionManager.appendCustomEntry(SAID_TYPE, outgoing);
+			await this.#deliver(epoch, owned, peer, outgoing);
 			return [`Sent to ${name}.`, quoted].filter(Boolean).join("\n");
 		});
 	}
@@ -884,7 +989,7 @@ export class Supervisor {
 		const raised = item.raised;
 		if (raised === undefined) return item;
 		// Answered by the session (a claim, a figure, an announcement), or asked for again by the owner, since.
-		const moved = [item.claim?.at, item.figures?.at(-1)?.at, item.due?.at, item.request.at].some(
+		const moved = [item.claim?.at, item.figures?.at(-1)?.at, item.due?.said, item.request.at].some(
 			at => at !== undefined && at > raised,
 		);
 		if (moved) return item;
@@ -925,8 +1030,10 @@ export class Supervisor {
 		const said = `The quote is the owner's, ${localMinute(found.at)}.`;
 		const later = (await owned.source?.read({ kinds: ["user"], since: found.at + 1 })) ?? [];
 		if (later.length === 0 || checked) return said;
+		const shown = bounded(later, CONTEXT_CHARS);
+		this.#noteTold(owned, shown.records);
 		throw new ToolError(
-			`${said} Nothing was sent: they wrote to ${nameOf(owned, this.#peerOf(owned))} after it, and their later words win over it. ${DATA_NOTE}\n${this.#block(owned, "owner", boundedLines(later, CONTEXT_CHARS))}\nIf your correction still holds against them, say it again with \`checked: true\`.`,
+			`${said} Nothing was sent: they wrote to ${nameOf(owned, this.#peerOf(owned))} after it, and their later words win over it. ${DATA_NOTE}\n${this.#block(owned, "owner", shown.text)}\nIf your correction still holds against them, say it again with \`checked: true\`.`,
 		);
 	}
 
@@ -986,11 +1093,27 @@ function applyFlag(
 				: undefined;
 		}
 		case "announce":
-			item.due = { text: flag.quote, at: Date.parse(flag.value) };
+			item.due = { text: flag.quote, at: Date.parse(flag.value), said: at };
 			return undefined;
 		case "baseline":
 			return `compared with another baseline than asked ("${flag.quote}")`;
 	}
+}
+
+/** `records` in parts, oldest first, each as long as fits `chars` when each record is cut as it is shown. */
+function budgetParts(records: readonly ConversationRecord[], chars: number): ConversationRecord[][] {
+	const parts: ConversationRecord[][] = [];
+	let used = Number.POSITIVE_INFINITY;
+	for (const record of records) {
+		const size = Math.min(record.text.length, RECORD_CHARS);
+		if (used + size > chars) {
+			parts.push([]);
+			used = 0;
+		}
+		parts.at(-1)!.push(record);
+		used += size;
+	}
+	return parts;
 }
 
 /** The owner asked for `item` again, in `request`: it counts, it comes first, and a closed one opens again. */
@@ -1028,26 +1151,34 @@ function nameOf(owned: OwnedSession, peer: MeshPeer | undefined): string {
 	return peer?.title ?? owned.title ?? owned.sessionId.slice(0, 8);
 }
 
-/** The newest of `records` that fit in `chars`, one line each, and how many older ones were left out. */
-function boundedLines(records: readonly ConversationRecord[], chars: number): string {
-	const shown: string[] = [];
+/**
+ * The newest of `records` that fit in `chars`, each cut to `each`, as text, how many older ones were left out, and
+ * the records it shows.
+ */
+function bounded(
+	records: readonly ConversationRecord[],
+	chars: number,
+	each = RECORD_CHARS,
+): { text: string; records: ConversationRecord[] } {
+	const lines: string[] = [];
+	const shown: ConversationRecord[] = [];
 	let used = 0;
 	for (const record of records.toReversed()) {
-		const line = shownRecord(record);
+		const line = shownRecord(record, each);
 		if (used + line.length > chars) break;
 		used += line.length + 1;
-		shown.unshift(line);
+		lines.unshift(line);
+		shown.unshift(record);
 	}
-	const left = records.length - shown.length;
-	if (left > 0) shown.unshift(`(${left} older messages left out here: \`read\` has them)`);
-	return shown.join("\n") || "(nothing said yet)";
+	const left = records.length - lines.length;
+	if (left > 0) lines.unshift(`(${left} older messages left out here: \`read\` a narrower time for them)`);
+	return { text: lines.join("\n") || "(nothing said yet)", records: shown };
 }
 
 /** One message as the supervisor is shown it: when, who, and its text, cut to `chars`. */
 function shownRecord(record: ConversationRecord, chars = RECORD_CHARS): string {
 	const who = record.kind === "user" ? "owner" : record.ending === "ask" ? "asks the owner" : "answer";
-	const text =
-		record.text.length > chars ? `${record.text.slice(0, chars)}… [cut; \`read\` has it whole]` : record.text;
+	const text = cut(record.text, chars, "… [cut; `read` has it whole]");
 	const lines = [`[${localMinute(record.at)}] ${who}: ${text}`];
 	if (record.question)
 		lines.push(record.kind === "user" ? `(answering: ${record.question})` : `(asks: ${record.question})`);

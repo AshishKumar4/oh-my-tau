@@ -67,11 +67,12 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
-	| { id?: string; type: "supervise_assign"; supervisor: string }
-	| { id?: string; type: "supervise_release"; token: string }
+	| { id?: string; type: "supervise_assign"; supervisor: string; conversation: string; prior: string | null }
+	| { id?: string; type: "supervise_release"; supervisor: string; conversation: string; token: string }
 	| {
 			id?: string;
 			type: "supervisor_say";
+			supervisor: string;
 			token: string;
 			conversation: string;
 			read?: string;
