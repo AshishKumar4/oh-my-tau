@@ -24,7 +24,7 @@ import type { Flag, ReadClaims } from "@oh-my-pi/pi-coding-agent/supervisor/clai
 import { SUPERVISION_DATA_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/data";
 import { LEDGER_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/ledger";
 import { type OwnedSource, OwnedWatch } from "@oh-my-pi/pi-coding-agent/supervisor/owned-watch";
-import type { Courier, SayRequest } from "@oh-my-pi/pi-coding-agent/supervisor/session-link";
+import { type Courier, Refused, type SayRequest } from "@oh-my-pi/pi-coding-agent/supervisor/session-link";
 import { inWindow } from "@oh-my-pi/pi-coding-agent/session/time-window";
 import { Supervised, SUPERVISED_BY_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/supervised";
 import { Supervisor } from "@oh-my-pi/pi-coding-agent/supervisor/supervisor";
@@ -629,16 +629,20 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			let lost = 0;
 			let duringAssign = () => {};
 			const courier: Courier = {
-				async assign(_peer, request) {
-					assigned.push({ conversation: request.conversation, prior: request.prior });
+				async assign(_peer, request, current) {
+					// As a session's line does: what changed meanwhile sends nothing.
 					duringAssign();
+					if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
+					assigned.push({ conversation: request.conversation, prior: request.prior });
 					// Each assignment its own: a later one of the same two sessions is told apart by its time.
 					return { token: "token", since: assigned.length };
 				},
-				async release(_peer, request) {
+				async release(_peer, request, current) {
+					if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
 					released.push(request.conversation);
 				},
-				async say(_peer, request) {
+				async say(_peer, request, current) {
+					if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
 					said.push(request);
 					// The answer to it is lost: the session may have it or not.
 					if (lost > 0) {
@@ -916,14 +920,21 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				timers: false,
 			});
 			try {
-				// While the first session takes it, the supervisor's conversation goes on anew.
+				const both = [
+					{ sessionId: "child", title: "Child" },
+					{ sessionId: "child-2", title: "Child 2" },
+				];
+				// The supervisor's conversation goes on anew while the line to the first session opens: nothing goes.
 				session.whileAssigning(() => void supervisor.start());
-				await expect(
-					supervisor.own([
-						{ sessionId: "child", title: "Child" },
-						{ sessionId: "child-2", title: "Child 2" },
-					]),
-				).rejects.toThrow("changed meanwhile");
+				await expect(supervisor.own(both)).rejects.toThrow("changed meanwhile");
+				expect(session.assigned).toEqual([]);
+				expect(session.released).toEqual([]);
+				// It goes on anew while the line to the second opens: the second is not asked, the first let go of.
+				let lines = 0;
+				session.whileAssigning(() => {
+					if (lines++ === 1) void supervisor.start();
+				});
+				await expect(supervisor.own(both)).rejects.toThrow("changed meanwhile");
 				expect(session.assigned.map(each => each.conversation)).toEqual(["child"]);
 				expect(session.released).toEqual(["child"]);
 			} finally {

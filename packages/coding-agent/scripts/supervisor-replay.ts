@@ -203,7 +203,8 @@ async function run(): Promise<void> {
 				return { token: "replayed", since: clock };
 			},
 			async release() {},
-			async say(_peer, request) {
+			async say(_peer, request, current) {
+				if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
 				// One it took already is answered the same, and taken once.
 				if (sent.some(each => each.submission === request.submission)) return;
 				const decision = admission(request, facts(request.item));

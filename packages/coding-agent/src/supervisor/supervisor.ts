@@ -335,11 +335,15 @@ export class Supervisor {
 					);
 				}
 				// The holder the owner saw and confirmed taking it over from; else the one the room shows now.
-				const { token, since } = await this.#courier.assign(peer, {
-					supervisor: epoch.supervisor,
-					conversation: session.sessionId,
-					prior: prior !== undefined ? prior : (peer.supervisedBy?.supervisor ?? null),
-				});
+				const { token, since } = await this.#courier.assign(
+					peer,
+					{
+						supervisor: epoch.supervisor,
+						conversation: session.sessionId,
+						prior: prior !== undefined ? prior : (peer.supervisedBy?.supervisor ?? null),
+					},
+					() => this.#isCurrent(epoch),
+				);
 				assigned.push({ peer, conversation: session.sessionId, token });
 				owns.push({ ...session, file: peer.sessionFile ?? session.file, token, since });
 			}
@@ -357,8 +361,9 @@ export class Supervisor {
 		} catch (error) {
 			// What this assigned is let go of again, and what it owned before goes on.
 			for (const { peer, conversation, token } of assigned) {
+				// Undone whatever changed since: what was assigned and not written is let go of.
 				await this.#courier
-					.release(peer, { supervisor: epoch.supervisor, conversation, token })
+					.release(peer, { supervisor: epoch.supervisor, conversation, token }, () => true)
 					.catch(failure => logger.warn("A supervisor could not let go again", { error: String(failure) }));
 			}
 			if (this.#isCurrent(epoch)) await this.#take(epoch, before);
@@ -380,13 +385,15 @@ export class Supervisor {
 			const release = { supervisor: epoch.supervisor, conversation: each.sessionId, token: each.token };
 			const released =
 				peer &&
-				(await this.#courier.release(peer, release).then(
-					() => true,
-					error => {
-						logger.warn("A supervisor could not let go of a session", { error: String(error) });
-						return false;
-					},
-				));
+				(await this.#courier
+					.release(peer, release, () => this.#isCurrent(epoch))
+					.then(
+						() => true,
+						error => {
+							logger.warn("A supervisor could not let go of a session", { error: String(error) });
+							return false;
+						},
+					));
 			if (!released) left.push(each);
 		}
 		return left;
@@ -407,6 +414,8 @@ export class Supervisor {
 	/** On disk before it is acted on: a session without a file gets one now. Refused once the generation passed. */
 	async #write(epoch: Epoch, supervision: Supervision): Promise<void> {
 		const manager = this.#session.sessionManager;
+		// Not before: making the file of a conversation that is no longer this generation's.
+		if (!this.#isCurrent(epoch)) throw new ToolError("The supervision changed meanwhile: assign again.");
 		await manager.ensureOnDisk();
 		if (!this.#isCurrent(epoch)) throw new ToolError("The supervision changed meanwhile: assign again.");
 		// No chain, by its own journal as it is right before the append: supervised meanwhile, it owns nothing.
@@ -752,10 +761,9 @@ export class Supervisor {
 			// it was read is kept, so that no piece of it is read twice.
 			const read = owned.unread.splice(0, part.whole);
 			const last = read.at(-1);
-			if (last) {
-				owned.readTo = { entry: last.entry, at: last.at };
-				owned.partial = undefined;
-			}
+			if (last) owned.readTo = { entry: last.entry, at: last.at };
+			const { partial } = owned;
+			if (partial && read.some(record => record.entry === partial.entry)) owned.partial = undefined;
 			if (part.rest !== undefined) {
 				const first = owned.unread[0]!;
 				const before = owned.partial?.entry === first.entry ? owned.partial.chars : 0;
@@ -927,15 +935,19 @@ export class Supervisor {
 			if (this.#isCurrent(epoch)) this.#session.sessionManager.appendCustomEntry(SAID_TYPE, { ...said, state });
 		};
 		try {
-			await this.#courier.say(peer, {
-				supervisor: epoch.supervisor,
-				token: owned.token,
-				conversation: owned.sessionId,
-				...(said.read !== undefined && { read: said.read }),
-				...(said.item !== undefined && { item: said.item }),
-				message: said.message,
-				submission: said.submission,
-			});
+			await this.#courier.say(
+				peer,
+				{
+					supervisor: epoch.supervisor,
+					token: owned.token,
+					conversation: owned.sessionId,
+					...(said.read !== undefined && { read: said.read }),
+					...(said.item !== undefined && { item: said.item }),
+					message: said.message,
+					submission: said.submission,
+				},
+				() => this.#isCurrent(epoch),
+			);
 		} catch (error) {
 			if (error instanceof Refused) journal("refused");
 			throw error;

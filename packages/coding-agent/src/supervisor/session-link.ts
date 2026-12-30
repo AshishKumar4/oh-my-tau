@@ -95,7 +95,8 @@ export class Refused extends ToolError {}
 
 /**
  * How a supervisor reaches the sessions it owns. A refusal of theirs is {@link Refused}; any other failure means no
- * answer came.
+ * answer came. `current` tells, right before anything is sent, whether it is still to be sent: once it is not, nothing
+ * goes, as a refusal.
  */
 export interface Courier {
 	/**
@@ -105,36 +106,43 @@ export interface Courier {
 	assign(
 		peer: MeshPeer,
 		request: { supervisor: string; conversation: string; prior: string | null },
+		current: () => boolean,
 	): Promise<{ token: string; since: number }>;
 	/** Lets go of `conversation` in `peer`, whose token is `token`. */
-	release(peer: MeshPeer, request: { supervisor: string; conversation: string; token: string }): Promise<void>;
+	release(
+		peer: MeshPeer,
+		request: { supervisor: string; conversation: string; token: string },
+		current: () => boolean,
+	): Promise<void>;
 	/** Writes a message into `peer`, as the owner would, marked as the supervisor's by `peer` itself. */
-	say(peer: MeshPeer, request: SayRequest): Promise<void>;
+	say(peer: MeshPeer, request: SayRequest, current: () => boolean): Promise<void>;
 }
 
 /** Through each session's own socket. */
 export const socketCourier: Courier = {
-	async assign(peer, request) {
-		const data = await exchange(peer, { type: "supervise_assign", ...request });
+	async assign(peer, request, current) {
+		const data = await exchange(peer, { type: "supervise_assign", ...request }, current);
 		if (!isRecord(data) || typeof data.token !== "string" || typeof data.since !== "number") {
 			throw new ToolError(`${nameOf(peer)} gave no token.`);
 		}
 		return { token: data.token, since: data.since };
 	},
-	async release(peer, request) {
-		await exchange(peer, { type: "supervise_release", ...request });
+	async release(peer, request, current) {
+		await exchange(peer, { type: "supervise_release", ...request }, current);
 	},
-	async say(peer, request) {
-		await exchange(peer, { type: "supervisor_say", ...request });
+	async say(peer, request, current) {
+		await exchange(peer, { type: "supervisor_say", ...request }, current);
 	},
 };
 
-async function exchange(peer: MeshPeer, command: Frame & { type: string }): Promise<unknown> {
+async function exchange(peer: MeshPeer, command: Frame & { type: string }, current: () => boolean): Promise<unknown> {
 	using link = new SessionLink(peer.pid);
 	const { supportsSupervision } = await link.ready();
 	if (!supportsSupervision) {
 		throw new Refused(`${nameOf(peer)} runs an omp that takes no supervisor: it is read only for you.`);
 	}
+	// Asked right before it goes: what changed while the line opened sends nothing.
+	if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
 	const answer = await link.call(command);
 	if (!answer.success) throw new Refused(`${nameOf(peer)} did not take it: ${answer.error}`);
 	return answer.data;
