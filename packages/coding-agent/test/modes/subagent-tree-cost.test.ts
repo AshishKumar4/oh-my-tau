@@ -4,7 +4,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { SubagentTreeSpend, sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentMetricsSummary, AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -391,5 +391,58 @@ describe("sumSubagentTreeCost", () => {
 			await lifecycle.dispose();
 			auth.close();
 		}
+	});
+
+	it("keeps the sum as agents change, weighing again only the agent that changed", () => {
+		const registry = new AgentRegistry();
+		const sessionCosts = new WeakMap<object, AgentCostSnapshot>();
+		const scope = { rootSessionFile: root, rootSessionId: "root-id", sessionCosts };
+		const reads = new Map<string, number>();
+		// A record that counts how often its spend is read.
+		const history = (id: string, directCost: number, rootSessionId: string) => ({
+			rootSessionId,
+			get directCost() {
+				reads.set(id, (reads.get(id) ?? 0) + 1);
+				return directCost;
+			},
+			metrics: {
+				tokens: 1,
+				requests: 1,
+				tools: 0,
+				cost: directCost,
+				durationMs: 1,
+				durationKind: "active" as const,
+			},
+		});
+		const add = (id: string, directCost: number, rootSessionId = "root-id") =>
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session: null,
+				sessionFile: path.join(artifacts, `${id}.jsonl`),
+				status: "parked",
+				history: history(id, directCost, rootSessionId),
+			});
+		for (let index = 0; index < 50; index++) add(`Done-${index}`, 0.5);
+		add("Elsewhere", 7, "other-root");
+		const spend = new SubagentTreeSpend();
+		const expected = () => sumSubagentTreeCost({ refs: registry.list(), ...scope }).cost;
+
+		expect(spend.read(registry, scope).cost).toBeCloseTo(expected());
+		reads.clear();
+		// One agent's spend changes, another is added, one leaves: the sum follows, and the rest are not read again.
+		add("Done-7", 2);
+		add("Late", 1.25);
+		registry.unregister("Done-9");
+		const changed = spend.read(registry, scope).cost;
+		expect([...reads.keys()].sort()).toEqual(["Done-7", "Late"]);
+		expect(changed).toBeCloseTo(expected());
+		// Another root, and the sum is weighed again in full under it.
+		const other = { ...scope, rootSessionId: "other-root" };
+		expect(spend.read(registry, other).cost).toBeCloseTo(
+			sumSubagentTreeCost({ refs: registry.list(), ...other }).cost,
+		);
+		spend.dispose();
 	});
 });

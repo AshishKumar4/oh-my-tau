@@ -14,6 +14,7 @@ import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { RegistryProjection } from "../registry/registry-projection";
 import { IrcBus } from "./bus";
 import {
 	AGENT_MESH_KIND,
@@ -73,23 +74,33 @@ export class WakeBudget {
 	}
 }
 
+/** What `ref` is to the mesh as a subagent of the root at `sessionFile`; undefined when it is none. */
+function meshSubagent(ref: AgentRef, sessionFile: string): MeshSubagent | undefined {
+	if (ref.kind !== "sub" || !ref.sessionFile || !sessionFileBelongsToRoot(ref.sessionFile, sessionFile))
+		return undefined;
+	return { id: ref.id, status: ref.status, sessionFile: ref.sessionFile };
+}
+
 /**
- * The subagents of the root at `sessionFile` this instance advertises, in registry order: the live ones (running or
- * idle) and the last {@link MESH_ENDED_AGENTS} that ended. A long session ends thousands, and every peer receives the
- * state at each status change.
+ * Of a root's subagents, in registry order, those this instance advertises: the live ones (running or idle) and the
+ * last {@link MESH_ENDED_AGENTS} that ended. A long session ends thousands, and every peer receives the state at each
+ * status change.
  */
-export function advertisedSubagents(refs: readonly AgentRef[], sessionFile: string): MeshSubagent[] {
+function advertised(subagents: Iterable<MeshSubagent>): MeshSubagent[] {
 	const agents: MeshSubagent[] = [];
 	let ended = 0;
-	for (const ref of refs.toReversed()) {
-		if (ref.kind !== "sub" || !ref.sessionFile) continue;
-		const isLive = ref.status === "running" || ref.status === "idle";
+	for (const agent of [...subagents].reverse()) {
+		const isLive = agent.status === "running" || agent.status === "idle";
 		if (!isLive && ended === MESH_ENDED_AGENTS) continue;
-		if (!sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) continue;
 		if (!isLive) ended++;
-		agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
+		agents.push(agent);
 	}
 	return agents.reverse();
+}
+
+/** The subagents of the root at `sessionFile` in `refs` this instance advertises; see {@link advertised}. */
+export function advertisedSubagents(refs: readonly AgentRef[], sessionFile: string): MeshSubagent[] {
+	return advertised(refs.flatMap(ref => meshSubagent(ref, sessionFile) ?? []));
 }
 
 const RECEIPT_TIMEOUT_MS = 40_000;
@@ -113,6 +124,11 @@ export class AgentMesh {
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
 	#publishQueued = false;
+	/**
+	 * The root's subagents, kept as the registry reports changes: a long session's registry holds every agent it ever
+	 * had, and the state goes out at each status change.
+	 */
+	#subagents: { root: string; projection: RegistryProjection<MeshSubagent> } | undefined;
 
 	constructor(projectDir: string, session: AgentSession) {
 		this.#projectDir = projectDir;
@@ -202,6 +218,8 @@ export class AgentMesh {
 		for (const unsubscribe of this.#unsubscribeSession) unsubscribe();
 		this.#unsubscribeReconnect?.();
 		this.#unsubscribeRegistry?.();
+		this.#subagents?.projection.dispose();
+		this.#subagents = undefined;
 		this.#tunnel?.close();
 		this.#clearConnection();
 	}
@@ -311,10 +329,30 @@ export class AgentMesh {
 				cwd: sessionManager.getCwd(),
 				status: main?.status ?? "unknown",
 				lastActivity: main?.lastActivity,
-				agents: sessionFile ? advertisedSubagents(registry.list(), sessionFile) : [],
+				agents: sessionFile ? this.#advertisedSubagents(sessionFile) : [],
 				title: sessionManager.getSessionName(),
 			},
 		});
+	}
+
+	/** The subagents of the root at `sessionFile` the state advertises; see {@link advertised}. */
+	#advertisedSubagents(sessionFile: string): MeshSubagent[] {
+		const registry = AgentRegistry.global();
+		let subagents = this.#subagents;
+		if (subagents?.root !== sessionFile || subagents.projection.registry !== registry) {
+			subagents?.projection.dispose();
+			subagents = {
+				root: sessionFile,
+				projection: new RegistryProjection(
+					registry,
+					ref => meshSubagent(ref, sessionFile),
+					() => {},
+				),
+			};
+			this.#subagents = subagents;
+		}
+		subagents.projection.refresh();
+		return advertised(subagents.projection.values());
 	}
 
 	#emit(message: MeshUp): void {

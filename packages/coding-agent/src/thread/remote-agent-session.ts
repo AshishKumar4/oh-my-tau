@@ -51,7 +51,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import { SubagentTreeSpend, sessionTreeAiu } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
@@ -286,6 +286,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#state: PublishedSessionState;
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
 	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
+	readonly #subagentTreeSpend = new SubagentTreeSpend();
 	#pendingToolCalls: Set<string>;
 	readonly #messages: AgentMessage[];
 	#view: SessionViewState = emptyViewState();
@@ -538,8 +539,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	getSessionStats(): SessionStats {
 		const stats = this.#state.ownSessionStats;
-		const tree = sumSubagentTreeCost({
-			refs: AgentRegistry.global().list(),
+		const tree = this.#subagentTreeSpend.read(AgentRegistry.global(), {
 			rootSessionFile: this.#state.sessionFile,
 			sessionCosts: this.#subagentSpend,
 		});
@@ -1010,6 +1010,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
+		this.#subagentTreeSpend.dispose();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
