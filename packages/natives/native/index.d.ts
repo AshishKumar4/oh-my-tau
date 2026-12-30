@@ -5316,6 +5316,29 @@ export declare enum ThinkingReplay {
   SignatureGated = 4,
 }
 
+/** One pane's place in its window, in cells. Panes are one cell apart, where tmux draws its border. */
+export interface TmuxPane {
+  /** Its number, as in `%3`. */
+  pane: number
+  x: number
+  y: number
+  columns: number
+  rows: number
+}
+
+/**
+ * The panes of a window from its `#{window_layout}`, such as `bb62,159x48,0,0{79x48,0,0,1,79x48,80,0,2}`; `null` for
+ * text that is no layout.
+ */
+export declare function tmuxPanes(layout: string): TmuxWindow | null
+
+/** The size of a tmux window, and its panes. */
+export interface TmuxWindow {
+  columns: number
+  rows: number
+  panes: Array<TmuxPane>
+}
+
 /** A tool call with its result and the reasoning before it. */
 export interface TranscriptCall {
   /** Index of the transcript in `files`. */
