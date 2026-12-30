@@ -51,6 +51,14 @@ const OMP_WINDOWS_BRANDING: WindowsBranding = {
 	copyright: `Copyright (c) ${author.name}`,
 };
 
+/** The public key Omoi's releases are signed with, written once, in the installer (`RELEASE_KEY='…'`). */
+async function releaseKey(repoRoot: string): Promise<string> {
+	const installer = await Bun.file(path.join(repoRoot, "scripts", "install.sh")).text();
+	const line = /^RELEASE_KEY='([^']*)'$/m.exec(installer);
+	if (!line) throw new Error("scripts/install.sh has no RELEASE_KEY='…' line");
+	return line[1];
+}
+
 /**
  * Compile the coding-agent executable with its legacy Pi compatibility module
  * graph supplied by an in-memory build plugin rather than generated files.
@@ -72,8 +80,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
-				// An Omoi release's own version (src/update/release.ts); empty in a build from source.
+				// An Omoi release's own version and the key its updates are signed with (src/update/release.ts);
+				// a build from source has no version.
 				"process.env.OMOI_RELEASE_VERSION": JSON.stringify(Bun.env.OMOI_RELEASE_VERSION ?? ""),
+				"process.env.OMOI_RELEASE_KEY": JSON.stringify(await releaseKey(options.repoRoot)),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
