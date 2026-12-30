@@ -176,40 +176,51 @@ async function startCheck(binary: string, version: string, scratch: string): Pro
 }
 
 /**
- * Install `manifest`'s version beside the running one and make it current. The Linux app comes along when the
- * installer installed it; a release without it keeps the app of the version before.
+ * Install `manifest`'s version beside the running one and make it current. The Linux app comes along, into the same
+ * folder, when the installer installed it; a release without it keeps the app of the version before.
  */
 export async function installVersion(options: UpdaterOptions, manifest: ReleaseManifest): Promise<void> {
 	const { home } = options.install;
 	const { version } = manifest;
 	const target = path.join(home, "versions", version);
 	const say = options.say ?? (() => {});
-	if (!fs.existsSync(path.join(target, "omoi"))) {
-		const omoi = manifest.files.get(omoiFileName(options.platform, options.arch));
-		if (!omoi) throw new RefusedUpdateError(`Omoi ${version} has no build for ${options.platform}-${options.arch}`);
-		const withApp = options.platform === "linux" && installed(home, "linux-app");
+	const withOmoi = !fs.existsSync(path.join(target, "omoi"));
+	const withApp =
+		options.platform === "linux" && installed(home, "linux-app") && !fs.existsSync(path.join(target, "app"));
+	if (withOmoi || withApp) {
+		const files: ReleaseFile[] = [];
+		if (withOmoi) {
+			const omoi = manifest.files.get(omoiFileName(options.platform, options.arch));
+			if (!omoi)
+				throw new RefusedUpdateError(`Omoi ${version} has no build for ${options.platform}-${options.arch}`);
+			files.push(omoi);
+		}
 		const app = withApp ? manifest.files.get(linuxAppFileName(options.arch)) : undefined;
+		if (app) files.push(app);
 		const stage = path.join(home, "versions", `.new-${version}-${process.pid}`);
 		const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "omoi-update-"));
 		fs.rmSync(stage, { recursive: true, force: true });
 		fs.mkdirSync(stage, { recursive: true });
 		try {
-			for (const file of app ? [omoi, app] : [omoi]) {
+			for (const file of files) {
 				say(`Downloading ${file.name}`);
 				const archive = path.join(scratch, file.name);
 				await download(file, archive, options.releases);
 				await run(["tar", "-xzf", archive, "-C", stage], { timeoutMs: START_TIMEOUT_MS });
 				fs.rmSync(archive);
 			}
-			if (withApp && !app) {
-				const before = currentVersion(home);
-				const previousApp = before && path.join(home, "versions", before, "app");
-				if (previousApp && fs.existsSync(previousApp))
-					fs.cpSync(previousApp, path.join(stage, "app"), { recursive: true });
+			const before = currentVersion(home);
+			const previousApp = before && path.join(home, "versions", before, "app");
+			if (withApp && !app && previousApp && fs.existsSync(previousApp)) {
+				fs.cpSync(previousApp, path.join(stage, "app"), { recursive: true });
 			}
-			say(`Starting Omoi ${version} once to see that it works here`);
-			await startCheck(path.join(stage, "omoi"), version, scratch);
-			fs.renameSync(stage, target);
+			if (withOmoi) {
+				say(`Starting Omoi ${version} once to see that it works here`);
+				await startCheck(path.join(stage, "omoi"), version, scratch);
+				fs.renameSync(stage, target);
+			} else if (fs.existsSync(path.join(stage, "app"))) {
+				fs.renameSync(path.join(stage, "app"), path.join(target, "app"));
+			}
 		} finally {
 			fs.rmSync(stage, { recursive: true, force: true });
 			fs.rmSync(scratch, { recursive: true, force: true });
