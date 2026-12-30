@@ -95,8 +95,9 @@ const UPSTREAM = "https://github.com/can1357/oh-my-pi.git";
 
 /** Patterns for what is personal anywhere: home folders but the usual stand-ins, mail addresses, Tailscale's addresses. */
 const GENERIC_PATTERNS = [
-	/\/home\/(?!me\b|runner\b|user\b|linuxbrew\b)[a-z_][a-z0-9_.-]*/i,
-	/\/Users\/(?!runner\b|me\b|user\b|Shared\b)[A-Za-z][A-Za-z0-9_.-]*/,
+	// Absolute only: `../home/x` and `src/home/x` are folders of the repository.
+	/(?<![\w.])\/home\/(?!me\b|runner\b|user\b|linuxbrew\b)[a-z_][a-z0-9_.-]*/i,
+	/(?<![\w.])\/Users\/(?!runner\b|me\b|user\b|Shared\b)[A-Za-z][A-Za-z0-9_.-]*/,
 	/[A-Za-z0-9._%+-]+@(?!(?:users\.)?noreply\.github\.com\b|example\.(?:com|org)\b)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/,
 	/\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?!0\.0\/10\b)\d{1,3}\.\d{1,3}\b/,
 ];
