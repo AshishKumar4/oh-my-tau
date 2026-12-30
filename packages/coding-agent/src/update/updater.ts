@@ -187,7 +187,9 @@ async function startCheck(binary: string, version: string, scratch: string): Pro
 
 /** Unpack `archive` into `folder`: a Mac app's zip with ditto, as macOS packs it; the rest are gzip tars. */
 async function unpack(archive: string, folder: string): Promise<void> {
-	const command = archive.endsWith(".zip") ? ["ditto", "-x", "-k", archive, folder] : ["tar", "-xzf", archive, "-C", folder];
+	const command = archive.endsWith(".zip")
+		? ["ditto", "-x", "-k", archive, folder]
+		: ["tar", "-xzf", archive, "-C", folder];
 	await run(command, { timeoutMs: START_TIMEOUT_MS });
 }
 
