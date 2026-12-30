@@ -1990,6 +1990,18 @@ export interface FollowUpParams {
 	submission?: string;
 }
 
+export interface EditQueuedMessageParams {
+	/** The number the client sent the message with. */
+	submission: string;
+	message: string;
+	/** Images attached to the message. */
+	images?: ImageContent[];
+}
+
+export interface EditQueuedMessageResult {
+	edited: boolean;
+}
+
 export interface RemoveQueuedMessageParams {
 	message: string;
 	queue: QueuedMessageQueue;
@@ -2399,6 +2411,7 @@ export interface RpcWireCommands {
 	prompt: { params: PromptParams; result: PromptAck };
 	steer: { params: SteerParams; result: PromptAck };
 	follow_up: { params: FollowUpParams; result: PromptAck };
+	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };

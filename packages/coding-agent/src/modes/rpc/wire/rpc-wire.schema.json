@@ -54,6 +54,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "edit_queued_message",
+				"doc": "Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+				"params": "EditQueuedMessageParams",
+				"result": "EditQueuedMessageResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "remove_queued_message",
 				"doc": "Remove one pending queued message by its queue-chip text.",
 				"params": "RemoveQueuedMessageParams",
@@ -7586,6 +7597,40 @@
 			},
 			"required": [
 				"message"
+			]
+		},
+		"EditQueuedMessageParams": {
+			"type": "object",
+			"properties": {
+				"submission": {
+					"type": "string",
+					"description": "The number the client sent the message with."
+				},
+				"message": {
+					"type": "string"
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ImageContent"
+					},
+					"description": "Images attached to the message."
+				}
+			},
+			"required": [
+				"submission",
+				"message"
+			]
+		},
+		"EditQueuedMessageResult": {
+			"type": "object",
+			"properties": {
+				"edited": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"edited"
 			]
 		},
 		"RemoveQueuedMessageParams": {

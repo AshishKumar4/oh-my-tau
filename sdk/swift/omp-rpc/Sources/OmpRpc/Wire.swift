@@ -7843,6 +7843,26 @@ extension Wire {
 }
 
 extension Wire {
+	public struct EditQueuedMessageResult: Codable, Hashable, Sendable {
+		public var edited: Bool
+
+		public init(edited: Bool) {
+			self.edited = edited
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.edited = try object.decode(Bool.self, forKey: "edited")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(edited, forKey: "edited")
+		}
+	}
+}
+
+extension Wire {
 	public struct AbortAndDeliverQueueResult: Codable, Hashable, Sendable {
 		public var aborted: Bool
 
@@ -8622,6 +8642,31 @@ extension Wire {
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(submission, forKey: "submission")
+			}
+		}
+
+		/// Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+		public struct EditQueuedMessage: WireCommand {
+			public typealias Response = Wire.EditQueuedMessageResult
+			public static let name = "edit_queued_message"
+			/// The number the client sent the message with.
+			public var submission: String
+			public var message: String
+			/// Images attached to the message.
+			public var images: [Wire.ImageContent]?
+
+			public init(submission: String, message: String, images: [Wire.ImageContent]? = nil) {
+				self.submission = submission
+				self.message = message
+				self.images = images
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(submission, forKey: "submission")
+				try object.encode(message, forKey: "message")
+				try object.encodeIfPresent(images, forKey: "images")
 			}
 		}
 

@@ -8635,6 +8635,25 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 	return nil
 }
 
+type EditQueuedMessageResult struct {
+	Edited bool `json:"edited"`
+}
+
+func (v *EditQueuedMessageResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "EditQueuedMessageResult", v.decodeFrom)
+}
+
+func (v *EditQueuedMessageResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out EditQueuedMessageResult
+	d := fieldDecoder{raw: raw, owner: "EditQueuedMessageResult"}
+	d.required("edited", &out.Edited)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type AbortAndDeliverQueueResult struct {
 	Aborted bool `json:"aborted"`
 }
@@ -9350,6 +9369,22 @@ type FollowUpCommand struct {
 func (c Commands) FollowUp(ctx context.Context, p FollowUpCommand) (PromptAck, error) {
 	var out PromptAck
 	err := c.call(ctx, "follow_up", p, 0, &out)
+	return out, err
+}
+
+// EditQueuedMessageCommand holds the parameters of "edit_queued_message".
+type EditQueuedMessageCommand struct {
+	// The number the client sent the message with.
+	Submission string `json:"submission"`
+	Message    string `json:"message"`
+	// Images attached to the message.
+	Images []ImageContent `json:"images,omitempty"`
+}
+
+// EditQueuedMessage sends "edit_queued_message": Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+func (c Commands) EditQueuedMessage(ctx context.Context, p EditQueuedMessageCommand) (EditQueuedMessageResult, error) {
+	var out EditQueuedMessageResult
+	err := c.call(ctx, "edit_queued_message", p, 0, &out)
 	return out, err
 }
 

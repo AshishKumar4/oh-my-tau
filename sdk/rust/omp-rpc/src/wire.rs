@@ -5969,6 +5969,21 @@ pub struct FollowUpParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageParams {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Images attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageResult {
+	pub edited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveQueuedMessageParams {
 	pub message: String,
 	pub queue: QueuedMessageQueue,
@@ -7144,6 +7159,27 @@ impl Command for FollowUpCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageCommand {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Images attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+impl Command for EditQueuedMessageCommand {
+	const NAME: &'static str = "edit_queued_message";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = EditQueuedMessageResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<EditQueuedMessageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

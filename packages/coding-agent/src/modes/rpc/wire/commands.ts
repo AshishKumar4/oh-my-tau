@@ -68,6 +68,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: "PromptAck",
 	},
 	{
+		name: "edit_queued_message",
+		doc: "Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+		params: {
+			submission: doc("string", "The number the client sent the message with."),
+			message: "string",
+			"images?": IMAGES,
+		},
+		result: { edited: "boolean" },
+	},
+	{
 		name: "remove_queued_message",
 		doc: "Remove one pending queued message by its queue-chip text.",
 		params: { message: "string", queue: "QueuedMessageQueue" },

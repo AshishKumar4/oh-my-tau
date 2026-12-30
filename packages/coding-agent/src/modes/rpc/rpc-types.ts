@@ -67,6 +67,7 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "edit_queued_message"; submission: string; message: string; images?: ImageContent[] }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
@@ -613,6 +614,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "prompt"; success: true; data?: RpcPromptAck }
 	| { id?: string; type: "response"; command: "steer"; success: true; data?: RpcPromptAck }
 	| { id?: string; type: "response"; command: "follow_up"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "edit_queued_message"; success: true; data: { edited: boolean } }
 	| {
 			id?: string;
 			type: "response";
