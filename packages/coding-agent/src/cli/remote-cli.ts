@@ -1,6 +1,5 @@
 /** `omp remote`: let a paired phone follow and control this PC's sessions. */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline/promises";
 import { formatAge, hasFsCode, isRecord } from "@oh-my-pi/pi-utils";
@@ -12,13 +11,13 @@ import {
 	connectService,
 	type PairOffer,
 	pairLink,
+	REMOTE_UNIT,
+	remoteUnitFile,
 	serveRemote,
 } from "../remote/service";
 import { cfgRemoteHost } from "../remote/settings";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 import { encodeQr, qrHalfBlocks } from "../ui/transcript/figures/qr";
-
-const UNIT = "omp-remote.service";
 
 class RemoteError extends Error {}
 
@@ -124,10 +123,6 @@ function qr(link: string): string {
 	return rows.map(row => ` \x1b[47m\x1b[30m${row}\x1b[0m`).join("\n");
 }
 
-function unitFile(): string {
-	return path.join(os.homedir(), ".config", "systemd", "user", UNIT);
-}
-
 async function systemctl(...args: string[]): Promise<void> {
 	const child = Bun.spawn(["systemctl", "--user", ...args], { stdout: "ignore", stderr: "pipe" });
 	const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
@@ -149,17 +144,17 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 `;
-	await fs.mkdir(path.dirname(unitFile()), { recursive: true });
-	await fs.writeFile(unitFile(), unit);
+	await fs.mkdir(path.dirname(remoteUnitFile()), { recursive: true });
+	await fs.writeFile(remoteUnitFile(), unit);
 	await systemctl("daemon-reload");
-	await systemctl("enable", "--now", UNIT);
-	await systemctl("restart", UNIT);
+	await systemctl("enable", "--now", REMOTE_UNIT);
+	await systemctl("restart", REMOTE_UNIT);
 	process.stdout.write("Running, and it starts with this PC. Pair a phone with `omp remote pair`.\n");
 }
 
 async function uninstall(): Promise<void> {
-	await systemctl("disable", "--now", UNIT);
-	await fs.rm(unitFile(), { force: true });
+	await systemctl("disable", "--now", REMOTE_UNIT);
+	await fs.rm(remoteUnitFile(), { force: true });
 	await systemctl("daemon-reload");
 	process.stdout.write("Stopped and removed. Paired phones are kept for the next install.\n");
 }
