@@ -20,6 +20,7 @@ import {
 	type AgyTransportOptions,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
+import { PROMPT_BUDGET_BYTES } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import type {
 	AssistantMessage,
@@ -30,6 +31,7 @@ import type {
 	ProviderSessionState,
 	Tool,
 	ToolResultMessage,
+	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -2589,6 +2591,72 @@ describe("steering a running agy turn", () => {
 		expect(fake.created).toHaveLength(1);
 		expect(fake.promptHistory).toHaveLength(5);
 		expect(next.writer.output.content).toEqual([{ type: "text", text: "Looking. All healthy; GPUs idle." }]);
+	});
+
+	it("holds restated words back when agy ended the steered turn with nothing else to take, and sends them with the next input", async () => {
+		const state = await fixture();
+		const steering = new Steering();
+		const run = step(state.host, [user("watch the runs")], {}, undefined, { liveSteering: steering });
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		fake.text("Checking the runs. ");
+		steering.queue("stop and tell me the status");
+		await Bun.sleep(5);
+		fake.usage();
+		const steer = await fake.prompts.next();
+		await run.done;
+		// agy answers the steer and ends its turn before the next request takes it over.
+		fake.text("Both runs are healthy.");
+		fake.usage();
+		steer.response.resolve({ stopReason: "end_turn" });
+		await Bun.sleep(5);
+		const restated: UserMessage = {
+			role: "user",
+			content: "<user-words>RULE: never push to main</user-words>",
+			attribution: "agent",
+			restated: true,
+			timestamp: Date.now(),
+		};
+		const history = [user("watch the runs"), run.writer.output, user("stop and tell me the status"), restated];
+		const next = step(state.host, history);
+		await next.done;
+		// No turn of agy's for them: the request ends with the turn agy ended.
+		expect(fake.promptHistory).toHaveLength(2);
+		expect(replyText(next.writer.output)).toContain("Both runs are healthy.");
+
+		const later = step(state.host, [...history, next.writer.output, user("what now?")]);
+		const prompt = await fake.prompts.next();
+		expect(textOf(prompt.request.prompt)).toBe("<user-words>RULE: never push to main</user-words>\nwhat now?");
+		fake.text("Merge the branch.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await later.done;
+	});
+
+	it("keeps the new input whole within agy's prompt budget and cuts restated words to the room left", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("first")]);
+		const fake = await state.started.next();
+		const opened = await fake.prompts.next();
+		fake.text("Noted.");
+		opened.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated: UserMessage = {
+			role: "user",
+			content: `<user-words>${"w".repeat(60_000)}</user-words>`,
+			attribution: "agent",
+			restated: true,
+			timestamp: Date.now(),
+		};
+		const next = step(state.host, [user("first"), first.writer.output, restated, user(paste)]);
+		const prompt = await fake.prompts.next();
+		const texts = prompt.request.prompt.flatMap(block => (block.type === "text" ? [block.text] : []));
+		expect(texts.at(-1)).toBe(paste);
+		expect(texts[0]?.startsWith("<user-words>")).toBe(true);
+		expect(Buffer.byteLength(texts.join(""))).toBeLessThan(PROMPT_BUDGET_BYTES + 200);
+		fake.text("Done.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
 	});
 
 	it("lets agy act on the steer before the next request takes its turn over", async () => {
