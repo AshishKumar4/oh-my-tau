@@ -12,6 +12,11 @@
  *          {id, op:"folders", path}                  the folders that continue a path typed so far, to start in
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held, until?, family?}
  *                                                    {id, op:"unblock" | "use" | "signOut", provider, credentialId}
+ *          {id, op:"providers"}                      the providers an account can be added of, as /login offers them
+ *          {id, op:"add", provider, how:"signIn" | "key", accepted?, own?, key?} answers {signIn} at once; the steps
+ *                                                    of /login's sign-in come as {t:"signIn", signIn, n, step}; a step
+ *                                                    that asks is answered by {id, op:"signInReply", signIn, n, text},
+ *          {id, op:"signInCancel", signIn}           and this gives it up
  *          {id, op:"signIn", add?, accepted?} answers {warning} until the user accepts it, then {id, url}: the phone
  *                                                    opens it, and sends what Google shows there with
  *          {id, op:"signInCode", signIn, code}
@@ -56,6 +61,7 @@ import { isClosedTodo } from "../tools/details/todo";
 import { parseHtmlForm } from "../tools/html-form/parse";
 import { nameCard } from "../utils/title-card";
 import { type ProcessTerminal, processTerminals } from "../utils/process-terminals";
+import type * as AccountsModule from "./accounts";
 import type * as Pc from "./pc";
 import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
@@ -66,7 +72,7 @@ import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
-const FEATURES: readonly string[] = ["terminals", "input-stream", "folders", "supervise"];
+const FEATURES: readonly string[] = ["terminals", "input-stream", "folders", "supervise", "accounts"];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
 const FOLDERS_LIMIT = 200;
@@ -805,7 +811,9 @@ export class Hub {
 	 * What this PC answers beyond its sessions and terminals: settings, accounts, usage and statistics. They load with
 	 * the first request for them, a third of a second that a client which starts with its sessions does not wait for.
 	 */
-	#pc: Promise<{ pc: typeof Pc; agy: AgyAccounts }> | undefined;
+	#pc: Promise<{ pc: typeof Pc; accounts: typeof AccountsModule; agy: AgyAccounts }> | undefined;
+	/** The sign-ins clients run now, by id; one per client. */
+	readonly #signIns = new Map<string, { flow: AccountsModule.SignIn; client: HubClient }>();
 	/** The tmux servers of this computer: what a client names in them is found there, and nowhere else. */
 	readonly workspace = tmuxWorkspace();
 	/** The tmux windows of this computer, for the clients that follow them. */
@@ -968,6 +976,15 @@ export class Hub {
 	disconnect(client: HubClient): void {
 		this.#clients.delete(client);
 		this.#windows.leave(client);
+		this.#giveUpSignIn(client);
+	}
+
+	#giveUpSignIn(client: HubClient): void {
+		for (const [id, signIn] of this.#signIns) {
+			if (signIn.client !== client) continue;
+			signIn.flow.cancel();
+			this.#signIns.delete(id);
+		}
 	}
 
 	async #join(): Promise<void> {
@@ -1106,13 +1123,41 @@ export class Hub {
 		}
 	}
 
-	#loadPc(): Promise<{ pc: typeof Pc; agy: AgyAccounts }> {
+	#loadPc(): Promise<{ pc: typeof Pc; accounts: typeof AccountsModule; agy: AgyAccounts }> {
 		// Latency boundary: a start of `omp remote stdio` is felt at every connection of a desktop app.
-		this.#pc ??= Promise.all([import("./pc"), import("./agy")]).then(([pc, { AgyAccounts }]) => ({
-			pc,
-			agy: new AgyAccounts(),
-		}));
+		this.#pc ??= Promise.all([import("./pc"), import("./accounts"), import("./agy")]).then(
+			([pc, accounts, { AgyAccounts }]) => ({ pc, accounts, agy: new AgyAccounts() }),
+		);
 		return this.#pc;
+	}
+
+	/** Start adding an account for `client`, whose sign-in so far gives way. Answers at once; the steps follow. */
+	async #add(request: Record<string, unknown>, client: HubClient): Promise<{ signIn: string }> {
+		const { accounts } = await this.#loadPc();
+		const { provider, how, key } = request;
+		if (typeof provider !== "string") throw new Error("Name a provider");
+		if (how !== "signIn" && how !== "key") throw new Error("Sign in, or enter a key");
+		if (how === "key" && typeof key !== "string") throw new Error("Enter the key");
+		const accepted = request.accepted === true;
+		if (how === "signIn" && !accepted && accounts.warningOf(provider)) throw new Error("Accept the warning first");
+		this.#giveUpSignIn(client);
+		const flow: AccountsModule.SignIn = new accounts.SignIn((n, step) =>
+			client.send({ t: "signIn", signIn: flow.id, n, step }),
+		);
+		this.#signIns.set(flow.id, { flow, client });
+		const run =
+			how === "key"
+				? accounts.runAddKey(flow, provider, key as string)
+				: accounts.runSignIn(flow, provider, { accepted, own: request.own === true });
+		void run.then(() => this.#signIns.delete(flow.id));
+		return { signIn: flow.id };
+	}
+
+	/** The sign-in a request of `client` names. */
+	#signInOf(request: Record<string, unknown>, client: HubClient): AccountsModule.SignIn {
+		const signIn = this.#signIns.get(String(request.signIn));
+		if (signIn?.client !== client) throw new Error("This sign-in is over. Start again.");
+		return signIn.flow;
 	}
 
 	async #run(request: Record<string, unknown>, client: HubClient): Promise<unknown> {
@@ -1158,14 +1203,24 @@ export class Hub {
 					throw new Error("This question is already answered");
 				return {};
 			}
+			case "add":
+				return this.#add(request, client);
+			case "signInReply":
+				this.#signInOf(request, client).reply(Number(request.n), String(request.text));
+				return {};
+			case "signInCancel":
+				this.#signInOf(request, client).cancel();
+				return {};
 			default:
 				return this.#runPc(request);
 		}
 	}
 
 	async #runPc(request: Record<string, unknown>): Promise<unknown> {
-		const { pc, agy } = await this.#loadPc();
+		const { pc, accounts, agy } = await this.#loadPc();
 		switch (request.op) {
+			case "providers":
+				return accounts.listProviders();
 			case "usage":
 				return pc.usageSummary(agy);
 			case "stats":
@@ -1201,8 +1256,10 @@ export class Hub {
 			case "signInCode":
 				return agy.enterCode(String(request.signIn), String(request.code));
 			case "signOut":
-				if (request.provider !== AGY_PROVIDER) throw new Error("Sign out of this account on your PC");
-				await agy.signOut(Number(request.credentialId));
+				if (typeof request.provider !== "string") throw new Error("Name an account");
+				// agy's own sign-in signs agy out; any other account goes as /logout takes it.
+				if (request.provider === AGY_PROVIDER) await agy.signOut(Number(request.credentialId));
+				else await accounts.signOut(request.provider, Number(request.credentialId));
 				return {};
 			case "unblock":
 				if (typeof request.provider !== "string") throw new Error("Name an account");
