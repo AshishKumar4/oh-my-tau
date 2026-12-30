@@ -150,12 +150,16 @@ export function changedColumns(before: RowCells, after: RowCells, row: number): 
 	let last = width - 1;
 	while (same(before, after, last)) last--;
 	// A terminal may draw a grapheme wider or narrower than counted, which moves all after it, past the screen's edge
-	// too, where the last column holds what came last: from before the first such, where columns are sure, what
-	// changed is drawn on to the end of the row, as the whole row would.
-	const unsure = after.unsure.findIndex((isUnsure, column) => isUnsure || before.unsure[column] === true);
+	// too, where the last column holds what came last: what changed is drawn from the first such on, where the columns
+	// before it are sure. One within what changed may move all after it otherwise than before: then on to the end of
+	// the row, as the whole row would; else what follows stays where it was drawn, moved as it was.
+	const isUnsure = (column: number) => after.unsure[column] === true || before.unsure[column] === true;
+	const unsure = after.unsure.findIndex((_, column) => isUnsure(column));
 	if (unsure >= 0 && unsure <= last) {
+		let moves = false;
+		for (let column = first; column <= last && !moves; column++) moves = isUnsure(column);
 		first = Math.min(first, unsure);
-		last = width - 1;
+		if (moves) last = width - 1;
 	}
 	// A flag joins into one grapheme only after a cell drawn just before it (kitty leaves it two after an erased
 	// cell): it is drawn after the column before it, as in the whole row.

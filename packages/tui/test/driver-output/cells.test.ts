@@ -357,6 +357,27 @@ describe.skipIf(!Bun.which("tmux"))("the alternate screen drawn by changed colum
 				]);
 				expect({ unsure, screen: changed }).toEqual({ unsure, screen: drawn });
 			}
+			// A terminal that draws characters of ambiguous width wide, as tmux does when told so: what changed before
+			// one, after one, or in place of one, goes where the whole row puts it.
+			await tmux("set-option", "-s", "codepoint-widths", "U+2500=2,U+2192=2,U+00E9=2");
+			const changes: [string, string][] = [
+				["a─b v1 tail", "a─b v2 tail"],
+				["x1 ─ after", "x2 ─ after"],
+				["→ middle 1 end", "→ middle 2 end"],
+				["ab ─ cd", "ab é cd"],
+				["é─→ one", "é─→ two"],
+			];
+			for (const [at, [before, after]] of changes.entries()) {
+				const vt = new Vt({ columns: 20, rows: 1 });
+				show(vt, [before]);
+				show(vt, [after]);
+				const whole = wholeOn(20, 1, [after]);
+				const [changed, drawn] = await Promise.all([
+					shown(`wide${at}`, vt.writes.join(""), 20, 1),
+					shown(`wideWhole${at}`, whole.writes.join(""), 20, 1),
+				]);
+				expect({ after, screen: changed }).toEqual({ after, screen: drawn });
+			}
 		} finally {
 			await tmux("kill-server");
 			fs.rmSync(dir, { recursive: true, force: true });
