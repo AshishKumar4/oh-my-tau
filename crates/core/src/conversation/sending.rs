@@ -335,6 +335,13 @@ impl Conversation {
 				self.answer_request(change, Outcome::Done(false));
 				continue;
 			};
+			// The computer stopped following the session while the change was saved: it would not hear it now. The change
+			// never went, and does not wait for an answer that cannot come: its words come back, and the app hears why.
+			if !self.is_current {
+				self.settle_edit(&id, edit, false);
+				self.answer_request(change, Outcome::Failed(Failure::Disconnected.to_string()));
+				continue;
+			}
 			let command = EditQueuedMessageCommand { submission: id.clone(), message: edit.text.clone(), images: edit.images.as_deref().map(content) };
 			self.call(Purpose::Edit { submission: id, edit }, Command::Edit(command));
 		}

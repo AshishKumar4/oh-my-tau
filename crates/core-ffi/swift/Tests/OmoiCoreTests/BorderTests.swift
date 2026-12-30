@@ -113,3 +113,15 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	await conversation.caughtUp()
 	#expect(conversation.tools.isEmpty)
 }
+
+/// What is written while a session starts is noted under its process and the folder the list gave it, also the moment
+/// it opens: so it is found again for a session started there anew (review, P1).
+@Test @MainActor func aMessageWrittenAsItStartsIsNotedWithItsFolder() async throws {
+	let memory = Memory()
+	let conversation = Conversation(pid: 1, sessionId: nil, found: .nothing, platform: memory)
+	conversation.setFolder("/work/app")
+	conversation.setTakesMessages(true)
+	conversation.send("as it starts")
+	let note = try #require(memory.files["note-1"])
+	#expect(String(decoding: note, as: UTF8.self).contains("/work/app") && String(decoding: note, as: UTF8.self).contains("as it starts"))
+}

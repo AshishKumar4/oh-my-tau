@@ -24,7 +24,9 @@ import Observation
 /// what shows: what the user does acts on the conversation they see, at once, and a message is handed to the platform
 /// to keep in the same step it is sent. Each answer of the core is applied, and what it asks for is done, before the
 /// core is asked anything else. The bytes of a frame are read off the main actor, on a serial queue; what the connection
-/// and the app's following tell goes by that queue too, so that the core hears it all in the order it came.
+/// tells, and the follows that answer it, go by that queue too, so that the core hears them in the order they came.
+/// What the app knows of the session from its list (its folder, its process, whether it takes messages) is told at once,
+/// as what the user does is, so that what the user does next goes by it.
 @MainActor @Observable
 public final class Conversation {
 	/// The process it runs in, which changes when its session is resumed in another.
@@ -113,24 +115,21 @@ public final class Conversation {
 	/// The copy that could not be read while the phone was locked can be read now.
 	public func unlocked() { inOrder { $0.unlocked() } }
 	/// Whether the session takes messages: one that is only read would refuse them for good.
-	public func setTakesMessages(_ takes: Bool) { inOrder { $0.setTakesMessages(takes: takes) } }
-	public func setEnded(_ ended: Bool) { inOrder { $0.setEnded(ended: ended) } }
+	public func setTakesMessages(_ takes: Bool) { act { $0.setTakesMessages(takes: takes) } }
+	public func setEnded(_ ended: Bool) { act { $0.setEnded(ended: ended) } }
 	/// The folder the list says it works in: with its process, it names what was written before it knew its conversation.
-	public func setFolder(_ folder: String?) { inOrder { $0.setFolder(folder: folder) } }
+	public func setFolder(_ folder: String?) { act { $0.setFolder(folder: folder) } }
 	/// The conversation goes on in process `pid`: what is asked from now on goes there.
 	public func moved(to pid: Int64) {
 		self.pid = pid
-		inOrder { core in
-			core.moved(pid: pid)
-			return Update(changes: [], effects: [])
-		}
+		core.moved(pid: pid)
 	}
 
 	/// Opened again after the app let it go, in process `pid`, which has its conversation now: the next follow goes at
 	/// once, from where it was left.
 	public func goesOn(in pid: Int64) {
 		self.pid = pid
-		inOrder { $0.goesOn(pid: pid) }
+		act { $0.goesOn(pid: pid) }
 	}
 
 	// MARK: What the user does

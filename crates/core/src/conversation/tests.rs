@@ -1402,6 +1402,25 @@ fn a_change_on_its_way_keeps_the_session_open() {
 	assert!(!conversation.is_settled(), "a page on its way");
 }
 
+/// A change saved after the computer stopped following its session does not go, where nothing would answer it: it is
+/// answered once, as lost, and its words come back (review, P1).
+#[test]
+fn a_change_saved_after_the_session_closed_does_not_go() {
+	let mut pc = Pc { edits: true, ..Pc::knowing_numbers() };
+	let (mut app, mut conversation, number) = changing(&mut pc, "old words");
+	app.holds_saves = true;
+	let change = id();
+	conversation.edit(&change, &number, "new words".into(), None);
+	app.run(&mut conversation);
+	conversation.interrupted();
+	app.write_held(&mut conversation);
+	assert!(app.calls.is_empty(), "nothing goes to a session not followed");
+	assert_eq!(answers(&mut conversation), [(change, Outcome::Failed("The connection was lost.".into()))]);
+	assert!(conversation.outbox()[0].editing.is_none() && conversation.outbox()[0].text == "old words");
+	assert_eq!(conversation.edits_not_taken().iter().map(|change| change.edit.text.as_str()).collect::<Vec<_>>(), ["new words"]);
+	assert!(conversation.is_settled());
+}
+
 /// While the computer asks the session, a copy unlocked meanwhile concludes nothing of what went out: the session's
 /// own snapshot does (review, P1).
 #[test]
