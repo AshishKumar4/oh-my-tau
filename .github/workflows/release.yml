@@ -67,24 +67,26 @@ jobs:
          runner: ${{ matrix.runner }}
          version: ${{ needs.version.outputs.version }}
 
-   # Both Mac builds on Apple silicon, one after the other: GitHub's Macs are few and shared with the app's own runs.
-   # The Intel build is made for x86_64 here and started under Rosetta.
-   mac:
-      name: macOS
+   # Apple silicon Macs are few and shared with the apps' own runs: the arm64 build holds one at a time, and a re-run
+   # of a job no runner took tries the other image that has them.
+   mac-arm64:
+      name: macOS arm64
       needs: version
-      strategy:
-         fail-fast: false
-         max-parallel: 1
-         matrix:
-            include:
-               - { target: darwin-arm64, runner: macos-26, native-target: "" }
-               - { target: darwin-x64, runner: macos-26, native-target: darwin-x64 }
       uses: ./.github/workflows/build-omoi.yml
       with:
-         target: ${{ matrix.target }}
-         runner: ${{ matrix.runner }}
+         target: darwin-arm64
+         runner: ${{ fromJSON('{"1":"macos-26","2":"xcode-27","3":"macos-26","4":"xcode-27","5":"macos-26","6":"xcode-27","7":"macos-26","8":"xcode-27","9":"macos-26","10":"xcode-27"}')[github.run_attempt] }}
          version: ${{ needs.version.outputs.version }}
-         native-target: ${{ matrix.native-target }}
+
+   # Intel Macs have a pool of their own, slower; its native addon is kept between runs.
+   mac-x64:
+      name: macOS x64
+      needs: version
+      uses: ./.github/workflows/build-omoi.yml
+      with:
+         target: darwin-x64
+         runner: macos-26-intel
+         version: ${{ needs.version.outputs.version }}
 
    # The Linux app, in apps/linux: built where GTK 4.22 and libadwaita 1.9 are (Ubuntu 26.04), its core's tests run,
    # and started once on a display of its own.
@@ -177,8 +179,8 @@ jobs:
    # change the app.
    mac-app:
       name: Omoi.app
-      # After the omoi builds, so that one Mac of this workflow runs at a time.
-      needs: [version, mac]
+      # After the arm64 build, so that one Apple silicon Mac of this workflow runs at a time.
+      needs: [version, mac-arm64]
       if: github.event_name != 'pull_request' && github.ref != 'refs/heads/main'
       uses: AshishKumar4/omoi-ios/.github/workflows/mac.yml@6998f7bfbbc7f79c6214125bde41d2062b955f4c
       with:
@@ -187,7 +189,7 @@ jobs:
 
    draft:
       name: Draft release
-      needs: [version, linux, mac, linux-app, distros, mac-app]
+      needs: [version, linux, mac-arm64, mac-x64, linux-app, distros, mac-app]
       if: needs.version.outputs.release == 'true'
       runs-on: ubuntu-22.04
       permissions:

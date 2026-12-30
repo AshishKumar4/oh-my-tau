@@ -2,8 +2,7 @@ name: Build omoi
 
 # One omoi build, called by the Release workflow for each platform: built on the runner it names, packed, started in
 # an empty home, uploaded, then put through the installer, the updater, publishing and a session with a stand-in
-# model. `native-target` builds the other Mac's build on this Mac (darwin-x64 on Apple silicon, started under
-# Rosetta), so Intel Macs need no slow Intel runner.
+# model. The native addon is kept between runs, keyed by everything it is built from.
 
 on:
    workflow_call:
@@ -19,10 +18,6 @@ on:
             description: The release's version, as 0.1.0
             type: string
             required: true
-         native-target:
-            description: Build the native addon for this target instead of the runner's own (darwin-x64 on Apple silicon)
-            type: string
-            default: ""
 
 permissions:
    contents: read
@@ -40,7 +35,6 @@ jobs:
       env:
          TARGET: ${{ inputs.target }}
          OMOI_RELEASE_VERSION: ${{ inputs.version }}
-         OMP_NATIVE_TARGET: ${{ inputs.native-target }}
          # Bun's own floor: the native addon must not ask for a newer macOS than the runtime does.
          MACOSX_DEPLOYMENT_TARGET: "13.0"
       steps:
@@ -52,24 +46,32 @@ jobs:
               bun-version: ${{ env.BUN_VERSION }}
          - name: Dependencies
            run: bun install --frozen-lockfile
+         # Only the native addon needs Rust: a run whose crates are unchanged takes the one an earlier run built.
+         - name: Native addon, kept between runs
+           id: natives
+           uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: packages/natives/native/pi_natives.${{ inputs.target }}.node
+              key: natives-${{ inputs.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'crates/**', 'packages/natives/package.json', 'packages/natives/scripts/**', 'scripts/bazel-natives.ts', 'scripts/host-detect.ts', 'scripts/stamp-native-version.ts') }}
          - name: Rust toolchain (rust-toolchain.toml)
+           if: steps.natives.outputs.cache-hit != 'true'
            run: |
+              if ! command -v rustup >/dev/null; then
+                curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none
+                echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+                export PATH="$HOME/.cargo/bin:$PATH"
+              fi
               rustup toolchain install --profile minimal
-              if [ "$OMP_NATIVE_TARGET" = darwin-x64 ]; then rustup target add x86_64-apple-darwin; fi
          - name: Native addon
+           if: steps.natives.outputs.cache-hit != 'true'
            env:
               OMP_NATIVE_CARGO_PROFILE: ci
-           # The other Mac's addon comes from build-bindings directly: bazel-natives' `host` loads the addon it built.
-           run: |
-              if [ -n "$OMP_NATIVE_TARGET" ]; then bun packages/natives/scripts/build-bindings.ts; else bun run build:native; fi
+           run: bun run build:native
          - name: omoi
            working-directory: packages/coding-agent
            env:
               CROSS_TARGET: ${{ inputs.target }}
            run: bun run build
-         - name: Rosetta, to start an Intel build here
-           if: inputs.native-target == 'darwin-x64'
-           run: sudo softwareupdate --install-rosetta --agree-to-license
          - name: Package
            shell: bash
            run: bash scripts/release/package.sh "packages/coding-agent/dist/omp-$TARGET" "dist/omoi-$TARGET.tar.gz"
@@ -87,8 +89,7 @@ jobs:
            shell: bash
            run: |
               bash scripts/release/test-install.sh "dist/omoi-$TARGET.tar.gz"
-              # The unit tests load the runner's own addon, which a build for the other Mac does not make.
-              if [ -z "$OMP_NATIVE_TARGET" ]; then (cd packages/coding-agent && bun test test/update test/update-command.test.ts); fi
+              (cd packages/coding-agent && bun test test/update test/update-command.test.ts)
               bash scripts/release/test-update.sh "$TARGET"
               bash scripts/release/test-publish.sh
               bash scripts/release/test-session.sh "dist/omoi-$TARGET.tar.gz"
