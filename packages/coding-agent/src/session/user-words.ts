@@ -55,19 +55,26 @@ export interface UnjudgedWords {
 	answers: boolean;
 }
 
-/** Characters a long message keeps from its start, and from its end, where an instruction after a paste stands. */
+/**
+ * Characters a quote keeps (what stands between ``` marks: a paste, a log, a file), from its start and from its end.
+ * The user's own words around it stay whole.
+ */
+const QUOTE_HEAD_CHARS = 250;
+const QUOTE_TAIL_CHARS = 100;
+/** Characters a long message without a quote keeps from its start and from its end, where its instruction stands. */
 const HEAD_CHARS = 1000;
 const TAIL_CHARS = 500;
+/** A ``` mark, or a longer run of backticks that fences a quote holding one. */
+const FENCE = /`{3,}/g;
 
 /** One message as the block shows it. */
 interface KeptWords {
 	entry: string;
 	at: number;
 	when: string;
-	head: string;
-	/** Characters cut from the middle, 0 for a whole message. */
+	text: string;
+	/** Characters left out of quotes and pastes, 0 for a whole message. */
 	cut: number;
-	tail: string;
 	question: string | undefined;
 }
 
@@ -82,14 +89,38 @@ function renderBlock(context: BlockContext): string {
 	return prompt.render(userWordsTemplate, context);
 }
 
-/** `text` whole, or its start and end around a cut, never inside a surrogate pair. */
-function shownWords(text: string): Pick<KeptWords, "head" | "cut" | "tail"> {
-	if (text.length <= HEAD_CHARS + TAIL_CHARS) return { head: text, cut: 0, tail: "" };
-	const headEnd = isHighSurrogate(text.charCodeAt(HEAD_CHARS - 1)) ? HEAD_CHARS - 1 : HEAD_CHARS;
-	const tailStart = isLowSurrogate(text.charCodeAt(text.length - TAIL_CHARS))
-		? text.length - TAIL_CHARS + 1
-		: text.length - TAIL_CHARS;
-	return { head: text.slice(0, headEnd), cut: tailStart - headEnd, tail: text.slice(tailStart) };
+/**
+ * `text` as the block shows it: the user's own words whole, each quote between ``` marks cut to its start and end (a
+ * mark left open quotes the rest, as markdown reads it). A message without a quote is cut likewise around its middle
+ * when it is long, which a paste fills.
+ */
+function shownWords(text: string): Pick<KeptWords, "text" | "cut"> {
+	const marks = [...text.matchAll(FENCE)];
+	if (marks.length === 0) return cutMiddle(text, HEAD_CHARS, TAIL_CHARS);
+	let shown = "";
+	let cut = 0;
+	let at = 0;
+	for (let index = 0; index < marks.length; index += 2) {
+		const open = marks[index];
+		const start = open.index + open[0].length;
+		const end = marks[index + 1]?.index ?? text.length;
+		const quote = cutMiddle(text.slice(start, end), QUOTE_HEAD_CHARS, QUOTE_TAIL_CHARS);
+		shown += text.slice(at, start) + quote.text;
+		cut += quote.cut;
+		at = end;
+	}
+	return { text: shown + text.slice(at), cut };
+}
+
+/** `text` whole, or its first `head` and last `tail` characters around a marker, never inside a surrogate pair. */
+function cutMiddle(text: string, head: number, tail: number): Pick<KeptWords, "text" | "cut"> {
+	if (text.length <= head + tail) return { text, cut: 0 };
+	const headEnd = isHighSurrogate(text.charCodeAt(head - 1)) ? head - 1 : head;
+	const tailStart = isLowSurrogate(text.charCodeAt(text.length - tail))
+		? text.length - tail + 1
+		: text.length - tail;
+	const cut = tailStart - headEnd;
+	return { text: `${text.slice(0, headEnd)}\n[… ${cut} characters …]\n${text.slice(tailStart)}`, cut };
 }
 
 function isHighSurrogate(unit: number): boolean {

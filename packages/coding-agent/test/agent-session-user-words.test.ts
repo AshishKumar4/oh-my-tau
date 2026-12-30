@@ -137,6 +137,47 @@ describe("the user's own words a compaction keeps", () => {
 		expect(JSON.stringify(sent.slice(0, blockAt(session)))).toContain("KEPT-TAIL-REQUEST");
 	});
 
+	it("keeps the user's own words whole and cuts what they quote between ``` marks to its start and end", async () => {
+		const own = `OWN-START ${"because the deploy broke twice ".repeat(60)}OWN-END`;
+		const log = `LOG-HEAD ${"error: connection reset\n".repeat(400)}LOG-TAIL`;
+		const ids: Record<string, string> = {};
+		const session = sessionWith(OPUS, {}, manager => {
+			ids.quoted = say(manager, OPUS, `look at this:\n\`\`\`\n${log}\n\`\`\`\n${own}`);
+			say(manager, OPUS, "FILLER");
+		});
+		stubSummary();
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		// Longer than a long message's cut, and whole all the same: the user wrote it.
+		expect(own.length).toBeGreaterThan(1500);
+		expect(block).toContain(own);
+		expect(block).toContain("look at this:");
+		expect(block).toContain("LOG-HEAD");
+		expect(block).toContain("LOG-TAIL");
+		expect(block).not.toContain("error: connection reset\n".repeat(20));
+		expect(block).toContain(`conversation?entry=${ids.quoted}`);
+	});
+
+	it("quotes the rest of a message after a ``` mark left open, as markdown does", async () => {
+		const ids: Record<string, string> = {};
+		const session = sessionWith(OPUS, {}, manager => {
+			ids.open = say(manager, OPUS, `why does this fail?\n\`\`\`\nTRACE-HEAD ${"at frame\n".repeat(600)}TRACE-TAIL`);
+			say(manager, OPUS, "FILLER");
+		});
+		stubSummary();
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(block).toContain("why does this fail?");
+		expect(block).toContain("TRACE-HEAD");
+		expect(block).toContain("TRACE-TAIL");
+		expect(block).not.toContain("at frame\n".repeat(60));
+		expect(block).toContain(`conversation?entry=${ids.open}`);
+	});
+
 	it("stands where its compaction stands: after the results that answer the kept calls, before what came later", async () => {
 		const session = sessionWith(OPUS, {}, manager => {
 			say(manager, OPUS, "RULE-POSITION");

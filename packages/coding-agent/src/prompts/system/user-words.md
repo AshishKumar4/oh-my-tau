@@ -3,9 +3,8 @@ What the user wrote before this point of the session, in their own words, oldest
 {% for message in messages %}
 
 [{{ message.when }}]{% if message.question %} answering "{{ message.question }}":{% endif %}
-{{ message.head }}{% if message.cut %}
-[… {{ message.cut }} characters; whole message: `session://{{ session }}/conversation?entry={{ message.entry }}`]
-{{ message.tail }}{% endif %}
+{{ message.text }}{% if message.cut %}
+[{{ message.cut }} characters of what they quoted or pasted are left out; whole message: `session://{{ session }}/conversation?entry={{ message.entry }}`]{% endif %}
 {% endfor %}
 {% if older %}
 
