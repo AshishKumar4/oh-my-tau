@@ -5,7 +5,7 @@
 import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
 import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { lineReader, type MeshPeer } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import { sessionEndpoint } from "./session-endpoint";
@@ -301,8 +301,8 @@ export class OpenSession {
 		if (frame.early === true && this.#socket) return this.#followEarly(frame, after);
 		const live = await this.#followSocket();
 		// On the branch the session is on: a step back writes no line.
-		const read = await this.#read(live?.status.sessionId, async transcript =>
-			!live || (await transcript.goTo(leafOf(live))) ? transcript.page({ after }) : undefined,
+		const read = await this.#read(live?.status.sessionId, transcript =>
+			live ? transcript.pageOn(leafOf(live), { after }) : transcript.page({ after }),
 		);
 		const page = read?.found;
 		// Of the very room that named the transcript, or of the room now when none told.
@@ -329,23 +329,35 @@ export class OpenSession {
 		this.#respond(frame, page ? this.#shown(page, status) : { entries: [], reset: true, hasMore: false, status });
 		this.#isFollowed = true;
 		// At the answer itself, so that it goes before the frames the session tells after it.
-		this.#ask(live => {
-			if (live) this.#later(() => this.#sendLive(live));
-		});
+		this.#ask(live => this.#later(() => this.#sendLive(live)));
 	}
 
 	/**
 	 * The session answered a follow that went on without it: what it does now, and what its file gained since the
 	 * page the phone has, on the branch the session is on. Another branch, or more than a page, replaces the phone's.
+	 * `asking` ends here whatever comes: a session that answered with an error (a state too large for one frame) is
+	 * told by the room, as one without a socket, and one whose file could not be read by its own snapshot.
 	 */
-	async #sendLive(live: RpcFollowSnapshot): Promise<void> {
+	async #sendLive(live: RpcFollowSnapshot | undefined): Promise<void> {
+		if (this.#isClosed) return;
+		const status = live?.status ?? this.#peerStatus();
 		const after = this.#leaf ?? undefined;
-		const read = await this.#read(live.status.sessionId, async transcript =>
-			(await transcript.goTo(leafOf(live))) ? transcript.page({ after }) : undefined,
-		);
-		const page = read?.found;
-		if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, live.status, live) });
-		else this.#forward(live);
+		let page: TranscriptPage | undefined;
+		try {
+			const read = await this.#read(status.sessionId, transcript =>
+				live ? transcript.pageOn(leafOf(live), { after }) : transcript.page({ after }),
+			);
+			page = read?.found;
+		} catch (error) {
+			logger.debug("Could not read a transcript once its session answered", { error: String(error) });
+		}
+		if (page) this.#emit({ type: "snapshot", snapshot: this.#shown(page, status, live) });
+		else if (live) this.#forward(live);
+		else {
+			this.#conversation = status.sessionId;
+			this.#emit({ type: "snapshot", snapshot: { entries: [], reset: false, hasMore: false, status } });
+		}
+		if (!live) this.#watch();
 	}
 
 	/** What the phone draws of `page`, with `status` and the reply of `live`: it has that page from now on. */
@@ -411,8 +423,8 @@ export class OpenSession {
 
 	/** The newest page of conversation `status.sessionId` from its transcript; on the branch `live` is on, if given. */
 	async #pageAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<TranscriptPage | undefined> {
-		const read = await this.#read(status.sessionId, async transcript =>
-			!live || (await transcript.goTo(leafOf(live))) ? transcript.page() : undefined,
+		const read = await this.#read(status.sessionId, transcript =>
+			live ? transcript.pageOn(leafOf(live)) : transcript.page(),
 		);
 		return read?.found;
 	}

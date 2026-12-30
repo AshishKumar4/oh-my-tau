@@ -7,6 +7,7 @@
  * - `{do:"back", to}`: the terminal steps back to entry `to`; the file gains nothing: `{ids: []}`.
  * - `{do:"busy", ms, text}`: answers `{busy:true}`, holds its thread for `ms`, then writes the user message `text`
  *   before anything else of it runs: `{ids}`.
+ * - `{do:"crowd", chars}`: two follow-ups of `chars` characters each wait in line, whole in its status: `{ids: []}`.
  * What it prints goes out at once, also right before it holds its thread.
  */
 import * as fs from "node:fs";
@@ -71,10 +72,21 @@ for await (const chunk of process.stdin) {
 	const lines = buffered.split("\n");
 	buffered = lines.pop()!;
 	for (const line of lines) {
-		const command = JSON.parse(line) as { do: string; text?: string; to?: string; ms?: number; cacheRead?: number };
+		const command = JSON.parse(line) as {
+			do: string;
+			text?: string;
+			to?: string;
+			ms?: number;
+			cacheRead?: number;
+			chars?: number;
+		};
 		if (command.do === "say") tell({ ids: say(command.text!, command.cacheRead) });
 		else if (command.do === "back") {
 			await session.navigateTree(command.to!);
+			tell({ ids: [] });
+		} else if (command.do === "crowd") {
+			for (const letter of ["a", "b"])
+				session.agent.followUp({ role: "user", content: letter.repeat(command.chars!), timestamp: Date.now() });
 			tell({ ids: [] });
 		} else if (command.do === "busy") {
 			tell({ busy: true });

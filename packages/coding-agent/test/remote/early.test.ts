@@ -235,6 +235,21 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		phone.session.close();
 	}, 30_000);
 
+	it("ends asking with what the room knows when the session answers with an error", async () => {
+		await using live = await LiveSession.start(home.path());
+		// The line, whole in the status, makes the session's answer larger than one frame: it answers with an error.
+		await live.do({ do: "crowd", chars: 600_000 });
+		const phone = new Phone(live);
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		expect((await phone.answer("follow")).data?.status).toMatchObject({ asking: true });
+
+		const now = await until(() => phone.snapshots()[0], "the end of asking");
+		expect(now).toMatchObject({ entries: [], reset: false, status: { sessionId: live.sessionId } });
+		expect(now.status.asking).toBeUndefined();
+		expect(phone.entries()).toEqual(live.hello);
+		phone.session.close();
+	}, 30_000);
+
 	it("replaces the page when the session is on another branch than its file's last line", async () => {
 		await using live = await LiveSession.start(home.path());
 		const left = await live.do({ do: "say", text: "Left" });
