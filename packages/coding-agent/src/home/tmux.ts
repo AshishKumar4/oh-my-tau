@@ -11,7 +11,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
-import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, isEnotdir, logger } from "@oh-my-pi/pi-utils";
 import { bufferOwner, inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from "./tmux-pane";
 import {
 	ChangedError,
@@ -206,6 +206,26 @@ function inService(): boolean {
 	}
 }
 
+/** What stands at `socket`, told apart from what a server makes there next; nothing where nothing is. */
+async function socketMade(socket: string): Promise<string | undefined> {
+	const made = await fs.promises.stat(socket).catch(error => {
+		if (isEnoent(error) || isEnotdir(error)) return undefined;
+		throw error;
+	});
+	return made && `${made.ino} ${made.ctimeMs}`;
+}
+
+/** Whether a server takes a call at `socket`: one that crashed or was killed left it, and nobody does. */
+function isServed(socket: string): Promise<boolean> {
+	return Bun.connect({ unix: socket, socket: { data() {} } }).then(
+		client => {
+			client.end();
+			return true;
+		},
+		() => false,
+	);
+}
+
 /** `command` through the user's login shell, so that it finds the PATH of their terminal. */
 function loginShell(command: readonly string[]): string[] {
 	const shell = /\/(ba|z)?sh$/.test(Bun.env.SHELL ?? "") ? Bun.env.SHELL! : "/bin/sh";
@@ -240,6 +260,8 @@ export class TmuxWorkspace implements Workspace {
 	readonly #servers: readonly Server[];
 	/** What each server listed last, by its socket, and the pid it runs as. */
 	readonly #listed = new Map<string, { pid: number; windows: TerminalWindow[] }>();
+	/** Sockets that no server served, by path, as {@link socketMade} told them then. */
+	readonly #unserved = new Map<string, string>();
 
 	constructor(servers: readonly string[]) {
 		const own = ownServer();
@@ -258,15 +280,23 @@ export class TmuxWorkspace implements Workspace {
 	 */
 	async #windowsOf(server: Server): Promise<TerminalWindow[]> {
 		const known = this.#listed.get(server.socket);
-		// A server that never ran has no socket; one that crashed leaves one that refuses.
-		if (!fs.existsSync(server.socket)) {
+		// A server that never ran has no socket. One that crashed or was killed leaves one that no server serves, asked
+		// no more until a server makes it anew: no server there is as ordinary as one.
+		const made = await socketMade(server.socket);
+		if (made === undefined || this.#unserved.get(server.socket) === made) {
 			this.#listed.delete(server.socket);
 			return [];
 		}
+		this.#unserved.delete(server.socket);
 		let listed: string;
 		try {
 			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT]);
 		} catch (error) {
+			if (!(await isServed(server.socket))) {
+				this.#unserved.set(server.socket, made);
+				this.#listed.delete(server.socket);
+				return [];
+			}
 			logger.debug("A tmux server did not list its windows", { server: server.name, error: String(error) });
 			if (known && running(known.pid)) return known.windows;
 			this.#listed.delete(server.socket);

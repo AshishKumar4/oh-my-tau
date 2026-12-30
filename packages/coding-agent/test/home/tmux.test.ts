@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { tmuxWorkspace } from "../../src/home/tmux";
 import type { TerminalWindow } from "../../src/home/workspace";
 import { type Called, FIXTURE, Lab, tmuxId, until, windowState } from "./lab";
 import { socketOf } from "./lab-env";
@@ -286,6 +287,45 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 		expect(listed.exitCode).not.toBe(0);
 		expect(listed.stderr.toString()).toContain("is not a directory");
 	});
+
+	it(
+		"asks a socket that no server serves no more, until a server makes it anew",
+		async () => {
+			await using lab = new Lab();
+			const socket = lab.path("left");
+			const real = Bun.which("tmux")!;
+			const server = async (...args: string[]) => {
+				const child = Bun.spawn([real, "-f", "/dev/null", "-S", socket, ...args], { env: lab.env, stdout: "pipe" });
+				const said = await new Response(child.stdout).text();
+				expect(await child.exited).toBe(0);
+				return said.trim();
+			};
+			const searched = Bun.env.PATH;
+			try {
+				await server("new-session", "-d", "cat");
+				// Killed, a server leaves its socket.
+				const pid = Number(await server("display-message", "-p", "#{pid}"));
+				process.kill(pid, "SIGKILL");
+				await until(() => !fs.existsSync(`/proc/${pid}`), "the server's end");
+				expect(fs.existsSync(socket)).toBe(true);
+				const asked = lab.path("asked");
+				fs.mkdirSync(lab.path("bin"));
+				fs.writeFileSync(lab.path("bin/tmux"), `#!/bin/sh\necho "$*" >> '${asked}'\nexec ${real} "$@"\n`, {
+					mode: 0o755,
+				});
+				Bun.env.PATH = `${lab.path("bin")}:${searched}`;
+				const workspace = tmuxWorkspace({ servers: [socket] });
+				for (let at = 0; at < 3; at++) expect(await workspace.windows()).toEqual([]);
+				expect(fs.readFileSync(asked, "utf8").trim().split("\n")).toHaveLength(1);
+				await server("new-session", "-d", "cat");
+				expect(await workspace.windows()).toHaveLength(1);
+			} finally {
+				Bun.env.PATH = searched;
+				await Bun.spawn([real, "-S", socket, "kill-server"], { env: lab.env, stderr: "ignore" }).exited;
+			}
+		},
+		TEST_MS,
+	);
 
 	it(
 		"starts a phone's session with `launch`, so that an omp started as omoi does not open Home there",
