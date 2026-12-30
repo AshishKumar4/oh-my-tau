@@ -86,6 +86,7 @@ pub mod task;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod text;
+pub mod tmux_layout;
 pub mod tokens;
 pub mod transcripts;
 pub mod tts;
