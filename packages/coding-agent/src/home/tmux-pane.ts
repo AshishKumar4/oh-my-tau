@@ -570,9 +570,10 @@ type Delivery = "delivered" | "refused" | "ended";
  * Passes on one batch, as one command line, and says how it went. Bytes and pastes go through files,
  * named by `nameOf`, which tmux reads into buffers of the same names first. Then, as one step no other client comes
  * between, while the pane still runs the program Home opened, is not dead, and sends no keys to other panes: once each
- * buffer is there, out of copy mode, as typing `q` would take it, the keys by name, for tmux to encode as the program
- * asked, and each buffer, written to this pane alone and deleted. Refused, the buffers go too. The files go in any
- * case; one Home cannot write, or tmux cannot read, throws, and nothing of the batch reaches the pane.
+ * buffer is there, as its renaming to another name of `nameOf` finds, out of copy mode, as typing `q` would take it,
+ * the keys by name, for tmux to encode as the program asked, and each buffer, written to this pane alone and deleted.
+ * Refused, the buffers go too. The files go in any case; one Home cannot write, or tmux cannot read, throws, and
+ * nothing of the batch reaches the pane.
  */
 async function deliver(
 	control: TmuxControl,
@@ -582,7 +583,8 @@ async function deliver(
 ): Promise<Delivery> {
 	const loads: string[][] = [];
 	const sends: string[][] = [];
-	const buffers: string[] = [];
+	/** Each buffer as tmux reads it in, and the name it is written to the pane by. */
+	const buffers: { readonly loaded: string; readonly sent: string }[] = [];
 	const files: string[] = [];
 	try {
 		for (const piece of pieces) {
@@ -600,23 +602,23 @@ async function deliver(
 			} finally {
 				fs.closeSync(opened);
 			}
-			const buffer = `${BUFFER}${name}`;
+			const buffer = { loaded: `${BUFFER}${name}`, sent: `${BUFFER}${nameOf()}` };
 			buffers.push(buffer);
-			loads.push(["load-buffer", "-b", buffer, file]);
+			loads.push(["load-buffer", "-b", buffer.loaded, file]);
 			// A paste in marks, if the program asked for them, and its line ends as carriage returns; else as it is.
-			sends.push(["paste-buffer", piece.kind === "paste" ? "-p" : "-r", "-d", "-b", buffer, "-t", pane.target]);
+			sends.push(["paste-buffer", piece.kind === "paste" ? "-p" : "-r", "-d", "-b", buffer.sent, "-t", pane.target]);
 		}
-		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it to its
-		// own name finds out, stopping the rest.
-		const there = buffers.map(buffer => ["set-buffer", "-b", buffer, "-n", buffer]);
+		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it finds out,
+		// stopping the rest. To another name: tmux before 3.6 refuses a buffer its own name, or ends as it takes it.
+		const there = buffers.map(({ loaded, sent }) => ["set-buffer", "-b", loaded, "-n", sent]);
 		const then = [...there, ["copy-mode", "-q", "-t", pane.target], ...sends];
 		const line = guardedLine(pane.target, typingGuard(pane), then, loads);
 		const replies = await control.send(line.line, line.expecting).catch(() => undefined);
 		if (!replies) return "ended";
 		if (line.ran(replies)) return "delivered";
 		// Each on its own: one that is not there would end a line of them.
-		for (const buffer of buffers)
-			void control.send(commandText(["delete-buffer", "-b", buffer]), commands(1)).catch(() => undefined);
+		for (const name of buffers.flatMap(({ loaded, sent }) => [loaded, sent]))
+			void control.send(commandText(["delete-buffer", "-b", name]), commands(1)).catch(() => undefined);
 		const missing = replies.findIndex(reply => !reply.ok) - loads.length - 1;
 		if (!line.refused(replies) && missing >= 0 && missing < buffers.length)
 			throw new Error(`tmux could not read ${files[missing]}`);
