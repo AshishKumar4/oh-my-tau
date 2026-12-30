@@ -291,7 +291,8 @@ EOF
 start_check() {
 	local home="$DL_DIR/start-home"
 	mkdir -p "$home"
-	fresh() { env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$DL_DIR" TERM=dumb "$@"; }
+	# A tmux of its own too: nothing the user runs is reached.
+	fresh() { env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" TMPDIR="$DL_DIR" TMUX_TMPDIR="$DL_DIR" TERM=dumb "$@"; }
 	fresh "$1" --version >"$DL_DIR/start.log" 2>&1 && fresh "$1" --smoke-test >>"$DL_DIR/start.log" 2>&1
 }
 
@@ -782,7 +783,7 @@ record_profiles() {
 	command -v gemini >/dev/null && clients+=("Gemini CLI")
 	step "Recording client profiles"
 	if [ "${#clients[@]}" -eq 0 ]; then
-		info "No Claude Code, Codex or Gemini CLI on PATH; skipping. Every model still works with OMP's own prompt."
+		info "No Claude Code, Codex or Gemini CLI on PATH; skipping. Every model still works with Omoi's own prompt."
 		return 0
 	fi
 	if ! command -v python3 >/dev/null; then
@@ -916,7 +917,7 @@ setup_agy() {
 		ok "agy is set up: $(agy --version 2>/dev/null | head -1)"
 		return 0
 	fi
-	info "agy runs Gemini and other models on your own Google sign-in. OMP drives it as an agent."
+	info "agy runs Gemini and other models on your own Google sign-in. Omoi drives it as an agent."
 	if [ "$AGY" = ask ]; then
 		if ! has_tty && [ "$ASSUME_YES" = 0 ]; then
 			info "Skipped. To set it up later: $(rerun_hint --no-record --agy)"
@@ -931,7 +932,7 @@ setup_agy() {
 			case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$PATH:$HOME/.local/bin" ;; esac
 			hash -r 2>/dev/null || true
 		else
-			info "OMP will download Google's release of agy itself when you enable it."
+			info "Omoi will download Google's release of agy itself when you enable it."
 		fi
 	fi
 	command -v agy >/dev/null && ok "$(agy --version 2>/dev/null | head -1) at $(command -v agy)"

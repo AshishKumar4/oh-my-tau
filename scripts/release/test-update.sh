@@ -40,21 +40,32 @@ done
 cp "$work/install.sh.orig" "$installer"
 rm -f "$installer.bak"
 
+# The build the installer picks on this machine. An Intel build tested on Apple silicon (under Rosetta) is listed
+# under that name too: the installer takes the Mac's own, omoi updating itself takes its own.
+case "$(uname -s)-$(uname -m)" in
+	Darwin-arm64) host=darwin-arm64 ;; Darwin-x86_64) host=darwin-x64 ;;
+	Linux-aarch64 | Linux-arm64) host=linux-arm64 ;; *) host=linux-x64 ;;
+esac
+
 # Publish VERSION as the newest release.
 publish() {
-	local dir="$work/releases/$1" file="omoi-$target.tar.gz"
+	local dir="$work/releases/$1" file="omoi-$target.tar.gz" name
+	[ "$host" = "$target" ] || cp "$dir/$file" "$dir/omoi-$host.tar.gz"
 	{
 		echo "omoi-release 1"
 		echo "version $1"
-		echo "file $file $(wc -c <"$dir/$file" | tr -d ' ') $(sha "$dir/$file") file://$dir/$file"
+		for name in "$file" "omoi-$host.tar.gz"; do
+			if [ -f "$dir/$name" ]; then echo "file $name $(wc -c <"$dir/$name" | tr -d ' ') $(sha "$dir/$name") file://$dir/$name"; fi
+		done | sort -u
 	} >"$dir/manifest.txt"
 	rm -f "$dir/manifest.txt.sig"
 	ssh-keygen -q -Y sign -n omoi-release -f "$work/key" "$dir/manifest.txt"
 	cp "$dir/manifest.txt" "$dir/manifest.txt.sig" "$work/releases/"
 }
 
+# A new user's environment: nothing of this shell's, and a tmux of its own.
 fresh() {
-	env -i PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" TMPDIR="$work" TERM=dumb \
+	env -i PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" TMPDIR="$work" TMUX_TMPDIR="$work" TERM=dumb \
 		OMOI_RELEASES="file://$work/releases" "$@"
 }
 
@@ -65,7 +76,7 @@ pass "the installer installs 0.0.1"
 
 # A client of 0.0.1 that stays connected, as the desktop app's is.
 mkfifo "$work/in"
-env -i PATH="$bin:/usr/bin:/bin" HOME="$home" TMPDIR="$work" TERM=dumb "$bin/omoi" remote stdio \
+env -i PATH="$bin:/usr/bin:/bin" HOME="$home" TMPDIR="$work" TMUX_TMPDIR="$work" TERM=dumb "$bin/omoi" remote stdio \
 	<"$work/in" >"$work/client.out" 2>&1 &
 client=$!
 exec 3>"$work/in"

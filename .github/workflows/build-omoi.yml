@@ -1,0 +1,93 @@
+name: Build omoi
+
+# One omoi build, called by the Release workflow for each platform: built on the runner it names, packed, started in
+# an empty home, uploaded, then put through the installer, the updater, publishing and a session with a stand-in
+# model. `native-target` builds the other Mac's build on this Mac (darwin-x64 on Apple silicon, started under
+# Rosetta), so Intel Macs need no slow Intel runner.
+
+on:
+   workflow_call:
+      inputs:
+         target:
+            description: The build, as linux-x64, linux-arm64, darwin-arm64 or darwin-x64
+            type: string
+            required: true
+         runner:
+            type: string
+            required: true
+         version:
+            description: The release's version, as 0.1.0
+            type: string
+            required: true
+         native-target:
+            description: Build the native addon for this target instead of the runner's own (darwin-x64 on Apple silicon)
+            type: string
+            default: ""
+
+permissions:
+   contents: read
+
+env:
+   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+   # The runtime every omoi binary carries: one version for all four, the one the owner's builds run on.
+   BUN_VERSION: "1.4.4"
+
+jobs:
+   omoi:
+      name: "omoi ${{ inputs.target }}"
+      runs-on: ${{ inputs.runner }}
+      timeout-minutes: 120
+      env:
+         TARGET: ${{ inputs.target }}
+         OMOI_RELEASE_VERSION: ${{ inputs.version }}
+         OMP_NATIVE_TARGET: ${{ inputs.native-target }}
+         # Bun's own floor: the native addon must not ask for a newer macOS than the runtime does.
+         MACOSX_DEPLOYMENT_TARGET: "13.0"
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              persist-credentials: false
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: ${{ env.BUN_VERSION }}
+         - name: Dependencies
+           run: bun install --frozen-lockfile
+         - name: Rust toolchain (rust-toolchain.toml)
+           run: |
+              rustup toolchain install --profile minimal
+              if [ "$OMP_NATIVE_TARGET" = darwin-x64 ]; then rustup target add x86_64-apple-darwin; fi
+         - name: Native addon
+           env:
+              OMP_NATIVE_CARGO_PROFILE: ci
+           # The other Mac's addon comes from build-bindings directly: bazel-natives' `host` loads the addon it built.
+           run: |
+              if [ -n "$OMP_NATIVE_TARGET" ]; then bun packages/natives/scripts/build-bindings.ts; else bun run build:native; fi
+         - name: omoi
+           working-directory: packages/coding-agent
+           env:
+              CROSS_TARGET: ${{ inputs.target }}
+           run: bun run build
+         - name: Rosetta, to start an Intel build here
+           if: inputs.native-target == 'darwin-x64'
+           run: sudo softwareupdate --install-rosetta --agree-to-license
+         - name: Package
+           shell: bash
+           run: bash scripts/release/package.sh "packages/coding-agent/dist/omp-$TARGET" "dist/omoi-$TARGET.tar.gz"
+         - name: Start it
+           shell: bash
+           run: bash scripts/release/start-check.sh "dist/omoi-$TARGET.tar.gz" "$OMOI_RELEASE_VERSION"
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: omoi-${{ inputs.target }}
+              path: dist/omoi-${{ inputs.target }}.tar.gz
+              if-no-files-found: error
+              retention-days: 14
+         # After the upload: the update test builds twice more with a throwaway key, then puts the real one back.
+         - name: Installer, updater, publishing and a session
+           shell: bash
+           run: |
+              bash scripts/release/test-install.sh "dist/omoi-$TARGET.tar.gz"
+              (cd packages/coding-agent && bun test test/update test/update-command.test.ts)
+              bash scripts/release/test-update.sh "$TARGET"
+              bash scripts/release/test-publish.sh
+              bash scripts/release/test-session.sh "dist/omoi-$TARGET.tar.gz"
