@@ -23,6 +23,7 @@ import {
 	lineReader,
 	type MeshDown,
 	type MeshPeer,
+	MESH_ENDED_AGENTS,
 	type MeshSubagent,
 	type MeshUp,
 	type PeerAddress,
@@ -73,19 +74,22 @@ export class WakeBudget {
 }
 
 /**
- * The subagents of the root at `sessionFile` that are alive (running or idle), as this instance advertises them.
- * A parked one is out: a long session parks thousands, every peer receives the state at each status change, and
- * a parked agent's transcript is still found by its path.
+ * The subagents of the root at `sessionFile` this instance advertises, in registry order: the live ones (running or
+ * idle) and the last {@link MESH_ENDED_AGENTS} that ended. A long session ends thousands, and every peer receives the
+ * state at each status change.
  */
-export function liveSubagents(refs: readonly AgentRef[], sessionFile: string): MeshSubagent[] {
+export function advertisedSubagents(refs: readonly AgentRef[], sessionFile: string): MeshSubagent[] {
 	const agents: MeshSubagent[] = [];
-	for (const ref of refs) {
-		if (ref.kind !== "sub" || !ref.sessionFile || (ref.status !== "running" && ref.status !== "idle")) continue;
-		if (sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) {
-			agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
-		}
+	let ended = 0;
+	for (const ref of refs.toReversed()) {
+		if (ref.kind !== "sub" || !ref.sessionFile) continue;
+		const isLive = ref.status === "running" || ref.status === "idle";
+		if (!isLive && ended === MESH_ENDED_AGENTS) continue;
+		if (!sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) continue;
+		if (!isLive) ended++;
+		agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
 	}
-	return agents;
+	return agents.reverse();
 }
 
 const RECEIPT_TIMEOUT_MS = 40_000;
@@ -307,7 +311,7 @@ export class AgentMesh {
 				cwd: sessionManager.getCwd(),
 				status: main?.status ?? "unknown",
 				lastActivity: main?.lastActivity,
-				agents: sessionFile ? liveSubagents(registry.list(), sessionFile) : [],
+				agents: sessionFile ? advertisedSubagents(registry.list(), sessionFile) : [],
 				title: sessionManager.getSessionName(),
 			},
 		});
