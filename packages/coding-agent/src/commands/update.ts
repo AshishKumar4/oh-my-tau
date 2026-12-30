@@ -7,14 +7,14 @@ import { updateHelp as commandHelp } from "../cli/command-help";
 import * as pluginCli from "../cli/plugin-cli";
 import { initTheme } from "../ui/theme/service";
 import { runBackgroundUpdate } from "../update/auto";
-import { currentVersion, releaseInstall, rollback } from "../update/install";
+import { currentVersion, placeMacApp, releaseInstall, rollback } from "../update/install";
 import { OMOI_RELEASE, RELEASE_KEY } from "../update/release";
 import { fetchManifest, releasesUrl, update, wantedVersion } from "../update/updater";
 
 /** How a build that is not an installed release updates: from its checkout, or by installing a release. */
 export function notAReleaseHint(): string {
 	return OMOI_RELEASE
-		? `This Omoi release is not where the installer puts it (~/.local/share/omoi/versions), so it does not update itself.\nInstall it with: curl -fsSL https://omoi.sh/install | bash`
+		? `This Omoi release is not where the installer puts it (~/.local/share/omoi/versions), so it does not update itself.\nInstall it with: curl -fsSL https://omoi.sh/install | sh`
 		: "This Omoi is built from source, and only its checkout updates it: run its installer again, ~/.omp/src/oh-my-pi/scripts/install.sh --from-source";
 }
 
@@ -52,11 +52,18 @@ export default class Update extends Command {
 			await runBackgroundUpdate(install);
 			return;
 		}
+		// A Mac app is copied into place after a change of version, unless it is open.
+		const placeApp = async (): Promise<void> => {
+			if ((await placeMacApp(install.home)) === "open") {
+				process.stdout.write("Omoi.app is open, so it stays as it is for now: the new one replaces it when Omoi next starts with the app closed.\n");
+			}
+		};
 		if (flags.rollback) {
 			const { from, to } = rollback(install.home);
 			process.stdout.write(
 				`Omoi ${to} starts from now on; what runs now goes on as it is.\n${from} is not installed again by itself, only a newer release.\n`,
 			);
+			await placeApp();
 			return;
 		}
 		const options = {
@@ -84,5 +91,6 @@ export default class Update extends Command {
 				? `Omoi ${updated.to} is installed; sessions you start from now on run it. What runs now goes on as it is.\n`
 				: `Omoi ${current} is the newest release.\n`,
 		);
+		await placeApp();
 	}
 }
