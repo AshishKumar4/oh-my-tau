@@ -123,6 +123,22 @@ describe("the stream of what one client does", () => {
 		expect(dropped).toEqual([]);
 	});
 
+	it("drops what goes to a pane no port reaches, and runs no command there, telling each through its own way", async () => {
+		const dropped: string[] = [];
+		const stream = new InputStream<string>(
+			() => {
+				throw new Error("No window of that tmux server is open");
+			},
+			origin => dropped.push(origin),
+		);
+		stream.input(text("typed"), { pane: A }, "first");
+		const ticket = stream.command("split-window", { pane: A }, "second");
+		await expect(ticket.ran).rejects.toThrow("No window of that tmux server is open");
+		await stream.idle();
+		expect(dropped).toEqual(["first"]);
+		expect(stream.waiting).toBe(0);
+	});
+
 	it("counts what waits, and settles its close only once all of it is through; after that it takes nothing", async () => {
 		const { port, hold, release } = portOf();
 		const stream = new InputStream<string>(

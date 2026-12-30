@@ -194,8 +194,11 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			expect(id).toMatch(/^default\.\d+@\d+$/);
 			await until(() => fs.existsSync(where) && fs.readFileSync(where, "utf8").trim(), "the command to run");
 			expect(fs.readFileSync(where, "utf8").trim()).toBe(cwd);
-			// The login shell gave its process to the command.
-			expect(fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0]).toBe("sleep");
+			// The login shell gives its process to the command, once it wrote where it runs.
+			await until(
+				() => fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0] === "sleep",
+				"the command in the shell's process",
+			);
 			expect((await lab.windows()).map(window => window.id)).toEqual([id]);
 
 			const shell = await lab.call("start", [cwd]);
