@@ -13330,6 +13330,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A session change in flight decides first whether the line it holds comes back.
 		await this.#sessionGenerationSettled;
 		const generation = this.#sessionGeneration;
+		// A fork in place keeps the line but not the conversation the text was prepared for (its secrets, ^models).
+		const sessionId = this.sessionId;
 		if (!this.#waitingGroup(submission)) return false;
 		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
 		const staged = await this.#stageUserInput(expanded, undefined, true, { images });
@@ -13337,7 +13339,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const rawText = this.#providerBoundary.obfuscateText(text) ?? text;
 		// From here on nothing waits: the message is where it was looked up, in the same conversation, or the edit
 		// does not happen.
-		if (this.#sessionGeneration !== generation || this.#sessionGenerationSettled) return false;
+		if (this.#sessionGeneration !== generation || this.#sessionGenerationSettled || this.sessionId !== sessionId)
+			return false;
 		const waiting = this.#waitingGroup(submission);
 		if (!waiting) return false;
 		const { queue, group, ahead, message } = waiting;

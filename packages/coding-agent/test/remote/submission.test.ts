@@ -1043,4 +1043,31 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		held.stage.mockRestore();
 		client.close();
 	}, 30_000);
+
+	it("an edit a fork in place overtakes while it prepares is answered edited: false", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "First", submission: "s0" });
+		await until(() => session.isStreaming, "the turn");
+		await client.call({ type: "steer", message: "Hello", submission: "s1" });
+
+		const held = holdSecretPreparation();
+		client.send({ id: "edit", type: "edit_queued_message", submission: "s1", message: "Hello @s:token" });
+		await until(() => held.stage.mock.calls.length > 0, "the edit preparing");
+		// The fork keeps the line; the text was prepared for the conversation before it.
+		const before = session.sessionId;
+		expect(await session.fork()).toBe(true);
+		expect(session.sessionId).not.toBe(before);
+		held.release();
+		const answer = await client.next(frame => frame.type === "response" && frame.id === "edit");
+		expect(answer).toMatchObject({ success: true, data: { edited: false } });
+		expect(held.activated).toEqual([]);
+		held.stage.mockRestore();
+		open();
+		await until(() => !session.isStreaming, "the end of the turn");
+		client.close();
+	}, 30_000);
 });
