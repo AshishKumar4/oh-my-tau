@@ -88,4 +88,4 @@ and fails when one word reached another pane than the one it was typed for. See 
 
 ## License
 
-MIT. The colors of `data/themes.json` come from the themes of [Oh My Pi](https://github.com/can1357/oh-my-pi), MIT as well.
+MIT. The colors of `crates/core/data/themes.json` come from the themes of [Oh My Pi](https://github.com/can1357/oh-my-pi), MIT as well.

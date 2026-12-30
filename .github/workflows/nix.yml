@@ -17,6 +17,7 @@ on:
       - "rust-toolchain.toml"
       - "packages/**"
       - "crates/**"
+      - "sdk/rust/omp-rpc/**"
       - "scripts/**"
       - "docs/**"
   # PRs only evaluate when nix inputs change; main pushes cover every other

@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-omoi-core = { path = "../core" }
+omoi-core = { path = "../../../crates/core" }
 omp-rpc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -209,6 +209,7 @@ mod tests {
 		assert!(matches!(&result, Some(Incoming::Result { outcome: Err(error), .. }) if error == "No"));
 		assert!(matches!(parse(r#"{"t":"closed","pid":9}"#).unwrap(), Some(Incoming::Closed { pid: 9 })));
 		assert!(parse(r#"{"t":"something new"}"#).unwrap().is_none());
-		assert_eq!(request("r1", &Request::Recent), r#"{"id":"r1","op":"recent"}"#);
+		let recent: Value = serde_json::from_str(&request("r1", &Request::Recent)).unwrap();
+		assert_eq!(recent, json!({"id": "r1", "op": "recent"}));
 	}
 }
