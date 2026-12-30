@@ -3,3 +3,6 @@
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   Strict-Transport-Security: max-age=31536000
+/install
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
