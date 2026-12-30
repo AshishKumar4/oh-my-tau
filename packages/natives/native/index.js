@@ -174,6 +174,7 @@ export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missi
 export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport("summarizeCode");
 export const summarizeCodeAsync = nativeBindings.summarizeCodeAsync ?? missingNativeExport("summarizeCodeAsync");
 export const supportsLanguage = nativeBindings.supportsLanguage ?? missingNativeExport("supportsLanguage");
+export const tmuxPanes = nativeBindings.tmuxPanes ?? missingNativeExport("tmuxPanes");
 export const transcriptCalls = nativeBindings.transcriptCalls ?? missingNativeExport("transcriptCalls");
 export const transcriptGrep = nativeBindings.transcriptGrep ?? missingNativeExport("transcriptGrep");
 export const transcriptMessages = nativeBindings.transcriptMessages ?? missingNativeExport("transcriptMessages");
