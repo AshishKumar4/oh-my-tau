@@ -14,7 +14,6 @@ use omoi_core::calls::{Calls, Outcome};
 use omoi_core::reach;
 use omoi_core::stream::Stream;
 use omoi_core::conversation::Failure;
-use omoi_core::copy::LocalCopy;
 use omoi_core::drafts::Drafts;
 use omoi_core::hub::{HubSession, PaneRef, Request, SessionsChange, Status, Terminal, TerminalAct, TerminalsChange, ThemeNames};
 use omoi_core::keys::Bindings;
@@ -23,6 +22,7 @@ use omp_rpc::Command;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::copy::LocalCopy;
 use crate::chat::Chat;
 use crate::link::{Link, LinkEvent};
 use crate::observers::{Listening, Observers};

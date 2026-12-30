@@ -4,15 +4,16 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+use futures_channel::oneshot;
 use gtk::glib;
 use gtk::glib::ControlFlow;
-use omoi_core::conversation::{Conversation, Failure};
-use omoi_core::copy::{Image, LocalCopy};
+use omoi_core::conversation::{Conversation, Effect, Failure};
+use omoi_core::copy::Image;
 use omoi_core::entry::Entry;
-use futures_channel::oneshot;
 use omp_rpc::{AbortCommand, FollowSnapshot, GetEntryCommand, RpcNotification};
 
 use crate::computer::Computer;
+use crate::copy::LocalCopy;
 use crate::observers::Observers;
 
 /// What changed, so a view redraws only that.
@@ -29,6 +30,8 @@ pub enum ChatChange {
 pub struct Chat {
 	computer: Weak<Computer>,
 	pub conversation: RefCell<Conversation>,
+	/// Where its copy is kept.
+	copy: LocalCopy,
 	changed: Observers<ChatChange>,
 	/// How many views show it.
 	on_screen: Cell<i32>,
@@ -38,7 +41,9 @@ pub struct Chat {
 
 impl Chat {
 	pub fn new(computer: Weak<Computer>, pid: i64, session_id: Option<String>, copy: LocalCopy) -> Rc<Chat> {
-		Rc::new(Chat { computer, conversation: RefCell::new(Conversation::new(pid, session_id, copy)), changed: Observers::default(), on_screen: Cell::new(0), following: Cell::new(false) })
+		let found = session_id.as_deref().map_or(omoi_core::copy::Found::Nothing, |id| copy.conversation(id));
+		let conversation = RefCell::new(Conversation::new(pid, session_id, found));
+		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), following: Cell::new(false) })
 	}
 
 	pub fn listen(&self, listener: impl Fn(&ChatChange) -> ControlFlow + 'static) {
@@ -94,8 +99,9 @@ impl Chat {
 		self.emit(ChatChange::State);
 	}
 
-	pub(crate) fn save(&self) {
+	pub(crate) fn save(self: &Rc<Self>) {
 		self.conversation.borrow_mut().save();
+		self.pump();
 	}
 
 	/// The pictures of a message sent from here, while the app has them.
@@ -108,13 +114,15 @@ impl Chat {
 		self.conversation.borrow().unkept()
 	}
 
-	pub(crate) fn lost_connection(&self) {
+	pub(crate) fn lost_connection(self: &Rc<Self>) {
 		self.conversation.borrow_mut().lost_connection();
+		self.pump();
 		self.emit(ChatChange::State);
 	}
 
-	pub(crate) fn interrupted(&self) {
+	pub(crate) fn interrupted(self: &Rc<Self>) {
 		self.conversation.borrow_mut().interrupted();
+		self.pump();
 		self.emit(ChatChange::State);
 		self.emit(ChatChange::Live);
 	}
@@ -151,10 +159,10 @@ impl Chat {
 
 	fn followed(self: &Rc<Self>, snapshot: FollowSnapshot) {
 		self.conversation.borrow_mut().apply(snapshot);
+		self.deliver();
 		self.emit(ChatChange::State);
 		self.emit(ChatChange::Rows);
 		self.emit(ChatChange::Live);
-		self.deliver();
 	}
 
 	pub(crate) fn receive(self: &Rc<Self>, frame: RpcNotification) {
@@ -166,6 +174,11 @@ impl Chat {
 		let is_snapshot = matches!(frame, RpcNotification::Snapshot(_));
 		let was_working = self.conversation.borrow().is_working();
 		self.conversation.borrow_mut().receive(frame);
+		if is_snapshot {
+			self.deliver();
+		} else {
+			self.pump();
+		}
 		match change {
 			Some(ChatChange::Rows) => {
 				self.emit(ChatChange::Rows);
@@ -180,30 +193,28 @@ impl Chat {
 			}
 			None => {}
 		}
-		if is_snapshot {
-			self.deliver();
-		}
 	}
 
 	// MARK: Acting
 
 	/// Sends what was written for the conversation named `written_for`, unless this is another conversation by now.
 	pub fn send_for(self: &Rc<Self>, written_for: &str, text: String, images: Vec<Image>) -> Result<(), String> {
-		self.conversation.borrow_mut().send_for(written_for, text, images)?;
-		self.emit(ChatChange::Live);
+		self.conversation.borrow_mut().send_for(written_for, glib::uuid_string_random().into(), text, images)?;
 		self.deliver();
+		self.emit(ChatChange::Live);
 		Ok(())
 	}
 
 	/// Sends a message, now or as soon as the computer can be reached. While the session works, it steers it.
 	pub fn send(self: &Rc<Self>, text: String, images: Vec<Image>) {
-		self.conversation.borrow_mut().send(text, images);
-		self.emit(ChatChange::Live);
+		self.conversation.borrow_mut().send(glib::uuid_string_random().into(), text, images);
 		self.deliver();
+		self.emit(ChatChange::Live);
 	}
 
 	pub fn discard(self: &Rc<Self>, message: &str) {
 		self.conversation.borrow_mut().discard(message);
+		self.pump();
 		self.emit(ChatChange::Live);
 		if let Some(computer) = self.computer() {
 			computer.let_go(self);
@@ -211,53 +222,72 @@ impl Chat {
 	}
 
 	pub fn retry(self: &Rc<Self>, message: &str) {
-		self.conversation.borrow_mut().retry(message);
-		self.emit(ChatChange::Live);
+		self.conversation.borrow_mut().retry(message, glib::uuid_string_random().into());
 		self.deliver();
+		self.emit(ChatChange::Live);
 	}
 
-	/// One message after another, each written down before it goes out.
+	/// What waits goes out, one message after another, each written down before it goes; unless the session is only
+	/// read, which would refuse them for good: they wait until it takes them.
 	pub(crate) fn deliver(self: &Rc<Self>) {
-		// A session that is only read takes no messages: they wait until it takes them, rather than be refused for good.
 		let takes = self.computer().is_some_and(|computer| computer.session_info(self.pid()).is_some_and(|session| session.controllable));
-		// Taken here, before the task runs: two calls in a row start one task.
-		if !takes || !self.conversation.borrow_mut().start_delivery() {
-			return;
-		}
-		let chat = self.clone();
-		glib::spawn_future_local(async move {
-			loop {
-				let Some(outgoing) = chat.conversation.borrow_mut().next_message() else { break };
-				chat.emit(ChatChange::Live);
-				let flushed = chat.conversation.borrow().copy().flush();
-				if let Err(why) = flushed.await {
-					chat.conversation.borrow_mut().not_saved(&outgoing, why);
-					break;
-				}
-				let Some(command) = chat.conversation.borrow_mut().release(&outgoing) else { continue };
-				let Some(computer) = chat.computer() else { break };
-				// The answer counts as it is read, among the frames around it: a status that came after it, as of a message
-				// taken back at once, comes after it here too (CONTRACT 3c).
-				let (done, answered) = oneshot::channel();
-				let applies = Rc::downgrade(&chat);
-				computer.call_in_order(chat.pid(), &command, false, move |result| {
-					let goes_on = applies.upgrade().is_some_and(|chat| chat.conversation.borrow_mut().delivered(&outgoing, result));
-					let _ = done.send(goes_on);
-				});
-				drop(computer);
-				let goes_on = answered.await.unwrap_or(false);
-				chat.emit(ChatChange::Live);
-				if !goes_on {
-					break;
+		self.conversation.borrow_mut().set_takes_messages(takes);
+		self.pump();
+	}
+
+	/// Does what the conversation asks: keeps its copy, opens another's, sends a message and hands it the answer in
+	/// the order it is read among the frames. A chat that has sent all it had is let go, unless a view shows it.
+	fn pump(self: &Rc<Self>) {
+		let was_settled = self.conversation.borrow().is_settled();
+		loop {
+			let effects = self.conversation.borrow_mut().effects();
+			if effects.is_empty() {
+				break;
+			}
+			for effect in effects {
+				match effect {
+					Effect::Save { conversation, save, bytes } => {
+						let written = self.copy.save_conversation(&conversation, bytes);
+						let chat = Rc::downgrade(self);
+						glib::spawn_future_local(async move {
+							let result = written.await;
+							let Some(chat) = chat.upgrade() else { return };
+							match result {
+								Ok(()) => chat.conversation.borrow_mut().saved(save),
+								Err(why) => chat.conversation.borrow_mut().not_saved(save, why),
+							}
+							chat.pump();
+							chat.emit(ChatChange::Live);
+						});
+					}
+					Effect::Open { conversation } => {
+						let found = self.copy.conversation(&conversation);
+						self.conversation.borrow_mut().opened(&conversation, found);
+					}
+					Effect::Call { call, command } => {
+						let Some(computer) = self.computer() else {
+							self.conversation.borrow_mut().answered(call, Err(Failure::Disconnected));
+							continue;
+						};
+						// The answer counts as it is read, among the frames around it: a status that came after it, as of a
+						// message taken back at once, comes after it here too (CONTRACT 3c).
+						let chat = Rc::downgrade(self);
+						computer.call_in_order(self.pid(), &command, false, move |result| {
+							let Some(chat) = chat.upgrade() else { return };
+							chat.conversation.borrow_mut().answered(call, result);
+							chat.pump();
+							chat.emit(ChatChange::Live);
+						});
+					}
 				}
 			}
-			let is_done = chat.conversation.borrow_mut().finish_sending();
-			chat.emit(ChatChange::Live);
-			if is_done
-				&& let Some(computer) = chat.computer() {
-					computer.let_go(&chat);
-				}
-		});
+		}
+		if !was_settled
+			&& self.conversation.borrow().is_settled()
+			&& let Some(computer) = self.computer()
+		{
+			computer.let_go(self);
+		}
 	}
 
 	/// Stops what it does now.
