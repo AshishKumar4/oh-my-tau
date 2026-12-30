@@ -8,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
@@ -108,6 +109,8 @@ function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (entry:
 export class SessionStatsTracker {
 	readonly #host: SessionStatsTrackerHost;
 	#pendingContextSnapshot: PendingContextSnapshot | undefined;
+	/** The last figure {@link #noteOutsizedFigure} logged, so a status line redrawing it logs it once. */
+	#outsizedFigure = 0;
 	#contextUsageRevision = 0;
 	#compactionEpoch = 0;
 
@@ -423,6 +426,7 @@ export class SessionStatsTracker {
 			toolSchemaTokens: toolsTokens,
 		};
 		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
+		this.#noteOutsizedFigure(usedTokens, contextWindow, anchored, tokenizer);
 		return {
 			contextWindow,
 			anchored,
@@ -451,12 +455,41 @@ export class SessionStatsTracker {
 		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
 		const tokenizer = this.#tokenizer;
 		const current = this.#currentNonMessageSnapshot(tokenizer);
-		const { usedTokens } = this.#computeUsedTokens(tokenizer, current);
+		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current);
+		this.#noteOutsizedFigure(usedTokens, contextWindow, anchored, tokenizer);
 		return {
 			tokens: usedTokens,
 			contextWindow,
 			percent: contextWindow > 0 ? (usedTokens / contextWindow) * 100 : 0,
 		};
+	}
+
+	/**
+	 * Logs what made a context figure above twice the window, which is wrong or overdue for compaction: whether a
+	 * report anchors it, the in-flight snapshot's accounting, and the largest messages it counted, without content.
+	 */
+	#noteOutsizedFigure(usedTokens: number, contextWindow: number, anchored: boolean, tokenizer: Tokenizer): void {
+		if (contextWindow <= 0 || usedTokens <= 2 * contextWindow || usedTokens === this.#outsizedFigure) return;
+		this.#outsizedFigure = usedTokens;
+		const ids = new Map<AgentMessage, string>();
+		for (const entry of this.#host.sessionManager.getBranchView()) {
+			if (entry.type === "message") ids.set(entry.message, entry.id);
+		}
+		const messages = this.#host.agent.state.messages;
+		const largest = messages
+			.map(message => ({ role: message.role, entryId: ids.get(message), tokens: tokenizer.countMessage(message) }))
+			.sort((a, b) => b.tokens - a.tokens)
+			.slice(0, 3);
+		const model = this.#host.model();
+		logger.debug("Context figure above twice the window", {
+			usedTokens,
+			contextWindow,
+			anchored,
+			model: model && `${model.provider}/${model.id}`,
+			snapshotCounter: this.#pendingContextSnapshot?.counter,
+			messages: messages.length,
+			largest,
+		});
 	}
 
 	/** Monotonic revision for in-flight context snapshot changes. */
