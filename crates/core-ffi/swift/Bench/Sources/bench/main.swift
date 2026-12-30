@@ -23,6 +23,20 @@ struct Row {
 	var core: [Duration]
 }
 
+/// What both cores show at one point, as words: entry ids, or the texts of the reply's blocks.
+struct Shown {
+	var what: String
+	var today: [String]
+	var shared: [String]
+}
+
+/// FNV-1a: the same number for the same words in every process, unlike Swift's own hash.
+func fingerprint(_ words: [String]) -> String {
+	var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+	for byte in words.joined(separator: "\n").utf8 { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+	return "\(words.count), \(String(hash, radix: 16))"
+}
+
 /// The Swift core lives on the main actor, as in the apps; so does every measure.
 @MainActor func run() throws {
 	let arguments = CommandLine.arguments
@@ -50,22 +64,28 @@ struct Row {
 	}
 
 	var rows: [Row] = []
+	var shown: [Shown] = []
 	let connection = Connection(watching: []) { throw LinkError.disconnected }
 
 	// Opening: the copy from disk, then the first snapshot, with all agents in its status.
 	let copies = try (0..<rounds).map { _ in try keptCopy() }
 	var opened = 0
+	var openedToday: [String] = []
 	let swiftOpen = try times(rounds) {
 		let today = Session(pid: 1, sessionId: session, connection: connection, copy: copies[opened])
 		opened += 1
 		today.receive(try decoded(open))
+		openedToday = today.entries.map(\.id)
 	}
-	let copyFile = copies[0].file(of: session)
+	// The Swift core saves what it opened into its copy; the shared core opens one that nothing wrote into.
+	let copyFile = try keptCopy().file(of: session)
+	var openedShared: [String] = []
 	let coreOpen = try times(rounds) {
 		let shared = OmoiCore.Conversation(pid: 1, sessionId: session, found: .bytes(try Data(contentsOf: copyFile)))
 		_ = try shared.read(frame: open)
-		_ = shared.view()
+		openedShared = shared.view().entries.map(\.id)
 	}
+	shown.append(Shown(what: "entries, opened", today: openedToday, shared: openedShared))
 	rows.append(Row(what: "open: copy of \(copyBytes.count / 1024) KB, first snapshot of \(open.count / 1024) KB", swift: swiftOpen, core: coreOpen))
 
 	// The whole conversation at once, which the next cases go on with.
@@ -85,14 +105,28 @@ struct Row {
 	guard let today = lastToday, let shared = lastShared else { fatalError("no round ran") }
 	rows.append(Row(what: "open: all \(today.entries.count) entries at once, \(long.count / 1024) KB", swift: swiftLong, core: coreLong))
 
-	// A reply, frame by frame, while all of it is open.
-	let swiftReply = try reply.map { frame in try clock.measure { today.receive(try decoded(frame)) } }
-	let coreReply = try reply.map { frame in try clock.measure { _ = try shared.read(frame: frame) } }
+	shown.append(Shown(what: "entries, all at once", today: today.entries.map(\.id), shared: shared.view().entries.map(\.id)))
+
+	// A reply, frame by frame, while all of it is open; what each shows just before its end.
+	var swiftReply: [Duration] = []
+	var coreReply: [Duration] = []
+	var written = Shown(what: "the reply's blocks", today: [], shared: [])
+	for (index, frame) in reply.enumerated() {
+		swiftReply.append(try clock.measure { today.receive(try decoded(frame)) })
+		coreReply.append(try clock.measure { _ = try shared.read(frame: frame) })
+		if index == reply.count - 2 {
+			written.today = today.reply?.blocks.map(\.text) ?? []
+			written.shared = shared.view().reply?.blocks.map(\.text) ?? []
+		}
+	}
+	shown.append(written)
 	rows.append(Row(what: "a reply's frame (\(reply.count) of them)", swift: swiftReply, core: coreReply))
 
 	// An entry written, and a status in which one agent changed.
 	rows.append(Row(what: "an entry written", swift: try times(rounds) { today.receive(try decoded(entry)) }, core: try times(rounds) { _ = try shared.read(frame: entry) }))
 	rows.append(Row(what: "a status, one of all agents changed, \(status.count / 1024) KB", swift: try times(rounds) { today.receive(try decoded(status)) }, core: try times(rounds) { _ = try shared.read(frame: status) }))
+
+	shown.append(Shown(what: "entries, at the end", today: today.entries.map(\.id), shared: shared.view().entries.map(\.id)))
 
 	// A call that changes nothing: what the border alone costs.
 	rows.append(Row(what: "a call that changes nothing", swift: [], core: times(rounds * 100) { _ = shared.setTakesMessages(takes: false) }))
@@ -101,6 +135,11 @@ struct Row {
 	print("| --- | ---: | ---: |")
 	for row in rows {
 		print("| \(row.what) | \(spread(row.swift)) | \(spread(row.core)) |")
+	}
+	print("\n| what both show: count, hash | Swift core today | shared core | the same |")
+	print("| --- | --- | --- | --- |")
+	for both in shown {
+		print("| \(both.what) | \(fingerprint(both.today)) | \(fingerprint(both.shared)) | \(both.today == both.shared ? "yes" : "NO") |")
 	}
 }
 
