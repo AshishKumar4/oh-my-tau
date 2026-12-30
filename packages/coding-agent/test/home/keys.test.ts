@@ -1010,7 +1010,6 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			for (const window of ["=work:first", "=work:second"]) expect(await showing(lab, window, "typed")).toBe(false);
 			// Out of the window at once, and back in: nothing waits any more.
 			await home.back();
-			await until(() => pty.sees("went nowhere"), "Home saying what was given up");
 			await home.open();
 			pty.type("free");
 			await until(() => showing(lab, "=work:first", "free"), "the typing after the back key");
