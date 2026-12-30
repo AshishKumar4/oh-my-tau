@@ -166,12 +166,20 @@ describe("a view of a pane over the wire", () => {
 		const [one, two] = [await home.shell(["sleep", "1000"]), await home.shell(["sleep", "1000"])];
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
 		const [a, b] = [new ScreenClient(wire, "a"), new ScreenClient(wire, "b")];
-		// Taken as each opens, before either pane shows: it all waits. Three bytes a character.
-		a.open(one, 60, 20, false);
-		b.open(two, 60, 20, false);
-		a.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2) }]);
-		b.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2 + 1) }]);
-		await b.until(() => b.ended !== undefined);
+		// A stopped tmux answers nothing, so neither pane shows: what is typed as each opens all waits, however fast
+		// the machine would have shown them.
+		const server = Number(await home.tmux(["display-message", "-p", "#{pid}"]));
+		process.kill(server, "SIGSTOP");
+		try {
+			a.open(one, 60, 20, false);
+			b.open(two, 60, 20, false);
+			// Three bytes a character.
+			a.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2) }]);
+			b.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2 + 1) }]);
+			await b.until(() => b.ended !== undefined);
+		} finally {
+			process.kill(server, "SIGCONT");
+		}
 		expect(b.ended).toBe(`More was typed than waits at once: ${WAITING_INPUT} bytes`);
 		await a.until(() => a.rows > 0);
 		expect(a.ended).toBeUndefined();
