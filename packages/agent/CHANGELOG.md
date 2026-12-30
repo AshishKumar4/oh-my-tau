@@ -4,6 +4,7 @@
 
 ### Added
 
+- `pruneSupersededToolResults` takes `minimumSavings`: while the cache is warm it prunes only candidates that free at least that many tokens together
 - `CompactionEntry.userWords`: the user's own words a compaction keeps, sent as a message of its own (`USER_WORDS_MESSAGE_TYPE`, a user turn) where the compaction was committed: after every turn before its entry and the results right after it that answer their calls. Native compaction requests send the previous block where the live request sent it, none to OpenAI V1; a native Anthropic cut moves past it, so a kept tail never replays thinking signed with a block the next context drops
 - `Agent.replaceQueuedGroup` puts new messages in place of a run of pending queued ones, only while none of it was claimed for delivery
 

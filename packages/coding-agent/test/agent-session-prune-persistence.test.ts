@@ -52,13 +52,13 @@ afterEach(async () => {
 	await disposeTestSessions();
 });
 
-/** Session whose only prune candidate is a big useless result inside the cache-warm window. */
-function setup() {
+/** Session whose only prune candidate is a useless result (big by default) inside the cache-warm window. */
+function setup(text = BIG_TEXT) {
 	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
 	[
 		user(FIRST_PROMPT),
 		grepCall(BIG_CALL_ID, "TODO"),
-		toolResult(BIG_CALL_ID, "grep", BIG_TEXT, true),
+		toolResult(BIG_CALL_ID, "grep", text, true),
 		say("Nothing relevant found; moving on."),
 	].forEach(message => sessionManager.appendMessage(message));
 	const advisorModel = createMockModel({ provider: "anthropic", handler: { content: [ADVISOR_REPLY] } });
@@ -109,6 +109,16 @@ describe("AgentSession per-turn prune persistence", () => {
 		await sessionManager.flush();
 		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+	});
+
+	it("leaves a small useless result in place, history unwritten, while the cache is warm", async () => {
+		// A wait poll's size: freeing it would not repay writing the cache suffix and the history again.
+		const small = "match line\n".repeat(150);
+		const { session, sessionManager } = setup(small);
+		const rewrites = vi.spyOn(sessionManager, "rewriteEntries");
+		await commitTurn(session);
+		expect(resultText(session.agent.state.messages)).toBe(small);
+		expect(rewrites).not.toHaveBeenCalled();
 	});
 
 	it("settles the run and restores the result when persisting the prune fails", async () => {

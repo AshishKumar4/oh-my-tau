@@ -1017,8 +1017,10 @@ export class SessionMaintenance {
 	 * of the same file has made stale, plus results their tool flagged
 	 * contextually useless. Cache-aware (only fires when the suffix after a
 	 * candidate is small or the session has been idle long enough that the
-	 * provider prompt cache is cold), so it is cheap to run every turn. Gated
-	 * on the `compaction.supersedeReads` and `compaction.dropUseless` settings.
+	 * provider prompt cache is cold), so it is cheap to run every turn; while the
+	 * cache is warm it also waits until what it frees is worth rewriting the
+	 * history. Gated on the `compaction.supersedeReads` and
+	 * `compaction.dropUseless` settings.
 	 *
 	 * Persists via `rewriteEntries` like every other history rewrite — the
 	 * session file must match the live (pruned) context or file-based forks
@@ -1043,6 +1045,8 @@ export class SessionMaintenance {
 				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
 				keepBoundaryId,
 				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
+				// The same bar as the overflow pass: a prune rewrites the whole history on disk.
+				minimumSavings: DEFAULT_PRUNE_CONFIG.minimumSavings,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
