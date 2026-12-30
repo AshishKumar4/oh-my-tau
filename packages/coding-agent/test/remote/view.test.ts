@@ -179,12 +179,22 @@ describe("a view of a pane over the wire", () => {
 		await using home = new Home();
 		const [one, two] = [await home.shell(["sleep", "1000"]), await home.shell(["sleep", "1000"])];
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		await wire.next(frame => frame.t === "ready");
 		const [a, b] = [new ScreenClient(wire, "a"), new ScreenClient(wire, "b")];
-		// Taken as each opens, before either pane shows: it all waits. Three bytes a character.
-		a.open(one, 60, 20, false);
-		b.open(two, 60, 20, false);
-		a.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2) }]);
-		b.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2 + 1) }]);
+		// tmux holds still while both pastes come: neither pane shows, so all of both waits. Three bytes a character.
+		const server = Number((await home.tmux(["display-message", "-p", "#{pid}"])).trim());
+		process.kill(server, "SIGSTOP");
+		try {
+			a.open(one, 60, 20, false);
+			b.open(two, 60, 20, false);
+			a.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2) }]);
+			b.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2 + 1) }]);
+			// Answered in order: the service has read both.
+			await wire.ask("ping");
+			expect([a.rows, b.rows]).toEqual([0, 0]);
+		} finally {
+			process.kill(server, "SIGCONT");
+		}
 		await b.until(() => b.ended !== undefined);
 		expect(b.ended).toBe(`More was typed than waits at once: ${WAITING_INPUT} bytes`);
 		await a.until(() => a.rows > 0);
