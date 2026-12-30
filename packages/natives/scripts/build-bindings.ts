@@ -60,23 +60,7 @@ const rustDir = path.join(repoRoot, "crates/natives");
 const nativeDir = path.join(import.meta.dir, "../native");
 const packageJsonPath = path.join(import.meta.dir, "../package.json");
 
-/**
- * The addon to build: this host's, or with `OMP_NATIVE_TARGET=darwin-x64` (or `darwin-arm64`) the other Mac's, which
- * Xcode's toolchain links on either Mac (`rustup target add` the matching Rust target first).
- */
-const DARWIN_RUST_TARGETS: Partial<Record<string, string>> = {
-	"darwin-x64": "x86_64-apple-darwin",
-	"darwin-arm64": "aarch64-apple-darwin",
-};
-const requestedTarget = Bun.env.OMP_NATIVE_TARGET?.trim();
-if (requestedTarget && (process.platform !== "darwin" || !DARWIN_RUST_TARGETS[requestedTarget])) {
-	throw new Error(
-		`OMP_NATIVE_TARGET=${requestedTarget}: a Mac builds darwin-x64 or darwin-arm64; elsewhere use scripts/bazel-natives.ts`,
-	);
-}
-const [targetPlatform, targetArch] = requestedTarget ? requestedTarget.split("-") : [process.platform, process.arch];
-const rustTarget = requestedTarget ? DARWIN_RUST_TARGETS[requestedTarget] : undefined;
-const localAddon = resolveLocalHostAddon({ platform: targetPlatform, arch: targetArch });
+const localAddon = resolveLocalHostAddon({ platform: process.platform, arch: process.arch });
 
 // Pin Rust target-cpu so x64 addons get a reproducible x86-64-v2 ISA floor
 // (hot paths dispatch on runtime CPU features for AVX2 and up) instead of
@@ -92,7 +76,7 @@ if (!Bun.env.RUSTFLAGS) {
 	if (process.platform === "win32") {
 		rustFlags.push("-C", "target-feature=+crt-static");
 	}
-	if (targetArch === "x64") {
+	if (process.arch === "x64") {
 		rustFlags.push("-C", "target-cpu=x86-64-v2", "-Z", "tune-cpu=generic");
 	}
 	if (rustFlags.length > 0) {
@@ -156,7 +140,7 @@ async function resolveBuiltAddonPath(outputDir: string, canonicalFilename: strin
 	}
 
 	const generatedCandidates = entries.filter(
-		entry => entry.startsWith(`pi_natives.${targetPlatform}-${targetArch}`) && entry.endsWith(".node"),
+		entry => entry.startsWith(`pi_natives.${process.platform}-${process.arch}`) && entry.endsWith(".node"),
 	);
 
 	if (generatedCandidates.length === 1) {
@@ -165,13 +149,13 @@ async function resolveBuiltAddonPath(outputDir: string, canonicalFilename: strin
 
 	if (generatedCandidates.length === 0) {
 		throw new Error(
-			`napi build succeeded but did not emit a native addon for ${targetPlatform}-${targetArch}. Expected ${canonicalFilename} or an environment-tagged variant in ${outputDir}. Directory contents: ${entries.join(", ") || "(empty)"}.`,
+			`napi build succeeded but did not emit a native addon for ${process.platform}-${process.arch}. Expected ${canonicalFilename} or an environment-tagged variant in ${outputDir}. Directory contents: ${entries.join(", ") || "(empty)"}.`,
 		);
 	}
 
 	const formattedCandidates = generatedCandidates.map(candidate => `  - ${candidate}`).join("\n");
 	throw new Error(
-		`napi build emitted multiple unrecognized native addons for ${targetPlatform}-${targetArch}:\n${formattedCandidates}`,
+		`napi build emitted multiple unrecognized native addons for ${process.platform}-${process.arch}:\n${formattedCandidates}`,
 	);
 }
 
@@ -189,12 +173,12 @@ async function installGeneratedBindings(outputDir: string): Promise<void> {
 const canonicalAddonFilename = localAddon.filename;
 const canonicalAddonPath = path.join(nativeDir, canonicalAddonFilename);
 
-console.log(`Building omp-natives bindings for ${targetPlatform}-${targetArch} (local)…`);
+console.log(`Building omp-natives bindings for ${process.platform}-${process.arch} (local)…`);
 
 await fs.mkdir(nativeDir, { recursive: true });
 await cleanupStaleTemps(nativeDir);
 await fs.mkdir(path.join(nativeDir, ".build"), { recursive: true });
-const buildOutputDir = await fs.mkdtemp(path.join(nativeDir, ".build", `${targetPlatform}-${targetArch}-local-`));
+const buildOutputDir = await fs.mkdtemp(path.join(nativeDir, ".build", `${process.platform}-${process.arch}-local-`));
 
 // Resolve the CLI's JS entry from the package manifest rather than the
 // `node_modules/.bin` shim: `bunx @napi-rs/cli` can pick up the wrong bin on
@@ -237,7 +221,6 @@ const napiArgs = [
 	buildOutputDir,
 	"--profile",
 	cargoProfile,
-	...(rustTarget ? ["--target", rustTarget] : []),
 ];
 
 // napi-rs / cargo route much failure detail to stdout (e.g. `cargo metadata`
