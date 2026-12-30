@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { labEnv, socketOf } from "./lab-env";
 import { ServerWatch } from "./server-watch";
 
 const hasTmux = Bun.which("tmux") !== null;
@@ -7,9 +8,8 @@ const hasTmux = Bun.which("tmux") !== null;
 /** A watch of servers of a folder of their own, and tmux on them. */
 function watched() {
 	const dir = TempDir.createSync("@omoi-watch-");
-	const { TMUX: _, ...outside } = Bun.env;
-	const env = { ...outside, TMUX_TMPDIR: dir.path() } as Record<string, string>;
-	const command = (label: string) => ["tmux", "-f", "/dev/null", "-L", label];
+	const env = labEnv(dir.path());
+	const command = (label: string) => ["tmux", "-f", "/dev/null", "-S", socketOf(dir.path(), label)];
 	const watch = new ServerWatch(command, env);
 	const tmux = async (label: string, ...args: string[]) => {
 		const child = Bun.spawn([...command(label), ...args], { env, stdout: "pipe", stderr: "ignore" });
