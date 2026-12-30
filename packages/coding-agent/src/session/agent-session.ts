@@ -3665,7 +3665,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...this.agent.peekUndeliveredQueuedMessages(),
 				...this.#heldQueuedMessages,
 			],
-			isWritingFile: () => this.sessionManager.isWritingFile,
+			keepsFile: this.sessionManager.getSessionFile() !== undefined,
 		});
 		this.addDisposer(this.sessionManager.onEntryAppended(entry => this.taken.written(entry)));
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);

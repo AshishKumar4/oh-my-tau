@@ -57,32 +57,32 @@ export class TakenMessages {
 	readonly #sessionId: () => string;
 	readonly #entries: () => readonly SessionEntry[];
 	readonly #queued: () => Iterable<AgentMessage>;
-	readonly #isWritingFile: () => boolean;
+	readonly #keepsFile: boolean;
 
 	/**
 	 * Of the conversation `sessionId` names, with its `entries`; `queued` are the messages in the agent's queues, on
-	 * their way from there into the conversation, and parked by the session to be put back; `isWritingFile`, whether
-	 * the session's file takes what it holds as it comes.
+	 * their way from there into the conversation, and parked by the session to be put back; `keepsFile`, whether the
+	 * session keeps a file, decided once for its life (`--no-session` keeps none).
 	 */
 	constructor(deps: {
 		sessionId: () => string;
 		entries: () => readonly SessionEntry[];
 		queued: () => Iterable<AgentMessage>;
-		isWritingFile: () => boolean;
+		keepsFile: boolean;
 	}) {
 		this.#sessionId = deps.sessionId;
 		this.#entries = deps.entries;
 		this.#queued = deps.queued;
-		this.#isWritingFile = deps.isWritingFile;
+		this.#keepsFile = deps.keepsFile;
 	}
 
 	/**
 	 * Whether a reader outside the session hears of numbers: `taken`, and the numbers of messages in what it reads.
-	 * Only while the session writes its file, as a client lets go of its own copy of a message once it hears its number
-	 * on an entry. Without, the session is an older one to the client.
+	 * Only from a session that keeps a file, as a client lets go of its own copy of a message once it hears its number
+	 * on an entry. One without is an older session to the client, for all its life.
 	 */
 	get isTold(): boolean {
-		return this.#isWritingFile();
+		return this.#keepsFile;
 	}
 
 	/** `entry` as a reader outside the session gets it: its message without its number while numbers are not told. */

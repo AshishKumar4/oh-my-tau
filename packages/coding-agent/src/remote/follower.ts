@@ -8,7 +8,6 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { sessionEntryLeafId } from "../session/session-entries";
-import { MAX_RPC_FRAME_BYTES } from "../modes/rpc/rpc-frame";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
 import type { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type {
@@ -38,8 +37,6 @@ const CODE_KEYS = ["command", "code", "content", "new_string", "input", "message
 const REPLY_BLOCKS = 40;
 /** Two or three screens of a phone, and most often under 15 KB on the wire. */
 const DEFAULT_LIMIT = 16;
-/** What a frame's envelope takes beside what it carries: the answer's id and kind. */
-const ENVELOPE_BYTES = 1024;
 
 /** What the phone shows of the session around its transcript. */
 function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
@@ -122,8 +119,6 @@ export class Follower {
 				this.#statusLater();
 			}),
 			session.registerSessionChangeCallback(() => this.#restart()),
-			// Numbers are told, or no longer, from a snapshot on: after the entry that went with the change.
-			sessionManager.onWritingFileChange(() => queueMicrotask(() => this.#restart())),
 			// At once: a client hears a message was taken before the answer to its prompt, and that it left after its entry.
 			session.taken.onChange(() => this.#statusNow()),
 			sessionManager.onSessionNameChanged(() => this.#statusLater()),
@@ -158,13 +153,13 @@ export class Follower {
 		const reply: LiveFrame[] = [];
 		this.#tellReply(frame => reply.push(frame));
 		this.#tellCode(frame => reply.push(frame));
-		return this.#fitted({
+		return {
 			entries: entries.map(entry => compactEntry(this.#session.taken.published(entry))),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
 			reply: running && reply,
-		});
+		};
 	}
 
 	#restart(): void {
@@ -231,18 +226,7 @@ export class Follower {
 		// `/tree` and a rewind move to another branch without appending there.
 		if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
 		const status = this.#changedStatus();
-		if (Object.keys(status).length > 0) this.#output(this.#fitted({ type: "status" as const, status }));
-	}
-
-	/**
-	 * `frame` as the transport takes it whole. One that would not fit leaves out the messages in line, which the release
-	 * could not send then either, and keeps `taken`, small by its labels (CONTRACT 3c).
-	 */
-	#fitted<T extends { status: Record<string, unknown> }>(frame: T): T {
-		if (Buffer.byteLength(JSON.stringify(frame)) + ENVELOPE_BYTES <= MAX_RPC_FRAME_BYTES) return frame;
-		// Counted as told, so the next frames do not try it again: the next change of the line goes out.
-		const { steering: _steering, followUp: _followUp, ...status } = frame.status;
-		return { ...frame, status };
+		if (Object.keys(status).length > 0) this.#output({ type: "status", status });
 	}
 
 	/**

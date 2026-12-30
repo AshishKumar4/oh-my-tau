@@ -18,11 +18,6 @@ import { SessionServer } from "@oh-my-pi/pi-coding-agent/remote/session-server";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	FileSessionStorage,
-	type SessionStorageWriteOptions,
-	type WriteTextAtomicOptions,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
@@ -107,50 +102,6 @@ function submissionOfEntry(entry: Frame): unknown {
 	return isRecord(entry.message) && entry.message.submission !== undefined
 		? entry.message.submission
 		: entry.submission;
-}
-
-/** A disk that takes nothing while `failing`, as a full one does: no line added, no file written whole. */
-class FlakyDisk extends FileSessionStorage {
-	failing = false;
-
-	#check(): void {
-		if (this.failing) throw new Error("No space left on device");
-	}
-
-	override writeLinesSync(path: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
-		this.#check();
-		super.writeLinesSync(path, lines, options);
-	}
-
-	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		this.#check();
-		await super.writeTextAtomic(path, content, options);
-	}
-
-	override async writeLinesAtomic(
-		path: string,
-		lines: readonly string[],
-		options?: WriteTextAtomicOptions,
-	): Promise<void> {
-		this.#check();
-		await super.writeLinesAtomic(path, lines, options);
-	}
-
-	override openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) {
-		const writer = super.openWriter(path, options);
-		const disk = this;
-		return new Proxy(writer, {
-			get(target, key) {
-				if (key === "appendSync")
-					return (line: string) => {
-						disk.#check();
-						target.appendSync!(line);
-					};
-				const value: unknown = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-	}
 }
 
 /** A scripted model: each call takes the next reply, or answers "Answer" when none waits. */
@@ -748,83 +699,6 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		client.close();
 	}, 30_000);
 
-	it("tells no numbers while the session's file cannot be written, and tells them again from a snapshot once it can", async () => {
-		await setUp();
-		const disk = new FlakyDisk();
-		const script = new Script();
-		const { session } = await start(SessionManager.create(home.path(), home.path(), disk), script);
-		const { client } = await follower();
-		await client.call({ type: "prompt", message: "Kept", submission: "k0" });
-		await client.next(entryOf("k0"));
-		await until(() => !session.isStreaming, "the end of the turn");
-
-		// The disk is full when the next message is written: the app hears of it as of an older session.
-		disk.failing = true;
-		const open = script.gate();
-		const from = client.frames.length;
-		await client.call({ type: "prompt", message: "Not yet kept", submission: "k1" });
-		const entry = await client.next(
-			frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("Not yet kept"),
-			from,
-		);
-		expect(submissionOfEntry(entry.entry as Frame)).toBeUndefined();
-		const older = await client.next(frame => frame.type === "snapshot", from);
-		expect((older.snapshot as Frame).status).not.toHaveProperty("taken");
-		expect(JSON.stringify(older)).not.toContain('"submission"');
-
-		// It takes writes again: a snapshot tells the numbers, the one written meanwhile among them.
-		disk.failing = false;
-		open();
-		const again = await client.next(
-			frame =>
-				frame.type === "snapshot" &&
-				takenOf({ type: "status", status: (frame.snapshot as Frame).status }) !== undefined,
-			client.frames.indexOf(older) + 1,
-		);
-		expect(again).toMatchObject({ snapshot: { status: { taken: [] } } });
-		expect(((again.snapshot as Frame).entries as Frame[]).some(each => submissionOfEntry(each) === "k1")).toBe(true);
-		expect(await Bun.file(session.sessionManager.getSessionFile()!).text()).toContain('"submission":"k1"');
-		client.close();
-	}, 30_000);
-
-	it("tells no recovery of a file that a move did not write", async () => {
-		await setUp();
-		const disk = new FlakyDisk();
-		const { session } = await start(SessionManager.create(home.path(), home.path(), disk), new Script());
-		const { client } = await follower();
-		await client.call({ type: "prompt", message: "Kept", submission: "m0" });
-		await client.next(entryOf("m0"));
-		await until(() => !session.isStreaming, "the end of the turn");
-
-		// The disk is full: the app hears of an older session.
-		disk.failing = true;
-		const from = client.frames.length;
-		await client.call({ type: "prompt", message: "Not yet kept", submission: "m1" });
-		const older = await client.next(frame => frame.type === "snapshot", from);
-		await until(() => !session.isStreaming, "the end of the turn");
-		// The session moves, and its file cannot be written there either.
-		const elsewhere = home.join("elsewhere");
-		await Bun.write(home.join("elsewhere", ".keep"), "");
-		await session.moveSession(elsewhere).catch(() => undefined);
-		await Bun.sleep(300);
-		const after = client.frames.slice(client.frames.indexOf(older));
-		expect(after.filter(frame => JSON.stringify(frame).includes('"submission"'))).toEqual([]);
-		expect(after.filter(frame => takenOf(frame) !== undefined)).toEqual([]);
-
-		// Once a write lands, a snapshot tells the numbers again.
-		disk.failing = false;
-		const back = client.frames.length;
-		await client.call({ type: "prompt", message: "Kept again", submission: "m2" });
-		const told = await client.next(
-			frame =>
-				frame.type === "snapshot" &&
-				takenOf({ type: "status", status: (frame.snapshot as Frame).status }) !== undefined,
-			back,
-		);
-		expect(JSON.stringify(told)).toContain('"submission"');
-		client.close();
-	}, 30_000);
-
 	it("keeps the number of a message in line when the conversation forks", async () => {
 		await setUp();
 		const script = new Script();
@@ -884,35 +758,6 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		expect(session.getQueuedMessages().followUp).toHaveLength(2);
 		client.close();
 		again.client.close();
-	}, 30_000);
-
-	it("keeps a snapshot within the frame, however long the messages in line", async () => {
-		await setUp();
-		const script = new Script();
-		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
-		const first = await follower();
-		script.gate();
-		await first.client.call({ type: "prompt", message: "Busy", submission: "q0" });
-		await first.client.next(entryOf("q0"));
-		const long = (n: number) => `${n} ${"x".repeat(600_000)}`;
-		await first.client.call({ type: "follow_up", message: long(1), submission: "q1" });
-		await first.client.call({ type: "follow_up", message: long(2), submission: "q2" });
-		await until(() => session.getQueuedMessages().followUp.length === 2, "the two in line");
-
-		// A client that comes now gets a snapshot: the line does not fit beside the rest, and is left out, as it would
-		// not have come before either; what was taken does, by its labels.
-		const second = await follower();
-		expect(second.snapshot).toMatchObject({
-			status: {
-				taken: [
-					{ submission: "q1", text: long(1).slice(0, 200) },
-					{ submission: "q2", text: long(2).slice(0, 200) },
-				],
-			},
-		});
-		expect(second.snapshot.status).not.toHaveProperty("followUp");
-		first.client.close();
-		second.client.close();
 	}, 30_000);
 
 	it("lets a message go that the user takes back at the terminal, after its answer, and takes it again", async () => {
