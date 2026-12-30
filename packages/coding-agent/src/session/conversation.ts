@@ -69,11 +69,15 @@ export function userWordsOf(message: AgentMessage): UserWords | undefined {
 	let text: string | undefined;
 	if (message.role === "user") {
 		if (message.sentBy !== undefined) return undefined;
-		// A command or template wrote the content; the user typed the line that asked for it.
+		// A hook, command or template wrote the content; the user typed the line that asked for it (`""`: none of it).
 		text = message.authored ?? textContent(message.content, "\n");
 	} else if (message.role === "custom") {
-		// A `/skill:` prompt keeps what the user typed, not the expanded skill body.
-		text = titleTextFromSkillPrompt(message) ?? textContent(message.content, "\n");
+		// A `/skill:` prompt keeps what the user typed, not the expanded skill body, nor what a hook made of it.
+		const authored = isRecord(message.details) ? message.details.authored : undefined;
+		text =
+			typeof authored === "string"
+				? authored
+				: (titleTextFromSkillPrompt(message) ?? textContent(message.content, "\n"));
 	}
 	text = text?.trim();
 	return text ? { text } : undefined;
@@ -251,12 +255,12 @@ export interface ConversationRead extends TimeWindow {
  * @throws {ToolError} when `read.after` names no entry of the branch.
  */
 export async function readConversation(file: string, read: ConversationRead = {}): Promise<ConversationRecord[]> {
-	const selects = (record: ConversationRecord): boolean =>
-		inWindow(record.at, read) &&
-		(read.kinds?.includes(record.kind) ?? true) &&
-		(read.notices === true || record.to !== "notice");
+	/** Whom an answer answered is known only once the user's words before it are read; the rest is known at once. */
+	const kept = (record: ConversationRecord): boolean =>
+		inWindow(record.at, read) && (read.kinds?.includes(record.kind) ?? true);
+	const answersAsked = (record: ConversationRecord): boolean => read.notices === true || record.to !== "notice";
 	const sorter = new ConversationSorter();
-	/** Newest first. */
+	/** Newest first: only what the window and the kinds select. */
 	const records: ConversationRecord[] = [];
 	/** How many records came after `read.after`, once it is read. */
 	let afterAt: number | undefined;
@@ -273,10 +277,10 @@ export async function readConversation(file: string, read: ConversationRead = {}
 		if (read.since !== undefined && line.type === "message" && message.timestamp < read.since) beforeSince = true;
 		const record = sorter.add(line.id, message);
 		if (!record) continue;
-		records.push(record);
+		if (kept(record)) records.push(record);
 		if (record.kind !== "user") continue;
 		// The user's words settle whom every answer after them answered.
-		selected += records.slice(unsettled, afterAt).filter(selects).length;
+		selected += records.slice(unsettled, afterAt).filter(answersAsked).length;
 		unsettled = records.length;
 		const atStart =
 			(read.after !== undefined || read.since !== undefined) &&
@@ -287,7 +291,7 @@ export async function readConversation(file: string, read: ConversationRead = {}
 	if (read.after !== undefined && afterAt === undefined) {
 		throw new ToolError(`No entry ${read.after} on the branch of ${file}.`);
 	}
-	return records.slice(0, afterAt).filter(selects).slice(0, read.limit).reverse();
+	return records.slice(0, afterAt).filter(answersAsked).slice(0, read.limit).reverse();
 }
 
 /**

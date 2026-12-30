@@ -737,7 +737,7 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
-type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typed">;
 
 function recoveredPrompt(
 	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
@@ -752,7 +752,9 @@ function recoveredPrompt(
 			messages.push(legacyTextToRichText(entry));
 			continue;
 		}
-		messages.push(shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0));
+		messages.push(
+			shiftImageAtoms(entry.richText ?? legacyTextToRichText(entry.text), images.length, entry.images?.length ?? 0),
+		);
 		for (const image of entry.images ?? []) {
 			images.push(image);
 			links.push(undefined);
@@ -5362,6 +5364,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
 					...(input?.richText ? { richText: input.richText } : {}),
+					...(input?.typed !== undefined ? { typed: input.typed } : {}),
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
 		);
@@ -7565,8 +7568,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		typed?: string,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, typed);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {

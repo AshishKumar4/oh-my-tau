@@ -4,7 +4,7 @@ import { type ArchiveConversationMessage } from "@oh-my-pi/pi-coding-agent/archi
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { readConversation, readConversationEntry } from "@oh-my-pi/pi-coding-agent/session/conversation";
+import { readConversation, readConversationEntry, userWordsOf } from "@oh-my-pi/pi-coding-agent/session/conversation";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -276,6 +276,25 @@ describe("conversation layer of a session file", () => {
 		expect(both).toEqual(
 			(await readConversation(file, { after: ids.rule })).filter(record => record.at >= T0 + DAY + 6),
 		);
+	});
+
+	it("reads what the user typed in place of what a hook wrote, and nothing of a message none of which is theirs", () => {
+		const skill = (authored?: string) => ({
+			role: "custom" as const,
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "SKILL BODY",
+			display: true,
+			attribution: "user" as const,
+			details: { name: "review", path: "/skills/review/SKILL.md", args: "GENERATED", lineCount: 1, authored },
+			timestamp: 1,
+		});
+		const user = (authored?: string): UserMessage => ({ role: "user", content: "GENERATED", authored, timestamp: 1 });
+
+		expect(userWordsOf(skill())?.text).toBe("/skill:review GENERATED");
+		expect(userWordsOf(skill("review it"))?.text).toBe("review it");
+		expect(userWordsOf(skill(""))).toBeUndefined();
+		expect(userWordsOf(user("queue these"))?.text).toBe("queue these");
+		expect(userWordsOf(user(""))).toBeUndefined();
 	});
 
 	it("reads one message whole by its entry", async () => {

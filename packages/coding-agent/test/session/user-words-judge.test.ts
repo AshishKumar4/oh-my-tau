@@ -53,10 +53,7 @@ function judgeOver(manager: SessionManager, options: { answer?: Answer; failing?
 	const asked: string[] = [];
 	let transitioning = false;
 	const judge = new UserWordsJudge({
-		conversation: () =>
-			transitioning
-				? undefined
-				: { session: manager.getSessionId(), onBranch: id => manager.getBranch().some(entry => entry.id === id) },
+		session: () => (transitioning ? undefined : manager.getSessionId()),
 		branch: () => manager.getBranch(),
 		tokens: () => 10_000,
 		count,
@@ -67,6 +64,8 @@ function judgeOver(manager: SessionManager, options: { answer?: Answer; failing?
 			manager.appendCustomEntry(USER_WORDS_VERDICT_TYPE, verdict);
 		},
 	});
+	// As the session does: a move of the leaf ends the pass.
+	manager.onBranchNavigation(() => judge.cancel());
 	return {
 		judge,
 		asked,
@@ -229,7 +228,14 @@ describe("verdicts on the user's messages", () => {
 		expect(leads).toEqual(["@smol"]);
 	});
 
-	it("ends a session's pass with `/clear`, before its next role is asked", async () => {
+	it.each([
+		["`/clear`", (session: AgentSession) => session.resetSessionContext()],
+		// A checkpoint rewind moves the leaf without a transition.
+		[
+			"a move of the leaf",
+			(session: AgentSession) => session.sessionManager.branch(session.sessionManager.getBranch()[0]!.id),
+		],
+	])("ends a session's pass with %s, its model request and the next role included", async (_, leave) => {
 		using dir = TempDir.createSync("@omp-user-words-judge-");
 		const answered = Promise.withResolvers<void>();
 		const ended = Promise.withResolvers<void>();
@@ -269,7 +275,7 @@ describe("verdicts on the user's messages", () => {
 		await session.waitForIdle();
 		await answered.promise;
 
-		await session.resetSessionContext();
+		await leave(session);
 		await ended.promise;
 
 		expect(asked).toEqual(["@smol"]);

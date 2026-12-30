@@ -222,9 +222,10 @@ export async function runRpcSkillCommand(
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
+	typed?: string,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
+	return session.promptCustomMessage(createSkillPromptMessage(built, images, typed), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
@@ -253,6 +254,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 	images?: ImageContent[];
 	isCurrent?: () => boolean | Promise<boolean>;
+	/** What the client sent when an input hook wrote `message` (`PromptOptions.typed`). */
+	typed?: string;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
@@ -276,6 +279,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				built,
 				onPromptAdmitted,
 				input.images,
+				input.typed,
 			),
 		results: input.results,
 		onError: input.onError,
@@ -1988,6 +1992,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					extensionUserMessageTracker,
 					images,
 					isCurrent,
+					...typed(),
 				});
 				if (skillResult === "cancelled") return "cancelled";
 				if (skillResult) return "admitted";

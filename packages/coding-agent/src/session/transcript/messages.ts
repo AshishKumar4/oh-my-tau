@@ -107,6 +107,11 @@ export interface SkillPromptDetails {
 	bodyRichText?: readonly RichTextPart[];
 	/** The skill actually entered the steering queue; delivery mode alone does not set this. */
 	steering?: true;
+	/**
+	 * What the user typed when an input hook wrote this invocation; their words in place of `args` (`""` when nothing
+	 * of it is theirs). Never sent to a model.
+	 */
+	authored?: string;
 	lineCount: number;
 	/** Internal: compact label shown for a queued custom message. Optional —
 	 *  non-streaming skill prompts never set it. Stripped from persisted

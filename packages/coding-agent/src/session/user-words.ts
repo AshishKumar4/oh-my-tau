@@ -14,7 +14,7 @@ import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import type { Settings } from "../config/settings";
 import userWordsTemplate from "../prompts/system/user-words.md" with { type: "text" };
 import { cfgCompactionUserWordsTokens } from "./context-settings";
-import { userWordsOfEntry } from "./conversation";
+import { type UserWords, userWordsOfEntry } from "./conversation";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { SessionEntry } from "./session-entries";
 import { localMinute } from "./time-window";
@@ -57,13 +57,14 @@ export interface UnjudgedWords {
 
 /**
  * Characters a quote keeps (what stands between ``` marks: a paste, a log, a file), from its start and from its end.
- * The user's own words around it stay whole.
  */
 const QUOTE_HEAD_CHARS = 250;
 const QUOTE_TAIL_CHARS = 100;
-/** Characters a long message without a quote keeps from its start and from its end, where its instruction stands. */
-const HEAD_CHARS = 1000;
-const TAIL_CHARS = 500;
+/** Characters a message keeps that is still long once its quotes are cut, from its start and from its end. */
+const HEAD_CHARS = 2000;
+const TAIL_CHARS = 1000;
+/** The share of the block's tokens one message may take at most: no message empties the block. */
+const MESSAGE_SHARE = 4;
 /** A ``` mark, or a longer run of backticks that fences a quote holding one. */
 const FENCE = /`{3,}/g;
 
@@ -89,36 +90,92 @@ function renderBlock(context: BlockContext): string {
 	return prompt.render(userWordsTemplate, context);
 }
 
-/**
- * `text` as the block shows it: the user's own words whole, each quote between ``` marks cut to its start and end (a
- * mark left open quotes the rest, as markdown reads it). A message without a quote is cut likewise around its middle
- * when it is long, which a paste fills.
- */
-function shownWords(text: string): Pick<KeptWords, "text" | "cut"> {
-	const marks = [...text.matchAll(FENCE)];
-	if (marks.length === 0) return cutMiddle(text, HEAD_CHARS, TAIL_CHARS);
-	let shown = "";
-	let cut = 0;
-	let at = 0;
-	for (let index = 0; index < marks.length; index += 2) {
-		const open = marks[index];
-		const start = open.index + open[0].length;
-		const end = marks[index + 1]?.index ?? text.length;
-		const quote = cutMiddle(text.slice(start, end), QUOTE_HEAD_CHARS, QUOTE_TAIL_CHARS);
-		shown += text.slice(at, start) + quote.text;
-		cut += quote.cut;
-		at = end;
-	}
-	return { text: shown + text.slice(at), cut };
+/** What of a message the block shows: `text`, with `chars` characters left out before position `at` of it. */
+interface Shown {
+	text: string;
+	cuts: { at: number; chars: number }[];
 }
 
-/** `text` whole, or its first `head` and last `tail` characters around a marker, never inside a surrogate pair. */
-function cutMiddle(text: string, head: number, tail: number): Pick<KeptWords, "text" | "cut"> {
-	if (text.length <= head + tail) return { text, cut: 0 };
-	const headEnd = isHighSurrogate(text.charCodeAt(head - 1)) ? head - 1 : head;
-	const tailStart = isLowSurrogate(text.charCodeAt(text.length - tail)) ? text.length - tail + 1 : text.length - tail;
-	const cut = tailStart - headEnd;
-	return { text: `${text.slice(0, headEnd)}\n[… ${cut} characters …]\n${text.slice(tailStart)}`, cut };
+/**
+ * `text` with each quote cut to its start and end. A quote opens at a ``` mark and ends at the first mark as long or
+ * longer that starts a line, as markdown reads a fence; one left open runs to the end of the message.
+ */
+function quotesCut(text: string): Shown {
+	const shown: Shown = { text: "", cuts: [] };
+	let at = 0;
+	let open: RegExpExecArray | undefined;
+	const quote = (end: number) => {
+		if (!open) return;
+		const start = open.index + open[0].length;
+		append(shown, text.slice(at, start));
+		append(shown, keepEnds({ text: text.slice(start, end), cuts: [] }, QUOTE_HEAD_CHARS, QUOTE_TAIL_CHARS));
+		at = end;
+		open = undefined;
+	};
+	for (const mark of text.matchAll(FENCE)) {
+		if (!open) open = mark;
+		else if (mark[0].length >= open[0].length && startsLine(text, mark.index)) quote(mark.index);
+	}
+	quote(text.length);
+	append(shown, text.slice(at));
+	return shown;
+}
+
+/** Whether only spaces or tabs stand between the line's start and `index`. */
+function startsLine(text: string, index: number): boolean {
+	let before = index - 1;
+	while (before >= 0 && (text[before] === " " || text[before] === "\t")) before--;
+	return before < 0 || text[before] === "\n";
+}
+
+function append(shown: Shown, part: string | Shown): void {
+	if (typeof part === "string") {
+		shown.text += part;
+		return;
+	}
+	for (const cut of part.cuts) shown.cuts.push({ at: shown.text.length + cut.at, chars: cut.chars });
+	shown.text += part.text;
+}
+
+/**
+ * `shown` whole when it is at most `head` + `tail` characters, else its first `head` and last `tail`, the middle left
+ * out in one cut that holds the cuts within it; never inside a surrogate pair.
+ */
+function keepEnds(shown: Shown, head: number, tail: number): Shown {
+	const { text } = shown;
+	if (text.length <= head + tail) return shown;
+	const headEnd = head > 0 && isHighSurrogate(text.charCodeAt(head - 1)) ? head - 1 : head;
+	const tailStart =
+		tail > 0 && isLowSurrogate(text.charCodeAt(text.length - tail)) ? text.length - tail + 1 : text.length - tail;
+	let middle = tailStart - headEnd;
+	const cuts: Shown["cuts"] = [];
+	for (const cut of shown.cuts) {
+		if (cut.at < headEnd) cuts.push(cut);
+		else if (cut.at <= tailStart) middle += cut.chars;
+	}
+	cuts.push({ at: headEnd, chars: middle });
+	for (const cut of shown.cuts)
+		if (cut.at > tailStart) cuts.push({ at: cut.at - (tailStart - headEnd), chars: cut.chars });
+	return { text: text.slice(0, headEnd) + text.slice(tailStart), cuts };
+}
+
+/** `shown` kept to `chars` characters, two thirds from its start and one from its end. */
+function keepChars(shown: Shown, chars: number): Shown {
+	const head = Math.ceil((chars * 2) / 3);
+	return keepEnds(shown, head, chars - head);
+}
+
+/** The words of `shown` with a marker where each cut stands, and how many characters it leaves out. */
+function shownWords(shown: Shown): Pick<KeptWords, "text" | "cut"> {
+	let text = "";
+	let at = 0;
+	let cut = 0;
+	for (const { at: position, chars } of shown.cuts) {
+		text += `${shown.text.slice(at, position)}\n[… ${chars} characters …]\n`;
+		at = position;
+		cut += chars;
+	}
+	return { text: text + shown.text.slice(at), cut };
 }
 
 function isHighSurrogate(unit: number): boolean {
@@ -199,14 +256,7 @@ export class UserWordsCollector {
 			this.#left++;
 			return true;
 		}
-		const kept: KeptWords = {
-			entry: entry.id,
-			at: words.at,
-			when: localMinute(words.at),
-			...shownWords(words.text),
-			question: words.question,
-		};
-		const tokens = this.#options.count(this.#frame([kept])) - this.#empty;
+		const { kept, tokens } = this.#shown(entry.id, words);
 		if (tokens > this.#remaining) {
 			this.#full = true;
 			return this.#end();
@@ -238,6 +288,42 @@ export class UserWordsCollector {
 			this.#kept.pop();
 			this.#full = true;
 		}
+	}
+
+	/**
+	 * A message of the user's as the block shows it, and the tokens it adds: quotes cut to their start and end, what
+	 * is still long cut around its middle, and at most a share of the block's tokens.
+	 */
+	#shown(entry: string, words: UserWords & { at: number }): { kept: KeptWords; tokens: number } {
+		const shown = keepEnds(quotesCut(words.text), HEAD_CHARS, TAIL_CHARS);
+		const priced = (part: Shown) => {
+			const kept: KeptWords = {
+				entry,
+				at: words.at,
+				when: localMinute(words.at),
+				...shownWords(part),
+				question: words.question,
+			};
+			return { kept, tokens: this.#options.count(this.#frame([kept])) - this.#empty };
+		};
+		const share = this.#options.tokens / MESSAGE_SHARE;
+		const whole = priced(shown);
+		if (whole.tokens <= share) return whole;
+		// The most characters whose price fits the share; none when not even the cut's marker does.
+		let fits = priced(keepChars(shown, 0));
+		let low = 0;
+		let high = shown.text.length;
+		while (high - low > 1) {
+			const chars = Math.floor((low + high) / 2);
+			const candidate = priced(keepChars(shown, chars));
+			if (candidate.tokens <= share) {
+				low = chars;
+				fits = candidate;
+			} else {
+				high = chars;
+			}
+		}
+		return fits;
 	}
 
 	/** The block holding only `messages`, to price what each adds to it. */

@@ -461,7 +461,7 @@ import {
 	cfgToolsCommandInline,
 	cfgSessionToolGates,
 } from "./tools/settings";
-import { cfgToolsFormat } from "./session/context-settings";
+import { cfgCompactionV2RetainedMessageBudget, cfgToolsFormat } from "./session/context-settings";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
@@ -2377,6 +2377,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		(await logger.time("sessionManager", async () =>
 			SessionManager.create(cwd, await SessionManager.getDefaultSessionDirAsync(cwd, agentDir)),
 		));
+	// Before the first rebuild below: an older compaction's prompts are sent under the budget they were sent with.
+	sessionManager.readRetainedPromptBudget(() => cfgCompactionV2RetainedMessageBudget.get(settings));
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);

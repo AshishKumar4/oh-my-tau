@@ -152,7 +152,6 @@ import {
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionMethodOrder,
-	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
 	cfgSnapcompactShape,
 } from "./context-settings";
@@ -850,12 +849,10 @@ export class SessionMaintenance {
 
 	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
-		return {
+		return this.#host.sessionManager.contextOptions({
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
-			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
-			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
-		};
+		});
 	}
 
 	get #goalModeState(): GoalModeState | undefined {
@@ -5140,8 +5137,10 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Tokens `reader` has left under its prompt budget beside the context `path` rebuilds, as it reads that context
-	 * (without the active model's opaque reasoning) and as its tokenizer counts it: what a switch to it checks.
+	 * The most tokens of the user's words `reader` lets in beside the context `path` rebuilds, counted as the check of
+	 * a switch to it counts a context no report anchors ({@link #contextTokensAs}): `reader`'s tokenizer on what it is
+	 * sent (archives as it reads them, without the active model's opaque reasoning), sized as a request
+	 * (`conservativeLocalTokens`), against its prompt budget.
 	 */
 	#roomAs(path: readonly SessionEntry[], reader: Model, tokenizer: Tokenizer): number {
 		const contextWindow = reader.contextWindow ?? 0;
@@ -5150,11 +5149,22 @@ export class SessionMaintenance {
 			...this.#contextBuildOptions,
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(reader),
 			model: reader,
-		});
-		const used =
+		}).messages;
+		const local =
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-			tokenizer.countMessages(rebuilt.messages, { excludeEncryptedReasoning: true });
-		return promptBudgetTokens(contextWindow, resolveModelCompactionSettings(this.#host.settings, reader)) - used;
+			tokenizer.countMessages(this.#messagesAsRead(rebuilt, path, reader), { excludeEncryptedReasoning: true });
+		// The block is one message more.
+		const messages = this.#sentMessageCount(rebuilt) + 1;
+		const budget = promptBudgetTokens(contextWindow, resolveModelCompactionSettings(this.#host.settings, reader));
+		let low = 0;
+		let high = Math.max(0, budget - local);
+		if (conservativeLocalTokens(local, messages) > budget) return 0;
+		while (low < high) {
+			const tokens = Math.ceil((low + high) / 2);
+			if (conservativeLocalTokens(local + tokens, messages) <= budget) low = tokens;
+			else high = tokens - 1;
+		}
+		return low;
 	}
 
 	/** The branch with the compaction `args` describes appended at its leaf; undefined for an empty branch. */

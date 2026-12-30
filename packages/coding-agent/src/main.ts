@@ -443,6 +443,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				...(input.typed !== undefined && { typed: input.typed }),
 			});
 		} else {
 			let forwarded = false;

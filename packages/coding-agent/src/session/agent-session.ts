@@ -1442,19 +1442,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#titleGenerationAbortController = new AbortController();
 	/** Judge the user's messages (see {@link AgentSessionConfig.judgeUserWords}). */
 	readonly #judgeUserWords: boolean;
+	readonly #stopJudgingOnNavigation: () => void;
 	/** Verdicts on the user's messages for the block a compaction keeps. */
 	readonly #userWordsJudge = new UserWordsJudge({
-		conversation: () =>
-			this.isSessionTransitioning
-				? undefined
-				: {
-						session: this.sessionManager.getSessionId(),
-						onBranch: id => {
-							const branch = this.sessionManager.getBranchView();
-							for (let index = branch.length - 1; index >= 0; index--) if (branch[index].id === id) return true;
-							return false;
-						},
-					},
+		session: () => (this.isSessionTransitioning ? undefined : this.sessionManager.getSessionId()),
 		branch: () => this.sessionManager.getBranch(),
 		tokens: () => userWordsTokens(this.settings, this.model),
 		count: text => this.agent.tokenizer.countTokens(text),
@@ -2598,6 +2589,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		// A step in the tree, a rewind or a retry leaves the branch a judging pass read: it ends, mid-chain too.
+		this.#stopJudgingOnNavigation = this.sessionManager.onBranchNavigation(() => this.#userWordsJudge.cancel());
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -7727,6 +7720,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#userWordsJudge.dispose();
+		this.#stopJudgingOnNavigation();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
 		this.yieldQueue.clear();
@@ -10167,9 +10161,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/** What the user typed, as the session's secrets policy lets it be stored. */
-	#authoredText(typed: string): string {
-		return this.#providerBoundary.obfuscateText(typed) ?? typed;
+	/**
+	 * What a message records as the user's own words when a hook, command or template wrote `sent` from what they
+	 * typed, as the session's secrets policy lets it be stored; undefined when they typed `sent` itself.
+	 */
+	#authoredOf(sent: string, typed: string): string | undefined {
+		return sent === typed ? undefined : (this.#providerBoundary.obfuscateText(typed) ?? typed);
 	}
 
 	async #prepareUserInput(
@@ -10273,7 +10270,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
 		// A hook, command or template wrote the content; the user typed the line that asked for it.
 		const typed = options?.typed ?? typedText;
-		const authored = templated === typed ? undefined : this.#authoredText(typed);
+		const authored = this.#authoredOf(templated, typed);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			templated,
@@ -11537,7 +11534,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			richText: expanded === text ? options?.richText : undefined,
 			rawText: text,
-			authored: expanded === (options?.typed ?? text) ? undefined : (options?.typed ?? text),
+			authored: this.#authoredOf(expanded, options?.typed ?? text),
 			onPromptQueued: options?.onPromptQueued,
 		});
 		const tracked = preparing.then(
@@ -11603,7 +11600,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				richText: expandedText === text ? options?.richText : undefined,
 				rawText: text,
-				authored: expandedText === (options?.typed ?? text) ? undefined : (options?.typed ?? text),
+				authored: this.#authoredOf(expandedText, options?.typed ?? text),
 				onPromptQueued: options?.onPromptQueued,
 			});
 			return;
@@ -11717,7 +11714,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return await this.#queueUserMessage(expanded, images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
-			authored: expanded === text ? undefined : text,
+			authored: this.#authoredOf(expanded, text),
 			requireActiveRun: true,
 			skipIdleDrain: true,
 		});
@@ -11754,7 +11751,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 *  it later. Defaults to `text` (the common case: no transformation ran,
 			 *  so raw and queued content are identical). */
 			rawText?: string;
-			/** What the user typed when a command or template wrote `text` ({@link UserMessage.authored}). */
+			/** What the user typed when a hook, command or template wrote `text`, redacted ({@link UserMessage.authored}). */
 			authored?: string;
 			/** Original structured prompt for raw queue admission, or a previously prepared input. */
 			richText?: readonly RichTextPart[];
@@ -11793,7 +11790,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
-		const authored = options?.authored === undefined ? undefined : this.#authoredText(options.authored);
+		const authored = options?.authored;
 		const preprocessed = options?.preprocessed;
 		// Captured before any await below so the aside branch can detect a
 		// newSession()/switchSession() that completed while image normalization
@@ -11972,14 +11969,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
+			// A hook or template wrote the content; the user typed the line that asked for it.
+			const typed = typeof draft === "string" ? text : (draft.typed ?? text);
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
 			const input = await this.#prepareUserInput(templated, source, true, { deferModels: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
-				// A template wrote the content; the user typed the line that asked for it.
-				...(templated !== text && { authored: this.#authoredText(text) }),
+				authored: this.#authoredOf(templated, typed),
 				modelText: input.model,
 				richText: input.richText,
 				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],

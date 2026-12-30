@@ -1375,6 +1375,7 @@ export class UiHelpers {
 				images: message.images,
 				richText: message.richText,
 				onPromptQueued: onQueued,
+				...rewritten(text),
 			})
 		) {
 			return;

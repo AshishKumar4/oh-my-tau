@@ -584,8 +584,13 @@ export interface DroppedPrompt {
 	followUps?: PromptFollowUp[];
 }
 
-/** One queued list item: plain SDK input or a complete structured composer draft. */
-export type PromptFollowUp = string | { text: string; richText: readonly RichTextPart[]; images?: ImageContent[] };
+/**
+ * One queued list item: plain SDK input or a structured composer draft, with what the user typed when an input hook
+ * wrote the list ({@link PromptOptions.typed}; `""` when nothing of the item is theirs).
+ */
+export type PromptFollowUp =
+	| string
+	| { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[]; typed?: string };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {

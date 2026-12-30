@@ -262,6 +262,53 @@ describe("experimental context management", () => {
 		}
 	});
 
+	it("keeps the user's earlier words in a block after a rollover, with the owner's method order", async () => {
+		const mock = createMockModel({
+			responses: [
+				{
+					content: ["Working on the task. ".repeat(100), { type: "toolCall", name: "new_context", arguments: {} }],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const manager = SessionManager.inMemory();
+		const fixture = setup({
+			manager,
+			model: mock.model,
+			streamFn: mock.stream,
+			// A pasted file whose fences leave most of it outside them, as the owner's runs had.
+			messages: [
+				user("RULE-OLD: never deploy on fridays"),
+				assistant("noted"),
+				user(
+					Array.from(
+						{ length: 18 },
+						() =>
+							`${"The service reads its queue. ".repeat(200)}\n\`\`\`ts\n${"await queue.read();\n".repeat(40)}\`\`\`\n`,
+					).join(""),
+				),
+				assistant("read it"),
+			],
+			convertToLlm,
+			overrides: {
+				"compaction.keepRecentTokens": 128,
+				"compaction.midTurnEnabled": false,
+				"compaction.methodOrder": ["remote", "shake", "snapcompact", "soft"],
+			},
+		});
+		session = fixture.session;
+		await session.setActiveToolsByName(fixture.tools.map(tool => tool.name));
+
+		await session.prompt("Implement the task.");
+		await session.waitForIdle();
+
+		expect(boundaries(manager)).toHaveLength(1);
+		expect(boundaries(manager)[0]?.userWords).toContain("RULE-OLD");
+		// The request after the rollover reads it.
+		const resumed = JSON.stringify(mock.calls[1]?.context.messages);
+		expect(resumed).toContain("RULE-OLD");
+	});
+
 	function expectAssignment(manager: SessionManager, fromParent = true): void {
 		const rebuilt = JSON.stringify(manager.buildSessionContext().messages);
 		expect(rebuilt).toContain(fromParent ? IDLE_IRC_ASSIGNMENT : STREAMING_PARENT_ASSIGNMENT);

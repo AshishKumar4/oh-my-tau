@@ -73,7 +73,7 @@ async function createHarness(factory: ExtensionFactory) {
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
 	const controller = new InputController(ctx);
-	ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
+	ctx.handleQueueCommand = (message, detached, typed) => controller.handleQueueCommand(message, detached, typed);
 	controller.setupKeyHandlers();
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
@@ -138,6 +138,43 @@ describe("interactive native input ingress", () => {
 		expect(h.prompt.mock.calls).toEqual([
 			["REWRITTEN BY A HOOK", expect.objectContaining({ typed: "typed by the user" })],
 			["REWRITTEN BY A HOOK", expect.objectContaining({ typed: "typed by the user" })],
+		]);
+	});
+
+	it("hands what the user typed to a skill or a queued list a hook made of it", async () => {
+		using temp = TempDir.createSync("@omp-native-input-typed-");
+		let rewrite = "";
+		const h = await createHarness(pi => pi.on("input", () => ({ text: rewrite })));
+		const filePath = temp.join("SKILL.md");
+		await Bun.write(filePath, "---\nname: review\ndescription: Typed probe\n---\nReview the request.\n");
+		h.ctx.skillCommands.set("skill:review", {
+			name: "review",
+			description: "",
+			filePath,
+			baseDir: temp.path(),
+			source: "test",
+		});
+
+		for (const key of [ENTER, FOLLOW_UP]) {
+			rewrite = "/skill:review GENERATED CONTEXT";
+			h.editor.setRichText(draftParts(h.editor, "review it"));
+			await h.pressSubmit(key);
+		}
+		rewrite = "/queue 1. FIRST GENERATED\n2. SECOND GENERATED";
+		h.editor.setRichText(draftParts(h.editor, "queue these"));
+		await h.pressSubmit(ENTER);
+
+		const skills = h.session.promptCustomMessage.mock.calls.map(([message]) => message);
+		expect(skills).toHaveLength(2);
+		for (const message of skills) expect(message).toMatchObject({ details: { authored: "review it" } });
+		// The list's first message carries what the user typed; nothing of the others is theirs.
+		const queued = [
+			...h.prompt.mock.calls.map(([text, options]) => [text, options?.typed]),
+			...h.session.followUp.mock.calls.map(([text, , options]) => [text, options?.typed]),
+		];
+		expect(queued).toEqual([
+			["FIRST GENERATED", "queue these"],
+			["SECOND GENERATED", ""],
 		]);
 	});
 

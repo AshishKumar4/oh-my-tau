@@ -1204,6 +1204,8 @@ export class SessionManager {
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
+	/** The configured budget of the prompts a compaction from before `CompactionEntry.userWords` was sent with. */
+	#retainedPromptBudget: (() => number) | undefined;
 	#index = new SessionEntryIndex();
 
 	/** File reflects all current entries; appends can go incrementally. */
@@ -1231,6 +1233,7 @@ export class SessionManager {
 	#draftOnlySessionCleanupArmed = false;
 
 	readonly #entryListeners = new Set<(entry: SessionEntry) => void>();
+	readonly #navigationListeners = new Set<() => void>();
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -4606,14 +4609,36 @@ export class SessionManager {
 	}
 
 	/**
+	 * Reads the configured budget of the user prompts kept beside a snapcompact archive written before
+	 * `CompactionEntry.userWords`: every rebuild of this session's context sends those entries as they were sent.
+	 */
+	readRetainedPromptBudget(read: () => number): void {
+		this.#retainedPromptBudget = read;
+	}
+
+	/**
+	 * Options of a rebuild of this session's context, `options` over the journal's own: its frame blobs and the
+	 * budget of the prompts an older compaction was sent with ({@link readRetainedPromptBudget}).
+	 */
+	contextOptions(options?: BuildSessionContextOptions): BuildSessionContextOptions {
+		return {
+			resolveFrameData: data => this.resolveFrameData(data),
+			retainedMessageTokenBudget: this.#retainedPromptBudget?.(),
+			...options,
+		};
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
-			resolveFrameData: data => this.resolveFrameData(data),
-			...options,
-		});
+		return buildSessionContext(
+			this.#entries,
+			this.#index.leafId(),
+			this.#index.entriesById(),
+			this.contextOptions(options),
+		);
 	}
 
 	/**
@@ -4714,6 +4739,7 @@ export class SessionManager {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
 		this.#coolHistory();
+		this.#notifyNavigation();
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
@@ -4721,6 +4747,17 @@ export class SessionManager {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(null);
 		this.#coolHistory();
+		this.#notifyNavigation();
+	}
+
+	/** Hear of every move of the leaf to another branch ({@link branchNavigationRevision}). Returns the unsubscribe function. */
+	onBranchNavigation(listener: () => void): () => void {
+		this.#navigationListeners.add(listener);
+		return () => this.#navigationListeners.delete(listener);
+	}
+
+	#notifyNavigation(): void {
+		for (const listener of this.#navigationListeners) listener();
 	}
 
 	/**

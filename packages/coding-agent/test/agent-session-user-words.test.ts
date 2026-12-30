@@ -137,12 +137,13 @@ describe("the user's own words a compaction keeps", () => {
 		expect(JSON.stringify(sent.slice(0, blockAt(session)))).toContain("KEPT-TAIL-REQUEST");
 	});
 
-	it("keeps the user's own words whole and cuts what they quote between ``` marks to its start and end", async () => {
-		const own = `OWN-START ${"because the deploy broke twice ".repeat(60)}OWN-END`;
-		const log = `LOG-HEAD ${"error: connection reset\n".repeat(400)}LOG-TAIL`;
+	it("cuts a quote to its start and end and keeps the words after it, a fence ending only at a mark as long", async () => {
+		const own = `OWN-START ${"because the deploy broke twice ".repeat(40)}OWN-END`;
+		// A four-backtick quote holding a three-backtick one: the inner marks do not end it.
+		const doc = `DOC-HEAD\n\`\`\`ts\n${"const inner = 1;\n".repeat(200)}\`\`\`\n${"more of the file\n".repeat(200)}DOC-TAIL`;
 		const ids: Record<string, string> = {};
 		const session = sessionWith(OPUS, {}, manager => {
-			ids.quoted = say(manager, OPUS, `look at this:\n\`\`\`\n${log}\n\`\`\`\n${own}`);
+			ids.quoted = say(manager, OPUS, `look at this:\n\`\`\`\`md\n${doc}\n\`\`\`\`\n${own}`);
 			say(manager, OPUS, "FILLER");
 		});
 		stubSummary();
@@ -150,15 +151,42 @@ describe("the user's own words a compaction keeps", () => {
 		await session.compact();
 
 		const block = compactions(session).at(-1)?.userWords ?? "";
-		// Longer than a long message's cut, and whole all the same: the user wrote it.
-		expect(own.length).toBeGreaterThan(1500);
 		expect(block).toContain(own);
 		expect(block).toContain("look at this:");
-		expect(block).toContain("LOG-HEAD");
-		expect(block).toContain("LOG-TAIL");
-		expect(block).not.toContain("error: connection reset\n".repeat(20));
+		expect(block).toContain("DOC-HEAD");
+		expect(block).toContain("DOC-TAIL");
+		expect(block).not.toContain("const inner = 1;\n".repeat(20));
+		expect(block).not.toContain("more of the file\n".repeat(20));
 		expect(block).toContain(`conversation?entry=${ids.quoted}`);
 	});
+
+	it.each([1_000, 20_000])(
+		"keeps the rules around a pasted file whose fences leave most of it outside them, at a budget of %d",
+		async budget => {
+			const sections = Array.from(
+				{ length: 18 },
+				(_, i) =>
+					`## Section ${i}\n${"The service reads its queue and writes the result back. ".repeat(100)}\n\`\`\`ts\n${"await queue.read();\n".repeat(40)}\`\`\`\n`,
+			);
+			const file = `# DESIGN-NOTES\n${sections.join("")}FILE-END`;
+			expect(file.length).toBeGreaterThan(100_000);
+			const session = sessionWith(OPUS, { "compaction.userWordsTokens": budget }, manager => {
+				say(manager, OPUS, "RULE-ONE: run the tests before each commit");
+				say(manager, OPUS, file);
+				say(manager, OPUS, "RULE-TWO: never push to main");
+				say(manager, OPUS, "FILLER");
+			});
+			stubSummary();
+
+			await session.compact();
+
+			const block = compactions(session).at(-1)?.userWords ?? "";
+			expect(block).toContain("RULE-ONE");
+			expect(block).toContain("RULE-TWO");
+			expect(block).toContain("DESIGN-NOTES");
+			expect(session.agent.tokenizer.countTokens(block)).toBeLessThanOrEqual(budget);
+		},
+	);
 
 	it("quotes the rest of a message after a ``` mark left open, as markdown does", async () => {
 		const ids: Record<string, string> = {};
@@ -356,6 +384,27 @@ describe("the user's own words a compaction keeps", () => {
 		// The session's converter, which every provider request goes through, leaves it out.
 		expect(JSON.stringify(convertToLlm(sent))).toContain("TEMPLATE-BODY review auth");
 		expect(JSON.stringify(convertToLlm(sent))).not.toContain("authored");
+	});
+
+	it("keeps two queued invocations a template renders alike as two messages, each with what the user typed", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] }, id: OPUS.id, provider: OPUS.provider });
+		const session = harness.create(
+			OPUS,
+			{},
+			{
+				streamFn: mock.stream,
+				promptTemplates: [{ name: "rev", description: "", content: "REVIEW $1", source: "(user)" }],
+			},
+		);
+
+		await session.prompt("start", { followUps: ["/rev auth look at the tokens", "/rev auth look at the cookies"] });
+		await session.waitForIdle();
+
+		const typed = session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []))
+			.map(message => userWordsOf(message)?.text);
+		expect(typed).toEqual(["start", "/rev auth look at the tokens", "/rev auth look at the cookies"]);
 	});
 
 	it("is not kept by a subagent, whose requests come from its parent", async () => {

@@ -55,6 +55,8 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
+	/** What the user typed when an input hook wrote this invocation (`PromptOptions.typed`). */
+	typed?: string;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -63,9 +65,16 @@ export interface BuiltSkillCommandPrompt {
 	options: SkillPromptOptions;
 }
 
-/** Keep attachment atoms in the draft even when images arrived through an out-of-band input. */
-export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?: ImageContent[]): SkillPromptMessage {
-	let details = built.details;
+/**
+ * Keep attachment atoms in the draft even when images arrived through an out-of-band input. `typed` is what the user
+ * typed when an input hook wrote the invocation: the message's user words are that, not its args.
+ */
+export function createSkillPromptMessage(
+	built: BuiltSkillPromptMessage,
+	images?: ImageContent[],
+	typed?: string,
+): SkillPromptMessage {
+	let details = typed === undefined ? built.details : { ...built.details, authored: typed };
 	if (images?.length && details.richText) {
 		const slots = new Set<number>();
 		const collect = (parts: readonly RichTextPart[]): void => {
@@ -112,6 +121,7 @@ export async function buildSkillCommandPrompt(
 	images?: ImageContent[],
 	context?: string,
 	richText?: readonly RichTextPart[],
+	typed?: string,
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text, richText ?? [text]);
 	if (!parsed) return undefined;
@@ -129,7 +139,7 @@ export async function buildSkillCommandPrompt(
 			}
 		: parsed;
 	const built = await ctx.session.buildUserSkillPrompt(skill, input);
-	const message = createSkillPromptMessage(built, images);
+	const message = createSkillPromptMessage(built, images, typed);
 	return {
 		message,
 		options: {
@@ -180,6 +190,7 @@ export async function invokeSkillCommandFromText(
 			options?.images,
 			undefined,
 			options?.richText,
+			options?.typed,
 		);
 		if (!built) {
 			restoreUndeliveredList(ctx, text, options);
