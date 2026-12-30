@@ -24,6 +24,7 @@ enum Job {
 	/// A conversation's copy, as it was saved last: `done` hears once that save, or a newer one, is on disk.
 	Conversation { file: PathBuf, save: u64, done: Done },
 	Write { file: PathBuf, data: Vec<u8> },
+	Remove { file: PathBuf },
 	/// Answers once everything saved before is on disk, or with why something is not.
 	Flush(Done),
 	/// The conversations with something to send, read on the writer so that nobody waits for it.
@@ -74,6 +75,11 @@ impl LocalCopy {
 						Job::Write { file, data } => {
 							if let Err(error) = write(&root, &file, &data) {
 								eprintln!("omoi: {} was not saved: {error}", file.display());
+							}
+						}
+						Job::Remove { file } => {
+							if let Err(error) = fs::remove_file(&file).or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }) {
+								eprintln!("omoi: {} was not removed: {error}", file.display());
 							}
 						}
 						Job::Flush(done) => {
@@ -169,6 +175,15 @@ impl LocalCopy {
 			let _ = done.send(found);
 		})));
 		async move { wait.await.unwrap_or_default() }
+	}
+
+	/// Keeps what was written in session `pid` before it knew its conversation, in place of the note before.
+	pub fn save_note(&self, pid: i64, bytes: Vec<u8>) {
+		let _ = self.jobs.send(Job::Write { file: self.file(&format!("starting-{pid}")), data: bytes });
+	}
+
+	pub fn remove_note(&self, pid: i64) {
+		let _ = self.jobs.send(Job::Remove { file: self.file(&format!("starting-{pid}")) });
 	}
 
 	/// Removes everything kept of this computer.
@@ -322,7 +337,7 @@ mod tests {
 			r#"{"type":"message","id":"1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Hm","elided":3},{"type":"toolCall","id":"c","name":"bash","arguments":{"command":"ls"}}]}}"#,
 		)
 		.expect("an entry");
-		let kept = Kept { entries: vec![entry.clone()], has_more: true, leaf: None, outbox: vec![Pending::new("1".into(), "later".into(), vec![])] };
+		let kept = Kept { entries: vec![entry.clone()], has_more: true, outbox: vec![Pending::new("1".into(), "later".into(), vec![])], ..Kept::default() };
 		block_on(copy.save_conversation("s", kept.bytes())).expect("on disk");
 		block_on(copy.flush()).expect("on disk");
 		assert_eq!(copy.sessions(), list);

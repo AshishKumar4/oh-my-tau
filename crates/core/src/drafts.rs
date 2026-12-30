@@ -131,7 +131,7 @@ mod tests {
 	use super::*;
 
 	fn image(data: &str) -> Image {
-		Image { data: data.into(), mime_type: "image/png".into() }
+		Image { data: data.as_bytes().into(), mime_type: "image/png".into() }
 	}
 
 	#[test]
