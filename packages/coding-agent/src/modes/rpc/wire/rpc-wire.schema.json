@@ -54,6 +54,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "edit_queued_message",
+				"doc": "Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+				"params": "EditQueuedMessageParams",
+				"result": "EditQueuedMessageResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "remove_queued_message",
 				"doc": "Remove one pending queued message by its queue-chip text.",
 				"params": "RemoveQueuedMessageParams",
@@ -3839,7 +3850,14 @@
 					"items": {
 						"$ref": "#/$defs/FollowAgent"
 					},
-					"description": "Every running agent and the last ones that ended."
+					"description": "Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole."
+				},
+				"agentsGone": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list."
 				},
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState"
@@ -3898,6 +3916,10 @@
 						"$ref": "#/$defs/LiveFrame"
 					},
 					"description": "The reply being written: the frames that told of it so far, or of its end."
+				},
+				"agentChanges": {
+					"type": "boolean",
+					"description": "From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole."
 				}
 			},
 			"required": [
@@ -7586,6 +7608,40 @@
 			},
 			"required": [
 				"message"
+			]
+		},
+		"EditQueuedMessageParams": {
+			"type": "object",
+			"properties": {
+				"submission": {
+					"type": "string",
+					"description": "The number the client sent the message with."
+				},
+				"message": {
+					"type": "string"
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ImageContent"
+					},
+					"description": "Images attached to the message."
+				}
+			},
+			"required": [
+				"submission",
+				"message"
+			]
+		},
+		"EditQueuedMessageResult": {
+			"type": "object",
+			"properties": {
+				"edited": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"edited"
 			]
 		},
 		"RemoveQueuedMessageParams": {

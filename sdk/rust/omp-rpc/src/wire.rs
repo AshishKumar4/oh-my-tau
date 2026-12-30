@@ -3663,9 +3663,12 @@ pub struct FollowStatus {
 	pub todos: Option<Vec<TodoPhase>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal: Option<FollowGoal>,
-	/// Every running agent and the last ones that ended.
+	/// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agents: Option<Vec<FollowAgent>>,
+	/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
+	#[serde(rename = "agentsGone", default, skip_serializing_if = "Option::is_none")]
+	pub agents_gone: Option<Vec<String>>,
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
 	/// US dollars, to the cent.
@@ -3698,6 +3701,9 @@ pub struct FollowSnapshot {
 	/// The reply being written: the frames that told of it so far, or of its end.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reply: Option<Vec<LiveFrame>>,
+	/// From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
+	#[serde(rename = "agentChanges", default, skip_serializing_if = "Option::is_none")]
+	pub agent_changes: Option<bool>,
 }
 
 /// Another conversation is on screen now, or this one was rewound.
@@ -5969,6 +5975,21 @@ pub struct FollowUpParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageParams {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Images attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageResult {
+	pub edited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveQueuedMessageParams {
 	pub message: String,
 	pub queue: QueuedMessageQueue,
@@ -7144,6 +7165,27 @@ impl Command for FollowUpCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageCommand {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Images attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+impl Command for EditQueuedMessageCommand {
+	const NAME: &'static str = "edit_queued_message";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = EditQueuedMessageResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<EditQueuedMessageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

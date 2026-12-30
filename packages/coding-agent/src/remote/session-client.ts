@@ -213,6 +213,8 @@ export class SessionClient {
 				return this.#submit(command, "steer");
 			case "follow_up":
 				return this.#submit(command, "followUp");
+			case "edit_queued_message":
+				return this.#edit(command);
 
 			case "abort":
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -314,9 +316,8 @@ export class SessionClient {
 	): Promise<RpcResponse> {
 		const { id, type, message, images } = command;
 		const { taken } = this.#ctx.session;
-		if (message.startsWith("/") || isKnownSkillCommand(this.#ctx, message))
-			return rpcError(id, type, "A command, a template or a skill goes without a number");
-		if (!message.trim() && !images?.length) return rpcError(id, type, "An empty message has nothing to take");
+		const refusal = this.#numberedRefusal(message, images);
+		if (refusal) return rpcError(id, type, refusal);
 		if (taken.knows(submission)) return rpcSuccess(id, type);
 		// An interrupt or a session change sent after it came first: it is not taken, and never will be.
 		if (!this.#gate.isCurrent(command)) return rpcSuccess(id, type, { cancelled: true });
@@ -332,6 +333,29 @@ export class SessionClient {
 		}
 		this.#letGoOnAnswer(answer, release);
 		return answer;
+	}
+
+	/** Why `message` cannot go with a number; undefined when it can. */
+	#numberedRefusal(message: string, images: readonly ImageContent[] | undefined): string | undefined {
+		if (message.startsWith("/") || isKnownSkillCommand(this.#ctx, message))
+			return "A command, a template or a skill goes without a number";
+		if (!message.trim() && !images?.length) return "An empty message has nothing to take";
+		return undefined;
+	}
+
+	/**
+	 * Changes a numbered message while it waits for the agent (CONTRACT 3e), after the input sent before it, by the
+	 * rules of {@link #take} for its text: `edited` is false once the agent has it.
+	 */
+	#edit(command: Extract<RpcCommand, { type: "edit_queued_message" }>): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const { id, type, submission, message, images } = command;
+			const refusal = this.#numberedRefusal(message, images);
+			if (refusal) return rpcError(id, type, refusal);
+			const edited = await this.#ctx.session.editQueuedMessage(submission, message, images);
+			if (edited) this.#ctx.updatePendingMessagesDisplay();
+			return rpcSuccess(id, type, { edited });
+		});
 	}
 
 	/** Lets go of a taken message once `answer` went out, or the client left before. */

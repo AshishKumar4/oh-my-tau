@@ -28,6 +28,15 @@ export function runningReply(snapshot: Partial<RpcFollowSnapshot>): RpcFollowSna
 	];
 }
 
+/** JSON of each agent of a status's `agents`, by its id. */
+function agentRows(agents: unknown): Map<string, string> {
+	const rows = new Map<string, string>();
+	if (!Array.isArray(agents)) return rows;
+	for (const agent of agents)
+		if (isRecord(agent) && typeof agent.id === "string") rows.set(agent.id, JSON.stringify(agent));
+	return rows;
+}
+
 /** The entry a snapshot of the session ends with: its branch, as far as anything on it shows; null for none. */
 function leafOf(snapshot: RpcFollowSnapshot): string | null {
 	const last = snapshot.entries.at(-1);
@@ -75,6 +84,11 @@ export class OpenSession {
 	#status = "";
 	/** The transcript of each agent read, and the last line of it the phone has, once it read a page. */
 	readonly #agents = new Map<string, { transcript: Transcript; leaf?: string | null }>();
+	/**
+	 * For a phone that followed with `early`: what it has of each agent, as JSON by id. Its status frames tell only
+	 * the agents that changed and the ids that are gone.
+	 */
+	#agentsShown: ReadonlyMap<string, string> | undefined;
 	/** Frames leave in the order their causes came. */
 	#turn: Promise<void> = Promise.resolve();
 	#isClosed = false;
@@ -209,7 +223,43 @@ export class OpenSession {
 	}
 
 	#emit(frame: object): void {
-		if (!this.#isClosed && !this.#send(JSON.stringify(frame))) this.#socket?.pause();
+		const sent = this.#agentsShown ? this.#lighter(frame, this.#agentsShown) : frame;
+		if (sent && !this.#isClosed && !this.#send(JSON.stringify(sent))) this.#socket?.pause();
+	}
+
+	/**
+	 * `frame` as a phone that followed with `early` gets it, given what it has of the agents (`shown`): a snapshot or
+	 * the answer to a follow tells them whole; a status only the agents that changed, and in `agentsGone` the ids of
+	 * those that are gone. A status with nothing left in it goes nowhere.
+	 */
+	#lighter(frame: object, shown: ReadonlyMap<string, string>): object | undefined {
+		if (!isRecord(frame)) return frame;
+		const whole =
+			frame.type === "snapshot"
+				? frame.snapshot
+				: frame.type === "response" && frame.command === "follow"
+					? frame.data
+					: undefined;
+		if (isRecord(whole)) {
+			this.#agentsShown = agentRows(isRecord(whole.status) ? whole.status.agents : undefined);
+			// Told in every whole one, the first answer too, socket or not: what the status frames after it mean.
+			return frame.type === "snapshot"
+				? { ...frame, snapshot: { ...whole, agentChanges: true } }
+				: { ...frame, data: { ...whole, agentChanges: true } };
+		}
+		if (frame.type !== "status" || !isRecord(frame.status) || !("agents" in frame.status)) return frame;
+		const { agents, ...status } = frame.status;
+		const rows = agentRows(agents);
+		this.#agentsShown = rows;
+		const changed = Array.isArray(agents)
+			? agents.filter(
+					agent => isRecord(agent) && typeof agent.id === "string" && shown.get(agent.id) !== rows.get(agent.id),
+				)
+			: [];
+		const gone = [...shown.keys()].filter(id => !rows.has(id));
+		if (changed.length > 0) status.agents = changed;
+		if (gone.length > 0) status.agentsGone = gone;
+		return Object.keys(status).length > 0 ? { ...frame, status } : undefined;
 	}
 
 	#respond({ id, type }: Json, data: object | undefined, error?: string): void {
@@ -306,6 +356,7 @@ export class OpenSession {
 	}
 
 	async #follow(frame: Json, after: string | undefined): Promise<void> {
+		this.#agentsShown = frame.early === true ? new Map() : undefined;
 		if (frame.early === true && this.#socket) return this.#followEarly(frame, after);
 		const live = await this.#followSocket();
 		this.#isLive = live !== undefined;

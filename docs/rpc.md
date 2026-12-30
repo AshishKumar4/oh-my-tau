@@ -135,6 +135,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp", sessionId?: string }` (with `sessionId`, refused in any other session)
 - `{ id?, type: "steer", message: string, images?: ImageContent[] }`
 - `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
+- `{ id?, type: "edit_queued_message", submission: string, message: string, images?: ImageContent[] }` (a terminal session's socket only)
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
 - `{ id?, type: "promote_queued_message", message: string }`
 - `{ id?, type: "abort" }`
@@ -1172,7 +1173,9 @@ The entry that comes of a numbered message has it as `message.submission`, and i
 
 So at an answer without `cancelled`, a number not in `taken` is in the conversation already, and one that leaves `taken` without its entry was taken back. Only a terminal session's own socket takes numbered messages: `omp --mode rpc` refuses them. A message from the socket does not pass the extensions' `input` hooks, numbered or not.
 
-`status.agents` lists every running subagent and the last ten that ended: what each does now and with which tool, its tool calls, its context in percent, and in `call` the tool call that started it. It changes at most once a second. `status.retry` is set while a failed provider waits to be asked again. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
+`edit_queued_message { submission, message, images? }` changes a numbered message while it waits for the agent: `message` and `images` take the place of its text and images, at its place in the line, with its number; the hidden notices its text brings are made anew. It runs after the input sent before it, and its text follows the rules of a numbered message. The answer is `{ edited: true }` when the message waits with the new text now, and `{ edited: false }` when the agent has it already or is taking it, or the session has no such message waiting: it goes on as it was. After `edited: true`, the status frame that tells `taken` with the new label comes before the answer, and the message's entry has the new text.
+
+`status.agents` lists every running subagent and the last ten that ended: what each does now and with which tool, its tool calls, its context in percent, and in `call` the tool call that started it. It changes at most once a second. A phone that follows with `early` through `omp remote` gets the list whole in a snapshot and in the answer to its follow, which say so with `agentChanges: true`, with or without `asking`; a status frame then holds in `agents` only the agents that changed or came, by `id`, and in `agentsGone` the ids of those that left the list. Order them as the session does: the running ones first, in the order they started, then those that ended, the last to end first. `status.retry` is set while a failed provider waits to be asked again. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
 
 Entries are compact. `get_entry` returns the whole one, and `elided` counts the characters missing from a block.
 

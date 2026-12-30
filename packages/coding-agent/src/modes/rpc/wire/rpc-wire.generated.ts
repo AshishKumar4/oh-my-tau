@@ -863,8 +863,10 @@ export interface FollowStatus {
 	followUp?: string[];
 	todos?: TodoPhase[];
 	goal?: FollowGoal;
-	/** Every running agent and the last ones that ended. */
+	/** Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole. */
 	agents?: FollowAgent[];
+	/** For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list. */
+	agentsGone?: string[];
 	usageLimit?: UsageLimitState;
 	/** US dollars, to the cent. */
 	cost?: number;
@@ -888,6 +890,8 @@ export interface FollowSnapshot {
 	leaf?: string;
 	/** The reply being written: the frames that told of it so far, or of its end. */
 	reply?: LiveFrame[];
+	/** From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole. */
+	agentChanges?: boolean;
 }
 
 /** Another conversation is on screen now, or this one was rewound. */
@@ -1990,6 +1994,18 @@ export interface FollowUpParams {
 	submission?: string;
 }
 
+export interface EditQueuedMessageParams {
+	/** The number the client sent the message with. */
+	submission: string;
+	message: string;
+	/** Images attached to the message. */
+	images?: ImageContent[];
+}
+
+export interface EditQueuedMessageResult {
+	edited: boolean;
+}
+
 export interface RemoveQueuedMessageParams {
 	message: string;
 	queue: QueuedMessageQueue;
@@ -2399,6 +2415,7 @@ export interface RpcWireCommands {
 	prompt: { params: PromptParams; result: PromptAck };
 	steer: { params: SteerParams; result: PromptAck };
 	follow_up: { params: FollowUpParams; result: PromptAck };
+	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };

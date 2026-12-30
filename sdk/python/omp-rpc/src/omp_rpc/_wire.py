@@ -1061,7 +1061,9 @@ class FollowStatus:
     todos: tuple[TodoPhase, ...] | None = None
     goal: FollowGoal | None = None
     agents: tuple[FollowAgent, ...] | None = None
-    """Every running agent and the last ones that ended."""
+    """Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole."""
+    agents_gone: tuple[str, ...] | None = None
+    """For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list."""
     usage_limit: UsageLimitState | None = None
     cost: float | None = None
     """US dollars, to the cent."""
@@ -1086,6 +1088,8 @@ class FollowSnapshot:
     """What to name as `after` when that is not the last entry."""
     reply: tuple[LiveFrame, ...] | None = None
     """The reply being written: the frames that told of it so far, or of its end."""
+    agent_changes: bool | None = None
+    """From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2126,6 +2130,11 @@ class NegotiateProtocolResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class EditQueuedMessageResult:
+    edited: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AbortAndDeliverQueueResult:
     aborted: bool
 
@@ -2898,6 +2907,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         todos=optional(payload, "todos", array(parse_todo_phase), path),
         goal=optional(payload, "goal", parse_follow_goal, path),
         agents=optional(payload, "agents", array(parse_follow_agent), path),
+        agents_gone=optional(payload, "agentsGone", array(decode_str), path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
         cost=optional(payload, "cost", decode_float, path),
         retry=optional(payload, "retry", parse_follow_retry, path),
@@ -2915,6 +2925,7 @@ def parse_follow_snapshot(value: object, path: str = "FollowSnapshot") -> Follow
         status=required(payload, "status", parse_follow_status, path),
         leaf=optional(payload, "leaf", decode_str, path),
         reply=optional(payload, "reply", array(parse_live_frame), path),
+        agent_changes=optional(payload, "agentChanges", decode_bool, path),
     )
 
 
@@ -4072,6 +4083,13 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
     )
 
 
+def parse_edit_queued_message_result(value: object, path: str = "EditQueuedMessageResult") -> EditQueuedMessageResult:
+    payload = expect_object(value, path)
+    return EditQueuedMessageResult(
+        edited=required(payload, "edited", decode_bool, path),
+    )
+
+
 def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
     payload = expect_object(value, path)
     return AbortAndDeliverQueueResult(
@@ -4290,6 +4308,15 @@ class WireClient:
         if submission is not None:
             params["submission"] = submission
         return parse_prompt_ack(self._command("follow_up", params), "follow_up")
+
+    def edit_queued_message(self, submission: str, message: str, *, images: Sequence[ImageContent] | None = None) -> EditQueuedMessageResult:
+        """Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it."""
+        params: dict[str, object] = {}
+        params["submission"] = submission
+        params["message"] = message
+        if images is not None:
+            params["images"] = list(images)
+        return parse_edit_queued_message_result(self._command("edit_queued_message", params), "edit_queued_message")
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:
         """Remove one pending queued message by its queue-chip text."""
@@ -5109,6 +5136,7 @@ __all__ = [
     "DictationEndEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
+    "EditQueuedMessageResult",
     "EditorUiRequest",
     "Effort",
     "EntryFrame",
@@ -5345,6 +5373,7 @@ __all__ = [
     "parse_dictation_end_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
+    "parse_edit_queued_message_result",
     "parse_editor_ui_request",
     "parse_entry_frame",
     "parse_extension_error",
