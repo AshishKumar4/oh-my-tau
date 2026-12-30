@@ -13186,6 +13186,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Takes the message the client numbered `submission` out of the line (CONTRACT 3e), with its hidden companions,
+	 * from a queue or from where it is held aside: what an editor restores of it, or undefined once nothing waits with
+	 * that number (the agent has it or is taking it).
+	 */
+	async removeWaitingMessage(submission: string): Promise<RestoredQueuedMessage | undefined> {
+		// A session change in flight decides first whether the line it holds comes back.
+		await this.#sessionGenerationSettled;
+		const waiting = this.#waitingGroup(submission);
+		if (!waiting) return undefined;
+		const restored = toRestoredQueuedMessage(waiting.message);
+		return this.withdrawQueuedMessage(waiting.message) ? restored : undefined;
+	}
+
+	/**
 	 * Remove exactly `messages` from the steering and follow-up queues; everything else queued
 	 * stays. A caller takes back what it queued (the groups reported by `onPromptQueued`) without
 	 * touching what other sources queued meanwhile. A message no longer queued (already delivered,

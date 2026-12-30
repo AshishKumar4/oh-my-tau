@@ -76,6 +76,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "remove_waiting_message",
+				"doc": "Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+				"params": "RemoveWaitingMessageParams",
+				"result": "RemoveQueuedMessageResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "promote_queued_message",
 				"doc": "Move one queued follow-up to the end of the steering queue.",
 				"params": "PromoteQueuedMessageParams",
@@ -5422,6 +5433,10 @@
 					"type": "boolean",
 					"description": "`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."
 				},
+				"supportsRemoveWaitingMessage": {
+					"type": "boolean",
+					"description": "`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."
+				},
 				"supportsEditQueuedMessage": {
 					"type": "boolean",
 					"description": "`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."
@@ -7693,6 +7708,18 @@
 			"required": [
 				"message",
 				"queue"
+			]
+		},
+		"RemoveWaitingMessageParams": {
+			"type": "object",
+			"properties": {
+				"submission": {
+					"type": "string",
+					"description": "The number the client sent the message with."
+				}
+			},
+			"required": [
+				"submission"
 			]
 		},
 		"PromoteQueuedMessageParams": {

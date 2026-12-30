@@ -1573,6 +1573,8 @@ class ReadyEvent:
     max_reassembled_frame_bytes: int | None = None
     supports_bash_exclude_from_context: bool | None = None
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
+    supports_remove_waiting_message: bool | None = None
+    """`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."""
     supports_edit_queued_message: bool | None = None
     """`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."""
 
@@ -3468,6 +3470,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
+        supports_remove_waiting_message=optional(payload, "supportsRemoveWaitingMessage", decode_bool, path),
         supports_edit_queued_message=optional(payload, "supportsEditQueuedMessage", decode_bool, path),
     )
 
@@ -4349,6 +4352,12 @@ class WireClient:
         params["message"] = message
         params["queue"] = queue
         return parse_remove_queued_message_result(self._command("remove_queued_message", params), "remove_queued_message")
+
+    def remove_waiting_message(self, submission: str) -> RemoveQueuedMessageResult:
+        """Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it."""
+        params: dict[str, object] = {}
+        params["submission"] = submission
+        return parse_remove_queued_message_result(self._command("remove_waiting_message", params), "remove_waiting_message")
 
     def promote_queued_message(self, message: str) -> PromoteQueuedMessageResult:
         """Move one queued follow-up to the end of the steering queue."""

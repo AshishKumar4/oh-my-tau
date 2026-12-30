@@ -386,8 +386,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
  * connected or recording, so they are backgrounded and their stop commands can cancel them.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
- * `resume`, `abort_and_deliver_queue` and `edit_queued_message` wait behind earlier user input, so they run in the
- * background like `prompt`.
+ * `resume`, `abort_and_deliver_queue`, `edit_queued_message` and `remove_waiting_message` wait behind earlier user
+ * input, so they run in the background like `prompt`.
  * Response correlation is preserved via each command's `id`; ordering across
  * concurrent commands is not guaranteed and clients MUST match on `id`.
  *
@@ -423,6 +423,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "resume" ||
 		command.type === "abort_and_deliver_queue" ||
 		command.type === "edit_queued_message" ||
+		command.type === "remove_waiting_message" ||
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
 		command.type === "steer_subagent" ||
@@ -2166,7 +2167,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "edit_queued_message":
-				return rpcError(id, "edit_queued_message", NUMBERED_MESSAGES_REFUSAL);
+			case "remove_waiting_message":
+				return rpcError(id, command.type, NUMBERED_MESSAGES_REFUSAL);
 
 			case "abort_and_deliver_queue": {
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just

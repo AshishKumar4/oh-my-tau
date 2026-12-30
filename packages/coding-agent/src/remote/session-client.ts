@@ -21,7 +21,13 @@ import {
 } from "../modes/rpc/rpc-mode";
 import { RpcOutputWriter, streamDeltaOf } from "../modes/rpc/rpc-output";
 import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
-import { isRpcSessionCommand, rpcError, RpcSessionCommands, rpcSuccess } from "../modes/rpc/rpc-session-commands";
+import {
+	fitRemoveQueuedMessageResponse,
+	isRpcSessionCommand,
+	rpcError,
+	RpcSessionCommands,
+	rpcSuccess,
+} from "../modes/rpc/rpc-session-commands";
 import { RpcSessionEventForwarder } from "../modes/rpc/rpc-session-events";
 import { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type { RpcCommand, RpcFormFormat, RpcResponse } from "../modes/rpc/rpc-types";
@@ -43,6 +49,16 @@ function connectionSink(connection: IpcConnection): Writable {
 			else connection.drained().then(() => done(), done);
 		},
 	});
+}
+
+const NO_SUBMISSION = "submission must be the number the message was sent with";
+
+/**
+ * Whether a client named a message by its number. Unnumbered messages have none, so a missing one would find the
+ * first of them.
+ */
+function isSubmission(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
 }
 
 export class SessionClient {
@@ -96,6 +112,7 @@ export class SessionClient {
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
 			supportsEditQueuedMessage: true,
+			supportsRemoveWaitingMessage: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),
@@ -217,6 +234,9 @@ export class SessionClient {
 				return this.#submit(command, "followUp");
 			case "edit_queued_message":
 				return this.#edit(command);
+			case "remove_waiting_message":
+				if (!isSubmission(command.submission)) return rpcError(id, command.type, NO_SUBMISSION);
+				return this.#removeNumbered(id, command.submission);
 
 			case "abort":
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -352,12 +372,30 @@ export class SessionClient {
 	#edit(command: Extract<RpcCommand, { type: "edit_queued_message" }>): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
 			const { id, type, submission, message, images } = command;
+			if (!isSubmission(submission)) return rpcError(id, type, NO_SUBMISSION);
 			const refusal = this.#numberedRefusal(message);
 			if (refusal) return rpcError(id, type, refusal);
 			// Text alone may go: the message keeps its pictures unless `images` says otherwise.
 			const edited = await this.#ctx.session.editQueuedMessage(submission, message, images);
 			if (edited) this.#ctx.updatePendingMessagesDisplay();
 			return rpcSuccess(id, type, { edited });
+		});
+	}
+
+	/**
+	 * Takes a numbered message out of the line (CONTRACT 3e), after the input sent before it: `removed` is false once
+	 * the agent has it.
+	 */
+	#removeNumbered(id: string | undefined, submission: string): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const removed = await this.#ctx.session.removeWaitingMessage(submission);
+			if (removed) this.#ctx.updatePendingMessagesDisplay();
+			return fitRemoveQueuedMessageResponse(
+				id,
+				removed,
+				this.#encoder.maxIntactFrameBytes,
+				"remove_waiting_message",
+			);
 		});
 	}
 

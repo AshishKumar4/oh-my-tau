@@ -4579,6 +4579,9 @@ pub struct ReadyEvent {
 	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
 	pub supports_bash_exclude_from_context: Option<bool>,
+	/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
+	#[serde(rename = "supportsRemoveWaitingMessage", default, skip_serializing_if = "Option::is_none")]
+	pub supports_remove_waiting_message: Option<bool>,
 	/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 	#[serde(rename = "supportsEditQueuedMessage", default, skip_serializing_if = "Option::is_none")]
 	pub supports_edit_queued_message: Option<bool>,
@@ -6013,6 +6016,12 @@ pub struct RemoveQueuedMessageParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoveWaitingMessageParams {
+	/// The number the client sent the message with.
+	pub submission: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromoteQueuedMessageParams {
 	pub message: String,
 }
@@ -7233,6 +7242,23 @@ pub struct RemoveQueuedMessageCommand {
 
 impl Command for RemoveQueuedMessageCommand {
 	const NAME: &'static str = "remove_queued_message";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = RemoveQueuedMessageResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<RemoveQueuedMessageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoveWaitingMessageCommand {
+	/// The number the client sent the message with.
+	pub submission: String,
+}
+
+impl Command for RemoveWaitingMessageCommand {
+	const NAME: &'static str = "remove_waiting_message";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = RemoveQueuedMessageResult;
 

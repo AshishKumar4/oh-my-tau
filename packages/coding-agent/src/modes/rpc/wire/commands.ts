@@ -84,6 +84,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: "RemoveQueuedMessageResult",
 	},
 	{
+		name: "remove_waiting_message",
+		doc: "Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+		params: { submission: doc("string", "The number the client sent the message with.") },
+		result: "RemoveQueuedMessageResult",
+	},
+	{
 		name: "promote_queued_message",
 		doc: "Move one queued follow-up to the end of the steering queue.",
 		params: { message: "string" },
