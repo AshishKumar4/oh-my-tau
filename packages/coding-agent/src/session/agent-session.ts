@@ -1581,8 +1581,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
-	/** Persistence keys of the messages in `branch` (a live branch view) up to `scanned`. */
-	#persistedMessageKeys: { branch: readonly SessionEntry[]; scanned: number; keys: Set<string> } | undefined;
+	/** Persistence keys of the messages in `branch` (a live branch view, by identity only) up to `scanned`. */
+	#persistedMessageKeys: { branch: WeakRef<readonly SessionEntry[]>; scanned: number; keys: Set<string> } | undefined;
 
 	// Custom commands (TypeScript slash commands)
 	#customCommands: LoadedCustomCommand[] = [];
@@ -5236,7 +5236,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#indexPersistedMessageKeys(): Set<string> {
 		const branch = this.sessionManager.getBranchView();
 		let index = this.#persistedMessageKeys;
-		if (index?.branch !== branch) index = this.#persistedMessageKeys = { branch, scanned: 0, keys: new Set() };
+		// Its identity, not the view: a view the manager replaced (and the messages it held) must be free to go.
+		if (index?.branch.deref() !== branch)
+			index = this.#persistedMessageKeys = { branch: new WeakRef(branch), scanned: 0, keys: new Set() };
 		for (; index.scanned < branch.length; index.scanned++) {
 			const entry = branch[index.scanned]!;
 			if (entry.type !== "message") continue;
@@ -13190,6 +13192,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	removeQueuedMessage(text: string, queue: "steering" | "followUp"): boolean {
 		return this.takeQueuedMessage(text, queue) !== undefined;
+	}
+
+	/**
+	 * Takes the message the client numbered `submission` out of the line (CONTRACT 3e), with its hidden companions,
+	 * from a queue or from where it is held aside: what an editor restores of it, or undefined once nothing waits with
+	 * that number (the agent has it or is taking it).
+	 */
+	async removeWaitingMessage(submission: string): Promise<RestoredQueuedMessage | undefined> {
+		// A session change in flight decides first whether the line it holds comes back.
+		await this.#sessionGenerationSettled;
+		const waiting = this.#waitingGroup(submission);
+		if (!waiting) return undefined;
+		const restored = toRestoredQueuedMessage(waiting.message);
+		return this.withdrawQueuedMessage(waiting.message) ? restored : undefined;
 	}
 
 	/**

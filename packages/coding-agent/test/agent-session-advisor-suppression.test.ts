@@ -552,6 +552,27 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(session.withdrawQueuedMessage(followUp)).toBe(false);
 	});
 
+	it("removes a numbered follow-up parked behind an IRC wake turn, so it is not put back", async () => {
+		const parked = await startParked({ content: ["replying to peer"] });
+		const { session } = parked;
+		await session.prompt("then add the test", { streamingBehavior: "followUp", submission: "s1" });
+		await ircPing(session, "m5");
+		const removals: Promise<unknown>[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start" && removals.length === 0 && session.agent.peekFollowUpQueue().length === 0) {
+				expect(session.heldQueuedMessages.size).toBeGreaterThan(0);
+				removals.push(session.removeWaitingMessage("s1"));
+			}
+		});
+		await userInterrupt(parked);
+		unsubscribe();
+
+		expect(await Promise.all(removals)).toEqual([expect.objectContaining({ text: "then add the test" })]);
+		expect(userTexts(session.agent.peekFollowUpQueue())).toEqual([]);
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
+		expect(await session.removeWaitingMessage("s1")).toBeUndefined();
+	});
+
 	it("changes a numbered follow-up parked behind an IRC wake turn where it waits, once", async () => {
 		const parked = await startParked({ content: ["replying to peer"] });
 		const { session } = parked;

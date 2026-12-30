@@ -89,6 +89,7 @@ export type RpcCommand =
 			images?: ImageContent[];
 	  }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
+	| { id?: string; type: "remove_waiting_message"; submission: string }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
@@ -270,6 +271,8 @@ export interface RpcFollowAgent {
 export interface RpcFollowStatus {
 	sessionId?: string;
 	title?: string;
+	/** Where it works now: a `/move` changes it. */
+	cwd?: string;
 	model?: { provider: string; id: string; name: string };
 	thinkingLevel?: ConfiguredThinkingLevel;
 	thinkingLevels?: ConfiguredThinkingLevel[];
@@ -393,6 +396,8 @@ export interface RpcSessionState {
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;
+	/** Where the session works now; older sessions leave it out. */
+	cwd?: string;
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
@@ -602,6 +607,11 @@ export interface RpcReadyFrame {
 	 * the command is refused (`omp --mode rpc`) or unknown (an older session). Require exactly `true`.
 	 */
 	supportsEditQueuedMessage?: boolean;
+	/**
+	 * `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where
+	 * the command is refused (`omp --mode rpc`) or unknown. Require exactly `true`.
+	 */
+	supportsRemoveWaitingMessage?: boolean;
 }
 
 export interface RpcChunkFrame {
@@ -667,6 +677,13 @@ export type RpcResponse =
 			id?: string;
 			type: "response";
 			command: "remove_queued_message";
+			success: true;
+			data: RpcRemoveQueuedMessageResult;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "remove_waiting_message";
 			success: true;
 			data: RpcRemoveQueuedMessageResult;
 	  }

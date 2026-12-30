@@ -673,6 +673,8 @@ class SessionState:
     interrupt_mode: InterruptMode = "immediate"
     session_file: str | None = None
     session_name: str | None = None
+    cwd: str | None = None
+    """Where the session works now; older sessions leave it out."""
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
@@ -1055,6 +1057,8 @@ class FollowStatus:
     """What a phone shows of a session around its transcript; a field without a value is absent."""
     session_id: str | None = None
     title: str | None = None
+    cwd: str | None = None
+    """Where it works now: a `/move` changes it."""
     model: FollowModel | None = None
     thinking_level: ConfiguredThinkingLevel | None = None
     thinking_levels: tuple[ConfiguredThinkingLevel, ...] | None = None
@@ -1575,6 +1579,8 @@ class ReadyEvent:
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
     supports_supervision: bool | None = None
     """`supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true."""
+    supports_remove_waiting_message: bool | None = None
+    """`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."""
     supports_edit_queued_message: bool | None = None
     """`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."""
 
@@ -2540,6 +2546,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         interrupt_mode=defaulted(payload, "interruptMode", _decode_interrupt_mode, path, "immediate"),
         session_file=optional(payload, "sessionFile", decode_str, path),
         session_name=optional(payload, "sessionName", decode_str, path),
+        cwd=optional(payload, "cwd", decode_str, path),
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
@@ -2924,6 +2931,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
     return FollowStatus(
         session_id=optional(payload, "sessionId", decode_str, path),
         title=optional(payload, "title", decode_str, path),
+        cwd=optional(payload, "cwd", decode_str, path),
         model=optional(payload, "model", parse_follow_model, path),
         thinking_level=optional(payload, "thinkingLevel", _decode_configured_thinking_level, path),
         thinking_levels=optional(payload, "thinkingLevels", array(_decode_configured_thinking_level), path),
@@ -3477,6 +3485,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
         supports_supervision=optional(payload, "supportsSupervision", decode_bool, path),
+        supports_remove_waiting_message=optional(payload, "supportsRemoveWaitingMessage", decode_bool, path),
         supports_edit_queued_message=optional(payload, "supportsEditQueuedMessage", decode_bool, path),
     )
 
@@ -4396,6 +4405,12 @@ class WireClient:
         params["message"] = message
         params["queue"] = queue
         return parse_remove_queued_message_result(self._command("remove_queued_message", params), "remove_queued_message")
+
+    def remove_waiting_message(self, submission: str) -> RemoveQueuedMessageResult:
+        """Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it."""
+        params: dict[str, object] = {}
+        params["submission"] = submission
+        return parse_remove_queued_message_result(self._command("remove_waiting_message", params), "remove_waiting_message")
 
     def promote_queued_message(self, message: str) -> PromoteQueuedMessageResult:
         """Move one queued follow-up to the end of the steering queue."""

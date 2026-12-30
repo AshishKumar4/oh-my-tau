@@ -16,10 +16,11 @@ import { bufferOwner, inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from ".
 import {
 	ChangedError,
 	commandLine,
-	FIELD,
 	idOf,
 	ownServer,
 	quote,
+	recordFormat,
+	recordsOf,
 	type Server,
 	sameFormat,
 	serverOf,
@@ -38,8 +39,6 @@ const START_SESSION = "omoi";
 const OLD_SERVER = "omp-remote";
 /** For a session nobody looks at yet: what runs in it lays out for a screen, not for 80x24. */
 const START_SIZE = "-x 140 -y 45";
-/** Separates the rows tmux lists, as {@link FIELD} the fields. */
-const ROW = "\x1e\n";
 
 /**
  * Runs `act` if `target` still is what Home listed, with exactly `panes` when they are given, each with its process.
@@ -91,44 +90,44 @@ interface Pane {
 }
 
 /** What {@link paneOf} reads, in its order. */
-const PANE_FORMAT = [
-	"#{session_name}",
-	"#{session_group}",
-	"#{pid}",
-	"#{window_id}",
-	"#{window_index}",
-	"#{automatic-rename}",
-	"#{window_name}",
-	"#{window_layout}",
-	"#{window_activity}",
-	"#{pane_active}",
-	"#{pane_current_command}",
-	"#{b:default-shell}",
-	"#{pane_current_path}",
-	"#{pane_tty}",
-	"#{pane_id}",
-	"#{pane_pid}",
-].join(FIELD);
+const PANE_FORMAT = recordFormat([
+	"session_name",
+	"session_group",
+	"pid",
+	"window_id",
+	"window_index",
+	"automatic-rename",
+	"window_name",
+	"window_layout",
+	"window_activity",
+	"pane_active",
+	"pane_current_command",
+	"default-shell",
+	"pane_current_path",
+	"pane_tty",
+	"pane_id",
+	"pane_pid",
+]);
 
-function paneOf(row: string): Pane {
+function paneOf(record: readonly string[]): Pane {
 	const [
-		session,
-		group,
-		pid,
-		window,
-		index,
-		automaticRename,
-		name,
-		layout,
-		activity,
-		active,
-		command,
-		shell,
-		cwd,
-		tty,
-		id,
-		process,
-	] = row.split(FIELD);
+		session = "",
+		group = "",
+		pid = "",
+		window = "",
+		index = "",
+		automaticRename = "",
+		name = "",
+		layout = "",
+		activity = "",
+		active = "",
+		command = "",
+		shell = "",
+		cwd = "",
+		tty = "",
+		id = "",
+		process = "",
+	] = record;
 	return {
 		session,
 		group,
@@ -141,7 +140,7 @@ function paneOf(row: string): Pane {
 		activity,
 		active,
 		command,
-		shell,
+		shell: path.basename(shell),
 		cwd,
 		tty,
 		id,
@@ -265,14 +264,14 @@ export class TmuxWorkspace implements Workspace {
 		}
 		let listed: string;
 		try {
-			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT + ROW.trimEnd()]);
+			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT]);
 		} catch (error) {
 			logger.debug("A tmux server did not list its windows", { server: server.name, error: String(error) });
 			if (known && running(known.pid)) return known.windows;
 			this.#listed.delete(server.socket);
 			return [];
 		}
-		const panes = listed.split(ROW).filter(Boolean).map(paneOf);
+		const panes = recordsOf(listed).map(paneOf);
 		// Not the window Home runs in: opened, it would show Home inside Home.
 		const own = ownServer()?.socket === server.socket ? Bun.env.TMUX_PANE : undefined;
 		const homes = new Set(panes.filter(pane => pane.id === own).map(pane => pane.window));
@@ -335,14 +334,8 @@ export class TmuxWorkspace implements Workspace {
 				const owner = bufferOwner(buffer);
 				if (owner !== undefined && !running(owner)) await read(["delete-buffer", "-b", buffer]);
 			}
-			const listed = await read([
-				"list-windows",
-				"-a",
-				"-F",
-				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}`,
-			]);
-			for (const line of listed.split("\n")) {
-				const [serverPid = "", window = "", mark = "", sizer = ""] = line.split(FIELD);
+			const listed = await read(["list-windows", "-a", "-F", recordFormat(["pid", "window_id", SIZED_BY, SIZER])]);
+			for (const [serverPid = "", window = "", mark = "", sizer = ""] of recordsOf(listed)) {
 				const pid = Number((mark || sizer).split(/[ .]/)[0]);
 				if ((!mark && !sizer) || running(pid)) continue;
 				// A Home that ended without giving the size back: the same checks as it would have made on leaving.
@@ -425,11 +418,11 @@ export async function ownWindowName(): Promise<string | undefined> {
 	const server = ownServer();
 	const pane = Bun.env.TMUX_PANE;
 	if (!server || !pane || !$which("tmux")) return undefined;
-	const format = ["#{automatic-rename}", "#{window_name}", "#{pane_current_command}"].join(FIELD);
+	const format = recordFormat(["automatic-rename", "window_name", "pane_current_command"]);
 	const shown = await tmux(server, ["display-message", "-p", "-t", pane, format]).catch(error => {
 		logger.debug("Could not read the name of this tmux window", { error: String(error) });
 		return "";
 	});
-	const [automaticRename = "", name = "", command = ""] = shown.trimEnd().split(FIELD);
+	const [automaticRename = "", name = "", command = ""] = recordsOf(shown)[0] ?? [];
 	return personalName(automaticRename, name, command);
 }

@@ -510,6 +510,8 @@ export interface SessionState {
 	interruptMode?: InterruptMode;
 	sessionFile?: string;
 	sessionName?: string;
+	/** Where the session works now; older sessions leave it out. */
+	cwd?: string;
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
@@ -857,6 +859,8 @@ export interface FollowWaiting {
 export interface FollowStatus {
 	sessionId?: string;
 	title?: string;
+	/** Where it works now: a `/move` changes it. */
+	cwd?: string;
 	model?: FollowModel;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	thinkingLevels?: ConfiguredThinkingLevel[];
@@ -1348,6 +1352,8 @@ export interface ReadyEvent {
 	supportsBashExcludeFromContext?: boolean;
 	/** `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true. */
 	supportsSupervision?: boolean;
+	/** `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it. */
+	supportsRemoveWaitingMessage?: boolean;
 	/** `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit. */
 	supportsEditQueuedMessage?: boolean;
 }
@@ -2053,6 +2059,11 @@ export interface RemoveQueuedMessageParams {
 	queue: QueuedMessageQueue;
 }
 
+export interface RemoveWaitingMessageParams {
+	/** The number the client sent the message with. */
+	submission: string;
+}
+
 export interface PromoteQueuedMessageParams {
 	message: string;
 }
@@ -2462,6 +2473,7 @@ export interface RpcWireCommands {
 	supervisor_say: { params: SupervisorSayParams; result: undefined };
 	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
+	remove_waiting_message: { params: RemoveWaitingMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };
 	abort_and_prompt: { params: AbortAndPromptParams; result: undefined };

@@ -17,10 +17,11 @@ import {
 	checkVersion,
 	commandLine,
 	commandText,
-	FIELD,
 	idOf,
 	MISSING,
 	quote,
+	recordFormat,
+	recordsOf,
 	type Target,
 	tmux,
 	tmuxTarget,
@@ -106,14 +107,10 @@ const PICTURE = [
 
 export type Picture = Record<(typeof PICTURE)[number], string>;
 
-function fieldsOf<const K extends readonly string[]>(keys: K, line: string): Record<K[number], string> {
-	const values = line.split(FIELD);
+/** `keys` as tmux printed them of a {@link recordFormat} of them in `text`; none it did not print, empty. */
+function fieldsOf<const K extends readonly string[]>(keys: K, text: string): Record<K[number], string> {
+	const values = recordsOf(text)[0] ?? [];
 	return Object.fromEntries(keys.map((key, at) => [key, values[at] ?? ""])) as Record<K[number], string>;
-}
-
-/** The format that prints `keys` as one line. */
-function formatOf(keys: readonly string[]): string {
-	return keys.map(key => `#{${key}}`).join(FIELD);
 }
 
 function moveTo(row: number, column: number): string {
@@ -570,9 +567,10 @@ type Delivery = "delivered" | "refused" | "ended";
  * Passes on one batch, as one command line, and says how it went. Bytes and pastes go through files,
  * named by `nameOf`, which tmux reads into buffers of the same names first. Then, as one step no other client comes
  * between, while the pane still runs the program Home opened, is not dead, and sends no keys to other panes: once each
- * buffer is there, out of copy mode, as typing `q` would take it, the keys by name, for tmux to encode as the program
- * asked, and each buffer, written to this pane alone and deleted. Refused, the buffers go too. The files go in any
- * case; one Home cannot write, or tmux cannot read, throws, and nothing of the batch reaches the pane.
+ * buffer is there, as its renaming to another name of `nameOf` finds, out of copy mode, as typing `q` would take it,
+ * the keys by name, for tmux to encode as the program asked, and each buffer, written to this pane alone and deleted.
+ * Refused, the buffers go too. The files go in any case; one Home cannot write, or tmux cannot read, throws, and
+ * nothing of the batch reaches the pane.
  */
 async function deliver(
 	control: TmuxControl,
@@ -582,7 +580,8 @@ async function deliver(
 ): Promise<Delivery> {
 	const loads: string[][] = [];
 	const sends: string[][] = [];
-	const buffers: string[] = [];
+	/** Each buffer as tmux reads it in, and the name it is written to the pane by. */
+	const buffers: { readonly loaded: string; readonly sent: string }[] = [];
 	const files: string[] = [];
 	try {
 		for (const piece of pieces) {
@@ -600,23 +599,23 @@ async function deliver(
 			} finally {
 				fs.closeSync(opened);
 			}
-			const buffer = `${BUFFER}${name}`;
+			const buffer = { loaded: `${BUFFER}${name}`, sent: `${BUFFER}${nameOf()}` };
 			buffers.push(buffer);
-			loads.push(["load-buffer", "-b", buffer, file]);
+			loads.push(["load-buffer", "-b", buffer.loaded, file]);
 			// A paste in marks, if the program asked for them, and its line ends as carriage returns; else as it is.
-			sends.push(["paste-buffer", piece.kind === "paste" ? "-p" : "-r", "-d", "-b", buffer, "-t", pane.target]);
+			sends.push(["paste-buffer", piece.kind === "paste" ? "-p" : "-r", "-d", "-b", buffer.sent, "-t", pane.target]);
 		}
-		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it to its
-		// own name finds out, stopping the rest.
-		const there = buffers.map(buffer => ["set-buffer", "-b", buffer, "-n", buffer]);
+		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it finds out,
+		// stopping the rest. To another name: tmux before 3.6 refuses a buffer its own name, or ends as it takes it.
+		const there = buffers.map(({ loaded, sent }) => ["set-buffer", "-b", loaded, "-n", sent]);
 		const then = [...there, ["copy-mode", "-q", "-t", pane.target], ...sends];
 		const line = guardedLine(pane.target, typingGuard(pane), then, loads);
 		const replies = await control.send(line.line, line.expecting).catch(() => undefined);
 		if (!replies) return "ended";
 		if (line.ran(replies)) return "delivered";
 		// Each on its own: one that is not there would end a line of them.
-		for (const buffer of buffers)
-			void control.send(commandText(["delete-buffer", "-b", buffer]), commands(1)).catch(() => undefined);
+		for (const name of buffers.flatMap(({ loaded, sent }) => [loaded, sent]))
+			void control.send(commandText(["delete-buffer", "-b", name]), commands(1)).catch(() => undefined);
 		const missing = replies.findIndex(reply => !reply.ok) - loads.length - 1;
 		if (!line.refused(replies) && missing >= 0 && missing < buffers.length)
 			throw new Error(`tmux could not read ${files[missing]}`);
@@ -731,14 +730,14 @@ class WindowSize {
 	 * its own, since the one of the pane may be gone. The sizer's name is this process's and this sizer's alone.
 	 */
 	async #markOfOwn(): Promise<string | undefined> {
-		const format = `#{pid}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_BY}}`;
+		const format = recordFormat(["pid", SIZER, SIZED_BY]);
 		const shown = await tmux(this.#target.server, ["display-message", "-p", "-t", this.#window, format]).catch(
 			error => {
 				logger.debug("Could not read the marks of a tmux window", { error: String(error) });
 				return "";
 			},
 		);
-		const [pid, sizer, mark] = shown.trimEnd().split(FIELD);
+		const [pid, sizer, mark] = recordsOf(shown)[0] ?? [];
 		return pid === this.#target.pid && sizer === this.owner && mark ? mark : undefined;
 	}
 
@@ -996,7 +995,7 @@ export class TmuxPane implements OpenPane {
 			tmux(
 				target.server,
 				commandLine(
-					["display-message", "-p", "-t", tmuxTarget(target), formatOf(FACTS)],
+					["display-message", "-p", "-t", tmuxTarget(target), recordFormat(FACTS)],
 					["list-panes", "-s", "-t", tmuxTarget(target), "-F", "#{pane_id}"],
 				),
 			),
@@ -1101,7 +1100,7 @@ export class TmuxPane implements OpenPane {
 		}
 		const target = quote(ids.target);
 		const lines = [
-			`display-message -p -t ${target} ${quote(formatOf(PICTURE))}`,
+			`display-message -p -t ${target} ${quote(recordFormat(PICTURE))}`,
 			`capture-pane -p -e -N -S - -E - -t ${target}`,
 			`capture-pane -p -e -N -a -q -t ${target}`,
 			// Of the same rows, a line of each line the program wrote: which rows a wrap goes on in.
@@ -1126,7 +1125,7 @@ export class TmuxPane implements OpenPane {
 		const ids = this.#ids;
 		if (!ids) return;
 		const [facts, main, saved, joined] = replies;
-		const picture = fieldsOf(PICTURE, facts?.lines[0] ?? "");
+		const picture = fieldsOf(PICTURE, facts?.lines.join("\n") ?? "");
 		const intact = replies.length === asked.count && replies.every(reply => reply.ok);
 		// The pane is gone, runs another program, or remain-on-exit holds it dead: Home goes back, and says so if the
 		// pane never showed.

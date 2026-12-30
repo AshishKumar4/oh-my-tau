@@ -91,6 +91,28 @@ export type MeshDown =
 	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
+/**
+ * How long a member waits before it joins the room again: a second, doubling while attempts fail, at most a minute.
+ * A daemon too busy to answer is not asked again every second by every member.
+ */
+export class RejoinBackoff {
+	static readonly FIRST_MS = 1_000;
+	static readonly LAST_MS = 60_000;
+	#delay = RejoinBackoff.FIRST_MS;
+
+	/** The wait before the next attempt; each one waits twice as long as the one before. */
+	next(): number {
+		const delay = this.#delay;
+		this.#delay = Math.min(delay * 2, RejoinBackoff.LAST_MS);
+		return delay;
+	}
+
+	/** The room answered. */
+	reset(): void {
+		this.#delay = RejoinBackoff.FIRST_MS;
+	}
+}
+
 /** Split LF-delimited JSON from a tunnel's byte stream. */
 export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8Array) => void {
 	const decoder = new TextDecoder();

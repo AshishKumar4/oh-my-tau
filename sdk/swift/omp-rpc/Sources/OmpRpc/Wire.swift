@@ -2250,6 +2250,8 @@ extension Wire {
 		public var interruptMode: Wire.InterruptMode
 		public var sessionFile: String?
 		public var sessionName: String?
+		/// Where the session works now; older sessions leave it out.
+		public var cwd: String?
 		public var autoCompactionEnabled: Bool
 		public var fastModeEnabled: Bool
 		public var fastModeActive: Bool
@@ -2277,7 +2279,7 @@ extension Wire {
 		/// Current goal mode; null when the session has no goal.
 		public var goal: Wire.GoalModeState?
 
-		public init(sessionId: String, model: Wire.ModelInfo? = nil, thinkingLevel: Wire.ThinkingLevel? = nil, configuredThinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, isStreaming: Bool = false, isCompacting: Bool = false, steeringMode: Wire.QueueMode = .init(rawValue: "one-at-a-time"), followUpMode: Wire.QueueMode = .init(rawValue: "one-at-a-time"), interruptMode: Wire.InterruptMode = .init(rawValue: "immediate"), sessionFile: String? = nil, sessionName: String? = nil, autoCompactionEnabled: Bool = false, fastModeEnabled: Bool = false, fastModeActive: Bool = false, slowModeSupported: Bool = false, slowModeEnabled: Bool = false, slowModeScope: Wire.SlowModeScope? = nil, usageLimit: Wire.UsageLimitState? = nil, tokensPerSecond: Double? = nil, messageCount: Int = 0, queuedMessageCount: Int = 0, hasPendingAsyncWork: Bool = false, isSettled: Bool = false, queuedMessages: Wire.QueuedMessagesState = .init(steering: [], followUp: [], liveSteered: 0), todoPhases: [Wire.TodoPhase] = [], systemPrompt: [String] = [], dumpTools: [Wire.ToolDescriptor] = [], contextUsage: Wire.ContextUsage? = nil, goal: Wire.GoalModeState? = nil) {
+		public init(sessionId: String, model: Wire.ModelInfo? = nil, thinkingLevel: Wire.ThinkingLevel? = nil, configuredThinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, isStreaming: Bool = false, isCompacting: Bool = false, steeringMode: Wire.QueueMode = .init(rawValue: "one-at-a-time"), followUpMode: Wire.QueueMode = .init(rawValue: "one-at-a-time"), interruptMode: Wire.InterruptMode = .init(rawValue: "immediate"), sessionFile: String? = nil, sessionName: String? = nil, cwd: String? = nil, autoCompactionEnabled: Bool = false, fastModeEnabled: Bool = false, fastModeActive: Bool = false, slowModeSupported: Bool = false, slowModeEnabled: Bool = false, slowModeScope: Wire.SlowModeScope? = nil, usageLimit: Wire.UsageLimitState? = nil, tokensPerSecond: Double? = nil, messageCount: Int = 0, queuedMessageCount: Int = 0, hasPendingAsyncWork: Bool = false, isSettled: Bool = false, queuedMessages: Wire.QueuedMessagesState = .init(steering: [], followUp: [], liveSteered: 0), todoPhases: [Wire.TodoPhase] = [], systemPrompt: [String] = [], dumpTools: [Wire.ToolDescriptor] = [], contextUsage: Wire.ContextUsage? = nil, goal: Wire.GoalModeState? = nil) {
 			self.sessionId = sessionId
 			self.model = model
 			self.thinkingLevel = thinkingLevel
@@ -2290,6 +2292,7 @@ extension Wire {
 			self.interruptMode = interruptMode
 			self.sessionFile = sessionFile
 			self.sessionName = sessionName
+			self.cwd = cwd
 			self.autoCompactionEnabled = autoCompactionEnabled
 			self.fastModeEnabled = fastModeEnabled
 			self.fastModeActive = fastModeActive
@@ -2324,6 +2327,7 @@ extension Wire {
 			self.interruptMode = try object.decodeIfPresent(Wire.InterruptMode.self, forKey: "interruptMode") ?? .init(rawValue: "immediate")
 			self.sessionFile = try object.decodeIfPresent(String.self, forKey: "sessionFile")
 			self.sessionName = try object.decodeIfPresent(String.self, forKey: "sessionName")
+			self.cwd = try object.decodeIfPresent(String.self, forKey: "cwd")
 			self.autoCompactionEnabled = try object.decodeIfPresent(Bool.self, forKey: "autoCompactionEnabled") ?? false
 			self.fastModeEnabled = try object.decodeIfPresent(Bool.self, forKey: "fastModeEnabled") ?? false
 			self.fastModeActive = try object.decodeIfPresent(Bool.self, forKey: "fastModeActive") ?? false
@@ -2358,6 +2362,7 @@ extension Wire {
 			try object.encode(interruptMode, forKey: "interruptMode")
 			try object.encodeIfPresent(sessionFile, forKey: "sessionFile")
 			try object.encodeIfPresent(sessionName, forKey: "sessionName")
+			try object.encodeIfPresent(cwd, forKey: "cwd")
 			try object.encode(autoCompactionEnabled, forKey: "autoCompactionEnabled")
 			try object.encode(fastModeEnabled, forKey: "fastModeEnabled")
 			try object.encode(fastModeActive, forKey: "fastModeActive")
@@ -3610,6 +3615,8 @@ extension Wire {
 	public struct FollowStatus: Codable, Hashable, Sendable {
 		public var sessionId: String?
 		public var title: String?
+		/// Where it works now: a `/move` changes it.
+		public var cwd: String?
 		public var model: Wire.FollowModel?
 		public var thinkingLevel: Wire.ConfiguredThinkingLevel?
 		public var thinkingLevels: [Wire.ConfiguredThinkingLevel]?
@@ -3640,9 +3647,10 @@ extension Wire {
 		/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 		public var asking: Bool?
 
-		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
 			self.sessionId = sessionId
 			self.title = title
+			self.cwd = cwd
 			self.model = model
 			self.thinkingLevel = thinkingLevel
 			self.thinkingLevels = thinkingLevels
@@ -3670,6 +3678,7 @@ extension Wire {
 			let object = try decoder.container(keyedBy: WireKey.self)
 			self.sessionId = try object.decodeIfPresent(String.self, forKey: "sessionId")
 			self.title = try object.decodeIfPresent(String.self, forKey: "title")
+			self.cwd = try object.decodeIfPresent(String.self, forKey: "cwd")
 			self.model = try object.decodeIfPresent(Wire.FollowModel.self, forKey: "model")
 			self.thinkingLevel = try object.decodeIfPresent(Wire.ConfiguredThinkingLevel.self, forKey: "thinkingLevel")
 			self.thinkingLevels = try object.decodeIfPresent([Wire.ConfiguredThinkingLevel].self, forKey: "thinkingLevels")
@@ -3697,6 +3706,7 @@ extension Wire {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encodeIfPresent(sessionId, forKey: "sessionId")
 			try object.encodeIfPresent(title, forKey: "title")
+			try object.encodeIfPresent(cwd, forKey: "cwd")
 			try object.encodeIfPresent(model, forKey: "model")
 			try object.encodeIfPresent(thinkingLevel, forKey: "thinkingLevel")
 			try object.encodeIfPresent(thinkingLevels, forKey: "thinkingLevels")
@@ -5568,16 +5578,19 @@ extension Wire {
 		public var supportsBashExcludeFromContext: Bool?
 		/// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
 		public var supportsSupervision: Bool?
+		/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
+		public var supportsRemoveWaitingMessage: Bool?
 		/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 		public var supportsEditQueuedMessage: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
 			self.maxReassembledFrameBytes = maxReassembledFrameBytes
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
 			self.supportsSupervision = supportsSupervision
+			self.supportsRemoveWaitingMessage = supportsRemoveWaitingMessage
 			self.supportsEditQueuedMessage = supportsEditQueuedMessage
 		}
 
@@ -5589,6 +5602,7 @@ extension Wire {
 			self.maxReassembledFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxReassembledFrameBytes")
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
 			self.supportsSupervision = try object.decodeIfPresent(Bool.self, forKey: "supportsSupervision")
+			self.supportsRemoveWaitingMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsRemoveWaitingMessage")
 			self.supportsEditQueuedMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsEditQueuedMessage")
 		}
 
@@ -5601,6 +5615,7 @@ extension Wire {
 			try object.encodeIfPresent(maxReassembledFrameBytes, forKey: "maxReassembledFrameBytes")
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
 			try object.encodeIfPresent(supportsSupervision, forKey: "supportsSupervision")
+			try object.encodeIfPresent(supportsRemoveWaitingMessage, forKey: "supportsRemoveWaitingMessage")
 			try object.encodeIfPresent(supportsEditQueuedMessage, forKey: "supportsEditQueuedMessage")
 		}
 	}
@@ -8854,6 +8869,24 @@ extension Wire {
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(message, forKey: "message")
 				try object.encode(queue, forKey: "queue")
+			}
+		}
+
+		/// Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+		public struct RemoveWaitingMessage: WireCommand {
+			public typealias Response = Wire.RemoveQueuedMessageResult
+			public static let name = "remove_waiting_message"
+			/// The number the client sent the message with.
+			public var submission: String
+
+			public init(submission: String) {
+				self.submission = submission
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(submission, forKey: "submission")
 			}
 		}
 

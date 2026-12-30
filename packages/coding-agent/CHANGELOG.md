@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- A session no longer keeps a branch of its history alive after the session manager replaced it, nor after it is disposed: the index of persisted messages held the branch view it last read, and with it every message in it (a restored reply among them)
+- A terminal session's start loads the SDK, the TUI host, the Python kernel and the archive reader again only when it needs them: its socket's subagent registry took three channel names from the task tool's index, which pulled the whole SDK into the graph every start evaluates (launch and main: 555 ms to 329 ms)
+- The per-turn pass that elides superseded reads and uneventful results (a `wait` poll's) no longer rewrites the whole session history to free a few hundred tokens: while the provider cache is warm it prunes only what frees at least as much as the overflow pass asks (20k tokens); the rest goes at the idle flush or the next compaction
+- The daemon's agent room writes each state out once for all members, not once per member, and a member that reads more slowly than another advertises gets only the newest of each state once it drained: one member advertising megabytes of state many times a second no longer keeps the daemon's main thread busy and its memory growing until no one else can join
+- The phone's and apps' list of sessions no longer waits for the daemon: the service lists every running session whose socket answers, with its title and where it works told over that socket, and the daemon's room only adds sessions of older builds and tells of ends sooner. A daemon too busy to answer is asked again after 1 s, doubling to a minute, by the service and by every session, which now also joins later when its first attempt failed
 - A Mnemopi retain reads only the messages after what it retained before, not the whole transcript: a fork of a long session no longer stands still for seconds to store its last turns
 - A forked or moved session no longer retains to Mnemopi the whole history it carried over as one memory of tens of megabytes: with no memory of its own yet, it starts 64 turns back from its end, so what its first conversation left unretained is kept and at most those turns are stored again. A failed store keeps the cursor for the next retain
 - An instance tells the agent mesh only of its live subagents and the last ten that ended, not of every one its session ever ended: a session with thousands of them sent each peer megabytes at every status change, which the shared daemon queued for slow peers (11 GB once) and every other session parsed
@@ -16,6 +21,7 @@
 
 ### Added
 
+- `remove_waiting_message { submission }` takes a numbered message out of the line by its number, wherever it waits, on a terminal session's socket (`ready.supportsRemoveWaitingMessage`): `remove_queued_message` matches text, and another client's edit or a twin could make it remove the wrong message
 - `/reground [2d | since monday | what to look at]`: the agent rereads the user's own words and its answers to them, whole and dated (the newest within 30,000 tokens and 3% of the window, older ones named by their link), checks its work against them, and tells the user in a few lines what had drifted and what is open. Idle it starts a turn, working it steers; compactions keep none of it ([docs](../../docs/compaction.md#reground))
 - The block of the user's own words a compaction keeps also brings back the agent's own newest answers to them, dated and marked as its statements to check before repeating, within the same budget (the user's words first, the answers at least a quarter); its answers to notices are only counted ([docs](../../docs/compaction.md#the-users-own-words))
 - Sessions on Antigravity CLI keep the user's own words too: when agy compacts its conversation by itself (the `CHECKPOINT` in its log), its next request carries the block of the user's words, once per compaction, with no request of its own ([docs](../../docs/compaction.md#the-users-own-words))
