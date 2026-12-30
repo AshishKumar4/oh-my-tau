@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An instance tells the agent mesh only of its live subagents, not of every one its session ever parked: a session with thousands of them sent each peer megabytes at every status change, which the shared daemon queued for slow peers (11 GB once) and every other session parsed
+
 ### Changed
 
 - This fork is now called Omoi, at github.com/AshishKumar4/omoi. The installer adds the command `omoi`; `omp` and `~/.omp` keep their names
