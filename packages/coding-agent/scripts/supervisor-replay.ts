@@ -10,7 +10,8 @@
  * `smol` model once for each message of the owner's in the window whether it steers, into `<dir>/hidden.json`; `run`
  * hides those, drives the real Supervisor on a clock of its own through the window, five minutes a step, and writes
  * `<dir>/log.jsonl` (every wake, call, message and its tokens) and `<dir>/summary.json`. What the supervisor would say is
- * kept, never sent; its only tool is `supervise`, since its other tools would read today's files, not those of then.
+ * let in by the same rule a live session lets it in (`admission`), kept, never sent; its only tool is `supervise`,
+ * since its other tools would read today's files, not those of then.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
