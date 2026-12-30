@@ -3850,7 +3850,14 @@
 					"items": {
 						"$ref": "#/$defs/FollowAgent"
 					},
-					"description": "Every running agent and the last ones that ended."
+					"description": "Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole."
+				},
+				"agentsGone": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list."
 				},
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState"
@@ -3909,6 +3916,10 @@
 						"$ref": "#/$defs/LiveFrame"
 					},
 					"description": "The reply being written: the frames that told of it so far, or of its end."
+				},
+				"agentChanges": {
+					"type": "boolean",
+					"description": "From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole."
 				}
 			},
 			"required": [

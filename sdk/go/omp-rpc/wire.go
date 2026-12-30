@@ -3568,8 +3568,10 @@ type FollowStatus struct {
 	FollowUp        []string    `json:"followUp,omitempty"`
 	Todos           []TodoPhase `json:"todos,omitempty"`
 	Goal            *FollowGoal `json:"goal,omitempty"`
-	// Every running agent and the last ones that ended.
-	Agents     []FollowAgent    `json:"agents,omitempty"`
+	// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
+	Agents []FollowAgent `json:"agents,omitempty"`
+	// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
+	AgentsGone []string         `json:"agentsGone,omitempty"`
 	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
 	// US dollars, to the cent.
 	Cost  *float64     `json:"cost,omitempty"`
@@ -3603,6 +3605,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("todos", &out.Todos)
 	d.optional("goal", &out.Goal)
 	d.optional("agents", &out.Agents)
+	d.optional("agentsGone", &out.AgentsGone)
 	d.optional("usageLimit", &out.UsageLimit)
 	d.optional("cost", &out.Cost)
 	d.optional("retry", &out.Retry)
@@ -3628,6 +3631,8 @@ type FollowSnapshot struct {
 	Leaf *string `json:"leaf,omitempty"`
 	// The reply being written: the frames that told of it so far, or of its end.
 	Reply []LiveFrame `json:"reply,omitempty"`
+	// From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
+	AgentChanges *bool `json:"agentChanges,omitempty"`
 }
 
 func (v *FollowSnapshot) UnmarshalJSON(data []byte) error {
@@ -3643,6 +3648,7 @@ func (v *FollowSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("status", &out.Status)
 	d.optional("leaf", &out.Leaf)
 	d.optional("reply", &out.Reply)
+	d.optional("agentChanges", &out.AgentChanges)
 	if d.err != nil {
 		return d.err
 	}

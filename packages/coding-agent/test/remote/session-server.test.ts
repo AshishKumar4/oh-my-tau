@@ -594,6 +594,65 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		open.close();
 	});
 
+	it("tells a phone that follows early only the agents that changed and the ids that are gone", async () => {
+		const main = home.join("main.jsonl");
+		await longConversation(main, 2);
+		const agent = (id: string, status: MeshPeer["agents"][number]["status"]) => ({
+			id,
+			status,
+			sessionFile: home.join("main", `${id}.jsonl`),
+		});
+		const statusesOf = async (early: boolean) => {
+			const room: MeshPeer = {
+				pid: 2 ** 22 + 4327,
+				project: home.path(),
+				sessionFile: main,
+				sessionId: "conversation-a",
+				status: "running",
+				agents: [agent("One", "running"), agent("Two", "running"), agent("Three", "running")],
+			};
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				room.pid,
+				() => room,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			open.receive({ type: "follow", id: "follow", early });
+			const answer = await until(() => frames.find(frame => frame.id === "follow"), "the follow");
+			// One ends and one leaves the list; then nothing of the agents changes, only whether the session works.
+			room.agents = [agent("One", "running"), agent("Three", "parked")];
+			open.peerChanged();
+			await until(() => frames.find(frame => frame.type === "status"), "the first change");
+			room.status = "idle";
+			open.peerChanged();
+			await until(() => frames.filter(frame => frame.type === "status").length === 2, "the second change");
+			open.close();
+			return { answer, statuses: frames.filter(frame => frame.type === "status").map(frame => frame.status) };
+		};
+
+		const early = await statusesOf(true);
+		// Said in the first answer, here one of a session without a socket, which carries no `asking`.
+		expect(early.answer).toMatchObject({ data: { agentChanges: true } });
+		expect(JSON.stringify(early.answer)).toContain('"Two"');
+		expect(early.statuses[0]).toMatchObject({ agents: [{ id: "Three", status: "completed" }], agentsGone: ["Two"] });
+		expect(early.statuses[1]).toMatchObject({ working: false });
+		expect(early.statuses[1]).not.toHaveProperty("agents");
+		expect(early.statuses[1]).not.toHaveProperty("agentsGone");
+
+		// Without `early`, as before: the list whole.
+		const whole = await statusesOf(false);
+		expect(JSON.stringify(whole.answer)).not.toContain("agentChanges");
+		expect(whole.statuses[0]).toMatchObject({
+			agents: [
+				{ id: "One", status: "running" },
+				{ id: "Three", status: "completed" },
+			],
+		});
+		expect(whole.statuses[0]).not.toHaveProperty("agentsGone");
+		expect(whole.statuses[1]).toMatchObject({ agents: [{ id: "One" }, { id: "Three" }] });
+	});
+
 	it("pages the branch the session is on after a step back, also when opened anew", async () => {
 		const { sessionManager } = session;
 		const start = sessionManager.appendMessage({ role: "user", content: "Start", timestamp: 1 });

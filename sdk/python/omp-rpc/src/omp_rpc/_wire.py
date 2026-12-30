@@ -1061,7 +1061,9 @@ class FollowStatus:
     todos: tuple[TodoPhase, ...] | None = None
     goal: FollowGoal | None = None
     agents: tuple[FollowAgent, ...] | None = None
-    """Every running agent and the last ones that ended."""
+    """Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole."""
+    agents_gone: tuple[str, ...] | None = None
+    """For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list."""
     usage_limit: UsageLimitState | None = None
     cost: float | None = None
     """US dollars, to the cent."""
@@ -1086,6 +1088,8 @@ class FollowSnapshot:
     """What to name as `after` when that is not the last entry."""
     reply: tuple[LiveFrame, ...] | None = None
     """The reply being written: the frames that told of it so far, or of its end."""
+    agent_changes: bool | None = None
+    """From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2903,6 +2907,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         todos=optional(payload, "todos", array(parse_todo_phase), path),
         goal=optional(payload, "goal", parse_follow_goal, path),
         agents=optional(payload, "agents", array(parse_follow_agent), path),
+        agents_gone=optional(payload, "agentsGone", array(decode_str), path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
         cost=optional(payload, "cost", decode_float, path),
         retry=optional(payload, "retry", parse_follow_retry, path),
@@ -2920,6 +2925,7 @@ def parse_follow_snapshot(value: object, path: str = "FollowSnapshot") -> Follow
         status=required(payload, "status", parse_follow_status, path),
         leaf=optional(payload, "leaf", decode_str, path),
         reply=optional(payload, "reply", array(parse_live_frame), path),
+        agent_changes=optional(payload, "agentChanges", decode_bool, path),
     )
 
 

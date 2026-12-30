@@ -265,8 +265,13 @@ export interface RpcFollowStatus {
 	followUp?: string[];
 	todos?: TodoPhase[];
 	goal?: { objective: string; status: GoalModeState["goal"]["status"] };
-	/** Every running agent and the last ones that ended. */
+	/**
+	 * Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame
+	 * holds only those that changed or came, by `id`; a snapshot holds them whole.
+	 */
 	agents?: RpcFollowAgent[];
+	/** For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list. */
+	agentsGone?: string[];
 	usageLimit?: RpcSessionState["usageLimit"];
 	/** US dollars, to the cent. */
 	cost?: number;
@@ -304,6 +309,11 @@ export interface RpcFollowSnapshot {
 	status: RpcFollowStatus;
 	/** The reply being written: the `live` frames that told of it so far, or of its end when it is long. */
 	reply?: Extract<RpcFollowFrame, { type: "live" }>[];
+	/**
+	 * `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed
+	 * or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
+	 */
+	agentChanges?: boolean;
 }
 
 /** Unasked frames of a followed session. */

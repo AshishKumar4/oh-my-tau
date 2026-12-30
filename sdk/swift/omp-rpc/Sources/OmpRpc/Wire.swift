@@ -3588,8 +3588,10 @@ extension Wire {
 		public var followUp: [String]?
 		public var todos: [Wire.TodoPhase]?
 		public var goal: Wire.FollowGoal?
-		/// Every running agent and the last ones that ended.
+		/// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
 		public var agents: [Wire.FollowAgent]?
+		/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
+		public var agentsGone: [String]?
 		public var usageLimit: Wire.UsageLimitState?
 		/// US dollars, to the cent.
 		public var cost: Double?
@@ -3599,7 +3601,7 @@ extension Wire {
 		/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 		public var asking: Bool?
 
-		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.model = model
@@ -3616,6 +3618,7 @@ extension Wire {
 			self.todos = todos
 			self.goal = goal
 			self.agents = agents
+			self.agentsGone = agentsGone
 			self.usageLimit = usageLimit
 			self.cost = cost
 			self.retry = retry
@@ -3641,6 +3644,7 @@ extension Wire {
 			self.todos = try object.decodeIfPresent([Wire.TodoPhase].self, forKey: "todos")
 			self.goal = try object.decodeIfPresent(Wire.FollowGoal.self, forKey: "goal")
 			self.agents = try object.decodeIfPresent([Wire.FollowAgent].self, forKey: "agents")
+			self.agentsGone = try object.decodeIfPresent([String].self, forKey: "agentsGone")
 			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
 			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
 			self.retry = try object.decodeIfPresent(Wire.FollowRetry.self, forKey: "retry")
@@ -3666,6 +3670,7 @@ extension Wire {
 			try object.encodeIfPresent(todos, forKey: "todos")
 			try object.encodeIfPresent(goal, forKey: "goal")
 			try object.encodeIfPresent(agents, forKey: "agents")
+			try object.encodeIfPresent(agentsGone, forKey: "agentsGone")
 			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
 			try object.encodeIfPresent(cost, forKey: "cost")
 			try object.encodeIfPresent(retry, forKey: "retry")
@@ -3689,14 +3694,17 @@ extension Wire {
 		public var leaf: String?
 		/// The reply being written: the frames that told of it so far, or of its end.
 		public var reply: [Wire.LiveFrame]?
+		/// From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
+		public var agentChanges: Bool?
 
-		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, leaf: String? = nil, reply: [Wire.LiveFrame]? = nil) {
+		public init(entries: [[String: JSONValue]], reset: Bool, hasMore: Bool, status: Wire.FollowStatus, leaf: String? = nil, reply: [Wire.LiveFrame]? = nil, agentChanges: Bool? = nil) {
 			self.entries = entries
 			self.reset = reset
 			self.hasMore = hasMore
 			self.status = status
 			self.leaf = leaf
 			self.reply = reply
+			self.agentChanges = agentChanges
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3707,6 +3715,7 @@ extension Wire {
 			self.status = try object.decode(Wire.FollowStatus.self, forKey: "status")
 			self.leaf = try object.decodeIfPresent(String.self, forKey: "leaf")
 			self.reply = try object.decodeIfPresent([Wire.LiveFrame].self, forKey: "reply")
+			self.agentChanges = try object.decodeIfPresent(Bool.self, forKey: "agentChanges")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3717,6 +3726,7 @@ extension Wire {
 			try object.encode(status, forKey: "status")
 			try object.encodeIfPresent(leaf, forKey: "leaf")
 			try object.encodeIfPresent(reply, forKey: "reply")
+			try object.encodeIfPresent(agentChanges, forKey: "agentChanges")
 		}
 	}
 }

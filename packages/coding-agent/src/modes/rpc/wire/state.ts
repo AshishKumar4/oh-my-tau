@@ -426,7 +426,14 @@ export const stateDefs = {
 			"followUp?": "string[]",
 			"todos?": "TodoPhase[]",
 			"goal?": "FollowGoal",
-			"agents?": doc("FollowAgent[]", "Every running agent and the last ones that ended."),
+			"agents?": doc(
+				"FollowAgent[]",
+				"Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.",
+			),
+			"agentsGone?": doc(
+				"string[]",
+				"For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.",
+			),
 			"usageLimit?": "UsageLimitState",
 			"cost?": doc("number", "US dollars, to the cent."),
 			"retry?": "FollowRetry",
@@ -449,6 +456,10 @@ export const stateDefs = {
 			"leaf?": doc("string", "What to name as `after` when that is not the last entry."),
 			status: "FollowStatus",
 			"reply?": doc("LiveFrame[]", "The reply being written: the frames that told of it so far, or of its end."),
+			"agentChanges?": doc(
+				"boolean",
+				"From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.",
+			),
 		},
 		"Where a followed session stands: all a client needs to draw it.",
 	),
