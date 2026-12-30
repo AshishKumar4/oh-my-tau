@@ -966,17 +966,21 @@ impl Conversation {
 			self.has_more = has_more;
 			self.tools.clear();
 			self.changes.push(Change::Entries(received.clone()));
-			self.set_entries(received);
+			self.set_entries(received, 0);
 		} else {
 			self.append(received);
 		}
 	}
 
-	fn set_entries(&mut self, entries: Vec<Entry>) {
+	/// The entries, of which those from `changed` on are new or other than they were.
+	fn set_entries(&mut self, entries: Vec<Entry>, changed: usize) {
 		self.entries = entries;
 		self.turns = OnceCell::new();
 		let bounds = turn::bounds(&self.entries);
-		let from = self.turn_bounds.iter().zip(&bounds).take_while(|(was, now)| was == now).count();
+		let same = self.turn_bounds.iter().zip(&bounds).take_while(|(was, now)| was == now).count();
+		// A turn whose bounds stay changes too when one of its entries, or a result of its calls, is new.
+		let touched = bounds.iter().position(|turn| turn.first + turn.count > changed || turn.results.last().is_some_and(|&at| at >= changed));
+		let from = touched.map_or(same, |touched| touched.min(same));
 		if from < bounds.len() || from < self.turn_bounds.len() {
 			self.changes.push(Change::Turns { from, turns: bounds[from..].to_vec() });
 		}
@@ -993,6 +997,7 @@ impl Conversation {
 		}
 		self.changes.push(Change::Put(received.clone()));
 		let mut next = std::mem::take(&mut self.entries);
+		let mut changed = next.len();
 		for entry in received {
 			if entry.role() == Some("assistant") {
 				self.set_reply(None);
@@ -1002,11 +1007,14 @@ impl Conversation {
 			}
 			// The snapshot and the first frames after it can both carry an entry.
 			match next.iter().rposition(|known| known.id == entry.id) {
-				Some(known) => next[known] = entry,
+				Some(known) => {
+					changed = changed.min(known);
+					next[known] = entry;
+				}
 				None => next.push(entry),
 			}
 		}
-		self.set_entries(next);
+		self.set_entries(next, changed);
 	}
 
 	fn set_reply(&mut self, reply: Option<Reply>) {
@@ -1155,7 +1163,7 @@ impl Conversation {
 		let mut entries = older.clone();
 		entries.append(&mut self.entries);
 		self.has_more = page.has_more;
-		self.set_entries(entries);
+		self.set_entries(entries, 0);
 		// What came during a break, after the entry the app knew last, is read as if it came by itself.
 		if let Some(end) = self.gap.clone() {
 			let after = older.iter().position(|entry| entry.id == end).map_or(&older[..], |at| &older[at + 1..]);
