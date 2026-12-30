@@ -35,6 +35,7 @@ import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { openLocalFileInEditor } from "../modes/local-file-editor";
 import { sessionModeRows } from "./helpers/session-modes";
 import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
+import { buildReground, parseRegroundRequest } from "../session/reground";
 import {
 	describeRedeemOutcome,
 	formatResetUsageAccountLine,
@@ -376,6 +377,34 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 }
 
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+	{
+		name: "reground",
+		icon: "compass",
+		description: "Reread the user's words and your answers to them, and check the work against them",
+		allowArgs: true,
+		inlineHint: "[2d | since monday | what to look at]",
+		handle: async (command, runtime) => {
+			const { session } = runtime;
+			const request = parseRegroundRequest(command.args);
+			const { message, details } = await buildReground(session.sessionManager, request, session.model, text =>
+				session.agent.tokenizer.countTokens(text),
+			);
+			if (details.messages === 0 && request.focus === undefined) {
+				return usage("Nothing to reground on: no words of the user's in this conversation yet.", runtime);
+			}
+			// Idle, it starts a turn; working, it steers the running one.
+			await session.promptCustomMessage(message, { streamingBehavior: "steer", queueChipText: command.text });
+			const older =
+				details.olderThan === undefined
+					? ""
+					: `; older: session://${session.sessionManager.getSessionId()}/conversation?until=${new Date(details.olderThan).toISOString()}`;
+			await runtime.output(
+				`Regrounding on ${details.messages} message${details.messages === 1 ? "" : "s"} (${details.tokens.toLocaleString("en-US")} tokens)${older}`,
+			);
+			await runtime.keepTurnOpenUntilIdle?.();
+			return commandConsumed({ agentInvoked: true });
+		},
+	},
 	{
 		name: "secrets",
 		icon: "lock",

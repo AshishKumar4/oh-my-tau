@@ -157,6 +157,7 @@ import {
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { ContextReader } from "./session-stats";
+import { withoutReground } from "./reground";
 import { UserWordsCollector, userWordsTokens } from "./user-words";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 import { MODEL_SWITCH_SUPERSEDED } from "./model-switch";
@@ -411,6 +412,11 @@ type CompactionProjectionArgs = {
 	/** The model a switch compacts for (its window fitted): it reads the block, so the block fits it too. */
 	reader?: Model;
 };
+
+/** A snapcompact archive's converter: what `/reground` sent is not archived ({@link withoutReground}). */
+function convertCompactedToLlm(messages: AgentMessage[]): Message[] {
+	return convertToLlm(withoutReground(messages));
+}
 
 /** The compaction entry `args` describes, as if appended after `leaf`: what projections rebuild a context from. */
 function pendingCompaction(leaf: SessionEntry, args: CompactionProjectionArgs): CompactionEntry {
@@ -1876,7 +1882,7 @@ export class SessionMaintenance {
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
-							convertToLlm,
+							convertToLlm: convertCompactedToLlm,
 							model: this.#model,
 							shape,
 							maxFrames,
@@ -4526,7 +4532,9 @@ export class SessionMaintenance {
 			);
 		}
 		return messages =>
-			this.#host.convertToLlmForSideRequest(messages, candidate, { withImageDescriptions: !!describeFor });
+			this.#host.convertToLlmForSideRequest(withoutReground(messages), candidate, {
+				withImageDescriptions: !!describeFor,
+			});
 	}
 
 	async #compactWithFallbackModel(
@@ -5989,7 +5997,7 @@ export class SessionMaintenance {
 				fileOps,
 			},
 			{
-				convertToLlm,
+				convertToLlm: convertCompactedToLlm,
 				model,
 				...(shapeSetting === "auto" ? {} : { shape: snapcompact.resolveShape(model, shapeSetting) }),
 				maxFrames,
@@ -7144,7 +7152,7 @@ export class SessionMaintenance {
 						snapcompactResult = await this.#renderSnapcompactArchive(
 							preparation,
 							{
-								convertToLlm,
+								convertToLlm: convertCompactedToLlm,
 								model: this.#model,
 								shape,
 								maxFrames,

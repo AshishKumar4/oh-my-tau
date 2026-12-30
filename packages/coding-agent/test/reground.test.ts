@@ -1,0 +1,164 @@
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import type { Context } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { userWordsOf } from "@oh-my-pi/pi-coding-agent/session/conversation";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { REGROUND_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/reground";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { assistant, pinnedModel, useSnapcompactSessions } from "./helpers/t-agent-session-6";
+
+const harness = useSnapcompactSessions();
+const OPUS = pinnedModel("anthropic", "claude-opus-5-5", 1_000_000);
+const DAY = 86_400_000;
+const NOW = Date.parse("2026-12-30T12:00:00Z");
+
+/** Runs `/reground <args>` as every host does (the terminal adapts the same handler); its output lines. */
+async function reground(session: AgentSession, args = ""): Promise<string[]> {
+	const output: string[] = [];
+	const result = await executeAcpBuiltinSlashCommand(`/reground${args ? ` ${args}` : ""}`, {
+		session,
+		sessionManager: session.sessionManager,
+		settings: session.settings,
+		cwd: process.cwd(),
+		output: text => {
+			output.push(text);
+		},
+		refreshCommands: () => {},
+		reloadPlugins: async () => {},
+	});
+	expect(result).toMatchObject({ consumed: true, agentInvoked: true });
+	return output;
+}
+
+/** A conversation the user had with the agent, each exchange at `at`. */
+function conversation(manager: SessionManager, exchanges: { at: number; user: string; answer: string }[]): void {
+	for (const { at, user, answer } of exchanges) {
+		setSystemTime(new Date(at));
+		manager.appendMessage({ role: "user", content: user, timestamp: at });
+		manager.appendMessage({ ...assistant(OPUS, answer), timestamp: at + 1 });
+	}
+	setSystemTime(new Date(NOW));
+}
+
+function sent(context: Context | undefined): string {
+	return JSON.stringify(context?.messages ?? []);
+}
+
+describe("/reground", () => {
+	afterEach(() => setSystemTime());
+
+	it("in an idle session starts a turn on the user's words and the answers, which no compaction keeps", async () => {
+		const manager = SessionManager.inMemory();
+		conversation(manager, [
+			{ at: NOW - 3 * DAY, user: "RULE-ONE: never push to main", answer: "ANSWER-ONE: noted, branches only" },
+			{ at: NOW - DAY, user: "RULE-TWO: run the tests first", answer: "ANSWER-TWO: will do" },
+		]);
+		const mock = createMockModel({
+			handler: { content: ["Nothing had drifted."] },
+			id: OPUS.id,
+			provider: OPUS.provider,
+		});
+		const session = harness.create(
+			OPUS,
+			{ "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
+			{ sessionManager: manager, streamFn: mock.stream, convertToLlm },
+		);
+
+		const output = await reground(session);
+		await session.waitForIdle();
+
+		expect(output.join("\n")).toContain("Regrounding on 4 messages");
+		expect(mock.calls).toHaveLength(1);
+		const request = sent(mock.calls[0]?.context);
+		for (const text of ["<reground>", "RULE-ONE", "ANSWER-ONE", "RULE-TWO", "ANSWER-TWO"])
+			expect(request).toContain(text);
+		const message = manager
+			.getBranch()
+			.flatMap(entry => (entry.type === "custom_message" ? [entry] : []))
+			.find(entry => entry.customType === REGROUND_MESSAGE_TYPE);
+		expect(message).toBeDefined();
+
+		// No word of the user's for the block or the judge, and no summary keeps what it brought in.
+		const regrounded = session.agent.state.messages.find(
+			item => item.role === "custom" && item.customType === REGROUND_MESSAGE_TYPE,
+		);
+		expect(regrounded && userWordsOf(regrounded)).toBeUndefined();
+		const compact = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "summarized",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		manager.appendMessage({ role: "user", content: "go on", timestamp: NOW });
+		manager.appendMessage(assistant(OPUS, "going on"));
+		await session.compact();
+		const [preparation, , , , , options] = compact.mock.calls[0] ?? [];
+		const summarized = [...(preparation?.messagesToSummarize ?? []), ...(preparation?.turnPrefixMessages ?? [])];
+		expect(JSON.stringify(summarized)).toContain("<reground>");
+		expect(JSON.stringify(options?.convertToLlm?.(summarized))).not.toContain("<reground>");
+	});
+
+	it("in a working session steers the running turn", async () => {
+		const manager = SessionManager.inMemory();
+		conversation(manager, [{ at: NOW - DAY, user: "RULE-ONE: never push to main", answer: "ANSWER-ONE: noted" }]);
+		const release = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: (async function* () {
+				await release.promise;
+				yield { content: ["working"] };
+			})(),
+			handler: { content: ["Nothing had drifted."] },
+			id: OPUS.id,
+			provider: OPUS.provider,
+		});
+		const session = harness.create(OPUS, {}, { sessionManager: manager, streamFn: mock.stream, convertToLlm });
+		const running = session.prompt("do the work");
+		await Bun.sleep(0);
+		expect(session.isStreaming).toBe(true);
+
+		await reground(session);
+
+		expect(session.agent.peekSteeringQueue()).toMatchObject([{ role: "custom", customType: REGROUND_MESSAGE_TYPE }]);
+		release.resolve();
+		await running;
+		await session.waitForIdle();
+		expect(sent(mock.calls.at(-1)?.context)).toContain("RULE-ONE");
+	});
+
+	it("reads a time frame, names what did not fit by its link, and keeps the user's word on what to look at", async () => {
+		// 3% of a 100k window: 3,000 tokens.
+		const model = pinnedModel("anthropic", "claude-opus-5-5", 100_000);
+		const manager = SessionManager.inMemory();
+		conversation(manager, [
+			{ at: NOW - 5 * DAY, user: "OLD-RULE: out of the frame", answer: "OLD-ANSWER" },
+			...Array.from({ length: 40 }, (_, i) => ({
+				at: NOW - DAY + i * 60_000,
+				user: `RECENT-${String(i).padStart(2, "0")} ${"keep the logs and the tests in order ".repeat(20)}`,
+				answer: `ANSWER-${String(i).padStart(2, "0")}`,
+			})),
+		]);
+		const mock = createMockModel({
+			handler: { content: ["Nothing had drifted."] },
+			id: model.id,
+			provider: model.provider,
+		});
+		const session = harness.create(model, {}, { sessionManager: manager, streamFn: mock.stream, convertToLlm });
+
+		const output = await reground(session, "2d");
+		await session.waitForIdle();
+		const request = sent(mock.calls[0]?.context);
+		expect(request).toContain("RECENT-39");
+		expect(request).not.toContain("RECENT-00");
+		expect(request).not.toContain("OLD-RULE");
+		expect(request).toMatch(/conversation\?until=\d{4}-\d\d-\d\dT/);
+		expect(output.join("\n")).toMatch(/older: session:\/\/.*conversation\?until=/);
+		expect(session.agent.tokenizer.countTokens(request)).toBeLessThan(4_000);
+
+		await reground(session, "since monday");
+		await reground(session, "check the release notes against my rules");
+		await session.waitForIdle();
+		expect(sent(mock.calls.at(-1)?.context)).toContain("check the release notes against my rules");
+	});
+});

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, vi } from "bun:test";
-import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -103,6 +103,8 @@ export interface SessionSpec {
 	sessionManager?: SessionManager;
 	messages?: AgentMessage[];
 	streamFn?: StreamFn;
+	/** The session's own converter, as the SDK sets it: the requests carry custom messages. */
+	convertToLlm?: AgentOptions["convertToLlm"];
 	extensionRunner?: ExtensionRunner;
 	agentKind?: "main" | "sub";
 	promptTemplates?: PromptTemplate[];
@@ -134,6 +136,7 @@ export function useSnapcompactSessions() {
 				agent: new Agent({
 					initialState: { model, systemPrompt: ["Test"], tools: [], messages: spec.messages ?? [] },
 					streamFn: spec.streamFn,
+					convertToLlm: spec.convertToLlm,
 				}),
 				sessionManager: spec.sessionManager ?? SessionManager.inMemory(),
 				settings: Settings.isolated(settings),
