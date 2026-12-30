@@ -615,6 +615,7 @@ export class CredentialBlocks implements BlocksApi {
 		blockScope: string | undefined = undefined,
 		providerTimed = false,
 	): void {
+		this.#followAgySignIn();
 		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
 		if (credentialId === undefined) return;
 		const backoffKey = scopedBackoffKey(providerKey, blockScope);
@@ -709,9 +710,16 @@ export class CredentialBlocks implements BlocksApi {
 		if (!own) return;
 		// The store keeps whole seconds.
 		const since = Math.floor(signedInAt / 1000) * 1000;
+		const kept = new Set<string>();
 		for (const block of this.#listStored([own.id])) {
-			if (isManualCredentialHoldScope(block.blockScope) || (block.updatedAtMs ?? 0) >= since) continue;
-			this.delete(own.id, block.providerKey, block.blockScope);
+			if (isManualCredentialHoldScope(block.blockScope) || (block.updatedAtMs ?? 0) >= since) {
+				kept.add(scopedBackoffKey(block.providerKey, block.blockScope));
+			} else this.delete(own.id, block.providerKey, block.blockScope);
+		}
+		// One the store never took lives here alone. It is older than the sign-in too: {@link mark} comes here first.
+		for (const [key, blocks] of this.#credentialBackoff) {
+			if (!blocks.has(own.id) || kept.has(key) || isManualCredentialHoldScope(key.split("\0")[1] ?? "")) continue;
+			this.#deleteCredentialBackoff(key, own.id);
 		}
 	}
 

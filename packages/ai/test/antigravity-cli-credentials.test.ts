@@ -124,7 +124,8 @@ const signIn = at => { fs.writeFileSync(process.env.HOME + "/.gemini/antigravity
 fs.mkdirSync(process.env.HOME + "/.gemini");
 const now = Date.now() / 1000;
 signIn(now - 3600);
-const storage = new AuthStorage(await SqliteAuthCredentialStore.open(process.env.HOME + "/agent.db"));
+const store = await SqliteAuthCredentialStore.open(process.env.HOME + "/agent.db");
+const storage = new AuthStorage(store);
 const { id } = await storage.credentials.addApiKey("antigravity-cli", "agy");
 const refused = () => storage.limits.rotate("antigravity-cli", "s", { apiKey: "agy", error: Object.assign(new Error("Individual quota reached. Resets in 66h35m0s."), { status: 429 }) });
 const seen = () => ({
@@ -142,6 +143,14 @@ steps.push({ ...seen(), key: await storage.keys.get("antigravity-cli", "s") });
 signIn(now - 1800);
 await refused();
 steps.push(seen());
+// A limit the store could not take is known here alone, and ends with the sign-in all the same.
+store.upsertCredentialBlock = () => { throw new Error("disk full"); };
+signIn(now + 7);
+await refused();
+steps.push(seen());
+signIn(now + 8);
+steps.push(seen());
+delete store.upsertCredentialBlock;
 storage.holdCredential("antigravity-cli", id);
 signIn(now + 10);
 steps.push(seen());
@@ -158,6 +167,8 @@ console.log(JSON.stringify(steps));
 			{ blocks: [""], usageLimits: 1 },
 			{ blocks: [], usageLimits: 0, key: "agy" },
 			{ blocks: [""], usageLimits: 1 },
+			{ blocks: [], usageLimits: 1 },
+			{ blocks: [], usageLimits: 0 },
 			{ blocks: ["hold"], usageLimits: 0 },
 		]);
 	}, 15_000);
