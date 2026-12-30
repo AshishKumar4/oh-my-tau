@@ -3652,6 +3652,9 @@ pub struct FollowStatus {
 	/// Rounded, so that it changes seldom.
 	#[serde(rename = "contextPercent", default, skip_serializing_if = "Option::is_none")]
 	pub context_percent: Option<i64>,
+	/// Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.
+	#[serde(rename = "cacheHitPercent", default, skip_serializing_if = "Option::is_none")]
+	pub cache_hit_percent: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub steering: Option<Vec<String>>,
 	#[serde(rename = "followUp", default, skip_serializing_if = "Option::is_none")]
@@ -3673,6 +3676,9 @@ pub struct FollowStatus {
 	/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub taken: Option<Vec<FollowTaken>>,
+	/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub asking: Option<bool>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -6090,6 +6096,9 @@ pub struct FollowParams {
 	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
+	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub early: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7497,6 +7506,9 @@ pub struct FollowCommand {
 	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
+	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub early: Option<bool>,
 }
 
 impl Command for FollowCommand {

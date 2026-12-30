@@ -103,7 +103,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_entries"; since?: string }
 	| { id?: string; type: "get_history_page"; before?: string; limit?: number; compact?: boolean }
 	| { id?: string; type: "get_entry"; entryId: string }
-	| { id?: string; type: "follow"; after?: string; limit?: number }
+	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -258,6 +258,8 @@ export interface RpcFollowStatus {
 	contextWindow?: number;
 	/** Rounded, so that it changes seldom. */
 	contextPercent?: number;
+	/** Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. */
+	cacheHitPercent?: number;
 	steering?: string[];
 	followUp?: string[];
 	todos?: TodoPhase[];
@@ -271,6 +273,8 @@ export interface RpcFollowStatus {
 	retry?: { attempt: number; of: number; at: number; error: string };
 	/** What the session took and that is not in the conversation yet, in order; always there once it knows submissions. */
 	taken?: RpcTakenMessage[];
+	/** `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. */
+	asking?: boolean;
 }
 
 /** The answer to a message: `agentInvoked: false` for a command done at once; `cancelled` for a numbered one not taken. */

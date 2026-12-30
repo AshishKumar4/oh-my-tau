@@ -1054,6 +1054,8 @@ class FollowStatus:
     context_window: float | None = None
     context_percent: int | None = None
     """Rounded, so that it changes seldom."""
+    cache_hit_percent: float | None = None
+    """Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read."""
     steering: tuple[str, ...] | None = None
     follow_up: tuple[str, ...] | None = None
     todos: tuple[TodoPhase, ...] | None = None
@@ -1066,6 +1068,8 @@ class FollowStatus:
     retry: FollowRetry | None = None
     taken: tuple[FollowTaken, ...] | None = None
     """What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."""
+    asking: bool | None = None
+    """From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2888,6 +2892,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         compacting=optional(payload, "compacting", decode_bool, path),
         context_window=optional(payload, "contextWindow", decode_float, path),
         context_percent=optional(payload, "contextPercent", decode_int, path),
+        cache_hit_percent=optional(payload, "cacheHitPercent", decode_float, path),
         steering=optional(payload, "steering", array(decode_str), path),
         follow_up=optional(payload, "followUp", array(decode_str), path),
         todos=optional(payload, "todos", array(parse_todo_phase), path),
@@ -2897,6 +2902,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         cost=optional(payload, "cost", decode_float, path),
         retry=optional(payload, "retry", parse_follow_retry, path),
         taken=optional(payload, "taken", array(parse_follow_taken), path),
+        asking=optional(payload, "asking", decode_bool, path),
     )
 
 
@@ -4418,13 +4424,15 @@ class WireClient:
         params["entryId"] = entry_id
         return required(expect_object(self._command("get_entry", params), "get_entry"), "entry", decode_json_object, "get_entry")
 
-    def follow(self, *, after: str | None = None, limit: int | None = None) -> FollowSnapshot:
+    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None) -> FollowSnapshot:
         """Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has."""
         params: dict[str, object] = {}
         if after is not None:
             params["after"] = after
         if limit is not None:
             params["limit"] = limit
+        if early is not None:
+            params["early"] = early
         return parse_follow_snapshot(self._command("follow", params), "follow")
 
     def get_tree(self) -> SessionTree:

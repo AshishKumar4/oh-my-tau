@@ -3561,11 +3561,13 @@ type FollowStatus struct {
 	Compacting     *bool                     `json:"compacting,omitempty"`
 	ContextWindow  *float64                  `json:"contextWindow,omitempty"`
 	// Rounded, so that it changes seldom.
-	ContextPercent *int64      `json:"contextPercent,omitempty"`
-	Steering       []string    `json:"steering,omitempty"`
-	FollowUp       []string    `json:"followUp,omitempty"`
-	Todos          []TodoPhase `json:"todos,omitempty"`
-	Goal           *FollowGoal `json:"goal,omitempty"`
+	ContextPercent *int64 `json:"contextPercent,omitempty"`
+	// Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.
+	CacheHitPercent *float64    `json:"cacheHitPercent,omitempty"`
+	Steering        []string    `json:"steering,omitempty"`
+	FollowUp        []string    `json:"followUp,omitempty"`
+	Todos           []TodoPhase `json:"todos,omitempty"`
+	Goal            *FollowGoal `json:"goal,omitempty"`
 	// Every running agent and the last ones that ended.
 	Agents     []FollowAgent    `json:"agents,omitempty"`
 	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
@@ -3574,6 +3576,8 @@ type FollowStatus struct {
 	Retry *FollowRetry `json:"retry,omitempty"`
 	// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
 	Taken []FollowTaken `json:"taken,omitempty"`
+	// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
+	Asking *bool `json:"asking,omitempty"`
 }
 
 func (v *FollowStatus) UnmarshalJSON(data []byte) error {
@@ -3593,6 +3597,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("compacting", &out.Compacting)
 	d.optional("contextWindow", &out.ContextWindow)
 	d.optional("contextPercent", &out.ContextPercent)
+	d.optional("cacheHitPercent", &out.CacheHitPercent)
 	d.optional("steering", &out.Steering)
 	d.optional("followUp", &out.FollowUp)
 	d.optional("todos", &out.Todos)
@@ -3602,6 +3607,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("cost", &out.Cost)
 	d.optional("retry", &out.Retry)
 	d.optional("taken", &out.Taken)
+	d.optional("asking", &out.Asking)
 	if d.err != nil {
 		return d.err
 	}
@@ -9590,6 +9596,8 @@ func (c Commands) GetEntry(ctx context.Context, p GetEntryCommand) (map[string]j
 type FollowCommand struct {
 	After *string `json:"after,omitempty"`
 	Limit *int64  `json:"limit,omitempty"`
+	// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+	Early *bool `json:"early,omitempty"`
 }
 
 // Follow sends "follow": Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.

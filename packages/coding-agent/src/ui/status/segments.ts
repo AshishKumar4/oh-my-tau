@@ -14,6 +14,7 @@ import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/v
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
+import { cacheHitPercent } from "../../session/prompt-cache-stats";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { StatusFacts } from "./facts";
 import {
@@ -790,8 +791,9 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const percent = cacheHitPercent(usage);
+			if (percent === undefined) return null;
+			const rate = `${percent.toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],
