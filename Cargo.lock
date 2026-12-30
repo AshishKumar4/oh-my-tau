@@ -5715,6 +5715,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "omoi-core"
+version = "19.4.5"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "omp-rpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "omp-ast"
 version = "19.4.5"
 dependencies = [
@@ -5989,6 +6000,15 @@ dependencies = [
  "serde_json",
  "xutf",
  "zstd",
+]
+
+[[package]]
+name = "omp-rpc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
