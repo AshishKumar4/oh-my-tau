@@ -93,6 +93,27 @@ fn main() {
 	}
 	println!("one agent changed, all named:  {}  bytes {}", took(&mut statuses), status.len());
 
+	let field = read(&folder, "field.json");
+	let mut fields = Vec::new();
+	for _ in 0..rounds {
+		let start = Instant::now();
+		conversation.read(field.clone()).expect("a status");
+		fields.push(start.elapsed());
+	}
+	println!("one field changed:             {}", took(&mut fields));
+
+	let (long_early, status_early) = (read(&folder, "long-early.json"), read(&folder, "status-early.json"));
+	let early = Core::new(1, session.clone(), Found::Nothing);
+	early.read(long_early).expect("the long snapshot, early");
+	let mut agents = Vec::new();
+	for _ in 0..rounds {
+		let start = Instant::now();
+		let update = early.read(status_early.clone()).expect("a status");
+		agents.push(start.elapsed());
+		assert!(matches!(update.changes.as_slice(), [] | [Change::Agents { .. }]), "one agent crosses as one: {:?}", update.changes.len());
+	}
+	println!("one agent changed, early:      {}  bytes {}", took(&mut agents), status_early.len());
+
 	let mut calls = Vec::new();
 	for _ in 0..rounds * 100 {
 		let start = Instant::now();

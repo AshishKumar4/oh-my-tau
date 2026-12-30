@@ -240,6 +240,14 @@ impl Pc {
 				}
 				_ => (vec![], Some(Ok(json!({"edited": false})))),
 			},
+			Command::Remove(remove) => match self.line.iter().position(|(number, _)| number.as_ref() == Some(&remove.submission)) {
+				// Out of the line: the status that drops it comes before the answer.
+				Some(at) => {
+					self.line.remove(at);
+					(vec![status(self.status())], Some(Ok(json!({"removed": true}))))
+				}
+				None => (vec![], Some(Ok(json!({"removed": false})))),
+			},
 			Command::History(_) => (vec![], Some(Ok(json!({"entries": [], "leafId": null, "hasMore": false})))),
 		}
 	}
@@ -890,6 +898,65 @@ fn a_change_is_kept_until_its_outcome_is_known() {
 	app.breaks(&mut conversation);
 	app.receive(&mut conversation, entry(user("u1", "new words", Some(&number))));
 	assert!(conversation.outbox().is_empty() && conversation.edits_not_taken()[0].edit.text == "lost");
+}
+
+/// A message of ours that waits in line is taken back by its number, never by its words: offered where the session's
+/// own `ready` says so; a status that drops it before the answer does not count; taken out, its whole words and
+/// pictures come back from the one place words come back from, on disk. The agent had it: its entry comes. The answer
+/// lost and the app ended: opened again, it shows as taken back, its words with it.
+#[test]
+fn a_message_taken_back_by_its_number_goes_back_to_the_field() {
+	let (mut app, mut pc) = (App::default(), Pc::knowing_numbers());
+	let mut conversation = app.open(1, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	let picture = Image { data: vec![7].into(), mime_type: "image/png".into() };
+	let number = id();
+	conversation.send(number.clone(), "take me back".into(), vec![picture.clone()], false);
+	app.run(&mut conversation);
+	app.exchange(&mut conversation, &mut pc);
+	assert_eq!(conversation.take_back(&number), Err(EditError::NotEditable));
+	app.receive(&mut conversation, json!({"type": "ready", "supportsRemoveWaitingMessage": true}));
+	assert!(conversation.can_take_back(&number) && conversation.line()[0].can_take_back && !conversation.can_take_back("another"));
+	conversation.take_back(&number).expect("ours, in line");
+	app.run(&mut conversation);
+	assert!(!conversation.can_take_back(&number) && !conversation.can_edit(&number));
+	let (call, command) = app.calls.pop_front().expect("the take back");
+	let (frames, answer) = pc.take(&command);
+	for frame in frames {
+		app.receive(&mut conversation, frame);
+	}
+	assert!(conversation.outbox()[0].problem.is_none() && !conversation.outbox()[0].taken_back, "a status before the answer tells nothing");
+	conversation.answered(call, answer.expect("an answer").map(Some));
+	app.run(&mut conversation);
+	assert!(conversation.outbox().is_empty());
+	let words = &conversation.edits_not_taken()[0];
+	assert!(words.submission == number && words.edit.text == "take me back" && words.edit.images.as_deref() == Some(std::slice::from_ref(&picture)));
+	assert!(app.kept("a").is_some_and(|kept| kept.edits_not_taken.len() == 1 && kept.outbox.is_empty()));
+	conversation.gave_back(&number);
+
+	// The agent has it already: nothing changes, and its entry comes.
+	let late = app.send(&mut conversation, "too late");
+	app.exchange(&mut conversation, &mut pc);
+	let written = pc.writes(0, "too late", "u1");
+	conversation.take_back(&late).expect("still listed here");
+	app.run(&mut conversation);
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.outbox()[0].problem.is_none() && conversation.edits_not_taken().is_empty());
+	for frame in written {
+		app.receive(&mut conversation, frame);
+	}
+	assert!(conversation.outbox().is_empty());
+
+	// The answer is lost, and the app ends: opened again, the message shows as taken back, its words with it.
+	let lost = app.send(&mut conversation, "lost on the way");
+	app.exchange(&mut conversation, &mut pc);
+	conversation.take_back(&lost).expect("ours, in line");
+	app.run(&mut conversation);
+	app.calls.clear();
+	pc.line.clear();
+	let mut opened = app.open(1, Some("a"));
+	app.follow(&mut opened, &mut pc);
+	assert!(opened.outbox()[0].taken_back && opened.outbox()[0].text == "lost on the way");
 }
 
 /// The line tells each waiting message once, in the agent's order: ours with all their words, the others by a label;
