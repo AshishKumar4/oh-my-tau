@@ -336,7 +336,7 @@ impl ConversationView {
 				view.at_end.set(true);
 			}
 			jump_button.set_visible(!view.at_end.get());
-			if adjustment.value() < 400.0 && view.chat.conversation.borrow().has_more {
+			if adjustment.value() < 400.0 && view.chat.conversation.borrow().has_more() {
 				view.chat.load_older();
 			}
 		});
@@ -432,7 +432,7 @@ impl ConversationView {
 		}
 		// A page that did not fill the view above the reader asks for the next one.
 		let adjustment = self.scroller.vadjustment();
-		if adjustment.value() < 400.0 && !self.at_end.get() && self.chat.conversation.borrow().has_more {
+		if adjustment.value() < 400.0 && !self.at_end.get() && self.chat.conversation.borrow().has_more() {
 			self.chat.load_older();
 		}
 	}
@@ -448,7 +448,7 @@ impl ConversationView {
 		if !is_empty {
 			return;
 		}
-		if conversation.is_current {
+		if conversation.is_current() {
 			self.fresh.append(&gtk::Label::builder().use_markup(true).label(crate::sidebar::brand_markup()).css_classes(["empty-title"]).build());
 			let folder = self.computer.session_info(self.chat.pid()).map(|session| omoi_core::list::shortened(session.cwd.as_deref().unwrap_or(&session.project), self.computer.home().as_deref())).unwrap_or_default();
 			let lines: [(&str, &[&str]); 2] = [("What should it do?", &["empty-title"]), (&folder, &["empty-detail", "mono"])];
@@ -532,28 +532,28 @@ impl ConversationView {
 		let waiting = conversation.is_working()
 			&& conversation.reply().is_none_or(|reply| reply.blocks.is_empty())
 			&& conversation.turns().last().and_then(|turn| turn.steps().last().map(|step| step.result.is_some())).unwrap_or(true);
-		if conversation.status.compacting == Some(true) {
+		if conversation.status().compacting == Some(true) {
 			pieces.push(("live Compacting".into(), Box::new(|| live_label("Compacting the context"))));
 		} else if waiting {
 			pieces.push(("live Thinking".into(), Box::new(|| live_label("Thinking"))));
 		}
 		// The end of what the running command puts out.
 		let running = conversation.turns().last().and_then(|turn| turn.steps().filter(|step| step.is_running() && step.kind == Kind::Run).last().map(|step| step.call.clone()));
-		if let Some(output) = running.and_then(|call| conversation.tools.get(&call)).filter(|tool| !tool.output.is_empty() && !tool.done) {
+		if let Some(output) = running.and_then(|call| conversation.tools().get(&call)).filter(|tool| !tool.output.is_empty() && !tool.done) {
 			let text = omoi_core::text::last_lines(&output.output, 4).join("\n");
 			if let Some(widget) = markdown::output(&text) {
 				widget.set_margin_start(26);
 				pieces.push((format!("output {text}"), Box::new(move || widget)));
 			}
 		}
-		if let Some(notice) = conversation.notices.last() {
+		if let Some(notice) = conversation.notices().last() {
 			let key = format!("notice {} {}", notice.is_problem, notice.text);
 			pieces.push((key, Box::new(|| text_label(&escape(&notice.text), &["notice", "small", if notice.is_problem { "problem" } else { "quiet" }]).upcast())));
 		}
 		// What is not on disk says so: it is lost if the app ends before it goes.
 		let waits = match conversation.unkept() {
 			Some(why) => format!("{why}. Quitting now loses it."),
-			None if conversation.is_current => "Sending".to_owned(),
+			None if conversation.is_current() => "Sending".to_owned(),
 			None => "Waiting for the computer".to_owned(),
 		};
 		for message in conversation.outbox() {
@@ -628,10 +628,10 @@ impl ConversationView {
 		} else {
 			"Message"
 		});
-		self.model.set_label(conversation.status.model.as_ref().map(|model| model.name.as_str()).or(session.as_ref().and_then(|session| session.model.as_deref())).unwrap_or(""));
+		self.model.set_label(conversation.status().model.as_ref().map(|model| model.name.as_str()).or(session.as_ref().and_then(|session| session.model.as_deref())).unwrap_or(""));
 		self.stop.set_visible(conversation.is_working());
 		let state = self.computer.state();
-		let note = if conversation.has_ended {
+		let note = if conversation.has_ended() {
 			Some(format!("Not running on {}. Resume it to go on.", self.computer.name()))
 		} else if session.as_ref().is_some_and(|session| !session.controllable) {
 			Some("Read only. Restart omp in its terminal to write from here.".to_owned())
@@ -640,7 +640,7 @@ impl ConversationView {
 		} else {
 			None
 		};
-		let read_only = conversation.has_ended || session.as_ref().is_some_and(|session| !session.controllable);
+		let read_only = conversation.has_ended() || session.as_ref().is_some_and(|session| !session.controllable);
 		drop(conversation);
 		self.note.set_visible(note.is_some());
 		self.note.set_label(note.as_deref().unwrap_or(""));
@@ -797,7 +797,7 @@ impl ConversationView {
 				glib::spawn_future_local(async move {
 					// A picture as large as a screen takes a while to write as PNG: not on the thread that draws.
 					let drawn = texture.clone();
-					let data = gio::spawn_blocking(move || glib::base64_encode(&texture.save_to_png_bytes()).to_string()).await.expect("writing a PNG does not panic");
+					let data = gio::spawn_blocking(move || texture.save_to_png_bytes().to_vec()).await.expect("writing a PNG does not panic").into();
 					if let Some(computer) = computer.upgrade() {
 						computer.drafts.borrow_mut().fill(id, Some(Image { data, mime_type: "image/png".into() }));
 					}
@@ -856,10 +856,10 @@ impl ConversationView {
 		self.images_tray.set_visible(!pictures.is_empty());
 	}
 
-	fn draw_thumbnail(self: &Rc<Self>, id: u64, data: String) {
+	fn draw_thumbnail(self: &Rc<Self>, id: u64, data: std::sync::Arc<[u8]>) {
 		let weak = Rc::downgrade(self);
 		glib::spawn_future_local(async move {
-			let texture = gio::spawn_blocking(move || gdk::Texture::from_bytes(&glib::Bytes::from_owned(glib::base64_decode(&data))))
+			let texture = gio::spawn_blocking(move || gdk::Texture::from_bytes(&glib::Bytes::from(&*data)))
 				.await
 				.expect("reading a PNG does not panic")
 				.expect("a pasted picture is a PNG that this app made");

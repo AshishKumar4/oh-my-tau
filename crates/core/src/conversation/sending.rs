@@ -1,0 +1,535 @@
+//! The way of a message: kept, written down, sent, answered, taken, written into the conversation, or taken back; the
+//! computer's line, and changes of a message that waits there (CONTRACT 3c to 3e).
+
+use std::collections::HashSet;
+
+use omp_rpc::{EditQueuedMessageCommand, FollowWaitingKind, ImageContent, LitImage, PromptAck, PromptCommand, StreamingBehavior};
+
+use super::{Command, Conversation, Delivery, Failure, Outgoing, Purpose};
+use crate::copy::{Edit, Image, Note, NotTaken, Pending, Waits};
+use crate::entry::Entry;
+
+/// What a message that went out before a break and was not answered is, in an older session: the owner decides.
+const MAY_HAVE_ARRIVED: &str = "The connection broke off while it was sent. It may have arrived.";
+
+/// A message that waits in the computer's line, as a view shows it: ours with all its words, the others by a label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InLine {
+	pub text: String,
+	pub kind: FollowWaitingKind,
+	/// Ours: its number, by which the outbox knows it.
+	pub message: Option<String>,
+	/// It can be changed where it stands (CONTRACT 3e).
+	pub editable: bool,
+}
+
+/// Why a change of a waiting message cannot go now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditError {
+	/// The session is not followed now, or the computer still asks it.
+	NotFollowed,
+	/// Not ours, not waiting, a change of it still open, or a session that does not take changes.
+	NotEditable,
+}
+
+fn content(images: &[Image]) -> Vec<ImageContent> {
+	images
+		.iter()
+		.map(|image| ImageContent { r#type: Some(LitImage), data: Some(image.base64()), mime_type: Some(image.mime_type.clone()), ..ImageContent::default() })
+		.collect()
+}
+
+impl Conversation {
+	// MARK: What the user does
+
+	/// Keeps a message to send, now or as soon as the computer can be reached; while the session works, it steers it.
+	/// `id` is its number on every try, made by the app once, as it makes a UUID. `composed`: the composer's own message,
+	/// which holds the draft of before a restart if it took one.
+	pub fn send(&mut self, id: String, text: String, images: Vec<Image>, composed: bool) {
+		self.input(|this| {
+			this.outbox.push(Pending::new(id, text, images));
+			// The draft goes out in this message: its note goes once the message is noted in its place.
+			if composed && this.held.take().is_some() {
+				this.noted = true;
+			}
+			this.save();
+			this.deliver();
+		});
+	}
+
+	/// Keeps a message written for the conversation named `written_for` (its draft's key); refused when this one is
+	/// another conversation by now, so that it never goes where it was not written for.
+	pub fn send_for(&mut self, written_for: &str, id: String, text: String, images: Vec<Image>, composed: bool) -> Result<(), String> {
+		let now = crate::drafts::key(self.session_id.as_deref(), self.pid);
+		if now != written_for {
+			return Err("This is another conversation now. Your text stays with the one you wrote it for.".into());
+		}
+		self.send(id, text, images, composed);
+		Ok(())
+	}
+
+	pub fn discard(&mut self, message: &str) {
+		self.input(|this| {
+			this.outbox.retain(|pending| pending.id != message);
+			this.save();
+		});
+	}
+
+	/// Sends it again, under its number: one taken back at the terminal is taken anew.
+	pub fn retry(&mut self, message: &str) {
+		self.input(|this| {
+			if let Some(pending) = this.outbox.iter_mut().find(|pending| pending.id == message) {
+				pending.retry();
+			}
+			this.save();
+			this.deliver();
+		});
+	}
+
+	/// Whether the session takes messages now; what waited for it goes once it does.
+	pub fn set_takes_messages(&mut self, takes: bool) {
+		self.input(|this| {
+			this.takes_messages = takes;
+			this.deliver();
+		});
+	}
+
+	/// The list says the session ended, or that it is there again.
+	pub fn set_ended(&mut self, ended: bool) {
+		self.input(|this| this.has_ended = ended);
+	}
+
+	/// This message of ours, waiting in the computer's line, can be changed here: the session's own `ready` says it takes
+	/// changes, the computer does not ask it still, and no change of it is open.
+	pub fn can_edit(&self, id: &str) -> bool {
+		self.edits_allowed && self.is_current && !self.is_asking() && self.outbox.iter().any(|message| message.id == id && message.editing.is_none())
+	}
+
+	/// Changes a message of ours that waits in the computer's line, where it stands: the same number, the same place
+	/// (CONTRACT 3e). The change is on disk before it goes, and stays there until its outcome is known: an answer, or the
+	/// message's own entry. One that does not take gives its words back ([`Conversation::edits_not_taken`]), never sent
+	/// by themselves. `images`: none keeps the pictures, an empty list takes them away, a list puts these in their place.
+	pub fn edit(&mut self, id: &str, text: String, images: Option<Vec<Image>>) -> Result<(), EditError> {
+		if !self.is_current || self.is_asking() {
+			return Err(EditError::NotFollowed);
+		}
+		if !self.can_edit(id) {
+			return Err(EditError::NotEditable);
+		}
+		self.input(|this| {
+			let edit = Edit { text, images };
+			if let Some(message) = this.outbox.iter_mut().find(|message| message.id == id) {
+				message.editing = Some(edit.clone());
+			}
+			match this.keep() {
+				Some(save) => {
+					this.edits_saving.insert(save, id.to_owned());
+				}
+				// Not written down: it does not go.
+				None => this.settle_edit(id, edit, false),
+			}
+		});
+		Ok(())
+	}
+
+	/// The words of a change that did not take were given back to the user: they are not offered again.
+	pub fn gave_back(&mut self, submission: &str) {
+		self.input(|this| {
+			this.edits_not_taken.retain(|change| change.submission != submission);
+			this.changes.push(super::Change::NotTaken(this.edits_not_taken.clone()));
+			this.save();
+		});
+	}
+
+	// MARK: What was written before a restart
+
+	/// What was written in this process and folder before a restart, while it did not know its conversation: a draft
+	/// for the composer, never a message that goes out by itself.
+	pub fn restore(&mut self, note: Note) {
+		self.input(|this| this.draft = Some(note));
+	}
+
+	/// The draft of before a restart, for the composer, once. Its note stays on disk until [`Conversation::settle_draft`]
+	/// or a message that holds it is kept: until then, a quit does not lose it.
+	pub fn take_draft(&mut self) -> Option<(String, Vec<Image>)> {
+		self.input(|this| {
+			let draft = this.draft.take()?;
+			this.held = Some((draft.pid, draft.messages.len()));
+			let images = draft.messages.iter().flat_map(|message| message.images.iter().cloned()).collect();
+			Some((draft.text(), images))
+		})
+	}
+
+	/// The draft of before a restart was let go: the user emptied it.
+	pub fn settle_draft(&mut self) {
+		self.input(|this| {
+			if let Some((pid, _)) = this.held.take() {
+				this.effects.push(super::Effect::ForgetNote { pid });
+			}
+		});
+	}
+
+	/// Messages of before a restart that are a draft now, or still to be one: not sent.
+	pub fn held_messages(&self) -> usize {
+		self.held.map_or(0, |(_, count)| count) + self.draft.as_ref().map_or(0, |draft| draft.messages.len())
+	}
+
+	// MARK: The line
+
+	/// The computer's line, each message once, in the order the agent takes them: ours with all their words and their
+	/// number, the others by a label. Before `waiting` (an older computer), the line is its whole texts.
+	pub fn line(&self) -> Vec<InLine> {
+		let ours = |number: &str| self.outbox.iter().find(|message| message.id == number);
+		let shown = |message: &Pending| message.editing.as_ref().map_or_else(|| message.text.clone(), |edit| edit.text.clone());
+		if let Some(waiting) = &self.status.waiting {
+			return waiting
+				.iter()
+				.map(|item| {
+					let message = item.submission.as_deref().and_then(ours);
+					InLine {
+						text: message.map_or_else(|| item.text.clone(), shown),
+						kind: item.kind,
+						message: message.map(|message| message.id.clone()),
+						editable: message.is_some_and(|message| self.can_edit(&message.id)),
+					}
+				})
+				.collect();
+		}
+		// In a session that knows numbers, what we sent and it took shows in its line, each once, by its whole text.
+		let mut taken: Vec<&Pending> = if self.knows_numbers() { self.outbox.iter().filter(|message| message.taken).collect() } else { Vec::new() };
+		let steering = self.status.steering.iter().flatten().map(|text| (text, FollowWaitingKind::Steering));
+		let follow_up = self.status.follow_up.iter().flatten().map(|text| (text, FollowWaitingKind::FollowUp));
+		steering
+			.chain(follow_up)
+			.map(|(text, kind)| {
+				let message = taken.iter().position(|message| message.text == *text).map(|at| taken.remove(at));
+				InLine { text: text.clone(), kind, message: message.map(|message| message.id.clone()), editable: message.is_some_and(|message| self.can_edit(&message.id)) }
+			})
+			.collect()
+	}
+
+	/// What waits for the conversation, less what the computer's line shows: that shows there.
+	pub fn shown_outbox(&self) -> Vec<Pending> {
+		let in_line: HashSet<String> = self.line().into_iter().filter_map(|item| item.message).collect();
+		self.outbox.iter().filter(|message| !in_line.contains(&message.id)).cloned().collect()
+	}
+
+	// MARK: Going out
+
+	/// The next message goes: marked as sent and written down first, so that should the app end now it does not go out
+	/// again unasked. It goes out once that is on disk. Nothing goes while the computer asks the session, nor what could
+	/// not be noted under its conversation first.
+	pub(super) fn deliver(&mut self) {
+		if self.delivery != Delivery::Idle || !self.is_current || self.is_asking() || !self.takes_messages || self.is_copy_closed {
+			return;
+		}
+		let unsent = |message: &Pending| message.problem.is_none() && !message.sent;
+		let Some(index) = self.outbox.iter().position(unsent) else { return };
+		if self.session_id.is_none() {
+			for message in self.outbox.iter_mut().filter(|message| unsent(message)) {
+				message.waits = Some(Waits::Starting);
+			}
+			self.save();
+			return;
+		}
+		let numbered = self.knows_numbers();
+		let message = &mut self.outbox[index];
+		// Whether this try carries a number the session knows is kept with it: only then may it go again by itself.
+		(message.sent, message.numbered, message.waits) = (true, numbered && !message.is_command(), None);
+		let outgoing = Outgoing { id: message.id.clone(), conversation: self.session_id.clone() };
+		let save = self.keep().expect("a conversation with a message and a readable copy keeps it");
+		self.delivery = Delivery::Writing { outgoing, save };
+	}
+
+	/// Saves are on disk: the message they marked sent goes out, and changes that waited for them.
+	pub(super) fn written(&mut self) {
+		if let Delivery::Writing { outgoing, save } = &self.delivery
+			&& !self.unsaved.contains_key(save)
+		{
+			let outgoing = outgoing.clone();
+			self.release(outgoing);
+		}
+		let ready: Vec<(u64, String)> = self.edits_saving.iter().filter(|(save, _)| !self.unsaved.contains_key(save)).map(|(save, id)| (*save, id.clone())).collect();
+		for (save, id) in ready {
+			self.edits_saving.remove(&save);
+			let Some(edit) = self.outbox.iter().find(|message| message.id == id).and_then(|message| message.editing.clone()) else { continue };
+			let command = EditQueuedMessageCommand { submission: id.clone(), message: edit.text.clone(), images: edit.images.as_deref().map(content) };
+			self.call(Purpose::Edit { submission: id, edit }, Command::Edit(command));
+		}
+	}
+
+	/// Save `save` failed: the message it marked sent does not go out and is tried again in a while, and a change of a
+	/// message does not go.
+	pub(super) fn unwritten(&mut self, save: u64, why: &str) {
+		if let Delivery::Writing { outgoing, save: waits } = &self.delivery
+			&& !self.unsaved.contains_key(waits)
+			&& *waits <= save
+		{
+			let id = outgoing.id.clone();
+			if let Some(message) = self.outbox.iter_mut().find(|message| message.id == id) {
+				(message.sent, message.waits) = (false, Some(Waits::Unwritten(why.to_owned())));
+			}
+			self.delivery = Delivery::Idle;
+			self.retry = Some(self.wake(5_000));
+		}
+		let failed: Vec<(u64, String)> = self.edits_saving.iter().filter(|(save, _)| !self.unsaved.contains_key(save)).map(|(save, id)| (*save, id.clone())).collect();
+		for (save, id) in failed {
+			self.edits_saving.remove(&save);
+			let edit = self.outbox.iter().find(|message| message.id == id).and_then(|message| message.editing.clone());
+			if let Some(edit) = edit {
+				self.settle_edit(&id, edit, false);
+			}
+		}
+	}
+
+	/// It is written down: it goes out, unless the conversation changed or the message went meanwhile.
+	fn release(&mut self, outgoing: Outgoing) {
+		let Some(command) = self.command(&outgoing) else {
+			self.delivery = Delivery::Idle;
+			return self.deliver();
+		};
+		let call = self.call(Purpose::Prompt, Command::Prompt(command));
+		self.delivery = Delivery::Calling { outgoing, call, seen: None };
+	}
+
+	/// The command that sends it, unless the conversation changed or the message went meanwhile.
+	fn command(&self, outgoing: &Outgoing) -> Option<PromptCommand> {
+		if !self.is_current || self.session_id != outgoing.conversation {
+			return None;
+		}
+		let message = self.outbox.iter().find(|message| message.id == outgoing.id)?;
+		let images = content(&message.images);
+		// The terminal can show another conversation by the time it arrives.
+		Some(PromptCommand {
+			message: message.text.clone(),
+			images: (!images.is_empty()).then_some(images),
+			streaming_behavior: Some(StreamingBehavior::Steer),
+			session_id: outgoing.conversation.clone(),
+			// A message's number makes a repeat safe: the session takes it once. A command goes without one, as before.
+			submission: (!message.is_command()).then(|| message.id.clone()),
+		})
+	}
+
+	/// The answer to the message on its way, in its place among the frames. A command that makes no entry is done with,
+	/// and so is any command, which nothing could tell of later. The computer lists what it took before it answers: a
+	/// numbered message it does not list is in the conversation already. In an older session, its words may have come.
+	pub(super) fn answered_prompt(&mut self, call: u64, result: Result<PromptAck, Failure>) {
+		let Delivery::Calling { outgoing, call: waits, seen } = &self.delivery else { return };
+		if *waits != call {
+			return;
+		}
+		let (id, seen) = (outgoing.id.clone(), seen.clone());
+		// Answered: from here on a status that drops it tells of it, also before the next one goes.
+		self.delivery = Delivery::Idle;
+		match result {
+			Ok(ack) => {
+				let numbered = self.knows_numbers();
+				let taken: HashSet<&str> = self.status.taken.iter().flatten().map(|item| item.submission.as_str()).collect();
+				let Some(at) = self.outbox.iter().position(|message| message.id == id) else { return self.deliver() };
+				let message = &self.outbox[at];
+				let is_there = if numbered { message.is_command() || !taken.contains(message.id.as_str()) } else { seen.is_some() };
+				if ack.cancelled == Some(true) {
+					// An interrupt or a change of conversation reached the session first: it never takes this one.
+					self.outbox[at].taken_back();
+				} else if ack.agent_invoked.is_some() || is_there {
+					let message = self.outbox.remove(at);
+					if let Some(entry) = seen.filter(|_| !message.images.is_empty()) {
+						self.pictures.insert(entry, message.images);
+					}
+				} else {
+					(self.outbox[at].taken, self.outbox[at].listed) = (true, numbered);
+				}
+				self.save();
+			}
+			Err(Failure::Refused(reason)) => {
+				if let Some(message) = self.outbox.iter_mut().find(|message| message.id == id) {
+					(message.sent, message.problem) = (false, Some(reason));
+				}
+				self.save();
+			}
+			// What came of it, the next follow tells.
+			Err(Failure::Disconnected) => return,
+		}
+		self.deliver();
+	}
+
+	// MARK: What the computer tells of it
+
+	/// What came into the conversation, in its order. A message with its number is there. In an older session its words
+	/// tell, once the computer took it; or, in other words as a template is or as pictures only, a user message that came
+	/// after it was taken and the agent's answer after that.
+	pub(super) fn arrived(&mut self, received: &[Entry]) {
+		let waiting = self.outbox.len();
+		for entry in received {
+			if let Some(number) = entry.message.as_ref().and_then(|message| message.submission.clone()) {
+				if let Some(at) = self.outbox.iter().position(|message| message.id == number) {
+					let message = self.outbox.remove(at);
+					// A change whose answer never came: the entry tells whether it took. One that did not gives its words back.
+					if let Some(edit) = message.editing.filter(|edit| entry.text() != edit.text) {
+						self.not_taken(&number, edit);
+					}
+					if !message.images.is_empty() {
+						self.pictures.insert(entry.id.clone(), message.images);
+					}
+				}
+				continue;
+			}
+			if self.knows_numbers() {
+				continue;
+			}
+			match entry.role() {
+				Some("user") => self.said(entry),
+				Some("assistant") => self.outbox.retain(|message| !message.followed),
+				_ => {}
+			}
+		}
+		// A message the conversation shows now is kept on disk no longer, and its entry is.
+		if self.outbox.len() < waiting {
+			self.save();
+		}
+	}
+
+	/// A user message in an older session: the oldest one taken, or sent with its answer lost, with these words and
+	/// pictures is in the conversation. One that matches none may be one taken in other words. The one on its way is not
+	/// done with before its answer, which can still be a refusal; that it came is kept for then.
+	fn said(&mut self, entry: &Entry) {
+		let words = entry.text();
+		let left: i64 = entry.blocks().iter().filter(|block| block.kind == "text").map(|block| block.elided.unwrap_or(0)).sum();
+		let pictures = entry.blocks().iter().filter(|block| block.kind == "image").count();
+		let flight = self.in_flight().map(|(id, _)| id.to_owned());
+		let done = self.outbox.iter().position(|message| (message.taken || message.sent && Some(&message.id) != flight.as_ref()) && message.matches(&words, left, pictures));
+		if let Some(at) = done {
+			let message = self.outbox.remove(at);
+			if !message.images.is_empty() {
+				self.pictures.insert(entry.id.clone(), message.images);
+			}
+			return;
+		}
+		if let Delivery::Calling { outgoing, seen: seen @ None, .. } = &mut self.delivery
+			&& self.outbox.iter().any(|message| message.id == outgoing.id && message.matches(&words, left, pictures))
+		{
+			*seen = Some(entry.id.clone());
+			return;
+		}
+		if let Some(message) = self.outbox.iter_mut().find(|message| message.taken && !message.followed) {
+			message.followed = true;
+		}
+	}
+
+	/// The computer's line in an older session: each text that came into it since the last status is one message taken,
+	/// the oldest with those words, and shows there. One that was there before tells of none: it may be another's.
+	pub(super) fn in_line(&mut self) {
+		let now: Vec<String> = self.status.steering.iter().chain(&self.status.follow_up).flatten().cloned().collect();
+		let mut new = now.clone();
+		for text in &self.line {
+			if let Some(at) = new.iter().position(|item| item == text) {
+				new.remove(at);
+			}
+		}
+		self.line = now;
+		for text in new.iter().filter(|text| !text.is_empty()) {
+			if let Some(at) = self.outbox.iter().position(|message| message.taken && message.text == *text) {
+				self.outbox.remove(at);
+			}
+		}
+	}
+
+	/// What the computer took and has not written down yet, as its status tells it whole (CONTRACT 3c), kept on disk at
+	/// once. A follow tells it after what came since. Only a message the computer never had goes again by itself, and
+	/// only one that went with its number; one it had and has no more, and is not in the conversation, was taken back.
+	/// Until what came during a break is all here, nothing is decided of what went out before it.
+	pub(super) fn listed(&mut self, after_follow: bool) {
+		let taken: HashSet<String> = self.status.taken.iter().flatten().map(|item| item.submission.clone()).collect();
+		let flight = self.in_flight().map(|(id, _)| id.to_owned());
+		let gap = self.gap.is_some();
+		let mut changed = false;
+		for message in &mut self.outbox {
+			if taken.contains(&message.id) {
+				if message.listed && message.taken && message.problem.is_none() {
+					continue;
+				}
+				(message.sent, message.taken, message.listed) = (true, true, true);
+				(message.problem, message.taken_back, message.in_doubt) = (None, false, false);
+				changed = true;
+			} else if Some(&message.id) == flight.as_ref() || gap && message.before_gap {
+				// On its way, or out before a break whose history is not all read: a status without it tells nothing yet.
+			} else if message.listed || after_follow && message.numbered && message.taken {
+				// Its entry comes before the status that drops it: without one, it was taken back at the terminal.
+				message.taken_back();
+				changed = true;
+			} else if after_follow && (message.sent || message.taken) {
+				// Never had: it goes again under its number. Without one, nothing tells whether it arrived.
+				if message.numbered {
+					message.again();
+				} else {
+					message.doubt(if message.is_command() { "It may have run already." } else { "It may have arrived already." });
+				}
+				changed = true;
+			}
+		}
+		if changed {
+			self.save();
+		}
+	}
+
+	/// What went out before a break and was not answered may have arrived, and an older session cannot tell: the owner
+	/// decides. The one on its way is answered all the same.
+	pub(super) fn settle(&mut self) {
+		let flight = self.in_flight().map(|(id, _)| id.to_owned());
+		for message in self.outbox.iter_mut().filter(|message| message.sent && !message.taken && Some(&message.id) != flight.as_ref()) {
+			message.doubt(MAY_HAVE_ARRIVED);
+		}
+	}
+
+	/// What went out of a copy just read, against what the computer tells now, as after a follow.
+	pub(super) fn reconcile(&mut self) {
+		if self.knows_numbers() {
+			let there: HashSet<String> = self.entries.iter().filter_map(|entry| entry.message.as_ref()?.submission.clone()).collect();
+			self.outbox.retain(|message| !there.contains(&message.id));
+			self.listed(true);
+		} else {
+			self.settle();
+		}
+	}
+
+	// MARK: Changes of a waiting message
+
+	pub(super) fn answered_edit(&mut self, submission: &str, edit: Edit, result: Result<bool, Failure>) {
+		match result {
+			Ok(edited) => self.settle_edit(submission, edit, edited),
+			// The computer said no: nothing changed.
+			Err(Failure::Refused(_)) => self.settle_edit(submission, edit, false),
+			// The answer was lost: the message's entry tells whether it took.
+			Err(Failure::Disconnected) => {}
+		}
+	}
+
+	/// The change ends for sure: the message takes its words where it took, and a change that did not take gives its
+	/// words back.
+	fn settle_edit(&mut self, submission: &str, edit: Edit, edited: bool) {
+		if let Some(message) = self.outbox.iter_mut().find(|message| message.id == submission) {
+			if edited {
+				message.text = edit.text.clone();
+				if let Some(images) = edit.images.clone() {
+					message.images = images;
+				}
+			}
+			message.editing = None;
+		}
+		if edited {
+			self.save();
+		} else {
+			self.not_taken(submission, edit);
+		}
+	}
+
+	/// The words of a change that did not take, by its message's number, on disk with the conversation: the one place a
+	/// view takes them from, once.
+	fn not_taken(&mut self, submission: &str, edit: Edit) {
+		if !self.edits_not_taken.iter().any(|change| change.submission == submission) {
+			self.edits_not_taken.push(NotTaken { submission: submission.to_owned(), edit });
+			self.changes.push(super::Change::NotTaken(self.edits_not_taken.clone()));
+		}
+		self.save();
+	}
+}

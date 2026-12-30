@@ -5844,6 +5844,7 @@ dependencies = [
 name = "omoi-core"
 version = "19.4.5"
 dependencies = [
+ "base64 0.23.1",
  "omp-rpc",
  "serde",
  "serde_json",
