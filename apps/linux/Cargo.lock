@@ -458,7 +458,6 @@ dependencies = [
 name = "omoi-core"
 version = "19.4.5"
 dependencies = [
- "futures-channel",
  "omp-rpc",
  "serde",
  "serde_json",
@@ -469,6 +468,7 @@ name = "omoi-desktop"
 version = "0.1.0"
 dependencies = [
  "futures-channel",
+ "futures-executor",
  "futures-util",
  "gtk4",
  "libadwaita",

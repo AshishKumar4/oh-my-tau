@@ -5718,8 +5718,6 @@ dependencies = [
 name = "omoi-core"
 version = "19.4.5"
 dependencies = [
- "futures-channel",
- "futures-executor",
  "omp-rpc",
  "serde",
  "serde_json",

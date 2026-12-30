@@ -936,7 +936,7 @@ impl ConversationView {
 			if response == "add" && !text.trim().is_empty() {
 				let range = range.clone().filter(|range| range.start < range.end);
 				let passage = Passage { kind: kind.to_owned(), text: shown.clone() };
-				view.computer.drafts.borrow_mut().add_note(&key, passage, Note::new(range, &shown, text));
+				view.computer.drafts.borrow_mut().add_note(&key, passage, Note::new(glib::uuid_string_random().into(), range, &shown, text));
 				view.update_notes();
 			}
 		});
