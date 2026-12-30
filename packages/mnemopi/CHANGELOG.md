@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Recall matched every word of a row against every word of the query (and its word forms) to score a row and to place its preview, so a long query over long rows kept a session's main thread busy for minutes: the query's words and their forms are now indexed once, and a row's words are looked up. The memories recalled, their scores and previews are unchanged
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
