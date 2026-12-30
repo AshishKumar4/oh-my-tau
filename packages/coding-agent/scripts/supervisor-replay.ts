@@ -28,6 +28,7 @@ import type { ConversationKind, ConversationRead, ConversationRecord } from "../
 import { SessionManager } from "../src/session/session-manager";
 import { inWindow } from "../src/session/time-window";
 import { smallModelReader } from "../src/supervisor/claim-reader";
+import { LEDGER_TYPE } from "../src/supervisor/ledger";
 import type { OwnedSource, Seen } from "../src/supervisor/owned-watch";
 import { admission, type ReceiverFacts } from "../src/supervisor/supervised";
 import { Supervisor } from "../src/supervisor/supervisor";
@@ -220,6 +221,17 @@ async function run(): Promise<void> {
 	});
 	await supervisor.own([{ sessionId: SESSION_ID, title: values.title }]);
 	await session.waitForIdle();
+	// The ledger as it stands, each time it changed: what the supervisor holds the session to, at the replay's time.
+	let ledgers = 0;
+	const noteLedger = () => {
+		const count = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom" && entry.customType === LEDGER_TYPE).length;
+		if (count === ledgers) return;
+		ledgers = count;
+		note({ type: "ledger", text: supervisor.status() });
+	};
+	noteLedger();
 	let beatAt = from;
 	for (clock = from; clock <= to; clock += STEP_MS) {
 		await supervisor.look();
@@ -228,6 +240,7 @@ async function run(): Promise<void> {
 			await supervisor.beat();
 		}
 		await session.waitForIdle();
+		noteLedger();
 	}
 	supervisor.close();
 
@@ -261,7 +274,7 @@ async function run(): Promise<void> {
 /** One line of the replay's log. */
 interface LogEntry {
 	t: string;
-	type: "reply" | "told" | "tool" | "call" | "said" | "notice";
+	type: "reply" | "told" | "tool" | "call" | "said" | "notice" | "ledger";
 	stopReason?: string;
 	stopDetails?: string;
 	text?: unknown;

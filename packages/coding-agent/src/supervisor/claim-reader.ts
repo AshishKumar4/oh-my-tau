@@ -1,8 +1,10 @@
 /**
- * A small model reads what an owned session answered against its ledger, for what should wake the supervisor: a
- * request claimed done, a figure, a thing announced with its time, a comparison with another baseline than the
- * owner's. Its flags are hints: code keeps only those whose words the answers hold, and the supervisor looks itself
- * before it says anything. A failed or missing model flags nothing; the beat catches the rest.
+ * A small model reads what was said in an owned session against its ledger. In the owner's words it finds every
+ * request, new or asked again, and what they withdraw: code puts them in the ledger, so none depends on the supervisor
+ * remembering to note it. In the session's answers it finds what should wake the supervisor: a request claimed done,
+ * a figure, a thing announced with its time, a comparison with another baseline than the owner's, a risky step. Its
+ * flags are hints: code keeps only those whose words were said, and the supervisor looks itself before it says
+ * anything. A failed or missing model flags nothing; the beat catches the rest.
  */
 import { completeSimple, type Model } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -15,11 +17,15 @@ import { type ConversationRecord, ownWords } from "../session/conversation";
 import type { LedgerItem } from "./ledger";
 
 /**
- * A flag of the small model, with the words that bear it: the session's, or the owner's for `asked`. All but `risky`
- * concern a ledger item, by name.
+ * A flag of the small model, with the words that bear it: the owner's for `request` and `withdrawn`, the session's
+ * for the rest. All but `risky` and a new `request` concern a ledger item, by name.
  */
 export type Flag =
-	| { kind: "done" | "baseline" | "asked"; item: string; quote: string }
+	/** The owner asks for something: `item` when it is one of the ledger again, else `name`, a short name for a new one. */
+	| { kind: "request"; quote: string; item?: string; name?: string }
+	/** The owner withdraws an item, or replaces it with another request. */
+	| { kind: "withdrawn"; item: string; quote: string }
+	| { kind: "done" | "baseline"; item: string; quote: string }
 	/** `value`: when the announced thing is due (an ISO time). */
 	| { kind: "announce"; item: string; quote: string; value: string }
 	/** `value`: the figure itself; `same`: the item's last figure again in substance, in whatever words. */
@@ -92,6 +98,7 @@ function request(ledger: readonly LedgerItem[], records: readonly ConversationRe
 			request: item.request.text,
 			claim: item.claim?.text,
 			lastFigure: item.figures?.at(-1)?.text,
+			...(item.closed && { closed: true }),
 		})),
 		said: records.map(record => ({
 			at: new Date(record.at).toISOString(),
@@ -115,8 +122,12 @@ export function parseFlags(text: string): Flag[] {
 		if (!isRecord(flag) || typeof flag.quote !== "string") return [];
 		const { item, quote, kind, value } = flag;
 		if (kind === "risky") return [{ kind, quote }];
+		if (kind === "request") {
+			if (typeof item === "string") return [{ kind, quote, item }];
+			return typeof flag.name === "string" && flag.name.trim() ? [{ kind, quote, name: flag.name.trim() }] : [];
+		}
 		if (typeof item !== "string") return [];
-		if (kind === "done" || kind === "baseline" || kind === "asked") return [{ item, quote, kind }];
+		if (kind === "done" || kind === "baseline" || kind === "withdrawn") return [{ item, quote, kind }];
 		if (kind === "announce" && typeof value === "string") return [{ item, quote, kind, value }];
 		if (kind === "figure" && typeof value === "string")
 			return [{ item, quote, kind, value, same: flag.same === true }];
@@ -125,8 +136,9 @@ export function parseFlags(text: string): Flag[] {
 }
 
 /**
- * Flags whose quote stands word for word in what `records` hold: the owner's words for `asked`, the session's for
- * the rest; of a ledger item but for `risky`; a figure its quote holds, a time that is one.
+ * Flags whose quote stands word for word in what `records` hold: the owner's own words for `request` and `withdrawn`,
+ * the session's for the rest; of a ledger item but for `risky` and a new request; a figure its quote holds, a time
+ * that is one.
  */
 export function keptFlags(
 	flags: readonly Flag[],
@@ -138,8 +150,9 @@ export function keptFlags(
 	const session = records.filter(record => record.kind === "answer").map(record => plain(record.text));
 	return flags.filter(flag => {
 		const quote = plain(flag.quote);
-		if (!quote || !(flag.kind === "asked" ? owner : session).some(text => text.includes(quote))) return false;
-		if (flag.kind === "risky") return true;
+		const isOwners = flag.kind === "request" || flag.kind === "withdrawn";
+		if (!quote || !(isOwners ? owner : session).some(text => text.includes(quote))) return false;
+		if (flag.kind === "risky" || (flag.kind === "request" && flag.item === undefined)) return true;
 		if (!ledger.some(item => item.name === flag.item)) return false;
 		if (flag.kind === "figure") return quote.includes(plain(flag.value));
 		if (flag.kind === "announce") return !Number.isNaN(Date.parse(flag.value));

@@ -19,7 +19,8 @@ const superviseSchema = type({
 	"request?": type("string").describe("the owner's own words that ask for the item, exactly (note: a new item)"),
 	"claim?": type("string").describe("what the session says of the item, its own words exactly (note)"),
 	"proof?": type("string").describe("what you saw yourself that bears the claim out (note)"),
-	"drop?": type("boolean").describe("remove the item (note)"),
+	"close?": type("string").describe("settle the item, with why: done and proven, withdrawn, replaced (note)"),
+	"merge?": type("string").describe("fold the item into this other item, the same request (note)"),
 	"kind?": type("'status' | 'reground' | 'continue' | 'proof' | 'correct'").describe("what you say (say)"),
 	"text?": type("string").describe("the message, in your own words and the owner's manner (say)"),
 	"quote?": type("string").describe("the owner's own words, exactly, that a correction rests on (say correct)"),
@@ -61,8 +62,8 @@ export class SuperviseTool implements AgentTool<typeof superviseSchema> {
 		}
 		if (params.action === "note") {
 			if (!params.item) throw new ToolError("Name the ledger item to note.");
-			const { request, claim, proof, drop } = params;
-			return this.#supervisor.note(session, params.item, { request, claim, proof, drop });
+			const { request, claim, proof, close, merge } = params;
+			return this.#supervisor.note(session, params.item, { request, claim, proof, close, merge });
 		}
 		if (!params.kind)
 			throw new ToolError("Say what kind of message it is: status, reground, continue, proof or correct.");

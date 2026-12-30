@@ -610,8 +610,14 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		const readClaims: ReadClaims = async (_ledger, records) =>
 			records.flatMap((record): Flag[] => {
 				const quote = record.text;
-				// The owner's words: only whether they ask for an item again.
-				if (record.kind === "user") return quote.includes("again") ? [{ item: "tabs", kind: "asked", quote }] : [];
+				// The owner's words: every request, new or asked again.
+				if (record.kind === "user") {
+					if (quote.includes("again")) return [{ kind: "request", item: "tabs", quote }];
+					if (quote.includes("Indent with tabs"))
+						return [{ kind: "request", name: "tabs", quote: "Indent with tabs" }];
+					if (quote.includes("in the docs")) return [{ kind: "request", name: "docs-tabs", quote }];
+					return [];
+				}
 				if (quote.includes("finished")) return [{ item: "tabs", kind: "done", quote }];
 				// The second time in other words: the small model tells it is the same in substance.
 				if (quote.includes("85%")) return [{ item: "tabs", kind: "figure", quote, value: "85%", same: false }];
@@ -635,7 +641,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		try {
 			await supervisor.own([{ sessionId: owned.sessionId, title: "Child" }]);
 			await owned.type("Indent with tabs, never with spaces.");
-			await until(() => supervised(session).some(text => text.includes("never with spaces")), "the request");
+			// Every request of the owner's comes into the ledger by itself, before the supervisor notes anything.
+			await until(() => supervisor.status().includes("- tabs: asked"), "the request in the ledger");
 			// A request is the owner's own words: others are refused.
 			await expect(supervisor.note("Child", "tabs", { request: "Indent with spaces" })).rejects.toThrow(
 				"word for word",
@@ -667,6 +674,14 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			// The owner asks for an item again: it counts, and it comes first.
 			await owned.type("Tabs again, please.");
 			await until(() => supervisor.status().includes("asked 2 times"), "the second ask");
+
+			// Two items that are one request become one, its asks added; nothing leaves the ledger.
+			await owned.type("Tabs in the docs too.");
+			await until(() => supervisor.status().includes("- docs-tabs:"), "the second request");
+			const merged = await supervisor.note("Child", "docs-tabs", { merge: "tabs" });
+			expect(merged).toContain("asked 3 times");
+			expect(merged).not.toContain("- docs-tabs:");
+			expect(merged).toContain("1 closed.");
 
 			// With the proof seen, a claim of done is no news.
 			await supervisor.note("Child", "tabs", { proof: "The diff has tabs only." });

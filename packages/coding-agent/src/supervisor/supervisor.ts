@@ -41,8 +41,6 @@ const DAY_MS = 24 * 60 * MINUTE_MS;
 const SAYS_PER_DAY = 12;
 /** Of those, what the beat brought (no finding of the ledger): at most this many a day. */
 const BEAT_SAYS_PER_DAY = 3;
-/** An item raised once is raised again only after the session answered it, or after this much silence. */
-const RAISE_AGAIN_MS = 4 * 60 * MINUTE_MS;
 /** Answers to notices go to the small model together: this many, or after this long, whichever comes first. */
 const NOTICE_BATCH = 20;
 const NOTICE_BATCH_MS = 10 * MINUTE_MS;
@@ -100,6 +98,8 @@ interface Owned extends Held {
 	collected: ConversationRecord[];
 	/** What the small model has not read against the ledger, and since when the oldest waits. */
 	unread: ConversationRecord[];
+	/** The newest record it read against the ledger. */
+	readTo?: { entry: string; at: number };
 	unreadSince?: number;
 	/** The newest record seen. */
 	last?: ConversationRecord;
@@ -346,9 +346,11 @@ export class Supervisor {
 		const ledgers = ledgersOf(this.#session.sessionManager.getEntriesView());
 		epoch.releasing = supervision?.releasing ?? [];
 		for (const held of supervision?.owns ?? []) {
+			const ledger = ledgers.get(held.sessionId);
 			const owned: Owned = {
 				...held,
-				ledger: structuredClone(ledgers.get(held.sessionId) ?? []),
+				ledger: structuredClone(ledger?.items ?? []),
+				...(ledger?.read && { readTo: ledger.read }),
 				collected: [],
 				unread: [],
 				told: [],
@@ -361,6 +363,12 @@ export class Supervisor {
 		await this.#setTool(epoch);
 		if (!this.#isCurrent(epoch) || epoch.owned.size === 0) return;
 		await this.#useModel();
+		// What the owner asked before, as far as the view reaches and not read yet, comes into the ledgers first.
+		for (const owned of epoch.owned.values()) {
+			const records = owned.source ? await owned.source.read({ limit: VIEW_RECORDS }) : [];
+			owned.unread = records.filter(record => record.kind === "user" && isAfter(record, owned.readTo));
+			if (owned.unread.length > 0) await this.#readAgainstLedger(epoch, owned, nameOf(owned, this.#peerOf(owned)));
+		}
 		if (!this.#isCurrent(epoch)) return;
 		await this.#tell(epoch, await this.#view(epoch), false);
 		if (!this.#hasTimers || !this.#isCurrent(epoch)) return;
@@ -409,11 +417,7 @@ export class Supervisor {
 			owned.last = newest;
 			if (newest) owned.progress ??= { after: newest.entry, at: newest.at };
 			this.#noteTold(owned, records);
-			const ledger = this.#block(
-				owned,
-				"ledger",
-				owned.ledger.length > 0 ? shownLedger(owned.ledger, localMinute) : "empty",
-			);
+			const ledger = this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute));
 			parts.push(`${ledger}\n${this.#block(owned, "conversation", boundedLines(records, share - ledger.length))}`);
 		}
 		return parts.join("\n\n");
@@ -528,15 +532,14 @@ export class Supervisor {
 				false,
 			);
 		}
-		// Only a session with a ledger is read against it: the owner's words and an answer to them at once, the
-		// answers to notices together.
+		// The owner's words and an answer to them are read at once, the answers to notices together; with nothing in
+		// the ledger, only the owner's words, for the requests they hold.
+		if (owned.ledger.every(item => item.closed)) owned.unread = owned.unread.filter(record => record.kind === "user");
+		if (owned.unread.length === 0) owned.unreadSince = undefined;
 		const batchDue =
 			owned.unread.length >= NOTICE_BATCH ||
 			(owned.unreadSince !== undefined && this.#now() - owned.unreadSince >= NOTICE_BATCH_MS);
-		if (owned.ledger.length === 0) {
-			owned.unread = [];
-			owned.unreadSince = undefined;
-		} else if (owned.unread.length > 0 && (isUrgent || batchDue)) {
+		if (owned.unread.length > 0 && (isUrgent || batchDue)) {
 			wakes.push(...(await this.#readAgainstLedger(epoch, owned, name)));
 		}
 		wakes.push(...this.#overdue(epoch, owned, name));
@@ -559,27 +562,41 @@ export class Supervisor {
 		await this.#setTool(this.#epoch);
 	}
 
-	/** Reads what came unread against the ledger; the flags change it, and some wake the supervisor. */
+	/**
+	 * Reads what came unread against the ledger: every request of the owner's goes in, new or asked again, and what
+	 * they withdraw closes; the other flags change it, and some wake the supervisor.
+	 */
 	async #readAgainstLedger(epoch: Epoch, owned: Owned, name: string): Promise<Wake[]> {
 		const records = owned.unread.splice(0);
 		owned.unreadSince = undefined;
 		const flags = await this.#readClaims(owned.ledger, records, this.#now(), epoch.stop.signal);
 		if (!this.#isCurrent(epoch)) return [];
+		const newest = records.at(-1);
+		if (newest) owned.readTo = { entry: newest.entry, at: newest.at };
 		const wakes: Wake[] = [];
 		const hint = "(hint of a small model: look yourself before you say anything)";
 		for (const flag of flags) {
-			const at = records.find(record => plain(record.text).includes(plain(flag.quote)))?.at ?? this.#now();
+			const said = records.find(record => plain(record.text).includes(plain(flag.quote)));
+			const at = said?.at ?? this.#now();
 			if (flag.kind === "risky") {
 				const text = `${name} begins to delete, publish or spend what no request of the owner's covers: "${flag.quote}" ${hint}`;
 				wakes.push({ text, at, isFinding: true });
 				continue;
 			}
-			const item = owned.ledger.find(each => each.name === flag.item);
-			if (!item) continue;
+			const named = flag.kind === "request" && flag.item === undefined ? flag.name : flag.item;
+			const item = owned.ledger.find(each => each.name === named);
+			if (flag.kind === "request") {
+				const request = { text: flag.quote, at };
+				if (!item) owned.ledger.push({ name: named ?? flag.quote, request, moved: at });
+				else askedAgain(item, request);
+				continue;
+			}
+			// What is closed holds no claims; the owner's asking for it again opens it.
+			if (!item || item.closed) continue;
 			const wake = applyFlag(item, flag, at);
 			if (wake) wakes.push({ text: `${name}, ${item.name}: ${wake} ${hint}`, at, item, isFinding: true });
 		}
-		if (flags.length > 0) this.#record(epoch, owned);
+		this.#record(epoch, owned);
 		return wakes;
 	}
 
@@ -588,7 +605,14 @@ export class Supervisor {
 		const now = this.#now();
 		const wakes = owned.ledger.flatMap(item => {
 			const due = item.due;
-			if (!due || due.at > now || item.overdueTold === due.at || (item.claim && item.claim.at > due.at)) return [];
+			if (
+				!due ||
+				item.closed ||
+				due.at > now ||
+				item.overdueTold === due.at ||
+				(item.claim && item.claim.at > due.at)
+			)
+				return [];
 			item.overdueTold = due.at;
 			const text = `${name}, ${item.name}: announced "${due.text}" by ${localMinute(due.at)}; that time is over.`;
 			return [{ text, at: due.at, item, isFinding: true }];
@@ -600,7 +624,11 @@ export class Supervisor {
 	/** Keeps the ledger of `owned` in the journal, as it is now. */
 	#record(epoch: Epoch, owned: Owned): void {
 		if (!this.#isCurrent(epoch)) return;
-		const ledger: Ledger = { sessionId: owned.sessionId, items: owned.ledger };
+		const ledger: Ledger = {
+			sessionId: owned.sessionId,
+			items: owned.ledger,
+			...(owned.readTo && { read: owned.readTo }),
+		};
 		this.#session.sessionManager.appendCustomEntry(LEDGER_TYPE, structuredClone(ledger));
 	}
 
@@ -702,7 +730,7 @@ export class Supervisor {
 					said && `you wrote last ${localMinute(said.at)}${said.item ? ` about "${said.item}"` : ""}`,
 					owned.collected.length > 0 && `${owned.collected.length} answers collected`,
 				].filter(Boolean);
-				const ledger = owned.ledger.length > 0 ? shownLedger(owned.ledger, localMinute) : "empty";
+				const ledger = shownLedger(owned.ledger, localMinute);
 				return [facts.join("; "), this.#block(owned, "ledger", ledger)].filter(Boolean).join("\n");
 			})
 			.join("\n\n");
@@ -720,24 +748,38 @@ export class Supervisor {
 
 	/**
 	 * Changes the ledger of an owned session: an item by `name`, with the owner's request (their own words, checked),
-	 * what the session claims (its own words, checked), or the proof the supervisor saw itself; `drop` removes it.
-	 * Checked whole before anything of it changes.
+	 * what the session claims (its own words, checked), or the proof the supervisor saw itself; `close` settles it, with
+	 * why; `merge` folds it into another item, whose asks it adds to. Nothing leaves the ledger: a closed item leaves
+	 * the view and opens again when the owner asks for it. Checked whole before anything of it changes.
 	 */
 	note(
 		target: string,
 		name: string,
-		change: { request?: string; claim?: string; proof?: string; drop?: boolean },
+		change: { request?: string; claim?: string; proof?: string; close?: string; merge?: string },
 	): Promise<string> {
 		const epoch = this.#epoch;
 		return this.#serial(async () => {
 			const owned = this.#find(epoch, target);
 			const now = this.#now();
 			const before = owned.ledger.find(item => item.name === name);
-			if (change.drop) {
+			const shown = () =>
+				`Ledger of ${nameOf(owned, this.#peerOf(owned))}:\n${this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute))}`;
+			if (change.close !== undefined || change.merge !== undefined) {
 				if (!before) throw new ToolError(`No item "${name}" in the ledger of ${owned.title ?? owned.sessionId}.`);
-				owned.ledger = owned.ledger.filter(item => item !== before);
+				if (change.merge !== undefined) {
+					const into = owned.ledger.find(item => item.name === change.merge && item !== before);
+					if (!into) throw new ToolError(`No other item "${change.merge}" to merge "${name}" into.`);
+					into.asked = (into.asked ?? 1) + (before.asked ?? 1);
+					if (before.request.at > into.request.at) into.request = before.request;
+					into.closed = undefined;
+					into.moved = now;
+					before.closed = { text: `merged into ${into.name}`, at: now };
+				} else {
+					before.closed = { text: change.close?.trim() || "closed", at: now };
+				}
+				before.moved = now;
 				this.#record(epoch, owned);
-				return `Dropped "${name}".`;
+				return shown();
 			}
 			if (!before && change.request === undefined) {
 				throw new ToolError(`A new item needs the owner's request: give \`request\`, their words exactly.`);
@@ -759,10 +801,10 @@ export class Supervisor {
 			if (change.proof !== undefined) patch.proof = { text: change.proof.trim(), at: now };
 			// Checked whole: only now does anything change, on the item as it is now.
 			const current = owned.ledger.find(item => item.name === name);
-			if (current) Object.assign(current, patch, { moved: now });
+			if (current) Object.assign(current, patch, { moved: now }, patch.request && { closed: undefined });
 			else if (patch.request) owned.ledger.push({ ...patch, name, request: patch.request, moved: now });
 			this.#record(epoch, owned);
-			return `Ledger of ${nameOf(owned, this.#peerOf(owned))}:\n${this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute))}`;
+			return shown();
 		});
 	}
 
@@ -785,7 +827,7 @@ export class Supervisor {
 			const name = nameOf(owned, peer);
 			if (!peer) throw new ToolError(`${name} does not run now: you can only read it.`);
 			const now = this.#now();
-			const item = this.#raisable(owned, kind, options.item, now);
+			const item = this.#raisable(owned, kind, options.item);
 			const said = this.#said(epoch, owned).filter(each => now - each.at < DAY_MS);
 			if (said.length >= SAYS_PER_DAY) {
 				throw new ToolError(
@@ -829,23 +871,25 @@ export class Supervisor {
 	}
 
 	/**
-	 * The ledger item a proof or a correction is about. An item is raised once; again only once the session answered
-	 * it since (a claim, a figure, an announcement after it), or after {@link RAISE_AGAIN_MS} of silence.
+	 * The ledger item a proof or a correction is about, open. An item is raised once; again only once the session
+	 * answered it since (a claim, a figure, an announcement after it), or the owner asked for it again.
 	 */
-	#raisable(owned: Owned, kind: SayKind, about: string | undefined, now: number): LedgerItem | undefined {
+	#raisable(owned: Owned, kind: SayKind, about: string | undefined): LedgerItem | undefined {
 		if (kind !== "proof" && kind !== "correct") return undefined;
 		if (!about) throw new ToolError("Name the ledger `item` it is about; note it first if it is not there.");
 		const item = owned.ledger.find(each => each.name === about);
 		if (!item)
 			throw new ToolError(`No item "${about}" in the ledger of ${owned.title ?? owned.sessionId}: note it first.`);
+		if (item.closed) throw new ToolError(`"${item.name}" is closed: ${item.closed.text}.`);
 		const raised = item.raised;
 		if (raised === undefined) return item;
-		const answered = [item.claim?.at, item.figures?.at(-1)?.at, item.due?.at].some(
+		// Answered by the session (a claim, a figure, an announcement), or asked for again by the owner, since.
+		const moved = [item.claim?.at, item.figures?.at(-1)?.at, item.due?.at, item.request.at].some(
 			at => at !== undefined && at > raised,
 		);
-		if (answered || now - raised >= RAISE_AGAIN_MS) return item;
+		if (moved) return item;
 		throw new ToolError(
-			`You raised "${item.name}" at ${localMinute(raised)} and the session has not answered it since: again after its answer, or from ${localMinute(raised + RAISE_AGAIN_MS)}.`,
+			`You raised "${item.name}" at ${localMinute(raised)}, and since then neither has the session answered it nor has the owner asked for it again: raise it after one of them.`,
 		);
 	}
 
@@ -921,13 +965,15 @@ export class Supervisor {
  * What a flag of the small model changes in `item`, said at `at`; the reason to wake the supervisor, if it is one: a
  * claim of done with no proof seen after it, the same figure twice, another baseline.
  */
-function applyFlag(item: LedgerItem, flag: Exclude<Flag, { kind: "risky" }>, at: number): string | undefined {
+function applyFlag(
+	item: LedgerItem,
+	flag: Exclude<Flag, { kind: "risky" | "request" }>,
+	at: number,
+): string | undefined {
 	item.moved = at;
 	switch (flag.kind) {
-		case "asked":
-			// The owner asked for it again: it comes first now.
-			item.asked = (item.asked ?? 1) + 1;
-			item.request = { text: flag.quote, at };
+		case "withdrawn":
+			item.closed = { text: `withdrawn by the owner: "${flag.quote}"`, at };
 			return undefined;
 		case "done":
 			item.claim = { text: flag.quote, at };
@@ -945,6 +991,19 @@ function applyFlag(item: LedgerItem, flag: Exclude<Flag, { kind: "risky" }>, at:
 		case "baseline":
 			return `compared with another baseline than asked ("${flag.quote}")`;
 	}
+}
+
+/** The owner asked for `item` again, in `request`: it counts, it comes first, and a closed one opens again. */
+function askedAgain(item: LedgerItem, request: LedgerItem["request"]): void {
+	item.asked = (item.asked ?? 1) + 1;
+	item.request = request;
+	item.moved = request.at;
+	item.closed = undefined;
+}
+
+/** Whether `record` came after `read`: by its entry where the read one is known, else by its time. */
+function isAfter(record: ConversationRecord, read: { entry: string; at: number } | undefined): boolean {
+	return read === undefined || (record.entry !== read.entry && record.at >= read.at);
 }
 
 /** What should wake the supervisor: its words, when it arose, and the ledger item and finding it is, if any. */

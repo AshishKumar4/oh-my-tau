@@ -42,4 +42,34 @@ describe("the flags of the small model", () => {
 			{ item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%", same: false },
 		]);
 	});
+
+	it("keeps a request only in the owner's own words: new by its name, or again of a ledger item", () => {
+		const said: ConversationRecord[] = [
+			...answers,
+			{
+				kind: "user",
+				entry: "u",
+				at: 20,
+				text: "Which port?: 5433\nMake trains cheaper",
+				question: "Which port?",
+				own: ["5433", "Make trains cheaper"],
+			},
+		];
+		const flags = parseFlags(
+			JSON.stringify({
+				flags: [
+					{ kind: "request", quote: "Make trains cheaper", name: "train-cost" },
+					{ kind: "request", quote: "Make trains cheaper", item: "tabs" },
+					{ kind: "request", quote: "Make trains cheaper", item: "spaces" },
+					{ kind: "request", quote: "Which port?", name: "port" },
+					{ kind: "request", quote: "Tabs are finished.", name: "finish" },
+					{ kind: "request", quote: "Make trains cheaper" },
+				],
+			}),
+		);
+		expect(keptFlags(flags, ledger, said)).toEqual([
+			{ kind: "request", quote: "Make trains cheaper", name: "train-cost" },
+			{ kind: "request", quote: "Make trains cheaper", item: "tabs" },
+		]);
+	});
 });
