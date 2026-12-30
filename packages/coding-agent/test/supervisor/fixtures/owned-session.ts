@@ -9,13 +9,20 @@
  * - `{do:"ask", text}`: its agent asks the owner `text` with the `ask` tool; answers `{}`.
  * - `{do:"answer", answers, notes}`: the owner answers an `ask` with these fields; answers `{}`.
  * - `{do:"compact"}`: it compacts; answers `{}` once it did.
+ * - `{do:"suggest", text}`: its composer shows `text` as the suggested next message, in ghost text; answers `{}` once
+ *   it shows.
+ * - `{do:"screen"}`: answers `{screen}`, the lines of its terminal, its history first.
+ * - `{do:"resume"}`: the owner resumes its conversation, which draws it anew; answers `{}` once it did.
+ * - `{do:"end"}`: ends the room daemon its runtime dir holds, and with it; answers `{}`, then exits.
  * What it prints goes out at once.
  */
 import * as fs from "node:fs";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { isPidAlive } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../../src/config/model-registry";
 import { Settings } from "../../../src/config/settings";
+import { probeDaemon } from "../../../src/daemon/client";
 import { submitInteractiveInput } from "../../../src/main";
 import { InteractiveMode } from "../../../src/modes/interactive-mode";
 import { SessionServer } from "../../../src/remote/session-server";
@@ -82,6 +89,15 @@ for await (const chunk of process.stdin) {
 	buffered = lines.pop()!;
 	for (const line of lines) {
 		const command = JSON.parse(line) as { do: string; text: string; answers: object[]; notes: object[] };
+		if (command.do === "end") {
+			await endDaemon();
+			tell({});
+			process.exit(0);
+		}
+		if (command.do === "screen") {
+			tell({ screen: [...terminal.scrollback(), ...terminal.screen()] });
+			continue;
+		}
 		if (command.do === "type") {
 			mode.onInputCallback?.(mode.startPendingSubmission({ text: command.text }));
 		} else if (command.do === "draft") {
@@ -108,7 +124,26 @@ for await (const chunk of process.stdin) {
 			});
 		} else if (command.do === "compact") {
 			await session.compact();
+		} else if (command.do === "suggest") {
+			mode.composer.setPredictions({ choices: () => [command.text], shown() {}, accepted() {} });
+			await terminal.waitFor(screen => screen.some(row => row.includes(command.text)));
+		} else if (command.do === "resume") {
+			await mode.handleResumeSession(sessionManager.getSessionFile()!);
+			await terminal.settle();
 		}
 		tell({});
 	}
+}
+
+/** The room daemon of its own runtime dir (`OMP_DAEMON_DIR`), shut down and gone, when one runs. */
+async function endDaemon(): Promise<void> {
+	const daemon = await probeDaemon();
+	if (!daemon) return;
+	const { pid } = daemon.welcome.daemon;
+	try {
+		await daemon.request({ op: "shutdown" });
+	} finally {
+		daemon.close();
+	}
+	while (isPidAlive(pid)) await Bun.sleep(25);
 }

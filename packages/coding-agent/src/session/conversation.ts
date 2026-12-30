@@ -54,6 +54,8 @@ export interface ConversationRecord {
 	 * answer to something else that started a turn (a background job's result, a message of another agent).
 	 */
 	to?: "user" | "notice";
+	/** Set on an answer that is the first after messages a supervisor wrote in the user's voice: their numbers, oldest first. */
+	submissions?: string[];
 }
 
 /** The user's own words in one message: their text, and the question they answered when they answered one. */
@@ -229,10 +231,21 @@ export class ConversationSorter {
 	#upcoming: Upcoming = "open";
 	/** The oldest answer made since the newest user's words read: the first answer after the words before it. */
 	#unclaimed: ConversationRecord | undefined;
+	/** The oldest answer made so far, whatever words came after it: the first answer after the message being sorted. */
+	#next: ConversationRecord | undefined;
 
 	/** Takes the next older message of the branch; the record it makes, if any. */
 	add(entry: string, message: AgentMessage): ConversationRecord | undefined {
 		if (message.role === "assistant") return this.#reply(entry, message);
+		// A supervisor's message is none of the user's words: the first answer after it is the one to it.
+		if (message.role === "user" && message.sentBy !== undefined) {
+			// Read newest first: an older one goes before those already there. The user's words between them do not
+			// part it from its answer.
+			if (this.#next && message.submission !== undefined) {
+				this.#next.submissions = [message.submission, ...(this.#next.submissions ?? [])];
+			}
+			return undefined;
+		}
 		const words = userWordsOf(message);
 		if (!words) return undefined;
 		// The user wrote: a text they read last before this answered them, unless a question came between.
@@ -280,6 +293,7 @@ export class ConversationSorter {
 	#answer(record: Omit<ConversationRecord, "kind">): ConversationRecord {
 		const answer: ConversationRecord = { kind: "answer", ...record };
 		this.#unclaimed = answer;
+		this.#next = answer;
 		return answer;
 	}
 }
@@ -322,10 +336,19 @@ export async function readConversation(file: string, read: ConversationRead = {}
 	let selected = 0;
 	/** Index in `records` of the newest record the user's words have not settled yet. */
 	let unsettled = 0;
+	/**
+	 * Past its start, the read goes on only to the answer before it: the supervisor's messages between them belong to
+	 * the first answer it keeps, whatever the user wrote after them.
+	 */
+	let settling = false;
 	for await (const line of branchLines(file, read.signal)) {
 		if (line.id === read.after) afterAt = records.length;
 		const message = conversationLineMessage(line);
 		if (!message) continue;
+		if (settling) {
+			if (sorter.add(line.id, message)?.kind === "answer") break;
+			continue;
+		}
 		// The journal's own time: a queued message can carry an older one than the entry before it.
 		if (read.since !== undefined && line.type === "message" && message.timestamp < read.since) beforeSince = true;
 		const record = sorter.add(line.id, message);
@@ -339,7 +362,7 @@ export async function readConversation(file: string, read: ConversationRead = {}
 			(read.after !== undefined || read.since !== undefined) &&
 			(read.after === undefined || afterAt !== undefined) &&
 			(read.since === undefined || beforeSince);
-		if (atStart || (read.limit !== undefined && selected >= read.limit)) break;
+		if (atStart || (read.limit !== undefined && selected >= read.limit)) settling = true;
 	}
 	if (read.after !== undefined && afterAt === undefined) {
 		throw new ToolError(`No entry ${read.after} on the branch of ${file}.`);

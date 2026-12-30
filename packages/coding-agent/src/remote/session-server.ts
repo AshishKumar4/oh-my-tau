@@ -45,7 +45,11 @@ export class SessionServer implements GuestDialogHost {
 		const { quietMs } = bindSupervised(ctx.session, options.ownerQuietMs);
 		// A draft left alone for the owner's quiet time is no longer writing.
 		this.#terminal = {
-			typing: () => ctx.composer.text().trim() !== "" && Date.now() - this.#typedAt < quietMs,
+			// The draft only: a suggested next message shown in an empty composer is no writing of theirs.
+			writingUntil: () =>
+				ctx.composer.text().trim() !== "" && Date.now() - this.#typedAt < quietMs
+					? this.#typedAt + quietMs
+					: undefined,
 			// A submission of the terminal stays pending through the turn it starts: only before that turn does it wait.
 			pending: () => ctx.hasPendingSubmission() && !ctx.session.isStreaming,
 		};

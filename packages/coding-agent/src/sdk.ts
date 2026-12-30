@@ -6710,9 +6710,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				sessionManager.getSessionFile() ?? null,
 				registeredAgentRef,
 			) ||
-			!agentRegistry.setStatus(resolvedAgentId, "running", registeredAgentRef)
+			// A root is idle until a run opens: its ref mirrors its own runs from here (the room, agent:// and the
+			// rosters read it). A subagent's run is opened, and mirrored, by whoever launched it.
+			!agentRegistry.setStatus(
+				resolvedAgentId,
+				agentKind === MAIN_AGENT_RULE_NAME && session.runStartedAt === undefined ? "idle" : "running",
+				registeredAgentRef,
+			)
 		) {
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
+		}
+		if (agentKind === MAIN_AGENT_RULE_NAME) {
+			disposeCallbacks.add(agentRegistry.syncSessionStatus(resolvedAgentId, session));
 		}
 		hasRegistered = true;
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,

@@ -5,8 +5,8 @@
  */
 import { createConnection, type Socket } from "node:net";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { lineReader } from "../irc/mesh-protocol";
-import type { MeshPeer } from "../irc/mesh-protocol";
+import { lineReader, type MeshPeer } from "../irc/mesh-protocol";
+import type { SupervisorSayPasses } from "../modes/rpc/wire/rpc-wire.generated";
 import { sessionEndpoint } from "../remote/session-endpoint";
 import { ToolError } from "../tools/tool-errors";
 import type { Admission } from "./supervised";
@@ -91,7 +91,15 @@ export interface SayRequest extends Admission {
 }
 
 /** A session's answer that refuses what a supervisor asked, with its reason. */
-export class Refused extends ToolError {}
+export class Refused extends ToolError {
+	/** How it passes by itself, when it does: with the session's next answer, or at a time. */
+	readonly passes: SupervisorSayPasses | undefined;
+
+	constructor(message: string, passes?: SupervisorSayPasses) {
+		super(message);
+		this.passes = passes;
+	}
+}
 
 /**
  * How a supervisor reaches the sessions it owns. A refusal of theirs is {@link Refused}; any other failure means no
@@ -123,7 +131,7 @@ export const socketCourier: Courier = {
 	async assign(peer, request, current) {
 		const data = await exchange(peer, { type: "supervise_assign", ...request }, current);
 		if (!isRecord(data) || typeof data.token !== "string" || typeof data.since !== "number") {
-			throw new ToolError(`${nameOf(peer)} gave no token.`);
+			throw new ToolError("It gave no token.");
 		}
 		return { token: data.token, since: data.since };
 	},
@@ -131,7 +139,8 @@ export const socketCourier: Courier = {
 		await exchange(peer, { type: "supervise_release", ...request }, current);
 	},
 	async say(peer, request, current) {
-		await exchange(peer, { type: "supervisor_say", ...request }, current);
+		const data = await exchange(peer, { type: "supervisor_say", ...request }, current);
+		if (isRecord(data) && typeof data.refused === "string") throw new Refused(data.refused, passesOf(data.passes));
 	},
 };
 
@@ -139,15 +148,16 @@ async function exchange(peer: MeshPeer, command: Frame & { type: string }, curre
 	using link = new SessionLink(peer.pid);
 	const { supportsSupervision } = await link.ready();
 	if (!supportsSupervision) {
-		throw new Refused(`${nameOf(peer)} runs an omp that takes no supervisor: it is read only for you.`);
+		throw new Refused("It runs an omp that takes no supervisor: it is read only for you.");
 	}
 	// Asked right before it goes: what changed while the line opened sends nothing.
 	if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
 	const answer = await link.call(command);
-	if (!answer.success) throw new Refused(`${nameOf(peer)} did not take it: ${answer.error}`);
+	if (!answer.success) throw new Refused(`It did not take it: ${answer.error}`);
 	return answer.data;
 }
 
-function nameOf(peer: MeshPeer): string {
-	return peer.title ?? peer.sessionId?.slice(0, 8) ?? `process ${peer.pid}`;
+function passesOf(value: unknown): SupervisorSayPasses | undefined {
+	if (!isRecord(value)) return undefined;
+	return typeof value.at === "number" ? { at: value.at } : {};
 }

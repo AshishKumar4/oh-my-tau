@@ -56,6 +56,8 @@ export interface Ledger {
 	read?: { entry: string; at: number };
 	/** The message after it, read in part: how many of its characters. */
 	partial?: { entry: string; chars: number };
+	/** Findings that wait for the beat, of the item they are of: they outlast a restart until they were told. */
+	waiting?: { text: string; at: number; item?: string }[];
 }
 
 function isSaid(value: unknown): value is Said {
@@ -94,7 +96,12 @@ export function isLedger(value: unknown): value is Ledger {
 		(value.partial === undefined ||
 			(isRecord(value.partial) &&
 				typeof value.partial.entry === "string" &&
-				typeof value.partial.chars === "number"))
+				typeof value.partial.chars === "number")) &&
+		(value.waiting === undefined ||
+			(Array.isArray(value.waiting) &&
+				value.waiting.every(
+					each => isSaid(each) && isRecord(each) && (each.item === undefined || typeof each.item === "string"),
+				)))
 	);
 }
 
@@ -117,6 +124,66 @@ export function byPriority(a: LedgerItem, b: LedgerItem): number {
 const SINK_MS = 24 * 60 * 60_000;
 const KEPT_ASKS = 3;
 
+/** One item whole, as the supervisor reads it: its request, claim, proof, figures, what was announced; closed, why. */
+export function shownItem(item: LedgerItem, when: (at: number) => string): string {
+	const quote = (said: Said) => `"${cut(said.text, QUOTE_CHARS)}"`;
+	if (item.closed) return `- ${item.name}: closed ${when(item.closed.at)}: ${cut(item.closed.text, QUOTE_CHARS)}`;
+	const asked = (item.asked ?? 1) > 1 ? `asked ${item.asked} times, last` : "asked";
+	const parts = [`- ${item.name}: ${asked} ${when(item.request.at)}: ${quote(item.request)}`];
+	if (item.claim) parts.push(`  claims ${when(item.claim.at)}: ${quote(item.claim)}`);
+	parts.push(
+		item.proof ? `  proof seen ${when(item.proof.at)}: ${cut(item.proof.text, QUOTE_CHARS)}` : "  proof seen: none",
+	);
+	const figures = item.figures?.slice(-3);
+	if (figures?.length)
+		parts.push(`  figures: ${figures.map(each => `${cut(each.text, 80)} (${when(each.at)})`).join(", ")}`);
+	if (item.due) parts.push(`  announced ${when(item.due.said)}: ${quote(item.due)}, due ${when(item.due.at)}`);
+	if (item.raised !== undefined) parts.push(`  you raised it ${when(item.raised)}`);
+	parts.push(`  last moved ${when(item.moved)}`);
+	return parts.join("\n");
+}
+
+/** One open item in a line: how often and when it was asked, and where it stands, without the words. */
+export function shortItem(item: LedgerItem, when: (at: number) => string): string {
+	const asked =
+		(item.asked ?? 1) > 1
+			? `asked ${item.asked} times, last ${when(item.request.at)}`
+			: `asked ${when(item.request.at)}`;
+	const facts = [
+		asked,
+		item.claim ? `claims ${when(item.claim.at)}` : undefined,
+		item.proof ? `proof seen ${when(item.proof.at)}` : "no proof seen",
+		item.figures?.length ? `figure ${cut(item.figures.at(-1)!.text, 40)}` : undefined,
+		item.due ? `due ${when(item.due.at)}` : undefined,
+		item.raised !== undefined ? `you raised it ${when(item.raised)}` : undefined,
+	].filter(Boolean);
+	return `- ${item.name}: ${facts.join("; ")}`;
+}
+
+/** The open items in the order they are read: what the owner asked for last and most often first; those sunk apart. */
+function openItems(items: readonly LedgerItem[], now: number): { shown: LedgerItem[]; sunk: LedgerItem[] } {
+	const isSunk = (item: LedgerItem) => now - item.moved > SINK_MS && (item.asked ?? 1) < KEPT_ASKS;
+	const open = items.filter(item => !item.closed).toSorted(byPriority);
+	return { shown: open.filter(item => !isSunk(item)), sunk: open.filter(isSunk) };
+}
+
+/** The tail of a rendered ledger: the sunk ones by name, within `room`, and how many are closed. */
+function ledgerTail(
+	items: readonly LedgerItem[],
+	sunk: readonly LedgerItem[],
+	when: (at: number) => string,
+	room: number,
+): string[] {
+	const lines: string[] = [];
+	if (sunk.length > 0) {
+		const names = sunk.map(item => `${item.name} (${when(item.moved)})`).join(", ");
+		lines.push(cut(`Quiet for a day or past the room, by name: ${names}`, Math.max(0, room - 60)));
+	}
+	const closed = items.filter(item => item.closed).length;
+	if (closed > 0) lines.push(`${closed} closed.`);
+	return lines;
+}
+
 /**
  * The ledger as the supervisor reads it at `now`, within `chars`: its open items, what the owner asked for last and
  * most often first, whole while they fit in most of it, each quote cut to {@link QUOTE_CHARS}; by name those without a
@@ -129,32 +196,11 @@ export function shownLedger(
 	now: number,
 	chars = CONTEXT_CHARS,
 ): string {
-	const quote = (said: Said) => `"${cut(said.text, QUOTE_CHARS)}"`;
-	const open = items.filter(item => !item.closed).toSorted(byPriority);
-	const isSunk = (item: LedgerItem) => now - item.moved > SINK_MS && (item.asked ?? 1) < KEPT_ASKS;
+	const { shown, sunk } = openItems(items, now);
 	const lines: string[] = [];
-	const sunk: LedgerItem[] = [];
 	let used = 0;
-	for (const item of open) {
-		if (isSunk(item)) {
-			sunk.push(item);
-			continue;
-		}
-		const asked = (item.asked ?? 1) > 1 ? `asked ${item.asked} times, last` : "asked";
-		const parts = [`- ${item.name}: ${asked} ${when(item.request.at)}: ${quote(item.request)}`];
-		if (item.claim) parts.push(`  claims ${when(item.claim.at)}: ${quote(item.claim)}`);
-		parts.push(
-			item.proof
-				? `  proof seen ${when(item.proof.at)}: ${cut(item.proof.text, QUOTE_CHARS)}`
-				: "  proof seen: none",
-		);
-		const figures = item.figures?.slice(-3);
-		if (figures?.length)
-			parts.push(`  figures: ${figures.map(each => `${cut(each.text, 80)} (${when(each.at)})`).join(", ")}`);
-		if (item.due) parts.push(`  announced ${when(item.due.said)}: ${quote(item.due)}, due ${when(item.due.at)}`);
-		if (item.raised !== undefined) parts.push(`  you raised it ${when(item.raised)}`);
-		parts.push(`  last moved ${when(item.moved)}`);
-		const text = parts.join("\n");
+	for (const item of shown) {
+		const text = shownItem(item, when);
 		if (used + text.length > chars * 0.8) {
 			sunk.push(item);
 			continue;
@@ -162,11 +208,29 @@ export function shownLedger(
 		used += text.length + 1;
 		lines.push(text);
 	}
-	if (sunk.length > 0) {
-		const names = sunk.map(item => `${item.name} (${when(item.moved)})`).join(", ");
-		lines.push(cut(`Quiet for a day or past the room, by name: ${names}`, Math.max(0, chars - used - 60)));
+	lines.push(...ledgerTail(items, sunk, when, chars - used));
+	return lines.join("\n") || "empty";
+}
+
+/** The ledger in short, within `chars`: each open item in a line, the sunk ones by name, the closed ones counted. */
+export function shortLedger(
+	items: readonly LedgerItem[],
+	when: (at: number) => string,
+	now: number,
+	chars = CONTEXT_CHARS,
+): string {
+	const { shown, sunk } = openItems(items, now);
+	const lines: string[] = [];
+	let used = 0;
+	for (const item of shown) {
+		const text = shortItem(item, when);
+		if (used + text.length > chars * 0.8) {
+			sunk.push(item);
+			continue;
+		}
+		used += text.length + 1;
+		lines.push(text);
 	}
-	const closed = items.length - open.length;
-	if (closed > 0) lines.push(`${closed} closed.`);
+	lines.push(...ledgerTail(items, sunk, when, chars - used));
 	return lines.join("\n") || "empty";
 }

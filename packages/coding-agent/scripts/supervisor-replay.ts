@@ -185,7 +185,6 @@ async function run(): Promise<void> {
 			conversation: SESSION_ID,
 			supervisor: session.sessionId,
 			now: clock,
-			typing: false,
 			waiting: false,
 			owner: owner && { entry: owner.entry, at: owner.at },
 			asking: last?.kind === "answer" && last.ending === "ask",
@@ -208,7 +207,7 @@ async function run(): Promise<void> {
 				// One it took already is answered the same, and taken once.
 				if (sent.some(each => each.submission === request.submission)) return;
 				const decision = admission(request, facts(request.item));
-				if ("refused" in decision) throw new Refused(`${values.title} did not take it: ${decision.refused}`);
+				if ("refused" in decision) throw new Refused(decision.refused, decision.passes);
 				sent.push({
 					at: clock,
 					submission: request.submission,

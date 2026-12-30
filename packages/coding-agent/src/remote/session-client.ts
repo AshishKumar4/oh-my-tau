@@ -38,6 +38,7 @@ import { EMPTY_MESSAGE_REFUSAL } from "../session/queued-messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
+import { idEnd, sessionName } from "../supervisor/names";
 import { type Supervised, supervisedOf, type Terminal } from "../supervisor/supervised";
 import { Follower } from "./follower";
 
@@ -245,17 +246,24 @@ export class SessionClient {
 				return this.#removeNumbered(id, command.submission);
 
 			case "supervise_assign": {
-				const held = await this.#supervised(command).assign(command);
+				// The room as it is at each check, before and after the file is there.
+				const held = await this.#supervised(command).assign(
+					command,
+					conversation =>
+						agentMesh()
+							?.peers({ allProjects: true })
+							.find(peer => peer.sessionId === conversation)?.supervisedBy?.supervisor,
+				);
 				agentMesh()?.republish();
-				const by = agentMesh()
-					?.peers({ allProjects: true })
-					.find(peer => peer.sessionId === command.supervisor);
-				this.#ctx.showStatus(`Supervised by ${by?.title ?? command.supervisor.slice(0, 8)} from now on.`);
+				this.#ctx.showStatus(`Supervised by ${this.#supervisorName(command.supervisor)} from now on.`);
 				return rpcSuccess(id, command.type, held);
 			}
 			case "supervise_release":
-				await this.#supervised(command).release(command);
-				agentMesh()?.republish();
+				if (await this.#supervised(command).release(command)) {
+					agentMesh()?.republish();
+					// As quiet as its start.
+					this.#ctx.showStatus(`No longer supervised by ${this.#supervisorName(command.supervisor)}.`);
+				}
 				return rpcSuccess(id, command.type);
 			case "supervisor_say":
 				return this.#supervisorSay(command);
@@ -309,6 +317,13 @@ export class SessionClient {
 		}
 	}
 
+	/** The supervisor's conversation `supervisor` as the room names it among the sessions. */
+	#supervisorName(supervisor: string): string {
+		const peers = agentMesh()?.peers({ allProjects: true }) ?? [];
+		const by = peers.find(peer => peer.sessionId === supervisor);
+		return by ? sessionName(by, peers) : idEnd({ sessionId: supervisor });
+	}
+
 	#supervised(command: RpcCommand): Supervised {
 		const supervised = supervisedOf(this.#ctx.session);
 		if (!supervised) throw new Error(`${command.type}: this session takes no supervisor`);
@@ -326,15 +341,16 @@ export class SessionClient {
 			const supervised = this.#supervised(command);
 			// One the session took, on its way or written: the same answer, and nothing more (CONTRACT 3c). One let in
 			// whose delivery failed is neither, and is let in anew.
-			if (this.#ctx.session.taken.knows(submission)) return rpcSuccess(id, type);
+			if (this.#ctx.session.taken.knows(submission)) return rpcSuccess(id, type, {});
 			const admitted = supervised.admit(command, this.#terminal);
-			if ("refused" in admitted) return rpcError(id, type, admitted.refused);
+			// Not now, and whether it passes by itself: an answer, not a failure.
+			if ("refused" in admitted) return rpcSuccess(id, type, admitted);
 			// Taken as a numbered message is (CONTRACT 3c): on its way until its entry is written, or it is dropped.
 			const release = this.#ctx.session.taken.take(submission, message);
 			let answer: RpcResponse;
 			try {
 				await this.#deliver(message, undefined, "steer", { submission, sentBy: admitted.supervisor });
-				answer = rpcSuccess(id, type);
+				answer = rpcSuccess(id, type, {});
 			} catch (error) {
 				answer = rpcError(id, type, toError(error).message);
 			}

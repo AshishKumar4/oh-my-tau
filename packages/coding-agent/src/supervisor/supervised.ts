@@ -7,13 +7,14 @@
  * holds, on whatever branch the session is, so going back to an older one does not bring back a revoked supervisor.
  * The supervisor gets a token here, and only a message with it and the supervisor's own conversation id is a
  * supervisor's: this session sets `sentBy` itself, from the record; a fork of the supervisor, another conversation, has
- * none. No chains: a session that supervises others cannot be supervised, and one that is supervised cannot supervise,
- * each side knowing it from its own records, whether the other runs or not.
+ * none. A supervisor is a session like any other, and may have its own: only nobody supervises itself, also not
+ * through the supervisors above its own.
  */
 import * as crypto from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { conversationEntryMessage, userWordsOf } from "../session/conversation";
+import type { SupervisorSayPasses } from "../modes/rpc/wire/rpc-wire.generated";
 import type { SessionEntry } from "../session/session-entries";
 import { supervisionOf } from "./supervision";
 
@@ -86,8 +87,8 @@ export interface ReceiverFacts {
 	/** The supervisor whose token the message carries, when it is this session's supervisor now. */
 	supervisor: string | undefined;
 	now: number;
-	/** The owner is writing there. */
-	typing: boolean;
+	/** The owner is writing there: until when their draft counts as writing, left alone. */
+	writingUntil?: number;
 	/** A message of the owner's waits to be taken there. */
 	waiting: boolean;
 	/** The newest of the owner's own words there. */
@@ -98,32 +99,39 @@ export interface ReceiverFacts {
 	outstanding: boolean;
 }
 
-/** A supervisor's message let in, as the supervisor's; or why not. */
-export type Decision = { supervisor: string } | { refused: string };
+/** A supervisor's message let in, as the supervisor's; or why not, and how that passes when it passes by itself. */
+export type Decision = { supervisor: string } | { refused: string; passes?: SupervisorSayPasses };
 
 /**
  * Whether a supervisor's message may go in now. One rule, wherever the facts come from: the session itself, or a
  * replay of one.
  */
 export function admission(request: Admission, facts: ReceiverFacts, quietMs = OWNER_QUIET_MS): Decision {
-	const refused = (why: string): Decision => ({ refused: why });
+	// What lasts; what passes with the session's next answer; what passes at a time.
+	const refused = (why: string, passes?: SupervisorSayPasses): Decision => ({
+		refused: why,
+		...(passes && { passes }),
+	});
 	if (request.conversation !== facts.conversation) return refused("Another conversation is open there now.");
 	if (facts.supervisor === undefined) return refused("You do not supervise this session (any more).");
-	if (facts.typing) return refused("The owner is writing there now.");
-	if (facts.waiting) return refused("A message waits there to be taken.");
+	if (facts.writingUntil !== undefined) return refused("The owner is writing there now.", { at: facts.writingUntil });
+	if (facts.waiting) return refused("A message waits there to be taken.", {});
 	const { owner } = facts;
 	if (owner && facts.now - owner.at < quietMs) {
 		const ago = Math.floor((facts.now - owner.at) / 60_000);
-		const wait = Math.ceil((quietMs - (facts.now - owner.at)) / 60_000);
-		return refused(`The owner wrote there ${ago} minutes ago: wait ${wait} more minutes.`);
+		return refused(`The owner wrote there ${ago} minutes ago.`, { at: owner.at + quietMs });
 	}
-	if (owner && owner.entry !== request.read) return refused("The owner wrote there what you have not read yet.");
-	if (facts.asking) return refused("Its agent waits for the owner's answer to a question.");
+	// Its own read ends this one: nothing of the session's does.
+	if (owner && owner.entry !== request.read) {
+		return refused("The owner wrote there what you have not read yet: read their words now, then decide.");
+	}
+	if (facts.asking) return refused("Its agent waits for the owner's answer to a question.", {});
 	if (facts.outstanding) {
 		return refused(
 			request.item
 				? `Your last message about "${request.item}" has had no answer yet.`
 				: "Your last message has had no answer yet.",
+			{},
 		);
 	}
 	return { supervisor: facts.supervisor };
@@ -131,8 +139,8 @@ export function admission(request: Admission, facts: ReceiverFacts, quietMs = OW
 
 /** What the terminal of the supervised session tells of its owner. */
 export interface Terminal {
-	/** The owner is writing a message in it. */
-	typing(): boolean;
+	/** Until when the owner counts as writing a message in it: their draft, left alone that long, is no longer writing. */
+	writingUntil(): number | undefined;
 	/** A message of theirs is accepted there and has not started its turn yet. */
 	pending(): boolean;
 }
@@ -183,20 +191,25 @@ export class Supervised {
 	/**
 	 * Makes `supervisor` the supervisor of `conversation`, this session's, in place of `prior` (null: none), and gives
 	 * it its token and since when it holds. Refused when another conversation is open, when another holds it than
-	 * `prior`, when this session supervises others, and for itself: no chains, by this session's own records. Checked
-	 * again once the file is there, right before the record is written.
+	 * `prior`, and when this session is `supervisor` or stands above it: `supervisorOf` tells who supervises a running
+	 * conversation, as the room shows it. Checked again once the file is there, right before the record is written.
 	 */
-	async assign(request: { supervisor: string; conversation: string; prior: string | null }): Promise<{
-		token: string;
-		since: number;
-	}> {
+	async assign(
+		request: { supervisor: string; conversation: string; prior: string | null },
+		supervisorOf: (conversation: string) => string | undefined = () => undefined,
+	): Promise<{ token: string; since: number }> {
 		const check = () => {
 			const { supervisor, conversation, prior } = request;
 			if (conversation !== this.#conversation) throw new Error("Another conversation is open there now.");
-			if (supervisor === conversation) throw new Error("A session cannot supervise itself.");
-			const own = supervisionOf(this.#session.sessionManager.getEntriesView(), conversation);
-			if (own && own.owns.length > 0)
-				throw new Error("It supervises other sessions itself: it cannot be supervised.");
+			// Nobody supervises itself, also not through the supervisors above its supervisor: whom this session owns it
+			// knows from its own journal, the rest the room tells.
+			const owns = supervisionOf(this.#session.sessionManager.getEntriesView(), conversation)?.owns ?? [];
+			const above = (id: string) => (owns.some(each => each.sessionId === id) ? conversation : supervisorOf(id));
+			const seen = new Set<string>();
+			for (let at: string | undefined = supervisor; at && !seen.has(at); at = above(at)) {
+				if (at === conversation) throw new Error("It would supervise itself: it stands above that supervisor.");
+				seen.add(at);
+			}
 			const holder = this.#record()?.supervisor ?? null;
 			if (holder !== prior) {
 				throw new Error(
@@ -220,9 +233,9 @@ export class Supervised {
 
 	/**
 	 * Ends the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another holds it now,
-	 * or another conversation is open. Checked again once the file is there.
+	 * or another conversation is open. Checked again once the file is there. True when it ended it.
 	 */
-	async release(request: { supervisor: string; conversation: string; token: string }): Promise<void> {
+	async release(request: { supervisor: string; conversation: string; token: string }): Promise<boolean> {
 		const holds = () => {
 			const record = this.#record();
 			return (
@@ -231,10 +244,11 @@ export class Supervised {
 				record.token === digest(request.token)
 			);
 		};
-		if (!holds()) return;
+		if (!holds()) return false;
 		await this.#session.sessionManager.ensureOnDisk();
-		if (!holds()) return;
+		if (!holds()) return false;
 		await this.#write({ supervised: request.conversation, supervisor: null, since: Date.now() });
+		return true;
 	}
 
 	/** Appended and on disk before anyone is told. */
@@ -260,7 +274,7 @@ export class Supervised {
 						? request.supervisor
 						: undefined,
 				now: Date.now(),
-				typing: terminal.typing(),
+				writingUntil: terminal.writingUntil(),
 				waiting: terminal.pending() || this.#isOnItsWay(),
 				owner: newestOwnerWords(branch),
 				asking: this.#isAsking(),

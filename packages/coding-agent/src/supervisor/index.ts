@@ -4,6 +4,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { agentMesh } from "../irc/mesh";
+import type { MeshPeer } from "../irc/mesh-protocol";
 import type { AgentSession } from "../session/agent-session";
 import { Supervisor } from "./supervisor";
 
@@ -14,9 +15,15 @@ export function supervisorOf(session: AgentSession): Supervisor | undefined {
 	return supervisors.get(session);
 }
 
-/** Lets `session` supervise: it takes up what its journal records, and owns what `/supervise` assigns. */
-export function bindSupervisor(session: AgentSession): () => void {
-	const supervisor = new Supervisor(session, { room: () => agentMesh()?.peers({ allProjects: true }) ?? [] });
+/**
+ * Lets `session` supervise: it takes up what its journal records, and owns what `/supervise` assigns. `room`: the
+ * sessions it sees, the agent mesh's of every project unless given.
+ */
+export function bindSupervisor(
+	session: AgentSession,
+	room: () => MeshPeer[] = () => agentMesh()?.peers({ allProjects: true }) ?? [],
+): () => void {
+	const supervisor = new Supervisor(session, { room });
 	supervisors.set(session, supervisor);
 	const start = () =>
 		void supervisor

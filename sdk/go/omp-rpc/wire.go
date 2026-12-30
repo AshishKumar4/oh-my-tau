@@ -8165,6 +8165,27 @@ func (v RpcResponse) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"response"`, nil)
 }
 
+// How a refused supervisor's message may go: once the session answered, or at `at`.
+type SupervisorSayPasses struct {
+	// Unix ms when time alone ends the refusal; absent: it passes with the session's next answer.
+	At *float64 `json:"at,omitempty"`
+}
+
+func (v *SupervisorSayPasses) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SupervisorSayPasses", v.decodeFrom)
+}
+
+func (v *SupervisorSayPasses) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SupervisorSayPasses
+	d := fieldDecoder{raw: raw, owner: "SupervisorSayPasses"}
+	d.optional("at", &out.At)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type ToolLoadMode string
 
 const (
@@ -8719,6 +8740,29 @@ func (v *SuperviseAssignResult) decodeFrom(raw map[string]json.RawMessage) error
 	d := fieldDecoder{raw: raw, owner: "SuperviseAssignResult"}
 	d.required("token", &out.Token)
 	d.required("since", &out.Since)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SupervisorSayResult struct {
+	// Why it was not let in; absent when it was.
+	Refused *string `json:"refused,omitempty"`
+	// Present when the refusal passes by itself.
+	Passes *SupervisorSayPasses `json:"passes,omitempty"`
+}
+
+func (v *SupervisorSayResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SupervisorSayResult", v.decodeFrom)
+}
+
+func (v *SupervisorSayResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SupervisorSayResult
+	d := fieldDecoder{raw: raw, owner: "SupervisorSayResult"}
+	d.optional("refused", &out.Refused)
+	d.optional("passes", &out.Passes)
 	if d.err != nil {
 		return d.err
 	}
@@ -9470,7 +9514,7 @@ type SuperviseAssignCommand struct {
 	Prior        *string `json:"prior"`
 }
 
-// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
+// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, and when this session would supervise itself: it is `supervisor`, or stands above it in the room's `supervisedBy`. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
 func (c Commands) SuperviseAssign(ctx context.Context, p SuperviseAssignCommand) (SuperviseAssignResult, error) {
 	var out SuperviseAssignResult
 	err := c.call(ctx, "supervise_assign", p, 0, &out)
@@ -9500,9 +9544,11 @@ type SupervisorSayCommand struct {
 	Item         *string `json:"item,omitempty"`
 }
 
-// SupervisorSay sends "supervisor_say": A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
-func (c Commands) SupervisorSay(ctx context.Context, p SupervisorSayCommand) error {
-	return c.call(ctx, "supervisor_say", p, 0, nil)
+// SupervisorSay sends "supervisor_say": A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A refusal is `refused`, why, and `passes` when it passes by itself: with the session's next answer, or at `passes.at` (Unix ms) when time alone ends it; the message is not kept, and goes only when sent again. A `submission` the session knows already is answered as taken, once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+func (c Commands) SupervisorSay(ctx context.Context, p SupervisorSayCommand) (SupervisorSayResult, error) {
+	var out SupervisorSayResult
+	err := c.call(ctx, "supervisor_say", p, 0, &out)
+	return out, err
 }
 
 // EditQueuedMessageCommand holds the parameters of "edit_queued_message".

@@ -30,6 +30,7 @@ import type { AvailableSlashCommandSource } from "../../slash-commands/available
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { AgentProgress } from "../../task/task-details";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
+import type { SupervisorSayPasses } from "./wire/rpc-wire.generated";
 import type { SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "../../task";
 import type { TodoPhase } from "../../tools/details/todo";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
@@ -748,7 +749,14 @@ export type RpcResponse =
 			data: { token: string; since: number };
 	  }
 	| { id?: string; type: "response"; command: "supervise_release"; success: true }
-	| { id?: string; type: "response"; command: "supervisor_say"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "supervisor_say";
+			success: true;
+			/** `{}` when let in; why not and how that passes when refused. */
+			data: { refused?: string; passes?: SupervisorSayPasses };
+	  }
 	| {
 			id?: string;
 			type: "response";

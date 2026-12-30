@@ -15,7 +15,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { cleanText } from "./agent-common";
 
 export interface IrcMessage {
-	readonly kind: "incoming" | "autoreply" | "relay" | "workpool";
+	/** `supervisor`: a supervisor's message in the user's voice, whole, under that word alone. */
+	readonly kind: "incoming" | "autoreply" | "relay" | "workpool" | "supervisor";
 	readonly from?: string;
 	readonly to?: string;
 	readonly body?: string;
@@ -39,6 +40,8 @@ export function ircTitle(card: IrcMessage, theme: Theme): string {
 			return `Pool ${cleanText(card.pool?.trim() || "?")} ${theme.symbols.symbol("nav.selected")} ${to}`;
 		case "relay":
 			return `IRC ${from} ${theme.symbols.symbol("nav.selected")} ${to}`;
+		case "supervisor":
+			return "supervisor";
 	}
 }
 
@@ -60,7 +63,7 @@ export function IrcMessageCard(props: { readonly message: IrcMessage; readonly e
 			chatPart="note"
 			tone="info"
 			head={() => [{ s: "toolTitle strong", t: ircTitle(card, currentTheme()) }, ...tail]}
-			collapsible={body.trim().length > 0}
+			collapsible={body.trim().length > 0 && card.kind !== "supervisor"}
 			preview={{ lines: 3 }}
 			term={() => ({ message: card, expanded: expanded?.() === true })}
 		>

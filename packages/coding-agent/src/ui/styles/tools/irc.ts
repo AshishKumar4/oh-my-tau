@@ -1,4 +1,7 @@
-/** `omp.irc.*` cards: a head line, then the message lines behind a dim quote rail, capped while collapsed. */
+/**
+ * `omp.irc.*` cards: a head line, then the message lines behind a dim quote rail, capped while collapsed; a
+ * supervisor's message never is.
+ */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { elapsedAt } from "@oh-my-pi/pi-tui/term/painters/elapsed";
@@ -62,7 +65,9 @@ function paintIrcCard(node: UiNode, cx: PaintContext): Block {
 	if (meta.length > 0) line += ` ${theme.fg("dim", meta.join(" · "))}`;
 	const rows = [line];
 	const md = children.find(child => child.kind === "md");
-	if (md) rows.push(...bodyRows(cx, (md.props() as { text?: string }).text ?? "", props.term?.expanded === true));
+	// What a supervisor wrote in the user's name is read whole, as the user's own prompt is.
+	const whole = props.term?.expanded === true || props.term?.message?.kind === "supervisor";
+	if (md) rows.push(...bodyRows(cx, (md.props() as { text?: string }).text ?? "", whole));
 	return { rows: rows.map(row => truncate(row, cx.width)) };
 }
 
