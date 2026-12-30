@@ -31,8 +31,9 @@ permissions:
    contents: read
 
 env:
-   # The Swift core of the apps that is measured against: the Mac app the release builds.
-   OMPKIT: 6998f7bfbbc7f79c6214125bde41d2062b955f4c
+   # The Swift core of the apps that is measured against: the last one before the shared core replaced it (omoi-ios
+   # mac-perf), which the apps' Session was until slice 1.
+   OMPKIT: 74facecae9aba1e09308e958597ece579d965716
    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
    MACOSX_DEPLOYMENT_TARGET: "15.0"
 
