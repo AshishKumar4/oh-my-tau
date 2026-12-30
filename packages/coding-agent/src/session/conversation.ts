@@ -54,6 +54,8 @@ export interface ConversationRecord {
 	 * answer to something else that started a turn (a background job's result, a message of another agent).
 	 */
 	to?: "user" | "notice";
+	/** Set on the first answer after a message a supervisor wrote in the user's voice: that message's number. */
+	submission?: string;
 }
 
 /** The user's own words in one message: their text, and the question they answered when they answered one. */
@@ -233,6 +235,11 @@ export class ConversationSorter {
 	/** Takes the next older message of the branch; the record it makes, if any. */
 	add(entry: string, message: AgentMessage): ConversationRecord | undefined {
 		if (message.role === "assistant") return this.#reply(entry, message);
+		// A supervisor's message is none of the user's words: the first answer after it is the one to it.
+		if (message.role === "user" && message.sentBy !== undefined) {
+			if (this.#unclaimed && message.submission !== undefined) this.#unclaimed.submission = message.submission;
+			return undefined;
+		}
 		const words = userWordsOf(message);
 		if (!words) return undefined;
 		// The user wrote: a text they read last before this answered them, unless a question came between.

@@ -417,6 +417,9 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			"the answer",
 		);
 		expect((await owned.users()).filter(user => user.text === "Status?")).toHaveLength(1);
+		// The answer that ended the turn it went into carries its number.
+		const reply = (await readConversation(owned.file)).find(record => record.text === "Understood: Status?");
+		expect(reply?.submission).toBe("s-3");
 		// Its terminal shows it as the supervisor's, never as the owner's own prompt: live after the turn, and resumed.
 		const shownAsSupervisors = (screen: string[]) => {
 			const body = screen.findIndex(row => row.trimEnd().endsWith("Status?"));
@@ -442,7 +445,10 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		await owned.type("Done typing.");
 		await until(async () => (await owned.users()).some(user => user.text === "Done typing."), "the owner's message");
 		await Bun.sleep(300);
-		expect(error(await client.call({ ...said, submission: "s-6" }))).toContain("not read");
+		const unread = await client.call({ ...said, submission: "s-6" });
+		expect(error(unread)).toContain("not read");
+		// The supervisor's own read ends it, nothing of the session's: it passes by nothing else.
+		expect(isRecord(unread.data) && unread.data.passes).toBeUndefined();
 
 		// A supervisor's words are never a command: "/compact" goes in as words, and nothing compacts.
 		const newest = (await readConversation(owned.file, { kinds: ["user"] })).at(-1)!.entry;
@@ -990,14 +996,22 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				await agent.prompt("Look after Child.");
 				expect(session.said.map(each => each.item)).toEqual(["tabs"]);
 				expect(results(agent).at(-1)).toContain("You are woken when it is free");
-				// The session answers: the supervisor is woken with what it sees now, and decides to send it.
+				// The session answers, another turn than the one the message went into: the refusal passed, and the
+				// supervisor is woken with what it sees now, and decides to send it.
 				replies.push({ content: [correct("docs", "Write the docs.", "And the docs.")] });
-				records.push(answer("a1", "Tabs are in.", Date.now() + 1_000));
+				records.push(answer("a1", "The build is green.", Date.now() + 1_000));
 				await supervisor.look();
 				const woken = JSON.stringify(agent.agent.state.messages);
-				expect(woken).toContain('answered your message about \\"tabs\\"');
 				expect(woken).toContain("is free again");
+				expect(woken).not.toContain("answered your message");
 				expect(session.said.map(each => each.item)).toEqual(["tabs", "docs"]);
+				// The answer to the turn its message about the docs went into, by its number, wakes it too.
+				records.push({
+					...answer("a2", "Docs are in.", Date.now() + 2_000),
+					submission: session.said[1]!.submission,
+				});
+				await supervisor.look();
+				expect(JSON.stringify(agent.agent.state.messages)).toContain('answered your message about \\"docs\\"');
 			} finally {
 				supervisor.close();
 				await agent.dispose();
@@ -1038,6 +1052,10 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				expect(ledger).toContain("Port 5433 is set everywhere now");
 				await expect(supervisor.note("Child", "port", { claim: "Port 5433 is set nowhere" })).rejects.toThrow(
 					"nor a question it asked",
+				);
+				// An id it no longer owns names no other session, whatever name stands beside it.
+				await expect(supervisor.note("Child (gone-1)", "port", { proof: "Seen." })).rejects.toThrow(
+					"You do not own gone-1",
 				);
 			} finally {
 				supervisor.close();

@@ -823,13 +823,15 @@ export class Supervisor {
 		const now = this.#now();
 		const answer = records.findLast(record => record.kind === "answer");
 		const wakes: Wake[] = [];
-		const said = this.#said(epoch, owned).at(-1);
-		if (said?.item && answer && answer.at > said.at && owned.answerTold !== said.submission) {
+		// Its own message of this assignment, by its number: the answer that ended the turn it went into.
+		const said = this.#said(epoch, owned).findLast(each => each.assignment === owned.since);
+		const reply = said && records.find(record => record.kind === "answer" && record.submission === said.submission);
+		if (said?.item && reply && owned.answerTold !== said.submission) {
 			owned.answerTold = said.submission;
 			const item = owned.ledger.find(each => each.name === said.item);
 			wakes.push({
 				text: `${name} answered your message about "${said.item}" of ${localMinute(said.at)}.`,
-				at: answer.at,
+				at: reply.at,
 				item,
 			});
 		}
@@ -1291,19 +1293,22 @@ export class Supervisor {
 
 	/** An owned session by its id or title, or both as its blocks show them; refused for one not owned. */
 	#find(epoch: Epoch, target: string): Owned {
-		const wanted = target.trim().toLowerCase();
+		const wanted = target.trim();
 		const owned = [...epoch.owned.values()];
-		const found =
-			owned.find(each => wanted.includes(each.sessionId.toLowerCase())) ??
-			owned.find(each => {
-				const name = this.#name(each).toLowerCase();
-				return wanted === name || wanted.startsWith(`${name} (`);
-			});
-		if (!found) {
-			const names = owned.map(each => this.#name(each)).join(", ");
-			throw new ToolError(`You do not own "${target}". You own: ${names || "nothing"}.`);
-		}
-		return found;
+		const known = () => owned.map(each => `${this.#name(each)} (${each.sessionId})`).join(", ") || "nothing";
+		// By its id, alone or as its blocks show it, "name (id)": an id it no longer owns is no other session's.
+		const id = (wanted.match(/\(([^()]+)\)$/)?.[1] ?? wanted).toLowerCase();
+		const byId = owned.find(each => each.sessionId.toLowerCase() === id);
+		if (byId) return byId;
+		if (id !== wanted.toLowerCase()) throw new ToolError(`You do not own ${id}. You own: ${known()}.`);
+		// By its name: only the one that goes by it.
+		const byName = owned.filter(each => this.#name(each).toLowerCase() === id);
+		if (byName.length === 1) return byName[0]!;
+		throw new ToolError(
+			byName.length > 1
+				? `"${target}" names ${byName.length} sessions: say which by its id. You own: ${known()}.`
+				: `You do not own "${target}". You own: ${known()}.`,
+		);
 	}
 
 	close(): void {

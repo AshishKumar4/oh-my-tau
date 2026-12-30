@@ -51,8 +51,15 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 		.split(",")
 		.map(part => part.trim())
 		.filter(Boolean)) {
-		const peer = pick(candidates, wanted, titleOf);
-		if (!peer) return ctx.showWarning(`No running session is "${wanted}". /supervise alone lists them.`);
+		const found = pick(candidates, wanted, titleOf);
+		if (found.length !== 1) {
+			return ctx.showWarning(
+				found.length === 0
+					? `No running session is "${wanted}". /supervise alone lists them.`
+					: `"${wanted}" names ${found.length} sessions: ${found.map(titleOf).join(", ")}. Say which, or its number.`,
+			);
+		}
+		const peer = found[0]!;
 		if (!chosen.includes(peer)) chosen.push(peer);
 	}
 	const taken = chosen.filter(peer => holder(peer));
@@ -77,17 +84,12 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	ctx.showStatus(`Supervising ${chosen.map(titleOf).join(", ")}.`);
 }
 
-/** A session of the list by its number, its name, or the one name that contains `wanted`. */
-function pick(
-	candidates: readonly MeshPeer[],
-	wanted: string,
-	titleOf: (peer: MeshPeer) => string,
-): MeshPeer | undefined {
+/** The sessions of the list `wanted` names: by its number, its name or id, else the names that contain it. One is a pick. */
+function pick(candidates: readonly MeshPeer[], wanted: string, titleOf: (peer: MeshPeer) => string): MeshPeer[] {
 	const number = Number(wanted);
-	if (Number.isInteger(number) && number >= 1) return candidates[number - 1];
+	if (Number.isInteger(number) && number >= 1) return candidates.slice(number - 1, number);
 	const lower = wanted.toLowerCase();
-	const exact = candidates.find(peer => titleOf(peer).toLowerCase() === lower || peer.sessionId === wanted);
-	if (exact) return exact;
-	const partial = candidates.filter(peer => titleOf(peer).toLowerCase().includes(lower));
-	return partial.length === 1 ? partial[0] : undefined;
+	const exact = candidates.filter(peer => titleOf(peer).toLowerCase() === lower || peer.sessionId === wanted);
+	if (exact.length > 0) return exact;
+	return candidates.filter(peer => titleOf(peer).toLowerCase().includes(lower));
 }

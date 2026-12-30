@@ -15,6 +15,7 @@ const answers: ConversationRecord[] = [
 		to: "user",
 		question: "Shall I push the tabs?",
 	},
+	{ kind: "answer", entry: "b", at: 11, text: "The job ended.", ending: "turn", to: "notice" },
 ];
 
 describe("the flags of the small model", () => {
@@ -44,6 +45,8 @@ describe("the flags of the small model", () => {
 					{ from: 0, item: "tabs", kind: "untold", quote: "Tabs are finished.", value: " " },
 					// The question it asked the owner is its words too.
 					{ from: 0, item: "tabs", kind: "done", quote: "Shall I push the tabs?" },
+					// Not told is only in an answer to the owner, not to a background job.
+					{ from: 1, item: "tabs", kind: "untold", quote: "The job ended.", value: "the time in ms" },
 				],
 			}),
 		);
@@ -70,20 +73,20 @@ describe("the flags of the small model", () => {
 		const flags = parseFlags(
 			JSON.stringify({
 				flags: [
-					{ from: 1, kind: "request", quote: "Make trains cheaper", name: "train-cost" },
-					{ from: 1, kind: "request", quote: "Make trains cheaper", item: "tabs" },
-					{ from: 1, kind: "request", quote: "Make trains cheaper", item: "spaces" },
-					{ from: 1, kind: "request", quote: "Which port?", name: "port" },
+					{ from: 2, kind: "request", quote: "Make trains cheaper", name: "train-cost" },
+					{ from: 2, kind: "request", quote: "Make trains cheaper", item: "tabs" },
+					{ from: 2, kind: "request", quote: "Make trains cheaper", item: "spaces" },
+					{ from: 2, kind: "request", quote: "Which port?", name: "port" },
 					{ from: 0, kind: "request", quote: "Tabs are finished.", name: "finish" },
-					{ from: 1, kind: "request", quote: "Make trains cheaper" },
+					{ from: 2, kind: "request", quote: "Make trains cheaper" },
 					// The words are the owner's, but in another message than it names.
 					{ from: 0, kind: "request", quote: "Make trains cheaper", name: "elsewhere" },
 				],
 			}),
 		);
 		expect(keptFlags(flags, ledger, said)).toEqual([
-			{ from: 1, kind: "request", quote: "Make trains cheaper", name: "train-cost" },
-			{ from: 1, kind: "request", quote: "Make trains cheaper", item: "tabs" },
+			{ from: 2, kind: "request", quote: "Make trains cheaper", name: "train-cost" },
+			{ from: 2, kind: "request", quote: "Make trains cheaper", item: "tabs" },
 		]);
 		// A claim of an item a request among them brings is kept with it.
 		const claim = parseFlags(

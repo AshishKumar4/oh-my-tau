@@ -130,6 +130,7 @@ function request(ledger: readonly LedgerItem[], records: readonly ConversationRe
 			at: new Date(record.at).toISOString(),
 			by: record.kind === "user" ? "owner" : "agent",
 			text: record.text,
+			...(record.kind === "answer" && { answers: record.to === "user" ? "owner" : "other" }),
 			...(record.kind === "answer" && record.question && { asks: record.question }),
 		})),
 	});
@@ -193,6 +194,8 @@ export function keptFlags(
 					? sessionWords(said)
 					: [];
 		if (!quote || !words.some(text => plain(text).includes(quote))) return false;
+		// What the owner was not told is told only in an answer to them.
+		if (flag.kind === "untold" && said?.to !== "user") return false;
 		if (flag.kind === "risky" || (flag.kind === "request" && flag.item === undefined)) return true;
 		if (!ledger.some(item => item.name === flag.item) && !named.has(flag.item ?? "")) return false;
 		if (flag.kind === "figure") return quote.includes(plain(flag.value));

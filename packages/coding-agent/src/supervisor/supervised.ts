@@ -121,7 +121,10 @@ export function admission(request: Admission, facts: ReceiverFacts, quietMs = OW
 		const ago = Math.floor((facts.now - owner.at) / 60_000);
 		return refused(`The owner wrote there ${ago} minutes ago.`, { at: owner.at + quietMs });
 	}
-	if (owner && owner.entry !== request.read) return refused("The owner wrote there what you have not read yet.", {});
+	// Its own read ends this one: nothing of the session's does.
+	if (owner && owner.entry !== request.read) {
+		return refused("The owner wrote there what you have not read yet: read their words now, then decide.");
+	}
 	if (facts.asking) return refused("Its agent waits for the owner's answer to a question.", {});
 	if (facts.outstanding) {
 		return refused(

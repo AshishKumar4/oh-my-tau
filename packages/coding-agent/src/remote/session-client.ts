@@ -334,7 +334,7 @@ export class SessionClient {
 			const supervised = this.#supervised(command);
 			// One the session took, on its way or written: the same answer, and nothing more (CONTRACT 3c). One let in
 			// whose delivery failed is neither, and is let in anew.
-			if (this.#ctx.session.taken.knows(submission)) return rpcSuccess(id, type);
+			if (this.#ctx.session.taken.knows(submission)) return rpcSuccess(id, type, {});
 			const admitted = supervised.admit(command, this.#terminal);
 			// Not now, and whether it passes by itself: an answer, not a failure.
 			if ("refused" in admitted) return rpcSuccess(id, type, admitted);
@@ -343,7 +343,7 @@ export class SessionClient {
 			let answer: RpcResponse;
 			try {
 				await this.#deliver(message, undefined, "steer", { submission, sentBy: admitted.supervisor });
-				answer = rpcSuccess(id, type);
+				answer = rpcSuccess(id, type, {});
 			} catch (error) {
 				answer = rpcError(id, type, toError(error).message);
 			}
