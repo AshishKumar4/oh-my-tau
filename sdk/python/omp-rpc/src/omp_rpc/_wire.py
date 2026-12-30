@@ -304,6 +304,8 @@ class UserMessage(TypedDict):
     liveSteered: NotRequired[bool]
     historyRewriteAt: NotRequired[float]
     attribution: NotRequired[Attribution]
+    submission: NotRequired[str]
+    """The client's id of the message it sent as this one (`prompt`'s `submission`)."""
     providerPayload: NotRequired[JsonObject]
 
 
@@ -1031,6 +1033,14 @@ class FollowGoal:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class FollowTaken:
+    """A message the session took and that is not in the conversation yet."""
+    submission: str
+    text: str
+    """A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FollowStatus:
     """What a phone shows of a session around its transcript; a field without a value is absent."""
     session_id: str | None = None
@@ -1054,6 +1064,8 @@ class FollowStatus:
     cost: float | None = None
     """US dollars, to the cent."""
     retry: FollowRetry | None = None
+    taken: tuple[FollowTaken, ...] | None = None
+    """What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1245,6 +1257,8 @@ class HandoffResult:
 class PromptAck:
     """`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows."""
     agent_invoked: bool | None = None
+    cancelled: bool | None = None
+    """A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2853,6 +2867,14 @@ def parse_follow_goal(value: object, path: str = "FollowGoal") -> FollowGoal:
     )
 
 
+def parse_follow_taken(value: object, path: str = "FollowTaken") -> FollowTaken:
+    payload = expect_object(value, path)
+    return FollowTaken(
+        submission=required(payload, "submission", decode_str, path),
+        text=required(payload, "text", decode_str, path),
+    )
+
+
 def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStatus:
     payload = expect_object(value, path)
     return FollowStatus(
@@ -2874,6 +2896,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
         cost=optional(payload, "cost", decode_float, path),
         retry=optional(payload, "retry", parse_follow_retry, path),
+        taken=optional(payload, "taken", array(parse_follow_taken), path),
     )
 
 
@@ -3072,6 +3095,7 @@ def parse_prompt_ack(value: object, path: str = "PromptAck") -> PromptAck:
     payload = expect_object(value, path)
     return PromptAck(
         agent_invoked=optional(payload, "agentInvoked", decode_bool, path),
+        cancelled=optional(payload, "cancelled", decode_bool, path),
     )
 
 
@@ -4241,21 +4265,25 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
-        self._command("steer", params)
+        if submission is not None:
+            params["submission"] = submission
+        return parse_prompt_ack(self._command("steer", params), "steer")
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
-        self._command("follow_up", params)
+        if submission is not None:
+            params["submission"] = submission
+        return parse_prompt_ack(self._command("follow_up", params), "follow_up")
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:
         """Remove one pending queued message by its queue-chip text."""
@@ -5089,6 +5117,7 @@ __all__ = [
     "FollowRetry",
     "FollowSnapshot",
     "FollowStatus",
+    "FollowTaken",
     "FormBlock",
     "FormCard",
     "FormChoiceField",
@@ -5322,6 +5351,7 @@ __all__ = [
     "parse_follow_retry",
     "parse_follow_snapshot",
     "parse_follow_status",
+    "parse_follow_taken",
     "parse_form_block",
     "parse_form_card",
     "parse_form_choice_field",

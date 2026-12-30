@@ -319,7 +319,14 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 
 	switch (message.role) {
 		case "user": {
-			const { richText: _richText, sentBy: _sentBy, authored: _authored, ...user } = message;
+			// What the session keeps of a message for its own readers; the model never sees it.
+			const {
+				richText: _richText,
+				sentBy: _sentBy,
+				authored: _authored,
+				submission: _submission,
+				...user
+			} = message;
 			return { ...user, attribution: user.attribution ?? "user" };
 		}
 		case "developer":

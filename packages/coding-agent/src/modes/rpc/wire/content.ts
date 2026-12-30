@@ -99,6 +99,7 @@ export const messageDefs = {
 		"liveSteered?": "boolean",
 		"historyRewriteAt?": "number",
 		"attribution?": "Attribution",
+		"submission?": doc("string", "The client's id of the message it sent as this one (`prompt`'s `submission`)."),
 		"providerPayload?": JSON_OBJECT,
 		timestamp: "number",
 	},

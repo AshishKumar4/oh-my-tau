@@ -62,9 +62,11 @@ export type RpcCommand =
 			streamingBehavior?: "steer" | "followUp";
 			/** Refused in any other session: the client's view of it can be older than the last session change. */
 			sessionId?: string;
+			/** The client's id of this message, sent with every try: the session takes it once. */
+			submission?: string;
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
@@ -267,6 +269,21 @@ export interface RpcFollowStatus {
 	cost?: number;
 	/** The provider failed and is asked again at `at`, epoch ms. */
 	retry?: { attempt: number; of: number; at: number; error: string };
+	/** What the session took and that is not in the conversation yet, in order; always there once it knows submissions. */
+	taken?: RpcTakenMessage[];
+}
+
+/** The answer to a message: `agentInvoked: false` for a command done at once; `cancelled` for a numbered one not taken. */
+export interface RpcPromptAck {
+	agentInvoked?: boolean;
+	/** A numbered message that an interrupt or a session change sent after it reached first: never taken. */
+	cancelled?: boolean;
+}
+
+/** A message a session took, by the client's id of it, and a label: its first line, cut short; empty for images alone. */
+export interface RpcTakenMessage {
+	submission: string;
+	text: string;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -589,9 +606,9 @@ export type RpcResponse =
 	  }
 
 	// Prompting (async - events follow)
-	| { id?: string; type: "response"; command: "prompt"; success: true; data?: { agentInvoked: boolean } }
-	| { id?: string; type: "response"; command: "steer"; success: true }
-	| { id?: string; type: "response"; command: "follow_up"; success: true }
+	| { id?: string; type: "response"; command: "prompt"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "steer"; success: true; data?: RpcPromptAck }
+	| { id?: string; type: "response"; command: "follow_up"; success: true; data?: RpcPromptAck }
 	| {
 			id?: string;
 			type: "response";

@@ -735,6 +735,8 @@ export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
+	/** How often the user stopped a compaction (not a model switch superseding one): a waiter compares before and after. */
+	#interrupts = 0;
 	#readyCompaction: ReadyCompaction | undefined;
 	#watchingForIdleCompaction = false;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
@@ -2596,6 +2598,9 @@ export class SessionMaintenance {
 	 * cleanup barrier. The barrier resolves only after its agent subscription reconnects.
 	 */
 	abortCompaction(reason?: unknown): Promise<void> | undefined {
+		const isRunning =
+			this.#compactionAbortController !== undefined || this.#autoCompactionAbortController !== undefined;
+		if (isRunning && reason !== MODEL_SWITCH_SUPERSEDED) this.#interrupts++;
 		this.#compactionAbortController?.abort(reason);
 		this.#autoCompactionAbortController?.abort(reason);
 		this.cancelSpeculation();
@@ -2623,19 +2628,29 @@ export class SessionMaintenance {
 	 * interrupted-turn resume; local commands and failed dispatches release that
 	 * claim so the interrupted turn is not stranded.
 	 *
-	 * Returns `undefined` when neither maintenance pass nor a resume decision is
-	 * open. Otherwise the caller MUST invoke the returned `release` after dispatch.
+	 * `release` is `undefined` when neither maintenance pass nor a resume decision
+	 * is open. Otherwise the caller MUST invoke it after dispatch. `interrupted`:
+	 * the user stopped a compaction, idle or manual, while this waited for it.
 	 */
-	async waitForMaintenanceCleanup(): Promise<((startedTurn: boolean) => void) | undefined> {
+	async waitForMaintenanceCleanup(): Promise<{
+		release: ((startedTurn: boolean) => void) | undefined;
+		interrupted: boolean;
+	}> {
+		const interrupts = this.#interrupts;
 		while (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
 		const cleanup = this.#manualCompactionCleanup;
 		// No compaction to wait for, but an earlier parked prompt is still settling:
 		// this prompt competes for the same session, so it takes part in the
 		// resume decision (a turn it starts must not be followed by the stale nudge).
-		if (!cleanup) return this.claimPendingResume();
+		if (!cleanup) return { release: this.claimPendingResume(), interrupted: this.#interrupts !== interrupts };
 		const release = this.#claimResume();
 		await cleanup;
-		return release;
+		return { release, interrupted: this.#interrupts !== interrupts };
+	}
+
+	/** How often the user stopped a compaction: what waited for one compares the count before and after. */
+	get interrupts(): number {
+		return this.#interrupts;
 	}
 
 	/**

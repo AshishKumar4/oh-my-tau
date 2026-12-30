@@ -396,6 +396,16 @@ export const stateDefs = {
 		"The provider failed and is asked again.",
 	),
 	FollowGoal: { objective: "string", status: "GoalStatus" },
+	FollowTaken: doc(
+		{
+			submission: "string",
+			text: doc(
+				"string",
+				"A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts.",
+			),
+		},
+		"A message the session took and that is not in the conversation yet.",
+	),
 	FollowStatus: doc(
 		{
 			"sessionId?": "string",
@@ -416,6 +426,10 @@ export const stateDefs = {
 			"usageLimit?": "UsageLimitState",
 			"cost?": doc("number", "US dollars, to the cent."),
 			"retry?": "FollowRetry",
+			"taken?": doc(
+				"FollowTaken[]",
+				"What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.",
+			),
 		},
 		"What a phone shows of a session around its transcript; a field without a value is absent.",
 	),
@@ -550,7 +564,13 @@ export const stateDefs = {
 	LogoutAccountLink: { label: "string", url: "string" },
 	HandoffResult: { "savedPath?": "string" },
 	PromptAck: doc(
-		{ "agentInvoked?": "boolean" },
+		{
+			"agentInvoked?": "boolean",
+			"cancelled?": doc(
+				"boolean",
+				"A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will.",
+			),
+		},
 		"`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows.",
 	),
 } satisfies WireDefs;

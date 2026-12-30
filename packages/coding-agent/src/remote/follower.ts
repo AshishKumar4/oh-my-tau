@@ -114,11 +114,13 @@ export class Follower {
 				// One written to another branch, as the late result of a command started there, is no part of this
 				// conversation: it keeps the leaf where it was, and the session shows it only on that branch.
 				if (isHistoryEntry(entry) && sessionEntryLeafId(entry) === entry.id)
-					this.#output({ type: "entry", entry: compactEntry(entry) });
+					this.#output({ type: "entry", entry: compactEntry(session.taken.published(entry)) });
 				if (entry.type === "message" && entry.message.role === "assistant") this.#readCost();
 				this.#statusLater();
 			}),
 			session.registerSessionChangeCallback(() => this.#restart()),
+			// At once: a client hears a message was taken before the answer to its prompt, and that it left after its entry.
+			session.taken.onChange(() => this.#statusNow()),
 			sessionManager.onSessionNameChanged(() => this.#statusLater()),
 		];
 	}
@@ -152,7 +154,7 @@ export class Follower {
 		this.#tellReply(frame => reply.push(frame));
 		this.#tellCode(frame => reply.push(frame));
 		return {
-			entries: entries.map(entry => compactEntry(entry)),
+			entries: entries.map(entry => compactEntry(this.#session.taken.published(entry))),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
@@ -198,7 +200,12 @@ export class Follower {
 
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
-		const own = { agents: this.#agentRows(), cost: this.#cost, retry: this.#retry };
+		const own = {
+			agents: this.#agentRows(),
+			cost: this.#cost,
+			retry: this.#retry,
+			taken: this.#session.taken.isTold ? this.#session.taken.list() : undefined,
+		};
 		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
 			const json = JSON.stringify(value) ?? "null";
 			if ((this.#sent.get(key) ?? "null") === json) continue;
@@ -209,13 +216,17 @@ export class Follower {
 	}
 
 	#statusLater(delay = STATUS_DELAY_MS): void {
-		this.#statusTimer ??= setTimeout(() => {
-			this.#statusTimer = undefined;
-			// `/tree` and a rewind move to another branch without appending there.
-			if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
-			const status = this.#changedStatus();
-			if (Object.keys(status).length > 0) this.#output({ type: "status", status });
-		}, delay);
+		this.#statusTimer ??= setTimeout(() => this.#statusNow(), delay);
+	}
+
+	/** What changed of the status, now. */
+	#statusNow(): void {
+		clearTimeout(this.#statusTimer);
+		this.#statusTimer = undefined;
+		// `/tree` and a rewind move to another branch without appending there.
+		if (this.#session.sessionManager.branchNavigationRevision !== this.#navigation) return this.#restart();
+		const status = this.#changedStatus();
+		if (Object.keys(status).length > 0) this.#output({ type: "status", status });
 	}
 
 	/**

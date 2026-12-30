@@ -112,6 +112,8 @@ export interface UserMessage {
 	liveSteered?: boolean;
 	historyRewriteAt?: number;
 	attribution?: Attribution;
+	/** The client's id of the message it sent as this one (`prompt`'s `submission`). */
+	submission?: string;
 	providerPayload?: Record<string, unknown>;
 }
 
@@ -835,6 +837,13 @@ export interface FollowGoal {
 	status: GoalStatus;
 }
 
+/** A message the session took and that is not in the conversation yet. */
+export interface FollowTaken {
+	submission: string;
+	/** A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts. */
+	text: string;
+}
+
 /** What a phone shows of a session around its transcript; a field without a value is absent. */
 export interface FollowStatus {
 	sessionId?: string;
@@ -858,6 +867,8 @@ export interface FollowStatus {
 	/** US dollars, to the cent. */
 	cost?: number;
 	retry?: FollowRetry;
+	/** What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions. */
+	taken?: FollowTaken[];
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -1039,6 +1050,8 @@ export interface HandoffResult {
 /** `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows. */
 export interface PromptAck {
 	agentInvoked?: boolean;
+	/** A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will. */
+	cancelled?: boolean;
 }
 
 export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
@@ -1953,18 +1966,24 @@ export interface PromptParams {
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
 	sessionId?: string;
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	submission?: string;
 }
 
 export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	submission?: string;
 }
 
 export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
+	submission?: string;
 }
 
 export interface RemoveQueuedMessageParams {
@@ -2372,8 +2391,8 @@ export interface GetBtwHistoryResult {
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
-	steer: { params: SteerParams; result: undefined };
-	follow_up: { params: FollowUpParams; result: undefined };
+	steer: { params: SteerParams; result: PromptAck };
+	follow_up: { params: FollowUpParams; result: PromptAck };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };

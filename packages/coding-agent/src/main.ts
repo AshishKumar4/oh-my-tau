@@ -455,6 +455,7 @@ export async function submitInteractiveInput(
 					streamingBehavior,
 					followUps: input.followUps,
 					...(input.typed !== undefined && { typed: input.typed }),
+					submission: input.submission,
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));

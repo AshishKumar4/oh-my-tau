@@ -497,6 +497,11 @@ export interface AgentSessionConfig {
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
+	/**
+	 * The id a remote client gave this message (CONTRACT 3c): its user message carries it, into the conversation, and
+	 * `AgentSession.taken` holds it while the prompt is on its way.
+	 */
+	submission?: string;
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
 	/** Whether to expand file-based prompt templates (default: true). */

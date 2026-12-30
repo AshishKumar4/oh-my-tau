@@ -35,7 +35,7 @@
 				"name": "steer",
 				"doc": "Queue a steering message.",
 				"params": "SteerParams",
-				"result": null,
+				"result": "PromptAck",
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
@@ -46,7 +46,7 @@
 				"name": "follow_up",
 				"doc": "Queue a follow-up message.",
 				"params": "FollowUpParams",
-				"result": null,
+				"result": "PromptAck",
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
@@ -1326,6 +1326,10 @@
 				},
 				"attribution": {
 					"$ref": "#/$defs/Attribution"
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's id of the message it sent as this one (`prompt`'s `submission`)."
 				},
 				"providerPayload": {
 					"type": "object",
@@ -3751,6 +3755,23 @@
 				"status"
 			]
 		},
+		"FollowTaken": {
+			"type": "object",
+			"properties": {
+				"submission": {
+					"type": "string"
+				},
+				"text": {
+					"type": "string",
+					"description": "A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts."
+				}
+			},
+			"required": [
+				"submission",
+				"text"
+			],
+			"description": "A message the session took and that is not in the conversation yet."
+		},
 		"FollowStatus": {
 			"type": "object",
 			"properties": {
@@ -3825,6 +3846,13 @@
 				},
 				"retry": {
 					"$ref": "#/$defs/FollowRetry"
+				},
+				"taken": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FollowTaken"
+					},
+					"description": "What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."
 				}
 			},
 			"description": "What a phone shows of a session around its transcript; a field without a value is absent."
@@ -4406,6 +4434,10 @@
 			"properties": {
 				"agentInvoked": {
 					"type": "boolean"
+				},
+				"cancelled": {
+					"type": "boolean",
+					"description": "A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will."
 				}
 			},
 			"description": "`agentInvoked: false` means the prompt completed locally and no `prompt_result` follows."
@@ -7494,6 +7526,10 @@
 				},
 				"sessionId": {
 					"type": "string"
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [
@@ -7512,6 +7548,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [
@@ -7530,6 +7570,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message."
 				}
 			},
 			"required": [

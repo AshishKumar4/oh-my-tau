@@ -621,6 +621,7 @@ import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./sess
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
+import { submissionOf, TakenMessages } from "./taken-messages";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue } from "./yield-queue";
@@ -1201,6 +1202,12 @@ interface ModelSwitchPlan<T> {
 /** A queued switch's result: the applied value, or why the current model was kept. */
 type ModelSwitchRun<T> = { kept?: undefined; value: T; compactionError?: string } | { kept: KeptModelSwitch };
 
+/**
+ * What a user message keeps of how it was sent, set once where the session admits it and carried through its queues
+ * to its entry; never sent to a model (`convertMessageToLlm`).
+ */
+type AdmittedUserFields = Pick<UserMessage, "submission" | "authored">;
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1210,6 +1217,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly instanceKey: string = `${currentThreadId()}:${Snowflake.next()}`;
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
+	/** What remote clients sent that the session took and is not in its conversation yet (CONTRACT 3c). */
+	readonly taken: TakenMessages;
 	readonly settings: Settings;
 	#samplingOverrides: SamplingOverrides | undefined;
 	/** Tools are exactly the explicit list (`--no-tools`, structured children): no goal or plan mode. */
@@ -3682,6 +3691,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
+		this.taken = new TakenMessages({
+			sessionId: () => this.sessionManager.getSessionId(),
+			entries: () => this.sessionManager.getEntriesView(),
+			queued: () => [
+				...this.agent.peekSteeringQueue(),
+				...this.agent.peekFollowUpQueue(),
+				...this.agent.peekUndeliveredQueuedMessages(),
+				...this.#heldQueuedMessages,
+			],
+			keepsFile: this.sessionManager.getSessionFile() !== undefined,
+		});
+		this.addDisposer(this.sessionManager.onEntryAppended(entry => this.taken.written(entry)));
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
@@ -5098,9 +5119,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
+		// A taken message is on its way until its entry is written, or the session wrote none.
+		const release = this.taken.hold(submissionOf(message));
 		const pending = this.#messageEndPersistenceTail
 			.then(() => this.#persistMessageEnd(message, promptGeneration))
 			.finally(() => {
+				release();
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
 					this.#pendingMessageEndPersistence.delete(key);
 				}
@@ -7550,6 +7574,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disconnectedMessageCount = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
+		// The queues may have changed while nobody listened.
+		this.taken.check();
 		this.#scheduleRunCheck();
 	}
 
@@ -7622,6 +7648,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifySessionChangeCallbacks(): void {
+		// What the conversation before took and nothing holds any more is not this one's: gone before its snapshot.
+		this.taken.settle();
 		for (const callback of Array.from(this.#sessionChangeCallbacks)) {
 			try {
 				callback();
@@ -10080,6 +10108,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
+		// A taken message is on its way while this runs: through compaction, hooks and the start of its turn.
+		const letGo = this.taken.hold(options?.submission);
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -10088,7 +10118,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// parked by a manual pass supersedes its interrupted-turn resume only if
 			// it claims the session.
 			// Locally handled commands and failed dispatches release that claim.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
+			const { release, interrupted } = await this.#maintenance.waitForMaintenanceCleanup();
+			if (interrupted && options?.submission !== undefined) {
+				// The user stopped the compaction a numbered message waited for, and the message with it: it goes back
+				// to them, and leaves `taken` (CONTRACT 3c). Other prompts go on after it, as they always did.
+				release?.(false);
+				this.#reportDroppedPrompt(text, options, followUps);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			}
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			if (!release) return await this.#dispatchPrompt(text, options, submittedAt, outcome, followUps);
 			try {
@@ -10101,6 +10139,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
 			throw error;
 		} finally {
+			letGo();
 			if (claimEpoch === this.#inFlightEpoch) {
 				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
 				// Dropped after the settle wake inside #endInFlight (this
@@ -10167,6 +10206,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#authoredOf(sent: string, typed: string): string | undefined {
 		return sent === typed ? undefined : (this.#providerBoundary.obfuscateText(typed) ?? typed);
+	}
+
+	/** What a message steer, follow-up or ACP queues keeps of how it was sent: no number, only {@link #authoredOf}. */
+	#admittedAuthored(sent: string, typed: string): AdmittedUserFields | undefined {
+		const authored = this.#authoredOf(sent, typed);
+		return authored === undefined ? undefined : { authored };
 	}
 
 	async #prepareUserInput(
@@ -10268,9 +10313,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
-		// A hook, command or template wrote the content; the user typed the line that asked for it.
-		const typed = options?.typed ?? typedText;
-		const authored = this.#authoredOf(templated, typed);
+		// What the user message keeps of how it was sent, whichever way it reaches the agent: its number, and what the
+		// user typed when a hook, command or template wrote the content.
+		const authored = this.#authoredOf(templated, options?.typed ?? typedText);
+		const admitted: AdmittedUserFields = {
+			...(options?.submission !== undefined && { submission: options.submission }),
+			...(authored !== undefined && { authored }),
+		};
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			templated,
@@ -10330,11 +10379,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
-				authored,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
 				promptGeneration: queueGeneration,
+				admitted,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10407,11 +10456,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
-				authored,
 				preprocessed: { images: normalizedImages },
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				admitted,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10440,8 +10489,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					role: "user" as const,
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
-					...(authored !== undefined && { authored }),
 					attribution: promptAttribution,
+					...admitted,
 					timestamp: submittedAt,
 				};
 
@@ -10542,7 +10591,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (followUps) await this.#preparePromptFollowUps(followUps);
 			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
 			// prompts and the CLI initial message must not start during a blocking compaction.
-			const release = await this.#maintenance.waitForMaintenanceCleanup();
+			// One the user stopped a compaction under goes on as one typed then would, after it: only a message that
+			// waited for it goes back to them (prompt()).
+			const { release } = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			try {
@@ -11165,10 +11216,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (maintenanceMessages !== messages && previewToolCommandMountNotice?.notice) {
 				maintenanceMessages.splice(toolCommandMountNoticeIndex, 0, previewToolCommandMountNotice.notice);
 			}
+			const interrupts = this.#maintenance.interrupts;
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
 			);
-			if (this.#promptGeneration !== generation) {
+			// A numbered message whose compaction the user stopped goes back to them, as one that waited for it does.
+			if (
+				this.#promptGeneration !== generation ||
+				(submissionOf(message) !== undefined && this.#maintenance.interrupts !== interrupts)
+			) {
 				return false;
 			}
 			if (autoParallel) {
@@ -11534,7 +11590,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			richText: expanded === text ? options?.richText : undefined,
 			rawText: text,
-			authored: this.#authoredOf(expanded, options?.typed ?? text),
+			admitted: this.#admittedAuthored(expanded, options?.typed ?? text),
 			onPromptQueued: options?.onPromptQueued,
 		});
 		const tracked = preparing.then(
@@ -11600,7 +11656,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				richText: expandedText === text ? options?.richText : undefined,
 				rawText: text,
-				authored: this.#authoredOf(expandedText, options?.typed ?? text),
+				admitted: this.#admittedAuthored(expandedText, options?.typed ?? text),
 				onPromptQueued: options?.onPromptQueued,
 			});
 			return;
@@ -11714,7 +11770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return await this.#queueUserMessage(expanded, images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
-			authored: this.#authoredOf(expanded, text),
+			admitted: this.#admittedAuthored(expanded, text),
 			requireActiveRun: true,
 			skipIdleDrain: true,
 		});
@@ -11751,8 +11807,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 *  it later. Defaults to `text` (the common case: no transformation ran,
 			 *  so raw and queued content are identical). */
 			rawText?: string;
-			/** What the user typed when a hook, command or template wrote `text`, redacted ({@link UserMessage.authored}). */
-			authored?: string;
 			/** Original structured prompt for raw queue admission, or a previously prepared input. */
 			richText?: readonly RichTextPart[];
 			preparedInput?: { richText?: readonly RichTextPart[]; display: string; model: string; imageRefs?: number[] };
@@ -11784,13 +11838,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			/** What the queued user message keeps of how it was sent, as {@link #dispatchPrompt} admitted it. */
+			admitted?: AdmittedUserFields;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
 		const timestamp = options?.timestamp;
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
-		const authored = options?.authored;
 		const preprocessed = options?.preprocessed;
 		// Captured before any await below so the aside branch can detect a
 		// newSession()/switchSession() that completed while image normalization
@@ -11854,8 +11909,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				role: "user",
 				content,
 				...(richText && { richText }),
-				...(authored !== undefined && { authored }),
 				attribution,
+				...options?.admitted,
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -11880,7 +11935,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
-			authored,
+			options?.admitted,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -11905,7 +11960,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
-		authored?: string,
+		admitted?: AdmittedUserFields,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -11913,8 +11968,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content,
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
-			...(authored !== undefined && { authored }),
 			attribution,
+			...admitted,
 			timestamp,
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -11956,7 +12011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					timestamp,
 					item.rawText,
 					rich,
-					item.authored,
+					item.authored === undefined ? undefined : { authored: item.authored },
 				);
 			}
 			this.#scheduleIdleQueueDrain();
@@ -12956,6 +13011,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastEmittedQueueSnapshot: QueueSnapshot | undefined;
 
 	#emitQueueUpdateIfChanged(): void {
+		// A taken message the queues let go of is in the conversation by now, or was taken back.
+		this.taken.check();
 		const snapshot = this.getQueuedMessages();
 		const last = this.#lastEmittedQueueSnapshot;
 		const unchanged =
@@ -13141,6 +13198,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#heldQueuedMessages.delete(held[i]);
 			this.#withdrawnHeldMessages.add(held[i]);
 		}
+		// The editor took it back: a taken message leaves.
+		this.taken.check();
 		return true;
 	}
 
@@ -13152,6 +13211,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** End the hold on `messages`; returns those the editor did not take back meanwhile. */
 	#releaseHeldQueuedMessages(messages: readonly AgentMessage[]): AgentMessage[] {
 		for (const message of messages) this.#heldQueuedMessages.delete(message);
+		// Put back in a queue, or gone with the conversation they were held for.
+		this.taken.check();
 		return messages.filter(message => !this.#withdrawnHeldMessages.has(message));
 	}
 

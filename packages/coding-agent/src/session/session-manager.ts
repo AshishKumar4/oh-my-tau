@@ -2293,7 +2293,12 @@ export class SessionManager {
 
 		// Lazy gate: a brand-new session is not written until it has an assistant
 		// message (or someone forced creation), so sessions that never produce
-		// output never create a file.
+		// output never create a file. A message a remote client numbered crosses it:
+		// the client lets go of its own copy once it hears of the entry, which must
+		// be on disk by then (CONTRACT 3c).
+		if (entry.type === "message" && entry.message.role === "user" && entry.message.submission !== undefined) {
+			this.#forceFileCreation = true;
+		}
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;

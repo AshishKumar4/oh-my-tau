@@ -845,6 +845,8 @@ pub struct UserMessage {
 	pub live_steered: Option<bool>,
 	pub history_rewrite_at: Option<f64>,
 	pub attribution: Option<Attribution>,
+	/// The client's id of the message it sent as this one (`prompt`'s `submission`).
+	pub submission: Option<String>,
 	pub provider_payload: Option<Map<String, Value>>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
@@ -877,6 +879,9 @@ impl Serialize for UserMessage {
 		if let Some(value) = &self.attribution {
 			map.serialize_entry("attribution", value)?;
 		}
+		if let Some(value) = &self.submission {
+			map.serialize_entry("submission", value)?;
+		}
 		if let Some(value) = &self.provider_payload {
 			map.serialize_entry("providerPayload", value)?;
 		}
@@ -890,6 +895,7 @@ impl Serialize for UserMessage {
 				"liveSteered" if self.live_steered.is_some() => continue,
 				"historyRewriteAt" if self.history_rewrite_at.is_some() => continue,
 				"attribution" if self.attribution.is_some() => continue,
+				"submission" if self.submission.is_some() => continue,
 				"providerPayload" if self.provider_payload.is_some() => continue,
 				_ => {}
 			}
@@ -911,6 +917,7 @@ impl<'de> Deserialize<'de> for UserMessage {
 			live_steered: take(&mut extra, "liveSteered"),
 			history_rewrite_at: take(&mut extra, "historyRewriteAt"),
 			attribution: take(&mut extra, "attribution"),
+			submission: take(&mut extra, "submission"),
 			provider_payload: take(&mut extra, "providerPayload"),
 			extra,
 		})
@@ -3613,6 +3620,14 @@ pub struct FollowGoal {
 	pub status: GoalStatus,
 }
 
+/// A message the session took and that is not in the conversation yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowTaken {
+	pub submission: String,
+	/// A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts.
+	pub text: String,
+}
+
 /// What a phone shows of a session around its transcript; a field without a value is absent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowStatus {
@@ -3655,6 +3670,9 @@ pub struct FollowStatus {
 	pub cost: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub retry: Option<FollowRetry>,
+	/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub taken: Option<Vec<FollowTaken>>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -3947,6 +3965,9 @@ pub struct HandoffResult {
 pub struct PromptAck {
 	#[serde(rename = "agentInvoked", default, skip_serializing_if = "Option::is_none")]
 	pub agent_invoked: Option<bool>,
+	/// A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cancelled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5914,6 +5935,9 @@ pub struct PromptParams {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5922,6 +5946,9 @@ pub struct SteerParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5930,6 +5957,9 @@ pub struct FollowUpParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7049,6 +7079,9 @@ pub struct PromptCommand {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for PromptCommand {
@@ -7068,16 +7101,18 @@ pub struct SteerCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for SteerCommand {
 	const NAME: &'static str = "steer";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = ();
+	type Output = PromptAck;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		let _ = data;
-		Ok(())
+		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 
@@ -7088,16 +7123,18 @@ pub struct FollowUpCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for FollowUpCommand {
 	const NAME: &'static str = "follow_up";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = ();
+	type Output = PromptAck;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		let _ = data;
-		Ok(())
+		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 
