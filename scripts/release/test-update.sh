@@ -18,6 +18,8 @@ client=""
 cleanup() {
 	cp "$work/install.sh.orig" "$installer"
 	[ -n "$client" ] && kill "$client" 2>/dev/null
+	# What the versions under test started and left running.
+	pkill -f "$work/home/.local/share/omoi/" 2>/dev/null
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -64,9 +66,10 @@ publish() {
 }
 
 # A new user's environment: nothing of this shell's, and a tmux of its own.
+# Without the client's input open: what these start and leave running must not keep that input from ending.
 fresh() {
 	env -i PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" TMPDIR="$work" TMUX_TMPDIR="$work" TERM=dumb \
-		OMOI_RELEASES="file://$work/releases" "$@"
+		OMOI_RELEASES="file://$work/releases" "$@" 3>&-
 }
 
 publish 0.0.1
@@ -105,7 +108,8 @@ pass "omoi update --rollback: 0.0.1 again, and 0.0.2 is not taken again"
 
 # The background look a session starts: a fresh install of 0.0.1 with 0.0.2 out.
 exec 3>&-
-wait "$client" 2>/dev/null || true
+for _ in $(seq 1 50); do kill -0 "$client" 2>/dev/null || break; sleep 0.2; done
+kill -0 "$client" 2>/dev/null && fail "the client did not end with its input"
 client=""
 fresh bash "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
 publish 0.0.1
