@@ -632,7 +632,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				async assign(_peer, request) {
 					assigned.push({ conversation: request.conversation, prior: request.prior });
 					duringAssign();
-					return { token: "token", since: 1 };
+					// Each assignment its own: a later one of the same two sessions is told apart by its time.
+					return { token: "token", since: assigned.length };
 				},
 				async release(_peer, request) {
 					released.push(request.conversation);
@@ -776,9 +777,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			}
 		});
 
-		it("sends a message whose answer was lost again with its number before anything new", async () => {
-			const session = scripted([words("u1", "Indent with tabs.", Date.now() - 60 * 60_000)]);
-			const { session: agent, authStorage } = supervisorSession(home);
+		it("sends a message whose answer was lost again with its number and its evidence, within its assignment", async () => {
+			const start = Date.now() - 60 * 60_000;
+			const records = [words("u1", "Indent with tabs.", start)];
+			const session = scripted(records);
+			const { session: agent, replies, authStorage } = supervisorSession(home);
 			const supervisor = new Supervisor(agent, {
 				model: () => undefined,
 				readClaims: async () => [],
@@ -787,21 +790,181 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				courier: session.courier,
 				timers: false,
 			});
+			const say = (kind: string, text: string) => ({
+				content: [
+					{
+						type: "toolCall" as const,
+						name: "supervise",
+						arguments: { action: "say", session: "Child", kind, text },
+					},
+				],
+			});
 			try {
 				await supervisor.own([{ sessionId: "child", title: "Child" }]);
 				session.loseNext();
-				await expect(supervisor.say("Child", "status", "Status?")).rejects.toThrow("closed its socket");
-				await expect(supervisor.say("Child", "continue", "Go on.")).rejects.toThrow("went in; nothing new");
-				expect(session.said.map(request => [request.submission, request.message])).toEqual([
-					[session.said[0]!.submission, "Status?"],
-					[session.said[0]!.submission, "Status?"],
-				]);
-				// Each try carries the owner's words it was written against, not newer ones.
-				expect(session.said[1]!.read).toBe(session.said[0]!.read);
-				expect(await supervisor.say("Child", "continue", "Go on.")).toContain("Sent");
-				expect(session.said.at(-1)?.submission).not.toBe(session.said[0]!.submission);
+				replies.push(say("status", "Status?"));
+				await agent.prompt("Ask Child.");
+				expect(session.said[0]?.read).toBe("u1");
+				// The owner writes again, and the supervisor reads it in a turn of its own.
+				records.push(words("u2", "Spaces after all.", start + 1_000));
+				await supervisor.look();
+				replies.push(say("continue", "Go on."));
+				await agent.prompt("Go on with Child.");
+				// The lost one goes first, with its number and the owner's words it was written against: the session
+				// refuses it, as the owner wrote since.
+				expect(session.said[1]?.submission).toBe(session.said[0]?.submission);
+				expect(session.said[1]?.read).toBe("u1");
+				expect(results(agent).at(-1)).toContain("went in; nothing new");
+				replies.push(say("continue", "Go on."));
+				await agent.prompt("Once more.");
+				expect(session.said[2]?.read).toBe("u2");
+				expect(session.said[2]?.submission).not.toBe(session.said[0]?.submission);
+
+				// One written under an assignment that ended is dead under the next.
+				session.loseNext();
+				await expect(supervisor.say("Child", "status", "Status now?")).rejects.toThrow("closed its socket");
+				await supervisor.own([]);
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				await supervisor.say("Child", "continue", "Carry on.");
+				expect(session.said.at(-1)?.message).toBe("Carry on.");
 			} finally {
 				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("takes the owner's words in the order they said them: withdrawn, then asked again, is open", async () => {
+			const records: ConversationRecord[] = [];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			let read = 0;
+			const readClaims: ReadClaims = async () =>
+				read++ === 0
+					? [{ kind: "request", name: "tabs", quote: "Indent with tabs." }]
+					: [
+							{ kind: "request", item: "tabs", quote: "Tabs after all." },
+							{ kind: "withdrawn", item: "tabs", quote: "Forget the tabs." },
+						];
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				records.push(words("u1", "Indent with tabs.", Date.now() - 3_000));
+				await supervisor.look();
+				records.push(
+					words("u2", "Forget the tabs.", Date.now() - 2_000),
+					words("u3", "Tabs after all.", Date.now() - 1_000),
+				);
+				await supervisor.look();
+				expect(supervisor.status()).toContain("- tabs: asked 2 times");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("reads what the owner said while it was off, when it finds the session again at another file", async () => {
+			const start = Date.now() - 60 * 60_000;
+			const moved = scripted([words("u1", "Indent with tabs.", start)]);
+			const stale = scripted([]);
+			let file = "stale";
+			const { session: agent, authStorage } = supervisorSession(home);
+			const readClaims: ReadClaims = async (_ledger, read) =>
+				read.flatMap((record): Flag[] => [{ kind: "request", name: "tabs", quote: record.text }]);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: () => moved.room().map(peer => ({ ...peer, sessionFile: file })),
+				source: async (_owned, at) => (at === "moved" ? moved.source : stale.source),
+				courier: moved.courier,
+				timers: false,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				expect(supervisor.status()).not.toContain("- tabs:");
+				file = "moved";
+				await supervisor.look();
+				expect(supervisor.status()).toContain("- tabs:");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("counts the owner's words as read only once it saw them whole", async () => {
+			const long = `${"Context. ".repeat(300)}And never touch the ledger.`;
+			const session = scripted([words("u1", long, Date.now() - 60 * 60_000)]);
+			const { session: agent, replies, authStorage } = supervisorSession(home);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims: async () => [],
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			const call = (args: Record<string, unknown>) => ({
+				content: [{ type: "toolCall" as const, name: "supervise", arguments: { session: "Child", ...args } }],
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				replies.push(call({ action: "say", kind: "status", text: "Status?" }));
+				await agent.prompt("Ask Child.");
+				expect(session.said[0]?.read).toBeUndefined();
+				replies.push(call({ action: "read" }), call({ action: "say", kind: "status", text: "Status now?" }));
+				await agent.prompt("Read it first.");
+				expect(session.said[1]?.read).toBe("u1");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("goes on in a long message where its reading stopped, also after a restart", async () => {
+			const long = Array.from({ length: 9 }, (_, index) => `Section ${index}. ${"Words. ".repeat(1_400)}`).join(
+				"\n",
+			);
+			const records = [words("u1", long, Date.now() - 60 * 60_000)];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const seen: string[] = [];
+			let fail = 1;
+			const readClaims: ReadClaims = async (_ledger, read) => {
+				if (seen.length === 1 && fail-- > 0) throw new Error("the model is down");
+				seen.push(...read.map(record => record.text.slice(0, 12)));
+				return [];
+			};
+			const options = {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			};
+			const first = new Supervisor(agent, options);
+			await first.own([{ sessionId: "child", title: "Child" }]);
+			await first.look();
+			first.close();
+			expect(seen).toEqual(["Section 0. W"]);
+			const second = new Supervisor(agent, options);
+			try {
+				await second.start();
+				await second.look();
+				expect(seen[1]).not.toBe("Section 0. W");
+				expect(new Set(seen).size).toBe(seen.length);
+			} finally {
+				second.close();
 				await agent.dispose();
 				authStorage.close();
 			}

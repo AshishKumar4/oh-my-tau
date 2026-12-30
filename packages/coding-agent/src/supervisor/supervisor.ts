@@ -96,8 +96,10 @@ interface Owned extends Held {
 	collected: ConversationRecord[];
 	/** What the small model has not read against the ledger, and since when the oldest waits. */
 	unread: ConversationRecord[];
-	/** The newest record it read against the ledger. */
+	/** The newest record it read against the ledger to its end. */
 	readTo?: { entry: string; at: number };
+	/** The message after it, read in part: how many of its characters. */
+	partial?: { entry: string; chars: number };
 	unreadSince?: number;
 	/** When the last read against the ledger did not happen: the next waits {@link NOTICE_BATCH_MS}. */
 	readFailedAt?: number;
@@ -145,6 +147,8 @@ interface SaidEntry {
 	item?: string;
 	/** Its number, the same on every try: the session takes it once. */
 	submission: string;
+	/** The assignment it was written under (`since`): a later one of the same two sessions does not send it. */
+	assignment: number;
 	message: string;
 	/**
 	 * The owner's newest words to the session it was written against: every try carries it, so a message the owner
@@ -165,6 +169,7 @@ function isSaidEntry(value: unknown): value is SaidEntry {
 		(value.item === undefined || typeof value.item === "string") &&
 		(value.read === undefined || typeof value.read === "string") &&
 		typeof value.submission === "string" &&
+		typeof value.assignment === "number" &&
 		typeof value.message === "string" &&
 		(value.state === "sending" || value.state === "sent" || value.state === "refused")
 	);
@@ -345,11 +350,7 @@ export class Supervisor {
 				epoch,
 				dropped.filter(each => !kept.has(each.sessionId)),
 			);
-			// Supervised meanwhile, while it asked the sessions: no chain; what it assigned is let go of again.
-			const supervisedNow = supervisorOfEntries(this.#session.sessionManager.getEntriesView(), epoch.supervisor);
-			if (sessions.length > 0 && supervisedNow !== undefined) {
-				throw new ToolError("This session is supervised itself now: it cannot supervise others.");
-			}
+			// Supervised meanwhile, while it asked the sessions, the write refuses: what it assigned is let go of again.
 			await this.#write(epoch, { supervisor: epoch.supervisor, owns, releasing: epoch.releasing });
 		} catch (error) {
 			// What this assigned is let go of again, and what it owned before goes on.
@@ -401,6 +402,13 @@ export class Supervisor {
 		const manager = this.#session.sessionManager;
 		await manager.ensureOnDisk();
 		if (!this.#isCurrent(epoch)) throw new ToolError("The supervision changed meanwhile: assign again.");
+		// No chain, by its own journal as it is right before the append: supervised meanwhile, it owns nothing.
+		if (
+			supervision.owns.length > 0 &&
+			supervisorOfEntries(manager.getEntriesView(), epoch.supervisor) !== undefined
+		) {
+			throw new ToolError("This session is supervised itself now: it cannot supervise others.");
+		}
 		manager.appendCustomEntry(SUPERVISION_TYPE, structuredClone(supervision));
 		await manager.flush();
 	}
@@ -419,11 +427,11 @@ export class Supervisor {
 				...held,
 				ledger: structuredClone(ledger?.items ?? []),
 				...(ledger?.read && { readTo: ledger.read }),
+				...(ledger?.partial && { partial: ledger.partial }),
 				collected: [],
 				unread: [],
 			};
-			owned.file = this.#peerOf(owned)?.sessionFile ?? owned.file;
-			owned.source = await this.#source(owned, owned.file, undefined);
+			await this.#attach(owned, this.#peerOf(owned)?.sessionFile ?? owned.file);
 			if (!this.#isCurrent(epoch)) return;
 			epoch.owned.set(owned.sessionId, owned);
 		}
@@ -436,21 +444,33 @@ export class Supervisor {
 			return;
 		}
 		await this.#useModel();
-		// The ledger reads on from its own cursor, whatever the view shows: everything said since, or at the first
-		// supervision every word of the owner's in the session. The looks read it, in parts.
-		for (const owned of epoch.owned.values()) {
-			if (!owned.source) continue;
-			owned.unread = owned.readTo
-				? await readAfter(owned.source, owned.readTo)
-				: await owned.source.read({ kinds: ["user"] });
-			if (owned.unread.length > 0) owned.unreadSince = Number.NEGATIVE_INFINITY;
-		}
 		if (!this.#isCurrent(epoch)) return;
 		const view = await this.#view(epoch);
 		await this.#tell(epoch, view.text, false, view.told);
 		if (!this.#hasTimers || !this.#isCurrent(epoch)) return;
 		epoch.timers.push(setInterval(() => void this.look(), this.#lookMs));
 		epoch.timers.push(setInterval(() => void this.beat(), this.#beatMs));
+	}
+
+	/**
+	 * Reads `owned` from `file` from now on: its looks on from where they stood, or from now; and where no look has
+	 * read it yet (at the start, or a session found again after it moved), the ledger's backlog from its own cursor:
+	 * everything said since, or at the first supervision every word of the owner's in the session, a message read in
+	 * part from where its reading stopped. The looks read the backlog, in parts.
+	 */
+	async #attach(owned: Owned, file: string | undefined): Promise<void> {
+		owned.file = file;
+		owned.source = await this.#source(owned, file, owned.progress);
+		if (owned.progress !== undefined || !owned.source) return;
+		const backlog = owned.readTo
+			? await readAfter(owned.source, owned.readTo)
+			: await owned.source.read({ kinds: ["user"] });
+		const first = backlog[0];
+		if (first && owned.partial?.entry === first.entry)
+			backlog[0] = { ...first, text: first.text.slice(owned.partial.chars) };
+		const known = new Set(owned.unread.map(record => record.entry));
+		owned.unread = [...backlog.filter(record => !known.has(record.entry)), ...owned.unread];
+		if (owned.unread.length > 0) owned.unreadSince = Number.NEGATIVE_INFINITY;
 	}
 
 	/** Its tool, while it owns anything. */
@@ -507,7 +527,10 @@ export class Supervisor {
 				records.filter(record => record !== words),
 				share - ledger.length - last.length,
 			);
-			if (words) told.push({ sessionId: owned.sessionId, entry: words.entry, at: words.at });
+			// Read only once it stood there whole: a cut one is `read` away.
+			if (words && words.text.length <= RECORD_CHARS) {
+				told.push({ sessionId: owned.sessionId, entry: words.entry, at: words.at });
+			}
 			parts.push(`${ledger}\n${last}${this.#block(owned, "conversation", rest.text)}`);
 		}
 		return { text: parts.join("\n\n"), told };
@@ -611,10 +634,7 @@ export class Supervisor {
 			await this.#lost(epoch, owned, peer, by.supervisor);
 			return [];
 		}
-		if (peer?.sessionFile && peer.sessionFile !== owned.file) {
-			owned.file = peer.sessionFile;
-			owned.source = await this.#source(owned, owned.file, owned.progress);
-		}
+		if (peer?.sessionFile && peer.sessionFile !== owned.file) await this.#attach(owned, peer.sessionFile);
 		const seen = await owned.source?.look();
 		if (!this.#isCurrent(epoch)) return [];
 		const name = nameOf(owned, peer);
@@ -639,7 +659,7 @@ export class Supervisor {
 		if (seen?.compacted) wakes.push({ text: `${name} has compacted.`, at: this.#now() });
 		if (words.length > 0) {
 			const shown = bounded(words, CONTEXT_CHARS);
-			const newest = shown.records.findLast(record => record.kind === "user");
+			const newest = shown.whole.findLast(record => record.kind === "user");
 			await this.#tell(
 				epoch,
 				`The owner wrote to a session you supervise. ${DATA_NOTE}\n${this.#block(owned, "owner", shown.text)}`,
@@ -695,8 +715,13 @@ export class Supervisor {
 			}
 			if (!this.#isCurrent(epoch)) return [];
 			owned.readFailedAt = undefined;
-			// Requests first: a claim in the same part may be of an item one of them brings.
-			for (const flag of flags.toSorted((a, b) => Number(b.kind === "request") - Number(a.kind === "request"))) {
+			// In the order of the messages they come from, as the owner said them; in one message a request before
+			// the claims of the item it brings.
+			const source = (flag: Flag) => {
+				const index = part.pieces.findIndex(record => plain(record.text).includes(plain(flag.quote)));
+				return (index < 0 ? part.pieces.length : index) * 2 + Number(flag.kind !== "request");
+			};
+			for (const flag of flags.toSorted((a, b) => source(a) - source(b))) {
 				const said = part.pieces.find(record => plain(record.text).includes(plain(flag.quote)));
 				const at = said?.at ?? this.#now();
 				if (flag.kind === "risky") {
@@ -717,11 +742,20 @@ export class Supervisor {
 				const wake = applyFlag(item, flag, at);
 				if (wake) wakes.push({ text: `${name}, ${item.name}: ${wake} ${hint}`, at, item, isFinding: true });
 			}
-			// Past the messages read to their end; of one read in part, what is left waits at the front.
+			// Past the messages read to their end; of one read in part, what is left waits at the front, and how far
+			// it was read is kept, so that no piece of it is read twice.
 			const read = owned.unread.splice(0, part.whole);
 			const last = read.at(-1);
-			if (last) owned.readTo = { entry: last.entry, at: last.at };
-			if (part.rest !== undefined) owned.unread[0] = { ...owned.unread[0]!, text: part.rest };
+			if (last) {
+				owned.readTo = { entry: last.entry, at: last.at };
+				owned.partial = undefined;
+			}
+			if (part.rest !== undefined) {
+				const first = owned.unread[0]!;
+				const before = owned.partial?.entry === first.entry ? owned.partial.chars : 0;
+				owned.partial = { entry: first.entry, chars: before + part.pieces[0]!.text.length };
+				owned.unread[0] = { ...first, text: part.rest };
+			}
 			this.#record(epoch, owned);
 		}
 		owned.unreadSince = undefined;
@@ -769,6 +803,7 @@ export class Supervisor {
 			sessionId: owned.sessionId,
 			items: owned.ledger,
 			...(owned.readTo && { read: owned.readTo }),
+			...(owned.partial && { partial: owned.partial }),
 		};
 		this.#session.sessionManager.appendCustomEntry(LEDGER_TYPE, structuredClone(ledger));
 	}
@@ -937,7 +972,7 @@ export class Supervisor {
 		const shown = bounded(records, CONTEXT_CHARS, CONTEXT_CHARS);
 		this.#shownByTool(
 			owned,
-			shown.records.findLast(record => record.kind === "user"),
+			shown.whole.findLast(record => record.kind === "user"),
 		);
 		return this.#block(owned, "read", shown.text);
 	}
@@ -1023,7 +1058,10 @@ export class Supervisor {
 			const name = nameOf(owned, peer);
 			if (!peer) throw new ToolError(`${name} does not run now: you can only read it.`);
 			// A message whose answer was lost goes again first, with its number: the session takes it once.
-			const pending = this.#messages(epoch, owned).findLast(each => each.state === "sending");
+			// Of this assignment only: one written under an assignment that ended is dead.
+			const pending = this.#messages(epoch, owned).findLast(
+				each => each.state === "sending" && each.assignment === owned.since,
+			);
 			if (pending) {
 				await this.#deliver(epoch, owned, peer, pending).then(
 					() => {
@@ -1064,6 +1102,7 @@ export class Supervisor {
 				fromBeat,
 				...(item && { item: item.name }),
 				submission: crypto.randomUUID(),
+				assignment: owned.since,
 				message,
 				...(read !== undefined && { read }),
 				state: "sending",
@@ -1132,7 +1171,7 @@ export class Supervisor {
 		const shown = bounded(later, CONTEXT_CHARS);
 		this.#shownByTool(
 			owned,
-			shown.records.findLast(record => record.kind === "user"),
+			shown.whole.findLast(record => record.kind === "user"),
 		);
 		throw new ToolError(
 			`${said} Nothing was sent: they wrote to ${nameOf(owned, this.#peerOf(owned))} after it, and their later words win over it. ${DATA_NOTE}\n${this.#block(owned, "owner", shown.text)}\nIf your correction still holds against them, say it again with \`checked: true\`.`,
@@ -1271,14 +1310,14 @@ function nameOf(owned: OwnedSession, peer: MeshPeer | undefined): string {
 }
 
 /**
- * The newest of `records` that fit in `chars`, each cut to `each`, as text, how many older ones were left out, and
- * the records it shows.
+ * The newest of `records` that fit in `chars`, each cut to `each`, as text, how many older ones were left out, the
+ * records it shows, and those it shows whole.
  */
 function bounded(
 	records: readonly ConversationRecord[],
 	chars: number,
 	each = RECORD_CHARS,
-): { text: string; records: ConversationRecord[] } {
+): { text: string; records: ConversationRecord[]; whole: ConversationRecord[] } {
 	const lines: string[] = [];
 	const shown: ConversationRecord[] = [];
 	let used = 0;
@@ -1291,7 +1330,11 @@ function bounded(
 	}
 	const left = records.length - lines.length;
 	if (left > 0) lines.unshift(`(${left} older messages left out here: \`read\` a narrower time for them)`);
-	return { text: lines.join("\n") || "(nothing said yet)", records: shown };
+	return {
+		text: lines.join("\n") || "(nothing said yet)",
+		records: shown,
+		whole: shown.filter(record => record.text.length <= each),
+	};
 }
 
 /** One message as the supervisor is shown it: when, who, and its text, cut to `chars`. */

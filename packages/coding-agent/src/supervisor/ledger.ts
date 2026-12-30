@@ -52,8 +52,10 @@ export interface LedgerItem {
 export interface Ledger {
 	sessionId: string;
 	items: LedgerItem[];
-	/** The newest of the session's records read against it. */
+	/** The newest of the session's records read against it to their end. */
 	read?: { entry: string; at: number };
+	/** The message after it, read in part: how many of its characters. */
+	partial?: { entry: string; chars: number };
 }
 
 function isSaid(value: unknown): value is Said {
@@ -88,7 +90,11 @@ export function isLedger(value: unknown): value is Ledger {
 		Array.isArray(value.items) &&
 		value.items.every(isLedgerItem) &&
 		(value.read === undefined ||
-			(isRecord(value.read) && typeof value.read.entry === "string" && typeof value.read.at === "number"))
+			(isRecord(value.read) && typeof value.read.entry === "string" && typeof value.read.at === "number")) &&
+		(value.partial === undefined ||
+			(isRecord(value.partial) &&
+				typeof value.partial.entry === "string" &&
+				typeof value.partial.chars === "number"))
 	);
 }
 
