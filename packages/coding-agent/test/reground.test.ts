@@ -6,7 +6,10 @@ import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-c
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { userWordsOf } from "@oh-my-pi/pi-coding-agent/session/conversation";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
+import { buildReground, parseRegroundRequest } from "@oh-my-pi/pi-coding-agent/session/reground";
 import { REGROUND_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { USER_WORDS_VERDICT_TYPE, UserWordsCollector } from "@oh-my-pi/pi-coding-agent/session/user-words";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -243,5 +246,71 @@ describe("/reground", () => {
 		const request = sent(mock.calls[0]?.context);
 		expect(request).toContain("RULE-KEPT");
 		expect(request).not.toContain("RULE-ABANDONED");
+	});
+
+	it("reads what a compaction left on disk without bringing it back into memory", async () => {
+		await using dir = await TempDir.create("@omp-reground-cold-");
+		const writer = SessionManager.create(dir.path(), dir.join("sessions"));
+		const users: string[] = [];
+		for (let turn = 0; turn < 30; turn++) {
+			setSystemTime(new Date(NOW - (30 - turn) * 3_600_000));
+			users.push(writer.appendMessage({ role: "user", content: `RULE-${turn}: keep it`, timestamp: Date.now() }));
+			writer.appendCustomEntry(USER_WORDS_VERDICT_TYPE, { entry: users[turn], keep: true });
+			const call = `ask-${turn}`;
+			writer.appendMessage({
+				...assistant(OPUS, `working on ${turn}`),
+				content: [
+					{ type: "toolCall", id: call, name: "ask", arguments: { questions: [{ question: `Which ${turn}?` }] } },
+				],
+				stopReason: "toolUse",
+			});
+			writer.appendMessage({
+				role: "toolResult",
+				toolCallId: call,
+				toolName: "ask",
+				content: [{ type: "text", text: `the second ${turn}` }],
+				details: { answers: [{ question: `Which ${turn}?`, answer: `PICKED-${turn}` }] },
+				isError: false,
+				timestamp: Date.now(),
+			});
+			writer.appendMessage({
+				role: "toolResult",
+				toolCallId: `bash-${turn}`,
+				toolName: "bash",
+				content: [{ type: "text", text: "o".repeat(4000) }],
+				details: { output: "o".repeat(4000) },
+				isError: false,
+				timestamp: Date.now(),
+			});
+			writer.appendMessage({
+				...assistant(OPUS, `ANSWER-${turn}: done ${"a".repeat(2000)}`),
+				timestamp: Date.now(),
+			});
+			if (turn === 25) writer.appendCompaction("summary of turns 0-19", undefined, users[20], 1000);
+		}
+		setSystemTime(new Date(NOW));
+		const file = writer.getSessionFile();
+		await writer.close();
+		if (!file) throw new Error("Expected a session file");
+		const reader = await SessionManager.open(file);
+		const coldCount = () => reader.getEntriesView().filter(isColdEntry).length;
+		const cold = coldCount();
+		expect(cold).toBeGreaterThan(60);
+		const count = (text: string) => Math.ceil(text.length / 4);
+
+		const reground = buildReground(
+			{ branch: reader.getBranch(), sessionId: "s", model: OPUS, count, redact: text => text },
+			parseRegroundRequest(""),
+		);
+		const block = new UserWordsCollector({ tokens: 20_000, count, sessionId: "s" });
+		const branch = reader.getBranch();
+		for (let index = branch.length - 1; index >= 0 && block.add(branch[index], false); index--);
+
+		// What lay on disk was read: the old answers, the user's answers to the agent's questions, the verdicts.
+		expect(reground.kind === "message" && reground.message.content).toContain("ANSWER-3: done");
+		expect(reground.kind === "message" && reground.message.content).toContain("PICKED-3");
+		expect(block.render()).toContain("PICKED-3");
+		// And none of it stayed in memory.
+		expect(coldCount()).toBe(cold);
 	});
 });

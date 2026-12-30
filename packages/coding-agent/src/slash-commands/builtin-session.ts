@@ -397,28 +397,36 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				},
 				parseRegroundRequest(command.args),
 			);
-			if (!reground) {
+			if (reground.kind === "empty") {
 				return usage("Nothing to reground on: no words of the user's in this conversation yet.", runtime);
 			}
-			// Idle, it starts a turn; working, it steers the running one. Only its admission is awaited, so the
-			// editor and the host's prompt are free while the turn runs.
-			const admitted = Promise.withResolvers<boolean>();
+			if (reground.kind === "focus") {
+				return usage(
+					`What to look at is too long for /reground: ${reground.tokens.toLocaleString("en-US")} of at most ${reground.cap.toLocaleString("en-US")} tokens.`,
+					runtime,
+				);
+			}
+			// Idle, it starts a turn; working, it steers the running one. The command returns once the turn took the
+			// message, so the editor and the host's prompt are free while it runs; a prompt that settles first did not.
+			const started = Promise.withResolvers<boolean>();
 			session
 				.promptCustomMessage(reground.message, {
 					streamingBehavior: "steer",
-					queueChipText: command.text,
+					// The command, never the focus: the chip goes out to collaborators as it is.
+					queueChipText: "/reground",
 					// The quoted history is never expanded (file mentions, hooks, the thinking level): the command is.
 					promptText: "/reground",
-					onPromptAdmitted: () => admitted.resolve(true),
+					onPromptLive: () => started.resolve(true),
+					onPromptQueued: () => started.resolve(true),
 				})
-				.then(taken => admitted.resolve(taken), admitted.reject);
+				.then(() => started.resolve(false), started.reject);
 			let taken: boolean;
 			try {
-				taken = await admitted.promise;
+				taken = await started.promise;
 			} catch (error) {
-				return usage(`/reground failed: ${errorMessage(error)}`, runtime);
+				return usage(`/reground did not start: ${errorMessage(error)}`, runtime);
 			}
-			if (!taken) return usage("The session did not take /reground; send it again when it is ready.", runtime);
+			if (!taken) return usage("/reground did not start: the session declined the turn; nothing was sent.", runtime);
 			const { messages, tokens } = reground.details;
 			await runtime.output(
 				`Regrounding on ${messages} message${messages === 1 ? "" : "s"} (${tokens.toLocaleString("en-US")} tokens)`,

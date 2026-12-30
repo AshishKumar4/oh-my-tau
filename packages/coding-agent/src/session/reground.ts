@@ -53,20 +53,30 @@ export interface RegroundDetails {
 	since?: number;
 }
 
-/** What `/reground` sends; undefined when the branch holds no word of the user's and no focus was given. */
-export interface Reground {
-	message: Pick<CustomMessage<RegroundDetails>, "customType" | "content" | "display" | "details" | "attribution">;
-	details: RegroundDetails;
-}
+/**
+ * What `/reground` makes of a request: the message it sends, `empty` when the branch holds no word of the user's and no
+ * focus was given, or `focus` when the focus alone takes more than the cap.
+ */
+export type Reground =
+	| {
+			kind: "message";
+			message: Pick<
+				CustomMessage<RegroundDetails>,
+				"customType" | "content" | "display" | "details" | "attribution"
+			>;
+			details: RegroundDetails;
+	  }
+	| { kind: "empty" }
+	| { kind: "focus"; tokens: number; cap: number };
 
 /**
  * The reground message for `request`: the branch read backwards from its leaf, the user's words and the agent's
  * answers sized as the block sizes them (quotes and long messages cut with their link, none past a quarter), all
  * redacted, until {@link REGROUND_TOKENS} or {@link REGROUND_WINDOW_SHARE} of `model`'s window, the focus included.
  */
-export function buildReground(source: RegroundSource, request: RegroundRequest): Reground | undefined {
+export function buildReground(source: RegroundSource, request: RegroundRequest): Reground {
 	const contextWindow = source.model?.contextWindow ?? 0;
-	const tokens =
+	const cap =
 		contextWindow > 0
 			? Math.min(REGROUND_TOKENS, Math.floor(contextWindow * REGROUND_WINDOW_SHARE))
 			: REGROUND_TOKENS;
@@ -75,8 +85,12 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
 		since: since === undefined ? undefined : localMinute(since),
 		focus: request.focus === undefined ? undefined : source.redact(request.focus),
 	};
+	// The message with no record in it: what goes when none fits, and what the focus must leave room for.
+	const bare = prompt.render(regroundTemplate, { ...context, session: source.sessionId, messages: [], left: 0 });
+	const bareTokens = source.count(bare);
+	if (context.focus !== undefined && bareTokens > cap) return { kind: "focus", tokens: bareTokens, cap };
 	const collector = new UserWordsCollector({
-		tokens,
+		tokens: cap,
 		count: source.count,
 		sessionId: source.sessionId,
 		redact: source.redact,
@@ -87,17 +101,15 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
 	const { branch } = source;
 	for (let index = branch.length - 1; index >= 0 && collector.add(branch[index], false); index--);
 	const messages = collector.size;
-	if (messages === 0 && context.focus === undefined) return undefined;
-	const content =
-		messages > 0
-			? collector.render()
-			: prompt.render(regroundTemplate, { ...context, session: source.sessionId, messages: [], left: 0 });
+	if (messages === 0 && context.focus === undefined) return { kind: "empty" };
+	const content = messages > 0 ? collector.render() : bare;
 	const details: RegroundDetails = {
 		messages,
-		tokens: source.count(content),
+		tokens: messages > 0 ? source.count(content) : bareTokens,
 		...(since !== undefined && { since }),
 	};
 	return {
+		kind: "message",
 		message: { customType: REGROUND_MESSAGE_TYPE, content, display: false, details, attribution: "user" },
 		details,
 	};

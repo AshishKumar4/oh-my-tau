@@ -14,7 +14,8 @@ import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import type { Settings } from "../config/settings";
 import userWordsTemplate from "../prompts/system/user-words.md" with { type: "text" };
 import { cfgCompactionUserWordsTokens } from "./context-settings";
-import { ConversationSorter, conversationMessageOf, type UserWords, userWordsOfEntry } from "./conversation";
+import { ConversationSorter, conversationEntryMessage, type UserWords, userWordsOf } from "./conversation";
+import { materializeEntry } from "./cold-history";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { SessionEntry } from "./session-entries";
 import { localMinute } from "./time-window";
@@ -274,7 +275,7 @@ export class UserWordsCollector {
 			left: Number.MAX_SAFE_INTEGER,
 			messages: [],
 			older: new Date(0).toISOString(),
-			answersOlder: new Date(0).toISOString(),
+			...(options.answersShare !== undefined && { answersOlder: new Date(0).toISOString() }),
 		});
 		this.#remaining = options.tokens - options.count(frame);
 		this.#answersRoom = options.tokens * (options.answersShare ?? 0);
@@ -291,18 +292,28 @@ export class UserWordsCollector {
 		if (since !== undefined && (entry.type === "message" || entry.type === "custom_message")) {
 			if (Date.parse(entry.timestamp) < since) return this.#end();
 		}
-		if (entry.type === "custom" && entry.customType === USER_WORDS_VERDICT_TYPE && isUserWordsVerdict(entry.data)) {
-			if (!this.#verdicts.has(entry.data.entry)) this.#verdicts.set(entry.data.entry, entry.data.keep);
+		if (entry.type === "custom" && entry.customType === USER_WORDS_VERDICT_TYPE) {
+			// A detached copy: what the session left on disk stays there.
+			const verdict = materializeEntry(entry);
+			if (verdict.type === "custom" && isUserWordsVerdict(verdict.data) && !this.#verdicts.has(verdict.data.entry)) {
+				this.#verdicts.set(verdict.data.entry, verdict.data.keep);
+			}
 			return true;
 		}
-		const answer = this.#options.answersShare === undefined ? undefined : this.#answerOf(entry);
+		// The agent's replies are read only while its answers have room; then only what can hold the user's words.
+		const answering = this.#options.answersShare !== undefined && this.#answersOlder === undefined;
+		if (inContext && !answering) return true;
+		const message = conversationEntryMessage(entry, answering);
+		if (!message) return true;
+		const record = answering ? this.#sorter.add(entry.id, message) : undefined;
 		if (inContext) return true;
-		if (answer) {
-			this.#takeAnswer(entry.id, answer);
+		if (record?.kind === "answer") {
+			this.#takeAnswer(entry.id, record);
 			return true;
 		}
-		const words = userWordsOfEntry(entry);
-		if (!words) return true;
+		const userWords = userWordsOf(message);
+		if (!userWords) return true;
+		const words = { ...userWords, at: Date.parse(entry.timestamp) };
 		const verdict = this.#verdicts.get(entry.id);
 		if (verdict === false) {
 			this.#left++;
@@ -377,14 +388,6 @@ export class UserWordsCollector {
 		return mostWithin(answer.text.length, chars => priced(keepChars(answer, chars), noQuestion), share);
 	}
 
-	/** The answer to the user `entry` holds, as the conversation layer reads it; undefined for anything else. */
-	#answerOf(entry: SessionEntry): (UserWords & { at: number }) | undefined {
-		if (entry.type !== "message" && entry.type !== "custom_message") return undefined;
-		const message = conversationMessageOf(entry);
-		const record = message && this.#sorter.add(entry.id, message);
-		return record?.kind === "answer" ? record : undefined;
-	}
-
 	/**
 	 * Takes the agent's answer, newest first, sized as the user's messages are, within its share; the first that does
 	 * not fit ends them, and the block points to the older ones. No verdict judges them; `question` holds what it asked.
@@ -404,8 +407,7 @@ export class UserWordsCollector {
 	/** The block of `context`, in the collector's frame. */
 	#render(context: BlockContext): string {
 		const frame = this.#options.frame;
-		const full = { ...frame?.context, ...context, answers: context.messages.some(message => message.answer) };
-		return prompt.render(frame?.template ?? userWordsTemplate, full);
+		return prompt.render(frame?.template ?? userWordsTemplate, { ...frame?.context, ...context });
 	}
 
 	/** How many messages the block holds now. */
