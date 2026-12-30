@@ -254,7 +254,13 @@ need_tools() {
 PROTOS='=https'
 case "$RELEASES" in file://*) PROTOS='=https,file' ;; esac
 
-fetch() { curl -fsSL --proto "$PROTOS" --proto-redir "$PROTOS" --retry 2 -o "$2" "$1"; }
+# Fetch URL $1 into file $2, or stop: curl's 23 is a file it could not write, the rest are the network's.
+fetch() {
+	curl -fsSL --proto "$PROTOS" --proto-redir "$PROTOS" --retry 2 -o "$2" "$1" || {
+		[ $? = 23 ] && die "Could not write $2: the disk may be full. Nothing was changed."
+		die "Could not fetch $1. Check the network, then run this again."
+	}
+}
 
 file_size() { wc -c <"$1" | tr -d ' '; }
 sha256_of() {
@@ -268,8 +274,8 @@ fetch_manifest() {
 	base="$RELEASES"
 	[ -n "$WANT_VERSION" ] && [ -z "${OMOI_RELEASES:-}" ] && base="$RELEASE_REPO/releases/download/v$WANT_VERSION"
 	DL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omoi-install.XXXXXX")"
-	{ fetch "$base/manifest.txt" "$DL_DIR/manifest.txt" && fetch "$base/manifest.txt.sig" "$DL_DIR/manifest.txt.sig"; } ||
-		die "Could not fetch the release manifest from $base. Check the network, then run this again."
+	fetch "$base/manifest.txt" "$DL_DIR/manifest.txt"
+	fetch "$base/manifest.txt.sig" "$DL_DIR/manifest.txt.sig"
 	printf 'omoi-release %s\n' "$RELEASE_KEY" >"$DL_DIR/allowed_signers"
 	ssh-keygen -Y verify -f "$DL_DIR/allowed_signers" -I omoi-release -n omoi-release -s "$DL_DIR/manifest.txt.sig" \
 		<"$DL_DIR/manifest.txt" >"$DL_DIR/verify.log" 2>&1 ||
@@ -293,7 +299,7 @@ download_checked() {
 $(awk -v n="$1" '$1 == "file" && $2 == n { print $3, $4, $5; exit }' "$DL_DIR/manifest.txt")
 EOF
 	case "$url" in https://*) ;; file://*) [ "$PROTOS" = '=https,file' ] || die "$1 is not on https." ;; *) die "$1 has no https address." ;; esac
-	fetch "$url" "$2" || die "Could not download $url. Check the network, then run this again."
+	fetch "$url" "$2"
 	[ "$(file_size "$2")" = "$size" ] || die "$1 arrived with $(file_size "$2") bytes, not the $size its manifest names."
 	[ "$(sha256_of "$2")" = "$sum" ] || die "$1 does not match the checksum its signed manifest names, so nothing was installed."
 }
