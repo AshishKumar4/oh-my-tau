@@ -277,6 +277,7 @@ impl WriteState {
 				written -= remaining;
 				self.offset = 0;
 				self.frames.pop_front();
+				crate::memory::released();
 			}
 		}
 		Ok(())
@@ -589,6 +590,8 @@ fn dispatch(
 	on_close: &FunctionRef<Option<String>, UnknownReturnValue>,
 	event: Event,
 ) -> Result<()> {
+	// The event's buffer is freed when this returns.
+	crate::memory::released();
 	match (event, on_frame) {
 		(Event::Lines(batch), FrameCallback::Lines(callback)) => {
 			let callback = callback.borrow_back(env)?;

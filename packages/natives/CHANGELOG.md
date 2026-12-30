@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A process that only relays IPC frames (the omp daemon) gives the memory of delivered frames back to the system instead of keeping it in its allocator for good; frames delivered and written, and touch reports, count as finished native work for the heap trimmer, which also trims during a steady stream of work at least every 30 seconds
+
 ### Changed
 
 - `spawnBreakaway` works on Unix too: a double fork starts the child outside this process's tree
