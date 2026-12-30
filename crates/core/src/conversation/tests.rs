@@ -407,6 +407,15 @@ fn a_turn_is_told_again_only_when_it_changed() {
 	assert_eq!((from, told[0].results.as_slice()), (1, &[6][..]));
 	let ids: Vec<&str> = conversation.turns().iter().map(|turn| turn.id.as_str()).collect();
 	assert_eq!(ids, ["u1", "u2", "u3"]);
+	// The same entry again, written anew: its turn is told, though where it stands did not change.
+	let mut again = said("a0");
+	again["message"]["content"][0]["text"] = json!("a0, all of it");
+	app.receive(&mut conversation, entry(again));
+	assert!(matches!(turns(&mut conversation), Some((0, told)) if told.len() == 3));
+	// And a result of a call written anew: the turn of the call is told.
+	let result = json!({"type": "message", "id": "r1", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "done, again"}]}});
+	app.receive(&mut conversation, entry(result));
+	assert!(matches!(turns(&mut conversation), Some((1, told)) if told.len() == 2));
 }
 
 /// The bytes of a frame are read by the core: what is no frame says why, and changes nothing.
