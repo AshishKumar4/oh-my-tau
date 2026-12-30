@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A process that only relays IPC frames (the omp daemon) gives the memory of delivered frames back to the system instead of keeping it in its allocator for good; frames delivered and written, and touch reports, count as finished native work for the heap trimmer, which also trims during a steady stream of work at least every 30 seconds
+
+### Added
+
+- `enterUserScope(name, description)` moves this process, with the children it has started, into a transient systemd user scope of its own and resolves once the move is done; false where no user manager answers within a few seconds, which also bounds a session bus that stalls
+
+### Changed
+
+- `spawnBreakaway` works on Unix too: a double fork starts the child outside this process's tree
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

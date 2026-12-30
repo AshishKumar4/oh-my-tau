@@ -24,7 +24,14 @@
 //! trim that guard scheduled: a result converted or dropped on the JS thread,
 //! an external `Buffer` collected by the JS GC, or edit session buffers
 //! released on close. Each of those calls [`released`], which counts as
-//! finished work, so the freed pages are trimmed in turn.
+//! finished work, so the freed pages are trimmed in turn. So do the IPC
+//! connections and the touch broker for every frame they deliver or write: a
+//! process that only relays (the omp daemon) runs no counted job at all, and
+//! without them its arenas kept the pages of every frame it ever relayed.
+//!
+//! Work that keeps finishing (a steady stream of frames) restarts the quiet
+//! period every time; a trim is then due at most 30 s after the first of it,
+//! as soon as no counted job runs.
 
 /// Marks one blocking native job as running for the idle trimmer.
 #[must_use = "work counts as running only while the guard is alive"]
@@ -111,7 +118,7 @@ impl<T: napi::bindgen_prelude::ToNapiValue> napi::bindgen_prelude::ToNapiValue f
 
 #[cfg(any(all(target_os = "linux", target_env = "gnu"), test))]
 mod allocator {
-	use std::time::Duration;
+	use std::time::{Duration, Instant};
 
 	use parking_lot::{Condvar, Mutex, MutexGuard};
 
@@ -121,11 +128,18 @@ mod allocator {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	const QUIET_PERIOD: Duration = Duration::from_secs(5);
 
+	/// How long finished work waits for a trim when it never pauses for a
+	/// whole [`QUIET_PERIOD`].
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	const LONGEST_DEFERRAL: Duration = Duration::from_secs(30);
+
 	/// Running jobs and how much finished work the last trim covered.
 	struct Activity {
 		running:  usize,
 		finished: u64,
 		trimmed:  u64,
+		/// When the first work the next trim covers finished.
+		waiting:  Option<Instant>,
 	}
 
 	impl Activity {
@@ -148,7 +162,7 @@ mod allocator {
 	impl Trimmer {
 		const fn new() -> Self {
 			Self {
-				activity: Mutex::new(Activity { running: 0, finished: 0, trimmed: 0 }),
+				activity: Mutex::new(Activity { running: 0, finished: 0, trimmed: 0, waiting: None }),
 				idle:     Condvar::new(),
 			}
 		}
@@ -171,30 +185,34 @@ mod allocator {
 
 		fn finish(&self, mut activity: MutexGuard<'_, Activity>) {
 			activity.finished += 1;
+			activity.waiting.get_or_insert_with(Instant::now);
 			if activity.running == 0 {
 				self.idle.notify_one();
 			}
 		}
 
-		/// Trim after each quiet period that follows finished work; never
-		/// returns.
+		/// Trim after each quiet period that follows finished work, or `longest`
+		/// after the first of it when work keeps finishing; never returns.
 		///
 		/// Work that ends during the wait restarts it, and work still running
 		/// when it expires defers the trim until that work ends.
-		fn run(&self, quiet: Duration, mut release: impl FnMut()) -> ! {
+		fn run(&self, quiet: Duration, longest: Duration, mut release: impl FnMut()) -> ! {
 			let mut activity = self.activity.lock();
 			loop {
-				let Some(generation) = activity.pending() else {
+				if activity.pending().is_none() {
 					self.idle.wait(&mut activity);
 					continue;
+				}
+				let due = activity.waiting.unwrap_or_else(Instant::now) + longest;
+				let wait = quiet.min(due.saturating_duration_since(Instant::now()));
+				if !self.idle.wait_for(&mut activity, wait).timed_out() && Instant::now() < due {
+					continue;
+				}
+				let Some(generation) = activity.pending() else {
+					continue;
 				};
-				if !self.idle.wait_for(&mut activity, quiet).timed_out() {
-					continue;
-				}
-				if activity.pending() != Some(generation) {
-					continue;
-				}
 				activity.trimmed = generation;
+				activity.waiting = None;
 				MutexGuard::unlocked(&mut activity, &mut release);
 			}
 		}
@@ -203,8 +221,9 @@ mod allocator {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	static TRIMMER: Trimmer = Trimmer::new();
 
+	/// Start the trimmer thread with the first work of any kind.
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	pub(super) fn begin() {
+	fn start() {
 		static STARTED: std::sync::Once = std::sync::Once::new();
 		STARTED.call_once(|| {
 			// Without the thread nothing is trimmed; the work itself is
@@ -212,9 +231,14 @@ mod allocator {
 			let _ = std::thread::Builder::new()
 				.name("pi-heap-trim".into())
 				.stack_size(64 * 1024)
-				.spawn(|| TRIMMER.run(QUIET_PERIOD, release_unused_pages));
+				.spawn(|| TRIMMER.run(QUIET_PERIOD, LONGEST_DEFERRAL, release_unused_pages));
 			napi::bindgen_prelude::set_external_release_hook(super::released);
 		});
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	pub(super) fn begin() {
+		start();
 		TRIMMER.begin();
 	}
 
@@ -225,6 +249,7 @@ mod allocator {
 
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	pub(super) fn settled() {
+		start();
 		TRIMMER.settled();
 	}
 
@@ -245,9 +270,17 @@ mod allocator {
 
 		/// Run a trimmer on its own thread; the thread outlives the test, parked.
 		fn spawn_trimmer(quiet: Duration, release: impl FnMut() + Send + 'static) -> Arc<Trimmer> {
+			spawn_trimmer_deferring(quiet, Duration::from_secs(3600), release)
+		}
+
+		fn spawn_trimmer_deferring(
+			quiet: Duration,
+			longest: Duration,
+			release: impl FnMut() + Send + 'static,
+		) -> Arc<Trimmer> {
 			let trimmer = Arc::new(Trimmer::new());
 			let runner = Arc::clone(&trimmer);
-			std::thread::spawn(move || runner.run(quiet, release));
+			std::thread::spawn(move || runner.run(quiet, longest, release));
 			trimmer
 		}
 
@@ -283,6 +316,37 @@ mod allocator {
 				.recv_timeout(Duration::from_secs(10))
 				.expect("trim once that job ends");
 			assert!(trimmed.recv_timeout(QUIET * 4).is_err());
+		}
+
+		#[test]
+		fn work_that_never_pauses_is_trimmed_once_the_longest_deferral_passes() {
+			const QUIET: Duration = Duration::from_millis(200);
+			const LONGEST: Duration = Duration::from_millis(600);
+			let (trimmed_tx, trimmed) = mpsc::channel();
+			let trimmer = spawn_trimmer_deferring(QUIET, LONGEST, move || trimmed_tx.send(Instant::now()).unwrap());
+
+			// Frames keep arriving more often than the quiet period.
+			let started = Instant::now();
+			let mut first = None;
+			while started.elapsed() < LONGEST * 4 {
+				trimmer.settled();
+				if let Ok(at) = trimmed.try_recv() {
+					first.get_or_insert(at);
+				}
+				std::thread::sleep(QUIET / 4);
+			}
+			let first = first.expect("a trim while work never paused");
+			assert!(first.duration_since(started) >= LONGEST, "not before the deferral ends");
+
+			// A job running when the deferral ends still holds the trim back.
+			while trimmed.try_recv().is_ok() {}
+			trimmer.begin();
+			trimmer.settled();
+			assert!(trimmed.recv_timeout(LONGEST * 2).is_err());
+			trimmer.end();
+			trimmed
+				.recv_timeout(Duration::from_secs(10))
+				.expect("trim once the job ends");
 		}
 
 		#[test]

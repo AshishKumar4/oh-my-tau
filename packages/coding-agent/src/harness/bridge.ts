@@ -56,12 +56,17 @@ export function nativeParams<T extends object>(params: T): T {
 	return Object.defineProperty(params, kNativeParams, { value: true });
 }
 
+/** Whether `args` already have omp's own shape ({@link nativeParams}), whatever the session's tool mode serves. */
+export function isNativeParams(args: unknown): boolean {
+	return typeof args === "object" && args !== null && kNativeParams in args;
+}
+
 export function harnessParams<TParams>(
 	session: BridgeHost | null | undefined,
 	bridges: HarnessBridges<TParams>,
 	args: unknown,
 ): TParams {
-	if (typeof args === "object" && args !== null && kNativeParams in args) return args as TParams;
+	if (isNativeParams(args)) return args as TParams;
 	const bridge = activeBridge(session, bridges);
 	return bridge ? bridge.toParams(args as never) : (args as TParams);
 }

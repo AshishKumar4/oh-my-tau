@@ -89,6 +89,7 @@ pub mod text;
 pub mod tokens;
 pub mod transcripts;
 pub mod tts;
+pub mod user_scope;
 pub(crate) mod utils;
 pub mod vectors;
 pub mod workspace;

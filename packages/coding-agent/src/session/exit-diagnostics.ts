@@ -2,7 +2,7 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import type { SessionEntry } from "./session-entries";
+import { type SessionEntry, sinceLastReset } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "./async-job-delivery";
 
@@ -138,8 +138,8 @@ export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
  * The `continuing` subagents spawned by a call of the branch's last tool batch since
  * its last user prompt: the batch a restored turn would otherwise replay.
  */
-export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
-	return lastToolBatch(entries)?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+export function continuingFromLastBatch(branch: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
+	return lastToolBatch(sinceLastReset(branch))?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
 }
 
 /**
@@ -147,7 +147,8 @@ export function continuingFromLastBatch(entries: readonly SessionEntry[], contin
  * running (a `tool_execution_start` marker follows the batch). Its effects may have
  * landed even when its result did not, so a restored turn must not replay the batch.
  */
-export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
+export function lastBatchStarted(branch: readonly SessionEntry[]): boolean {
+	const entries = sinceLastReset(branch);
 	const batch = lastToolBatch(entries);
 	if (!batch) return false;
 	const callIds = new Set(batch.callIds);
@@ -347,7 +348,8 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
  * A normal exit only rules that out when no message or prompt ({@link isTurnPrompt})
  * came after it.
  */
-export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
+export function hasRestorableTurn(branch: readonly SessionEntry[]): boolean {
+	const entries = sinceLastReset(branch);
 	const tailIndex = findTailIndex(entries);
 	for (let i = entries.length - 1; i > tailIndex; i--) {
 		const entry = entries[i];
@@ -366,11 +368,11 @@ export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
  * ({@link findUnfinishedTurn}; with `assumeExit`, also when no exit was recorded).
  */
 export function createInterruptedTurnAbortMessage(
-	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
 	fallbackModel?: AssistantModelMetadata,
 	options?: InterruptedTurnOptions,
 ): AssistantMessage | undefined {
-	const turn = findUnfinishedTurn(entries, options);
+	const turn = findUnfinishedTurn(sinceLastReset(branch), options);
 	if (!turn) return undefined;
 	const model = turn.previousAssistant ?? fallbackModel;
 	if (!model) return undefined;
@@ -436,7 +438,8 @@ export function isInterruptedToolResult(
  * Whether a persisted process exit follows the branch's last message: the
  * branch's writer is gone, so resume recovery owns its interrupted tail.
  */
-export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]): boolean {
+export function sessionExitFollowsLastMessage(branch: readonly SessionEntry[]): boolean {
+	const entries = sinceLastReset(branch);
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type === "message") return false;
@@ -447,9 +450,10 @@ export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]):
 
 /** Pairs unresolved calls at the end of an interrupted turn with result messages. */
 export function createInterruptedToolResults(
-	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
 	context: "process-exit" | "fork" = "process-exit",
 ): ToolResultMessage[] {
+	const entries = sinceLastReset(branch);
 	let tail: AgentMessage | undefined;
 	let assistant: AssistantMessage | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
@@ -621,7 +625,8 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 }
 
 /** Finds tool calls left pending at the end of a session branch. */
-export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
+export function collectPendingToolCalls(branch: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
+	const entries = sinceLastReset(branch);
 	const pending = new Map<string, PendingToolCallRecord>();
 	// Each assistant message replaces the pending set, so the branch's last one and what follows decide it;
 	// starting there leaves the rest of the history unread.
@@ -703,10 +708,11 @@ function forgetSettledJobDetails(details: unknown, running: Map<string, Interrup
  * settle their rows and prevent a false process-exit failure.
  */
 export function restoreTerminatedBashJobs(
-	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
 	manager: AsyncJobManagerApi,
 	ownerId: string | undefined,
 ): void {
+	const entries = sinceLastReset(branch);
 	const commands = new Map<string, string>();
 	const running = new Map<string, InterruptedBashJob>();
 	for (const entry of entries) {

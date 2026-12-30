@@ -19,12 +19,13 @@
  *    `applyShakeRegion`, and `stripImagesFromMessage` rewrite message content in
  *    place under a stable identity. Each MUST call {@link invalidateMessageCache}
  *    on the mutated message before the next convert/estimate pass. Invalidation
- *    bumps a symbol-keyed version tag on the message itself, so every live
+ *    bumps the message's version (`messageVersion`, pi-ai), so every live
  *    `Tokenizer` memo drops its stale entry at once without registering
  *    anywhere; the convert cache lives in another package and subscribes via
  *    {@link registerMessageCacheInvalidator}.
  */
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { bumpMessageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
 import type { AgentMessage } from "../types";
 
 /** External cache invalidators (e.g. the coding-agent `convertToLlm` memo). */
@@ -40,27 +41,6 @@ export function registerMessageCacheInvalidator(invalidate: (message: AgentMessa
 	return () => {
 		externalInvalidators.delete(invalidate);
 	};
-}
-
-/**
- * Estimate-version tag riding on the message itself. Symbol-keyed, so JSON
- * session persistence and default iteration never see it. Object spread copies
- * the tag onto derived clones — harmless, because estimate memos key on message
- * *identity* and a fresh clone starts with no memo entries anywhere.
- */
-const kEstimateVersion = Symbol("omp.messageEstimateVersion");
-
-interface VersionedMessage {
-	[kEstimateVersion]?: number;
-}
-
-/**
- * Current estimate version of `message` (0 until first invalidation). A
- * `Tokenizer` memo entry stamped with an older version is stale and must be
- * recounted.
- */
-export function messageEstimateVersion(message: AgentMessage): number {
-	return (message as VersionedMessage)[kEstimateVersion] ?? 0;
 }
 
 /**
@@ -85,7 +65,6 @@ export function isEstimateCacheable(message: AgentMessage): boolean {
  * next convert/estimate pass recomputes from the new content.
  */
 export function invalidateMessageCache(message: AgentMessage): void {
-	const versioned = message as VersionedMessage;
-	versioned[kEstimateVersion] = ((versioned[kEstimateVersion] ?? 0) + 1) | 0;
+	bumpMessageVersion(message);
 	for (const invalidate of externalInvalidators) invalidate(message);
 }

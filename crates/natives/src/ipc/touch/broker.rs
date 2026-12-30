@@ -43,6 +43,13 @@ struct Frame {
 	_budget: OwnedSemaphorePermit,
 }
 
+impl Drop for Frame {
+	fn drop(&mut self) {
+		// Its payload is freed right after: count it for the heap trimmer.
+		crate::memory::released();
+	}
+}
+
 enum DeliveryState {
 	Queued(Frame),
 	Sending,

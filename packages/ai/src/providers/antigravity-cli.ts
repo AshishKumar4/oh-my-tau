@@ -24,10 +24,14 @@ export interface AntigravityCliOptions extends StreamOptions {
 interface RetainedHost {
 	host: AgyHost;
 	idle?: NodeJS.Timeout;
+	/** When the host first waited with an unresolved turn; bounded by MAX_PENDING_MS. */
+	idleSince?: number;
 }
 
 const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
+// An abandoned tool boundary would otherwise renew retirement forever.
+const MAX_PENDING_MS = 30 * 60_000;
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -77,10 +81,12 @@ async function runStep(
 		elicit: options.elicit,
 	};
 	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${options.sessionId ?? "default"}`;
+	const sessionId = options.sessionId ?? "default";
+	const key = `antigravity-acp:${sessionId}`;
 	if (sessions) {
 		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
+		const host =
+			existing instanceof AgyHost ? existing : new AgyHost(directory, {}, { id: sessionId, key, states: sessions });
 		if (host !== existing) sessions.set(key, host);
 		await host.step(model, context, stepOptions, writer);
 		return;
@@ -102,9 +108,15 @@ async function runStep(
 	}
 	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
-	clearTimeout(retained?.idle);
 	const host = retained?.host ?? new AgyHost(directory);
 	const entry = retained ?? { host };
+	// The host refuses an overlapping step, which must not touch the running request's idle deadline.
+	if (host.hasActiveStep) {
+		await host.step(model, context, stepOptions, writer);
+		return;
+	}
+	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);
@@ -120,10 +132,16 @@ async function runStep(
 	}
 }
 
+/**
+ * Close and forget an implicit host once its idle deadline passes. A parked tool renews that deadline until
+ * MAX_PENDING_MS, then the host is closed even if the tool is still unanswered. A stale timer does not retire a
+ * replacement session.
+ */
 function retireWhenIdle(key: string, entry: RetainedHost): void {
+	const idleSince = (entry.idleSince ??= Date.now());
 	entry.idle = setTimeout(() => {
 		if (implicitSessions.get(key) !== entry) return;
-		if (entry.host.hasPendingTurn) {
+		if (entry.host.hasPendingTurn && Date.now() - idleSince < MAX_PENDING_MS) {
 			retireWhenIdle(key, entry);
 			return;
 		}

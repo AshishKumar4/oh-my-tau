@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import {
 	type ApiKeyCredential,
 	type AuthCredentialStore,
@@ -131,6 +131,40 @@ describe("AuthStorage model usage health", () => {
 		expect(calls).toBe(2);
 		// Prefetching never advances the non-session round-robin cursor.
 		expect(await storage.keys.get("anthropic")).toBe("access-1");
+	});
+
+	it("ranks accounts by known usage without waiting on a usage fetch", async () => {
+		// Windows that outlast the cached reports' expiry, so the expired reports still hold.
+		const hourWindow = (usedFraction: number): UsageLimit => ({
+			...limit("short", usedFraction),
+			window: { id: "short", label: "short", resetsAt: Date.now() + 60 * 60_000 },
+		});
+		const reports: Record<string, UsageReport> = {
+			"account-1": report("account-1", [hourWindow(0.9)]),
+			"account-2": report("account-2", [hourWindow(0.1)]),
+		};
+		const stalled = Promise.withResolvers<void>();
+		let stall = false;
+		const usageProvider: UsageProvider = {
+			id: "anthropic",
+			async fetchUsage(params) {
+				if (stall) await stalled.promise;
+				return reports[params.credential.accountId ?? ""] ?? null;
+			},
+		};
+		const storage = await openStorage(makeStore([oauthRow(1), oauthRow(2)]), usageProvider);
+		try {
+			await storage.usage.reports();
+			// Every later usage fetch hangs; the expired reports are all selection has.
+			stall = true;
+			setSystemTime(Date.now() + 10 * 60_000);
+			expect(await storage.keys.get("anthropic", "known-usage")).toBe("access-2");
+			const health = await storage.health.model("anthropic", model);
+			expect(health.accounts.map(account => account.state)).toEqual(["reserve", "healthy"]);
+		} finally {
+			setSystemTime();
+			stalled.resolve();
+		}
 	});
 
 	it.each(["runtime", "config", "pinned", "single", "restricted", "unranked"] as const)(

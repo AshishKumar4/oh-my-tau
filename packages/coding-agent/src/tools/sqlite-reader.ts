@@ -495,6 +495,11 @@ export function resolveTableRowLookup(db: Database, table: string): SqliteRowLoo
 	return { kind: "rowid" };
 }
 
+/** Prepares a statement for displayed rows; INTEGER cells arrive as `bigint` so values past 2^53 render exactly. */
+function prepareRowQuery<P extends SQLQueryBindings[]>(db: Database, sql: string) {
+	return db.query<SqliteRow, P>(sql).safeIntegers(true);
+}
+
 export function queryRows(
 	db: Database,
 	table: string,
@@ -506,7 +511,8 @@ export function queryRows(
 	const validatedWhere = validateWhereClause(opts.where);
 	const whereClause = validatedWhere ? ` WHERE ${validatedWhere}` : "";
 	const orderClause = resolveOrderClause(opts.order, columns);
-	const statement = db.query<SqliteRow, SQLQueryBindings[]>(
+	const statement = prepareRowQuery<SQLQueryBindings[]>(
+		db,
 		`SELECT * FROM ${quoteSqliteIdentifier(table)}${whereClause}${orderClause} LIMIT ? OFFSET ?`,
 	);
 	if (statement.paramsCount !== 2) {
@@ -540,9 +546,10 @@ export function queryRows(
 function getRow(db: Database, table: string, pk: RowKey | null, key: string): Record<string, unknown> | null {
 	getTableMasterRow(db, table);
 	const { predicate, binding } = rowPredicate(db, table, pk, key);
-	return db
-		.query<SqliteRow, SQLQueryBindings[]>(`SELECT * FROM ${quoteSqliteIdentifier(table)} WHERE ${predicate} LIMIT 1`)
-		.get(binding);
+	return prepareRowQuery<SQLQueryBindings[]>(
+		db,
+		`SELECT * FROM ${quoteSqliteIdentifier(table)} WHERE ${predicate} LIMIT 1`,
+	).get(binding);
 }
 
 export function getRowByKey(db: Database, table: string, pk: RowKey, key: string): Record<string, unknown> | null {
@@ -559,7 +566,7 @@ export function executeReadQuery(
 	sql: string,
 	page?: { limit: number; offset: number },
 ): { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean } {
-	const statement = db.query<SqliteRow, []>(sql);
+	const statement = prepareRowQuery<[]>(db, sql);
 	if (statement.paramsCount > 0) {
 		throw new ToolError("SQLite raw queries do not support bound parameters");
 	}
@@ -573,7 +580,10 @@ export function executeReadQuery(
 	if (page && new Set(columns).size === columns.length) {
 		let paged: Statement<SqliteRow, [number, number]> | undefined;
 		try {
-			paged = db.query(`SELECT * FROM (\n${sql.replace(/[\s;]+$/, "")}\n) LIMIT ? OFFSET ?`);
+			paged = prepareRowQuery<[number, number]>(
+				db,
+				`SELECT * FROM (\n${sql.replace(/[\s;]+$/, "")}\n) LIMIT ? OFFSET ?`,
+			);
 		} catch {}
 		rows = paged?.all(limit + 1, page.offset);
 	}

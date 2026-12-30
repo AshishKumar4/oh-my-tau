@@ -23,7 +23,7 @@ import * as path from "node:path";
 import type { ShellFileChange } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
-import { changedRegionsWithin, fromLines, toLines } from "./attribution";
+import { changedRegionsWithin, differingMiddle, fromLines, toLines } from "./attribution";
 
 /** Larger snapshots are not stored; their record leaves the path without replayable history. */
 const MAX_SNAPSHOT_CHARS = 8 * 1024 * 1024;
@@ -179,7 +179,7 @@ function lineDelta(from: readonly string[], to: readonly string[]): LineDelta {
 	while (tail < shorter - head && from[from.length - 1 - tail] === to[to.length - 1 - tail]) tail++;
 	const a = from.slice(head, from.length - tail);
 	const b = to.slice(head, to.length - tail);
-	const regions = changedRegionsWithin(a, b, MAX_DELTA_EDITS) ?? [{ i1: 0, i2: a.length, j1: 0, j2: b.length }];
+	const regions = changedRegionsWithin(a, b, MAX_DELTA_EDITS) ?? [differingMiddle(a, b)];
 	return regions.map((region): LineDelta[number] => [
 		head + region.i1,
 		region.i2 - region.i1,
