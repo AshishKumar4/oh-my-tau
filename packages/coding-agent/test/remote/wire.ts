@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { quotePosixArgument } from "../../src/utils/shell-quote";
 import { sizedSession } from "../home/sized-session";
+import { ServerWatch } from "../home/server-watch";
 
 export const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
 
@@ -17,6 +18,7 @@ export class Home implements AsyncDisposable {
 	readonly #dir = TempDir.createSync("@omoi-remote-");
 	readonly #labels = new Set(["default"]);
 	readonly env: Record<string, string>;
+	readonly #watch: ServerWatch;
 
 	constructor() {
 		const home = this.#dir.path();
@@ -30,6 +32,7 @@ export class Home implements AsyncDisposable {
 			LANG: "C.UTF-8",
 			SHELL: "/bin/sh",
 		};
+		this.#watch = new ServerWatch(label => ["tmux", "-L", label], this.env);
 		fs.writeFileSync(this.path(".tmux.conf"), "");
 	}
 
@@ -50,6 +53,7 @@ export class Home implements AsyncDisposable {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
+		this.#watch.watch(label);
 		if (code !== 0) throw new Error(`tmux ${args.join(" ")}: ${stderr.trim()}`);
 		return stdout;
 	}
@@ -83,10 +87,15 @@ export class Home implements AsyncDisposable {
 		return ["env", "-i", ...env, process.execPath, CLI, "remote", "stdio"].map(quotePosixArgument).join(" ");
 	}
 
+	/** Ends the servers of the test, which must not have crashed meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
 		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
-		// The daemon the hub started ends once nothing holds it.
-		await this.#dir.remove();
+		try {
+			await this.#watch.check();
+		} finally {
+			// The daemon the hub started ends once nothing holds it.
+			await this.#dir.remove();
+		}
 	}
 }
 
