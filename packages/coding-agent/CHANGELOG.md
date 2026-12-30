@@ -37,6 +37,8 @@
 - A tool that kills a session's process tree no longer takes down the shared omp daemon that other sessions use: the daemon starts outside the tree of the session that started it
 - A session file deleted while the session runs is written again at the next save, instead of every later turn going into the deleted file and vanishing
 - Eval's `read()`, `write()` and `output()` work in the Claude Code and Gemini CLI tool modes, where they failed with `file_path must be absolute path to the file to read` for internal URLs and agents' results
+- Sessions on Antigravity CLI no longer keep their whole history in memory: once omp's copy passes the compaction threshold it is cut at a boundary that calls no model and that only agy reads (agy keeps the conversation itself); a model switched in later still reads and compacts the whole history as before
+- A model fallback chain takes over once the quota retries of a model run out, instead of waiting for another credential of the same model
 - Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 
 ## [19.4.5] - 2026-12-05
