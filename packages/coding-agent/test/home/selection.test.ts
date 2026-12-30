@@ -4,10 +4,10 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import { effect, signal } from "@oh-my-pi/pi-tui";
+import { signal } from "@oh-my-pi/pi-tui";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { Terminal } from "@oh-my-pi/pi-utils/vterm";
-import { InputStream } from "../../src/home/input-stream";
+import { InputStream, LeftError } from "../../src/home/input-stream";
 import type { OpenWindow, PaneRef, ShownPane, WindowLayout } from "../../src/home/workspace";
 import { PaneScreen, Selections } from "../../src/ui/apps/home/pane-screen";
 import { WindowScreen } from "../../src/ui/apps/home/window-screen";
@@ -327,7 +327,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it("holds a press on a picture the pane has replaced until a frame of the new one went out, then takes it there", async () => {
+	it("selects on the picture the user saw, as they press, though the pane has a new one whose frame has not gone out", () => {
 		const theme = loadThemeSync("dark");
 		const window = oneWindow("first picture");
 		const copies: string[] = [];
@@ -340,44 +340,44 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		screen.view(40, 5, theme, edge);
 		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0);
 		expect(screen.isHolding).toBe(true);
-		screen.mouse({ ...left, action: "drag", row: 0, col: 5 }, 0, 5);
-		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
-		expect(copies).toEqual([]);
-		screen.commit();
-		expect(copies).toEqual(["second"]);
+		screen.mouse({ ...left, action: "drag", row: 0, col: 4 }, 0, 4);
+		screen.mouse({ ...left, action: "release", row: 0, col: 4 }, 0, 4);
+		expect(copies).toEqual(["first"]);
 		expect(screen.isHolding).toBe(false);
 	});
 
-	it("keeps what is typed and pasted behind a press that waits for the new picture", async () => {
+	it("gives up a command of the user's that runs on as they leave, and closes once what they typed went out", async () => {
 		const theme = loadThemeSync("dark");
 		const window = oneWindow("");
-		const screen = new WindowScreen(window, streamOf(window), new Selections(() => {}));
-		const left = { button: "left", mods: [] } as const;
+		const given: unknown[] = [];
+		window.run = (_written, _pane, signal) =>
+			new Promise((_, reject) =>
+				signal?.addEventListener("abort", () => {
+					given.push(signal.reason);
+					reject(signal.reason);
+				}),
+			);
+		const dropped: string[] = [];
+		const stream = new InputStream<WindowScreen>(
+			() => window,
+			() => dropped.push("dropped"),
+		);
+		const screen = new WindowScreen(window, stream, new Selections(() => {}));
 		screen.view(40, 5, theme, edge);
 		screen.commit();
-		window.replace("two fields\x1b[?1000h\x1b[?1006h");
-		screen.view(40, 5, theme, edge);
-		screen.mouse({ button: "none", mods: [], action: "move", row: 0, col: 1 }, 0, 1);
-		// Motion holds nothing: the next click may be the sidebar's.
-		expect(screen.isHolding).toBe(false);
-		screen.mouse({ ...left, action: "press", row: 0, col: 5 }, 0, 5);
-		screen.key({ id: "a", text: "a", kind: "press" });
-		screen.paste("text");
-		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
+		const pane = screen.activeSeen()!;
+		const script = screen.run('run-shell "sleep 600"', { to: { pane } });
+		screen.key({ id: "a", text: "a", kind: "press" }, { to: { behind: script } });
+		screen.key({ id: "b", text: "b", kind: "press" }, { to: { pane } });
+		// The script runs now, and goes on.
 		await Bun.sleep(1);
-		expect(window.got).toEqual([]);
-		screen.commit();
-		await Bun.sleep(1);
-		expect(window.got).toEqual(["move", "press", "text a", "paste text", "release"]);
-		// The user leaves before a frame of the next picture went out: all of it still reaches the pane, before it closes.
-		window.got.length = 0;
-		window.replace("a command that runs\x1b[?1000h\x1b[?1006h");
-		screen.mouse({ ...left, action: "press", row: 0, col: 5 }, 0, 5);
-		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
-		screen.key({ id: "ctrl+c", kind: "press" });
 		screen.close();
 		await screen.closed;
-		expect(window.got).toEqual(["press", "release", "key C-c", "closed"]);
+		await expect(script.ran).rejects.toBeInstanceOf(LeftError);
+		expect(given).toHaveLength(1);
+		// Behind the script, it went nowhere; typed for the pane, it went there before the window closed.
+		expect(dropped).toEqual(["dropped"]);
+		expect(window.got).toEqual(["text b", "closed"]);
 	});
 
 	it("sends what the user does on a frame to the program it showed, not one that took the pane over since", async () => {
@@ -393,7 +393,8 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		screen.view(40, 5, theme, edge);
 		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1);
 		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1);
-		screen.key({ id: "a", text: "a", kind: "press" });
+		// Home takes it for the pane the frame the user saw showed active.
+		screen.key({ id: "a", text: "a", kind: "press" }, { to: { pane: screen.activeSeen()! } });
 		await Bun.sleep(1);
 		// The click on a program that is gone goes nowhere; what is typed is for it, which tmux refuses then.
 		expect(window.got).toEqual(["text a"]);
@@ -404,30 +405,6 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		await Bun.sleep(1);
 		expect(window.got).toEqual(["text a", "press", "release"]);
 		expect(window.pids).toEqual([1, 2, 2]);
-	});
-
-	it("types into the active pane again after a command tmux refused, once a frame showed nothing changed", async () => {
-		const theme = loadThemeSync("dark");
-		const window = oneWindow("");
-		window.run = async () => {
-			throw new Error("can't find window: @9");
-		};
-		const screen = new WindowScreen(window, streamOf(window), new Selections(() => {}));
-		let frames = 0;
-		effect(() => {
-			screen.view(40, 5, theme, edge);
-			frames++;
-		});
-		screen.commit();
-		const refused = screen.run("select-window -t @9");
-		screen.key({ id: "a", text: "a", kind: "press" });
-		await expect(refused.ran).rejects.toThrow("can't find window");
-		// Typed behind it, as the user had it, it goes nowhere; the refusal asks for a frame, though tmux changed nothing.
-		expect(frames).toBe(2);
-		screen.commit();
-		screen.key({ id: "b", text: "b", kind: "press" });
-		await Bun.sleep(1);
-		expect(window.got).toEqual(["text b"]);
 	});
 
 	it("copies the text the user saw, or nothing, when the program changes it just before the release", () => {

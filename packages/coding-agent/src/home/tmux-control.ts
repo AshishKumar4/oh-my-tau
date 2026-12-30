@@ -24,6 +24,11 @@ export interface ControlHandlers {
 /** Which of the replies after one line of commands belong to it: asked with those so far, true while more do. */
 export type Expecting = (replies: readonly Reply[]) => boolean;
 
+/** `count` lines of a command each: one that fails ends no other. */
+export function lines(count: number): Expecting {
+	return replies => replies.length < count;
+}
+
 /** `count` commands: a command that fails ends the line, and tmux skips the rest. */
 export function commands(count: number): Expecting {
 	return replies => replies.length < count && replies.at(-1)?.ok !== false;
@@ -124,6 +129,16 @@ export class TmuxControl {
 						this.#stop("tmux did not answer");
 					}, TIMEOUT_MS)
 				: undefined;
+	}
+
+	/** Whether it ended, or is ending: what is sent now fails. */
+	get isOver(): boolean {
+		return this.#over;
+	}
+
+	/** Gives up on what tmux has not answered, as on a command that takes too long for those who waited for it. */
+	abandon(why: string): void {
+		this.#stop(why);
 	}
 
 	/**

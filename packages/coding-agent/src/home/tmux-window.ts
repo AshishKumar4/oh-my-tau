@@ -8,9 +8,19 @@
 import { type Accessor, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { $which, logger, toError } from "@oh-my-pi/pi-utils";
 import type { Terminal } from "@oh-my-pi/pi-utils/vterm";
-import { commands, type Reply, TmuxControl } from "./tmux-control";
-import { type Delivery, deliver, piecesOf, type Ran, runOwn, runWritten, type Stepping } from "./tmux-input";
-import { type Binding, keyFactsOf, keyTableOf, runnable } from "./tmux-keys";
+import { LeftError } from "./input-stream";
+import { commands, lines, type Reply, TmuxControl } from "./tmux-control";
+import {
+	type Delivery,
+	deliver,
+	madeFormat,
+	piecesOf,
+	type Ran,
+	runOwn,
+	runWritten,
+	type Stepping,
+} from "./tmux-input";
+import { type Binding, commandGroups, detachedMaking, keyFactsOf, keyTableOf } from "./tmux-keys";
 import { panePlaces } from "./tmux-layout";
 import { fieldsOf, formatOf, PICTURE, pictureCommands, screenOf } from "./tmux-picture";
 import { SIZED_BY, SIZER, WindowSize } from "./tmux-size";
@@ -26,21 +36,41 @@ import {
 	quote,
 	type Target,
 	tmux,
+	isFrom,
+	versionOf,
 } from "./tmux-server";
-import type { Answer, KeyFacts, OpenWindow, PaneRef, PassCopy, ShownPane, Typed, WindowLayout } from "./workspace";
+import type {
+	Answer,
+	KeyFacts,
+	OpenWindow,
+	PaneRef,
+	PassCopy,
+	SessionWindow,
+	ShownPane,
+	Typed,
+	WindowLayout,
+	WindowPort,
+} from "./workspace";
 
 /** At most how often Home draws a pane anew, as its renderer draws frames: what the pane writes faster comes together. */
 const FRAME_MS = 16;
 /** How many seconds Home may fall behind a pane before tmux pauses it and Home takes a new picture. */
 const PAUSE_AFTER = 1;
+/** How Home's clients attach: of no size of their own. */
+const CLIENT_FLAGS = "ignore-size";
+/** The tmux that runs the user's keys in Home: `source-file -t`, which runs them for the pane in view, came with 3.4. */
+const KEYS_FROM = [3, 4] as const;
 /**
- * Subscriptions of the client: of each pane of the session, its window, whether it still runs its program, what tmux
- * passes on of what it writes for the terminal outside, and its title, last as it may hold spaces; of the window, its
- * marks; of the session, its prefixes.
+ * Subscriptions of the client, each of the window, a target tmux 3.6 checks safely once the client has no session any
+ * more (those of the session, or of all panes, read the session it does not have, and end the server): of each pane of
+ * the window, dead ones too, a record a pane, its id, whether it still runs its program, what tmux passes on of what it
+ * writes for the terminal outside, and its title, last as it may hold spaces; of the window, its marks; of its session,
+ * the prefixes.
  */
 const SUBSCRIPTION = "omoi-pane";
-const SUBSCRIBED =
-	"#{window_id} #{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_active} #{pane_title}";
+/** Between the records of the panes. */
+const PANE_RECORD = "\x1e";
+const SUBSCRIBED = `#{P:#{pane_id} #{pane_dead} #{pane_pid} #{set-clipboard} #{allow-passthrough} #{scroll-on-clear} #{pane_active} #{pane_title}${PANE_RECORD}}`;
 const MARK_SUBSCRIPTION = "omoi-mark";
 const KEYS_SUBSCRIPTION = "omoi-keys";
 const KEYS = `#{prefix}${FIELD}#{prefix2}${FIELD}#{repeat-time}`;
@@ -58,6 +88,14 @@ const PANES = [
 	"allow-passthrough",
 ] as const;
 
+/** Whether a pane's place in the layout is the cell its picture was of. */
+function isSameCell(
+	place: { columns: number; rows: number },
+	cell: { columns: number; rows: number } | undefined,
+): boolean {
+	return cell !== undefined && place.columns === cell.columns && place.rows === cell.rows;
+}
+
 /** Names the windows of this process apart, for their marks and buffers. */
 let windows = 0;
 
@@ -65,6 +103,8 @@ interface PaneState {
 	/** tmux's `%3`, and its process. */
 	readonly id: string;
 	readonly pid: number;
+	/** The cell the layout gave it as its last picture was asked for: another one asks for a new picture. */
+	cell: { columns: number; rows: number } | undefined;
 	readonly version: Signal<number>;
 	readonly title: Signal<string>;
 	terminal: Terminal | undefined;
@@ -118,28 +158,44 @@ function settledOnce(): {
 
 export class TmuxWindows {
 	readonly #open = new Map<string, TmuxWindow>();
+	/** The session of each window Home knows of, by the workspace's id of it: as listed, or as a command answered it. */
+	readonly #sessions = new Map<string, string>();
 
 	/**
 	 * The window `target` names, in its session `session`, opened at once if it is not open yet; without a session, in
-	 * the one tmux finds for it.
+	 * the one Home knows it in, else the one tmux finds for it.
 	 */
 	of(target: Target, session: string | undefined): TmuxWindow {
-		const id = `${idOf({ ...target, pane: undefined })} ${session ?? ""}`;
+		const window = idOf({ ...target, pane: undefined });
+		const known = session ?? this.#sessions.get(window);
+		const id = `${window} ${known ?? ""}`;
 		const open = this.#open.get(id);
 		if (open && !open.isOver) return open;
-		const window = new TmuxWindow(target, session, () => {
-			if (this.#open.get(id) === window) this.#open.delete(id);
+		const made = new TmuxWindow(target, known, this, () => {
+			if (this.#open.get(id) === made) this.#open.delete(id);
 		});
-		this.#open.set(id, window);
-		return window;
+		this.#open.set(id, made);
+		return made;
 	}
 
-	/** An open window of the server `target` names, which reaches every pane of it; none while none is open. */
-	onServer(target: Pick<Target, "server" | "pid">): TmuxWindow | undefined {
-		for (const window of this.#open.values())
-			if (window.target.server.socket === target.server.socket && window.target.pid === target.pid && !window.isOver)
-				return window;
-		return undefined;
+	/** Window `window`, by the workspace's id of it, is in session `session`: as listed, or as a command answered. */
+	note(window: string, session: string): void {
+		this.#sessions.set(window, session);
+	}
+
+	/**
+	 * What delivers to the panes of the window `target` names: one open of it, else one opened for that alone, which
+	 * closes again once nothing more goes through it and no view holds it.
+	 */
+	port(target: Target): WindowPort {
+		const window = idOf({ ...target, pane: undefined });
+		const open = () =>
+			[...this.#open.values()].find(each => !each.isOver && idOf({ ...each.target, pane: undefined }) === window) ??
+			this.of(target, undefined);
+		return {
+			deliver: (pane, typed) => open().leased(made => made.deliver(pane, typed)),
+			run: (written, pane, signal) => open().leased(made => made.run(written, pane, signal)),
+		};
 	}
 }
 
@@ -159,6 +215,13 @@ export class TmuxWindow {
 	readonly #shown = signal<ReadonlyMap<string, PaneState>>(new Map());
 	readonly #keys = signal<KeyFacts | undefined>(undefined);
 	readonly #viewers = new Set<Viewer>();
+	/** What goes through it for a port while no view may hold it: it stays open for that. */
+	#leases = 0;
+	readonly #windows: TmuxWindows;
+	/** A client of its own for the user's commands, which may take their time: a script holds nothing else up. */
+	#runner: TmuxControl | undefined;
+	/** What tmux could not read of a file of the user's commands, by the file's name. */
+	readonly #unread = new Map<string, string>();
 	/** Names this window's steps, files and buffers apart from those of any other. */
 	readonly #name = `${process.pid}-${++windows}`;
 	readonly #bufferName = `${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
@@ -168,11 +231,11 @@ export class TmuxWindow {
 	#limit = 0;
 	/** Panes of the session tmux was told to pause, whose output Home does not keep. */
 	readonly #paused = new Set<string>();
-	/** What the first picture also does. */
-	#setup: string[] = [];
 	#picturing = false;
 	/** Panes to picture after the picture on its way: those tmux paused, came into view, or changed their size. */
 	readonly #again = new Set<string>();
+	/** The layout changed: the next picture lists the panes anew, if of none of them. */
+	#relist = false;
 	/** Settles once a picture on its way came: what is typed waits for it, and for the first. */
 	#pictured = Promise.withResolvers<void>();
 	#isPictured = false;
@@ -180,13 +243,17 @@ export class TmuxWindow {
 	readonly #clientReady = Promise.withResolvers<void>();
 	/** Panes tmux paused while a picture was on its way: their next picture lets them go on. */
 	#pausedDuring = new Set<string>();
+	/** The panes of the picture on its way: what they write meanwhile is in it. */
+	#inPicture: ReadonlySet<string> = new Set();
 
 	/** Its session, as tmux names it (`$3`): the one Home listed it in, else the one tmux finds for it as it opens. */
 	#session: string;
+	#missing: string | undefined;
 
-	constructor(target: Target, session: string | undefined, gone: () => void) {
+	constructor(target: Target, session: string | undefined, windows: TmuxWindows, gone: () => void) {
 		this.target = { ...target, pane: undefined };
 		this.#session = session ?? "";
+		this.#windows = windows;
 		this.#gone = gone;
 		// Settled by whichever comes first: the last view, the window's end, a failure; awaited only while open.
 		this.#leave.promise.catch(() => undefined);
@@ -242,8 +309,23 @@ export class TmuxWindow {
 	/** Whether the window ends with this view, the last one. */
 	detach(viewer: Viewer): void {
 		this.#viewers.delete(viewer);
-		if (this.#viewers.size === 0) this.#leave.resolve();
-		else this.#showChanged();
+		this.#endIfUnheld();
+		this.#showChanged();
+	}
+
+	/** `work` on this window, which stays open for it. */
+	async leased<T>(work: (window: TmuxWindow) => Promise<T>): Promise<T> {
+		this.#leases++;
+		try {
+			return await work(this);
+		} finally {
+			this.#leases--;
+			this.#endIfUnheld();
+		}
+	}
+
+	#endIfUnheld(): void {
+		if (this.#viewers.size === 0 && this.#leases === 0) this.#leave.resolve();
 	}
 
 	/** Which of its panes a view now shows, by tmux's id. */
@@ -291,14 +373,11 @@ export class TmuxWindow {
 		for (const id of wanted) {
 			const state = kept.get(id);
 			const place = visible.find(each => each.id === id);
-			// One that came into view, or one tmux gave another size; a pane of a view of its own keeps its own size.
-			if (
-				!state?.terminal ||
-				(place && (place.columns !== state.terminal.cols || place.rows !== state.terminal.rows))
-			)
-				this.#again.add(id);
+			// One that came into view, or whose cell tmux changed since its picture: the cell, not the screen, which a
+			// border or a pane of one column makes another size; a pane of a view of its own keeps its own.
+			if (!state?.terminal || (place && !isSameCell(place, state.cell))) this.#again.add(id);
 		}
-		if (this.#again.size > 0) void this.#picture().catch(() => undefined);
+		if (this.#again.size > 0 || this.#relist) void this.#picture().catch(() => undefined);
 	}
 
 	#pause(id: string): void {
@@ -307,14 +386,25 @@ export class TmuxWindow {
 		void this.#control?.send(`refresh-client -A ${quote(`${id}:pause`)}`, commands(1)).catch(() => undefined);
 	}
 
-	/** The windows of its session, in tmux's order, with their numbers there. */
-	async sessionWindows(): Promise<readonly { readonly id: string; readonly index: number }[]> {
+	/** The windows of its session, in tmux's order. */
+	async sessionWindows(): Promise<readonly SessionWindow[]> {
 		const replies = await this.#send(
-			commandText(["list-windows", "-t", this.#session, "-F", "#{window_id} #{window_index}"]),
+			commandText([
+				"list-windows",
+				"-t",
+				this.#session,
+				"-F",
+				"#{window_id} #{window_index} #{pane_id} #{pane_pid}",
+			]),
 		);
 		return (replies[0]?.lines ?? []).map(line => {
-			const [window = "", index = ""] = line.split(" ");
-			return { id: idOf({ ...this.target, window }), index: Number(index) };
+			const [window = "", index = "", pane = "", pid = ""] = line.split(" ");
+			this.#windows.note(idOf({ ...this.target, window }), this.#session);
+			return {
+				id: idOf({ ...this.target, window }),
+				index: Number(index),
+				active: { id: this.paneIdOf(pane, window), pid: Number(pid) },
+			};
 		});
 	}
 
@@ -342,7 +432,10 @@ export class TmuxWindow {
 	async deliver(pane: PaneRef, typed: readonly Typed[]): Promise<boolean> {
 		const control = await this.#ready();
 		const state = this.#shown.peek().get(this.#tmuxOf(pane.id).pane);
-		const pieces = piecesOf(typed, state?.pid === pane.pid ? state.terminal : undefined);
+		const terminal = state?.pid === pane.pid ? state.terminal : undefined;
+		// The mouse of a pane Home shows not, or not with that program: what it asked for is not known.
+		if (!terminal && typed.some(each => each.kind === "mouse")) return false;
+		const pieces = piecesOf(typed, terminal);
 		if (pieces.length === 0) return true;
 		let delivery: Delivery;
 		try {
@@ -363,22 +456,70 @@ export class TmuxWindow {
 		return delivery === "delivered";
 	}
 
-	async run(written: string, pane: PaneRef): Promise<Answer> {
-		const line = runnable(written);
-		if (line === undefined) throw new Error(`This needs tmux itself: ${written}`);
-		const control = await this.#ready();
-		const { window } = this.#tmuxOf(pane.id);
+	/**
+	 * Runs `written` for the user at `pane`, as tmux would for a client in its window, on a client of its own; a command
+	 * that makes a window and alone makes it the session's current one runs with that left as it is, and Home goes into
+	 * the window it made. `signal` gives up on it, ending that client.
+	 */
+	async run(written: string, pane: PaneRef, signal?: AbortSignal): Promise<Answer> {
+		const stepping = this.#stepping();
+		const making = detachedMaking(written, madeFormat(stepping));
+		const groups = making === undefined ? commandGroups(written) : [making];
+		if (!groups) throw new Error(`This needs tmux itself: ${written}`);
+		await this.#ready();
+		const runner = this.#runner ?? this.#startRunner();
+		const { window, pane: id } = this.#tmuxOf(pane.id);
 		const ran = await runWritten(
-			control,
-			this.#stepping(),
-			{ id: this.#tmuxOf(pane.id).pane, pid: pane.pid },
-			this.#targetOf(pane.id),
+			runner,
+			stepping,
+			{ id, pid: pane.pid },
 			this.#session,
 			window,
-			line,
+			groups,
+			this.#beforeCommand(),
 			this.#afterCommand(),
-		);
+			this.#unread,
+			signal,
+		).catch((error: unknown) => {
+			if (this.#runner === runner && runner.isOver) this.#runner = undefined;
+			throw signal?.aborted ? new LeftError() : error;
+		});
 		return this.#answerOf(ran);
+	}
+
+	/** The client the user's commands run on: of its session, with no output, Home's own. */
+	#startRunner(): TmuxControl {
+		const binary = $which("tmux");
+		if (!binary) throw new Error(MISSING);
+		const runner = new TmuxControl(
+			[
+				binary,
+				"-u",
+				"-N",
+				...this.target.server.flags,
+				"-C",
+				"attach-session",
+				"-E",
+				"-f",
+				`${CLIENT_FLAGS},no-output`,
+				"-t",
+				this.#session,
+			],
+			{ ...Bun.env, TMUX: undefined, TMUX_PANE: undefined },
+			{
+				output: () => {},
+				// `%config-error <file>:<line>: <what>`, as tmux parses a file before it runs any of it.
+				notice: line => {
+					const [, file, what] = /^%config-error (.*):\d+: (.*)$/.exec(line) ?? [];
+					if (file && what) this.#unread.set(file, what);
+				},
+			},
+		);
+		this.#runner = runner;
+		void runner.ended.finally(() => {
+			if (this.#runner === runner) this.#runner = undefined;
+		});
+		return runner;
 	}
 
 	/** Makes `pane` the active one, as a click there does. */
@@ -408,24 +549,37 @@ export class TmuxWindow {
 		return answer;
 	}
 
+	/**
+	 * Runs Home's own `commandsOf` the pane's target on `pane`; answers where its window has the keys after them, none
+	 * when that window ended with them: tmux names another window then, the session's current one.
+	 */
 	async #own(pane: PaneRef, commandsOf: (target: string) => string[][]): Promise<Answer | undefined> {
 		const control = await this.#ready();
 		const target = this.#targetOf(pane.id);
+		const { window } = this.#tmuxOf(pane.id);
 		const ran = await runOwn(
 			control,
 			this.#stepping(),
 			pane.pid,
 			target,
-			`${this.#session}:${this.#tmuxOf(pane.id).window}`,
+			`${this.#session}:${window}`,
 			commandsOf(target),
-			this.#afterCommand(),
+			[...this.#beforeCommand(), ...this.#afterCommand()],
 		);
 		if (ran.refused) throw new ChangedError();
-		return ran.answer && this.#answerOf(ran);
+		return ran.answer?.window === window ? this.#answerOf(ran) : undefined;
 	}
 
 	#stepping(): Stepping {
 		return { name: this.#name, step: ++this.#steps };
+	}
+
+	/**
+	 * What a step does first for the sizers of views that hold the window: one whose panes the user laid out anew since
+	 * gives up the layout before it, which is theirs now.
+	 */
+	#beforeCommand(): string[] {
+		return [...this.#viewers].flatMap(viewer => viewer.size?.beforeCommand() ?? []);
 	}
 
 	/** What a step adds for the sizers of views that hold the window: how it laid out the panes is theirs. */
@@ -434,10 +588,13 @@ export class TmuxWindow {
 	}
 
 	#answerOf(ran: Ran): Answer {
-		if (ran.refused || !ran.answer) throw new ChangedError();
+		if (ran.refused) throw new ChangedError();
 		if (ran.refusal) throw new Error(ran.refusal);
+		if (!ran.answer) throw new ChangedError();
 		const { window, pane, pid, zoomed } = ran.answer;
-		return { terminal: idOf({ ...this.target, window }), pane: { id: this.paneIdOf(pane, window), pid }, zoomed };
+		const terminal = idOf({ ...this.target, window });
+		this.#windows.note(terminal, this.#session);
+		return { terminal, pane: { id: this.paneIdOf(pane, window), pid }, zoomed };
 	}
 
 	/** A sizer of the window for a view, on this window's client once it is there. */
@@ -452,6 +609,12 @@ export class TmuxWindow {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
 		await checkVersion(binary);
+		const { text: running, at: version } = await versionOf(binary);
+		// What the user's keys need that this tmux has not: typing goes on, and the prefix says so.
+		const missing = isFrom(version, KEYS_FROM)
+			? undefined
+			: `Your tmux keys need tmux ${KEYS_FROM.join(".")} or newer in Home; this PC has ${running}. Typing works.`;
+		this.#missing = missing;
 		const target = this.target;
 		const left: Promise<true> = this.#leave.promise.then(() => true);
 		if (!this.#session) {
@@ -487,7 +650,7 @@ export class TmuxWindow {
 		const known = fieldsOf(WINDOW, facts);
 		if (known.pid !== target.pid || known.window_id !== target.window) throw new ChangedError();
 		const [, , , , , prefix = "", prefix2 = "", repeatTime = "", limit = ""] = facts.split(FIELD);
-		this.#keys.set(keyFactsOf(prefix, prefix2, repeatTime));
+		this.#keys.set(this.#keyFacts(prefix, prefix2, repeatTime));
 		this.#limit = Number(limit);
 		const ownPanes = rest.filter(line => line.includes(FIELD)).map(line => fieldsOf(PANES, line));
 		if (ownPanes.some(pane => pane.pane_synchronized === "1"))
@@ -506,7 +669,7 @@ export class TmuxWindow {
 				"attach-session",
 				"-E",
 				"-f",
-				`ignore-size,pause-after=${PAUSE_AFTER}`,
+				`${CLIENT_FLAGS},pause-after=${PAUSE_AFTER}`,
 				"-t",
 				this.#session,
 			],
@@ -527,12 +690,14 @@ export class TmuxWindow {
 			const sessionPanes = rest.filter(line => !line.includes(FIELD)).map(line => line.split(" "));
 			const wanted = this.#wanted();
 			for (const [pane = ""] of sessionPanes) if (pane && !wanted.has(pane)) this.#paused.add(pane);
-			this.#setup = [
-				`refresh-client -B ${quote(`${SUBSCRIPTION}:%*:${SUBSCRIBED}`)}`,
+			// Each a line of its own, so that none goes with another that tmux refuses, as of a pane gone since.
+			const setup = [
+				`refresh-client -B ${quote(`${SUBSCRIPTION}:${target.window}:${SUBSCRIBED}`)}`,
 				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${target.window}:#{${SIZER}} #{${SIZED_BY}}`)}`,
-				`refresh-client -B ${quote(`${KEYS_SUBSCRIPTION}::${KEYS}`)}`,
+				`refresh-client -B ${quote(`${KEYS_SUBSCRIPTION}:${target.window}:${KEYS}`)}`,
 				...[...this.#paused].map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
 			];
+			void control.send(setup.join("\n"), lines(setup.length)).catch(() => undefined);
 			for (const pane of wanted) this.#again.add(pane);
 			// A view the user went into takes the room first: the first picture is at its size.
 			if (await step(Promise.all([...this.#viewers].map(viewer => viewer.taking)).then(() => undefined))) return;
@@ -540,9 +705,17 @@ export class TmuxWindow {
 			await Promise.race([left, ended]);
 		} finally {
 			this.#control = undefined;
+			// A command of the user's that runs on is given up with the window.
+			this.#runner?.abandon("This window has closed");
 			await Promise.all([...this.#viewers].map(viewer => viewer.size?.release()));
 			await control.close();
 		}
+	}
+
+	/** What tmux has the user's keys as, and what they need that it has not. */
+	#keyFacts(prefix: string, prefix2: string, repeatTime: string): KeyFacts {
+		const facts = keyFactsOf(prefix, prefix2, repeatTime);
+		return this.#missing === undefined ? facts : { ...facts, missing: this.#missing };
 	}
 
 	#finish(): void {
@@ -589,23 +762,30 @@ export class TmuxWindow {
 		if (!control || this.#picturing) return Promise.resolve();
 		const ids = [...this.#again].filter(id => this.#wanted().has(id));
 		this.#again.clear();
+		this.#relist = false;
 		const inWindow = `${this.#session}:${this.target.window}`;
-		const lines = [
+		const picture = [
 			`display-message -p -t ${quote(inWindow)} ${quote(formatOf(WINDOW))}`,
 			`list-panes -t ${quote(inWindow)} -F ${quote(formatOf(PANES))}`,
 			...ids.flatMap(id => pictureCommands(`${inWindow}.${id}`)),
 		];
 		const resumes = ids.filter(id => this.#paused.has(id));
-		lines.push(...this.#setup.splice(0), ...resumes.map(id => `refresh-client -A ${quote(`${id}:continue`)}`));
+		picture.push(...resumes.map(id => `refresh-client -A ${quote(`${id}:continue`)}`));
+		// The cell of each as the layout has it now: the picture is of that, and of none before.
+		const visible = panePlaces(this.#layout.peek().visible);
+		const cells = new Map(ids.map(id => [id, visible.find(place => place.id === id)]));
 		this.#picturing = true;
+		this.#inPicture = new Set(ids);
 		const pausedLately = new Set<string>();
 		this.#pausedDuring = pausedLately;
-		const settled = (replies: Reply[]) => this.#tookPicture(replies, ids, lines.length, resumes, pausedLately);
+		const settled = (replies: Reply[]) =>
+			this.#tookPicture(replies, ids, picture.length, resumes, pausedLately, cells);
 		return control
-			.send(lines.join(" ; "), commands(lines.length), { settled })
+			.send(picture.join(" ; "), commands(picture.length), { settled })
 			.then(() => undefined)
 			.catch(error => {
 				this.#picturing = false;
+				this.#inPicture = new Set();
 				throw error;
 			});
 	}
@@ -617,8 +797,10 @@ export class TmuxWindow {
 		count: number,
 		resumes: readonly string[],
 		pausedLately: ReadonlySet<string>,
+		cells: ReadonlyMap<string, { columns: number; rows: number } | undefined>,
 	): void {
 		this.#picturing = false;
+		this.#inPicture = new Set();
 		const [facts, listed] = replies;
 		const window = fieldsOf(WINDOW, facts?.lines[0] ?? "");
 		if (!facts?.ok || window.pid !== this.target.pid || window.window_id !== this.target.window)
@@ -661,6 +843,7 @@ export class TmuxWindow {
 			// but for what tmux dropped while the pane was paused.
 			if (state.terminal) next.continueFrom(state.terminal, resumes.includes(id));
 			state.terminal = next;
+			state.cell = cells.get(id);
 			state.title.set(facts.pane_title);
 			shown.set(id, state);
 			this.#changed(state);
@@ -678,6 +861,7 @@ export class TmuxWindow {
 		const state: PaneState = {
 			id,
 			pid,
+			cell: undefined,
 			version,
 			title,
 			terminal: undefined,
@@ -749,9 +933,9 @@ export class TmuxWindow {
 			if (!this.#again.has(id)) this.#pause(id);
 			return;
 		}
-		// What the pane writes while a picture is on its way is in the picture; the screen it takes the place of reads it
-		// for what no picture shows.
-		if (this.#picturing) return terminal.write(data);
+		// What the pane writes while a picture of it is on its way is in the picture; the screen it takes the place of
+		// reads it for what no picture shows.
+		if (this.#inPicture.has(id)) return terminal.write(data);
 		const alternate = terminal.buffer.active === terminal.buffer.alternate;
 		terminal.write(data);
 		this.#changed(state);
@@ -763,7 +947,7 @@ export class TmuxWindow {
 	}
 
 	#notice(line: string): void {
-		const [kind = "", first = "", second = ""] = line.split(" ");
+		const [kind = "", first = "", second = "", third = ""] = line.split(" ");
 		const window = this.target.window;
 		if (kind === "%pause") {
 			// Home fell behind: tmux dropped what it had not sent, and a new picture takes its place.
@@ -777,13 +961,15 @@ export class TmuxWindow {
 			// %layout-change <window> <layout> <visible layout> <flags>: the panes come with the next picture.
 			const [, , layout = "", visible = "", flags = ""] = line.split(" ");
 			this.#layout.set({ ...this.#layout.peek(), layout, visible, zoomed: flags.includes("Z") });
-			for (const id of this.#wanted()) this.#again.add(id);
-			void this.#picture().catch(() => undefined);
+			// Pictures of the panes that came into view or whose cells changed; the rest go on as they are. The panes,
+			// listed anew, come with the next picture.
+			this.#relist = true;
+			this.#showChanged();
 		} else if (kind === "%window-pane-changed" && first === window) {
 			const pane = this.#layout.peek().panes.find(each => each.id === this.paneIdOf(second));
 			if (pane) this.#layout.set({ ...this.#layout.peek(), active: pane });
 		} else if ((kind === "%window-close" || kind === "%unlinked-window-close") && first === window)
-			this.#leave.resolve();
+			void this.#checkStillThere();
 		// detach-on-destroy off moves a client whose session ended to another session.
 		else if (kind === "%session-changed" && first !== this.#session) this.#leave.resolve();
 		else if (kind === "%subscription-changed" && first === MARK_SUBSCRIPTION) {
@@ -792,18 +978,30 @@ export class TmuxWindow {
 			for (const viewer of this.#viewers) viewer.size?.marked(value.slice(0, space), value.slice(space + 1));
 		} else if (kind === "%subscription-changed" && first === KEYS_SUBSCRIPTION) {
 			const [prefix = "", prefix2 = "", repeatTime = ""] = line.slice(line.indexOf(" : ") + 3).split(FIELD);
-			this.#keys.set(keyFactsOf(prefix, prefix2, repeatTime));
-		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION) this.#paneChanged(line);
-		else if (kind === "%exit") this.#leave.resolve();
+			this.#keys.set(this.#keyFacts(prefix, prefix2, repeatTime));
+		} else if (kind === "%subscription-changed" && first === SUBSCRIPTION && third === window) {
+			for (const record of line.slice(line.indexOf(" : ") + 3).split(PANE_RECORD))
+				if (record) this.#paneChanged(record);
+		} else if (kind === "%exit") this.#leave.resolve();
 	}
 
-	/** `%subscription-changed omoi-pane <session> <window> <index> <pane> : <values>`, for a pane of the session. */
-	#paneChanged(line: string): void {
-		const id = line.split(" ")[5] ?? "";
-		const [windowId = "", dead = "", pid = "", clipboard, passthrough, scrollOnClear, active, ...title] = line
-			.slice(line.indexOf(" : ") + 3)
-			.split(" ");
-		if (windowId !== this.target.window) return;
+	/**
+	 * tmux told of the window closing, which it also tells of a link to it that another session let go of: the window
+	 * ends once it is not in its session any more.
+	 */
+	async #checkStillThere(): Promise<void> {
+		const control = this.#control;
+		if (!control) return;
+		const listed = await control
+			.send(commandText(["list-windows", "-t", this.#session, "-F", "#{window_id}"]), commands(1))
+			.catch(() => undefined);
+		const [reply] = listed ?? [];
+		if (!reply?.ok || !reply.lines.includes(this.target.window)) this.#leave.resolve();
+	}
+
+	/** A pane's record of `%subscription-changed omoi-pane <session> <window> <index> - : <records>`, of the window. */
+	#paneChanged(record: string): void {
+		const [id = "", dead = "", pid = "", clipboard, passthrough, scrollOnClear, active, ...title] = record.split(" ");
 		const ref = { id: this.paneIdOf(id), pid: Number(pid) };
 		const layout = this.#layout.peek();
 		const known = layout.panes.find(pane => pane.id === ref.id);
@@ -854,6 +1052,7 @@ export class WindowView implements OpenWindow {
 		});
 		this.panes = window.panesOf(viewer);
 		window.attach(viewer);
+		// The window's end gives back the size of each view before it settles; a view's own close does so itself.
 		this.closed = Promise.race([window.closed, this.#closing.promise]);
 		this.closed.catch(() => undefined);
 	}
@@ -880,7 +1079,7 @@ export class WindowView implements OpenWindow {
 		return this.#window.keyTable();
 	}
 
-	sessionWindows(): Promise<readonly { readonly id: string; readonly index: number }[]> {
+	sessionWindows(): Promise<readonly SessionWindow[]> {
 		return this.#window.sessionWindows();
 	}
 
@@ -888,8 +1087,8 @@ export class WindowView implements OpenWindow {
 		return this.#window.deliver(pane, typed);
 	}
 
-	run(written: string, pane: PaneRef): Promise<Answer> {
-		return this.#window.run(written, pane);
+	run(written: string, pane: PaneRef, signal?: AbortSignal): Promise<Answer> {
+		return this.#window.run(written, pane, signal);
 	}
 
 	select(pane: PaneRef): Promise<Answer> {
@@ -915,16 +1114,23 @@ export class WindowView implements OpenWindow {
 	}
 
 	takeRoom(): Promise<void> {
-		const taking = this.#size.then(size => size?.take(this.#room)).catch(() => undefined);
+		// A view closed before its window's client came takes nothing from whoever holds the window by then.
+		const taking = this.#size
+			.then(size => (this.#isClosed ? undefined : size?.take(this.#room)))
+			.catch(() => undefined);
 		this.#viewer.taking = taking;
 		return taking;
 	}
 
+	/** Closes it; {@link closed} settles once the size it took went back and the window let go of it. */
 	close(): void {
 		if (this.#isClosed) return;
 		this.#isClosed = true;
 		void this.#size
-			.then(size => size?.release())
+			.then(async size => {
+				await this.#viewer.taking;
+				await size?.release();
+			})
 			.catch((error: unknown) =>
 				logger.debug("Could not give a tmux window its size back", { error: toError(error).message }),
 			)

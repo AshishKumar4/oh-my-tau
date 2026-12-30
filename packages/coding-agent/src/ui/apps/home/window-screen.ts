@@ -1,19 +1,18 @@
 /**
  * A tmux window on Home's screen: a screen for each pane tmux shows of it, where tmux lays them out, the active one
- * with an edge. What the user does there is of the frame they saw, and goes into Home's stream (`input-stream.ts`):
- * typing to the pane that frame showed active, or, after a command of theirs, to where tmux answered the keys are,
- * until a frame showed that; the mouse to the pane under it, which a press makes the active one.
+ * with an edge. What the user does there is of the frame they saw, and goes into Home's stream (`input-stream.ts`) as
+ * Home takes it, where Home says: typing to the pane that frame showed active, or behind a command of theirs whose
+ * outcome no frame showed yet; the mouse to the pane under it in that frame, which a press makes the active one.
  */
 import { type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { padTo, sliceColumns } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { type InputStream, LostError, type Recipient, type Ticket } from "../../../home/input-stream";
+import type { InputStream, Recipient, Run, Slot, Ticket } from "../../../home/input-stream";
 import { keyName } from "../../../home/tmux-input";
 import { type PanePlace, panePlaces } from "../../../home/tmux-layout";
 import {
-	type Answer,
 	isSamePane,
 	type OpenWindow,
 	type PaneRef,
@@ -46,6 +45,15 @@ export interface WindowView extends PaneView {
 /** Home's stream of what the user does, which tells a window of what of it went nowhere. */
 export type HomeStream = InputStream<WindowScreen>;
 
+/**
+ * Where something the user did goes, as Home said when it took it: to `to`, in the place `slot` reserved for it in the
+ * stream if it had to wait to be known.
+ */
+export interface Into {
+	readonly to: Recipient;
+	readonly slot?: Slot;
+}
+
 /** What a frame drew of the window: where the panes stood in it, which one was active, and of which layout. */
 interface Frame {
 	readonly places: readonly Place[];
@@ -65,7 +73,7 @@ interface EdgeDrag {
 }
 
 /** A key as the stream takes it: its text, or its name as tmux has it; none for what tmux has no name for. */
-function typedOf(event: Pick<KeyEvent, "id" | "text">): Typed | undefined {
+export function typedOf(event: Pick<KeyEvent, "id" | "text">): Typed | undefined {
 	if (event.text !== undefined) return { kind: "text", text: event.text };
 	const name = keyName(event.id);
 	return name === undefined ? undefined : { kind: "key", name };
@@ -79,15 +87,10 @@ export class WindowScreen {
 	readonly #screens = new Map<string, PaneScreen>();
 	#composed = NO_FRAME;
 	#seen = NO_FRAME;
-	/**
-	 * The user's last command here, until a frame drawn after its answer went out: what they type meanwhile goes where
-	 * tmux answered the keys are.
-	 */
-	#command: { readonly ticket: Ticket; settled: boolean; drawn: boolean } | undefined;
-	/** Counts the user's commands here that settled: each asks for a frame, which shows its outcome, changed or not. */
-	readonly #settled = signal(0);
-	/** What the user did on a picture replaced since, and all that came after it: it waits for a frame of the new one. */
-	#held: { readonly place?: Place; readonly mouse?: MouseEvent; readonly pass: () => void }[] = [];
+	/** Asks for a frame: one that shows the outcome of a command, changed or not. */
+	readonly #redraws = signal(0);
+	/** The place a press went on in, as the frame showed it: what follows of it goes there, wherever the mouse is. */
+	#pressed: Place | undefined;
 	#edge: EdgeDrag | undefined;
 	/** Where the part of a window larger than the room begins, as the last view showed it. */
 	#offset = { left: 0, top: 0 };
@@ -148,7 +151,7 @@ export class WindowScreen {
 	 * rest between them blank. A window larger than that shows the part where the active pane's cursor is.
 	 */
 	view(columns: number, rows: number, theme: Theme, edge: (text: string) => string): WindowView {
-		this.#settled();
+		this.#redraws();
 		const layout = this.window.layout();
 		this.#sync(this.window.panes());
 		const whole = this.places(layout);
@@ -160,8 +163,9 @@ export class WindowScreen {
 		}
 		const width = Math.max(0, ...whole.map(place => place.left + place.columns));
 		const height = Math.max(0, ...whole.map(place => place.top + place.rows));
-		// The part of a window larger than the room that the active pane's cursor is in, as a terminal would follow it.
-		const at = active && views.get(active.id)?.cursor;
+		// The part of a window larger than the room that the active pane's cursor is in, as a terminal would follow it,
+		// whether the program shows its cursor or not.
+		const at = active && views.get(active.id)?.focus;
 		const fit = (offset: number, cursor: number, room: number, size: number) =>
 			Math.max(
 				0,
@@ -186,7 +190,6 @@ export class WindowScreen {
 		}
 		const places = whole.map(place => ({ ...place, left: place.left - left, top: place.top - top }));
 		this.#composed = { places, active: layout.active, layout };
-		if (this.#command?.settled) this.#command.drawn = true;
 		const isLive = [...views.values()].every(view => view.isLive);
 		const hasPicture = active !== undefined && views.get(active.id)?.hasPicture === true;
 		const cursor = active && at && { row: at.row + active.top - top, col: at.col + active.left - left };
@@ -196,115 +199,75 @@ export class WindowScreen {
 	}
 
 	/**
-	 * The last view went to the terminal: what the mouse points at, which pane typing goes to, and what was held for a
-	 * picture of it are of it from now on; a drag of an edge sends its size, once a frame.
+	 * The last view went to the terminal: what the mouse points at and which pane typing goes to are of it from now on;
+	 * a drag of an edge sends its size, once a frame.
 	 */
 	commit(): void {
 		this.#seen = this.#composed;
 		for (const screen of this.#screens.values()) screen.commit();
-		if (this.#command?.drawn) this.#command = undefined;
-		this.#passHeld();
 		const edge = this.#edge;
 		if (edge?.to !== undefined) {
 			const size = edge.to;
 			edge.to = undefined;
-			this.#act(pane => this.window.resizePane(pane, edge.axis, size), { pane: edge.pane });
+			this.#stream.act(pane => this.window.resizePane(pane, edge.axis, size), { pane: edge.pane }, this);
 		}
 	}
 
-	/** What was held for a picture that is now the one the user sees goes on, in its order, until one waits again. */
-	#passHeld(): void {
-		while (this.#held.length > 0) {
-			const first = this.#held[0]!;
-			const screen = first.place && this.screenOf(first.place.ref);
-			if (screen?.isReplaced && !this.#isClosed) return;
-			this.#held.shift();
-			first.pass();
-		}
+	/** Whether a frame of it went to the terminal: what the user does can be of it. */
+	get isSeen(): boolean {
+		return this.#seen !== NO_FRAME;
 	}
 
-	/** Where what is typed now goes: behind the last command until a frame showed its outcome; else the active pane. */
-	#recipient(): Recipient | undefined {
-		if (this.#command) return { behind: this.#command.ticket };
-		const active = this.#seen.active;
-		return active && { pane: active };
+	/** The pane the frame the user saw showed active, which typing goes to; none before a frame of it. */
+	activeSeen(): PaneRef | undefined {
+		return this.#seen.active;
 	}
 
-	/** Keeps `ticket` as the user's last command here, the one typing goes behind until a frame showed its outcome. */
-	#track(ticket: Ticket): Ticket {
-		const command = { ticket, settled: false, drawn: false };
-		this.#command = command;
-		const settle = () => {
-			command.settled = true;
-			this.#settled.set(this.#settled.peek() + 1);
-		};
-		ticket.ran.then(settle, settle);
-		return ticket;
+	/** A frame, which shows how a command went, changed or not. */
+	redraw(): void {
+		this.#redraws.set(this.#redraws.peek() + 1);
 	}
 
-	/**
-	 * `make`'s ticket for `on`, made now, or once what is held went on and a frame showed where typing goes: what stands
-	 * behind it waits for it either way.
-	 */
-	#enqueue(make: (on: Recipient) => Ticket, on = this.#recipient()): Ticket {
-		if (this.#held.length === 0 && on) return this.#track(make(on));
-		const later = Promise.withResolvers<Answer>();
-		later.promise.catch(() => undefined);
-		this.#held.push({
-			pass: () => {
-				const at = on ?? this.#recipient();
-				if (at) make(at).ran.then(later.resolve, later.reject);
-				else later.reject(new LostError());
-			},
-		});
-		return this.#track({ ran: later.promise });
+	/** Runs `written`, commands of a key of the user's tmux, as it is written. */
+	run(written: string, into: Into): Ticket {
+		if (!into.slot) return this.#stream.command(written, into.to, this);
+		into.slot.command(written);
+		return into.slot.ticket;
 	}
 
-	/** Runs `written`, commands of a key of the user's tmux, as it is written, where typing goes now. */
-	run(written: string): Ticket {
-		return this.#enqueue(on => this.#stream.command(written, on, this));
+	/** A step of Home's own, `run`, on the pane `into` goes to. */
+	act(run: Run, into: Into): Ticket {
+		if (!into.slot) return this.#stream.act(run, into.to, this);
+		into.slot.act(run);
+		return into.slot.ticket;
 	}
 
-	/** Zooms the pane typing goes to, or lets go of the zoom. */
-	zoom(): Ticket {
-		return this.#act(pane => this.window.zoom(pane));
+	/** Zooms the pane `into` goes to, or lets go of the zoom. */
+	zoom(into: Into): Ticket {
+		return this.act(pane => this.window.zoom(pane), into);
 	}
 
 	/** Ends `pane` alone, as the user was asked about it. */
 	killPane(pane: PaneRef): Ticket {
-		return this.#act(target => this.window.killPane(target), { pane });
+		return this.#stream.act(target => this.window.killPane(target), { pane }, this);
 	}
 
-	#act(run: (pane: PaneRef) => Promise<Answer>, on?: Recipient): Ticket {
-		return this.#enqueue(at => this.#stream.act(run, at, this), on ?? this.#recipient());
+	key(event: Pick<KeyEvent, "id" | "text" | "kind">, into: Into): void {
+		const typed = event.kind === "release" ? undefined : typedOf(event);
+		if (typed) this.#send(typed, into);
+		else into.slot?.skip();
 	}
 
-	/** The pane typing goes to now, as the frame the user saw drew it; none behind a command. */
-	paneOfTyping(): PaneRef | undefined {
-		return this.#command ? undefined : this.#seen.active;
+	paste(text: string, into: Into): void {
+		if (text) this.#send({ kind: "paste", text }, into);
+		else into.slot?.skip();
 	}
 
-	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
-		if (event.kind === "release") return;
-		const typed = typedOf(event);
-		if (typed) this.#input(typed);
-	}
-
-	paste(text: string): void {
-		if (text) this.#input({ kind: "paste", text });
-	}
-
-	/** What is typed waits behind what is held, and for the first frame that shows where it goes. */
-	#input(typed: Typed): void {
-		if (this.#held.length > 0 || !this.#recipient()) return void this.#held.push({ pass: () => this.#send(typed) });
-		this.#send(typed);
-	}
-
-	#send(typed: Typed): void {
-		const to = this.#recipient();
-		if (!to) return;
-		if ("pane" in to) this.screenOf(to.pane)?.typing();
-		this.#stream.input(typed, to, this);
+	#send(typed: Typed, into: Into): void {
+		// What is typed lets go of a selection there, and brings the view back to what the pane shows now.
+		if ("pane" in into.to) this.screenOf(into.to.pane)?.typing();
+		if (into.slot) into.slot.input(typed);
+		else this.#stream.input(typed, into.to, this);
 	}
 
 	/** The pane at `row`, `col` of the window as the user saw it. */
@@ -312,27 +275,22 @@ export class WindowScreen {
 		return this.#seen.places.find(place => isInside(place, row, col))?.ref;
 	}
 
-	/** Makes `pane` the active one, as a click there does; what is typed after it goes there. */
-	select(pane: PaneRef): void {
-		if (!isSamePane(pane, this.#seen.active)) this.#act(target => this.window.select(target), { pane });
+	/** Makes `pane` the active one, as a click there does: what is typed after it goes there. */
+	select(pane: PaneRef): Ticket | undefined {
+		if (isSamePane(pane, this.#seen.active)) return undefined;
+		return this.#stream.act(target => this.window.select(target), { pane }, this);
 	}
 
 	/**
-	 * Whether a press goes on, in a pane or on an edge, or waits for its picture with its release not after it: what
-	 * follows is its own wherever the mouse goes. Motion alone holds nothing.
+	 * Whether a press goes on, in a pane or on an edge: what follows is its own wherever the mouse goes. Motion alone
+	 * holds nothing.
 	 */
 	get isHolding(): boolean {
-		return this.#edge !== undefined || this.#holdingPlace() !== undefined;
-	}
-
-	/** The pane a press goes on in: one that waits for its picture, its release not after it, or one it reached. */
-	#holdingPlace(): Place | undefined {
-		const last = this.#held.findLast(
-			({ mouse }) =>
-				mouse && (mouse.action === "press" || mouse.action === "release") && !mouse.button.startsWith("wheel"),
-		);
-		if (last) return last.mouse?.action === "press" ? last.place : undefined;
-		return this.#seen.places.find(place => this.screenOf(place.ref)?.isHolding);
+		if (this.#edge) return true;
+		const pressed = this.#pressed;
+		if (pressed && this.screenOf(pressed.ref)?.isHolding) return true;
+		this.#pressed = undefined;
+		return false;
 	}
 
 	/** The mouse reports Home needs: all motion when a program asked for it. */
@@ -347,27 +305,27 @@ export class WindowScreen {
 	}
 
 	/**
-	 * A mouse event at `row`, `col` of the window as the user saw it: the pane's under it, or the one a press goes on
-	 * in. A press on another pane makes it the active one; one on the edge between two drags it.
+	 * A mouse event at `row`, `col` of the window as the user saw it, as Home takes it: the pane's under it in that
+	 * frame, or the one a press goes on in, with the program it ran then; a pane another program took over since gets
+	 * none of it. A press on another pane makes it the active one, whose ticket it gives; one on the edge between two
+	 * drags it.
 	 */
-	mouse(event: MouseEvent, row: number, col: number): void {
+	mouse(event: MouseEvent, row: number, col: number): Ticket | undefined {
 		const places = this.#seen.places;
-		const holding = this.#holdingPlace();
+		const holding = this.isHolding ? this.#pressed : undefined;
+		if (!holding && this.#edge) return void this.#dragEdge(event, row, col);
 		const place = holding ?? places.find(each => isInside(each, row, col));
-		if (!holding && this.#edge) return this.#dragEdge(event, row, col);
 		if (!place) {
 			if (event.action === "press" && event.button === "left") this.#edge = edgeAt(places, row, col);
-			return;
+			return undefined;
 		}
 		const screen = this.screenOf(place.ref);
-		if (!screen) return;
-		const pass = () => {
-			if (!holding && event.action === "press" && !event.button.startsWith("wheel")) this.select(place.ref);
-			screen.mouse(event, row - place.top, col - place.left);
-		};
-		// What the user saw of it is a picture it has replaced since: the cells are where they were.
-		if (this.#held.length > 0 || screen.isReplaced) return void this.#held.push({ place, mouse: event, pass });
-		pass();
+		if (!screen) return undefined;
+		const isPress = !holding && event.action === "press" && !event.button.startsWith("wheel");
+		const selected = isPress ? this.select(place.ref) : undefined;
+		if (isPress) this.#pressed = place;
+		screen.mouse(event, row - place.top, col - place.left);
+		return selected;
 	}
 
 	/** The dragged edge goes where the mouse is, as tmux's `resize-pane` takes it, sent once a frame. */
@@ -378,7 +336,8 @@ export class WindowScreen {
 		if (event.action === "release") {
 			this.#edge = undefined;
 			const size = edge.to;
-			this.#act(pane => this.window.resizePane(pane, edge.axis, size), { pane: edge.pane });
+			edge.to = undefined;
+			this.#stream.act(pane => this.window.resizePane(pane, edge.axis, size), { pane: edge.pane }, this);
 		}
 	}
 
@@ -397,16 +356,15 @@ export class WindowScreen {
 	}
 
 	/**
-	 * The user leaves the window: what waits for a frame goes on first, and the window closes once all the user did
-	 * there went out.
+	 * The user leaves the window: a command of theirs that runs on is given up, and the window closes once all else the
+	 * user did there went out.
 	 */
 	close(): void {
 		if (this.#isClosed) return;
 		this.#isClosed = true;
-		this.#seen = this.#composed;
-		this.#passHeld();
 		for (const screen of this.#screens.values()) screen.close();
 		this.#screens.clear();
+		this.#stream.leave(this);
 		if (this.#stream.isIdle) this.window.close();
 		else void this.#stream.idle().then(() => this.window.close());
 	}

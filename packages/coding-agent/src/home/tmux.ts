@@ -291,6 +291,7 @@ export class TmuxWorkspace implements Workspace {
 			panes.filter(pane => !homes.has(pane.window)),
 		);
 		const [first] = panes;
+		for (const window of windows) this.#windows.note(window.id, window.session);
 		if (first) this.#listed.set(server.socket, { pid: Number(first.pid), windows });
 		else this.#listed.delete(server.socket);
 		return windows;
@@ -340,9 +341,7 @@ export class TmuxWorkspace implements Workspace {
 	}
 
 	port(pane: PaneRef): WindowPort {
-		const window = this.#windows.onServer(this.target(pane.id));
-		if (!window) throw new Error("No window of that tmux server is open");
-		return window;
+		return this.#windows.port(this.target(pane.id));
 	}
 
 	async tidy(): Promise<void> {
@@ -378,8 +377,8 @@ export class TmuxWorkspace implements Workspace {
 			]);
 			for (const line of listed.split("\n")) {
 				const [serverPid = "", window = "", mark = "", sizer = "", layouts = ""] = line.split(FIELD);
-				// Layouts an older Home left beside no mark: they tell nothing any more.
-				if (!mark && layouts) await read(unlayout(window));
+				// Layouts beside no mark, as an older Home leaves them: the panes as they were, if tmux did no more since.
+				if (!mark && layouts && !running(Number(layouts.split(/[ .]/)[0]))) await read(unlayout(window, layouts));
 				const pid = Number((mark || sizer).split(/[ .]/)[0]);
 				if ((!mark && !sizer) || running(pid)) continue;
 				// A Home that ended without giving the size back: the same checks as it would have made on leaving.

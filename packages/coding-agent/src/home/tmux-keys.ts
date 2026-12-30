@@ -2,7 +2,7 @@
  * The user's own tmux keys, as their server has them: the prefix and the second prefix, how long a key bound with `-r`
  * repeats, and what each key of the prefix table runs. Read anew whenever asked: the user may bind keys at any time.
  */
-import { ChangedError, commandLine, FIELD, type Target, tmux, tmuxTarget } from "./tmux-server";
+import { ChangedError, commandLine, FIELD, quote, type Target, tmux, tmuxTarget } from "./tmux-server";
 
 /** What a key of the prefix table does: its command as `list-keys` prints it, and whether it repeats. */
 export interface Binding {
@@ -116,11 +116,15 @@ function bindingOf(line: string): { key: string; command: string; repeat: boolea
 /** A word of a command as tmux reads it, or a block of commands in braces, `{ … }`. */
 export type Argument = string | readonly WrittenCommand[];
 
-/** One command as `list-keys` writes it: its name, its arguments, and its text as it is written. */
+/**
+ * One command as `list-keys` writes it: its name, its arguments, its text as it is written, and its group: an error in
+ * a command skips the rest of its group, and the next group runs all the same.
+ */
 export interface WrittenCommand {
 	readonly name: string;
 	readonly args: readonly Argument[];
 	readonly text: string;
+	readonly group: number;
 }
 
 /**
@@ -134,10 +138,11 @@ export function commandList(written: string): WrittenCommand[] | undefined {
 		const commands: WrittenCommand[] = [];
 		let args: Argument[] = [];
 		let from = at;
+		let group = 0;
 		const end = (upTo: number): boolean => {
 			const [name, ...rest] = args;
 			if (typeof name !== "string" || !name) return false;
-			commands.push({ name, args: rest, text: written.slice(from, upTo).trim() });
+			commands.push({ name, args: rest, text: written.slice(from, upTo).trim(), group });
 			args = [];
 			return true;
 		};
@@ -151,6 +156,7 @@ export function commandList(written: string): WrittenCommand[] | undefined {
 			const separates = close === undefined ? raw === "\\;" || raw === "\\;\\;" : next.bare && next.word === ";";
 			if (separates) {
 				if (!end(before)) return undefined;
+				if (raw === "\\;\\;") group++;
 				from = at;
 			} else if (next.bare && next.word === "{") {
 				const block = list("}");
@@ -162,9 +168,31 @@ export function commandList(written: string): WrittenCommand[] | undefined {
 	return list(undefined);
 }
 
-/** Commands as `list-keys` writes them, as one command line of tmux: the separators as tmux reads them there. */
-export function runnable(written: string): string | undefined {
-	return commandList(written)
-		?.map(command => command.text)
-		.join(" ; ");
+/**
+ * Commands as `list-keys` writes them, as lines of a file tmux sources: a line a group, the commands of one separated as
+ * tmux reads them there, so that an error ends no more than its own group.
+ */
+export function commandGroups(written: string): string[] | undefined {
+	const commands = commandList(written);
+	if (!commands) return undefined;
+	const groups: string[][] = [];
+	for (const command of commands) (groups[command.group] ??= []).push(command.text);
+	return groups.map(group => group.join(" ; "));
+}
+
+/** Commands that make a window, which tmux then makes the current one of the session for all its clients. */
+const MAKES_WINDOW: ReadonlySet<string> = new Set(["new-window", "break-pane"]);
+
+/**
+ * `written` when it is one command that makes a window and makes it the session's current one, such as `new-window -c
+ * "$HOME"`: as tmux runs it with `-d`, which leaves the session's current window as it is, and `-P -F format`, which
+ * names the window it made. None for any other, one already with any of those, or within a list.
+ */
+export function detachedMaking(written: string, format: string): string | undefined {
+	const commands = commandList(written);
+	const [only] = commands ?? [];
+	if (commands?.length !== 1 || !only || !MAKES_WINDOW.has(only.name)) return undefined;
+	const flags = only.args.filter((arg): arg is string => typeof arg === "string" && /^-[A-Za-z]+$/.test(arg));
+	if (flags.some(flag => /[dPF]/.test(flag.slice(1)))) return undefined;
+	return `${only.name} -d -P -F ${quote(format)}${only.text.slice(only.name.length)}`;
 }

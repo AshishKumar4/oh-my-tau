@@ -187,7 +187,10 @@ function fakeWindow(
 			windows()
 				.filter(each => each.group === window.group && each.server === window.server)
 				.sort((a, b) => a.index - b.index)
-				.map(each => ({ id: each.id, index: each.index })),
+				.map(each => {
+					const active = each.panes.find(pane => pane.active) ?? each.panes[0]!;
+					return { id: each.id, index: each.index, active: { id: active.id, pid: active.pid } };
+				}),
 		async deliver(pane, typed) {
 			if (!live.has(pane.id)) return false;
 			for (const each of typed) {

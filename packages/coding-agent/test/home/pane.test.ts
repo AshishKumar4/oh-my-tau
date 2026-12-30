@@ -23,7 +23,7 @@ function tmuxChildren(pid: number): number[] {
 		}
 		const command = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
 		const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-		return command === "tmux" && parent === pid ? [Number(name)] : [];
+		return /^tmux\b/.test(command) && parent === pid ? [Number(name)] : [];
 	});
 }
 
