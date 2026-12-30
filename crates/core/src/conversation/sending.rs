@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use omp_rpc::{EditQueuedMessageCommand, FollowWaitingKind, ImageContent, LitImage, PromptAck, PromptCommand, RemoveWaitingMessageCommand, StreamingBehavior};
 
 use super::{Command, Conversation, Delivery, Failure, Outgoing, Purpose};
-use crate::copy::{Edit, Image, Note, NotTaken, Pending, Waits};
+use crate::copy::{Edit, Image, Note, NotTaken, Pending, Waits, Why};
 use crate::entry::Entry;
 
 /// What a message that went out before a break and was not answered is, in an older session: the owner decides.
@@ -414,7 +414,7 @@ impl Conversation {
 					let message = self.outbox.remove(at);
 					// A change whose answer never came: the entry tells whether it took. One that did not gives its words back.
 					if let Some(edit) = message.editing.filter(|edit| entry.text() != edit.text) {
-						self.not_taken(&number, edit);
+						self.not_taken(&number, edit, Why::Late);
 					}
 					if !message.images.is_empty() {
 						self.pictures.insert(entry.id.clone(), message.images);
@@ -550,7 +550,9 @@ impl Conversation {
 			Ok(true) => {
 				let Some(at) = self.outbox.iter().position(|message| message.id == submission) else { return };
 				let message = self.outbox.remove(at);
-				self.not_taken(submission, Edit { text: message.text, images: Some(message.images) });
+				// Words of a change of it that came back before are its own words now.
+				self.edits_not_taken.retain(|words| words.submission != submission);
+				self.not_taken(submission, Edit { text: message.text, images: Some(message.images) }, Why::TakenBack);
 			}
 			// The agent has it: its entry comes. Refused: nothing changed.
 			Ok(false) | Err(Failure::Refused(_)) => {}
@@ -584,15 +586,15 @@ impl Conversation {
 		if edited {
 			self.save();
 		} else {
-			self.not_taken(submission, edit);
+			self.not_taken(submission, edit, Why::Late);
 		}
 	}
 
 	/// The words of a change that did not take, by its message's number, on disk with the conversation: the one place a
 	/// view takes them from, once.
-	fn not_taken(&mut self, submission: &str, edit: Edit) {
+	fn not_taken(&mut self, submission: &str, edit: Edit, why: Why) {
 		if !self.edits_not_taken.iter().any(|change| change.submission == submission) {
-			self.edits_not_taken.push(NotTaken { submission: submission.to_owned(), edit });
+			self.edits_not_taken.push(NotTaken { submission: submission.to_owned(), edit, why });
 			self.changes.push(super::Change::NotTaken(self.edits_not_taken.clone()));
 		}
 		self.save();
