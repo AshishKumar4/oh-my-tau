@@ -152,6 +152,7 @@ type RawSecretEntry = Omit<SecretEntry, "friendlyName"> & { friendlyName?: unkno
 export * from "./detect";
 export * from "./id";
 export {
+	collectMessageRegexSecretValues,
 	deobfuscateToolArguments,
 	obfuscateMessages,
 	obfuscateProviderContext,
