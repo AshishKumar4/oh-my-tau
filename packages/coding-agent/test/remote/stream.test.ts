@@ -245,4 +245,37 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 		expect(await home.windowSize(pane.window)).toBe("60x20");
 		expect(holds.steps.some(step => step.sizes === false)).toBe(false);
 	}, 60_000);
+
+	it("sends nothing typed behind the last pane of a window closed by a command into another window of its session", async () => {
+		await using home = new Home();
+		const first = await home.shell();
+		// A second window of the session, not its current one: its last pane closes.
+		const session = (await home.tmux(["display-message", "-p", "-t", first.pane, "#{session_id}"])).trim();
+		const [window, id, pid] = (
+			await home.tmux([
+				"new-window",
+				"-d",
+				"-t",
+				`${session}:`,
+				"-P",
+				"-F",
+				"#{window_id} #{pane_id} #{pane_pid}",
+				"--",
+				"sh",
+				"-i",
+			])
+		)
+			.trim()
+			.split(" ");
+		const closing = { id: first.id.replace(/@\d+%\d+$/, `${window}${id}`), pid: Number(pid) };
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(closing, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		view.send([{ c: "kill-pane", n: 1 }, { t: "echo stray" }, { k: "Enter" }], 0);
+		const told = (await wire.next(ranOf(1))) as { ran: { error?: string } };
+		expect(told.ran.error).toBeDefined();
+		await Bun.sleep(800);
+		expect((await screenOf(home, first.id)).join("\n")).not.toContain("stray");
+	}, 60_000);
 });

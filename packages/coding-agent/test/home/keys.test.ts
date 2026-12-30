@@ -433,4 +433,30 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		},
 		TEST_MS,
 	);
+
+	it(
+		"with a tmux older than 3.4, types on, and the prefix says what the keys need",
+		async () => {
+			await using lab = new Lab();
+			const real = Bun.which("tmux")!;
+			const bin = lab.path("bin");
+			fs.mkdirSync(bin);
+			fs.writeFileSync(
+				`${bin}/tmux`,
+				`#!/bin/sh\nif [ "$1" = "-V" ]; then echo "tmux 3.3a"; exit 0; fi\nexec '${real}' "$@"\n`,
+				{ mode: 0o755 },
+			);
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "older", "-x", "120", "-y", "40", "--", "cat"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty, undefined, { PATH: `${bin}:${lab.env.PATH}` });
+			await home.listing("older");
+			await home.open();
+			pty.type(`${PREFIX}%`);
+			await until(() => pty.sees("need tmux 3.4"), "what the keys need");
+			pty.type("typed-on\r");
+			await until(() => showing(lab, "=work:", "typed-on"), "typing in the window");
+			expect((await panes(lab, "=work:")).length).toBe(1);
+		},
+		TEST_MS,
+	);
 });
