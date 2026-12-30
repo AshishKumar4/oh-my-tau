@@ -23,10 +23,10 @@ A frame the paired transport cannot take any more, as of a phone that reads noth
 ## The first frame
 
 ```json
-{"t":"ready","name":"workstation","v":1,"features":["terminals"],"home":"/home/me"}
+{"t":"ready","name":"workstation","v":1,"features":["terminals","folders","accounts"],"home":"/home/me"}
 ```
 
-`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
+`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `accounts` for adding accounts. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
 
 ## Sessions
 
@@ -54,7 +54,28 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 | `{op:"end", pid}` | `{}`; the session saves and ends |
 | `{op:"answer", pid, response}` | `{}`; the answer to the question the session asks |
 | `{op:"set", setting, value}` | `{}`; `value` `null` resets it |
-| `{op:"hold" \| "use" \| "unblock", provider, credentialId, ...}` | `{}`; accounts |
+| `{op:"hold" \| "use" \| "unblock", provider, credentialId, ...}` | `{}`; accounts. `use` lets sessions use this account and holds the provider's others |
+| `{op:"signOut", provider, credentialId}` | `{}`; the account goes, as `/logout` takes it; agy's own sign-in signs agy out |
+| `{op:"providers"}` | The providers an account can be added of, as `/login` offers them (below). Only with the feature `accounts` |
+| `{op:"add", provider, how, accepted?, own?, key?}` | `{signIn}` at once; the sign-in's steps follow (below) |
+| `{op:"signInReply", signIn, n, text}`, `{op:"signInCancel", signIn}` | `{}`; what the user typed for step `n`, or the sign-in given up |
+
+## Adding an account
+
+With the feature `accounts`. `{op:"providers"}` answers each provider's `id`, `name`, `signIn: true`, `key` (it takes a plain API key too) and, when signing in puts the account at risk, `warning`: the client shows it, and `add` goes on only with `accepted: true`.
+
+`add` with `how:"key"` adds `key` to the provider's key pool; with `how:"signIn"` it runs the sign-in `/login` runs. For agy, `own:true` signs agy itself in again (the account it runs on), and otherwise one more Google account is added beside it. Each step comes as `{t:"signIn", signIn, n, step}`:
+
+| Step | The client shows |
+| --- | --- |
+| `{kind:"open", url, instructions?}` | A button that opens the page |
+| `{kind:"progress", message}` | Text while it waits, such as a device code and where to enter it |
+| `{kind:"paste", message}` | A field: the code, or the address the browser ended on. A sign-in that calls back to the PC's `localhost` finishes this way from a phone, as `/login` takes it |
+| `{kind:"ask", message, placeholder?, secret?, allowEmpty?, choices?}` | A field, masked when `secret`; with `choices`, one of them |
+| `{kind:"done", account: {provider, credentialId?, label}}` | The account; `usage` lists it now |
+| `{kind:"failed", reason}` | Why; a sign-in through the PC's own browser cookies fails here, and runs on the PC |
+
+A step that asks waits for `signInReply` with its `n`. A client runs one sign-in at a time: a new `add` gives up the one before, as do `signInCancel`, leaving, and ten minutes. A key or token never comes to a client, a frame or a log.
 
 ## Open sessions
 
