@@ -12,7 +12,7 @@ import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "./bus";
 import {
@@ -70,6 +70,22 @@ export class WakeBudget {
 			else this.#sentTo.delete(pid);
 		}
 	}
+}
+
+/**
+ * The subagents of the root at `sessionFile` that are alive (running or idle), as this instance advertises them.
+ * A parked one is out: a long session parks thousands, every peer receives the state at each status change, and
+ * a parked agent's transcript is still found by its path.
+ */
+export function liveSubagents(refs: readonly AgentRef[], sessionFile: string): MeshSubagent[] {
+	const agents: MeshSubagent[] = [];
+	for (const ref of refs) {
+		if (ref.kind !== "sub" || !ref.sessionFile || (ref.status !== "running" && ref.status !== "idle")) continue;
+		if (sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) {
+			agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
+		}
+	}
+	return agents;
 }
 
 const RECEIPT_TIMEOUT_MS = 40_000;
@@ -282,14 +298,6 @@ export class AgentMesh {
 		const sessionManager = this.#session.sessionManager;
 		// The live session, not the registry ref: `/resume`, `/new` and `/move` repoint it without re-registering.
 		const sessionFile = sessionManager.getSessionFile() ?? null;
-		const agents: MeshSubagent[] = [];
-		if (sessionFile) {
-			for (const ref of registry.list()) {
-				if (ref.kind === "sub" && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) {
-					agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
-				}
-			}
-		}
 		this.#emit({
 			t: "state",
 			state: {
@@ -299,7 +307,7 @@ export class AgentMesh {
 				cwd: sessionManager.getCwd(),
 				status: main?.status ?? "unknown",
 				lastActivity: main?.lastActivity,
-				agents,
+				agents: sessionFile ? liveSubagents(registry.list(), sessionFile) : [],
 				title: sessionManager.getSessionName(),
 			},
 		});
