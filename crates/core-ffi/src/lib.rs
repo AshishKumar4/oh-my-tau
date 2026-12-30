@@ -531,8 +531,12 @@ pub enum Change {
 	Appended { block: u32, text: String },
 	/// The code a call writes, in place of what it was.
 	Code { block: ReplyBlock },
-	/// What the session does now, whole: only when it changed.
+	/// What the session does now, whole but its agents (`agents` is none here): only when a field of it changed.
 	Status { status: FollowStatus },
+	/// Agents that changed or came, by id, each in its place or at the end, and the ids of those that left.
+	Agents { put: Vec<FollowAgent>, gone: Vec<String> },
+	/// The agents anew, when their order changed otherwise.
+	AllAgents { agents: Vec<FollowAgent> },
 	/// Ours that the computer's line does not show, and that line, each message once.
 	Waiting { outbox: Vec<Waiting>, line: Vec<InLine> },
 	Tool { call: String, tool: RunningTool },
@@ -553,6 +557,8 @@ impl From<conversation::Change> for Change {
 			Core::Appended { block, text } => Self::Appended { block, text },
 			Core::Code(block) => Self::Code { block },
 			Core::Status(status) => Self::Status { status: *status },
+			Core::Agents { put, gone } => Self::Agents { put, gone },
+			Core::AllAgents(agents) => Self::AllAgents { agents },
 			Core::Waiting { outbox, line } => Self::Waiting { outbox: outbox.into_iter().map(Waiting::from).collect(), line },
 			Core::Tool { call, tool } => Self::Tool { call, tool },
 			Core::Notices(notices) => Self::Notices { notices },
