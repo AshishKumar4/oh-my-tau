@@ -12,7 +12,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
-import { $which, isEnoent, isEnotdir, logger } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { bufferOwner, inputFolder } from "./tmux-input";
 import { SIZED_BY, SIZED_LAYOUT, SIZER, unlayout, unsizing } from "./tmux-size";
 import { type TmuxWindow, TmuxWindows, type WindowView } from "./tmux-window";
