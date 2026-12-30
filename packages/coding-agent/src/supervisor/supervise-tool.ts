@@ -12,15 +12,22 @@ import type { Supervisor } from "./supervisor";
 
 const superviseSchema = type({
 	action: type("'status' | 'read' | 'note' | 'say'").describe(
-		"status: the owned sessions and ledgers; read: one's conversation; note: change its ledger; say: write into it",
+		"status: the owned sessions and ledgers in short; read: one's conversation; note: change its ledger; say: write into it",
 	),
-	"session?": type("string").describe("an owned session, by its title or id (read, note, say)"),
-	"item?": type("string").describe("the ledger item, by your short name for it (note; say proof and correct)"),
-	"request?": type("string").describe("the owner's own words that ask for the item, exactly (note: a new item)"),
-	"claim?": type("string").describe("what the session says of the item, its own words exactly (note)"),
-	"proof?": type("string").describe("what you saw yourself that bears the claim out (note)"),
-	"close?": type("string").describe("settle the item, with why: done and proven, withdrawn, replaced (note)"),
-	"merge?": type("string").describe("fold the item into this other item, the same request (note)"),
+	"session?": type("string").describe("an owned session, by its title or id (read, note, say; status of one item)"),
+	"item?": type("string").describe(
+		"the ledger item, by your short name for it (say proof and correct; status: it whole)",
+	),
+	"notes?": type({
+		item: type("string").describe("the ledger item, by your short name for it"),
+		"request?": type("string").describe("the owner's own words that ask for the item, exactly (a new item)"),
+		"claim?": type("string").describe("what the session says of the item, its own words exactly"),
+		"proof?": type("string").describe("what you saw yourself that bears the claim out"),
+		"close?": type("string").describe("settle the item, with why: done and proven, withdrawn, replaced"),
+		"merge?": type("string").describe("fold the item into this other item, the same request"),
+	})
+		.array()
+		.describe("the changes, one for each item, in one call (note)"),
 	"kind?": type("'status' | 'reground' | 'continue' | 'proof' | 'correct'").describe("what you say (say)"),
 	"text?": type("string").describe("the message, in your own words and the owner's manner (say)"),
 	"quote?": type("string").describe("the owner's own words, exactly, that a correction rests on (say correct)"),
@@ -53,18 +60,17 @@ export class SuperviseTool implements AgentTool<typeof superviseSchema> {
 	}
 
 	#run(params: typeof superviseSchema.infer): Promise<string> | string {
-		if (params.action === "status") return this.#supervisor.status();
+		if (params.action === "status") {
+			if (params.item !== undefined && !params.session) throw new ToolError("Name the session the item is of.");
+			return this.#supervisor.status(params.session, params.item);
+		}
 		const session = params.session;
 		if (!session) throw new ToolError(`Name the session to ${params.action}.`);
 		if (params.action === "read") {
 			const window = parseTimeWindow({ since: params.since, until: params.until }, this.#supervisor.now);
 			return this.#supervisor.read(session, { ...window, limit: params.limit });
 		}
-		if (params.action === "note") {
-			if (!params.item) throw new ToolError("Name the ledger item to note.");
-			const { request, claim, proof, close, merge } = params;
-			return this.#supervisor.note(session, params.item, { request, claim, proof, close, merge });
-		}
+		if (params.action === "note") return this.#supervisor.note(session, params.notes ?? []);
 		if (!params.kind)
 			throw new ToolError("Say what kind of message it is: status, reground, continue, proof or correct.");
 		const { quote, item, checked } = params;

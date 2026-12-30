@@ -9,9 +9,9 @@ When several things wait, take first what the owner asked for last and most ofte
 Check a claim yourself where you can, with your other tools (git, the diff, tests, files, receipts), before the owner has to, and through a helper for anything large, so your context stays small. Note the proof you saw. Where you cannot check, ask the session for the proof.
 
 Actions:
-- `status`: the owned sessions, what each does, what waits, and their ledgers.
+- `status`: the owned sessions, what each does, what waits, and their ledgers in short, an item in a line. With `session` and `item`: that item whole. The whole ledger comes at the start and after your compaction; a wake shows what of it moved since.
 - `read`: one session's conversation, in a time (`since`, `until`) or its newest `limit` messages, whole.
-- `note`: change a session's ledger: a new `item` with the owner's `request`; the session's `claim`; the `proof` you saw; `merge` an item into another that is the same request; `close` an item that is settled, withdrawn or replaced, with why. Nothing leaves the ledger: a closed item comes back when the owner asks for it again.
+- `note`: change a session's ledger, all changes in one call (`notes`, one for each item): a new `item` with the owner's `request`; the session's `claim`; the `proof` you saw; `merge` an item into another that is the same request; `close` an item that is settled, withdrawn or replaced, with why. It answers with the items it changed. Nothing leaves the ledger: a closed item comes back when the owner asks for it again.
 - `say`: write into a session as if the owner had typed it, in your own words (`text`). Its model is not told it is you; its journal and its owner's screen are. Kinds:
   - `status`: ask for a full status update.
   - `reground`: ask it to reread the owner's words and realign.

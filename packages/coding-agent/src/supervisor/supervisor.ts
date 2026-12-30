@@ -23,7 +23,16 @@ import { CONTEXT_CHARS, cut, RECORD_CHARS } from "./budget";
 import { type Flag, plain, type ReadClaims, sessionWords, smallModelReader } from "./claim-reader";
 import { dataBlock, SUPERVISION_DATA_TYPE } from "./data";
 import { idEnd, sessionName } from "./names";
-import { byPriority, LEDGER_TYPE, type Ledger, type LedgerItem, ledgersOf, shownLedger } from "./ledger";
+import {
+	byPriority,
+	LEDGER_TYPE,
+	type Ledger,
+	type LedgerItem,
+	ledgersOf,
+	shortLedger,
+	shownItem,
+	shownLedger,
+} from "./ledger";
 import { type OwnedSource, OwnedWatch, type Progress } from "./owned-watch";
 import type { SupervisorSayPasses } from "../modes/rpc/wire/rpc-wire.generated";
 import { type Courier, Refused, socketCourier } from "./session-link";
@@ -118,6 +127,8 @@ interface Owned extends Held {
 	refusals: Refusal[];
 	/** The supervisor's messages whose answers it was woken for, by number. */
 	answersTold: Set<string>;
+	/** Each item as the supervisor was last shown it whole, by how it last moved: a wake shows what moved since. */
+	shown: Map<string, number>;
 }
 
 /** A message the session refused for what passes by itself: what it was about, when, and how it passes. */
@@ -138,6 +149,8 @@ interface Epoch {
 	releasing: Supervision["releasing"];
 	readonly stop: AbortController;
 	readonly timers: NodeJS.Timeout[];
+	/** Findings that wait for the beat: of items the owner did not ask for in the last day, and risky steps. */
+	held: Wake[];
 }
 
 /** The owner's words of one message: its entry, and when it was said. */
@@ -270,7 +283,14 @@ export class Supervisor {
 	}
 
 	#newEpoch(): Epoch {
-		return { supervisor: this.sessionId, owned: new Map(), releasing: [], stop: new AbortController(), timers: [] };
+		return {
+			supervisor: this.sessionId,
+			owned: new Map(),
+			releasing: [],
+			stop: new AbortController(),
+			timers: [],
+			held: [],
+		};
 	}
 
 	/** Ends the generation under way at once and starts the next. */
@@ -466,6 +486,7 @@ export class Supervisor {
 				unread: [],
 				refusals: [],
 				answersTold: new Set(),
+				shown: new Map(),
 			};
 			await this.#attach(owned, this.#peerOf(owned)?.sessionFile ?? owned.file);
 			if (!this.#isCurrent(epoch)) return;
@@ -561,6 +582,8 @@ export class Supervisor {
 				records.findLast(record => record.kind === "user") ??
 				(await owned.source?.read({ kinds: ["user"], limit: 1 }))?.[0];
 			const ledger = this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, this.#now(), share / 3));
+			// The whole ledger, here only: from now on a wake shows what of it moved.
+			for (const item of owned.ledger) owned.shown.set(item.name, item.moved);
 			const last = words ? `${this.#block(owned, "owner's last words", shownRecord(words))}\n` : "";
 			const rest = bounded(
 				records.filter(record => record !== words),
@@ -644,7 +667,19 @@ export class Supervisor {
 			}
 			return wakes;
 		}).catch((): Wake[] => []);
-		if (wakes.length > 0 && this.#isCurrent(epoch)) await this.#wake(epoch, wakes, false);
+		if (this.#isCurrent(epoch)) await this.#wakeOrHold(epoch, wakes);
+	}
+
+	/**
+	 * Wakes the supervisor now for what cannot wait, and holds for the beat a finding of an item the owner did not ask
+	 * for in the last day, and a risky step: those come with the beat, read with what else came.
+	 */
+	async #wakeOrHold(epoch: Epoch, wakes: readonly Wake[]): Promise<void> {
+		const now = this.#now();
+		const waits = (wake: Wake) => wake.isFinding === true && !(wake.item && now - wake.item.request.at < DAY_MS);
+		epoch.held.push(...wakes.filter(waits));
+		const urgent = wakes.filter(wake => !waits(wake));
+		if (urgent.length > 0) await this.#wake(epoch, urgent, false);
 	}
 
 	/** Runs `work` after the looks before it; a failed one is logged and holds up none after it. */
@@ -913,8 +948,9 @@ export class Supervisor {
 			owned.stillAt = last;
 			return [{ text: `${this.#name(owned)} stands still with work open.`, at: this.#now() }];
 		});
+		const held = epoch.held.splice(0);
 		const collected = [...epoch.owned.values()].some(owned => owned.collected.length > 0);
-		if (still.length > 0 || collected) await this.#wake(epoch, still, true);
+		if (still.length > 0 || held.length > 0 || collected) await this.#wake(epoch, [...held, ...still], true);
 	}
 
 	/**
@@ -937,6 +973,28 @@ export class Supervisor {
 			if (more > 0) lines.push(`(${more} more of less urgency)`);
 			blocks.push(dataBlock({ part: "woken by" }, lines.join("\n")));
 			left -= blocks[0]!.length;
+		}
+		// What of each ledger moved since it was last shown, in a quarter of the budget: never the ledger again.
+		const moved = [...epoch.owned.values()].flatMap(owned => {
+			const items = owned.ledger.filter(item => owned.shown.get(item.name) !== item.moved);
+			return items.length > 0 ? [{ owned, items: items.toSorted(byPriority) }] : [];
+		});
+		for (const { owned, items } of moved) {
+			const room = CONTEXT_CHARS / 4 / moved.length;
+			const lines: string[] = [];
+			let used = 0;
+			for (const item of items) {
+				const text = shownItem(item, localMinute);
+				if (used + text.length > room) break;
+				used += text.length + 1;
+				lines.push(text);
+				owned.shown.set(item.name, item.moved);
+			}
+			const more = items.length - lines.length;
+			if (more > 0) lines.push(`(${more} more moved: \`status\` with the session and \`item\` shows one)`);
+			const block = this.#block(owned, "ledger moved", lines.join("\n"));
+			blocks.push(block);
+			left -= block.length;
 		}
 		const answered = [...epoch.owned.values()].filter(owned => owned.collected.length > 0);
 		const share = answered.length > 0 ? Math.floor(left / answered.length) : 0;
@@ -1035,10 +1093,20 @@ export class Supervisor {
 		}
 	}
 
-	/** The owned sessions: what each does, what waits, and their ledgers. */
-	status(): string {
+	/**
+	 * The owned sessions: what each does, what waits, and their ledgers in short, an item in a line, the closed ones
+	 * counted. With `target` and `item`: that one item whole.
+	 */
+	status(target?: string, item?: string): string {
 		const epoch = this.#epoch;
 		if (epoch.owned.size === 0) return "You own no session. The owner assigns them with /supervise.";
+		if (target !== undefined && item !== undefined) {
+			const owned = this.#find(epoch, target);
+			const found = owned.ledger.find(each => each.name === item);
+			if (!found) throw new ToolError(`No item "${item}" in the ledger of ${this.#name(owned)}.`);
+			owned.shown.set(found.name, found.moved);
+			return this.#block(owned, "ledger", shownItem(found, localMinute));
+		}
 		return [...epoch.owned.values()]
 			.map(owned => {
 				const owner = owned.read;
@@ -1048,7 +1116,7 @@ export class Supervisor {
 					said && `you wrote last ${localMinute(said.at)}${said.item ? ` about "${said.item}"` : ""}`,
 					owned.collected.length > 0 && `${owned.collected.length} answers collected`,
 				].filter(Boolean);
-				const ledger = shownLedger(owned.ledger, localMinute, this.#now(), CONTEXT_CHARS / epoch.owned.size);
+				const ledger = shortLedger(owned.ledger, localMinute, this.#now(), CONTEXT_CHARS / 4 / epoch.owned.size);
 				return [facts.join("; "), this.#block(owned, "ledger", ledger)].filter(Boolean).join("\n");
 			})
 			.join("\n\n");
@@ -1071,69 +1139,51 @@ export class Supervisor {
 	}
 
 	/**
-	 * Changes the ledger of an owned session: an item by `name`, with the owner's request (their own words, checked),
-	 * what the session claims (its own words, checked), or the proof the supervisor saw itself; `close` settles it, with
-	 * why; `merge` folds it into another item, whose asks it adds to. Nothing leaves the ledger: a closed item leaves
-	 * the view and opens again when the owner asks for it. Checked whole before anything of it changes.
+	 * Changes the ledger of an owned session, item by item in the order given: an item with the owner's request (their
+	 * own words, checked), what the session claims (its own words, checked), or the proof the supervisor saw itself;
+	 * `close` settles it, with why; `merge` folds it into another item, whose asks it adds to. Nothing leaves the
+	 * ledger: a closed item leaves the view and opens again when the owner asks for it. Checked whole before anything
+	 * changes; the answer is the items it changed, nothing else.
 	 */
-	note(
-		target: string,
-		name: string,
-		change: { request?: string; claim?: string; proof?: string; close?: string; merge?: string },
-	): Promise<string> {
+	note(target: string, changes: readonly LedgerChange[]): Promise<string> {
 		const epoch = this.#epoch;
 		return this.#serial(async () => {
 			const owned = this.#find(epoch, target);
-			const now = this.#now();
-			const before = owned.ledger.find(item => item.name === name);
-			const shown = () =>
-				`Ledger of ${this.#name(owned)}:\n${this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, this.#now()))}`;
-			if (change.close !== undefined || change.merge !== undefined) {
-				if (!before) throw new ToolError(`No item "${name}" in the ledger of ${this.#name(owned)}.`);
-				if (change.merge !== undefined) {
-					const into = owned.ledger.find(item => item.name === change.merge && item !== before);
-					if (!into) throw new ToolError(`No other item "${change.merge}" to merge "${name}" into.`);
-					into.asked = (into.asked ?? 1) + (before.asked ?? 1);
-					if (before.request.at > into.request.at) into.request = before.request;
-					into.closed = undefined;
-					into.moved = now;
-					before.closed = { text: `merged into ${into.name}`, at: now };
-				} else {
-					before.closed = { text: change.close?.trim() || "closed", at: now };
-				}
-				before.moved = now;
-				this.#record(epoch, owned);
-				return shown();
-			}
-			if (!before && change.request === undefined) {
-				throw new ToolError(`A new item needs the owner's request: give \`request\`, their words exactly.`);
-			}
-			const patch: Partial<LedgerItem> = {};
-			if (change.request !== undefined) {
-				const found = await this.#ownerSaid(epoch, change.request);
-				if (!found)
-					throw new ToolError("No message of the owner's holds this request word for word. Quote them exactly.");
-				patch.request = { text: change.request.trim(), at: found.at };
-			}
-			if (change.claim !== undefined) {
-				const quote = plain(change.claim);
-				const found = await owned.source?.find("answer", record =>
-					sessionWords(record).some(words => plain(words).includes(quote)),
-				);
-				if (!found) {
+			if (changes.length === 0) throw new ToolError("Give the changes to note: `notes`, one for each item.");
+			// The words each quotes, found first: only then does anything change.
+			const found = await Promise.all(
+				changes.map(async change => ({
+					request: change.request === undefined ? undefined : await this.#ownerSaid(epoch, change.request),
+					claim:
+						change.claim === undefined
+							? undefined
+							: await owned.source?.find("answer", record =>
+									sessionWords(record).some(words => plain(words).includes(plain(change.claim!))),
+								),
+				})),
+			);
+			for (const [index, change] of changes.entries()) {
+				if (change.request !== undefined && !found[index]!.request) {
 					throw new ToolError(
-						"No answer of the session holds this claim word for word, nor a question it asked: quote its words exactly, as an answer or an `asks:` line shows them.",
+						`${change.item}: no message of the owner's holds this request word for word. Quote them exactly. Nothing was noted.`,
 					);
 				}
-				patch.claim = { text: change.claim.trim(), at: found.at };
+				if (change.claim !== undefined && !found[index]!.claim) {
+					throw new ToolError(
+						`${change.item}: no answer of the session holds this claim word for word, nor a question it asked: quote its words exactly, as an answer or an \`asks:\` line shows them. Nothing was noted.`,
+					);
+				}
 			}
-			if (change.proof !== undefined) patch.proof = { text: change.proof.trim(), at: now };
-			// Checked whole: only now does anything change, on the item as it is now.
-			const current = owned.ledger.find(item => item.name === name);
-			if (current) Object.assign(current, patch, { moved: now }, patch.request && { closed: undefined });
-			else if (patch.request) owned.ledger.push({ ...patch, name, request: patch.request, moved: now });
+			const now = this.#now();
+			const apply = (ledger: LedgerItem[]) =>
+				changes.flatMap((change, index) => noteItem(ledger, change, found[index]!, now, () => this.#name(owned)));
+			// Checked whole on a copy, on the ledger as it is now; then the same on the ledger itself.
+			apply(structuredClone(owned.ledger));
+			const touched = new Set(apply(owned.ledger));
 			this.#record(epoch, owned);
-			return shown();
+			const items = owned.ledger.filter(item => touched.has(item.name));
+			for (const item of items) owned.shown.set(item.name, item.moved);
+			return this.#block(owned, "ledger noted", items.map(item => shownItem(item, localMinute)).join("\n"));
 		});
 	}
 
@@ -1290,8 +1340,7 @@ export class Supervisor {
 	/** A look at one owned session now, in turn with the others. */
 	#lookNow(epoch: Epoch, owned: Owned): Promise<void> {
 		return this.#inTurn(async () => {
-			const wakes = await this.#look(epoch, owned);
-			if (wakes.length > 0) await this.#wake(epoch, wakes, false);
+			await this.#wakeOrHold(epoch, await this.#look(epoch, owned));
 		});
 	}
 
@@ -1319,6 +1368,63 @@ export class Supervisor {
 		this.#end(this.#epoch);
 		this.#unsubscribe();
 	}
+}
+
+/** One change of a ledger item, by its name, as `note` takes it. */
+export interface LedgerChange {
+	item: string;
+	request?: string;
+	claim?: string;
+	proof?: string;
+	close?: string;
+	merge?: string;
+}
+
+/**
+ * Applies `change` to `ledger` at `now`, with when its quoted words were said (`found`); the names of the items it
+ * changed. Throws, changing nothing more, when the change does not fit the ledger.
+ */
+function noteItem(
+	ledger: LedgerItem[],
+	change: LedgerChange,
+	found: { request?: { at: number }; claim?: { at: number } },
+	now: number,
+	name: () => string,
+): string[] {
+	const before = ledger.find(item => item.name === change.item);
+	if (change.close !== undefined || change.merge !== undefined) {
+		if (!before) throw new ToolError(`No item "${change.item}" in the ledger of ${name()}. Nothing was noted.`);
+		before.moved = now;
+		if (change.merge === undefined) {
+			before.closed = { text: change.close?.trim() || "closed", at: now };
+			return [before.name];
+		}
+		const into = ledger.find(item => item.name === change.merge && item !== before);
+		if (!into)
+			throw new ToolError(`No other item "${change.merge}" to merge "${change.item}" into. Nothing was noted.`);
+		into.asked = (into.asked ?? 1) + (before.asked ?? 1);
+		if (before.request.at > into.request.at) into.request = before.request;
+		into.closed = undefined;
+		into.moved = now;
+		before.closed = { text: `merged into ${into.name}`, at: now };
+		return [before.name, into.name];
+	}
+	const patch: Partial<LedgerItem> = {};
+	if (change.request !== undefined && found.request)
+		patch.request = { text: change.request.trim(), at: found.request.at };
+	if (change.claim !== undefined && found.claim) patch.claim = { text: change.claim.trim(), at: found.claim.at };
+	if (change.proof !== undefined) patch.proof = { text: change.proof.trim(), at: now };
+	if (before) {
+		Object.assign(before, patch, { moved: now }, patch.request && { closed: undefined });
+		return [before.name];
+	}
+	if (!patch.request) {
+		throw new ToolError(
+			`A new item "${change.item}" needs the owner's request: give \`request\`, their words exactly. Nothing was noted.`,
+		);
+	}
+	ledger.push({ ...patch, name: change.item, request: patch.request, moved: now });
+	return [change.item];
 }
 
 /**

@@ -320,7 +320,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 						{
 							type: "toolCall",
 							name: "supervise",
-							arguments: { action: "note", session: "Child", item: "tabs", request: "Indent with tabs" },
+							arguments: {
+								action: "note",
+								session: "Child",
+								notes: [{ item: "tabs", request: "Indent with tabs" }],
+							},
 						},
 					],
 				},
@@ -535,18 +539,20 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				[{ option: "Rewrite the parser", text: "only the lexer" }],
 			);
 			await until(() => supervised(session).some(text => text.includes("Port 5433")), "the answer");
-			await expect(supervisor.note("Child", "cache", { request: "drop the old cache" })).rejects.toThrow(
+			await expect(supervisor.note("Child", [{ item: "cache", request: "drop the old cache" }])).rejects.toThrow(
 				"word for word",
 			);
-			await expect(supervisor.note("Child", "parser", { request: "Rewrite the parser" })).rejects.toThrow(
+			await expect(supervisor.note("Child", [{ item: "parser", request: "Rewrite the parser" }])).rejects.toThrow(
 				"word for word",
 			);
 			// A label the owner chose is a choice, not their words.
-			await expect(supervisor.note("Child", "cache", { request: "Keep the old cache" })).rejects.toThrow(
+			await expect(supervisor.note("Child", [{ item: "cache", request: "Keep the old cache" }])).rejects.toThrow(
 				"word for word",
 			);
-			expect(await supervisor.note("Child", "port", { request: "Port 5433" })).toContain("Port 5433");
-			expect(await supervisor.note("Child", "lexer", { request: "only the lexer" })).toContain("only the lexer");
+			expect(await supervisor.note("Child", [{ item: "port", request: "Port 5433" }])).toContain("Port 5433");
+			expect(await supervisor.note("Child", [{ item: "lexer", request: "only the lexer" }])).toContain(
+				"only the lexer",
+			);
 		} finally {
 			supervisor.close();
 			await session.dispose();
@@ -910,7 +916,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			});
 			try {
 				await supervisor.own([{ sessionId: "child", title: "Child" }]);
-				await supervisor.note("Child", "tabs", { request: "Indent with tabs" });
+				await supervisor.note("Child", [{ item: "tabs", request: "Indent with tabs" }]);
 				records.push(answer("a1", "All tabs by tomorrow.", Date.now() - 1_000));
 				await supervisor.look();
 				expect(supervisor.status()).toContain("due");
@@ -1115,16 +1121,15 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			});
 			try {
 				await supervisor.own([{ sessionId: "child", title: "Child" }]);
-				const ledger = await supervisor.note("Child", "port", {
-					request: "Use port 5433.",
-					claim: "Port 5433 is set everywhere now",
-				});
+				const ledger = await supervisor.note("Child", [
+					{ item: "port", request: "Use port 5433.", claim: "Port 5433 is set everywhere now" },
+				]);
 				expect(ledger).toContain("Port 5433 is set everywhere now");
-				await expect(supervisor.note("Child", "port", { claim: "Port 5433 is set nowhere" })).rejects.toThrow(
-					"nor a question it asked",
-				);
+				await expect(
+					supervisor.note("Child", [{ item: "port", claim: "Port 5433 is set nowhere" }]),
+				).rejects.toThrow("nor a question it asked");
 				// An id it no longer owns names no other session, whatever name stands beside it.
-				await expect(supervisor.note("Child (gone-1)", "port", { proof: "Seen." })).rejects.toThrow(
+				await expect(supervisor.note("Child (gone-1)", [{ item: "port", proof: "Seen." }])).rejects.toThrow(
 					"You do not own gone-1",
 				);
 			} finally {
@@ -1199,6 +1204,155 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				authStorage.close();
 				await real.dispose();
 				runs.close();
+			}
+		});
+
+		it("notes several items in one call, answers with those alone, and notes nothing when one does not hold", async () => {
+			const start = Date.now() - 60 * 60_000;
+			const records = [
+				words("u1", "Indent with tabs.", start),
+				words("u2", "Write the docs.", start + 1_000),
+				words("u3", "Add the tail.", start + 2_000),
+				answer("a1", "Tabs are in.", start + 3_000),
+			];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims: async () => [],
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				const first = await supervisor.note("Child", [
+					{ item: "tabs", request: "Indent with tabs." },
+					{ item: "docs", request: "Write the docs." },
+					{ item: "tail", request: "Add the tail." },
+				]);
+				expect(first).toContain("- tabs:");
+				expect(first).toContain("- tail:");
+				const second = await supervisor.note("Child", [
+					{ item: "tabs", claim: "Tabs are in." },
+					{ item: "tabs", proof: "The diff has tabs only." },
+					{ item: "tail", merge: "docs" },
+				]);
+				// The items it changed, and nothing else of the ledger.
+				expect(second).toContain("claims");
+				expect(second).toContain("- tail: closed");
+				expect(second).toContain("- docs: asked 2 times");
+				expect(second).not.toContain("1 closed.");
+				// One change that does not hold: nothing of the call is noted.
+				await expect(
+					supervisor.note("Child", [
+						{ item: "docs", close: "Written." },
+						{ item: "nothing", request: "Words nobody wrote." },
+					]),
+				).rejects.toThrow("Nothing was noted");
+				expect(supervisor.status()).toContain("- docs:");
+				// The status: each open item in a line without its words, the closed ones counted; one item whole on ask.
+				const status = supervisor.status();
+				expect(status).not.toContain("Indent with tabs.");
+				expect(status).toContain("1 closed.");
+				expect(supervisor.status("Child", "tabs")).toContain('"Indent with tabs."');
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("shows in a wake what of the ledger moved since it was shown, never the ledger again", async () => {
+			const start = Date.now() - 60 * 60_000;
+			const records = [words("u1", "Indent with tabs.", start)];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const readClaims: ReadClaims = async (_ledger, read) =>
+				read.flatMap((record, from): Flag[] =>
+					record.kind !== "user"
+						? []
+						: [
+								{
+									from,
+									kind: "request",
+									name: record.text.includes("tabs") ? "tabs" : "docs",
+									quote: record.text,
+								},
+							],
+				);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			const wakes = () => supervised(agent).filter(text => text.startsWith("You woke."));
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				await supervisor.look();
+				records.push(answer("a1", "On it.", start + 1_000));
+				await supervisor.look();
+				await supervisor.beat();
+				expect(wakes().at(-1)).toContain('part="ledger moved"');
+				expect(wakes().at(-1)).toContain("- tabs: asked");
+				records.push(words("u2", "Write the docs.", start + 2_000), answer("a2", "Docs next.", start + 3_000));
+				await supervisor.look();
+				await supervisor.beat();
+				// The new item, not the one shown before.
+				expect(wakes().at(-1)).toContain("- docs: asked");
+				expect(wakes().at(-1)).not.toContain("- tabs:");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("wakes at once for a finding of a request of the last day; one of an older item and a risky step wait for the beat", async () => {
+			const old = Date.now() - 2 * 86_400_000;
+			const records = [words("u1", "Indent with tabs.", old), words("u2", "Write the docs.", Date.now() - 60_000)];
+			const session = scripted(records);
+			const { session: agent, mock, authStorage } = supervisorSession(home);
+			const readClaims: ReadClaims = async (_ledger, read) =>
+				read.flatMap((record, from): Flag[] => {
+					const quote = record.text;
+					if (record.kind === "user")
+						return [{ from, kind: "request", name: quote.includes("tabs") ? "tabs" : "docs", quote }];
+					if (quote.includes("deleting")) return [{ from, kind: "risky", quote }];
+					return [{ from, kind: "done", item: quote.includes("Tabs") ? "tabs" : "docs", quote }];
+				});
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			const woke = (text: string) => mock.calls.some(call => JSON.stringify(call.context.messages).includes(text));
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				await supervisor.look();
+				records.push(
+					answer("a1", "Tabs are finished.", Date.now()),
+					answer("a2", "I am deleting the old cache.", Date.now() + 1),
+					answer("a3", "Docs are finished.", Date.now() + 2),
+				);
+				await supervisor.look();
+				expect(woke("docs: claimed done")).toBe(true);
+				expect(woke("tabs: claimed done")).toBe(false);
+				expect(woke("begins to delete")).toBe(false);
+				await supervisor.beat();
+				expect(woke("tabs: claimed done")).toBe(true);
+				expect(woke("begins to delete")).toBe(true);
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
 			}
 		});
 
@@ -1692,10 +1846,12 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			// Every request of the owner's comes into the ledger by itself, before the supervisor notes anything.
 			await until(() => supervisor.status().includes("- tabs: asked"), "the request in the ledger");
 			// A request is the owner's own words: others are refused.
-			await expect(supervisor.note("Child", "tabs", { request: "Indent with spaces" })).rejects.toThrow(
+			await expect(supervisor.note("Child", [{ item: "tabs", request: "Indent with spaces" }])).rejects.toThrow(
 				"word for word",
 			);
-			expect(await supervisor.note("Child", "tabs", { request: "Indent with tabs" })).toContain("proof seen: none");
+			expect(await supervisor.note("Child", [{ item: "tabs", request: "Indent with tabs" }])).toContain(
+				"proof seen: none",
+			);
 			expect(
 				session.sessionManager
 					.getEntries()
@@ -1715,9 +1871,16 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			await owned.type("I promise the rest soon.");
 			await until(() => woke("that time is over"), "the wake for a promise past its time");
 
-			// Something no request covers, deleted or published, wakes it at once.
+			// Something no request covers, deleted or published, comes with the beat, read with what else came.
 			await owned.type("Go on; you are deleting the old releases?");
-			await until(() => woke("begins to delete, publish or spend"), "the wake for a risky step");
+			await until(
+				async () => (await readConversation(owned.file)).some(record => record.text.includes("deleting the old")),
+				"the answer",
+			);
+			await Bun.sleep(300);
+			expect(woke("begins to delete, publish or spend")).toBe(false);
+			await supervisor.beat();
+			await until(() => woke("begins to delete, publish or spend"), "the beat with the risky step");
 
 			// An answer that leaves out what the owner asked to be told wakes it too.
 			await owned.type("All tests pass.");
@@ -1733,13 +1896,15 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			// Two items that are one request become one, its asks added; nothing leaves the ledger.
 			await owned.type("Tabs in the docs too.");
 			await until(() => supervisor.status().includes("- docs-tabs:"), "the second request");
-			const merged = await supervisor.note("Child", "docs-tabs", { merge: "tabs" });
+			const merged = await supervisor.note("Child", [{ item: "docs-tabs", merge: "tabs" }]);
+			// The answer is the items it changed, nothing else.
 			expect(merged).toContain("asked 3 times");
-			expect(merged).not.toContain("- docs-tabs:");
-			expect(merged).toContain("1 closed.");
+			expect(merged).toContain("- docs-tabs: closed");
+			expect(merged).toContain("merged into tabs");
+			expect(supervisor.status()).toContain("1 closed.");
 
 			// With the proof seen, a claim of done is no news.
-			await supervisor.note("Child", "tabs", { proof: "The diff has tabs only." });
+			await supervisor.note("Child", [{ item: "tabs", proof: "The diff has tabs only." }]);
 			const calls = mock.calls.length;
 			await owned.type("All finished again.");
 			await until(() => supervised(session).some(text => text.includes("All finished again.")), "the claim");
