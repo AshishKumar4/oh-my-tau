@@ -768,7 +768,7 @@ export const cfgTuiMaxFps = register({
 		group: "Display",
 		label: "Max Frames Per Second",
 		description:
-			"Ceiling on how often the TUI repaints, streaming text included. Keystroke echo keeps 30 fps, so the pane you type in stays responsive",
+			"Ceiling on how often the TUI repaints, streaming text included. What you type, paste or click is drawn at once, whatever the ceiling",
 		options: [
 			{ value: "30", label: "30 fps", description: "Default" },
 			{ value: "15", label: "15 fps" },

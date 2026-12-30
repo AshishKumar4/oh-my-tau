@@ -56,7 +56,7 @@ import {
 	SYNC_END,
 	up,
 } from "./ansi";
-import { changedColumns, type RowCells, rowCells } from "./cells";
+import { RowCellCache } from "./cells";
 import { planRegionScroll, planShift } from "./shift";
 
 /** Where frames go: the terminal's output stream. */
@@ -254,10 +254,10 @@ export class FrameWriter {
 	#altAnchors = false;
 	#altShownGraphics = false;
 	#altNormalized = new Map<string, NormalizedRow>();
-	/** The cells of rows on the alternate screen, by their normalized text, at the width and epoch of the above. */
-	#altCells = new Map<string, RowCells | undefined>();
-	/** Whether {@link #altCells} counted characters of ambiguous width as sure. */
-	#altCellsNarrow = false;
+	/** The cells of the rows on the alternate screen, by their normalized text. */
+	readonly #altCells = new RowCellCache();
+	/** The cells of the viewport's rows, by their normalized text. */
+	readonly #inlineCells = new RowCellCache();
 	#altNormalizedWidth = 0;
 	#altNormalizedEpoch = widthEpoch();
 
@@ -760,6 +760,7 @@ export class FrameWriter {
 				}
 			}
 		}
+		this.#inlineCells.begin(width, this.#options.ambiguousNarrow?.() ?? false);
 		const pen = shift
 			? this.#shifted(stream, past.length, viewport.length, streamWidths)
 			: this.#rewritten(stream, streamWidths, streamOsc66);
@@ -798,9 +799,14 @@ export class FrameWriter {
 		const pen = new Pen(this.#cursorRow, this.#existing());
 		const shown = this.#shown;
 		for (let k = 0; k < stream.length; k++) {
-			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
+			const onScreen = k < shown.length && k < pen.limit;
+			if (onScreen && shown[k] === stream[k]) continue;
 			pen.goto(k);
-			pen.out += drawRow(stream[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
+			if (osc66) pen.out += drawRow(stream[k]!, this.#columns, coveredCells(stream, k), widths[k]);
+			else {
+				const whole = drawRow(stream[k]!, this.#columns, 0, widths[k]);
+				pen.out += onScreen ? this.#drawnOver(shown[k]!, stream[k]!, whole) : whole;
+			}
 		}
 		if (shown.length > stream.length) {
 			pen.goto(stream.length);
@@ -827,7 +833,9 @@ export class FrameWriter {
 		for (let row = 0; row < pushed; row++) {
 			if (current[row] === stream[row]) continue;
 			pen.goto(row);
-			pen.out += drawRow(stream[row]!, this.#columns, 0, widths[row]);
+			const whole = drawRow(stream[row]!, this.#columns, 0, widths[row]);
+			// A row past the screen's bottom is a new one a line feed brings, never drawn over.
+			pen.out += row < existing ? this.#drawnOver(current[row]!, stream[row]!, whole) : whole;
 		}
 		// Line feeds on the bottom row push the rest out (pen rows are content rows: the bottom is existing - 1 + scroll).
 		if (scroll > 0) pen.goto(existing - 1 + scroll);
@@ -846,15 +854,22 @@ export class FrameWriter {
 			pen.goto(step.row + pushed);
 			if (step.kind === "delete") pen.out += deleteLines(step.count);
 			else if (step.kind === "insert") pen.out += insertLines(step.count);
-			else
-				pen.out += drawRow(
-					step.kind === "clear" ? "" : after[step.row]!,
-					this.#columns,
-					0,
-					widths[step.row + pushed],
-				);
+			else if (step.kind === "clear") pen.out += drawRow("", this.#columns);
+			else {
+				const whole = drawRow(after[step.row]!, this.#columns, 0, widths[step.row + pushed]);
+				pen.out += this.#drawnOver(step.shown, after[step.row]!, whole);
+			}
 		}
 		return pen;
+	}
+
+	/**
+	 * Viewport row `text` drawn on the pen's row, where `before` shows: only the columns that changed, where that is
+	 * shorter than `whole`, the row drawn whole. A row with graphics is drawn whole, as it always is.
+	 */
+	#drawnOver(before: string, text: string, whole: string): string {
+		if (hasGraphics(before) || hasGraphics(text)) return whole;
+		return this.#inlineCells.over(before, text, whole, column);
 	}
 
 	/** Erase `count` rows from the cursor row down, never starting a screen-wide clear on the first cell. */
@@ -974,26 +989,14 @@ export class FrameWriter {
 		}
 		this.#altShownGraphics = altGraphics;
 		// What a probe learned since counts from now on: rows known before are known anew.
-		const ambiguousNarrow = this.#options.ambiguousNarrow?.() ?? false;
-		const knownCells = prevNorm && this.#altCellsNarrow === ambiguousNarrow ? this.#altCells : undefined;
-		this.#altCellsNarrow = ambiguousNarrow;
-		const cells = new Map<string, RowCells | undefined>();
-		const cellsOf = (text: string) => {
-			if (!cells.has(text))
-				cells.set(text, knownCells?.has(text) ? knownCells.get(text) : rowCells(text, width, ambiguousNarrow));
-			return cells.get(text);
-		};
+		this.#altCells.begin(width, this.#options.ambiguousNarrow?.() ?? false);
 		for (let row = 0; row < height; row++) {
 			const text = next[row]!;
 			if (this.#altShown && baseline[row] === text && !damaged?.[row]) continue;
 			const whole = `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
 			// Only the columns that changed, where that is shorter than the whole row.
-			const before = isText ? cellsOf(baseline[row] ?? "") : undefined;
-			const after = before && cellsOf(text);
-			const changed = after ? changedColumns(before, after, row) : whole;
-			body += changed.length < whole.length ? changed : whole;
+			body += isText ? this.#altCells.over(baseline[row] ?? "", text, whole, col => position(row, col)) : whole;
 		}
-		this.#altCells = cells;
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
 		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";

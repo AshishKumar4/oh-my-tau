@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A streamed reply and a typed key send only the characters that changed on the main screen too, about a fifth of the bytes a terminal over SSH receives
+
 ### Fixed
 
+- What you type, paste or click shows at once while a reply streams, instead of waiting for the next frame
 - Inline redraws of a long transcript no longer walk the blocks that already left the screen
 
 ## [19.4.5] - 2026-12-05

@@ -80,6 +80,11 @@ import "./painters";
 
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
 const SMOOTH_TICK_MS = 1000 / 20;
+/**
+ * How long after the user's input a frame is drawn at once: about when a person notices a delay. What a key brings back
+ * through another program (a pane's echo through tmux) comes well within it.
+ */
+const INPUT_ANSWER_MS = 100;
 
 /**
  * Where a session draws: `inline` on the normal screen (settled blocks retire into terminal
@@ -501,6 +506,12 @@ export class TermBackend {
 	#frameRequested = false;
 	#frame: Timer | undefined;
 	#lastFrame = 0;
+	/**
+	 * Until when a frame answers what the user typed, pasted or clicked, and is drawn at once: the frame interval caps
+	 * how often output repaints (a streamed reply), never how soon what the user did shows, also when it shows a moment
+	 * later (the echo of a key a program in a pane writes back).
+	 */
+	#answersInputUntil = 0;
 	/** Main nodes whose rows are in terminal history: always a prefix of `main` (the commit frontier). */
 	#committed = new Set<UiNode>();
 	/** The checked list and its first live index, valid until the driver acknowledges history. */
@@ -598,7 +609,16 @@ export class TermBackend {
 		this.#pin = undefined;
 		if (this.#committed.size > 0 || this.#emitted.size > 0) this.#requestReplay();
 		this.#unsubscribe.push(
-			this.#driver.onInput(event => this.#routeInput(event, true)),
+			this.#driver.onInput(event => {
+				const answers = event.type !== "mouse" || event.mouse.action !== "move";
+				if (answers) this.#answersInputUntil = performance.now() + INPUT_ANSWER_MS;
+				this.#routeInput(event, true);
+				// A frame that waits out the interval for output drawn meanwhile carries the answer now.
+				if (answers && this.#frame !== undefined) {
+					clearTimeout(this.#frame);
+					this.#frame = setTimeout(() => this.renderNow(), 0);
+				}
+			}),
 			this.#driver.onResize(() => this.requestRender()),
 			this.#driver.onCapabilities(capabilities => {
 				this.#hyperlinks.set(capabilities.hyperlinks);
@@ -797,8 +817,9 @@ export class TermBackend {
 		if (!this.#running || this.#frameRequested) return;
 		this.#frameRequested = true;
 		if (this.#inTick) return;
-		const interval = untrack(() => read(this.#options.frameInterval ?? 16));
-		const wait = Math.max(0, this.#lastFrame + interval - performance.now());
+		const now = performance.now();
+		const interval = now < this.#answersInputUntil ? 0 : untrack(() => read(this.#options.frameInterval ?? 16));
+		const wait = Math.max(0, this.#lastFrame + interval - now);
 		this.#frame = setTimeout(() => this.renderNow(), wait);
 	}
 

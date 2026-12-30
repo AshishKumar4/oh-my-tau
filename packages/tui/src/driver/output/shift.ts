@@ -16,8 +16,8 @@ export type ShiftStep =
 	| { readonly kind: "insert"; readonly row: number; readonly count: number }
 	/** Blank `row`: a stale copy of a row about to be written elsewhere. */
 	| { readonly kind: "clear"; readonly row: number }
-	/** Write the target row. */
-	| { readonly kind: "write"; readonly row: number };
+	/** Write the target row over `shown`, what the row shows by then. */
+	| { readonly kind: "write"; readonly row: number; readonly shown: string };
 
 /** Matched (current index, target index) pairs: a longest common subsequence of the non-blank rows. */
 function matchRows(current: readonly string[], target: readonly string[]): [number, number][] {
@@ -100,7 +100,7 @@ export function planShift(
 				}
 			}
 		}
-		steps.push({ kind: "write", row });
+		steps.push({ kind: "write", row, shown: shown(row) });
 	}
 	return steps;
 }

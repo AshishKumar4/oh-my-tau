@@ -4,8 +4,8 @@
  */
 import { tmuxWidth } from "@oh-my-pi/pi-utils/vterm/tmux-text";
 import { SgrState, sgrParams } from "../../text/ansi";
-import { pieces } from "../../text/width";
-import { ERASE_LINE_RIGHT, position, SGR_RESET } from "./ansi";
+import { pieces, widthEpoch } from "../../text/width";
+import { ERASE_LINE_RIGHT, SGR_RESET } from "./ansi";
 
 /** The second column of a wide grapheme. */
 const TAIL = "\u0001";
@@ -141,10 +141,11 @@ const same = (before: RowCells, after: RowCells, column: number) =>
 	before.glyphs[column] === after.glyphs[column] && before.looks[column] === after.looks[column];
 
 /**
- * The bytes that turn row `before` into `after` on screen row `row`: the columns from the first that differs to the
- * last, as the whole row would draw them, then an erase where only blanks follow. "" when they look the same.
+ * The bytes that turn row `before` into `after` where the cursor's row shows it: `at` moves the cursor to a column of
+ * that row, then the columns from the first that differs to the last are drawn as the whole row would draw them, then
+ * an erase where only blanks follow. "" when they look the same.
  */
-export function changedColumns(before: RowCells, after: RowCells, row: number): string {
+export function changedColumns(before: RowCells, after: RowCells, at: (column: number) => string): string {
 	const width = after.glyphs.length;
 	let first = 0;
 	while (first < width && same(before, after, first)) first++;
@@ -178,7 +179,7 @@ export function changedColumns(before: RowCells, after: RowCells, row: number): 
 	while (blanks > 0 && after.glyphs[blanks - 1] === ERASED) blanks--;
 	const erases = last >= blanks;
 	const end = erases ? blanks - 1 : last;
-	let out = position(row, erases ? Math.min(first, blanks) : first);
+	let out = at(erases ? Math.min(first, blanks) : first);
 	if (end >= first) {
 		const drawn = `${after.opens[first]}${after.text.slice(after.starts[first], after.ends[end])}`;
 		out += drawn;
@@ -186,4 +187,49 @@ export function changedColumns(before: RowCells, after: RowCells, row: number): 
 		if (after.links[end]) out += HYPERLINK_CLOSE;
 	}
 	return erases ? `${out}${ERASE_LINE_RIGHT}` : out;
+}
+
+/**
+ * The cells of the rows a screen shows, by normalized text: a row that stays from one frame to the next is read once.
+ * Only the rows of the frame before are kept, and only while the width, the probe of ambiguous widths and the width
+ * tables ({@link widthEpoch}) hold.
+ */
+export class RowCellCache {
+	#rows = new Map<string, RowCells | undefined>();
+	#previous = new Map<string, RowCells | undefined>();
+	#width = -1;
+	#ambiguousNarrow = false;
+	#epoch = -1;
+
+	/** A frame `width` wide, drawn on a terminal that draws characters of ambiguous width narrow or not. */
+	begin(width: number, ambiguousNarrow: boolean): void {
+		const epoch = widthEpoch();
+		const holds = width === this.#width && ambiguousNarrow === this.#ambiguousNarrow && epoch === this.#epoch;
+		this.#previous = holds ? this.#rows : new Map();
+		this.#rows = new Map();
+		this.#width = width;
+		this.#ambiguousNarrow = ambiguousNarrow;
+		this.#epoch = epoch;
+	}
+
+	/** The cells of normalized row `text`, as {@link rowCells} reads them. */
+	of(text: string): RowCells | undefined {
+		if (this.#rows.has(text)) return this.#rows.get(text);
+		const cells = this.#previous.has(text)
+			? this.#previous.get(text)
+			: rowCells(text, this.#width, this.#ambiguousNarrow);
+		this.#rows.set(text, cells);
+		return cells;
+	}
+
+	/**
+	 * Row `after` drawn where the cursor's row shows `before`: only the columns that changed ({@link changedColumns},
+	 * `at` placing the cursor on that row) where that is shorter than `whole`, the row drawn whole.
+	 */
+	over(before: string, after: string, whole: string, at: (column: number) => string): string {
+		const from = this.of(before);
+		const to = from && this.of(after);
+		const changed = to ? changedColumns(from, to, at) : whole;
+		return changed.length < whole.length ? changed : whole;
+	}
 }
