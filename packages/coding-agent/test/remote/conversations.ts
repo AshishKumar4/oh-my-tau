@@ -1,9 +1,35 @@
 /** Conversations on disk for the tests of the reader, and what reading them costs. */
-import { readFileSync } from "node:fs";
+import { readlinkSync, realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 
-/** Bytes this process has read since it started, as Linux counts them. */
-export const bytesRead = () => Number(/rchar: (\d+)/.exec(readFileSync("/proc/self/io", "utf8"))![1]);
+/**
+ * The bytes read from `file` by the file handles of this process, counted until disposed. Only that file's reads:
+ * whatever else the process reads at the same time (sockets, other files, work a test left) is not its cost.
+ */
+export async function readsOf(file: string): Promise<{ readonly bytes: number } & Disposable> {
+	const opened = await fs.open(file, "r");
+	const handles: fs.FileHandle = Object.getPrototypeOf(opened);
+	await opened.close();
+	const target = realpathSync(file);
+	const read = handles.read;
+	const reads = {
+		bytes: 0,
+		[Symbol.dispose]() {
+			handles.read = read;
+		},
+	};
+	handles.read = async function (this: fs.FileHandle, ...args: unknown[]) {
+		// Linux names what a descriptor has open; asked before the read, while the handle surely is.
+		const counted = readlinkSync(`/proc/self/fd/${this.fd}`) === target;
+		const result = await (read as (...args: unknown[]) => Promise<fs.FileReadResult<NodeJS.ArrayBufferView>>).apply(
+			this,
+			args,
+		);
+		if (counted) reads.bytes += result.bytesRead;
+		return result;
+	} as typeof read;
+	return reads;
+}
 
 /** Bytes held, typed arrays too, once what nothing holds is collected. */
 export function heldBytes(): number {

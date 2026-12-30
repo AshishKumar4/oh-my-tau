@@ -3,7 +3,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { Transcript } from "@oh-my-pi/pi-coding-agent/remote/transcript";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { bytesRead, heldBytes, longConversation } from "./conversations";
+import { heldBytes, longConversation, readsOf } from "./conversations";
 
 type Entry = Record<string, any>;
 
@@ -190,11 +190,11 @@ it.skipIf(process.platform !== "linux")(
 		expect(heldBytes() - held).toBeLessThan(INDEX_BYTES);
 
 		// One that is nowhere is told, and costs nothing more once the file was read.
-		const before = bytesRead();
+		using reads = await readsOf(file);
 		expect(await transcript.whole("nowhere")).toBeUndefined();
 		expect(await transcript.older("nowhere")).toBeUndefined();
 		expect(await transcript.pageOn("nowhere")).toBeUndefined();
-		expect(bytesRead() - before).toBeLessThan(1 << 20);
+		expect(reads.bytes).toBeLessThan(1 << 20);
 		transcript.close();
 	},
 	60_000,
@@ -291,9 +291,9 @@ it.skipIf(process.platform !== "linux")(
 		const transcript = new Transcript(file);
 		await transcript.page();
 		await longConversation(file, 200, { parent: answered.id, append: true });
-		const before = bytesRead();
+		using reads = await readsOf(file);
 		const reading = transcript.page();
-		while (bytesRead() - before < 40 << 20) await Bun.sleep(1);
+		while (reads.bytes < 40 << 20) await Bun.sleep(1);
 		// Written anew where it stands, shorter.
 		await fs.truncate(file, start.json.length + answered.json.length);
 		const page = await Promise.race([reading, Bun.sleep(10_000).then(() => undefined)]);
@@ -312,9 +312,9 @@ it.skipIf(process.platform !== "linux")(
 		const other = dir.join("other.jsonl");
 		await write(other, [user(null, "Another conversation")]);
 		const transcript = new Transcript(file);
-		const before = bytesRead();
+		using reads = await readsOf(file);
 		const finding = transcript.whole(ids[0]!);
-		while (bytesRead() - before < 40 << 20) await Bun.sleep(1);
+		while (reads.bytes < 40 << 20) await Bun.sleep(1);
 		// The session writer replaces a file whole under its name.
 		await fs.rename(other, file);
 		expect(await finding).toMatchObject({ id: ids[0] });
