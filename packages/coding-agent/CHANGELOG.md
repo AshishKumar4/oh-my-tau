@@ -32,6 +32,7 @@
 - Confirmations raised by extensions, a reached plan reserve, `/goal drop` and leaving plan mode can be answered by a remote user of the session, as its questions already could
 - Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 
 ## [19.4.5] - 2026-12-05
 
