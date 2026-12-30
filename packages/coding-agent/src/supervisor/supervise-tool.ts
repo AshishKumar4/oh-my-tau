@@ -27,7 +27,7 @@ const superviseSchema = type({
 	"checked?": type("boolean").describe(
 		"the correction still holds against the owner's later words the tool showed you (say correct)",
 	),
-	"since?": type("string").describe("from when: an age (90m, 36h, 8d) or an ISO date (read)"),
+	"since?": type("string").describe("from when: an age (90m, 36h, 8d), a time of day (20:20), or an ISO date (read)"),
 	"until?": type("string").describe("until when, as since (read)"),
 	"limit?": type("number").describe("the newest this many messages (read; default 20 without a time)"),
 });
@@ -57,7 +57,7 @@ export class SuperviseTool implements AgentTool<typeof superviseSchema> {
 		const session = params.session;
 		if (!session) throw new ToolError(`Name the session to ${params.action}.`);
 		if (params.action === "read") {
-			const window = parseTimeWindow({ since: params.since, until: params.until });
+			const window = parseTimeWindow({ since: params.since, until: params.until }, this.#supervisor.now);
 			return this.#supervisor.read(session, { ...window, limit: params.limit });
 		}
 		if (params.action === "note") {

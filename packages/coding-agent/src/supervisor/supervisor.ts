@@ -216,6 +216,11 @@ export class Supervisor {
 		return [...this.#epoch.owned.values()].map(({ sessionId, title, file }) => ({ sessionId, title, file }));
 	}
 
+	/** The time as the supervisor keeps it: a replay's own clock. */
+	get now(): number {
+		return this.#now();
+	}
+
 	/** The conversation id of the supervisor. */
 	get sessionId(): string {
 		return this.#session.sessionManager.getSessionId();
@@ -458,7 +463,7 @@ export class Supervisor {
 			const words =
 				records.findLast(record => record.kind === "user") ??
 				(await owned.source?.read({ kinds: ["user"], limit: 1 }))?.[0];
-			const ledger = this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, share / 3));
+			const ledger = this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, this.#now(), share / 3));
 			const last = words ? `${this.#block(owned, "owner's last words", shownRecord(words))}\n` : "";
 			const rest = bounded(
 				records.filter(record => record !== words),
@@ -826,7 +831,7 @@ export class Supervisor {
 					said && `you wrote last ${localMinute(said.at)}${said.item ? ` about "${said.item}"` : ""}`,
 					owned.collected.length > 0 && `${owned.collected.length} answers collected`,
 				].filter(Boolean);
-				const ledger = shownLedger(owned.ledger, localMinute, CONTEXT_CHARS / epoch.owned.size);
+				const ledger = shownLedger(owned.ledger, localMinute, this.#now(), CONTEXT_CHARS / epoch.owned.size);
 				return [facts.join("; "), this.#block(owned, "ledger", ledger)].filter(Boolean).join("\n");
 			})
 			.join("\n\n");
@@ -862,7 +867,7 @@ export class Supervisor {
 			const now = this.#now();
 			const before = owned.ledger.find(item => item.name === name);
 			const shown = () =>
-				`Ledger of ${nameOf(owned, this.#peerOf(owned))}:\n${this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute))}`;
+				`Ledger of ${nameOf(owned, this.#peerOf(owned))}:\n${this.#block(owned, "ledger", shownLedger(owned.ledger, localMinute, this.#now()))}`;
 			if (change.close !== undefined || change.merge !== undefined) {
 				if (!before) throw new ToolError(`No item "${name}" in the ledger of ${owned.title ?? owned.sessionId}.`);
 				if (change.merge !== undefined) {

@@ -34,14 +34,13 @@ export function overlapsWindow(first: number, last: number, window: TimeWindow |
 const AGE_UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 
 /**
- * The window of `since`/`until` arguments; `undefined` when neither is given. Each is an age before now (`90m`,
- * `36h`, `8d`, `2w`), an ISO date (local midnight), or an ISO date-time (local unless it names a zone).
+ * The window of `since`/`until` arguments, as of `now`; `undefined` when neither is given. Each is what
+ * {@link instantAt} reads.
  *
  * @throws {ToolError} when a bound is none of these or `since` is not before `until`.
  */
-export function parseTimeWindow(bounds: { since?: string; until?: string }): TimeWindow | undefined {
+export function parseTimeWindow(bounds: { since?: string; until?: string }, now = Date.now()): TimeWindow | undefined {
 	if (bounds.since === undefined && bounds.until === undefined) return undefined;
-	const now = Date.now();
 	const window: TimeWindow = {
 		since: bounds.since === undefined ? undefined : parseInstant(bounds.since, "since", now),
 		until: bounds.until === undefined ? undefined : parseInstant(bounds.until, "until", now),
@@ -56,7 +55,7 @@ function parseInstant(value: string, name: "since" | "until", now: number): numb
 	const at = instantAt(value, now);
 	if (at === undefined) {
 		throw new ToolError(
-			`${name} must be an age like "8d", an ISO date, an ISO date-time, today, yesterday or a weekday; got "${value}"`,
+			`${name} must be an age like "8d", a time of day like "20:20", an ISO date, an ISO date-time, today, yesterday or a weekday; got "${value}"`,
 		);
 	}
 	return at;
@@ -65,14 +64,22 @@ function parseInstant(value: string, name: "since" | "until", now: number): numb
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
 /**
- * The instant `value` names: an age before `now` (`90m`, `36h`, `8d`, `2w`), an ISO date (local midnight), an ISO
- * date-time (local unless it names a zone), `today`, `yesterday`, or a weekday (local midnight of its latest day up to
- * today); undefined for anything else.
+ * The instant `value` names: an age before `now` (`90m`, `36h`, `8d`, `2w`), a local time of day (`20:20`: today's,
+ * or yesterday's when today's is still to come), an ISO date (local midnight), an ISO date-time (local unless it names
+ * a zone), `today`, `yesterday`, or a weekday (local midnight of its latest day up to today); undefined for anything
+ * else.
  */
 export function instantAt(value: string, now: number): number | undefined {
 	const text = value.trim().toLowerCase();
 	const age = /^(\d+(?:\.\d+)?)\s*([mhdw])$/.exec(text);
 	if (age) return now - Number(age[1]) * AGE_UNIT_MS[age[2]];
+	const clock = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(text);
+	if (clock) {
+		const at = new Date(now);
+		at.setHours(Number(clock[1]), Number(clock[2]), 0, 0);
+		if (at.getTime() > now) at.setDate(at.getDate() - 1);
+		return at.getTime();
+	}
 	const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
 	// Date.parse reads a bare date as UTC midnight; a user means their own.
 	if (day) return new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])).getTime();

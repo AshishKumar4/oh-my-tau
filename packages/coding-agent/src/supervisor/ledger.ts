@@ -107,18 +107,33 @@ export function byPriority(a: LedgerItem, b: LedgerItem): number {
 	return b.request.at - a.request.at || (b.asked ?? 1) - (a.asked ?? 1);
 }
 
+/** An item without a new word this long sinks to its name, unless the owner asked for it {@link KEPT_ASKS} times. */
+const SINK_MS = 24 * 60 * 60_000;
+const KEPT_ASKS = 3;
+
 /**
- * The ledger as the supervisor reads it, within `chars`: its open items, what the owner asked for last and most often
- * first, whole while they fit in most of it, each quote cut to {@link QUOTE_CHARS}; the rest by name, which sink as
- * they age; the closed ones only counted.
+ * The ledger as the supervisor reads it at `now`, within `chars`: its open items, what the owner asked for last and
+ * most often first, whole while they fit in most of it, each quote cut to {@link QUOTE_CHARS}; by name those without a
+ * new word for a day (but what the owner asked for three times or more) and those past the budget; the closed ones
+ * only counted. A new word brings an item back whole.
  */
-export function shownLedger(items: readonly LedgerItem[], when: (at: number) => string, chars = CONTEXT_CHARS): string {
+export function shownLedger(
+	items: readonly LedgerItem[],
+	when: (at: number) => string,
+	now: number,
+	chars = CONTEXT_CHARS,
+): string {
 	const quote = (said: Said) => `"${cut(said.text, QUOTE_CHARS)}"`;
 	const open = items.filter(item => !item.closed).toSorted(byPriority);
+	const isSunk = (item: LedgerItem) => now - item.moved > SINK_MS && (item.asked ?? 1) < KEPT_ASKS;
 	const lines: string[] = [];
+	const sunk: LedgerItem[] = [];
 	let used = 0;
-	let shown = 0;
 	for (const item of open) {
+		if (isSunk(item)) {
+			sunk.push(item);
+			continue;
+		}
 		const asked = (item.asked ?? 1) > 1 ? `asked ${item.asked} times, last` : "asked";
 		const parts = [`- ${item.name}: ${asked} ${when(item.request.at)}: ${quote(item.request)}`];
 		if (item.claim) parts.push(`  claims ${when(item.claim.at)}: ${quote(item.claim)}`);
@@ -134,13 +149,17 @@ export function shownLedger(items: readonly LedgerItem[], when: (at: number) => 
 		if (item.raised !== undefined) parts.push(`  you raised it ${when(item.raised)}`);
 		parts.push(`  last moved ${when(item.moved)}`);
 		const text = parts.join("\n");
-		if (used + text.length > chars * 0.8) break;
+		if (used + text.length > chars * 0.8) {
+			sunk.push(item);
+			continue;
+		}
 		used += text.length + 1;
 		lines.push(text);
-		shown++;
 	}
-	const sunk = open.slice(shown).map(item => `${item.name} (${when(item.request.at)})`);
-	if (sunk.length > 0) lines.push(cut(`Older, shown by name: ${sunk.join(", ")}`, Math.max(0, chars - used - 40)));
+	if (sunk.length > 0) {
+		const names = sunk.map(item => `${item.name} (${when(item.moved)})`).join(", ");
+		lines.push(cut(`Quiet for a day or past the room, by name: ${names}`, Math.max(0, chars - used - 60)));
+	}
 	const closed = items.length - open.length;
 	if (closed > 0) lines.push(`${closed} closed.`);
 	return lines.join("\n") || "empty";

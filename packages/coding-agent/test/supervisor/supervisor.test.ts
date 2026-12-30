@@ -745,7 +745,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			try {
 				await supervisor.own([{ sessionId: "child", title: "Child" }]);
 				await supervisor.note("Child", "tabs", { request: "Indent with tabs" });
-				records.push(answer("a1", "All tabs by tomorrow.", Date.now()));
+				records.push(answer("a1", "All tabs by tomorrow.", Date.now() - 1_000));
 				await supervisor.look();
 				expect(supervisor.status()).toContain("due");
 				expect(await supervisor.say("Child", "proof", "Show me the diff.", { item: "tabs" })).toContain("Sent");
@@ -753,7 +753,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				await expect(supervisor.say("Child", "proof", "The diff?", { item: "tabs" })).rejects.toThrow(
 					"neither has the session answered",
 				);
-				records.push(words("u2", "Tabs again, please.", Date.now()));
+				// The owner's words a moment after the raise.
+				records.push(words("u2", "Tabs again, please.", Date.now() + 1_000));
 				await supervisor.look();
 				expect(await supervisor.say("Child", "proof", "The diff, please.", { item: "tabs" })).toContain("Sent");
 			} finally {
@@ -785,6 +786,54 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				]);
 				expect(await supervisor.say("Child", "continue", "Go on.")).toContain("Sent");
 				expect(session.said.at(-1)?.submission).not.toBe(session.said[0]!.submission);
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("shows by name what had no new word for a day, but what the owner asked for three times, until a new word", async () => {
+			let clock = Date.parse("2026-12-10T12:00:00Z");
+			const records: ConversationRecord[] = [];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const readClaims: ReadClaims = async (ledger, read) =>
+				read.flatMap((record): Flag[] => {
+					const name = record.text.includes("tabs") ? "tabs" : "docs";
+					const known = ledger.some(item => item.name === name);
+					return [
+						known
+							? { kind: "request", item: name, quote: record.text }
+							: { kind: "request", name, quote: record.text },
+					];
+				});
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+				now: () => clock,
+			});
+			const owner = async (entry: string, text: string) => {
+				records.push(words(entry, text, clock));
+				await supervisor.look();
+			};
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				await owner("u1", "Use tabs.");
+				await owner("u2", "Use tabs, I said.");
+				await owner("u3", "Use tabs, really.");
+				await owner("u4", "Write the docs.");
+				clock += 2 * 24 * 60 * 60_000;
+				const quiet = supervisor.status();
+				expect(quiet).toContain("- tabs: asked 3 times");
+				expect(quiet).not.toContain("- docs:");
+				expect(quiet).toContain("by name: docs");
+				await owner("u5", "The docs, please.");
+				expect(supervisor.status()).toContain("- docs: asked 2 times");
 			} finally {
 				supervisor.close();
 				await agent.dispose();
