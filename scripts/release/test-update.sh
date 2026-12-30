@@ -116,7 +116,13 @@ pass "omoi update --rollback: 0.0.1 again, and 0.0.2 is not taken again"
 # The background look a session starts: a fresh install of 0.0.1 with 0.0.2 out.
 exec 3>&-
 for _ in $(seq 1 50); do kill -0 "$client" 2>/dev/null || break; sleep 0.2; done
-kill -0 "$client" 2>/dev/null && fail "the client did not end with its input"
+if kill -0 "$client" 2>/dev/null; then
+	# Who still holds its input, what it said, and how it stands: what to look at.
+	lsof "$work/in" 2>&1 | sed 's/^/     /' || true
+	ps -o pid,ppid,stat,command -p "$client" 2>&1 | sed 's/^/     /' || true
+	tail -c 600 "$work/client.out" | sed 's/^/     /'
+	fail "the client did not end with its input"
+fi
 client=""
 fresh bash "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
 publish 0.0.1
