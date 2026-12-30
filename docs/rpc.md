@@ -1134,11 +1134,11 @@ Pi-family adapter must dialect around.
 
 ```json
 {
-	"entries": [],
-	"reset": true,
-	"hasMore": true,
-	"status": { "title": "Fix the parser", "working": true, "contextPercent": 41 },
-	"reply": [{ "type": "live", "phase": "thinking", "thinking": "The test fails because" }]
+  "entries": [],
+  "reset": true,
+  "hasMore": true,
+  "status": { "title": "Fix the parser", "working": true, "contextPercent": 41 },
+  "reply": [{ "type": "live", "phase": "thinking", "thinking": "The test fails because" }]
 }
 ```
 
@@ -1150,14 +1150,14 @@ Pi-family adapter must dialect around.
 
 After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 16). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
 
-| Frame                                                                       | Meaning                                                                                                                                                                                                                                                                                                                                                                            |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `{ type: "entry", entry }`                                                  | A saved entry. An assistant message replaces the live text                                                                                                                                                                                                                                                                                                                         |
-| `{ type: "status", status }`                                                | The status fields that changed; `null` for one that is gone                                                                                                                                                                                                                                                                                                                        |
+| Frame | Meaning |
+| --- | --- |
+| `{ type: "entry", entry }` | A saved entry. An assistant message replaces the live text |
+| `{ type: "status", status }` | The status fields that changed; `null` for one that is gone |
 | `{ type: "live", phase?, text?, thinking?, tool?, intent?, code?, lines? }` | The running reply: `text` or `thinking` to append, or a new phase (`start`, `thinking`, `text`, `tool`, `end`). The parts come in the order the model writes them. `start` clears the reply, and can come twice in one. While a tool call is written, `intent` says what it is for, and `code` is the last 420 characters of its `lines` lines; each frame replaces the one before |
-| `{ type: "notice", level, message }`                                        | Something to know that no entry keeps                                                                                                                                                                                                                                                                                                                                              |
-| `{ type: "tool", toolCallId, output?, done?, isError? }`                    | The end of a running tool's output so far, or its end                                                                                                                                                                                                                                                                                                                              |
-| `{ type: "snapshot", snapshot }`                                            | Another conversation, or a rewound one, is on screen now                                                                                                                                                                                                                                                                                                                           |
+| `{ type: "notice", level, message }` | Something to know that no entry keeps |
+| `{ type: "tool", toolCallId, output?, done?, isError? }` | The end of a running tool's output so far, or its end |
+| `{ type: "snapshot", snapshot }` | Another conversation, or a rewound one, is on screen now |
 
 #### Numbered messages
 
@@ -1194,15 +1194,15 @@ A supervisor session writes into the sessions it owns as if the user had typed i
 
 Entries are compact. `get_entry` returns the whole one, and `elided` counts the characters missing from a block.
 
-| Part                           | What is kept                                                                                                                                                                                                                                     |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Text                           | The first 20,000 characters                                                                                                                                                                                                                      |
-| Thinking                       | The first 6,000 characters of a block                                                                                                                                                                                                            |
-| Tool call                      | Its arguments, each cut at 240 characters; a command, code or message at 700. `lines` counts the lines of a longer one. `changes` says what an edit of agy changes, since its result does not                                                    |
-| Output                         | The last 360 characters, in `tail` when more came before                                                                                                                                                                                         |
-| `details`                      | The same names for every tool, each only when it has a value: `ms`, `exitCode`, `timedOut`, `language`, `totalLines`, `matchCount`, `job`, `to`, `changes` (`path`, `diff`, `added`, `removed`), `todos`, `agents`, `jobs`, `sources`, `answers` |
-| `notice` of a `custom_message` | `jobs` with the output of each, or the first 5,000 characters of a subagent's report; `from` and `message` of another agent; `notes` of the advisor; `files` with late diagnostics                                                               |
-| Images                         | Their type, without the data                                                                                                                                                                                                                     |
+| Part | What is kept |
+| --- | --- |
+| Text | The first 20,000 characters |
+| Thinking | The first 6,000 characters of a block |
+| Tool call | Its arguments, each cut at 240 characters; a command, code or message at 700. `lines` counts the lines of a longer one. `changes` says what an edit of agy changes, since its result does not |
+| Output | The last 360 characters, in `tail` when more came before |
+| `details` | The same names for every tool, each only when it has a value: `ms`, `exitCode`, `timedOut`, `language`, `totalLines`, `matchCount`, `job`, `to`, `changes` (`path`, `diff`, `added`, `removed`), `todos`, `agents`, `jobs`, `sources`, `answers` |
+| `notice` of a `custom_message` | `jobs` with the output of each, or the first 5,000 characters of a subagent's report; `from` and `message` of another agent; `notes` of the advisor; `files` with late diagnostics |
+| Images | Their type, without the data |
 
 Signatures and provider payloads are left out.
 
