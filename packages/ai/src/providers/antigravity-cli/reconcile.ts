@@ -31,6 +31,8 @@ export interface Ledger {
 	nativeToolCallIds?: readonly string[];
 	/** Digests of the input agy took while the last step ran; omp's transcript records it after that step. */
 	steered?: readonly string[];
+	/** Digests of restated words the last step held back, no other input going with them: the next input takes them. */
+	withheld?: readonly string[];
 }
 
 /** New user-side input for agy. */
@@ -110,7 +112,27 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	const rest = answered ? tail.slice(1) : tail;
 	let split = rest.length;
 	while (split > 0 && isNewInput(rest[split - 1]!)) split--;
-	return { kind: "resume", toolResult, foreign: rest.slice(0, split), input: rest.slice(split).filter(isNewInput) };
+	const input = rest.slice(split).filter(isNewInput);
+	return {
+		kind: "resume",
+		toolResult,
+		foreign: rest.slice(0, split),
+		input: [...withheldInput(messages, ledger), ...input],
+	};
+}
+
+/** Restated words a step held back, still in the transcript before what agy holds; see {@link Ledger.withheld}. */
+function withheldInput(messages: readonly Message[], ledger: Ledger): InputMessage[] {
+	const withheld = new Set(ledger.withheld);
+	if (withheld.size === 0) return [];
+	return messages.filter(
+		(message): message is UserMessage => isRestated(message) && withheld.has(messageDigest(message)),
+	);
+}
+
+/** Earlier words restated for agy after its own compaction ({@link UserMessage.restated}). */
+export function isRestated(message: Message): message is UserMessage {
+	return message.role === "user" && message.restated === true;
 }
 
 /** A compaction's summary of the history it replaced. */
@@ -529,6 +551,21 @@ function capText(blocks: ContentBlock[], limit: number): ContentBlock[] {
 			.replace(/\uFFFD$/, "");
 		remaining = 0;
 		return { type: "text", text: `${head}\n[… ${bytes - Buffer.byteLength(head)} bytes of this message omitted …]` };
+	});
+}
+
+/**
+ * The blocks of `input` in order, as one prompt holds them beside `beside`: agy keeps only a prompt's first
+ * {@link PROMPT_BUDGET_BYTES}, and the input itself has the room first, so restated words are cut to what is left.
+ */
+export function inputPrompt(input: readonly InputMessage[], beside: readonly ContentBlock[]): ContentBlock[] {
+	const fresh = input.filter(message => !isRestated(message)).flatMap(inputBlocks);
+	let room = Math.max(0, PROMPT_BUDGET_BYTES - textBytes(beside) - textBytes(fresh));
+	return input.flatMap(message => {
+		if (!isRestated(message)) return inputBlocks(message);
+		const blocks = capText(inputBlocks(message), room);
+		room = Math.max(0, room - textBytes(blocks));
+		return blocks;
 	});
 }
 

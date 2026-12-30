@@ -267,7 +267,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 						: message.content;
 				// The user's words are a user turn, as the user's messages were; never system authority.
 				if (message.customType === USER_WORDS_MESSAGE_TYPE) {
-					return { role: "user", content, attribution: "agent", timestamp: message.timestamp };
+					return { role: "user", content, attribution: "agent", restated: true, timestamp: message.timestamp };
 				}
 				return {
 					role: "developer",

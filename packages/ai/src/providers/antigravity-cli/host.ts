@@ -52,6 +52,8 @@ import {
 } from "./native-tools";
 import {
 	inputBlocks,
+	inputPrompt,
+	isRestated,
 	type Ledger,
 	receivedInput,
 	lateToolResultPrompt,
@@ -237,6 +239,8 @@ interface ActiveStep {
 	cancelledInPlace: boolean;
 	/** Digests of the input agy took while this step ran; OMP records it after the step. */
 	steered: string[];
+	/** Restated words this step held back: agy ended its turn and nothing else went to it. */
+	withheld: readonly Message[];
 	/** agy's own errors this step paused on before its conversation continued. */
 	failedTurns: number;
 	/** The pause before the conversation continues past agy's error; input steered meanwhile continues it instead. */
@@ -402,6 +406,7 @@ export class AgyHost implements ProviderSessionState {
 			aborted: false,
 			cancelledInPlace: false,
 			steered: [],
+			withheld: [],
 			failedTurns: 0,
 		};
 		step.done.promise.catch(() => undefined);
@@ -513,8 +518,8 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
-				const input = plan.input.flatMap(inputBlocks);
-				const update = updatePrompt(plan.foreign, input);
+				const fresh = plan.input.filter(message => !isRestated(message));
+				const update = updatePrompt(plan.foreign, fresh.flatMap(inputBlocks));
 				if (plan.foreign.length > 0) {
 					logger.debug("Antigravity CLI syncs what the conversation gained without it", {
 						messages: plan.foreign.length,
@@ -524,19 +529,23 @@ export class AgyHost implements ProviderSessionState {
 				// A detached call, or one a previous OMP process left parked, gets its result as a late result.
 				if (plan.toolResult && (pending === undefined || pending.state === "detached")) {
 					this.#releasePending();
-					await this.#send(step, [...lateToolResultPrompt(plan.toolResult), ...update.blocks, ...input]);
+					const beside = [...lateToolResultPrompt(plan.toolResult), ...update.blocks];
+					await this.#send(step, [...beside, ...inputPrompt(plan.input, beside)]);
 				} else {
 					pending?.expiry.cancel();
-					const steer = [
-						...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []),
-						...update.blocks,
-						...input,
-					];
-					if (this.#bridge) this.#attach(this.#bridge, steer.length > 0);
+					const beside = [...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []), ...update.blocks];
+					const bridge = this.#bridge;
+					// Restated words never start a turn of agy's: one it ended meanwhile keeps them for the next input.
+					const alone =
+						bridge?.ended !== undefined && !plan.toolResult && beside.length === 0 && fresh.length === 0;
+					step.withheld = alone ? plan.input : [];
+					const steer = [...beside, ...inputPrompt(alone ? [] : plan.input, beside)];
+					const owesReply = !bridge && beside.length === 0 && fresh.length === 0 && !plan.toolResult;
+					if (bridge) this.#attach(bridge, steer.length > 0);
 					// agy holds everything this request carries, yet owes it a reply: an exit or a failure cut its turn off.
-					else if (steer.length === 0 && !plan.toolResult) this.#prompt([{ type: "text", text: CONTINUE_PROMPT }]);
+					else if (owesReply) this.#prompt([...steer, { type: "text", text: CONTINUE_PROMPT }]);
 					// The old prompt settling proves agy accepted the steer before the held tool resumes.
-					if (steer.length > 0) await this.#send(step, steer);
+					if (steer.length > 0 && !owesReply) await this.#send(step, steer);
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (plan.toolResult) {
 						if (this.#pending !== pending || !pending || pending.state !== "parked")
@@ -959,6 +968,7 @@ export class AgyHost implements ProviderSessionState {
 			pendingToolCallId,
 			nativeToolCallIds: [...replyCalls, ...calls],
 			steered: payload.steered,
+			withheld: payload.withheld,
 		};
 		const conversationId = payload.conversationId;
 		const plan = planTurn(messages, ledger);
@@ -1633,12 +1643,14 @@ export class AgyHost implements ProviderSessionState {
 		const reading = this.#callUsage?.take();
 		step.writer.usage(this.#contextTokens, reading?.usage ?? turnUsage);
 		const compacted = reading?.compacted === true;
+		const withheld = step.withheld.map(messageDigest);
 		const transcript = [...step.messages, step.writer.output];
 		step.writer.finish(reason, {
 			type: "antigravityCli",
 			conversationId,
 			textBlocks: this.#conversation?.textBlocks,
 			steered: step.steered.length > 0 ? step.steered : undefined,
+			...(withheld.length > 0 && { withheld }),
 			...(compacted && { compacted: true }),
 		});
 		this.#ledger = {
@@ -1646,6 +1658,7 @@ export class AgyHost implements ProviderSessionState {
 			pendingToolCallId,
 			nativeToolCallIds: nativeIds(step),
 			steered: step.steered,
+			withheld,
 		};
 		step.done.resolve();
 	}
