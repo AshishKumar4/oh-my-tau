@@ -5,3 +5,6 @@
   Strict-Transport-Security: max-age=31536000
 /fonts/*
   Cache-Control: public, max-age=604800
+/install
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
