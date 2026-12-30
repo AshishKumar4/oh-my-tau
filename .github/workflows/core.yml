@@ -36,6 +36,11 @@ env:
    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
    MACOSX_DEPLOYMENT_TARGET: "15.0"
 
+# Bash as GitHub names it runs with pipefail, so a measure piped into the summary fails its step when it fails.
+defaults:
+   run:
+      shell: bash
+
 jobs:
    library:
       runs-on: macos-26

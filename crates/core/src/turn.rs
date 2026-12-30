@@ -79,30 +79,86 @@ pub struct TurnBounds {
 	pub results: Vec<usize>,
 }
 
-/// The turns of `entries` as `Turn::turns` makes them, without what is in them: a turn begins with each user message,
-/// or with the first entry; a result belongs to the last call of its number before it.
-pub fn bounds(entries: &[Entry]) -> Vec<TurnBounds> {
-	let mut calls: HashMap<&str, usize> = HashMap::new();
-	let mut turns: Vec<TurnBounds> = Vec::new();
-	for (at, entry) in entries.iter().enumerate() {
-		if entry.role() == Some("user") || turns.is_empty() {
-			turns.push(TurnBounds { id: entry.id.clone(), first: at, count: 0, results: Vec::new() });
+/// The turns of the entries as `Turn::turns` makes them, without what is in them: a turn begins with each user message,
+/// or with the first entry; a result belongs to the last call of its number before it. Entries are added at the end and
+/// taken back from the end, so that an entry written there costs the same however many came before it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Turns {
+	bounds: Vec<TurnBounds>,
+	/// The turns of the calls of each number, the last one last.
+	calls: HashMap<String, Vec<usize>>,
+	/// Each call's entry and number, in order: what taking entries back takes back.
+	called: Vec<(usize, String)>,
+	/// How many entries the turns are of.
+	entries: usize,
+}
+
+impl Turns {
+	pub fn of(entries: &[Entry]) -> Turns {
+		let mut turns = Turns::default();
+		for entry in entries {
+			turns.add(entry);
 		}
-		let last = turns.len() - 1;
-		turns[last].count += 1;
+		turns
+	}
+
+	pub fn bounds(&self) -> &[TurnBounds] {
+		&self.bounds
+	}
+
+	/// Adds the next entry; the first turn it changed.
+	pub fn add(&mut self, entry: &Entry) -> usize {
+		let at = self.entries;
+		self.entries += 1;
+		if entry.role() == Some("user") || self.bounds.is_empty() {
+			self.bounds.push(TurnBounds { id: entry.id.clone(), first: at, count: 0, results: Vec::new() });
+		}
+		let last = self.bounds.len() - 1;
+		self.bounds[last].count += 1;
 		if entry.role() == Some("assistant") {
 			for block in entry.blocks().iter().filter(|block| block.kind == "toolCall") {
-				calls.insert(block.id.as_deref().unwrap_or_default(), last);
+				let call = block.id.clone().unwrap_or_default();
+				self.calls.entry(call.clone()).or_default().push(last);
+				self.called.push((at, call));
 			}
 		}
 		let call = entry.message.as_ref().and_then(|message| message.tool_call_id.as_deref());
-		if let Some(&turn) = call.and_then(|call| calls.get(call))
-			&& turn != last
-		{
-			turns[turn].results.push(at);
+		match call.and_then(|call| self.calls.get(call)?.last()) {
+			Some(&turn) if turn != last => {
+				self.bounds[turn].results.push(at);
+				turn
+			}
+			_ => last,
 		}
 	}
-	turns
+
+	/// Takes back the entries from `at` on, as if they had never been added; the first turn that changed.
+	pub fn take_back(&mut self, at: usize) -> Option<usize> {
+		if at >= self.entries {
+			return None;
+		}
+		self.entries = at;
+		while let Some((_, call)) = self.called.pop_if(|(entry, _)| *entry >= at) {
+			if let Some(turns) = self.calls.get_mut(&call) {
+				turns.pop();
+			}
+		}
+		let kept = self.bounds.partition_point(|turn| turn.first < at);
+		self.bounds.truncate(kept);
+		// The turn `at` was in: gone, or now shorter.
+		let mut changed = kept;
+		if let Some(last) = self.bounds.last_mut().filter(|last| last.first + last.count > at) {
+			last.count = at - last.first;
+			changed = kept - 1;
+		}
+		for (turn, bounds) in self.bounds.iter_mut().enumerate() {
+			if bounds.results.last().is_some_and(|&result| result >= at) {
+				bounds.results.retain(|&result| result < at);
+				changed = changed.min(turn);
+			}
+		}
+		Some(changed)
+	}
 }
 
 #[derive(Debug, Clone, PartialEq)]
