@@ -168,6 +168,11 @@ public final class Conversation {
 	/// The draft of before a restart was let go: the user emptied it.
 	public func settleDraft() { act { $0.settleDraft() } }
 
+	/// Returns once everything handed to the core so far has been applied here, such as the answer to a follow.
+	public func caughtUp() async {
+		await withCheckedContinuation { done in queue.async { DispatchQueue.main.async { done.resume() } } }
+	}
+
 	// MARK: Within
 
 	/// Hands something to the core in its turn, after all that came before it, and applies what it changed.

@@ -166,6 +166,10 @@ pub struct State {
 	pub held_messages: usize,
 	/// Nothing is on its way out, and nothing waits to go: the app may close the session when it is not shown.
 	pub is_settled: bool,
+	/// The session's own process changes a waiting message where it stands, and takes one out of its line, by number:
+	/// its `ready` says so, after each follow. Neither until it came, nor elsewhere (`omp --mode rpc`, an older session).
+	pub can_edit_waiting: bool,
+	pub can_remove_waiting: bool,
 }
 
 /// What changed for the views, by kind: only this crosses to an app that keeps its own copy, never the whole
@@ -578,6 +582,8 @@ impl Conversation {
 			has_ended: self.has_ended,
 			held_messages: self.held_messages(),
 			is_settled: self.is_settled(),
+			can_edit_waiting: self.edits_allowed,
+			can_remove_waiting: self.removes_allowed,
 		}
 	}
 
