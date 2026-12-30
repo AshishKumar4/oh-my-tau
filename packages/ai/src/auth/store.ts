@@ -223,6 +223,13 @@ export interface CredentialUpstream {
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
 	/**
+	 * The report {@link getUsageReport} last answered for `credential`, from what
+	 * the store already holds and without a round trip; null when it holds none.
+	 * Expired and failed fetches keep the last success. `UsageService.known`
+	 * reads this so credential selection never waits on the upstream.
+	 */
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null;
+	/**
 	 * Optional store hook to ingest a parsed provider usage report for one OAuth
 	 * credential. Remote broker stores use this to overlay header-derived limits
 	 * onto their cached aggregate `/v1/usage` response without mutating broker

@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Credential selection and model usage health read the usage they already know instead of waiting on a quota fetch: a slow or unreachable usage endpoint or auth broker no longer delays model requests (up to 15 s before), and the fetch finishes in the background for later requests
 - Codex retries a response the gateway ends with `upstream_stream_truncated`, as it does a stream that ends before its terminal event
 - OpenAI Responses side requests that share the parent's prompt-cache key send the parent's `session_id`, so they land on its cache, while keeping their own thread and request ids
 - A finished side request on Antigravity CLI (such as a recap) stops its agy process instead of leaving it running for the rest of the session
