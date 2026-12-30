@@ -24,7 +24,7 @@ Run it again to update. Omoi also updates itself in the background (omoi update 
 turn that off). It never writes over a program it did not install.
 
 Options:
-  --app             also install the Omoi app (macOS 26, or Linux with GTK 4.22), without asking
+  --app             also install the Omoi app (macOS 27 on Apple silicon, or Linux with GTK 4.22), without asking
   --no-app          leave the app out
   --version <v>     install release <v> instead of the newest
   --rollback        go back to the version installed before this one, without the network
@@ -380,8 +380,8 @@ want_app() {
 install_mac_app() {
 	local name="omoi-app-darwin.zip" macos
 	macos="$(sw_vers -productVersion)"
-	if [ "${macos%%.*}" -lt 26 ]; then
-		info "The app needs macOS 26 or newer, and this Mac has $macos. Omoi itself works here."
+	if [ "${macos%%.*}" -lt 27 ]; then
+		info "The app needs macOS 27 or newer, and this Mac has $macos. Omoi itself works here."
 		return 0
 	fi
 	has_file "$name" || { info "Omoi $VERSION has no Mac app."; return 0; }
