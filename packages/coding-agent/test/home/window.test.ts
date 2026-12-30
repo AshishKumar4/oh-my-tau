@@ -99,6 +99,66 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
+	it.each([
+		[168, 70],
+		[82, 156],
+	])(
+		"gives a window of %i|%i its layout back as Home leaves, with the split the user made in Home within",
+		async (left, right) => {
+			await using lab = new Lab();
+			await laidOut(
+				lab,
+				"big",
+				2,
+				([a, b]) => `239x65,0,0{${left}x65,0,0,${a},${right}x65,${left + 1},0,${b}}`,
+				[239, 65],
+			);
+			await lab.tmux(["select-pane", "-t", "=big:.1"]);
+			await using pty = new Pty(160, 65);
+			await using home = new Home(lab, pty);
+			await home.listing("big");
+			await home.open();
+			await until(async () => (await windowState(lab, "=big:")) === "123x65 marked manual", "Home's size");
+			// The right pane split, one above the other, by the user's key in Home.
+			pty.type(`${PREFIX}"`);
+			await until(async () => (await sizes(lab, "=big:")).length === 3, "the split");
+			await home.quit();
+			expect(await windowState(lab, "=big:")).toBe("239x65 unmarked own");
+			const [first, ...split] = await sizes(lab, "=big:");
+			expect([first![0], ...split.map(([columns]) => columns)]).toEqual([left, right, right]);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives a window its layout back with the split made in Home within, also after that Home was lost",
+		async () => {
+			await using lab = new Lab();
+			await laidOut(lab, "big", 2, ([a, b]) => `239x65,0,0{168x65,0,0,${a},70x65,169,0,${b}}`, [239, 65]);
+			await lab.tmux(["select-pane", "-t", "=big:.1"]);
+			await using pty = new Pty(160, 65);
+			let home = new Home(lab, pty);
+			try {
+				await home.listing("big");
+				await home.open();
+				await until(async () => (await windowState(lab, "=big:")) === "123x65 marked manual", "Home's size");
+				pty.type(`${PREFIX}"`);
+				await until(async () => (await sizes(lab, "=big:")).length === 3, "the split");
+				home.child.kill("SIGKILL");
+				await home.child.exited;
+			} finally {
+				await home[Symbol.asyncDispose]();
+			}
+			// The next Home tidies up after it.
+			home = new Home(lab, pty);
+			await using _next = home;
+			await until(async () => (await windowState(lab, "=big:")) === "239x65 unmarked own", "the size back");
+			const [first, ...split] = await sizes(lab, "=big:");
+			expect([first![0], ...split.map(([columns]) => columns)]).toEqual([168, 70, 70]);
+		},
+		TEST_MS,
+	);
+
 	it(
 		"gives three panes their shares, and a room smaller than four panes need the least of each, then all back",
 		async () => {

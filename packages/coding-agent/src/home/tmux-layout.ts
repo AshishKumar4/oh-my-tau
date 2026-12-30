@@ -165,6 +165,80 @@ export function scaleLayout(cell: LayoutCell, columns: number, rows: number, lef
 	return { ...cell, left, top, columns, rows, cells };
 }
 
+/** The panes of `cell`, by tmux's numbers of them. */
+function panesOf(cell: LayoutCell): number[] {
+	return cell.kind === "pane" ? [cell.pane] : cell.cells.flatMap(panesOf);
+}
+
+/**
+ * Which part of `before` each part of `cell` lies in: when both are split the same way, and each part of `before` is
+ * one part of `cell` or more in a row, with all the panes it had and new ones. None otherwise.
+ */
+function partsOf(cell: LayoutCell, before: LayoutCell): number[] | undefined {
+	if (cell.kind === "pane" || before.kind !== cell.kind) return undefined;
+	const owner = new Map(before.cells.flatMap((part, at) => panesOf(part).map(pane => [pane, at] as const)));
+	const parts: (number | undefined)[] = [];
+	for (const each of cell.cells) {
+		const owners = new Set(panesOf(each).flatMap(pane => owner.get(pane) ?? []));
+		if (owners.size > 1) return undefined;
+		// A part of new panes alone goes with the part before it.
+		parts.push(owners.size === 1 ? [...owners][0] : parts.at(-1));
+	}
+	// New panes first go with the part after them.
+	const first = parts.find(part => part !== undefined);
+	if (first === undefined) return undefined;
+	const filled = parts.map(part => part ?? first);
+	const isRun = filled.every((part, at) => at === 0 || part === filled[at - 1] || part === filled[at - 1]! + 1);
+	const isWhole = filled[0] === 0 && filled.at(-1) === before.cells.length - 1;
+	const hasAll = before.cells.every((part, at) => {
+		const now = new Set(cell.cells.flatMap((each, index) => (filled[index] === at ? panesOf(each) : [])));
+		return panesOf(part).every(pane => now.has(pane));
+	});
+	return isRun && isWhole && hasAll ? filled : undefined;
+}
+
+/**
+ * `cell`, a layout that came of `before` as panes were split or closed, at `columns` by `rows`, the size of `before`:
+ * each part that is still a part of before, or some parts in its place with all its panes, takes its share as it had
+ * it, those parts sharing it as they share it now; the rest as {@link scaleLayout} shares it. So a window the user laid
+ * out goes back as they had it, the panes made since within.
+ */
+export function laidOutAsBefore(
+	cell: LayoutCell,
+	before: LayoutCell,
+	columns: number,
+	rows: number,
+	left = 0,
+	top = 0,
+): LayoutCell {
+	const parts = partsOf(cell, before);
+	if (cell.kind === "pane" || before.kind === "pane" || !parts) return scaleLayout(cell, columns, rows, left, top);
+	const isAcross = cell.kind === "across";
+	const along = (each: LayoutCell) => (isAcross ? each.columns : each.rows);
+	const least = (each: LayoutCell) => (isAcross ? smallest(each).columns : smallest(each).rows);
+	const groups = before.cells.map((_, at) => cell.cells.filter((__, index) => parts[index] === at));
+	const groupSizes = share(
+		before.cells.map(along),
+		groups.map(group => group.reduce((total, each) => total + least(each), group.length - 1)),
+		(isAcross ? columns : rows) - (before.cells.length - 1),
+	);
+	let at = isAcross ? left : top;
+	const cells = groups.flatMap((group, index) => {
+		const sizes = share(group.map(along), group.map(least), groupSizes[index]! - (group.length - 1));
+		return group.map((each, inGroup) => {
+			const [width, height, x, y] = isAcross
+				? [sizes[inGroup]!, rows, at, top]
+				: [columns, sizes[inGroup]!, left, at];
+			at += sizes[inGroup]! + 1;
+			// One part in the place of one of before is laid out as that one, as far as it goes.
+			return group.length === 1
+				? laidOutAsBefore(each, before.cells[index]!, width, height, x, y)
+				: scaleLayout(each, width, height, x, y);
+		});
+	});
+	return { ...cell, left, top, columns, rows, cells };
+}
+
 /** A cell as tmux's `layout_resize` changes it in place: its size, and its parts. */
 interface Resized {
 	readonly kind: LayoutCell["kind"];

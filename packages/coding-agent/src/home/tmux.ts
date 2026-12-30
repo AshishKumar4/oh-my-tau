@@ -373,16 +373,16 @@ export class TmuxWorkspace implements Workspace {
 				"list-windows",
 				"-a",
 				"-F",
-				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_LAYOUT}}`,
+				`#{pid}${FIELD}#{window_id}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_LAYOUT}}${FIELD}#{window_layout}`,
 			]);
 			for (const line of listed.split("\n")) {
-				const [serverPid = "", window = "", mark = "", sizer = "", layouts = ""] = line.split(FIELD);
+				const [serverPid = "", window = "", mark = "", sizer = "", layouts = "", layout = ""] = line.split(FIELD);
 				// Layouts beside no mark, as an older Home leaves them: the panes as they were, if tmux did no more since.
 				if (!mark && layouts && !running(Number(layouts.split(/[ .]/)[0]))) await read(unlayout(window, layouts));
 				const pid = Number((mark || sizer).split(/[ .]/)[0]);
 				if ((!mark && !sizer) || running(pid)) continue;
 				// A Home that ended without giving the size back: the same checks as it would have made on leaving.
-				await tmux(server, unsizing(window, serverPid, mark, sizer, layouts)).catch(error =>
+				await tmux(server, unsizing(window, serverPid, mark, sizer, layouts, layout)).catch(error =>
 					logger.debug("Could not put back the size of a tmux window", { window, error: String(error) }),
 				);
 			}

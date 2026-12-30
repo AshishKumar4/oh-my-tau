@@ -8,7 +8,7 @@ import type { Signal } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import { commands, type Reply, type TmuxControl } from "./tmux-control";
 import { all, guardedLine } from "./tmux-input";
-import { layoutText, panePlaces, parseLayout, scaleLayout, smallest, tmuxResize } from "./tmux-layout";
+import { laidOutAsBefore, layoutText, panePlaces, parseLayout, scaleLayout, smallest, tmuxResize } from "./tmux-layout";
 import { commandText, FIELD, type Target, tmux } from "./tmux-server";
 
 /**
@@ -78,10 +78,19 @@ function relaidOut(window: string, layout: string, first: readonly (readonly str
  * The commands that give a window the sizer `sizer` sized, by its mark `mark` and its layouts `layouts`, its own size
  * back: when the mark, the sizer, the manual size and the dimensions are still that sizer's, the size before and the
  * window's own policy come back; and the panes as they were laid out, if they are the same panes in the same order and
- * laid out as the sizer's size left them, a zoom kept. When anything else of it changed since under its mark, only the
- * marks go; another's stay, but for a name of `sizer` an older Home left beside its own mark.
+ * laid out as the sizer's size left them, a zoom kept. Panes the user split or closed in the sizer's layout, which
+ * tmux has as `current`, are laid out as before as far as they still are those, the new ones within. When anything
+ * else of it changed since under its mark, only the marks go; another's stay, but for a name of `sizer` an older Home
+ * left beside its own mark.
  */
-export function unsizing(window: string, serverPid: string, mark: string, sizer: string, layouts: string): string[] {
+export function unsizing(
+	window: string,
+	serverPid: string,
+	mark: string,
+	sizer: string,
+	layouts: string,
+	current: string,
+): string[] {
 	const [pid = "", before = "", ours = ""] = mark.split(" ");
 	const [width = "", height = ""] = before.split("x");
 	const [columns = "", rows = ""] = ours.split("x");
@@ -106,6 +115,20 @@ export function unsizing(window: string, serverPid: string, mark: string, sizer:
 		unlayout,
 	];
 	// Checked before the size changes them.
+	const sized = parseLayout(current);
+	const was = parseLayout(layoutBefore === "-" ? "" : layoutBefore);
+	const asBefore = sized && was && layoutText(laidOutAsBefore(sized, was, Number(width), Number(height)));
+	const changed = asBefore
+		? commandText([
+				"if-shell",
+				"-F",
+				"-t",
+				window,
+				all(LAYOUT_IS_ITS, AS_LAID_OUT, `#{==:#{window_layout},${literal(current)}}`),
+				relaidOut(window, asBefore, unsize),
+				commandText(...unsize),
+			])
+		: commandText(...unsize);
 	const back =
 		layoutSizer === sizer && layoutBefore !== "-"
 			? commandText([
@@ -115,7 +138,7 @@ export function unsizing(window: string, serverPid: string, mark: string, sizer:
 					window,
 					all(LAYOUT_IS_ITS, AS_LAID_OUT, inOrder(orderOf(layoutBefore))),
 					relaidOut(window, layoutBefore, unsize),
-					commandText(...unsize),
+					changed,
 				])
 			: commandText(...unsize);
 	const onlyMark = commandText(
@@ -280,33 +303,33 @@ export class WindowSize {
 	/** Gives the window its size and layout back, if this sizer set them and nobody changed them since. */
 	async release(): Promise<void> {
 		await this.#work;
+		const mark = this.#mark;
+		if (!this.#unsure && !mark) return;
+		const found = await this.#marksOfOwn();
 		// The marks of a sizing whose answer was lost are read by the sizer's own name: those before may be gone.
-		const own = this.#unsure
-			? await this.#marksOfOwn()
-			: this.#mark
-				? { mark: this.#mark, layouts: this.#layouts }
-				: undefined;
-		if (!own) return;
-		const commands = unsizing(this.#window, this.#target.pid, own.mark, this.owner, own.layouts);
+		const own = this.#unsure ? found : mark ? { mark, layouts: this.#layouts } : undefined;
+		if (!own?.mark) return;
+		const commands = unsizing(this.#window, this.#target.pid, own.mark, this.owner, own.layouts, found?.layout ?? "");
 		await tmux(this.#target.server, commands).catch(error =>
 			logger.debug("Could not give a tmux window its size back", { error: String(error) }),
 		);
 	}
 
 	/**
-	 * The marks on the window while they name this sizer: what a sizing whose answer was lost left, read by a client of
-	 * its own, since the window's may be gone. The sizer's name is this process's and this sizer's alone.
+	 * The marks on the window while they name this sizer, and its layout now: what a sizing whose answer was lost left,
+	 * and the panes as the user may have split them, read by a client of its own, since the window's may be gone. The
+	 * sizer's name is this process's and this sizer's alone.
 	 */
-	async #marksOfOwn(): Promise<{ mark: string; layouts: string } | undefined> {
-		const format = `#{pid}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZED_LAYOUT}}`;
+	async #marksOfOwn(): Promise<{ mark: string; layouts: string; layout: string } | undefined> {
+		const format = `#{pid}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZED_LAYOUT}}${FIELD}#{window_layout}`;
 		const shown = await tmux(this.#target.server, ["display-message", "-p", "-t", this.#window, format]).catch(
 			error => {
 				logger.debug("Could not read the marks of a tmux window", { error: String(error) });
 				return "";
 			},
 		);
-		const [pid, sizer, mark, layouts = ""] = shown.trimEnd().split(FIELD);
-		return pid === this.#target.pid && sizer === this.owner && mark ? { mark, layouts } : undefined;
+		const [pid, sizer, mark = "", layouts = "", layout = ""] = shown.trimEnd().split(FIELD);
+		return pid === this.#target.pid && sizer === this.owner ? { mark, layouts, layout } : undefined;
 	}
 
 	#then(work: () => Promise<void>): Promise<void> {
