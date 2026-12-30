@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { currentVersion, prune, releaseInstall, rollback, switchTo } from "@oh-my-pi/pi-coding-agent/update/install";
-import { omoiFileName, parseManifest } from "@oh-my-pi/pi-coding-agent/update/manifest";
+import { linuxAppFileName, omoiFileName, parseManifest } from "@oh-my-pi/pi-coding-agent/update/manifest";
 import { OMOI_RELEASE, RELEASE_KEY } from "@oh-my-pi/pi-coding-agent/update/release";
 import { assertSshSignature } from "@oh-my-pi/pi-coding-agent/update/sshsig";
 import {
@@ -16,6 +16,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const FILE = omoiFileName(process.platform, process.arch);
+const APP = linuxAppFileName(process.arch);
 
 let temp: TempDir;
 let root: string;
@@ -43,17 +44,18 @@ function pack(version: string, broken = false): string {
 	return archive;
 }
 
-/** A release of `version` in `root/releases`, its manifest signed by `signer`. */
-function publish(version: string, archive: string, signer = path.join(root, "key")): void {
+/** A release of `version` in `root/releases`, with a Linux app when `app` is given, signed by `signer`. */
+function publish(version: string, archive: string, signer = path.join(root, "key"), app?: string): void {
 	const dir = path.join(root, "releases");
 	fs.mkdirSync(dir, { recursive: true });
-	const file = path.join(dir, FILE);
-	fs.copyFileSync(archive, file);
+	const lines = ["omoi-release 1", `version ${version}`];
+	for (const [name, source] of [[FILE, archive], ...(app ? [[APP, app]] : [])]) {
+		const file = path.join(dir, name);
+		fs.copyFileSync(source, file);
+		lines.push(`file ${name} ${fs.statSync(file).size} ${sha256(file)} file://${file}`);
+	}
 	const manifest = path.join(dir, "manifest.txt");
-	fs.writeFileSync(
-		manifest,
-		`omoi-release 1\nversion ${version}\nfile ${FILE} ${fs.statSync(file).size} ${sha256(file)} file://${file}\n`,
-	);
+	fs.writeFileSync(manifest, `${lines.join("\n")}\n`);
 	fs.rmSync(`${manifest}.sig`, { force: true });
 	sh(["ssh-keygen", "-q", "-Y", "sign", "-n", "omoi-release", "-f", signer, manifest]);
 }
@@ -199,6 +201,43 @@ describe("update", () => {
 		publish("0.2.1", pack("0.2.1"));
 		expect(await update(options("0.1.0"))).toEqual({ from: "0.1.0", to: "0.2.1" });
 		expect(() => rollback(path.join(root, "empty"))).toThrow("no Omoi release");
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("the Linux app", () => {
+	/** A packed app whose program says `version`. */
+	function packApp(version: string): string {
+		const dir = fs.mkdtempSync(path.join(root, "app-"));
+		fs.mkdirSync(path.join(dir, "app"));
+		fs.writeFileSync(path.join(dir, "app", "omoi-desktop"), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
+		const archive = path.join(dir, APP);
+		sh(["tar", "-C", dir, "-czf", archive, "app"]);
+		return archive;
+	}
+	const appOf = (version: string) =>
+		fs
+			.readFileSync(path.join(home, "versions", version, "app", "omoi-desktop"), "utf8")
+			.trim()
+			.split("\n")[1];
+
+	it("comes along into the new version when the installer installed it, or stays the one before", async () => {
+		installAs("0.1.0");
+		fs.appendFileSync(path.join(home, "installed"), "linux-app\n");
+		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
+		const linux = { ...options("0.1.0"), platform: "linux" as const };
+		await update(linux);
+		expect(currentVersion(home)).toBe("0.2.0");
+		expect(appOf("0.2.0")).toBe("echo 0.2.0");
+		publish("0.3.0", pack("0.3.0"));
+		await update(linux);
+		expect(appOf("0.3.0")).toBe("echo 0.2.0");
+	});
+
+	it("stays out of an update when the installer did not install it", async () => {
+		installAs("0.1.0");
+		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
+		await update({ ...options("0.1.0"), platform: "linux" });
+		expect(fs.existsSync(path.join(home, "versions", "0.2.0", "app"))).toBe(false);
 	});
 });
 
