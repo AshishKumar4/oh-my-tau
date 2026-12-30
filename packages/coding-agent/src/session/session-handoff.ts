@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
+import { withoutReground } from "./reground";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { obfuscateProviderContext } from "../secrets/message-transform";
@@ -129,7 +130,8 @@ export class SessionHandoff {
 				extraContext,
 			});
 			const handoffSnapshot: AgentMessage[] = [
-				...(messages ?? this.#host.agent.state.messages),
+				// What `/reground` brought stays out: the block of the user's words does that job.
+				...withoutReground(messages ?? this.#host.agent.state.messages),
 				{
 					role: "user",
 					content: [{ type: "text", text: handoffPromptText }],

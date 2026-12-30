@@ -217,6 +217,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"omfg",
 	"handoff",
 	"cleanse",
+	"reground",
 ]);
 
 function looksLikePastedShellPrompt(code: string): boolean {

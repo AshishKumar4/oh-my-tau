@@ -53,15 +53,42 @@ export function parseTimeWindow(bounds: { since?: string; until?: string }): Tim
 }
 
 function parseInstant(value: string, name: "since" | "until", now: number): number {
-	const text = value.trim();
-	const age = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i.exec(text);
-	if (age) return now - Number(age[1]) * AGE_UNIT_MS[age[2].toLowerCase()];
+	const at = instantAt(value, now);
+	if (at === undefined) {
+		throw new ToolError(
+			`${name} must be an age like "8d", an ISO date, an ISO date-time, today, yesterday or a weekday; got "${value}"`,
+		);
+	}
+	return at;
+}
+
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+/**
+ * The instant `value` names: an age before `now` (`90m`, `36h`, `8d`, `2w`), an ISO date (local midnight), an ISO
+ * date-time (local unless it names a zone), `today`, `yesterday`, or a weekday (local midnight of its latest day up to
+ * today); undefined for anything else.
+ */
+export function instantAt(value: string, now: number): number | undefined {
+	const text = value.trim().toLowerCase();
+	const age = /^(\d+(?:\.\d+)?)\s*([mhdw])$/.exec(text);
+	if (age) return now - Number(age[1]) * AGE_UNIT_MS[age[2]];
 	const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
 	// Date.parse reads a bare date as UTC midnight; a user means their own.
 	if (day) return new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])).getTime();
-	const at = Date.parse(text);
-	if (Number.isNaN(at)) {
-		throw new ToolError(`${name} must be an age like "8d", an ISO date, or an ISO date-time; got "${value}"`);
+	const midnight = new Date(now);
+	midnight.setHours(0, 0, 0, 0);
+	const daysBack = text === "today" ? 0 : text === "yesterday" ? 1 : weekdayBack(text, midnight.getDay());
+	if (daysBack !== undefined) {
+		midnight.setDate(midnight.getDate() - daysBack);
+		return midnight.getTime();
 	}
-	return at;
+	const at = Date.parse(value.trim());
+	return Number.isNaN(at) ? undefined : at;
+}
+
+/** Days back from weekday `today` to the latest `name` (a weekday's name, or its first three letters). */
+function weekdayBack(name: string, today: number): number | undefined {
+	const weekday = WEEKDAYS.findIndex(day => day === name || (name.length === 3 && day.startsWith(name)));
+	return weekday === -1 ? undefined : (today - weekday + 7) % 7;
 }

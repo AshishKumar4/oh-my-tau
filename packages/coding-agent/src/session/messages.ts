@@ -17,6 +17,7 @@ import {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
+	REGROUND_MESSAGE_TYPE,
 	type SkillPromptDetails,
 } from "./transcript/messages";
 export {
@@ -1271,6 +1272,17 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			// What `/reground` brings is quoted history at the user's level, never a developer's authority.
+			if (m.customType === REGROUND_MESSAGE_TYPE) {
+				return [
+					{
+						role: "user",
+						content: customMessageContentToLlmContent(m.content),
+						attribution: "user",
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];
