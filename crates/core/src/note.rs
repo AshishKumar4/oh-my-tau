@@ -17,10 +17,11 @@ fn part(shown: &str, range: &Range<usize>) -> Option<String> {
 }
 
 impl Note {
-	pub fn new(range: Option<Range<usize>>, shown: &str, text: String) -> Note {
+	/// `id` is made by the app, as it makes a UUID.
+	pub fn new(id: String, range: Option<Range<usize>>, shown: &str, text: String) -> Note {
 		let found = range.as_ref().and_then(|range| part(shown, range));
 		Note {
-			id: crate::copy::new_id(),
+			id,
 			// The spaces before a line of code belong to it.
 			quote: found.as_deref().map(|part| part.trim_matches('\n').to_owned()),
 			range: found.and(range),
@@ -118,7 +119,7 @@ mod tests {
 	#[test]
 	fn a_note_stays_with_its_words_when_the_text_grows() {
 		let shown = "One\n    two = 2\nthree";
-		let note = Note::new(Some(at(shown, "    two = 2\n")), shown, "Why?".into());
+		let note = Note::new("n1".into(), Some(at(shown, "    two = 2\n")), shown, "Why?".into());
 		assert_eq!(note.quote.as_deref(), Some("    two = 2"));
 		assert_eq!(note.anchored(&format!("{shown} and four")), note);
 		let moved = note.anchored(&format!("Zero\n{shown}"));
@@ -131,9 +132,9 @@ mod tests {
 	fn comments_become_one_message() {
 		let shown = "Café 🚀 plan\nUse `x`\nand y\nEnd";
 		let notes = [
-			Note::new(Some(at(shown, "🚀 plan")), shown, "Which one?".into()),
-			Note::new(Some(at(shown, "Use `x`\nand y\n")), shown, "Only y.".into()),
-			Note::new(Some(4..4), shown, "Shorter, please.".into()),
+			Note::new("n2".into(), Some(at(shown, "🚀 plan")), shown, "Which one?".into()),
+			Note::new("n3".into(), Some(at(shown, "Use `x`\nand y\n")), shown, "Only y.".into()),
+			Note::new("n4".into(), Some(4..4), shown, "Shorter, please.".into()),
 		];
 		assert_eq!(notes.iter().map(|note| note.range.clone()).collect::<Vec<_>>(), [Some(at(shown, "🚀 plan")), Some(at(shown, "Use `x`\nand y\n")), None]);
 		assert_eq!(
@@ -151,10 +152,10 @@ mod tests {
 		assert_eq!(source("your reply", reply), "your reply that begins with \"The new client sends the same key for every try…\"");
 		let passage = |kind: &str, text: &str| Passage { kind: kind.into(), text: text.into() };
 		let notes = [
-			(passage("your reply", reply), Note::new(Some(4..14), reply, "Which?".into())),
-			(passage("my message", mine), Note::new(None, mine, "All of it.".into())),
-			(passage("your reply", reply), Note::new(None, reply, "Shorter.".into())),
-			(passage("your reply", other), Note::new(None, other, "And this one?".into())),
+			(passage("your reply", reply), Note::new("n5".into(), Some(4..14), reply, "Which?".into())),
+			(passage("my message", mine), Note::new("n6".into(), None, mine, "All of it.".into())),
+			(passage("your reply", reply), Note::new("n7".into(), None, reply, "Shorter.".into())),
+			(passage("your reply", other), Note::new("n8".into(), None, other, "And this one?".into())),
 		];
 		let sent = messages(&notes);
 		// Two replies that begin alike are two passages.
