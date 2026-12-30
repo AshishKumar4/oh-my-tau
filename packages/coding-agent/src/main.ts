@@ -41,6 +41,8 @@ import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
 import { applyStartupCwd } from "./cli/startup-cwd";
+import { startupUpdate } from "./update/auto";
+import { cfgUpdateAuto } from "./update/settings";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
@@ -2617,6 +2619,9 @@ export async function runRootCommand(
 			);
 			const pythonEvalWarning = await pythonEvalWarningPromise;
 			if (pythonEvalWarning) notifs.push({ kind: "warn", message: pythonEvalWarning });
+			// An installed release: what the last update did, and the day's look at a newer one, in the background.
+			const updateNotice = startupUpdate(cfgUpdateAuto.get(settingsInstance));
+			if (updateNotice) notifs.push({ kind: "info", message: updateNotice });
 
 			if ($env.PI_TIMING) {
 				logger.printTimings("interactive handoff, before TUI");
