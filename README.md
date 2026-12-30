@@ -16,7 +16,7 @@ The goal is to reduce interface differences, not to reproduce the original clien
 ## Install
 
 ```sh
-curl -fsSL https://omoi.sh/install | bash
+curl -fsSL https://omoi.sh/install | sh
 ```
 
 For macOS (Apple silicon and Intel) and Linux (x64 and arm64, with glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later, and WSL). The installer:
@@ -61,12 +61,12 @@ Omoi updates itself. Once a day it looks at the newest release's signed manifest
 | `omoi update --rollback` | Go back to the version before, without the network. That version stays until a newer release comes. |
 | `omoi config set update.auto false` | No more updates by themselves; `omoi update` still works. |
 
-If Omoi will not start at all, the installer goes back too: `curl -fsSL https://omoi.sh/install | bash -s -- --rollback`. A build from source is never updated by itself. The Linux app is updated with Omoi; the Mac app is updated by running the installer again while it is closed.
+If Omoi will not start at all, the installer goes back too: `curl -fsSL https://omoi.sh/install | sh -s -- --rollback`. A build from source is never updated by itself. The apps are updated with Omoi. The Mac app is not changed while it is open: the new one takes its place the next time Omoi starts after you quit it. An `Omoi.app` you put into Applications yourself is never touched.
 
 ### Uninstall
 
 ```sh
-curl -fsSL https://omoi.sh/install | bash -s -- --uninstall
+curl -fsSL https://omoi.sh/install | sh -s -- --uninstall
 ```
 
 It takes away what the installer put there, and nothing else. Your sessions, settings and logins stay in `~/.omp`; remove that folder too if you want them gone.
@@ -87,10 +87,10 @@ It takes away what the installer put there, and nothing else. Your sessions, set
 ### From source
 
 ```sh
-curl -fsSL https://omoi.sh/install | bash -s -- --from-source
+curl -fsSL https://omoi.sh/install | sh -s -- --from-source
 ```
 
-This builds Omoi from source, as before: it checks for Bun and Rust and offers to install the ones you lack, keeps the source in `~/.omp/src/oh-my-pi`, and installs `omp` over your current `omp` or into `~/.local/bin`, with `omoi` beside it. You need git; the first build takes a few minutes. To update, run `~/.omp/src/oh-my-pi/scripts/install.sh --from-source` again.
+This builds Omoi from source, as before: it checks for Bun and Rust and offers to install the ones you lack, keeps the source in `~/.omp/src/oh-my-pi`, and installs `omp` over your current `omp` or into `~/.local/bin`, with `omoi` beside it. You need git; the first build takes a few minutes. To update, run `sh ~/.omp/src/oh-my-pi/scripts/install.sh --from-source` again.
 
 ### My working setup (optional)
 
