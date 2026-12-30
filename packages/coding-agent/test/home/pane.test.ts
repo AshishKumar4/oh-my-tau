@@ -450,10 +450,10 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		"passes on nothing after typing that tmux could not read, which could run half a line",
 		async () => {
 			await using lab = new Lab();
-			// Home finds this folder from where it runs, tmux looks for it from where the session began.
 			fs.mkdirSync(lab.path("run"));
-			lab.env.XDG_RUNTIME_DIR = path.relative(process.cwd(), lab.path("run"));
-			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "unread", "-c", lab.path(""), "--", ...LINES]);
+			lab.env.XDG_RUNTIME_DIR = lab.path("run");
+			const typed = lab.path("run/omp/home");
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "unread", "--", ...LINES]);
 			const server = Number((await lab.tmux(["display-message", "-p", "#{pid}"])).trim());
 			await using pty = new Pty(66, 25);
 			await using home = new Home(lab, pty);
@@ -466,6 +466,8 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 				await Bun.sleep(300);
 				pty.type("\r");
 				await Bun.sleep(300);
+				// What Home wrote for tmux to read, which tmux reads only once it goes on: unreadable by then.
+				for (const name of fs.readdirSync(typed)) fs.chmodSync(path.join(typed, name), 0);
 			} finally {
 				process.kill(server, "SIGCONT");
 			}
