@@ -45,6 +45,8 @@ function spawnReader(): SqliteReadProcess {
 		exitLabel: "SQLite read process",
 		// It exits only when killed: any exit before its answer is a failure.
 		reportCleanExit: true,
+		// A read keeps its host alive, as a one-shot `omp read` or an SDK read has nothing else that would.
+		unref: false,
 	});
 	return createWorkerHandle<SqliteReadWorkerInbound, SqliteReadWorkerOutbound>(spawned, message =>
 		safeSend(spawned.proc, message, "sqlite-read"),
