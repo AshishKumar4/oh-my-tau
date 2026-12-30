@@ -8,7 +8,6 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { setDisabledProviders } from "@oh-my-pi/pi-ai/oauth";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { conversationCallLogPath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/call-usage";
-import * as agyHostModule from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import {
 	AgyHost,
 	describeToolArguments,
@@ -417,26 +416,40 @@ function textOf(blocks: ContentBlock[]): string {
 
 describe("implicit host retention", () => {
 	it("does not let a rejected overlapping request retire the running one", async () => {
-		const state = await fixture();
-		// Without a session-state map the provider makes its own host: hand it the fixture's.
-		vi.spyOn(agyHostModule, "AgyHost").mockImplementation(function () {
-			return state.host;
+		// Without a session-state map the provider makes its own host: its first step stays running.
+		const running = Promise.withResolvers<void>();
+		let active = false;
+		const step = vi.spyOn(AgyHost.prototype, "step").mockImplementation(async () => {
+			if (active) throw new Error("Antigravity CLI is already running a request for this session");
+			active = true;
+			await running.promise;
+			active = false;
 		});
+		// Bun's spyOn cannot take getters: swap them on the prototype for this test only.
+		const getters = ["hasActiveStep", "hasPendingTurn"].map(name => {
+			const original = Object.getOwnPropertyDescriptor(AgyHost.prototype, name);
+			if (!original) throw new Error(`AgyHost has no ${name}`);
+			Object.defineProperty(AgyHost.prototype, name, { get: () => active, configurable: true });
+			return { name, original };
+		});
+		const close = vi.spyOn(AgyHost.prototype, "close");
 		vi.useFakeTimers();
-		const sessionId = crypto.randomUUID();
-		const ask = (text: string) =>
-			streamAntigravityCli(model, { messages: [user(text)], tools }, { apiKey: "test", sessionId });
-		const first = ask("first");
-		const fake = await state.started.next();
-		const prompt = await fake.prompts.next();
-		const rejected = await ask("second").result();
-		expect(rejected.errorMessage).toContain("already running");
+		try {
+			const sessionId = crypto.randomUUID();
+			const ask = (text: string) =>
+				streamAntigravityCli(model, { messages: [user(text)], tools }, { apiKey: "test", sessionId });
+			ask("first");
+			await Promise.resolve();
+			expect(step).toHaveBeenCalledTimes(1);
+			const rejected = await ask("second").result();
+			expect(rejected.errorMessage).toContain("already running");
 
-		vi.advanceTimersByTime(60 * 60_000);
-		expect(fake.closed).toBe(false);
-		fake.text("Done.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		expect(replyText(await first.result())).toBe("Done.");
+			vi.advanceTimersByTime(60 * 60_000);
+			expect(close).not.toHaveBeenCalled();
+		} finally {
+			running.resolve();
+			for (const { name, original } of getters) Object.defineProperty(AgyHost.prototype, name, original);
+		}
 	});
 });
 
