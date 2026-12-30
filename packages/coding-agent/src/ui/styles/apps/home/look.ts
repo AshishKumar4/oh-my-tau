@@ -469,9 +469,13 @@ const KEYS: readonly KeyGroup[] = [
 	{ title: "Without the prefix", keys: [["ctrl+\\", "to the window and back"]] },
 ];
 
+/** How wide the keys of one entry are at most, where it has more than one: the words beside them need their room. */
+const KEYS_WIDTH = 13;
+
 /**
  * The user's keys of tmux after the prefix, as the panel lists them: those of commands it knows words for, keys of the
  * same words together, such as `n p`, digits as `0…9`; with `all`, every key, its command's words or its first word.
+ * Many keys of the same words are several entries.
  */
 function tmuxKeys(prefix: string, table: ReadonlyMap<string, Binding>, all: boolean): KeyGroup {
 	const byWords = new Map<string, string[]>();
@@ -479,11 +483,16 @@ function tmuxKeys(prefix: string, table: ReadonlyMap<string, Binding>, all: bool
 		const words = describe(command) ?? (all ? command.split(/\s/, 1)[0]! : undefined);
 		if (words) byWords.set(words, [...(byWords.get(words) ?? []), key]);
 	}
-	const keys = [...byWords].map(([words, named]): [string, string] => {
+	const keys = [...byWords].flatMap(([words, named]) => {
 		const digits = named.filter(key => /^\d$/.test(key));
 		const rest = named.filter(key => !/^\d$/.test(key));
-		const shown = [...(digits.length > 2 ? [`${digits[0]}…${digits.at(-1)}`] : digits), ...rest];
-		return [shown.join(" "), words];
+		const entries: [string, string][] = [];
+		for (const key of [...(digits.length > 2 ? [`${digits[0]}…${digits.at(-1)}`] : digits), ...rest]) {
+			const last = entries.at(-1);
+			if (last && visibleWidth(`${last[0]} ${key}`) <= KEYS_WIDTH) last[0] += ` ${key}`;
+			else entries.push([key, words]);
+		}
+		return entries;
 	});
 	return { title: `After ${prefix}, your tmux keys${all ? "" : "   ? all of them"}`, keys };
 }

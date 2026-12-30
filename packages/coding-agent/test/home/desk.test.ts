@@ -413,6 +413,11 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 			await until(() => pty.sees("your tmux keys") && pty.sees("split side by side"), "the keys after the prefix");
 			pty.type("y");
 			await until(() => !pty.sees("your tmux keys"), "the keys put away");
+			// All of them, each with its words beside it.
+			pty.type(`${PREFIX}?`);
+			await until(() => pty.sees("resize-pane") && pty.sees("scroll and copy"), "every key");
+			pty.type("\x1b");
+			await until(() => !pty.sees("your tmux keys"), "every key put away");
 			pty.type("q\r");
 			await until(() => showsLine(lab, "=work:", "q"), "what is typed after");
 		},
