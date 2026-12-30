@@ -5996,7 +5996,7 @@ pub struct EditQueuedMessageParams {
 	/// The number the client sent the message with.
 	pub submission: String,
 	pub message: String,
-	/// Images attached to the message.
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 }
@@ -7209,7 +7209,7 @@ pub struct EditQueuedMessageCommand {
 	/// The number the client sent the message with.
 	pub submission: String,
 	pub message: String,
-	/// Images attached to the message.
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 }

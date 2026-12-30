@@ -101,6 +101,17 @@ export const IMAGE_ATTACHMENT_TYPE = "image-attachment";
  */
 export const SESSION_AGENT_NOTICE_TYPE = "session-agent-notice";
 
+/** Why a message with neither text nor pictures is not taken. */
+export const EMPTY_MESSAGE_REFUSAL = "An empty message has nothing to take";
+
+/** Whether `message` is the hidden notice of where a picture of the user prompt after it came from. */
+export function isAttachmentSourceNotice(message: AgentMessage): boolean {
+	return (
+		message.role === "custom" &&
+		(message.customType === VIDEO_ATTACHMENT_TYPE || message.customType === IMAGE_ATTACHMENT_TYPE)
+	);
+}
+
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */
 export function isHiddenUserCompanion(message: AgentMessage): boolean {
 	if (message.role !== "custom" || message.display !== false) return false;

@@ -2011,7 +2011,7 @@ export interface EditQueuedMessageParams {
 	/** The number the client sent the message with. */
 	submission: string;
 	message: string;
-	/** Images attached to the message. */
+	/** Its pictures from now on: absent keeps those it has, `[]` removes them. */
 	images?: ImageContent[];
 }
 

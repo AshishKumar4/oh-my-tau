@@ -8709,7 +8709,7 @@ extension Wire {
 			/// The number the client sent the message with.
 			public var submission: String
 			public var message: String
-			/// Images attached to the message.
+			/// Its pictures from now on: absent keeps those it has, `[]` removes them.
 			public var images: [Wire.ImageContent]?
 
 			public init(submission: String, message: String, images: [Wire.ImageContent]? = nil) {

@@ -7661,7 +7661,7 @@
 					"items": {
 						"$ref": "#/$defs/ImageContent"
 					},
-					"description": "Images attached to the message."
+					"description": "Its pictures from now on: absent keeps those it has, `[]` removes them."
 				}
 			},
 			"required": [

@@ -544,6 +544,8 @@ import {
 import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "./provider-refusal";
 import {
 	isAdvisorCard,
+	EMPTY_MESSAGE_REFUSAL,
+	isAttachmentSourceNotice,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
@@ -13364,11 +13366,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Puts `text` with `images` in place of the waiting message the client numbered `submission` (CONTRACT 3e): at
-	 * its place in its line, with its number and its time. The hidden notices its text brings are made anew from the
-	 * new text, the agents a notice of it announced stay announced, and its turn budget is the new text's. False once
-	 * nothing waits with it: the agent has it or is taking it, or the conversation it waited in is gone. Nothing of a
-	 * refused edit stays: the secrets and ^model mentions of the new text are activated only once it is in place.
+	 * Puts `text` with `images` in place of the waiting message the client numbered `submission` (CONTRACT 3e): at its
+	 * place in its line, with its number and its time. Without `images` it keeps its pictures (a client that edits
+	 * another's message knows only its text); `[]` removes them. The hidden notices its text brings are made anew from
+	 * the new text, the agents a notice of it announced stay announced, and its turn budget is the new text's. False
+	 * once nothing waits with it: the agent has it or is taking it, or the conversation it waited in is gone. Nothing
+	 * of a refused edit stays: the secrets and ^model mentions of the new text are activated only once it is in place.
+	 * Throws when the message would be left with neither text nor pictures.
 	 */
 	async editQueuedMessage(submission: string, text: string, images?: ImageContent[]): Promise<boolean> {
 		// A session change in flight decides first whether the line it holds comes back.
@@ -13388,12 +13392,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const waiting = this.#waitingGroup(submission);
 		if (!waiting) return false;
 		const { queue, group, ahead, message } = waiting;
+		const pictures =
+			images !== undefined
+				? (normalizedImages ?? [])
+				: typeof message.content === "string"
+					? []
+					: message.content.flatMap(part => (part.type === "image" ? [part] : []));
+		if (!text.trim() && pictures.length === 0) throw new Error(EMPTY_MESSAGE_REFUSAL);
 		const replacement = (): AgentMessage[] => {
 			const input = staged();
 			const { content: _content, richText: _richText, ...kept } = message;
 			const edited: AgentMessage = {
 				...kept,
-				content: [{ type: "text", text: input.display }, ...(normalizedImages ?? [])],
+				content: [{ type: "text", text: input.display }, ...pictures],
 				...(input.richText && { richText: input.richText }),
 			};
 			this.#queuedMessageRawText.set(edited, rawText);
@@ -13405,11 +13416,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const referenced = referencedModelAgents(input.model);
 			const notice =
 				referenced.size > 0 ? this.#tools.takeSessionAgentNotice([...ahead, ...announced], referenced) : undefined;
+			// Kept pictures keep the notices that say where they came from, with their numbers.
+			const attachments =
+				images !== undefined
+					? this.#createAttachmentSourceNotices(images, message.timestamp, input.imageRefs)
+					: group.flatMap(companion => (isAttachmentSourceNotice(companion) ? [{ ...companion }] : []));
 			return [
 				...this.#createMagicKeywordNotices(input.model),
 				...announced,
 				...(notice ? [notice] : []),
-				...this.#createAttachmentSourceNotices(images, message.timestamp, input.imageRefs),
+				...attachments,
 				edited,
 			];
 		};

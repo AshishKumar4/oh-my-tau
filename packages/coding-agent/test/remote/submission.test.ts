@@ -21,6 +21,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { initTheme } from "../../src/ui/theme/service";
 import { until } from "../home/lab";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -928,6 +929,68 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		open();
 		// The line it left is held aside for a rollback, and not told as this conversation's.
 		expect(during).toEqual([[true, 0]]);
+		client.close();
+	}, 30_000);
+
+	it("keeps a waiting message's pictures when an edit sends none, and takes the edit's own otherwise", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "First", submission: "s0" });
+		await until(() => session.isStreaming, "the turn");
+		const pixel = { type: "image", data: PIXEL, mimeType: "image/png" } as const;
+		// One sent by a client, and one whose picture came from a file, with the notice that says which.
+		await client.call({ type: "steer", message: "Look", images: [pixel], submission: "s1" });
+		const dropped = tagImageAttachmentSource({ ...pixel }, home.join("shot.png"), "image");
+		await session.prompt("This one", { streamingBehavior: "steer", submission: "s2", images: [dropped] });
+		/** The pictures of the message numbered `submission`, and the notices of where they came from before it. */
+		const picturesOf = (submission: string) => {
+			const line = session.agent.peekSteeringQueue();
+			const at = line.findIndex(message => message.role === "user" && message.submission === submission);
+			const message = line[at];
+			if (message?.role !== "user") throw new Error(`${submission} does not wait`);
+			const after = line.slice(0, at).findLastIndex(each => each.role === "user") + 1;
+			const notices = line
+				.slice(after, at)
+				.flatMap(each => (each.role === "custom" && each.customType === "image-attachment" ? [each.details] : []));
+			const images =
+				typeof message.content === "string" ? [] : message.content.filter(part => part.type === "image");
+			return { images: images.length, notices };
+		};
+		const before = picturesOf("s2");
+		expect(before.notices).toHaveLength(1);
+		const edit = async (submission: string, images?: (typeof pixel)[]) => {
+			const { answer } = await client.call({
+				type: "edit_queued_message",
+				submission,
+				message: `${submission} changed`,
+				...(images && { images }),
+			});
+			expect(answer).toMatchObject({ success: true, data: { edited: true } });
+		};
+
+		// The text alone: the pictures stay, and where they came from.
+		await edit("s1");
+		await edit("s2");
+		expect(picturesOf("s1")).toEqual({ images: 1, notices: [] });
+		expect(picturesOf("s2")).toEqual(before);
+		// A list in their place, or none.
+		await edit("s1", [pixel, pixel]);
+		await edit("s2", []);
+		expect(picturesOf("s1")).toEqual({ images: 2, notices: [] });
+		expect(picturesOf("s2")).toEqual({ images: 0, notices: [] });
+		// Without its caption, a message of pictures alone; without both, nothing to take.
+		const caption = await client.call({ type: "edit_queued_message", submission: "s1", message: "" });
+		expect(caption.answer).toMatchObject({ success: true, data: { edited: true } });
+		expect(session.getQueuedMessages().steering[0]).toBe("");
+		expect(picturesOf("s1")).toEqual({ images: 2, notices: [] });
+		const empty = await client.call({ type: "edit_queued_message", submission: "s1", message: " ", images: [] });
+		expect(empty.answer).toMatchObject({ success: false });
+		expect(picturesOf("s1")).toEqual({ images: 2, notices: [] });
+		open();
+		await until(() => !session.isStreaming, "the end of the turn");
 		client.close();
 	}, 30_000);
 
