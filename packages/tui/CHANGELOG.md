@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Inline redraws of a long transcript no longer walk the blocks that already left the screen
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
