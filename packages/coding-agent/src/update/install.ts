@@ -1,14 +1,18 @@
 /**
  * An Omoi release where the installer (scripts/install.sh) put it:
  *
- *   <home>/versions/<version>/omoi   each release, with the Linux app in versions/<version>/app when installed
+ *   <home>/versions/<version>/omoi   each release, with its app beside it when the installer installed one:
+ *                                    versions/<version>/app (Linux) or versions/<version>/Omoi.app (Mac)
  *   <home>/current -> versions/<v>   the one that starts; the commands on PATH point through it
  *   <home>/installed                 what the installer put on this computer, one `<kind> <path>` per line
  *   <home>/skip                      a version rolled back from, never installed again by itself
+ *   <home>/mac-app                   the version whose Omoi.app was last copied into ~/Applications
  *   <home>/update/                   the updater's own state
  *
  * A version changes over by renaming a new `current` link over the old one, so nothing that runs is touched; the
- * versions before stay until nothing runs them. The installer does the same in shell, for when omoi cannot start.
+ * versions before stay until nothing runs them. The Linux app's entry starts current/app, so it changes over with
+ * omoi. A Mac app has to be in ~/Applications itself: the current version's is copied there while it is closed. The
+ * installer does the same in shell, for when omoi cannot start.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -98,10 +102,80 @@ export function skippedVersion(home: string): string | undefined {
 	}
 }
 
+function receipt(home: string): string[] {
+	return fs.readFileSync(path.join(home, "installed"), "utf8").split("\n");
+}
+
 /** Whether the installer recorded `kind` (and `target`, when given) in its receipt. */
 export function installed(home: string, kind: string, target?: string): boolean {
-	const line = target === undefined ? kind : `${kind} ${target}`;
-	return fs.readFileSync(path.join(home, "installed"), "utf8").split("\n").includes(line);
+	return receipt(home).includes(target === undefined ? kind : `${kind} ${target}`);
+}
+
+/** The app's folder in a version's folder: the Mac app, or the Linux app's `app`. */
+export function appDir(platform: NodeJS.Platform): string {
+	return platform === "darwin" ? "Omoi.app" : "app";
+}
+
+/** Where the installer put the Mac app (`mac-app <path>` in its receipt): an app it did not install is not ours. */
+export function installedMacApp(home: string): string | undefined {
+	return receipt(home)
+		.find(line => line.startsWith("mac-app /"))
+		?.slice("mac-app ".length);
+}
+
+/** Whether the installer installed the app of `platform`, which updates come with. */
+export function appInstalled(home: string, platform: NodeJS.Platform): boolean {
+	if (platform === "darwin") return installedMacApp(home) !== undefined;
+	return platform === "linux" && installed(home, "linux-app");
+}
+
+/**
+ * Whether the Mac app in ~/Applications is not yet the current version's. Only while it is there: an app the user
+ * took away is not put back.
+ */
+export function macAppPending(home: string): boolean {
+	const target = installedMacApp(home);
+	const version = currentVersion(home);
+	if (!target || !version || !fs.existsSync(target)) return false;
+	if (!fs.existsSync(path.join(home, "versions", version, appDir("darwin")))) return false;
+	try {
+		return fs.readFileSync(path.join(home, "mac-app"), "utf8").trim() !== version;
+	} catch (error) {
+		if (isEnoent(error)) return true;
+		throw error;
+	}
+}
+
+/**
+ * Copy the current version's Omoi.app into the place the installer put the app, unless that app runs: it is never
+ * changed under itself, and is placed at a later look instead. The copy is made beside it and renamed over it.
+ * Returns "open" when the app runs and stays as it is.
+ */
+export async function placeMacApp(home: string): Promise<"open" | undefined> {
+	if (!macAppPending(home)) return undefined;
+	const target = installedMacApp(home) as string;
+	const version = currentVersion(home) as string;
+	const inside = `${fs.realpathSync(target)}${path.sep}`;
+	if ([...(await runningPrograms())].some(program => program.startsWith(inside))) return "open";
+	const copy = path.join(path.dirname(target), `.Omoi-${process.pid}.app`);
+	const old = path.join(path.dirname(target), `.Omoi-old-${process.pid}.app`);
+	fs.rmSync(copy, { recursive: true, force: true });
+	fs.rmSync(old, { recursive: true, force: true });
+	// ditto keeps what a bundle is made of (links, modes, the signature's resources), as the installer's copy does.
+	const ditto = Bun.spawn(["ditto", path.join(home, "versions", version, appDir("darwin")), copy], {
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+	const [said, code] = await Promise.all([new Response(ditto.stderr).text(), ditto.exited]);
+	if (code !== 0) {
+		fs.rmSync(copy, { recursive: true, force: true });
+		throw new Error(`could not copy Omoi.app ${version} into ${path.dirname(target)}: ${said.trim()}`);
+	}
+	fs.renameSync(target, old);
+	fs.renameSync(copy, target);
+	fs.rmSync(old, { recursive: true, force: true });
+	fs.writeFileSync(path.join(home, "mac-app"), `${version}\n`);
+	return undefined;
 }
 
 /** Go back to the newest version before the current one, and hold the current one back. Needs no network. */
