@@ -437,8 +437,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		const modes = this.#probe(this.#modeQueries(), () => this.#modesSettled());
 		// How wide characters of ambiguous width are drawn, which nothing waits for: until it is known, they are unsure.
 		// A multiplexer answers itself, from its own grid: tmux lays out a pane's cells by its own widths, which
-		// `codepoint-widths` sets, and draws the terminal outside from that grid, so its answer holds for our rows. One
-		// that answers no cursor report, or not before the reports of the batch, leaves them unsure.
+		// `codepoint-widths` sets, and draws the terminal outside from that grid, so its answer holds for our rows. No
+		// answer in the probe's time leaves them unsure.
 		this.#probeWidth(`\x1b[6n${AMBIGUOUS_WIDTH_SAMPLE}\x1b[6n`, AMBIGUOUS_SAMPLE_WIDE, cells => {
 			if (cells === [...AMBIGUOUS_WIDTH_SAMPLE].length) this.#update({ ambiguousNarrow: true });
 		});
