@@ -52,8 +52,8 @@ export interface SupervisorOptions {
 	changed?: () => void;
 	/** The time; a replay runs on its own. */
 	now?: () => number;
-	/** Where an owned session is read; its file as it grows, unless a replay feeds it. */
-	source?: (owned: OwnedSession, file: string) => Promise<OwnedSource>;
+	/** Where an owned session is read: its file as it grows, unless a replay feeds it; none while no file is known. */
+	source?: (owned: OwnedSession, file: string | undefined) => Promise<OwnedSource | undefined>;
 	/** How its words reach an owned session; its socket, unless a replay keeps them. */
 	courier?: Courier;
 	/** The small model that reads answers against the ledger. */
@@ -95,7 +95,7 @@ export class Supervisor {
 	readonly #room: () => readonly MeshPeer[];
 	readonly #changed: (() => void) | undefined;
 	readonly #now: () => number;
-	readonly #source: (owned: OwnedSession, file: string) => Promise<OwnedSource>;
+	readonly #source: (owned: OwnedSession, file: string | undefined) => Promise<OwnedSource | undefined>;
 	readonly #courier: Courier;
 	readonly #readClaims: ReadClaims;
 	readonly #hasTimers: boolean;
@@ -116,7 +116,7 @@ export class Supervisor {
 		this.#room = options.room;
 		this.#changed = options.changed;
 		this.#now = options.now ?? Date.now;
-		this.#source = options.source ?? (async (_owned, file) => OwnedWatch.from(file));
+		this.#source = options.source ?? (async (_owned, file) => (file ? OwnedWatch.from(file) : undefined));
 		this.#courier = options.courier ?? socketCourier;
 		this.#readClaims =
 			options.readClaims ?? smallModelReader(session.settings, session.modelRegistry, () => this.sessionId);
@@ -176,11 +176,8 @@ export class Supervisor {
 				says: [],
 				dueTold: new Set(),
 			};
-			const file = this.#peerOf(owned)?.sessionFile ?? owned.file;
-			if (file) {
-				owned.file = file;
-				owned.source = await this.#source(owned, file);
-			}
+			owned.file = this.#peerOf(owned)?.sessionFile ?? owned.file;
+			owned.source = await this.#source(owned, owned.file);
 			this.#owned.set(owned.sessionId, owned);
 		}
 		await this.#session.setFeatureTool("supervise", this.#owned.size > 0 ? new SuperviseTool(this) : undefined);
@@ -524,13 +521,16 @@ export class Supervisor {
 		});
 	}
 
-	/** An owned session by its id or title; refused for one not owned. */
+	/** An owned session by its id or title, or both as its heading shows them; refused for one not owned. */
 	#find(target: string): Owned {
 		const wanted = target.trim().toLowerCase();
 		const owned = [...this.#owned.values()];
 		const found =
-			owned.find(each => each.sessionId === target.trim()) ??
-			owned.find(each => nameOf(each, this.#peerOf(each)).toLowerCase() === wanted);
+			owned.find(each => wanted.includes(each.sessionId.toLowerCase())) ??
+			owned.find(each => {
+				const name = nameOf(each, this.#peerOf(each)).toLowerCase();
+				return wanted === name || wanted.startsWith(`${name} (`);
+			});
 		if (!found) {
 			const names = owned.map(each => nameOf(each, this.#peerOf(each))).join(", ");
 			throw new ToolError(`You do not own "${target}". You own: ${names || "nothing"}.`);
