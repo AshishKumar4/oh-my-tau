@@ -488,11 +488,17 @@ pub struct Waiting {
 	pub waits: Option<String>,
 	/// Of `waits`: only for its session to start, which is no problem.
 	pub starting: bool,
+	/// It can be changed where it stands, and taken back into the message field, now.
+	pub editable: bool,
+	pub can_take_back: bool,
 }
 
-impl From<copy::Pending> for Waiting {
-	fn from(message: copy::Pending) -> Self {
+impl From<conversation::Ours> for Waiting {
+	fn from(ours: conversation::Ours) -> Self {
+		let message = ours.message;
 		Self {
+			editable: ours.editable,
+			can_take_back: ours.can_take_back,
 			asks: message.asks(),
 			taken_back: message.taken_back,
 			waits: message.waits.as_ref().map(copy::Waits::sentence),
