@@ -54,7 +54,7 @@ import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
-import { bytesOf, isCount, PaneView, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
+import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
 const FEATURES: readonly string[] = ["terminals", "input-stream"];
@@ -168,10 +168,11 @@ export class HubClient {
 	/** Bytes of the client's commands in the stream, until they ran: the stream counts what it delivers. */
 	#commandBytes = 0;
 	/**
-	 * Commands that run, or ran and whose outcome was not told yet: the views hold their steps meanwhile, so that none
-	 * shows what a command did before the client heard how it went.
+	 * Commands that run, or ran and whose outcome was not told yet, within a step of starting: the views hold their
+	 * steps meanwhile, so that none shows what a command did before the client heard how it went. One that runs
+	 * longer, as a `run-shell` of a script, holds them no more: the screen is never more than a step late.
 	 */
-	#running = 0;
+	#holds = 0;
 	/** Answers of history lines that wait for the transport to take more, as the steps of views do. */
 	readonly #lines: (() => void)[] = [];
 	#closed: Promise<void> | undefined;
@@ -187,7 +188,7 @@ export class HubClient {
 	}
 
 	get holding(): boolean {
-		return this.#running > 0;
+		return this.#holds > 0;
 	}
 
 	/** Bytes that wait to reach the panes, or to run on them. */
@@ -201,11 +202,17 @@ export class HubClient {
 	 */
 	#run(command: string, to: Recipient, view: PaneView, told: (outcome: Outcome) => void): Ticket {
 		const bytes = Buffer.byteLength(command);
-		let isRunning = false;
 		this.#commandBytes += bytes;
+		let release: (() => void) | undefined;
 		const run = (pane: PaneRef) => {
-			isRunning = true;
-			this.#running++;
+			this.#holds++;
+			const timer = setTimeout(() => release?.(), STEP_MS);
+			release = () => {
+				release = undefined;
+				clearTimeout(timer);
+				this.#holds--;
+				for (const each of this.#views.values()) each.drained();
+			};
 			return this.#hub.workspace.port(pane).run(command, pane);
 		};
 		const ticket = this.#stream.act(run, to, view);
@@ -217,9 +224,7 @@ export class HubClient {
 			.then(outcome => {
 				this.#commandBytes -= bytes;
 				told(outcome);
-				if (!isRunning) return;
-				this.#running--;
-				for (const each of this.#views.values()) each.drained();
+				release?.();
 			});
 		return ticket;
 	}

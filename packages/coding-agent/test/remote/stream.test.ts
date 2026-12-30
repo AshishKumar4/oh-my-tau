@@ -121,6 +121,24 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 		expect(toldSplit).toBeLessThan(heardAt(wire, sent, frame => frame.v === "a" && Array.isArray(frame.size)));
 	}, 60_000);
 
+	it("lets the screen go on while a command runs long, and tells its outcome when it ran", async () => {
+		await using home = new Home();
+		const pane = await home.shell(["sh", "-c", "while :; do date +%s%N; sleep 0.05; done"]);
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env, true);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		const sent = wire.log.length;
+		view.send([{ c: "run-shell 'sleep 1'", n: 1 }], 0);
+		await wire.next(ranOf(1), 10_000);
+		const told = heardAt(wire, sent, ranOf(1));
+		// The pane wrote twenty times a second all along: its steps went on before the outcome came.
+		const steps = wire.log
+			.slice(sent, told)
+			.filter(({ from, frame }) => from === "hub" && frame.v === "a" && "n" in frame);
+		expect(steps.length).toBeGreaterThan(5);
+	}, 60_000);
+
 	it("says beside its end what went nowhere once its window was gone", async () => {
 		await using home = new Home();
 		const pane = await home.shell();
