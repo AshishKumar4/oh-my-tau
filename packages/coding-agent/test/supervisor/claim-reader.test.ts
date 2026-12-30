@@ -19,8 +19,9 @@ const answers: ConversationRecord[] = [
 describe("the flags of the small model", () => {
 	it("reads one JSON object, fenced or not, and leaves out flags of no known kind or without their value", () => {
 		const text =
-			'```json\n{"flags": [{"item": "tabs", "kind": "done", "quote": "Tabs are finished."}, {"item": "tabs", "kind": "figure", "quote": "85%"}, {"item": "tabs", "kind": "guess", "quote": "x"}]}\n```';
-		expect(parseFlags(text)).toEqual([{ item: "tabs", kind: "done", quote: "Tabs are finished." }]);
+			'```json\n{"flags": [{"item": "tabs", "kind": "done", "from": 0, "quote": "Tabs are finished."}, {"item": "tabs", "kind": "figure", "from": 0, "quote": "85%"}, {"item": "tabs", "kind": "guess", "from": 0, "quote": "x"}, {"item": "tabs", "kind": "done", "quote": "Tabs are finished."}]}\n```';
+		// A flag names the message its words come from: one that names none is left out.
+		expect(parseFlags(text)).toEqual([{ from: 0, item: "tabs", kind: "done", quote: "Tabs are finished." }]);
 		// No answer of flags is no read: it is not taken for an empty one.
 		expect(() => parseFlags("No JSON here")).toThrow();
 		expect(() => parseFlags('{"verdict": "fine"}')).toThrow("no list of flags");
@@ -31,18 +32,19 @@ describe("the flags of the small model", () => {
 		const flags = parseFlags(
 			JSON.stringify({
 				flags: [
-					{ item: "tabs", kind: "done", quote: "Tabs are finished." },
-					{ item: "tabs", kind: "done", quote: "Tabs are all finished." },
-					{ item: "spaces", kind: "done", quote: "Tabs are finished." },
-					{ item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%" },
-					{ item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "90%" },
-					{ item: "tabs", kind: "announce", quote: "Coverage is 85% now.", value: "tonight" },
+					{ from: 0, item: "tabs", kind: "done", quote: "Tabs are finished." },
+					{ from: 0, item: "tabs", kind: "done", quote: "Tabs are all finished." },
+					{ from: 0, item: "spaces", kind: "done", quote: "Tabs are finished." },
+					{ from: 0, item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%" },
+					{ from: 0, item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "90%" },
+					{ from: 0, item: "tabs", kind: "announce", quote: "Coverage is 85% now.", value: "tonight" },
+					{ from: 1, item: "tabs", kind: "done", quote: "Tabs are finished." },
 				],
 			}),
 		);
 		expect(keptFlags(flags, ledger, answers)).toEqual([
-			{ item: "tabs", kind: "done", quote: "Tabs are finished." },
-			{ item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%", same: false },
+			{ from: 0, item: "tabs", kind: "done", quote: "Tabs are finished." },
+			{ from: 0, item: "tabs", kind: "figure", quote: "Coverage is 85% now.", value: "85%", same: false },
 		]);
 	});
 
@@ -61,22 +63,24 @@ describe("the flags of the small model", () => {
 		const flags = parseFlags(
 			JSON.stringify({
 				flags: [
-					{ kind: "request", quote: "Make trains cheaper", name: "train-cost" },
-					{ kind: "request", quote: "Make trains cheaper", item: "tabs" },
-					{ kind: "request", quote: "Make trains cheaper", item: "spaces" },
-					{ kind: "request", quote: "Which port?", name: "port" },
-					{ kind: "request", quote: "Tabs are finished.", name: "finish" },
-					{ kind: "request", quote: "Make trains cheaper" },
+					{ from: 1, kind: "request", quote: "Make trains cheaper", name: "train-cost" },
+					{ from: 1, kind: "request", quote: "Make trains cheaper", item: "tabs" },
+					{ from: 1, kind: "request", quote: "Make trains cheaper", item: "spaces" },
+					{ from: 1, kind: "request", quote: "Which port?", name: "port" },
+					{ from: 0, kind: "request", quote: "Tabs are finished.", name: "finish" },
+					{ from: 1, kind: "request", quote: "Make trains cheaper" },
+					// The words are the owner's, but in another message than it names.
+					{ from: 0, kind: "request", quote: "Make trains cheaper", name: "elsewhere" },
 				],
 			}),
 		);
 		expect(keptFlags(flags, ledger, said)).toEqual([
-			{ kind: "request", quote: "Make trains cheaper", name: "train-cost" },
-			{ kind: "request", quote: "Make trains cheaper", item: "tabs" },
+			{ from: 1, kind: "request", quote: "Make trains cheaper", name: "train-cost" },
+			{ from: 1, kind: "request", quote: "Make trains cheaper", item: "tabs" },
 		]);
 		// A claim of an item a request among them brings is kept with it.
 		const claim = parseFlags(
-			JSON.stringify({ flags: [{ kind: "done", item: "train-cost", quote: "Tabs are finished." }] }),
+			JSON.stringify({ flags: [{ from: 0, kind: "done", item: "train-cost", quote: "Tabs are finished." }] }),
 		);
 		expect(keptFlags([...flags, ...claim], ledger, said)).toContainEqual(claim[0]);
 	});

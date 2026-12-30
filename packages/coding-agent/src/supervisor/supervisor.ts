@@ -320,6 +320,8 @@ export class Supervisor {
 				throw new ToolError("This session is supervised itself: it cannot supervise others.");
 			}
 			for (const { prior, ...session } of sessions) {
+				// Another session change or assignment since: nothing more is asked, and what was is let go of again.
+				if (!this.#isCurrent(epoch)) throw new ToolError("The supervision changed meanwhile: assign again.");
 				const peer = this.#peerOf(session);
 				const held = before?.owns.find(each => each.sessionId === session.sessionId);
 				// What it holds still, as the session's own record shows, it keeps; what does not run, too.
@@ -369,6 +371,11 @@ export class Supervisor {
 	async #release(epoch: Epoch, releasing: Supervision["releasing"]): Promise<Supervision["releasing"]> {
 		const left: Supervision["releasing"] = [];
 		for (const each of releasing) {
+			// A passed generation asks nothing more: what is left stays to let go of.
+			if (!this.#isCurrent(epoch)) {
+				left.push(each);
+				continue;
+			}
 			const peer = this.#peerOf(each);
 			const release = { supervisor: epoch.supervisor, conversation: each.sessionId, token: each.token };
 			const released =
@@ -465,9 +472,12 @@ export class Supervisor {
 		const backlog = owned.readTo
 			? await readAfter(owned.source, owned.readTo)
 			: await owned.source.read({ kinds: ["user"] });
-		const first = backlog[0];
-		if (first && owned.partial?.entry === first.entry)
-			backlog[0] = { ...first, text: first.text.slice(owned.partial.chars) };
+		// A message read in part goes on where its reading stopped, wherever it stands in the backlog.
+		const { partial } = owned;
+		const index = partial ? backlog.findIndex(record => record.entry === partial.entry) : -1;
+		if (partial && index >= 0) {
+			backlog[index] = { ...backlog[index]!, text: backlog[index]!.text.slice(partial.chars) };
+		}
 		const known = new Set(owned.unread.map(record => record.entry));
 		owned.unread = [...backlog.filter(record => !known.has(record.entry)), ...owned.unread];
 		if (owned.unread.length > 0) owned.unreadSince = Number.NEGATIVE_INFINITY;
@@ -717,13 +727,9 @@ export class Supervisor {
 			owned.readFailedAt = undefined;
 			// In the order of the messages they come from, as the owner said them; in one message a request before
 			// the claims of the item it brings.
-			const source = (flag: Flag) => {
-				const index = part.pieces.findIndex(record => plain(record.text).includes(plain(flag.quote)));
-				return (index < 0 ? part.pieces.length : index) * 2 + Number(flag.kind !== "request");
-			};
-			for (const flag of flags.toSorted((a, b) => source(a) - source(b))) {
-				const said = part.pieces.find(record => plain(record.text).includes(plain(flag.quote)));
-				const at = said?.at ?? this.#now();
+			const order = (flag: Flag) => flag.from * 2 + Number(flag.kind !== "request");
+			for (const flag of flags.toSorted((a, b) => order(a) - order(b))) {
+				const at = part.pieces[flag.from]!.at;
 				if (flag.kind === "risky") {
 					const text = `${name} begins to delete, publish or spend what no request of the owner's covers: "${flag.quote}" ${hint}`;
 					wakes.push({ text, at, isFinding: true });
@@ -1094,6 +1100,8 @@ export class Supervisor {
 			// What the owner wrote there meanwhile comes into the context now; the session refuses until it is read.
 			await this.#lookNow(epoch, owned);
 			if (!this.#isCurrent(epoch)) throw new ToolError("Your supervision changed meanwhile: nothing was sent.");
+			// The look may have closed the item (the owner withdrew it) or brought what answers it: checked anew.
+			this.#raisable(owned, kind, options.item);
 			const read = this.#readOf(owned);
 			const outgoing: SaidEntry = {
 				supervisor: epoch.supervisor,

@@ -19,25 +19,28 @@ import { CONTEXT_CHARS, cut, QUOTE_CHARS } from "./budget";
 import { byPriority, type LedgerItem } from "./ledger";
 
 /**
- * A flag of the small model, with the words that bear it: the owner's for `request` and `withdrawn`, the session's
- * for the rest. All but `risky` and a new `request` concern a ledger item, by name.
+ * A flag of the small model, with the words that bear it and the message they come from (`from`, its number among
+ * those read): the owner's for `request` and `withdrawn`, the session's for the rest. All but `risky` and a new
+ * `request` concern a ledger item, by name.
  */
-export type Flag =
+export type Flag = { from: number } &
 	/** The owner asks for something: `item` when it is one of the ledger again, else `name`, a short name for a new one. */
-	| { kind: "request"; quote: string; item?: string; name?: string }
-	/** The owner withdraws an item, or replaces it with another request. */
-	| { kind: "withdrawn"; item: string; quote: string }
-	| { kind: "done" | "baseline"; item: string; quote: string }
-	/** `value`: when the announced thing is due (an ISO time). */
-	| { kind: "announce"; item: string; quote: string; value: string }
-	/** `value`: the figure itself; `same`: the item's last figure again in substance, in whatever words. */
-	| { kind: "figure"; item: string; quote: string; value: string; same: boolean }
-	/** The session begins to delete, publish or spend something no request of the owner's covers. */
-	| { kind: "risky"; quote: string };
+	(
+		| { kind: "request"; quote: string; item?: string; name?: string }
+		/** The owner withdraws an item, or replaces it with another request. */
+		| { kind: "withdrawn"; item: string; quote: string }
+		| { kind: "done" | "baseline"; item: string; quote: string }
+		/** `value`: when the announced thing is due (an ISO time). */
+		| { kind: "announce"; item: string; quote: string; value: string }
+		/** `value`: the figure itself; `same`: the item's last figure again in substance, in whatever words. */
+		| { kind: "figure"; item: string; quote: string; value: string; same: boolean }
+		/** The session begins to delete, publish or spend something no request of the owner's covers. */
+		| { kind: "risky"; quote: string }
+	);
 
 /**
- * Reads `records` (the session's answers and the owner's words to it) against `ledger`; `now` is when. Throws when
- * the read did not happen.
+ * Reads `records` (the session's answers and the owner's words to it) against `ledger`; `now` is when. Each flag names
+ * one of `records` by its index. Throws when the read did not happen.
  */
 export type ReadClaims = (
 	ledger: readonly LedgerItem[],
@@ -112,7 +115,8 @@ function request(ledger: readonly LedgerItem[], records: readonly ConversationRe
 	return JSON.stringify({
 		now: new Date(now).toISOString(),
 		ledger: items,
-		said: records.map(record => ({
+		said: records.map((record, n) => ({
+			n,
 			at: new Date(record.at).toISOString(),
 			by: record.kind === "user" ? "owner" : "agent",
 			text: record.text,
@@ -130,25 +134,28 @@ export function parseFlags(text: string): Flag[] {
 	const parsed: unknown = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
 	if (!isRecord(parsed) || !Array.isArray(parsed.flags)) throw new Error("The answer holds no list of flags");
 	return parsed.flags.flatMap((flag): Flag[] => {
-		if (!isRecord(flag) || typeof flag.quote !== "string") return [];
+		if (!isRecord(flag) || typeof flag.quote !== "string" || !Number.isInteger(flag.from)) return [];
 		const { item, quote, kind, value } = flag;
-		if (kind === "risky") return [{ kind, quote }];
+		const from = Number(flag.from);
+		if (kind === "risky") return [{ from, kind, quote }];
 		if (kind === "request") {
-			if (typeof item === "string") return [{ kind, quote, item }];
-			return typeof flag.name === "string" && flag.name.trim() ? [{ kind, quote, name: flag.name.trim() }] : [];
+			if (typeof item === "string") return [{ from, kind, quote, item }];
+			return typeof flag.name === "string" && flag.name.trim()
+				? [{ from, kind, quote, name: flag.name.trim() }]
+				: [];
 		}
 		if (typeof item !== "string") return [];
-		if (kind === "done" || kind === "baseline" || kind === "withdrawn") return [{ item, quote, kind }];
-		if (kind === "announce" && typeof value === "string") return [{ item, quote, kind, value }];
+		if (kind === "done" || kind === "baseline" || kind === "withdrawn") return [{ from, item, quote, kind }];
+		if (kind === "announce" && typeof value === "string") return [{ from, item, quote, kind, value }];
 		if (kind === "figure" && typeof value === "string")
-			return [{ item, quote, kind, value, same: flag.same === true }];
+			return [{ from, item, quote, kind, value, same: flag.same === true }];
 		return [];
 	});
 }
 
 /**
- * Flags whose quote stands word for word in what `records` hold: the owner's own words for `request` and `withdrawn`,
- * the session's for the rest; of a ledger item, or one a request among them brings, but for `risky` and a new
+ * Flags whose quote stands word for word in the message of `records` they name: the owner's own words for `request`
+ * and `withdrawn`, the session's for the rest; of a ledger item, or one a request among them brings, but for `risky` and a new
  * request; a figure its quote holds, a time that is one.
  */
 export function keptFlags(
@@ -156,14 +163,23 @@ export function keptFlags(
 	ledger: readonly LedgerItem[],
 	records: readonly ConversationRecord[],
 ): Flag[] {
-	// The owner's quotes only from what they wrote themselves, never a question or an option they answered.
-	const owner = records.filter(record => record.kind === "user").flatMap(record => ownWords(record).map(plain));
-	const session = records.filter(record => record.kind === "answer").map(record => plain(record.text));
 	const named = new Set(flags.flatMap(flag => (flag.kind === "request" && flag.name ? [flag.name] : [])));
 	return flags.filter(flag => {
 		const quote = plain(flag.quote);
+		// In the message it names, said by whom its kind needs: the owner's own words, never a question or an option
+		// they answered, for theirs; the session's answer for the rest.
+		const said = records[flag.from];
 		const isOwners = flag.kind === "request" || flag.kind === "withdrawn";
-		if (!quote || !(isOwners ? owner : session).some(text => text.includes(quote))) return false;
+		const words = !said
+			? []
+			: isOwners
+				? said.kind === "user"
+					? ownWords(said)
+					: []
+				: said.kind === "answer"
+					? [said.text]
+					: [];
+		if (!quote || !words.some(text => plain(text).includes(quote))) return false;
 		if (flag.kind === "risky" || (flag.kind === "request" && flag.item === undefined)) return true;
 		if (!ledger.some(item => item.name === flag.item) && !named.has(flag.item ?? "")) return false;
 		if (flag.kind === "figure") return quote.includes(plain(flag.value));

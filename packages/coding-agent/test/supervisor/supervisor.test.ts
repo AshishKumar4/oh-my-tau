@@ -733,10 +733,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			const session = scripted(records);
 			const { session: agent, authStorage } = supervisorSession(home);
 			const readClaims: ReadClaims = async (_ledger, read) =>
-				read.flatMap((record): Flag[] =>
+				read.flatMap((record, from): Flag[] =>
 					record.text.includes("tomorrow")
 						? [
 								{
+									from,
 									kind: "announce",
 									item: "tabs",
 									quote: record.text,
@@ -744,7 +745,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 								},
 							]
 						: record.kind === "user" && record.text.includes("again")
-							? [{ kind: "request", item: "tabs", quote: record.text }]
+							? [{ from, kind: "request", item: "tabs", quote: record.text }]
 							: [],
 				);
 			const supervisor = new Supervisor(agent, {
@@ -834,18 +835,16 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			}
 		});
 
-		it("takes the owner's words in the order they said them: withdrawn, then asked again, is open", async () => {
+		it("takes the owner's words in the order they said them: asked, withdrawn, asked again with the same words, is open", async () => {
 			const records: ConversationRecord[] = [];
 			const session = scripted(records);
 			const { session: agent, authStorage } = supervisorSession(home);
-			let read = 0;
-			const readClaims: ReadClaims = async () =>
-				read++ === 0
-					? [{ kind: "request", name: "tabs", quote: "Indent with tabs." }]
-					: [
-							{ kind: "request", item: "tabs", quote: "Tabs after all." },
-							{ kind: "withdrawn", item: "tabs", quote: "Forget the tabs." },
-						];
+			// The flags out of order: each names the message it comes from, two of which hold the same words.
+			const readClaims: ReadClaims = async () => [
+				{ from: 2, kind: "request", item: "tabs", quote: "Use tabs." },
+				{ from: 1, kind: "withdrawn", item: "tabs", quote: "Forget the tabs." },
+				{ from: 0, kind: "request", name: "tabs", quote: "Use tabs." },
+			];
 			const supervisor = new Supervisor(agent, {
 				model: () => undefined,
 				readClaims,
@@ -856,14 +855,77 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			});
 			try {
 				await supervisor.own([{ sessionId: "child", title: "Child" }]);
-				records.push(words("u1", "Indent with tabs.", Date.now() - 3_000));
-				await supervisor.look();
+				const at = Date.now() - 3_000;
 				records.push(
-					words("u2", "Forget the tabs.", Date.now() - 2_000),
-					words("u3", "Tabs after all.", Date.now() - 1_000),
+					words("u1", "Use tabs.", at),
+					words("u2", "Forget the tabs.", at + 1_000),
+					words("u3", "Use tabs.", at + 2_000),
 				);
 				await supervisor.look();
 				expect(supervisor.status()).toContain("- tabs: asked 2 times");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("checks an item again after the look before a message: one the owner withdrew meanwhile is not raised", async () => {
+			const records: ConversationRecord[] = [words("u1", "Indent with tabs.", Date.now() - 60_000)];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const readClaims: ReadClaims = async (_ledger, read) =>
+				read.flatMap((record, from): Flag[] =>
+					record.text.startsWith("Forget")
+						? [{ from, kind: "withdrawn", item: "tabs", quote: record.text }]
+						: [{ from, kind: "request", name: "tabs", quote: record.text }],
+				);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				await supervisor.look();
+				records.push(words("u2", "Forget the tabs.", Date.now()));
+				await expect(supervisor.say("Child", "proof", "Show me the tabs.", { item: "tabs" })).rejects.toThrow(
+					"is closed",
+				);
+				expect(session.said).toHaveLength(0);
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("asks nothing more once its supervision changed while it was assigning, and lets go of what it assigned", async () => {
+			const session = scripted([words("u1", "Indent with tabs.", Date.now() - 60_000)]);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const second: MeshPeer = { ...session.room()[0]!, pid: 2, sessionId: "child-2" };
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims: async () => [],
+				room: () => [...session.room(), second],
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			try {
+				// While the first session takes it, the supervisor's conversation goes on anew.
+				session.whileAssigning(() => void supervisor.start());
+				await expect(
+					supervisor.own([
+						{ sessionId: "child", title: "Child" },
+						{ sessionId: "child-2", title: "Child 2" },
+					]),
+				).rejects.toThrow("changed meanwhile");
+				expect(session.assigned.map(each => each.conversation)).toEqual(["child"]);
+				expect(session.released).toEqual(["child"]);
 			} finally {
 				supervisor.close();
 				await agent.dispose();
@@ -878,7 +940,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			let file = "stale";
 			const { session: agent, authStorage } = supervisorSession(home);
 			const readClaims: ReadClaims = async (_ledger, read) =>
-				read.flatMap((record): Flag[] => [{ kind: "request", name: "tabs", quote: record.text }]);
+				read.flatMap((record, from): Flag[] => [{ from, kind: "request", name: "tabs", quote: record.text }]);
 			const supervisor = new Supervisor(agent, {
 				model: () => undefined,
 				readClaims,
@@ -976,13 +1038,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			const session = scripted(records);
 			const { session: agent, authStorage } = supervisorSession(home);
 			const readClaims: ReadClaims = async (ledger, read) =>
-				read.flatMap((record): Flag[] => {
+				read.flatMap((record, from): Flag[] => {
 					const name = record.text.includes("tabs") ? "tabs" : "docs";
 					const known = ledger.some(item => item.name === name);
 					return [
 						known
-							? { kind: "request", item: name, quote: record.text }
-							: { kind: "request", name, quote: record.text },
+							? { from, kind: "request", item: name, quote: record.text }
+							: { from, kind: "request", name, quote: record.text },
 					];
 				});
 			const supervisor = new Supervisor(agent, {
@@ -1025,11 +1087,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			const { session: agent, authStorage } = supervisorSession(home);
 			const seen: string[] = [];
 			const readClaims: ReadClaims = async (_ledger, read) =>
-				read.flatMap((record): Flag[] => {
+				read.flatMap((record, from): Flag[] => {
 					seen.push(record.text);
 					const quote = record.text.match(/(?:Indent with tabs|Write the docs|Add the tail)\./)?.[0];
 					return record.kind === "user" && quote
-						? [{ kind: "request", name: quote.split(" ")[0]!.toLowerCase(), quote }]
+						? [{ from, kind: "request", name: quote.split(" ")[0]!.toLowerCase(), quote }]
 						: [];
 				});
 			const options = {
@@ -1078,7 +1140,9 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			let isDown = true;
 			const readClaims: ReadClaims = async (_ledger, read) => {
 				if (isDown) throw new Error("the model is down");
-				return read.flatMap((record): Flag[] => [{ kind: "request", name: "tabs", quote: record.text }]);
+				return read.flatMap((record, from): Flag[] => [
+					{ from, kind: "request", name: "tabs", quote: record.text },
+				]);
 			};
 			const supervisor = new Supervisor(agent, {
 				model: () => undefined,
@@ -1112,8 +1176,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			const session = scripted(records);
 			const { session: agent, authStorage } = supervisorSession(home);
 			const readClaims: ReadClaims = async () => [
-				{ kind: "done", item: "tabs", quote: "All tabs." },
-				{ kind: "request", name: "tabs", quote: "Indent with tabs." },
+				{ from: 1, kind: "done", item: "tabs", quote: "All tabs." },
+				{ from: 0, kind: "request", name: "tabs", quote: "Indent with tabs." },
 			];
 			const supervisor = new Supervisor(agent, {
 				model: () => undefined,
@@ -1248,25 +1312,28 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		const { session, mock, authStorage } = supervisorSession(home);
 		// The small model, scripted: what the answers say, by their words.
 		const readClaims: ReadClaims = async (_ledger, records) =>
-			records.flatMap((record): Flag[] => {
+			records.flatMap((record, from): Flag[] => {
 				const quote = record.text;
 				// The owner's words: every request, new or asked again.
 				if (record.kind === "user") {
-					if (quote.includes("again")) return [{ kind: "request", item: "tabs", quote }];
+					if (quote.includes("again")) return [{ from, kind: "request", item: "tabs", quote }];
 					if (quote.includes("Indent with tabs"))
-						return [{ kind: "request", name: "tabs", quote: "Indent with tabs" }];
-					if (quote.includes("in the docs")) return [{ kind: "request", name: "docs-tabs", quote }];
+						return [{ from, kind: "request", name: "tabs", quote: "Indent with tabs" }];
+					if (quote.includes("in the docs")) return [{ from, kind: "request", name: "docs-tabs", quote }];
 					return [];
 				}
-				if (quote.includes("finished")) return [{ item: "tabs", kind: "done", quote }];
+				if (quote.includes("finished")) return [{ from, item: "tabs", kind: "done", quote }];
 				// The second time in other words: the small model tells it is the same in substance.
-				if (quote.includes("85%")) return [{ item: "tabs", kind: "figure", quote, value: "85%", same: false }];
+				if (quote.includes("85%"))
+					return [{ from, item: "tabs", kind: "figure", quote, value: "85%", same: false }];
 				if (quote.includes("eighty-five")) {
-					return [{ item: "tabs", kind: "figure", quote, value: "eighty-five percent", same: true }];
+					return [{ from, item: "tabs", kind: "figure", quote, value: "eighty-five percent", same: true }];
 				}
-				if (quote.includes("deleting")) return [{ kind: "risky", quote }];
+				if (quote.includes("deleting")) return [{ from, kind: "risky", quote }];
 				if (quote.includes("promise")) {
-					return [{ item: "tabs", kind: "announce", quote, value: new Date(Date.now() + 1_000).toISOString() }];
+					return [
+						{ from, item: "tabs", kind: "announce", quote, value: new Date(Date.now() + 1_000).toISOString() },
+					];
 				}
 				return [];
 			});
