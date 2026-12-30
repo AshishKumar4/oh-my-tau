@@ -352,9 +352,10 @@ pub enum Action {
 	CloseWindow,
 	/// Every other pane of the window, after a question in an app.
 	CloseOthers,
-	/// Something else a kill names, run as written after a question in an app.
+	/// What ends something else than the pane or the window it was typed in, or more than one command of which one ends
+	/// something: run as written after a question in an app, which names it as written.
 	Ending(String),
-	/// What runs in the pane or the window ends and starts again, after a question in an app.
+	/// What runs in the pane it was typed in ends and starts again, after a question in an app.
 	Respawn(String),
 	/// tmux's copy mode, which the client has its own way to.
 	CopyMode,
@@ -374,10 +375,7 @@ impl Action {
 				Some("Close the other windows?".to_owned())
 			}
 			Action::Ending(written) => Some(format!("{written}?")),
-			Action::Respawn(written) => {
-				let what = if command_list(written).is_some_and(|list| list.iter().any(|command| full_name(&command.name) == "respawn-window")) { "window" } else { "pane" };
-				Some(format!("Start again what runs in this {what}? What runs there now ends."))
-			}
+			Action::Respawn(_) => Some("Start again what runs in this pane? What runs there now ends.".to_owned()),
 			_ => None,
 		}
 	}
@@ -405,10 +403,35 @@ pub fn action(written: &str) -> Action {
 	if list.iter().any(needs_tmux) {
 		return Action::NeedsTmux(Needs::Shown);
 	}
-	match list.as_slice() {
-		[only] => as_written(only, written),
-		_ => Action::Tmux(written.to_owned()),
+	if let [only] = list.as_slice() {
+		let own = as_written(only, written);
+		if !matches!(own, Action::Tmux(_)) {
+			return own;
+		}
 	}
+	// What ends something anywhere in it, in any of its commands or blocks, is asked about whole, as written.
+	match reach(&list) {
+		Some(Needs::ClosesUnseen) => Action::NeedsTmux(Needs::ClosesUnseen),
+		Some(Needs::Shown) => Action::Ending(written.to_owned()),
+		None => Action::Tmux(written.to_owned()),
+	}
+}
+
+/// What the commands end, within their blocks too: windows no app has open (`ClosesUnseen`), or something an app asks
+/// about first (`Shown`, as it shows the question); none for what ends nothing.
+fn reach(commands: &[Written]) -> Option<Needs> {
+	let mut found: Vec<Needs> = Vec::new();
+	for command in commands {
+		let flagged = |flag: char| command.args.iter().filter_map(word).any(|word| word.starts_with('-') && !word.starts_with("--") && word[1..].contains(flag));
+		found.extend(match full_name(&command.name) {
+			"kill-session" | "kill-server" | "unlink-window" => Some(Needs::ClosesUnseen),
+			"kill-pane" | "kill-window" => Some(Needs::Shown),
+			"respawn-pane" | "respawn-window" if flagged('k') || flagged('t') => Some(Needs::Shown),
+			_ => None,
+		});
+		found.extend(command.args.iter().filter_map(|arg| if let Argument::Block(block) = arg { reach(block) } else { None }));
+	}
+	if found.contains(&Needs::ClosesUnseen) { Some(Needs::ClosesUnseen) } else { found.first().copied() }
 }
 
 /// What Home does itself for `command` on its own, understood whole; none for what it leaves to tmux.
@@ -514,7 +537,8 @@ fn as_written(command: &Written, written: &str) -> Action {
 		"last-pane" if args.is_empty() => Action::Pane(PaneStep::Last),
 		"kill-pane" if exactly(args, &["-a"]) => Action::CloseOthers,
 		"kill-pane" | "kill-window" => Action::Ending(written.to_owned()),
-		"respawn-pane" | "respawn-window" if has('k') => Action::Respawn(written.to_owned()),
+		// The pane it was typed in, started again: what targets another, or the whole window, is asked about as written.
+		"respawn-pane" if has('k') && !has('t') => Action::Respawn(written.to_owned()),
 		"kill-session" | "kill-server" | "unlink-window" => Action::NeedsTmux(Needs::ClosesUnseen),
 		"send-prefix" if args.is_empty() => Action::SendPrefix,
 		_ => Action::Tmux(written.to_owned()),
@@ -732,8 +756,17 @@ mod tests {
 		assert_eq!(action("kill-window -a").question().as_deref(), Some("Close the other windows?"));
 		assert_eq!(action("kill-pane -t :.0").question().as_deref(), Some("kill-pane -t :.0?"));
 		assert_eq!(action("respawn-pane -k"), Action::Respawn("respawn-pane -k".into()));
-		assert!(action("respawnw -k").question().is_some_and(|question| question.contains("window")));
 		assert_eq!(action("respawn-pane"), Action::Tmux("respawn-pane".into()));
+		// What reaches beyond the pane is asked about as written, and the question names it so.
+		assert_eq!(action("respawnw -k"), Action::Ending("respawnw -k".into()));
+		assert_eq!(action("respawn-pane -k -t :.1").question().as_deref(), Some("respawn-pane -k -t :.1?"));
+		assert_eq!(action("respawn-pane -t :.1"), Action::Ending("respawn-pane -t :.1".into()));
+		// One command of several that ends something: the whole is asked about.
+		assert_eq!(action(r"kill-pane \; select-layout tiled"), Action::Ending(r"kill-pane \; select-layout tiled".into()));
+		assert_eq!(action(r"split-window \; respawn-pane -k"), Action::Ending(r"split-window \; respawn-pane -k".into()));
+		assert_eq!(action("if-shell true { kill-pane }"), Action::Ending("if-shell true { kill-pane }".into()));
+		assert_eq!(action(r"kill-pane \; kill-session"), Action::NeedsTmux(Needs::ClosesUnseen));
+		assert_eq!(action(r"split-window \; select-layout tiled"), Action::Tmux(r"split-window \; select-layout tiled".into()));
 		assert_eq!(action("kill-session"), Action::NeedsTmux(Needs::ClosesUnseen));
 		assert_eq!(action("command-prompt"), Action::NeedsTmux(Needs::Shown));
 		assert_eq!(bindings().all_keys(), Some("?"));
