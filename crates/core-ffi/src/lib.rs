@@ -230,6 +230,7 @@ pub struct InLine {
 	pub kind: FollowWaitingKind,
 	pub message: Option<String>,
 	pub editable: bool,
+	pub can_take_back: bool,
 }
 
 #[uniffi::remote(Enum)]
@@ -799,6 +800,13 @@ impl Core {
 		let images = images.map(|images| images.into_iter().map(copy::Image::from).collect());
 		let update = self.update(|core| edited = core.edit(&id, text, images));
 		edited.map(|()| update)
+	}
+
+	/// Takes a message of ours out of the computer's line by its number: its words come back in `edits_not_taken`.
+	pub fn take_back(&self, id: String) -> Result<Update, EditError> {
+		let mut taken = Ok(());
+		let update = self.update(|core| taken = core.take_back(&id));
+		taken.map(|()| update)
 	}
 
 	/// The words of a change that did not take were given back to the user.

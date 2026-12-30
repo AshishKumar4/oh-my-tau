@@ -115,14 +115,25 @@ public final class Conversation {
 	/// - Parameter images: none keeps its pictures, an empty list takes them away, a list puts these in their place.
 	public func edit(_ id: String, to text: String, images: [Data]? = nil) async throws(EditError) {
 		let pictures = images.map { $0.map { Picture(data: $0, mimeType: "image/jpeg") } }
+		try await change { try $0.edit(id: id, text: text, images: pictures) }
+	}
+
+	/// Takes a message of ours out of the computer's line by its number; its whole words and pictures come back in
+	/// `editsNotTaken`. Throws when it cannot go now (`line[].canTakeBack` says when it can).
+	public func takeBack(_ id: String) async throws(EditError) {
+		try await change { try $0.takeBack(id: id) }
+	}
+
+	/// A change of a waiting message, in its turn: what it changed, or why it cannot go now.
+	private func change(_ work: @escaping @Sendable (Core) throws -> Update) async throws(EditError) {
 		let result: Result<Update, EditError> = await withCheckedContinuation { done in
 			queue.async { [core] in
 				do {
-					done.resume(returning: .success(try core.edit(id: id, text: text, images: pictures)))
+					done.resume(returning: .success(try work(core)))
 				} catch let error as EditError {
 					done.resume(returning: .failure(error))
 				} catch {
-					preconditionFailure("an edit throws only EditError: \(error)")
+					preconditionFailure("a change of a waiting message throws only EditError: \(error)")
 				}
 			}
 		}

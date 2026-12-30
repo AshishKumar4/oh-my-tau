@@ -1,10 +1,12 @@
 //! Writes the frames of a long conversation, to measure what crossing to the apps costs: generated, of the shape of a
 //! long session (entry kinds and sizes, tables, code, thousands of agents), or, given a file of compact entries, built
-//! from those. Usage: `conversation <folder> [entries.jsonl]`.
+//! from those. Usage: `conversation <folder> [--entries entries.jsonl] [--agents count]`.
 //!
 //! In the folder: `copy.json`, the app's copy of the conversation; `open.json`, the snapshot that follows it when the
-//! app opens; `long.json`, the whole conversation in one snapshot; `reply.jsonl`, a reply word by word; `entry.json`, an
-//! entry written; `status.json`, a status in which one agent changed.
+//! app opens; `long.json`, the whole conversation in one snapshot, and `long-early.json` as an early follow answers it,
+//! with `agentChanges`; `reply.jsonl`, a reply word by word; `entry.json`, an entry written; `status.json`, a status in
+//! which one agent changed, all named, and `status-early.json` with that one alone; `field.json`, a status in which one
+//! field changed.
 
 use std::fmt::Write;
 use std::fs;
@@ -23,7 +25,7 @@ const THINKING: [usize; 3] = [231, 683, 4_134];
 const ARGUMENTS: [usize; 3] = [494, 814, 2_074];
 /// The start and end of an output the computer keeps of a tool's result.
 const OUTPUT: usize = 360;
-/// The agents a status names, worst case.
+/// The agents a status names, worst case, unless told otherwise.
 const AGENTS: usize = 9_000;
 /// What the app keeps, and the first page follow sends.
 const KEPT: usize = 80;
@@ -129,8 +131,8 @@ fn entry(seeded: &mut Seeded, number: usize) -> Value {
 	}
 }
 
-fn agents(seeded: &mut Seeded) -> Vec<Value> {
-	(0..AGENTS)
+fn agents(seeded: &mut Seeded, count: usize) -> Vec<Value> {
+	(0..count)
 		.map(|number| {
 			json!({
 				"id": format!("{number}-Agent{number}"),
@@ -185,10 +187,20 @@ fn snapshot(entries: &[Value], reset: bool, has_more: bool, status: &Value, repl
 }
 
 fn main() {
+	let usage = "usage: conversation <folder> [--entries entries.jsonl] [--agents count]";
 	let mut arguments = std::env::args().skip(1);
-	let folder = PathBuf::from(arguments.next().expect("usage: conversation <folder> [entries.jsonl]"));
+	let folder = PathBuf::from(arguments.next().expect(usage));
+	let (mut from, mut count) = (None, AGENTS);
+	while let Some(option) = arguments.next() {
+		let value = arguments.next().expect(usage);
+		match option.as_str() {
+			"--entries" => from = Some(value),
+			"--agents" => count = value.parse().expect("a number of agents"),
+			_ => panic!("{usage}"),
+		}
+	}
 	let mut seeded = Seeded(0x5EED_0F0A);
-	let entries: Vec<Value> = match arguments.next() {
+	let entries: Vec<Value> = match from {
 		Some(file) => fs::read_to_string(&file)
 			.expect("the file of entries")
 			.lines()
@@ -198,11 +210,14 @@ fn main() {
 		None => (0..ENTRIES).map(|number| entry(&mut seeded, number)).collect(),
 	};
 	let reply_frames = reply(&mut seeded);
-	let all = agents(&mut seeded);
+	let all = agents(&mut seeded, count);
 	let whole = status(all.clone());
 	let mut changed = all;
-	changed[AGENTS / 2]["doing"] = Value::from("reads the next file");
+	changed[count / 2]["doing"] = Value::from("reads the next file");
+	let one = changed[count / 2].clone();
 	let one_changed = status(changed);
+	let mut early = snapshot(&entries, true, true, &whole, None);
+	early["snapshot"]["agentChanges"] = Value::from(true);
 	let first = entries.len() - FIRST_PAGE;
 	let kept = &entries[first - KEPT..first];
 	let leaf = kept.last().and_then(|entry| entry["id"].as_str()).expect("an entry id");
@@ -213,6 +228,9 @@ fn main() {
 		("long.json", snapshot(&entries, true, true, &whole, None)),
 		("entry.json", written),
 		("status.json", json!({"type": "status", "status": one_changed})),
+		("long-early.json", early),
+		("status-early.json", json!({"type": "status", "status": {"agents": [one]}})),
+		("field.json", json!({"type": "status", "status": {"contextPercent": 42}})),
 	];
 	fs::create_dir_all(&folder).expect("the folder");
 	for (name, value) in files {
