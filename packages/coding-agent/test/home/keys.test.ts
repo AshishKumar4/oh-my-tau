@@ -520,6 +520,9 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			await until(async () => (await pid()) !== first, "the pane respawned");
 			await Bun.sleep(800);
 			expect(await showing(lab, "=work:", "TYPED")).toBe(false);
+			// The program that took the pane over, of the same size, shows, and takes what is typed.
+			pty.type("into-the-new-one");
+			await until(() => showing(lab, "=work:", "into-the-new-one"), "the typing in the new program");
 		},
 		TEST_MS,
 	);
@@ -640,6 +643,117 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			await until(async () => (await layoutOf(lab, "=big:")) === before, "the owner's split back");
 			const zoomed = await lab.tmux(["display-message", "-p", "-t", "=big:", "#{window_zoomed_flag} #{pane_index}"]);
 			expect(zoomed.trim()).toBe("1 0");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"goes on from where the first of two keys of the prefix and n led, to a window Home has not listed yet too",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"first",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("A"),
+			]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "second", "--", ...program("B")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("first");
+			await home.open();
+			await until(() => pty.sees("A"), "the first window");
+			// The prefix, and Home's keys read for it.
+			pty.type(PREFIX);
+			await Bun.sleep(1000);
+			// A third window, which Home's list has not yet: two keys to the next window and typing, all at once.
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "third", "--", ...program("C")]);
+			pty.type(`n${PREFIX}ntyped`);
+			await until(() => showing(lab, "=work:third", "typed"), "the typing in the third window");
+			for (const window of ["first", "second"]) expect(await showing(lab, `=work:${window}`, "typed")).toBe(false);
+			await until(() => pty.sees("C"), "Home in the third window");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"pastes into the pane clicked last while a key's script runs, also the one the frame showed active",
+		async () => {
+			await using lab = new Lab();
+			const started = lab.path("started");
+			fs.writeFileSync(lab.path("tmux.conf"), `bind-key R run-shell "touch ${started}; sleep 2"\n`);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"two",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("LEFT"),
+			]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:", "--", ...program("RIGHT")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("two");
+			await home.open();
+			await until(() => pty.sees("RIGHT"), "both panes");
+			// The panes at Home's size, as the frame shows them then.
+			await until(async () => (await windowState(lab, "=work:")) === "123x40 marked manual", "Home's size");
+			await Bun.sleep(500);
+			// Where a pane shows `text`, right of the sidebar, which may name the programs too.
+			const at = (text: string) => {
+				const row = pty.rows().findIndex(line => line.indexOf(text, 37) >= 0);
+				return [pty.rows()[row]!.indexOf(text, 37) + 1, row + 1] as const;
+			};
+			const [rightX, rightY] = at("RIGHT");
+			const [leftX, leftY] = at("LEFT");
+			pty.type(`${PREFIX}R`);
+			await until(() => fs.existsSync(started), "the script running");
+			// The right pane, then the left one again, which the frame still shows active, and a paste.
+			pty.type(press(rightX, rightY) + release(rightX, rightY));
+			pty.type(press(leftX, leftY) + release(leftX, leftY));
+			pty.type("\x1b[200~pasted\x1b[201~");
+			await until(() => showing(lab, "=work:.0", "pasted"), "the paste in the left pane");
+			expect(await showing(lab, "=work:.1", "pasted")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"quits after typing into a window that could not open, its only pane dead before its first picture",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "stays", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "dead", "--", "sh", "-c", "sleep 1"]);
+			await lab.tmux(["set-option", "-w", "-t", "=work:dead", "remain-on-exit", "on"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.select("dead");
+			await until(
+				async () => (await lab.tmux(["display-message", "-p", "-t", "=work:dead", "#{pane_dead}"])).trim() === "1",
+				"the pane dead",
+			);
+			// In, and typing at once: before a picture of it, which finds its only pane dead.
+			pty.type("\rtyped-before-it-showed");
+			await until(() => home.inSidebar(), "the sidebar, the window not opened", 20_000);
+			// What is typed right after a window ended was meant for it: a moment later, q quits.
+			await Bun.sleep(1000);
+			pty.type("q");
+			const quit = await Promise.race([home.child.exited.then(() => true), Bun.sleep(8_000).then(() => false)]);
+			expect(quit).toBe(true);
 		},
 		TEST_MS,
 	);

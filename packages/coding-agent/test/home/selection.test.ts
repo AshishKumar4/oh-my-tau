@@ -338,10 +338,10 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		// A new picture comes; the frame of it has not gone out when the user presses.
 		window.replace("second picture");
 		screen.view(40, 5, theme, edge);
-		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0);
+		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0, false);
 		expect(screen.isHolding).toBe(true);
-		screen.mouse({ ...left, action: "drag", row: 0, col: 4 }, 0, 4);
-		screen.mouse({ ...left, action: "release", row: 0, col: 4 }, 0, 4);
+		screen.mouse({ ...left, action: "drag", row: 0, col: 4 }, 0, 4, false);
+		screen.mouse({ ...left, action: "release", row: 0, col: 4 }, 0, 4, false);
 		expect(copies).toEqual(["first"]);
 		expect(screen.isHolding).toBe(false);
 	});
@@ -391,8 +391,8 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		// Another program takes the pane over; a frame of it is drawn, and has not gone to the terminal yet.
 		window.respawn(`new program${mouse}`);
 		screen.view(40, 5, theme, edge);
-		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1);
-		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1);
+		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1, false);
+		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1, false);
 		// Home takes it for the pane the frame the user saw showed active.
 		screen.key({ id: "a", text: "a", kind: "press" }, { to: { pane: screen.activeSeen()! } });
 		await Bun.sleep(1);
@@ -400,8 +400,8 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		expect(window.got).toEqual(["text a"]);
 		expect(window.pids).toEqual([1]);
 		screen.commit();
-		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1);
-		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1);
+		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1, false);
+		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1, false);
 		await Bun.sleep(1);
 		expect(window.got).toEqual(["text a", "press", "release"]);
 		expect(window.pids).toEqual([1, 2, 2]);

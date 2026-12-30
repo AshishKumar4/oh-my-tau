@@ -68,7 +68,9 @@ type Body =
 	| { readonly kind: "typed"; readonly typed: Typed }
 	| { readonly kind: "command"; readonly run: Run }
 	| { readonly kind: "skip" }
-	| { readonly kind: "slot"; readonly filled: PromiseWithResolvers<void> };
+	| { readonly kind: "slot"; readonly filled: PromiseWithResolvers<void> }
+	/** Withdrawn while it waited: it goes nowhere, and was told so. */
+	| { readonly kind: "dropped" };
 
 interface Entry<Origin> {
 	readonly to: Recipient;
@@ -182,6 +184,29 @@ export class InputStream<Origin> {
 		this.#settleIdleOf();
 	}
 
+	/**
+	 * What of `origin` still waits goes nowhere, what it typed too: each entry is told to it as dropped, as one whose pane
+	 * ended is, a command fails as given up, and who waits until nothing of it is left hears so. What is on its way goes on.
+	 */
+	withdraw(origin: Origin): void {
+		for (const entry of this.#queue) {
+			if (entry.origin !== origin || entry.body.kind === "dropped") continue;
+			const was = entry.body;
+			entry.body = { kind: "dropped" };
+			this.#waiting -= entry.bytes;
+			entry.bytes = 0;
+			if (was.kind === "slot") was.filled.resolve();
+			if (was.kind === "command") {
+				entry.told?.ran.reject(new LeftError());
+				entry.told?.keys.resolve(undefined);
+				continue;
+			}
+			this.#settleTyped([entry], undefined);
+			if (was.kind !== "skip") this.#dropped(origin);
+		}
+		this.#settleIdleOf();
+	}
+
 	/** Whether nothing it took waits or is on its way. */
 	get isIdle(): boolean {
 		return !this.#pumping && this.#queue.length === 0;
@@ -208,7 +233,8 @@ export class InputStream<Origin> {
 	 * a command or a place of an origin that left, which runs or holds nothing more.
 	 */
 	#holds(origin: Origin): boolean {
-		const isOf = (entry: Entry<Origin>) => entry.origin === origin && (!entry.left || entry.body.kind === "typed");
+		const isOf = (entry: Entry<Origin>) =>
+			entry.origin === origin && entry.body.kind !== "dropped" && (!entry.left || entry.body.kind === "typed");
 		return this.#queue.some(isOf) || this.#onTheWay.some(entry => entry.origin === origin);
 	}
 
@@ -257,8 +283,13 @@ export class InputStream<Origin> {
 			for (let head = this.#queue[0]; head; head = this.#queue[0]) {
 				// A place the client has not filled yet: what stands behind it waits with it.
 				if (head.body.kind === "slot") await head.body.filled.promise;
-				const pane = await this.#paneOf(head.to);
+				const pane = head.body.kind === "dropped" ? undefined : await this.#paneOf(head.to);
 				const { body } = head;
+				// Withdrawn, as it waited or meanwhile: it was told so already.
+				if (body.kind === "dropped") {
+					this.#queue.shift();
+					continue;
+				}
 				if (body.kind === "command") {
 					this.#queue.shift();
 					this.#onTheWay = [head];

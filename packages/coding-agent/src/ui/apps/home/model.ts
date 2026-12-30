@@ -706,21 +706,33 @@ export class HomeModel {
 		this.#closing = true;
 		const screens = [this.#shown.peek(), this.#pending.peek()].flatMap(held => (held ? [held.screen] : []));
 		for (const screen of screens) this.#retire(screen);
+		// A command of the user's that runs on, or waits, from any window, ends with Home.
+		this.#stream.leave();
 		// A start on its way opens nothing any more; it is waited for, beside the windows giving their size back.
 		await Promise.allSettled([...this.#starting, ...this.#retired]);
 		await this.#stream.close();
 	}
 
-	/** Lets go of `screen`, which Home waits for as it closes; what waited for its first frame goes nowhere. */
+	/** Lets go of `screen`, which Home waits for as it closes. */
 	#retire(screen: WindowScreen): void {
-		if (this.#firstFrame?.shown.screen === screen) {
-			this.#firstFrame.settle(undefined);
-			this.#firstFrame = undefined;
-		}
+		this.#gone(screen);
 		screen.close();
 		const closed = screen.closed.catch(() => undefined);
 		this.#retired.add(closed);
 		void closed.finally(() => this.#retired.delete(closed));
+	}
+
+	/**
+	 * `screen` ends, as Home lets go of it or as it ended by itself, could not open or go on: what waited for its first
+	 * frame goes nowhere, and so does what waited for the keys in it, the window shown, their places given up. Every way
+	 * a window's screen ends comes here.
+	 */
+	#gone(screen: WindowScreen): void {
+		if (this.#firstFrame?.shown.screen === screen) {
+			this.#firstFrame.settle(undefined);
+			this.#firstFrame = undefined;
+		}
+		if (this.#shown.peek()?.screen === screen) this.#dropWaiting();
 	}
 
 	/**
@@ -779,6 +791,7 @@ export class HomeModel {
 	 * again by looking, only by going in.
 	 */
 	#ended(entry: Shown, error?: unknown): void {
+		this.#gone(entry.screen);
 		const why = error === undefined ? undefined : toError(error).message;
 		if (why) this.#failure.set({ key: entry.key, why });
 		if (this.#pending.peek() === entry) this.#pending.set(undefined);
@@ -1335,7 +1348,7 @@ export class HomeModel {
 				this.#hidePrefixPanel();
 			}
 		}
-		const selected = shown.screen.mouse(event, row, col);
+		const selected = shown.screen.mouse(event, row, col, this.#behind !== undefined);
 		if (selected) this.#track(selected, shown);
 	}
 
@@ -1388,8 +1401,8 @@ export class HomeModel {
 		const { screen } = shown;
 		switch (action.kind) {
 			case "run": {
-				const ticket = this.#userCommand(shown, into => screen.run(action.written, into));
-				return this.#follow(ticket, shown, !isSidebar);
+				this.#userCommand(shown, into => this.#follow(screen.run(action.written, into), into, !isSidebar));
+				return;
 			}
 			case "zoom": {
 				// The pane alone: tmux's zoom among the panes, and Home's of the window, as tmux has it after.
@@ -1422,10 +1435,14 @@ export class HomeModel {
 			}
 			case "window": {
 				const which = action.which;
-				const ticket = this.#userCommand(shown, into =>
-					screen.act(pane => this.#lookFor(shown, which, pane), into),
+				this.#userCommand(shown, into =>
+					this.#follow(
+						screen.act(pane => this.#lookFor(shown, which, pane), into),
+						into,
+						!isSidebar,
+					),
 				);
-				return this.#follow(ticket, shown, !isSidebar);
+				return;
 			}
 			case "keys":
 				return this.prefixPanel.set("all");
@@ -1454,24 +1471,33 @@ export class HomeModel {
 	}
 
 	/**
-	 * After a command of the user's: where tmux has the keys is where Home is, another window too, as tmux's client
-	 * would follow it; in it when the user was `inside`, else beside the sidebar.
+	 * After a command of the user's, which went `into` the stream: where tmux has the keys is where Home is, another
+	 * window too, as tmux's client would follow it, while Home shows the window the command ran in; in it when the user
+	 * was `inside`, else beside the sidebar. Answers `ticket`.
 	 */
-	#follow(ticket: Ticket, shown: Shown, inside: boolean): void {
+	#follow(ticket: Ticket, into: Into, inside: boolean): Ticket {
 		ticket.ran.then(
-			answer => void this.#followTo(answer, ticket, shown, inside),
+			answer => void this.#followTo(answer, ticket, into, inside),
 			(error: unknown) => this.#told(error),
 		);
+		return ticket;
 	}
 
-	async #followTo(answer: Answer, ticket: Ticket, shown: Shown, inside: boolean): Promise<void> {
-		if (answer.terminal === shown.key || this.#shown.peek() !== shown) return;
+	async #followTo(answer: Answer, ticket: Ticket, into: Into, inside: boolean): Promise<void> {
+		// The window the command ran in: where the keys were as the stream came to it, after a command before it too.
+		const ranIn = "pane" in into.to ? into.to.pane : await into.to.behind.keys;
+		const shown = this.#shown.peek();
+		if (!shown || answer.terminal === shown.key || shown.key !== ranIn?.id.replace(/%\d+$/, "")) return;
 		let row = this.#all().find(each => each.window?.id === answer.terminal);
 		if (!row) {
 			await this.#readWindows();
 			row = this.#all().find(each => each.window?.id === answer.terminal);
 		}
-		if (row && this.#shown.peek() === shown) return this.#goTo(row, inside && this.focus.peek() === "window");
+		if (row && this.#shown.peek() === shown) {
+			// What the user did after the command goes on where it led, though Home lets go of this window.
+			shown.screen.led();
+			return this.#goTo(row, inside && this.focus.peek() === "window");
+		}
 		// No frame of that window will come: what the user does next is for what they see.
 		const behind = this.#behind;
 		if (behind?.ticket === ticket) {
@@ -1481,45 +1507,53 @@ export class HomeModel {
 	}
 
 	/**
-	 * Another window, by Home's own looking, which changes nothing in tmux: the next or previous of the session by
-	 * tmux's order of them, round; the last one the user went into in the session; or the one of a number. A session of
-	 * one window goes on through the sidebar. Answers where tmux has the keys in that window; `pane`'s, for none to go
-	 * to; fails for a number the session has no window of.
+	 * Another window, by Home's own looking, which changes nothing in tmux, from the window of `pane`, where the keys are
+	 * as the stream comes to it, which a command before may have led to: the next or previous of its session by tmux's
+	 * order of them, round; the last one the user went into in the session; or the one of a number. A session of one
+	 * window goes on through the sidebar. Answers where tmux has the keys in that window, once Home lists it, its list
+	 * read anew for one tmux has and the list not yet; fails for a window there is none of: it never stays in its place.
 	 */
 	async #lookFor(shown: Shown, which: "next" | "previous" | "last" | number, pane: PaneRef): Promise<Answer> {
-		const of = shown.row.window;
-		const stay: Answer = { terminal: shown.key, pane, zoomed: false };
-		if (!of) return stay;
-		const rowOf = (id: string | undefined) => this.#all().find(row => row.window?.id === id);
-		const listedAnswer = (row: HomeRow | undefined): Answer | undefined => {
-			const window = row?.window;
-			const active = window?.panes.find(each => each.active) ?? window?.panes[0];
-			return window && active && { terminal: window.id, pane: { id: active.id, pid: active.pid }, zoomed: false };
+		const from = pane.id.replace(/%\d+$/, "");
+		const listed = (id: string) => this.#all().flatMap(row => (row.window?.id === id ? [row.window] : []))[0];
+		const windowOf = async (id: string): Promise<TerminalWindow> => {
+			if (!listed(id)) await this.#readWindows();
+			const window = listed(id);
+			if (!window) throw new Error("That window is gone.");
+			return window;
 		};
+		const answerOf = (window: TerminalWindow): Answer | undefined => {
+			const active = window.panes.find(each => each.active) ?? window.panes[0];
+			return active && { terminal: window.id, pane: { id: active.id, pid: active.pid }, zoomed: false };
+		};
+		const of = await windowOf(from);
 		if (which === "last") {
-			const went = this.#wentInto.get(sessionKeyOf(of)) ?? [];
-			return listedAnswer(rowOf(went.filter(id => id !== of.id && rowOf(id)).at(-1))) ?? stay;
-		}
-		const windows = await shown.screen.window.sessionWindows();
-		const answerOf = (window: (typeof windows)[number] | undefined) =>
-			window && rowOf(window.id) ? { terminal: window.id, pane: window.active, zoomed: false } : undefined;
-		if (typeof which === "number") {
-			const answer = answerOf(windows.find(window => window.index === which));
-			if (!answer) throw new Error(`This tmux session has no window ${which}.`);
+			const last = (this.#wentInto.get(sessionKeyOf(of)) ?? []).filter(id => id !== from).at(-1);
+			const answer = last && answerOf(await windowOf(last));
+			if (!answer) throw new Error("This tmux session has no last window.");
 			return answer;
 		}
-		const step = which === "next" ? 1 : -1;
-		if (windows.length > 1) {
-			const at = windows.findIndex(window => window.id === of.id);
-			return answerOf(windows[(at + step + windows.length) % windows.length]) ?? stay;
+		const windows = await shown.screen.window.sessionWindows();
+		const toWindow = async (window: (typeof windows)[number]): Promise<Answer> => {
+			await windowOf(window.id);
+			return { terminal: window.id, pane: window.active, zoomed: false };
+		};
+		if (typeof which === "number") {
+			const window = windows.find(each => each.index === which);
+			if (!window) throw new Error(`This tmux session has no window ${which}.`);
+			return toWindow(window);
 		}
-		const listed = this.rows();
-		const at = listed.findIndex(row => row.key === shown.row.key);
-		for (let next = at + step; next >= 0 && next < listed.length; next += step) {
-			const answer = listedAnswer(listed[next]);
+		const step = which === "next" ? 1 : -1;
+		const at = windows.findIndex(window => window.id === from);
+		if (at >= 0 && windows.length > 1) return toWindow(windows[(at + step + windows.length) % windows.length]!);
+		const rows = this.rows();
+		const row = rows.findIndex(each => each.window?.id === from);
+		for (let next = row + step; row >= 0 && next >= 0 && next < rows.length; next += step) {
+			const window = rows[next]!.window;
+			const answer = window && answerOf(window);
 			if (answer) return answer;
 		}
-		return stay;
+		throw new Error(`There is no ${which} window.`);
 	}
 
 	#edit(id: string, text: string | undefined): boolean {
@@ -1583,7 +1617,7 @@ export class HomeModel {
 				if (held && row) {
 					this.open(row);
 					const pane = held.screen.paneAt(event.row, event.col - window.left);
-					const selected = pane && held.screen.select(pane);
+					const selected = pane && held.screen.select(pane, this.#behind !== undefined);
 					if (selected) this.#track(selected, held);
 				} else this.#typedAt = performance.now();
 				return true;
