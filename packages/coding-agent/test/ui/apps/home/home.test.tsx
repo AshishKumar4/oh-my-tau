@@ -1319,25 +1319,20 @@ test("the back key leaves a command that never ends, and gives it up with what w
 	expect(home.typed).toEqual(["%5 b"]);
 });
 
-test("from a sidebar that covers all of the window, the prefix and n go to the next window, and again", async () => {
-	const home = await open([], [windowOf(1), windowOf(2), windowOf(3)], 36);
-	await home.frame();
-	expect(home.model.current()?.window?.id).toBe("@1");
-	await home.press("ctrl+b", "n", "ctrl+b", "n");
-	await home.frame();
-	await home.frame();
-	expect(home.model.current()?.window?.id).toBe("@3");
-});
-
 test("what waits for a window that cannot open goes nowhere, and Home goes on", async () => {
 	const home = await open([], [windowOf(1), windowOf(2), windowOf(3)]);
 	home.noted.refuses = "@2";
+	await home.press("enter");
 	home.screen();
-	for (const id of ["ctrl+b", "n", "ctrl+b", "n"]) home.pressUnseen(id);
+	// To the next window, which cannot open, and a key at once.
+	for (const id of ["ctrl+b", "n", "a"]) home.pressUnseen(id);
 	await home.frame();
 	await home.frame();
-	expect(home.model.current()?.window?.id).toBe("@2");
-	expect(home.model.notice()?.text).toContain("went nowhere");
+	expect(home.typed).toEqual([]);
+	expect(home.model.focus()).toBe("sidebar");
+	expect(home.model.notice()?.text).toContain("sends what is typed to all its panes");
+	// What comes at once after was typed for that window too; a while later the sidebar takes keys again.
+	await Bun.sleep(600);
 	await home.press("down");
 	expect(home.model.current()?.window?.id).toBe("@3");
 });

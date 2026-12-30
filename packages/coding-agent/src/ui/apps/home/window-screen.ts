@@ -211,15 +211,6 @@ export class WindowScreen {
 		}
 	}
 
-	/**
-	 * A frame went to the terminal that shows none of the window, as the sidebar covers all of it: nothing the mouse
-	 * points at is of it, and typing goes to the pane tmux has active.
-	 */
-	commitCovered(): void {
-		const layout = this.window.layout();
-		this.#seen = { places: [], active: layout.active, layout };
-	}
-
 	/** Whether the frame the user saw last shows `pane`, with the process it runs. */
 	shows(pane: PaneRef): boolean {
 		return this.#seen.places.some(place => isSamePane(place.ref, pane));

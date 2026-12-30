@@ -344,7 +344,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 	);
 
 	it(
-		"reads the user's keys as the prefix comes, the session's own prefix too, and in the sidebar acts for the window shown",
+		"reads the user's keys as the prefix comes, and the session's own prefix too",
 		async () => {
 			await using lab = new Lab();
 			const program = (name: string) => ["-n", name, "--", "sh", "-c", `printf 'in ${name}'; exec cat`];
@@ -353,14 +353,10 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 			await using pty = new Pty(160, 40);
 			await using home = new Home(lab, pty);
 			await home.listing("first");
-			// In the sidebar, the window shown beside it: the prefix and n show the next window of the session, the focus
-			// staying.
-			await until(() => pty.sees("in first"), "the first window beside the sidebar");
-			pty.type(`${PREFIX}n`);
-			await home.listing("second");
-			await until(() => pty.sees("in second"), "the second window beside the sidebar");
-			expect(home.inSidebar()).toBe(true);
 			await home.open();
+			await until(() => pty.sees("in first"), "the first window");
+			pty.type(`${PREFIX}n`);
+			await until(() => pty.sees("in second"), "the second window");
 			// Bound while Home is open, in the session's prefix.
 			await lab.tmux(["bind-key", "Y", "split-window", "-h"]);
 			await lab.tmux(["set-option", "-t", "work", "prefix", "C-a"]);

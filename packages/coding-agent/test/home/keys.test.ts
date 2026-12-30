@@ -977,7 +977,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 	);
 
 	it(
-		"goes to the next window five seconds after a key's script that never ends, with what is typed after it",
+		"waits behind a key's script that never ends as tmux does, with the next window and what is typed after it, until the back key gives all of it up",
 		async () => {
 			await using lab = new Lab();
 			const started = lab.path("started");
@@ -1004,10 +1004,16 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			await until(() => pty.sees("AAA"), "the first window");
 			pty.type(`${PREFIX}R`);
 			await until(() => fs.existsSync(started), "the script running");
-			const at = performance.now();
 			pty.type(`${PREFIX}ntyped`);
-			await until(() => showing(lab, "=work:second", "typed"), "the typing in the next window", 15_000);
-			expect(performance.now() - at).toBeGreaterThan(4_000);
+			await Bun.sleep(6_000);
+			expect(pty.sees("BBB")).toBe(false);
+			for (const window of ["=work:first", "=work:second"]) expect(await showing(lab, window, "typed")).toBe(false);
+			// Out of the window at once, and back in: nothing waits any more.
+			await home.back();
+			await until(() => pty.sees("went nowhere"), "Home saying what was given up");
+			await home.open();
+			pty.type("free");
+			await until(() => showing(lab, "=work:first", "free"), "the typing after the back key");
 			expect(await showing(lab, "=work:first", "typed")).toBe(false);
 		},
 		TEST_MS,

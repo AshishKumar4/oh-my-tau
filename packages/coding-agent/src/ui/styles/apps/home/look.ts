@@ -668,7 +668,6 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 		pane: shown,
 		paneRow,
 		layout,
-		covered: shownColumns === 0,
 		covers: [...covers, ...keysCover],
 		acts: shownActs,
 		asks,
