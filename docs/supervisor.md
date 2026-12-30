@@ -4,7 +4,7 @@ A supervisor is an ordinary terminal session that owns other sessions and keeps 
 
 ## Owning
 
-`/supervise` lists the running sessions. `/supervise 1, 3` or `/supervise dew, Lab-Main` owns those, in place of the ones before; `/supervise off` owns none. The supervisor's journal keeps what it owns by each session's conversation id (a `supervision` entry), so a restart or `/resume` on either side changes nothing. A supervisor tells the room what it owns (`owns` in its mesh state); taking a session another supervisor owns says so and asks.
+`/supervise` lists the running sessions. `/supervise 1, 3` or `/supervise api, web` owns those, in place of the ones before; `/supervise off` owns none. The supervisor's journal keeps what it owns by each session's conversation id (a `supervision` entry), so a restart or `/resume` on either side changes nothing. A supervisor tells the room what it owns (`owns` in its mesh state); taking a session another supervisor owns says so and asks.
 
 ## What it sees
 
