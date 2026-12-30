@@ -2549,17 +2549,19 @@ type SessionState struct {
 	// The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.
 	ConfiguredThinkingLevel *ConfiguredThinkingLevel `json:"configuredThinkingLevel,omitempty"`
 	// Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.
-	ThinkingLevels        []ConfiguredThinkingLevel `json:"thinkingLevels,omitzero"`
-	IsStreaming           bool                      `json:"isStreaming"`
-	IsCompacting          bool                      `json:"isCompacting"`
-	SteeringMode          QueueMode                 `json:"steeringMode"`
-	FollowUpMode          QueueMode                 `json:"followUpMode"`
-	InterruptMode         InterruptMode             `json:"interruptMode"`
-	SessionFile           *string                   `json:"sessionFile,omitempty"`
-	SessionName           *string                   `json:"sessionName,omitempty"`
-	AutoCompactionEnabled bool                      `json:"autoCompactionEnabled"`
-	FastModeEnabled       bool                      `json:"fastModeEnabled"`
-	FastModeActive        bool                      `json:"fastModeActive"`
+	ThinkingLevels []ConfiguredThinkingLevel `json:"thinkingLevels,omitzero"`
+	IsStreaming    bool                      `json:"isStreaming"`
+	IsCompacting   bool                      `json:"isCompacting"`
+	SteeringMode   QueueMode                 `json:"steeringMode"`
+	FollowUpMode   QueueMode                 `json:"followUpMode"`
+	InterruptMode  InterruptMode             `json:"interruptMode"`
+	SessionFile    *string                   `json:"sessionFile,omitempty"`
+	SessionName    *string                   `json:"sessionName,omitempty"`
+	// Where the session works now; older sessions leave it out.
+	Cwd                   *string `json:"cwd,omitempty"`
+	AutoCompactionEnabled bool    `json:"autoCompactionEnabled"`
+	FastModeEnabled       bool    `json:"fastModeEnabled"`
+	FastModeActive        bool    `json:"fastModeActive"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -2604,6 +2606,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("interruptMode", &out.InterruptMode, `"immediate"`)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("sessionName", &out.SessionName)
+	d.optional("cwd", &out.Cwd)
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)
 	d.defaulted("fastModeActive", &out.FastModeActive, `false`)
@@ -3597,8 +3600,10 @@ func (v *FollowWaitingKind) UnmarshalJSON(data []byte) error {
 
 // What a phone shows of a session around its transcript; a field without a value is absent.
 type FollowStatus struct {
-	SessionID      *string                   `json:"sessionId,omitempty"`
-	Title          *string                   `json:"title,omitempty"`
+	SessionID *string `json:"sessionId,omitempty"`
+	Title     *string `json:"title,omitempty"`
+	// Where it works now: a `/move` changes it.
+	Cwd            *string                   `json:"cwd,omitempty"`
 	Model          *FollowModel              `json:"model,omitempty"`
 	ThinkingLevel  *ConfiguredThinkingLevel  `json:"thinkingLevel,omitempty"`
 	ThinkingLevels []ConfiguredThinkingLevel `json:"thinkingLevels,omitzero"`
@@ -3639,6 +3644,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "FollowStatus"}
 	d.optional("sessionId", &out.SessionID)
 	d.optional("title", &out.Title)
+	d.optional("cwd", &out.Cwd)
 	d.optional("model", &out.Model)
 	d.optional("thinkingLevel", &out.ThinkingLevel)
 	d.optional("thinkingLevels", &out.ThinkingLevels)

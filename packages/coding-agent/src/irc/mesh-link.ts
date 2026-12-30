@@ -28,6 +28,7 @@ import {
 	type MeshSubagent,
 	type MeshUp,
 	type PeerAddress,
+	RejoinBackoff,
 } from "./mesh-protocol";
 
 /** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
@@ -104,7 +105,6 @@ export function advertisedSubagents(refs: readonly AgentRef[], sessionFile: stri
 }
 
 const RECEIPT_TIMEOUT_MS = 40_000;
-const REJOIN_DELAY_MS = 1_000;
 
 /** The mesh link of this process. */
 export class AgentMesh {
@@ -121,6 +121,7 @@ export class AgentMesh {
 	#lease: string | undefined;
 	#joining: Promise<void> | undefined;
 	#peers = new Map<number, MeshPeer>();
+	readonly #rejoinBackoff = new RejoinBackoff();
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
 	#publishQueued = false;
@@ -242,6 +243,7 @@ export class AgentMesh {
 		this.#joining = this.#connect()
 			.catch(error => {
 				logger.debug("agent mesh unavailable", { error: toError(error).message });
+				this.#rejoinLater();
 			})
 			.finally(() => {
 				this.#joining = undefined;
@@ -296,7 +298,7 @@ export class AgentMesh {
 			() => {
 				if (this.#tunnel !== tunnel) return;
 				this.#clearConnection();
-				if (!signal.aborted) setTimeout(() => this.#rejoin(), REJOIN_DELAY_MS).unref();
+				this.#rejoinLater();
 			},
 		);
 		this.#publishState();
@@ -359,9 +361,14 @@ export class AgentMesh {
 		this.#tunnel?.send(`${JSON.stringify(message)}\n`);
 	}
 
+	#rejoinLater(): void {
+		if (!this.#lifetime.signal.aborted) setTimeout(() => this.#rejoin(), this.#rejoinBackoff.next()).unref();
+	}
+
 	#onMessage(message: MeshDown): void {
 		switch (message.t) {
 			case "roster":
+				this.#rejoinBackoff.reset();
 				this.#peers = new Map(message.peers.map(peer => [peer.pid, peer]));
 				return;
 			case "peer":

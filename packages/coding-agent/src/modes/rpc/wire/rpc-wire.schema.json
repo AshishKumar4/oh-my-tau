@@ -2801,6 +2801,10 @@
 				"sessionName": {
 					"type": "string"
 				},
+				"cwd": {
+					"type": "string",
+					"description": "Where the session works now; older sessions leave it out."
+				},
 				"autoCompactionEnabled": {
 					"type": "boolean",
 					"default": false
@@ -3816,6 +3820,10 @@
 				},
 				"title": {
 					"type": "string"
+				},
+				"cwd": {
+					"type": "string",
+					"description": "Where it works now: a `/move` changes it."
 				},
 				"model": {
 					"$ref": "#/$defs/FollowModel"

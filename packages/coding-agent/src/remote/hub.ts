@@ -38,8 +38,14 @@ import {
 	lineReader,
 	type MeshDown,
 	type MeshPeer,
+	RejoinBackoff,
 } from "../irc/mesh-protocol";
-import type { RpcExtensionUIRequest, RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
+import type {
+	RpcExtensionUIRequest,
+	RpcFollowSnapshot,
+	RpcFollowStatus,
+	RpcSessionStatus,
+} from "../modes/rpc/rpc-types";
 import { RpcFrameDecoder } from "../modes/rpc/rpc-frame";
 import { isClosedTodo } from "../tools/details/todo";
 import { parseHtmlForm } from "../tools/html-form/parse";
@@ -49,7 +55,7 @@ import type * as Pc from "./pc";
 import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { OpenSession, runningReply } from "./open-session";
-import { sessionEndpoint } from "./session-endpoint";
+import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
 import { PaneView, type ViewName } from "./view";
@@ -73,13 +79,13 @@ export function readyFrame(): { t: "ready"; name: string; v: 1; features: readon
 }
 
 const CHANGE_DELAY_MS = 150;
+/** How often the hub looks which sessions have a socket and which processes ended. */
 const PEER_CHECK_MS = 1_000;
 /** A line changes with every word; a list is read more slowly than that. */
 const LINE_DELAY_MS = 1500;
 const LINE_CHARS = 140;
 const TERMINALS_MS = 15_000;
 const OUTPUT_LINES = 2;
-const REJOIN_DELAY_MS = 1_000;
 /** A session joins the room before its socket is up; one that never opens it is of an older build. */
 const SOCKET_WAIT_MS = 30_000;
 const SOCKET_RETRY_MS = 500;
@@ -341,6 +347,12 @@ class SessionWatch {
 	#model: string | undefined;
 	#transcript: Transcript | undefined;
 	#leaf: string | null = null;
+	/** It answered on its socket once: from then on its own word lists it, room or not. */
+	#seen = false;
+	/** The conversation its socket named last; what its transcript tells meanwhile does not change it. */
+	#told: string | undefined;
+	/** Its last `get_status` answer: where the conversation it names keeps its transcript, and where it works. */
+	#where: Partial<Pick<RpcSessionStatus, "sessionId" | "sessionFile" | "cwd">> = {};
 
 	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void, up: () => void) {
 		this.#pid = pid;
@@ -352,7 +364,9 @@ class SessionWatch {
 
 	/** Tries the socket again. What the transcript told until now stays. */
 	retry(): void {
-		if (!this.#isClosed) this.#socket = this.#connect();
+		// One attempt at a time, once the last one closed: a wake and a scheduled retry may both come.
+		if (this.#isClosed || !this.#socket.destroyed) return;
+		this.#socket = this.#connect();
 	}
 
 	#connect(): Socket {
@@ -362,9 +376,13 @@ class SessionWatch {
 			const frame = decoder.push(line);
 			if (isRecord(frame)) this.#onFrame(frame);
 		});
-		socket.on("data", read);
+		socket.on("data", (chunk: Buffer) => {
+			// A socket another attempt took the place of says nothing any more.
+			if (this.#socket === socket) read(chunk);
+		});
 		socket.on("error", () => {});
 		socket.on("close", () => {
+			if (this.#socket !== socket) return;
 			const wasReady = this.#ready;
 			this.#ready = false;
 			this.#dialogs.clear();
@@ -375,6 +393,7 @@ class SessionWatch {
 			{ type: "negotiate_protocol", protocolVersion: 2 },
 			{ type: "set_form_dialog", format: "fields" },
 			{ type: "follow", limit: 12 },
+			{ type: "get_status" },
 		];
 		for (const request of requests) socket.write(`${JSON.stringify(request)}\n`);
 		return socket;
@@ -401,6 +420,42 @@ class SessionWatch {
 
 	get ready(): boolean {
 		return this.#ready;
+	}
+
+	/**
+	 * The session as its own socket tells it, once it answered there; the room tells the same of its members. Its
+	 * transcript only as the answer that named this conversation told it.
+	 */
+	get peer(): MeshPeer | undefined {
+		if (!this.#seen) return undefined;
+		const { sessionId, title, working } = this.#status;
+		const where = this.#where.sessionId === sessionId ? this.#where : {};
+		const cwd = this.#status.cwd ?? where.cwd;
+		return {
+			pid: this.#pid,
+			project: cwd ?? "",
+			sessionFile: where.sessionFile ?? null,
+			sessionId,
+			cwd,
+			status: working ? "running" : "idle",
+			agents: [],
+			title,
+		};
+	}
+
+	/** The conversation its socket shows now; undefined while the socket is down. */
+	get liveSessionId(): string | undefined {
+		return this.#ready ? this.#status.sessionId : undefined;
+	}
+
+	/** The conversation its socket showed last, down or not; undefined before it answered. */
+	get toldSessionId(): string | undefined {
+		return this.#told;
+	}
+
+	/** Its socket came (back): one that gave up waiting for it tries again. */
+	wake(): void {
+		this.retry();
 	}
 
 	/** Reads the transcript in place of the socket. */
@@ -563,14 +618,25 @@ class SessionWatch {
 	#onFrame(frame: Record<string, unknown>): void {
 		switch (frame.type) {
 			case "response":
-				if (frame.command !== "follow" || !isRecord(frame.data)) return;
+				if (!isRecord(frame.data)) return;
+				if (frame.command === "get_status") {
+					const { sessionId, sessionFile, cwd } = frame.data as unknown as RpcSessionStatus;
+					this.#where = { sessionId, sessionFile, cwd };
+					break;
+				}
+				if (frame.command !== "follow") return;
 				this.#ready = true;
+				this.#seen = true;
 				this.#closeTranscript();
 				this.#show(frame.data as unknown as RpcFollowSnapshot);
+				this.#told = this.#status.sessionId;
 				this.#up();
 				break;
 			case "snapshot":
 				this.#show((frame as { snapshot: RpcFollowSnapshot }).snapshot);
+				this.#told = this.#status.sessionId;
+				// Another conversation: another transcript, perhaps elsewhere.
+				this.#send({ type: "get_status" });
 				break;
 			case "entry":
 				this.#entry((frame as { entry: object }).entry);
@@ -579,6 +645,9 @@ class SessionWatch {
 				// Null takes a field away.
 				const changes = Object.entries(frame.status as object).map(([key, value]) => [key, value ?? undefined]);
 				this.#status = { ...this.#status, ...Object.fromEntries(changes) };
+				this.#told = this.#status.sessionId;
+				// Another conversation, or the same moved elsewhere: its transcript is asked anew.
+				if (changes.some(([key]) => key === "sessionId" || key === "cwd")) this.#send({ type: "get_status" });
 				if (!this.streaming) this.#tool = undefined;
 				break;
 			}
@@ -635,7 +704,11 @@ export class Hub {
 	#terminalTimer: NodeJS.Timeout | undefined;
 	#terminalsAsked = 0;
 	#peerTimer: NodeJS.Timeout | undefined;
+	/** What the room tells of its members. */
 	#peers = new Map<number, MeshPeer>();
+	/** Running processes whose session socket lies in its folder: listed once they answer there, room or not. */
+	#sockets = new Set<number>();
+	readonly #rejoinBackoff = new RejoinBackoff();
 	#timer: NodeJS.Timeout | undefined;
 	/** When {@link #timer} runs. */
 	#due = 0;
@@ -643,6 +716,9 @@ export class Hub {
 	#sent = new Map<number, string>();
 
 	start(): void {
+		// The list never waits for the room: a busy daemon may not answer for minutes.
+		this.#checkProcesses();
+		this.#peerTimer = setInterval(() => this.#checkProcesses(), PEER_CHECK_MS).unref();
 		this.#joinRoom();
 		// What a Home or a service that ended without tidying up left on the user's windows goes back.
 		this.workspace
@@ -667,8 +743,15 @@ export class Hub {
 		for (const watch of this.#watches.values()) watch.close();
 	}
 
+	/** Every session the room or a socket tells of, once. */
+	#pids(): Set<number> {
+		return new Set([...this.#peers.keys(), ...this.#sockets]);
+	}
+
 	sessions(): HubSession[] {
-		return [...this.#peers.values()].map(peer => {
+		return [...this.#pids()].flatMap(pid => {
+			const peer = this.peer(pid);
+			if (!peer) return [];
 			const watch = this.#watches.get(peer.pid);
 			const terminal = this.#terminals.get(peer.pid);
 			const live = watch?.ready ? watch : undefined;
@@ -677,7 +760,7 @@ export class Hub {
 			const dialog = live?.dialog;
 			const facts = watch?.facts(working);
 			const status = dialog || (!live && facts?.asks) ? "asking" : working ? "working" : "idle";
-			return {
+			const session: HubSession = {
 				pid: peer.pid,
 				sessionId: peer.sessionId,
 				name: terminal?.name,
@@ -690,9 +773,12 @@ export class Hub {
 				...facts,
 				asks: live ? undefined : facts?.asks,
 				since: (working && !dialog ? watch?.askedAt : watch?.lastAt) ?? peer.lastActivity ?? Date.now(),
-				runningAgents: peer.agents.filter(agent => agent.status === "running").length,
+				runningAgents: this.#peers.has(pid)
+					? peer.agents.filter(agent => agent.status === "running").length
+					: (facts?.agents?.length ?? 0),
 				controllable: live !== undefined,
 			};
+			return [session];
 		});
 	}
 
@@ -700,7 +786,7 @@ export class Hub {
 	#readTerminals(): void {
 		clearTimeout(this.#terminalTimer);
 		const turn = ++this.#terminalsAsked;
-		processTerminals([...this.#peers.keys()])
+		processTerminals([...this.#pids()])
 			.then(
 				terminals => {
 					// A newer reading knows more sessions.
@@ -717,8 +803,36 @@ export class Hub {
 			});
 	}
 
+	/**
+	 * The session, as the room and its own socket tell it. What the socket says of its conversation wins: in a jam the
+	 * room may still name the one it left.
+	 */
 	peer(pid: number): MeshPeer | undefined {
-		return this.#peers.get(pid);
+		const room = this.#peers.get(pid);
+		const watch = this.#watches.get(pid);
+		if (!room) return this.#sockets.has(pid) ? watch?.peer : undefined;
+		const own = watch?.liveSessionId === undefined ? undefined : watch.peer;
+		if (!own) return room;
+		// The room's transcript and title only where it names the same conversation.
+		const same = own.sessionId === room.sessionId;
+		return {
+			...room,
+			sessionId: own.sessionId,
+			title: own.title ?? (same ? room.title : undefined),
+			sessionFile: own.sessionFile ?? (same ? room.sessionFile : null),
+			cwd: own.cwd ?? room.cwd,
+		};
+	}
+
+	/**
+	 * The conversation the session shows, for an act that ends something: undefined while nothing tells it, or the
+	 * last word of its socket, down or not, and the room name different ones.
+	 */
+	#conversationOf(pid: number): string | undefined {
+		const told = this.#watches.get(pid)?.toldSessionId;
+		const room = this.#peers.get(pid)?.sessionId;
+		if (told !== undefined && room !== undefined && told !== room) return undefined;
+		return told ?? room;
 	}
 
 	connect(send: Send): HubClient {
@@ -764,37 +878,49 @@ export class Hub {
 	}
 
 	#rejoinLater(): void {
-		if (!this.#lifetime.signal.aborted) setTimeout(() => this.#joinRoom(), REJOIN_DELAY_MS).unref();
+		if (!this.#lifetime.signal.aborted) setTimeout(() => this.#joinRoom(), this.#rejoinBackoff.next()).unref();
 	}
 
 	#onRoom(message: MeshDown): void {
 		if (message.t === "roster") {
+			this.#rejoinBackoff.reset();
 			const missing = [...this.#peers.values()].filter(({ pid }) => !message.peers.some(peer => peer.pid === pid));
 			// A daemon that starts anew has an empty room until its sessions have joined again.
 			const staying = missing.filter(({ pid }) => isRunning(pid));
 			this.#peers = new Map([...message.peers, ...staying].map(peer => [peer.pid, peer]));
-			if (staying.length > 0) this.#checkPeersLater();
 		} else if (message.t === "peer") this.#peers.set(message.peer.pid, message.peer);
 		else return;
 		this.#peersChanged();
 	}
 
-	/** Those that stayed without the room saying so leave with their process. */
-	#checkPeersLater(): void {
-		this.#peerTimer ??= setInterval(() => {
-			const ended = [...this.#peers.keys()].filter(pid => !isRunning(pid));
-			for (const pid of ended) this.#peers.delete(pid);
-			if (ended.length > 0) this.#peersChanged();
-		}, PEER_CHECK_MS).unref();
+	/**
+	 * Sessions with a socket of a running process come, and those that stayed without the room saying so leave with
+	 * their process. A socket a process that ended left behind is not listed.
+	 */
+	#checkProcesses(): void {
+		sessionEndpointPids().then(
+			pids => {
+				if (this.#lifetime.signal.aborted) return;
+				const sockets = new Set(pids.filter(isRunning));
+				const ended = [...this.#peers.keys()].filter(pid => !isRunning(pid));
+				for (const pid of ended) this.#peers.delete(pid);
+				const same = sockets.size === this.#sockets.size && [...sockets].every(pid => this.#sockets.has(pid));
+				for (const pid of sockets) if (!this.#sockets.has(pid)) this.#watches.get(pid)?.wake();
+				this.#sockets = sockets;
+				if (ended.length > 0 || !same) this.#peersChanged();
+			},
+			error => logger.warn("Could not read the session sockets", { error: String(error) }),
+		);
 	}
 
 	#peersChanged(): void {
+		const pids = this.#pids();
 		for (const [pid, watch] of this.#watches) {
-			if (this.#peers.has(pid)) continue;
+			if (pids.has(pid)) continue;
 			watch.close();
 			this.#watches.delete(pid);
 		}
-		const joined = [...this.#peers.keys()].filter(pid => !this.#watches.has(pid));
+		const joined = [...pids].filter(pid => !this.#watches.has(pid));
 		for (const pid of joined) this.#watch(pid);
 		if (joined.length > 0) this.#readTerminals();
 		for (const client of this.#clients) client.peersChanged();
@@ -884,9 +1010,10 @@ export class Hub {
 				return this.#windows.act(request);
 			case "end": {
 				const pid = Number(request.pid);
-				const peer = this.#peers.get(pid);
-				if (!peer) throw new Error("This session is not running any more");
-				if (typeof request.sessionId === "string" && request.sessionId !== peer.sessionId)
+				if (!this.peer(pid)) throw new Error("This session is not running any more");
+				const conversation = this.#conversationOf(pid);
+				if (conversation === undefined) throw new Error("Which conversation its terminal shows is not known now");
+				if (typeof request.sessionId === "string" && request.sessionId !== conversation)
 					throw new Error("Its terminal shows another conversation now");
 				// As closing its terminal does: the session saves and can be resumed.
 				process.kill(pid, "SIGTERM");
