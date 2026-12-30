@@ -329,6 +329,8 @@ impl Mirror {
 	/// It is the conversation: its entries, its reply, and its turns, which are those the core builds.
 	fn is(&self, conversation: &Conversation) {
 		assert_eq!((self.entries.as_slice(), self.reply.as_ref(), self.turns.as_slice()), (conversation.entries(), conversation.reply(), conversation.turn_bounds()));
+		// The turns the core keeps entry by entry are those of all its entries at once.
+		assert_eq!(conversation.turn_bounds(), crate::turn::Turns::of(conversation.entries()).bounds());
 		let ids = |turns: &[Turn]| turns.iter().map(|turn| turn.id.clone()).collect::<Vec<_>>();
 		assert_eq!(self.turns.iter().map(|turn| turn.id.clone()).collect::<Vec<_>>(), ids(conversation.turns()));
 	}
@@ -416,6 +418,12 @@ fn a_turn_is_told_again_only_when_it_changed() {
 	let result = json!({"type": "message", "id": "r1", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "done, again"}]}});
 	app.receive(&mut conversation, entry(result));
 	assert!(matches!(turns(&mut conversation), Some((1, told)) if told.len() == 2));
+	let whole = |conversation: &Conversation| assert_eq!(conversation.turn_bounds(), crate::turn::Turns::of(conversation.entries()).bounds());
+	whole(&conversation);
+	// And the call written anew without its call: its result, after it, ends nothing.
+	app.receive(&mut conversation, entry(said("a1")));
+	assert!(matches!(turns(&mut conversation), Some((1, told)) if told[0].results.is_empty()));
+	whole(&conversation);
 }
 
 /// The bytes of a frame are read by the core: what is no frame says why, and changes nothing.
