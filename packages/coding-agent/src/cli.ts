@@ -61,6 +61,7 @@ import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import { versionLine } from "./update/release";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
 
@@ -617,6 +618,10 @@ export async function runCli(argv: string[]): Promise<void> {
 		// Command boundary: bundled notices are read only when requested.
 		const { formatLicenseOutput } = await import("./cli/license");
 		process.stdout.write(formatLicenseOutput());
+		return;
+	}
+	if (resolvedArgv[0] === "--version" || resolvedArgv[0] === "-v") {
+		process.stdout.write(`${versionLine()}\n`);
 		return;
 	}
 	const helpOrVersion =
