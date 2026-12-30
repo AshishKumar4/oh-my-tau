@@ -1199,6 +1199,9 @@ export class SessionManager {
 	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/** Entries changed in memory only, by id; see {@link noteMemoryOnlyChange}. */
+	readonly #memoryOnlyChanges = new Map<string, { entry: SessionEntry; revision: number }>();
+	#memoryOnlyRevision = 0;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -3997,6 +4000,26 @@ export class SessionManager {
 	/** Bumped when entries are rewritten in place (`rewriteEntries`, replay sanitizing); appends do not bump it. */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
+	}
+
+	/**
+	 * Record that `entry` changed in memory while the journal keeps what it wrote: a number not worth a rewrite of
+	 * the whole file. Watchers of this session take it from {@link memoryOnlyChangesSince}.
+	 */
+	noteMemoryOnlyChange(entry: SessionEntry): void {
+		this.#memoryOnlyChanges.set(entry.id, { entry, revision: ++this.#memoryOnlyRevision });
+	}
+
+	/** Bumped by each {@link noteMemoryOnlyChange}. */
+	get memoryOnlyRevision(): number {
+		return this.#memoryOnlyRevision;
+	}
+
+	/** The entries {@link noteMemoryOnlyChange} recorded after `revision`, as they are now. */
+	memoryOnlyChangesSince(revision: number): SessionEntry[] {
+		const changed: SessionEntry[] = [];
+		for (const change of this.#memoryOnlyChanges.values()) if (change.revision > revision) changed.push(change.entry);
+		return changed;
 	}
 
 	/** Tracks user rename requests; background title updates do not invalidate them. */

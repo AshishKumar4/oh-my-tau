@@ -7886,7 +7886,10 @@ export class SessionMaintenance {
 			// Memory and the divider show the size after a rescue; the journal keeps the append's. Rewriting the whole
 			// file for this one number froze long sessions at nearly every compaction, and only statistics and the
 			// cache-bridge estimate read it back.
-			savedCompactionEntry.tokensAfter = postRescueTokensAfter;
+			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
+				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
+				this.#host.sessionManager.noteMemoryOnlyChange(savedCompactionEntry);
+			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
 		if (deadEndWarning) {

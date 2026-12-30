@@ -941,7 +941,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
-		if (delta.kind === "append" && this.#provisional.size === 0) {
+		if (delta.kind === "append" && this.#provisional.size === 0 && delta.changed.length === 0) {
 			for (const entry of delta.entries) {
 				this.#entries.push(entry);
 				this.#entryIndex.insert(entry);
@@ -950,7 +950,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		}
 		const kept = delta.kind === "replace" ? [] : this.#entries.filter(entry => !this.#provisional.has(entry));
 		this.#provisional.clear();
-		this.#entries = [...kept, ...delta.entries];
+		const entries = [...kept, ...delta.entries];
+		if (delta.kind === "append" && delta.changed.length > 0) {
+			const changed = new Map(delta.changed.map(entry => [entry.id, entry]));
+			for (const [index, entry] of entries.entries()) entries[index] = changed.get(entry.id) ?? entry;
+		}
+		this.#entries = entries;
 		this.#entryIndex.rebuild(this.#entries);
 		this.#entryIndex.setLeaf(this.#view.leafId);
 	}
