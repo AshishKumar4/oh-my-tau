@@ -8,7 +8,7 @@ out=${1:?usage: linux.sh <folder>}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 cargo build --locked --release -p omoi-core-ffi --lib
-library=target/release/libomoi_core_ffi.a
+library=${CARGO_TARGET_DIR:-target}/release/libomoi_core_ffi.a
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

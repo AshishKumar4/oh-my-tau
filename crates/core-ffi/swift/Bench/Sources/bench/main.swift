@@ -196,12 +196,12 @@ func fingerprint(_ words: [String]) -> String {
 	// A call that changes nothing: what the border alone costs.
 	rows.append(Row(what: "a call that changes nothing", swift: [], core: times(rounds * 100) { _ = shared.setTakesMessages(takes: false) }))
 
-	print("| ms, median / p99 | Swift core today | shared core, through UniFFI |")
+	print("| ms, median / p99 | Swift core before | shared core, through UniFFI |")
 	print("| --- | ---: | ---: |")
 	for row in rows {
 		print("| \(row.what) | \(spread(row.swift)) | \(spread(row.core)) |")
 	}
-	print("\n| what both show: count, hash | Swift core today | shared core | the same |")
+	print("\n| what both show: count, hash | Swift core before | shared core | the same |")
 	print("| --- | --- | --- | --- |")
 	for both in shown {
 		print("| \(both.what) | \(fingerprint(both.today)) | \(fingerprint(both.shared)) | \(both.same ? "yes" : "NO") |")

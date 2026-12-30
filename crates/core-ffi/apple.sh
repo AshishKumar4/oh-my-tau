@@ -11,7 +11,7 @@ rustup target add "${targets[@]}"
 for target in "${targets[@]}"; do
 	cargo build --locked --release -p omoi-core-ffi --lib --target "$target"
 done
-library() { echo "target/$1/release/libomoi_core_ffi.a"; }
+library() { echo "${CARGO_TARGET_DIR:-target}/$1/release/libomoi_core_ffi.a"; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
