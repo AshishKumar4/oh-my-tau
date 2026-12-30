@@ -41,6 +41,7 @@
 - A model fallback chain takes over once the quota retries of a model run out, instead of waiting for another credential of the same model
 - An MCP server signed in from another omp process connects with that login in sessions that were already running, instead of without credentials until a restart
 - `read` of a SQLite database shows INTEGER values past 2^53 exactly instead of rounded
+- The browser tool attaches to the tab a full URL from `browser.targets()` names, not to an earlier tab whose longer URL contains it
 - Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 
 ## [19.4.5] - 2026-12-05
