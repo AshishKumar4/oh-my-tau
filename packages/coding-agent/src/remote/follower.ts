@@ -7,6 +7,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import { cacheHitPercent } from "../session/prompt-cache-stats";
 import { sessionEntryLeafId } from "../session/session-entries";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
 import type { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
@@ -17,7 +18,10 @@ import type {
 	RpcFollowStatus,
 	RpcSessionStatus,
 	RpcSubagentSnapshot,
+	RpcWaitingMessage,
 } from "../modes/rpc/rpc-types";
+import { queueChipText } from "../session/queued-messages";
+import { messageLabel, submissionOf } from "../session/taken-messages";
 import { compactEntry } from "./compact";
 
 /** Text arrives this often and the phone types it out; smaller frames only cost packets, some 100 bytes each. */
@@ -90,6 +94,7 @@ export class Follower {
 	#toolTimer: NodeJS.Timeout | undefined;
 	#codeTimer: NodeJS.Timeout | undefined;
 	#cost: number | undefined;
+	#cacheHit: number | undefined;
 	#retry: RpcFollowStatus["retry"];
 
 	constructor(
@@ -115,7 +120,7 @@ export class Follower {
 				// conversation: it keeps the leaf where it was, and the session shows it only on that branch.
 				if (isHistoryEntry(entry) && sessionEntryLeafId(entry) === entry.id)
 					this.#output({ type: "entry", entry: compactEntry(session.taken.published(entry)) });
-				if (entry.type === "message" && entry.message.role === "assistant") this.#readCost();
+				if (entry.type === "message" && entry.message.role === "assistant") this.#readSpend();
 				this.#statusLater();
 			}),
 			session.registerSessionChangeCallback(() => this.#restart()),
@@ -133,9 +138,12 @@ export class Follower {
 		clearTimeout(this.#codeTimer);
 	}
 
-	#readCost(): void {
+	/** What the session spent, and how much of its prompts the cache served, as the status line shows them. */
+	#readSpend(): void {
 		const cost = Math.round(this.#session.getSessionStatsWithoutAiu().cost * 100) / 100;
 		this.#cost = cost || undefined;
+		const hit = cacheHitPercent(this.#session.sessionManager.getUsageStatistics());
+		this.#cacheHit = hit === undefined ? undefined : Math.round(hit * 100) / 100;
 	}
 
 	/** Everything since entry `after`, or the newest `limit` entries when that one is not part of the conversation. */
@@ -145,7 +153,7 @@ export class Follower {
 		this.#navigation = sessionManager.branchNavigationRevision;
 		const { entries, hasMore, metAfter } = pageRpcHistory(sessionManager, { after, limit });
 		this.#sent.clear();
-		this.#readCost();
+		this.#readSpend();
 		const { streamMessage } = this.#session.agent.state;
 		const running = streamMessage?.role === "assistant" ? streamMessage : undefined;
 		// Some providers write an hour of work as one reply; the phone shows its end.
@@ -198,13 +206,28 @@ export class Follower {
 		return rows.length > 0 ? rows : undefined;
 	}
 
+	/**
+	 * Every message in line once, in the order the agent takes them, with its number where the client sees numbers. A
+	 * label of each, as `taken` has: `steering` and `followUp` carry the whole texts, and a frame must still fit.
+	 */
+	#waiting(): RpcWaitingMessage[] | undefined {
+		const { taken } = this.#session;
+		const waiting = this.#session.getWaitingMessages().map(({ message, kind }) => {
+			const submission = taken.isTold ? submissionOf(message) : undefined;
+			return { text: messageLabel(queueChipText(message)), kind, ...(submission !== undefined && { submission }) };
+		});
+		return waiting.length > 0 ? waiting : undefined;
+	}
+
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
 		const own = {
 			agents: this.#agentRows(),
 			cost: this.#cost,
+			cacheHitPercent: this.#cacheHit,
 			retry: this.#retry,
 			taken: this.#session.taken.isTold ? this.#session.taken.list() : undefined,
+			waiting: this.#waiting(),
 		};
 		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
 			const json = JSON.stringify(value) ?? "null";

@@ -126,7 +126,7 @@ describe("InputController skill queue chip metadata", () => {
 		expect(compacting.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
 			richText: [SKILL_INPUT],
 		});
-		for (const t of [idle, compacting]) expect(t.ctx.setLoopPrompt).toHaveBeenCalledWith(SKILL_INPUT);
+		for (const t of [idle, compacting]) expect(t.ctx.setLoopPrompt).toHaveBeenCalledWith(SKILL_INPUT, undefined);
 	});
 
 	it("keeps a draft typed while a Ctrl+Enter skill submission was failing", async () => {

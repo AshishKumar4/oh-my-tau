@@ -54,6 +54,7 @@ import {
 	type CompactionOutcome,
 	type CompactionPreparation,
 	type CompactionResult,
+	createUserWordsMessage,
 	generateBranchSummary,
 	getMessageFromEntry,
 	ManualCompactionNoOpError,
@@ -132,7 +133,7 @@ import {
 	withFileLock,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
-import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
+import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
@@ -250,7 +251,7 @@ import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
-import { parseTurnBudget } from "../modes/turn-budget";
+import { parseTurnBudget, type TurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
@@ -380,6 +381,7 @@ import type {
 	AsyncJobTree,
 	CommandMetadataChangedListener,
 	ContextUsageBreakdown,
+	CustomPromptOptions,
 	DequeuedMessage,
 	DroppedPrompt,
 	EphemeralTurnOptions,
@@ -542,6 +544,8 @@ import {
 import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "./provider-refusal";
 import {
 	isAdvisorCard,
+	EMPTY_MESSAGE_REFUSAL,
+	isAttachmentSourceNotice,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
@@ -549,6 +553,7 @@ import {
 	queueChipRichText,
 	queueChipText,
 	readMessageRichText,
+	SESSION_AGENT_NOTICE_TYPE,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
@@ -613,7 +618,7 @@ import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost, type ContextReader } from "./session-stats";
 import type { AiuTotals } from "./aiu-billing";
-import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import { SubagentTreeSpend, sessionTreeAiu } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
@@ -714,7 +719,7 @@ import {
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
-import { USER_WORDS_VERDICT_TYPE, userWordsTokens } from "./user-words";
+import { USER_WORDS_VERDICT_TYPE, userWordsOwed, userWordsTokens } from "./user-words";
 import { UserWordsJudge } from "./user-words-judge";
 import {
 	cfgTitleGenerator,
@@ -1362,6 +1367,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #heldQueuedMessages = new Set<AgentMessage>();
 	/** Held messages the editor took back meanwhile; their holder does not put them back. */
 	readonly #withdrawnHeldMessages = new WeakSet<AgentMessage>();
+	/**
+	 * The turn budget (`+500k!`, or none) each user input carries, begun when the agent takes that input: one queued
+	 * behind other input does not set the budget of the turns before it, and a change to one waiting leaves the rest.
+	 */
+	readonly #turnBudgets = new WeakMap<AgentMessage, TurnBudget | null>();
+	/** For each held message, the queue it is put back into, and the conversation a session change takes it from. */
+	readonly #heldPlaces = new WeakMap<AgentMessage, { queue: "steering" | "followUp"; leaving?: string }>();
+	/** Held messages a client changed meanwhile (CONTRACT 3e): what their holder puts back in their place. */
+	readonly #editedHeldMessages = new WeakMap<AgentMessage, readonly AgentMessage[]>();
 	/** Queued extension/agent messages that an editor-restoring interrupt withdrew
 	 *  (`clearQueue({ forInterrupt: true })`). The abort that follows takes them out of the
 	 *  queues and records them in the transcript without starting a turn. */
@@ -1382,6 +1396,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#advisorCostRestore: Promise<void> = Promise.resolve();
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSubagentTreeSpend}. */
 	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
+	/** The tree roll-up, weighing an agent again only when it changes; see {@link getSubagentTreeSpend}. */
+	readonly #subagentTreeSpend = new SubagentTreeSpend();
 	/** The current root's persisted-subagent registration; see {@link hydratePersistedSubagents}. */
 	#subagentHydration: { root: string; promise: Promise<void> } | undefined;
 	/** Live subagent observers of the host; see {@link attachSubagentObservers}. */
@@ -1858,6 +1874,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeDispatchLiveWaiters();
 		this.#wakeInFlightDrainWaiters();
 		this.#flushExcludedRows();
+		this.#recordOwedUserWords();
 		this.#settleInFlight();
 	}
 
@@ -2055,6 +2072,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
 		}
+	}
+
+	/**
+	 * The block of the user's words owed after the provider compacted its own context ({@link userWordsOwed}), for the
+	 * context `messages` ends; undefined when none is owed, or in a subagent, whose requests come from its parent.
+	 */
+	#owedUserWords(messages: readonly AgentMessage[]): CustomMessage | undefined {
+		if (this.#agentKind === "sub" || !userWordsOwed(messages)) return undefined;
+		const words = this.#maintenance.providerCompactionWords();
+		return words ? createUserWordsMessage(words, new Date().toISOString()) : undefined;
+	}
+
+	/**
+	 * Before a model call: the owed block goes into the request and the transcript at one place, ahead of the input
+	 * this request brings (its events follow), so the journal reads as the request was sent.
+	 */
+	#bringOwedUserWords(context: AgentMessage[]): void {
+		// A transition has let go of the transcript: nothing could record the block where it is sent.
+		if (this.#unsubscribeAgent === undefined) return;
+		const block = this.#owedUserWords(context);
+		if (!block) return;
+		// The input not yet recorded trails the context; a reply or a tool result never is such input.
+		const recorded = new Set(this.agent.state.messages);
+		let at = context.length;
+		for (; at > 0; at--) {
+			const message = context[at - 1];
+			if (recorded.has(message) || message.role === "assistant" || message.role === "toolResult") break;
+		}
+		context.splice(at, 0, block);
+		this.#recordWithoutTurn([block]);
+	}
+
+	/** Records the owed block once a run ended, where the provider compacted: no turn starts for it. */
+	#recordOwedUserWords(): void {
+		if (this.#unsubscribeAgent === undefined || this.agent.state.isStreaming) return;
+		const block = this.#owedUserWords(this.agent.state.messages);
+		if (block) this.#recordWithoutTurn([block]);
 	}
 
 	/** Draw and save the rows kept out of context that a live run queued (see {@link #pendingExcludedRows}). */
@@ -2294,7 +2348,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: [];
 		const parkedQueueDrainBlocked = parkedFollowUps.length > 0 && this.#queuedMessageDrainBlocked;
 		if (parkedFollowUps.length > 0) {
-			this.#holdQueuedMessages(parkedFollowUps);
+			this.#holdQueuedMessages(parkedFollowUps, "followUp");
 			this.agent.replaceQueues([...this.agent.peekSteeringQueue()], []);
 			if (parkedQueueDrainBlocked) this.#queuedMessageDrainBlocked = false;
 		}
@@ -3133,6 +3187,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The queues the provider below drains at a work boundary, whatever their kind (advisor notes,
 		// MCP notices, late diagnostics). An agent client's live steering waits on it.
 		this.agent.hasAsideMessages = () => this.#irc.hasDrainable() || this.yieldQueue.hasDeliverable();
+		// Every model call, whatever starts it, carries the user's words a provider's own compaction lost.
+		this.agent.addBeforeModelCallHook((_signal, context) => this.#bringOwedUserWords(context.messages));
 		this.agent.setAsideMessageProvider(boundary => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
@@ -4194,19 +4250,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Introduce one explicitly referenced saved secret without disclosing its value. */
 	async activateNamedSecret(id: string) {
+		return (await this.#stageNamedSecret(id))();
+	}
+
+	/** {@link activateNamedSecret} in two steps: the awaits first, activating nothing; the returned function activates. */
+	async #stageNamedSecret(id: string): Promise<() => Extract<RichTextAtom, { type: "secret" }> | undefined> {
 		const safe = this.#providerBoundary.obfuscateText(id);
 		if (safe !== id) {
-			this.emitNotice("warning", "Unknown secret reference");
-			return undefined;
+			return () => {
+				this.emitNotice("warning", "Unknown secret reference");
+				return undefined;
+			};
 		}
-		const atom = await this.#secrets.activate(id);
-		if (!atom && this.#secrets.enabled) {
-			this.emitNotice(
-				"warning",
-				`Unknown secret @s:${id} — add it with /secrets add ${id} or omp secrets add ${id}`,
-			);
-		}
-		return atom;
+		const staged = await this.#secrets.stage(id);
+		return () => {
+			const atom = staged?.();
+			if (!atom && this.#secrets.enabled) {
+				this.emitNotice(
+					"warning",
+					`Unknown secret @s:${id} — add it with /secrets add ${id} or omp secrets add ${id}`,
+				);
+			}
+			return atom;
+		};
 	}
 
 	/** Whether a TTSR abort is pending (stream was aborted to inject rules) */
@@ -5013,6 +5079,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		if (event.type === "message_start" && this.#turnBudgets.has(event.message)) {
+			const budget = this.#turnBudgets.get(event.message);
+			this.sessionManager.beginTurnBudget(budget?.total ?? null, budget?.hard ?? false);
+		}
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
@@ -7748,6 +7818,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#userWordsJudge.dispose();
+		this.#subagentTreeSpend.dispose();
 		this.#stopJudgingOnNavigation();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
@@ -9954,8 +10025,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#createMagicKeywordNotices(text: string): CustomMessage[] {
 		const timestamp = Date.now();
-		const turnBudget = parseTurnBudget(text);
-		this.sessionManager.beginTurnBudget(turnBudget?.total ?? null, turnBudget?.hard ?? false);
 		const keywordNotices: CustomMessage[] = [];
 		let context: MagicKeywordContext | undefined;
 		for (const keyword of MAGIC_KEYWORDS) {
@@ -10171,26 +10240,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #authorizeSecrets(rich: RichText, sessionId: string): Promise<readonly RichTextPart[]> {
-		const parts: RichTextPart[] = [];
-		for (const part of flattenRichText(rich)) {
-			if (typeof part === "string") {
-				parts.push(part);
-			} else if (part.type === "paste") {
-				parts.push({ ...part, content: await this.#authorizeSecrets(part.content, sessionId) });
-			} else if (part.type === "secret" && part.id) {
+	/**
+	 * The named secrets `rich` mentions, read and readied for this session; the returned function activates them and
+	 * puts their references in place, at once.
+	 */
+	async #stageSecrets(rich: RichText, sessionId: string): Promise<() => readonly RichTextPart[]> {
+		const staged = new Map<string, () => Extract<RichTextAtom, { type: "secret" }> | undefined>();
+		const stageAll = async (parts: RichText): Promise<void> => {
+			for (const part of flattenRichText(parts)) {
+				if (typeof part === "string") continue;
+				if (part.type === "paste") await stageAll(part.content);
+				else if (part.type === "secret" && part.id && !part.ephemeral && !staged.has(part.id))
+					staged.set(part.id, await this.#stageNamedSecret(part.id));
+			}
+		};
+		if (sessionId === this.sessionId) await stageAll(rich);
+		const authorize = (parts: RichText): RichTextPart[] =>
+			flattenRichText(parts).map(part => {
+				if (typeof part === "string") return part;
+				if (part.type === "paste") return { ...part, content: authorize(part.content) };
+				if (part.type !== "secret" || !part.id) return part;
 				if (part.ephemeral) {
 					const active = this.#secrets.atom(part.id);
-					parts.push(active?.ephemeral ? active : { type: "secret", id: "", n: part.n, ephemeral: true });
-				} else {
-					const active = sessionId === this.sessionId ? await this.activateNamedSecret(part.id) : undefined;
-					parts.push(active ?? `@s:${part.id}`);
+					return active?.ephemeral ? active : { type: "secret", id: "", n: part.n, ephemeral: true };
 				}
-			} else {
-				parts.push(part);
-			}
-		}
-		return parts;
+				return (sessionId === this.sessionId ? staged.get(part.id)?.() : undefined) ?? `@s:${part.id}`;
+			});
+		return () => authorize(rich);
 	}
 
 	#authorizeModels(rich: RichText, sessionId: string): readonly RichTextPart[] {
@@ -10225,29 +10301,50 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		user: boolean,
 		options?: { deferModels?: boolean; images?: readonly ImageContent[] },
 	) {
+		return (await this.#stageUserInput(text, document, user, options))();
+	}
+
+	/**
+	 * {@link #prepareUserInput} in two steps, for input that may yet be dropped: its awaits first, which change nothing;
+	 * the returned function then activates the secrets it names, authorizes its ^model mentions and binds its atoms,
+	 * at once, and returns the input prepared.
+	 */
+	async #stageUserInput(
+		text: string,
+		document: RichText | undefined,
+		user: boolean,
+		options?: { deferModels?: boolean; images?: readonly ImageContent[] },
+	) {
 		const sessionId = this.sessionId;
-		let parts = user ? this.#parseUserAtoms(document ?? text) : flattenRichText(document ?? text);
-		if (user) parts = expandUnwrappedPastes(parts);
-		if (
+		let parsed = user ? this.#parseUserAtoms(document ?? text) : flattenRichText(document ?? text);
+		if (user) parsed = expandUnwrappedPastes(parsed);
+		const authorizeSecrets =
 			user &&
 			this.#secrets.enabled &&
-			parts.some(part => typeof part !== "string" && (part.type === "secret" || part.type === "paste"))
-		) {
-			parts = await this.#authorizeSecrets(parts, sessionId);
-		}
-		const obfuscator = this.#obfuscator;
-		if (obfuscator?.obfuscates()) parts = obfuscateRichText(parts, obfuscator);
-		if (user && !options?.deferModels) parts = this.#authorizeModels(parts, sessionId);
-		const hasRichText = document !== undefined || parts.some(part => typeof part !== "string");
-		let richText: readonly RichTextPart[] | undefined = hasRichText ? parts : undefined;
-		let imageRefs: number[] | undefined;
-		if (user && !options?.deferModels && sessionId === this.sessionId) {
-			const bound = this.#atomRefs.bindSubmission(richText, options?.images);
-			richText = bound.richText;
-			imageRefs = bound.imageRefs;
-		}
-		const display = richTextToPlainCopy(richText ?? parts);
-		return { richText, display, imageRefs, model: richText ? richTextToLlmText(richText, { obfuscator }) : display };
+			parsed.some(part => typeof part !== "string" && (part.type === "secret" || part.type === "paste"))
+				? await this.#stageSecrets(parsed, sessionId)
+				: undefined;
+		return () => {
+			let parts = authorizeSecrets ? authorizeSecrets() : parsed;
+			const obfuscator = this.#obfuscator;
+			if (obfuscator?.obfuscates()) parts = obfuscateRichText(parts, obfuscator);
+			if (user && !options?.deferModels) parts = this.#authorizeModels(parts, sessionId);
+			const hasRichText = document !== undefined || parts.some(part => typeof part !== "string");
+			let richText: readonly RichTextPart[] | undefined = hasRichText ? parts : undefined;
+			let imageRefs: number[] | undefined;
+			if (user && !options?.deferModels && sessionId === this.sessionId) {
+				const bound = this.#atomRefs.bindSubmission(richText, options?.images);
+				richText = bound.richText;
+				imageRefs = bound.imageRefs;
+			}
+			const display = richTextToPlainCopy(richText ?? parts);
+			return {
+				richText,
+				display,
+				imageRefs,
+				model: richText ? richTextToLlmText(richText, { obfuscator }) : display,
+			};
+		};
 	}
 
 	async #dispatchPrompt(
@@ -10345,6 +10442,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
+		const turnBudget = options?.synthetic ? undefined : parseTurnBudget(expandedText);
 		const reportFirstNotice = options?.synthetic ? undefined : this.#createFusionReportFirstNotice();
 
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
@@ -10391,6 +10489,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preparedInput: input,
 				promptGeneration: queueGeneration,
 				admitted,
+				turnBudget,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10468,6 +10567,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				admitted,
+				turnBudget,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10502,6 +10602,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 
 		if (this.activeVoiceCall) markDuringLiveCall(message);
+		if (turnBudget !== undefined) this.#turnBudgets.set(message, turnBudget);
 
 		const preludeMessages: AgentMessage[] = [];
 		if (eagerTodoPrelude) {
@@ -10575,22 +10676,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
@@ -10642,13 +10735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomPrompt<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options:
-			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
-					queueChipText?: string;
-					queueOnly?: boolean;
-					onPromptQueued?: PromptOptions["onPromptQueued"];
-			  })
-			| undefined,
+		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
@@ -10663,12 +10750,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user"
 				? readSkillPromptDetails(message.details)
 				: undefined;
-		const textContent = projectSkillPromptText(message.content, skillDetails, this.#obfuscator);
+		const textContent =
+			options?.promptText ?? projectSkillPromptText(message.content, skillDetails, this.#obfuscator);
 		let keywordNotices: CustomMessage[] = [];
 		// Queued deliveries bypass the idle-turn notice injection, so a queued user
 		// skill prompt carries the session-agent notice itself, like a queued typed
 		// prompt (#14093).
 		let queuedNotices: CustomMessage[] = keywordNotices;
+		const turnBudget = skillDetails ? parseTurnBudget(skillDetails.args ?? "") : undefined;
 		if (skillDetails) {
 			keywordNotices = this.#createMagicKeywordNotices(skillDetails.args ?? "");
 			const sessionAgentNotice =
@@ -10693,6 +10782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				turnBudget,
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
@@ -10741,12 +10831,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				turnBudget,
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			outcome.sessionClaimed = true;
 			return true;
 		}
+		if (turnBudget !== undefined) this.#turnBudgets.set(preparedMessage, turnBudget);
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -11019,7 +11111,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "onPromptLive"
 		> & {
 			prependMessages?: AgentMessage[];
 			/** Hidden context that must read as following the user message (e.g. "the message above"). */
@@ -11071,6 +11163,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#bash.flushPending();
 			this.#eval.flushPending();
 			this.#flushExcludedRows();
+			this.#recordOwedUserWords();
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
 			this.#ircAwaitingAssignment = false;
 			this.#foldIdleDeliveriesIntoPrompt();
@@ -11337,6 +11430,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// the dispatch so they admit into the run they targeted.
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
+					options?.onPromptLive?.();
 				});
 				await run;
 			} finally {
@@ -11847,6 +11941,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration?: number;
 			/** What the queued user message keeps of how it was sent, as {@link #dispatchPrompt} admitted it. */
 			admitted?: AdmittedUserFields;
+			/** The turn budget it begins once delivered; undefined for input that leaves the budget alone. */
+			turnBudget?: TurnBudget | null;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11921,6 +12017,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
+			if (options?.turnBudget !== undefined) this.#turnBudgets.set(userMessage, options.turnBudget);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#irc.queueAside(records);
@@ -11943,6 +12040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText,
 			richText,
 			options?.admitted,
+			options?.turnBudget,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -11968,6 +12066,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		rawText: string,
 		richText?: readonly RichTextPart[],
 		admitted?: AdmittedUserFields,
+		turnBudget?: TurnBudget | null,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -11980,6 +12079,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp,
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
+		if (turnBudget !== undefined) this.#turnBudgets.set(userMessage, turnBudget);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
 		if (mode === "followUp") {
@@ -12523,6 +12623,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptAdmitted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+			/** The turn budget it begins once delivered; undefined for input that leaves the budget alone. */
+			turnBudget?: TurnBudget | null;
 		},
 	): Promise<void> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -12554,6 +12656,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
+		if (options?.turnBudget !== undefined) this.#turnBudgets.set(normalizedAppMessage, options.turnBudget);
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return;
 			// Non-interrupting: rides the same step-boundary aside poll as
@@ -13010,6 +13113,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/**
+	 * Every user message waiting for the agent, once, in the order it takes them: the steering it took for the running
+	 * response or its next request and the steering line, then the follow-ups on their way, those held aside to be
+	 * put back (in front of the line), and the follow-up line.
+	 */
+	getWaitingMessages(): { message: AgentMessage; kind: "steering" | "followUp" }[] {
+		// Held for this line, not the line of a conversation a session change has left (kept for a rollback).
+		const heldFor = (queue: "steering" | "followUp") =>
+			[...this.#heldQueuedMessages].filter(message => {
+				const place = this.#heldPlaces.get(message);
+				return (
+					place?.queue === queue &&
+					(place.leaving === undefined || place.leaving === this.sessionManager.getSessionId())
+				);
+			});
+		const steering = [
+			...this.agent.peekLiveSteeredMessages(),
+			...this.agent.peekDeliveringMessages("steering"),
+			...heldFor("steering"),
+			...this.agent.peekSteeringQueue(),
+		];
+		const followUp = [
+			...this.agent.peekDeliveringMessages("followUp"),
+			...heldFor("followUp"),
+			...this.agent.peekFollowUpQueue(),
+		];
+		return [
+			...steering.filter(isUserAuthoredQueuedMessage).map(message => ({ message, kind: "steering" as const })),
+			...followUp.filter(isUserAuthoredQueuedMessage).map(message => ({ message, kind: "followUp" as const })),
+		];
+	}
+
 	/** Last {@link getQueuedMessages} snapshot emitted as a `queue_update` event.
 	 *  Coalesces the agent's internal `onQueueChange` notification down to the
 	 *  externally observable transitions RPC/ACP/TUI subscribers actually care
@@ -13210,17 +13345,149 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
-	/** Hold `messages`, just taken out of the agent queues, until {@link #releaseHeldQueuedMessages}. */
-	#holdQueuedMessages(messages: readonly AgentMessage[]): void {
-		for (const message of messages) this.#heldQueuedMessages.add(message);
+	/**
+	 * Hold `messages`, just taken out of the agent queues, until {@link #releaseHeldQueuedMessages}; `leaving` names
+	 * the conversation a session change takes them from, to give back should it roll back.
+	 */
+	#holdQueuedMessages(messages: readonly AgentMessage[], queue: "steering" | "followUp", leaving?: string): void {
+		const place = { queue, leaving };
+		for (const message of messages) {
+			this.#heldQueuedMessages.add(message);
+			this.#heldPlaces.set(message, place);
+		}
 	}
 
-	/** End the hold on `messages`; returns those the editor did not take back meanwhile. */
+	/** End the hold on `messages`; returns them as edited meanwhile, without those the editor took back. */
 	#releaseHeldQueuedMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-		for (const message of messages) this.#heldQueuedMessages.delete(message);
+		const released = messages.flatMap(message => this.#heldAsEdited(message));
+		for (const message of released) this.#heldQueuedMessages.delete(message);
 		// Put back in a queue, or gone with the conversation they were held for.
 		this.taken.check();
-		return messages.filter(message => !this.#withdrawnHeldMessages.has(message));
+		return released.filter(message => !this.#withdrawnHeldMessages.has(message));
+	}
+
+	/** What stands for held `message` now: the messages edits put in its place, or itself. */
+	#heldAsEdited(message: AgentMessage): AgentMessage[] {
+		const edited = this.#editedHeldMessages.get(message);
+		return edited ? edited.flatMap(next => this.#heldAsEdited(next)) : [message];
+	}
+
+	/**
+	 * Puts `text` with `images` in place of the waiting message the client numbered `submission` (CONTRACT 3e): at its
+	 * place in its line, with its number and its time. Without `images` it keeps its pictures (a client that edits
+	 * another's message knows only its text); `[]` removes them. The hidden notices its text brings are made anew from
+	 * the new text, the agents a notice of it announced stay announced, and its turn budget is the new text's. False
+	 * once nothing waits with it: the agent has it or is taking it, or the conversation it waited in is gone. Nothing
+	 * of a refused edit stays: the secrets and ^model mentions of the new text are activated only once it is in place.
+	 * Throws when the message would be left with neither text nor pictures.
+	 */
+	async editQueuedMessage(submission: string, text: string, images?: ImageContent[]): Promise<boolean> {
+		// A session change in flight decides first whether the line it holds comes back.
+		await this.#sessionGenerationSettled;
+		const generation = this.#sessionGeneration;
+		// A fork in place keeps the line but not the conversation the text was prepared for (its secrets, ^models).
+		const sessionId = this.sessionId;
+		if (!this.#waitingGroup(submission)) return false;
+		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
+		const staged = await this.#stageUserInput(expanded, undefined, true, { images });
+		const normalizedImages = await this.#normalizeImagesForModel(images);
+		const rawText = this.#providerBoundary.obfuscateText(text) ?? text;
+		// From here on nothing waits: the message is where it was looked up, in the same conversation, or the edit
+		// does not happen.
+		if (this.#sessionGeneration !== generation || this.#sessionGenerationSettled || this.sessionId !== sessionId)
+			return false;
+		const waiting = this.#waitingGroup(submission);
+		if (!waiting) return false;
+		const { queue, group, ahead, message } = waiting;
+		const pictures =
+			images !== undefined
+				? (normalizedImages ?? [])
+				: typeof message.content === "string"
+					? []
+					: message.content.flatMap(part => (part.type === "image" ? [part] : []));
+		if (!text.trim() && pictures.length === 0) throw new Error(EMPTY_MESSAGE_REFUSAL);
+		const replacement = (): AgentMessage[] => {
+			const input = staged();
+			const { content: _content, richText: _richText, ...kept } = message;
+			const edited: AgentMessage = {
+				...kept,
+				content: [{ type: "text", text: input.display }, ...pictures],
+				...(input.richText && { richText: input.richText }),
+			};
+			this.#queuedMessageRawText.set(edited, rawText);
+			this.#turnBudgets.set(edited, parseTurnBudget(input.model));
+			// Copies: the old group, the held one too, leaves whole.
+			const announced = group.flatMap(companion =>
+				companion.role === "custom" && companion.customType === SESSION_AGENT_NOTICE_TYPE ? [{ ...companion }] : [],
+			);
+			const referenced = referencedModelAgents(input.model);
+			const notice =
+				referenced.size > 0 ? this.#tools.takeSessionAgentNotice([...ahead, ...announced], referenced) : undefined;
+			// Kept pictures keep the notices that say where they came from, with their numbers.
+			const attachments =
+				images !== undefined
+					? this.#createAttachmentSourceNotices(images, message.timestamp, input.imageRefs)
+					: group.flatMap(companion => (isAttachmentSourceNotice(companion) ? [{ ...companion }] : []));
+			return [
+				...this.#createMagicKeywordNotices(input.model),
+				...announced,
+				...(notice ? [notice] : []),
+				...attachments,
+				edited,
+			];
+		};
+		const isEdited =
+			queue === "held"
+				? this.#replaceHeldGroup(group, replacement)
+				: this.agent.replaceQueuedGroup(queue, group, replacement);
+		if (isEdited) this.taken.relabel(submission, text);
+		return isEdited;
+	}
+
+	/**
+	 * The user message numbered `submission` with its hidden companions, where it waits for the agent (a queue, or
+	 * held aside to be put back), and what reaches the model before it.
+	 */
+	#waitingGroup(
+		submission: string,
+	):
+		| { queue: "steering" | "followUp" | "held"; group: AgentMessage[]; ahead: AgentMessage[]; message: UserMessage }
+		| undefined {
+		const steering = this.agent.peekSteeringQueue();
+		const lines = [
+			{ queue: "steering", messages: steering, before: [] },
+			{ queue: "followUp", messages: this.agent.peekFollowUpQueue(), before: steering },
+			{ queue: "held", messages: [...this.#heldQueuedMessages], before: steering },
+		] as const;
+		for (const { queue, messages, before } of lines) {
+			const index = messages.findIndex(each => submissionOf(each) === submission);
+			const message = messages[index];
+			if (message?.role !== "user") continue;
+			const start = this.#queuedUserGroupStart(messages, index);
+			const ahead = [...this.agent.peekUndeliveredQueuedMessages(), ...before, ...messages.slice(0, start)];
+			return { queue, group: messages.slice(start, index + 1), ahead, message };
+		}
+		return undefined;
+	}
+
+	/** {@link Agent.replaceQueuedGroup} for a group held aside: its holder puts back what `replacement` makes. */
+	#replaceHeldGroup(group: readonly AgentMessage[], replacement: () => readonly AgentMessage[]): boolean {
+		const held = [...this.#heldQueuedMessages];
+		const start = held.findIndex(message => message === group[0]);
+		if (start < 0 || group.some((message, index) => held[start + index] !== message)) return false;
+		const edited = replacement();
+		held.splice(start, group.length, ...edited);
+		this.#heldQueuedMessages.clear();
+		for (const message of held) this.#heldQueuedMessages.add(message);
+		// The new group waits where the old one did, for the same conversation.
+		const [first] = group;
+		const place = first && this.#heldPlaces.get(first);
+		if (place) for (const message of edited) this.#heldPlaces.set(message, place);
+		// The user message stands last in its group: the holder puts the new group back where it was.
+		group.forEach((message, index) =>
+			this.#editedHeldMessages.set(message, index === group.length - 1 ? edited : []),
+		);
+		return true;
 	}
 
 	get skillsSettings(): SkillsSettings | undefined {
@@ -16167,7 +16434,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousRewoundToolResultIds = new Set(this.#rewoundToolResultIds);
 
 		this.agent.clearAllQueues();
-		this.#holdQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
+		this.#holdQueuedMessages(previousSteeringMessages, "steering", previousSessionState.sessionId);
+		this.#holdQueuedMessages(previousFollowUpMessages, "followUp", previousSessionState.sessionId);
 		// Same rationale as newSession: an aborted turn can skip its final aside poll,
 		// stranding IRC/extension asides meant for the outgoing transcript. Snapshot so a
 		// rolled-back switch (catch block below) restores them for the still-live session.
@@ -17390,8 +17658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getSubagentTreeSpend(): AgentTreeSpend {
 		const tools = this.#evalToolSession;
 		const isMain = (tools?.taskDepth ?? 0) === 0 && tools?.getRootSessionId?.() === undefined;
-		return sumSubagentTreeCost({
-			refs: AgentRegistry.global().list(),
+		return this.#subagentTreeSpend.read(AgentRegistry.global(), {
 			observers: this.#subagentObservers,
 			rootSessionFile: this.sessionFile,
 			rootSessionId: isMain ? this.sessionManager.getSessionId() : undefined,

@@ -157,7 +157,8 @@ import {
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { ContextReader } from "./session-stats";
-import { UserWordsCollector, userWordsTokens } from "./user-words";
+import { withoutReground } from "./reground";
+import { blockAnswers, UserWordsCollector, userWordsTokens } from "./user-words";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 import { MODEL_SWITCH_SUPERSEDED } from "./model-switch";
 import { getOpenAiRemoteCompactionPayload, replaysInContext } from "./session-context";
@@ -411,6 +412,11 @@ type CompactionProjectionArgs = {
 	/** The model a switch compacts for (its window fitted): it reads the block, so the block fits it too. */
 	reader?: Model;
 };
+
+/** A snapcompact archive's converter: what `/reground` sent is not archived ({@link withoutReground}). */
+function convertCompactedToLlm(messages: AgentMessage[]): Message[] {
+	return convertToLlm(withoutReground(messages));
+}
 
 /** The compaction entry `args` describes, as if appended after `leaf`: what projections rebuild a context from. */
 function pendingCompaction(leaf: SessionEntry, args: CompactionProjectionArgs): CompactionEntry {
@@ -1876,7 +1882,7 @@ export class SessionMaintenance {
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
-							convertToLlm,
+							convertToLlm: convertCompactedToLlm,
 							model: this.#model,
 							shape,
 							maxFrames,
@@ -4526,7 +4532,9 @@ export class SessionMaintenance {
 			);
 		}
 		return messages =>
-			this.#host.convertToLlmForSideRequest(messages, candidate, { withImageDescriptions: !!describeFor });
+			this.#host.convertToLlmForSideRequest(withoutReground(messages), candidate, {
+				withImageDescriptions: !!describeFor,
+			});
 	}
 
 	async #compactWithFallbackModel(
@@ -5141,13 +5149,36 @@ export class SessionMaintenance {
 		// A V1 replacement history keeps the user's messages on the server itself.
 		const latest = getLatestCompactionEntry(path);
 		if (getOpenAiRemoteCompactionPayload(latest) && !isCompactionV2PreserveData(latest?.preserveData)) return "";
-		const inContext = replaysInContext(path);
+		return this.#collectUserWords(path, path.length - 2, tokens, tokenizer, replaysInContext(path));
+	}
+
+	/**
+	 * The block of the user's words for a provider that compacted its context on its own (agy's checkpoint): every word
+	 * of theirs on the branch, none of which it holds any more, within the block's budget; "" in a subagent.
+	 */
+	providerCompactionWords(): string {
+		if (this.#host.agentKind() === "sub") return "";
+		const path = this.#host.sessionManager.getBranch();
+		const tokens = userWordsTokens(this.#host.settings, this.#model);
+		return this.#collectUserWords(path, path.length - 1, tokens, this.#tokenizer, () => false);
+	}
+
+	/** The block of `path` read backwards from entry `last`, within `tokens`; `inContext` tells what it never repeats. */
+	#collectUserWords(
+		path: readonly SessionEntry[],
+		last: number,
+		tokens: number,
+		tokenizer: Tokenizer,
+		inContext: (index: number) => boolean,
+	): string {
 		const collector = new UserWordsCollector({
 			tokens,
 			count: text => tokenizer.countTokens(text),
 			sessionId: this.#host.sessionManager.getSessionId(),
+			redact: text => this.#host.obfuscateTextForProvider(text) ?? text,
+			answers: blockAnswers(tokens, false),
 		});
-		for (let index = path.length - 2; index >= 0 && collector.add(path[index], inContext(index)); index--);
+		for (let index = last; index >= 0 && collector.add(path[index], inContext(index)); index--);
 		return collector.render();
 	}
 
@@ -5988,7 +6019,7 @@ export class SessionMaintenance {
 				fileOps,
 			},
 			{
-				convertToLlm,
+				convertToLlm: convertCompactedToLlm,
 				model,
 				...(shapeSetting === "auto" ? {} : { shape: snapcompact.resolveShape(model, shapeSetting) }),
 				maxFrames,
@@ -7143,7 +7174,7 @@ export class SessionMaintenance {
 						snapcompactResult = await this.#renderSnapcompactArchive(
 							preparation,
 							{
-								convertToLlm,
+								convertToLlm: convertCompactedToLlm,
 								model: this.#model,
 								shape,
 								maxFrames,
@@ -7853,9 +7884,12 @@ export class SessionMaintenance {
 				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
 					? this.#projectExperimentalContextRolloverTokens({ ...args, userWords })
 					: this.#projectCompactedContextTokens({ ...args, userWords });
+			// Memory and the divider show the size after a rescue; the journal keeps the append's. Rewriting the whole
+			// file for this one number froze long sessions at nearly every compaction, and only statistics and the
+			// cache-bridge estimate read it back.
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+				this.#host.sessionManager.noteMemoryOnlyChange(savedCompactionEntry);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;

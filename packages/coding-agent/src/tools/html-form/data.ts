@@ -31,6 +31,11 @@ export interface FormAnswer {
 	name: string;
 	question: string;
 	answer: string;
+	/**
+	 * What of the answer the user typed themselves: a text field's value, the text of an "other" choice; absent where
+	 * they only chose among labels the form gave.
+	 */
+	typed?: string;
 }
 
 /** A note attached to one checked choice option, separate from submitted values. */
@@ -294,10 +299,12 @@ export function formAnswers(form: HtmlForm, data: HtmlFormData): FormAnswer[] {
 	for (const field of form.fields) {
 		if (!field.name) continue;
 		const value = data[field.name];
+		const typed = typedText(field, value);
 		answers.push({
 			name: field.name,
 			question: questions.get(field) ?? field.name,
 			answer: answerText(field, value),
+			...(typed && { typed }),
 		});
 	}
 	for (const card of form.cards) {
@@ -310,6 +317,17 @@ export function formAnswers(form: HtmlForm, data: HtmlFormData): FormAnswer[] {
 		});
 	}
 	return answers;
+}
+
+/** What of `value` the user typed: all of a text field, the values of a choice field that are none of its options. */
+function typedText(field: FormField, value: HtmlFormValue | undefined): string {
+	if (value === undefined) return "";
+	if (field.kind === "text") return String(value).trim();
+	const raws = Array.isArray(value) ? value : [String(value)];
+	return raws
+		.filter(raw => field.other && !field.options.some(option => option.value === raw))
+		.join(", ")
+		.trim();
 }
 
 function answerText(field: FormField, value: HtmlFormValue | undefined): string {

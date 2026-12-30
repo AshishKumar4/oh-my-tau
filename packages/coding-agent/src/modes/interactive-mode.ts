@@ -842,6 +842,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	loopModeEnabled = false;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
+	/** What the loop prompt's submission carried as typed when an input hook wrote it (`PromptOptions.typed`). */
+	#loopPromptTyped: string | undefined;
 	loopLimit: LoopLimitRuntime | undefined = undefined;
 	loopCondition: LoopConditionConfig | undefined = undefined;
 	/** Last state reported through `mode_changed`; starts inactive so a restored session's modes are reported too. */
@@ -2884,7 +2886,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt }));
+		// Each repetition carries the mark its first submission had ({@link PromptOptions.typed}).
+		const typed = this.#loopPromptTyped;
+		this.onInputCallback(this.startPendingSubmission({ text: prompt, ...(typed !== undefined && { typed }) }));
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */
@@ -2997,11 +3001,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (wasEnabled) this.showStatus(message);
 	}
 
-	setLoopPrompt(prompt: string): void {
+	setLoopPrompt(prompt: string, typed?: string): void {
 		if (!this.loopModeEnabled) return;
 		// A manual submit supersedes the pending gate, which was checking the previous iteration.
 		this.#abortLoopCondition();
 		this.loopPrompt = prompt;
+		this.#loopPromptTyped = typed;
 		this.loopModePaused = false;
 		this.#syncLoopModeStatus();
 	}
@@ -4019,8 +4024,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#getActiveSubagentDescriptions(): string[] {
-		return this.#observerRegistry.getSessions().flatMap(session => {
-			if (session.kind !== "subagent" || session.status !== "active") return [];
+		return this.#observerRegistry.getActiveSubagents().flatMap(session => {
 			const candidate =
 				session.description?.trim() || session.progress?.description?.trim() || session.label?.trim();
 			return candidate ? [candidate] : [];
@@ -4172,7 +4176,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const entries =
 			mode === "off"
 				? []
-				: subagentEntries(this.#observerRegistry.getSessions(), cfgTaskShowResolvedModelBadge.get(settings));
+				: subagentEntries(this.#observerRegistry.getActiveSubagents(), cfgTaskShowResolvedModelBadge.get(settings));
 		batch(() => {
 			hud.entries.set(entries);
 			hud.expanded.set(this.#pinnedHudOverride ?? mode === "full");

@@ -88,7 +88,7 @@ class Owned implements AsyncDisposable {
 
 	/** The owner answers the `ask` with these fields. */
 	answer(
-		answers: { question: string; answer: string }[],
+		answers: { question: string; answer: string; typed?: string }[],
 		notes: { option: string; text: string }[] = [],
 	): Promise<void> {
 		return this.#do({ do: "answer", answers, notes });
@@ -416,8 +416,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			await owned.ask("Two questions.");
 			await owned.answer(
 				[
-					{ question: "Shall we drop the old cache?", answer: "No" },
-					{ question: "Which port?", answer: "Port 5433" },
+					{ question: "Shall we drop the old cache?", answer: "Keep the old cache for now" },
+					{ question: "Which port?", answer: "Port 5433", typed: "Port 5433" },
 				],
 				[{ option: "Rewrite the parser", text: "only the lexer" }],
 			);
@@ -426,6 +426,10 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				"word for word",
 			);
 			await expect(supervisor.note("Child", "parser", { request: "Rewrite the parser" })).rejects.toThrow(
+				"word for word",
+			);
+			// A label the owner chose is a choice, not their words.
+			await expect(supervisor.note("Child", "cache", { request: "Keep the old cache" })).rejects.toThrow(
 				"word for word",
 			);
 			expect(await supervisor.note("Child", "port", { request: "Port 5433" })).toContain("Port 5433");

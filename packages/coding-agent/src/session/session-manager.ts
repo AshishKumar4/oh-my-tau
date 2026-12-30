@@ -40,7 +40,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { ColdHistory, materializeEntry } from "./cold-history";
+import { ColdHistory, materializeEntry, persistedLine } from "./cold-history";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
@@ -1199,6 +1199,12 @@ export class SessionManager {
 	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/**
+	 * The revision of each entry's last change in memory only, by id; see {@link noteMemoryOnlyChange}. Holds ids,
+	 * not entries: released or replaced history must not stay alive through it.
+	 */
+	readonly #memoryOnlyChanges = new Map<string, number>();
+	#memoryOnlyRevision = 0;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -1860,7 +1866,13 @@ export class SessionManager {
 		return this.#writer;
 	}
 
+	/** The line `entry` is written as: its line in the file while that still is it (see {@link persistedLine}). */
 	#lineFor(entry: FileEntry): string {
+		const persisted = entry.type === "session" ? undefined : persistedLine(entry);
+		return persisted?.text ?? this.#serializedLine(entry);
+	}
+
+	#serializedLine(entry: FileEntry): string {
 		// A full rewrite reads cold payloads into a copy, so serializing history never warms it.
 		const persisted = entry.type === "session" ? entry : materializeEntry(entry);
 		return `${stringifyJson(prepareEntryForPersistence(persisted, this.#blobs)) ?? "null"}\n`;
@@ -1966,8 +1978,10 @@ export class SessionManager {
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		withLoopPhase("session.rewrite", () => {
 			for (const entry of entries) {
-				const line = this.#lineFor(entry);
-				bytes += Buffer.byteLength(line, "utf8");
+				// A copied line's size is known; measuring a long one again costs as much as copying it.
+				const persisted = persistedLine(entry);
+				const line = persisted?.text ?? this.#serializedLine(entry);
+				bytes += persisted?.bytes ?? Buffer.byteLength(line, "utf8");
 				lines.push(line);
 			}
 		});
@@ -2554,6 +2568,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#memoryOnlyChanges.clear();
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#loadedMalformedRecords = 0;
@@ -2590,6 +2605,7 @@ export class SessionManager {
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
 		this.#index.rebuild(entries);
+		this.#memoryOnlyChanges.clear();
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -2949,7 +2965,8 @@ export class SessionManager {
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+		// A file that does not end at a line's end is saved whole before anything is appended to it.
+		this.#rewriteRequired = migrated || loaded.malformedRecords > 0 || loaded.unterminated;
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
@@ -3644,6 +3661,7 @@ export class SessionManager {
 		this.seal();
 		this.#entries = [];
 		this.#index.clear();
+		this.#memoryOnlyChanges.clear();
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
 		this.#cold = undefined;
@@ -3988,6 +4006,29 @@ export class SessionManager {
 	/** Bumped when entries are rewritten in place (`rewriteEntries`, replay sanitizing); appends do not bump it. */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
+	}
+
+	/**
+	 * Record that `entry` changed in memory while the journal keeps what it wrote: a number not worth a rewrite of
+	 * the whole file. Watchers of this session take it from {@link memoryOnlyChangesSince}.
+	 */
+	noteMemoryOnlyChange(entry: SessionEntry): void {
+		this.#memoryOnlyChanges.set(entry.id, ++this.#memoryOnlyRevision);
+	}
+
+	/** Bumped by each {@link noteMemoryOnlyChange}. */
+	get memoryOnlyRevision(): number {
+		return this.#memoryOnlyRevision;
+	}
+
+	/** The entries {@link noteMemoryOnlyChange} recorded after `revision`, as they are now. */
+	memoryOnlyChangesSince(revision: number): SessionEntry[] {
+		const changed: SessionEntry[] = [];
+		for (const [id, at] of this.#memoryOnlyChanges) {
+			const entry = at > revision ? this.#index.get(id) : undefined;
+			if (entry) changed.push(entry);
+		}
+		return changed;
 	}
 
 	/** Tracks user rename requests; background title updates do not invalidate them. */

@@ -12,7 +12,7 @@ import * as crypto from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { MeshPeer } from "../irc/mesh-protocol";
 import type { AgentSession } from "../session/agent-session";
-import { userWordsOf, userWordsOfEntry } from "../session/conversation";
+import { conversationEntryMessage, userWordsOf } from "../session/conversation";
 import type { SessionEntry } from "../session/session-entries";
 
 /** Custom entry: who supervises the conversation `supervised` from `since`; `supervisor: null` ends it. */
@@ -294,8 +294,8 @@ export class Supervised {
 function newestOwnerWords(branch: readonly SessionEntry[]): { entry: string; at: number } | undefined {
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index]!;
-		const words = userWordsOfEntry(entry);
-		if (words) return { entry: entry.id, at: words.at };
+		const message = conversationEntryMessage(entry, false);
+		if (message && userWordsOf(message)) return { entry: entry.id, at: message.timestamp };
 	}
 	return undefined;
 }

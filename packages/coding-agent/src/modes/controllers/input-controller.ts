@@ -217,6 +217,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"omfg",
 	"handoff",
 	"cleanse",
+	"reground",
 ]);
 
 function looksLikePastedShellPrompt(code: string): boolean {
@@ -1700,7 +1701,7 @@ export class InputController {
 				this.#clearDraft(text, richText);
 				// No local render: the prompt comes back from the host as a
 				// collab-prompt event/entry and renders with the author badge.
-				this.ctx.collabGuest.sendPrompt(text, images);
+				this.ctx.collabGuest.sendPrompt(text, images, rewrite !== undefined);
 				return;
 			}
 
@@ -1725,7 +1726,7 @@ export class InputController {
 				// Capture here too: this branch's own early returns below would
 				// otherwise skip the non-skill capture further down.
 				if (this.ctx.loopModeEnabled) {
-					this.ctx.setLoopPrompt(text);
+					this.ctx.setLoopPrompt(text, rewrite === undefined ? undefined : "");
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
@@ -1819,7 +1820,9 @@ export class InputController {
 				// branch, but an extension-command body would otherwise be retained
 				// as loopPrompt while the drain executes it locally — and idle
 				// submissions never arm commands.
-				if (submittedMode === "loop" && !this.#isLocalExtensionCommand(text)) this.ctx.setLoopPrompt(text);
+				if (submittedMode === "loop" && !this.#isLocalExtensionCommand(text)) {
+					this.ctx.setLoopPrompt(text, rewrite === undefined ? undefined : "");
+				}
 				return;
 			}
 
@@ -1853,7 +1856,7 @@ export class InputController {
 					images,
 					inputImageLinks,
 					forwarded => {
-						if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
+						if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text, rewrite);
 					},
 					undefined,
 					promptTyped(rewrite),
@@ -1869,7 +1872,7 @@ export class InputController {
 			// consume, rejection) park the loop at their own dispatch sites, so a
 			// failed body degrades to idle instead of looping errors.
 			if (this.ctx.loopModeEnabled) {
-				this.ctx.setLoopPrompt(text);
+				this.ctx.setLoopPrompt(text, rewrite);
 			}
 			// First, move any pending bash components to chat
 			this.ctx.flushPendingExecRuns();

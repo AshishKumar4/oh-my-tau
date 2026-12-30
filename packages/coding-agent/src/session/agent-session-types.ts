@@ -557,6 +557,12 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Called when this prompt's own run goes live: the agent took the turn, past the cost cap, the usage preflight,
+	 * the credentials and the rest of the turn's setup. A prompt that lands on a queue reports
+	 * {@link onPromptQueued} instead; one that never gets there reports neither.
+	 */
+	onPromptLive?: () => void;
+	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
 	 * extension or custom command finishes handling it), then queues them right behind it, so
@@ -573,6 +579,20 @@ export interface PromptOptions {
 	 */
 	typed?: string;
 }
+
+/** Options of {@link AgentSession.promptCustomMessage}. */
+export type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptLive" | "onPromptQueued" | "followUps"
+> & {
+	queueChipText?: string;
+	queueOnly?: boolean;
+	/**
+	 * The text the turn is prepared from (file mentions, hooks, the thinking level) in place of the message's content:
+	 * a message that quotes history must not expand it.
+	 */
+	promptText?: string;
+};
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn

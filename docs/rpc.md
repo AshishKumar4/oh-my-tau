@@ -135,6 +135,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp", sessionId?: string }` (with `sessionId`, refused in any other session)
 - `{ id?, type: "steer", message: string, images?: ImageContent[] }`
 - `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
+- `{ id?, type: "edit_queued_message", submission: string, message: string, images?: ImageContent[] }` (a terminal session's socket only)
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
 - `{ id?, type: "promote_queued_message", message: string }`
 - `{ id?, type: "abort" }`
@@ -1140,7 +1141,9 @@ Pi-family adapter must dialect around.
 }
 ```
 
-`omp remote` adds `leaf`, the last line of the transcript that the client has. Pass that as `after` instead when it is there: not every line is an entry.
+`omp remote` adds `leaf`, the last line of the transcript that the client has. Pass that as `after` instead when it is there: not every line is an entry. It also takes `early: true`, and then answers at once from the session's file (see [Remote protocol](./remote-protocol.md#open-sessions)).
+
+`status.cacheHitPercent` is the share of the session's prompt tokens read from the cache, in percent to two places, as the status line's `cache_hit` shows it; absent until one was read.
 
 `reply` is there while a reply is being written: the `live` frames that told of it so far. A long one has only its last 40 blocks.
 
@@ -1161,6 +1164,8 @@ A client may number a message it sends with `prompt`, `steer` or `follow_up`: `s
 
 The entry that comes of a numbered message has it as `message.submission`, and is on disk before any client hears of it, in a new session too. No provider sees it. A session tells numbers (`taken`, and `submission` in every entry or message a reader gets: follow, `get_entry`, `get_entries`, `get_history_page`, `get_tree`, `get_messages`, `get_messages_page`) only when it keeps a file; one without (`--no-session`) is an older session to a client for all its life. A failed write changes nothing of this. A fork keeps the queued messages, and their numbers.
 
+`status.waiting` is `[{ text, kind, submission? }]`: every message waiting for the agent, once, in the order it takes them (`kind` `steering` first, then `followUp`, those held aside included), `text` a label as in `taken` (its first line, of 200 characters at most: `steering` and `followUp` carry the whole texts), and `submission` where the message has a number (none for one typed in the terminal or sent without one). It is one list for what `steering`, `followUp` and `taken` tell apart, which stay as they are for older apps; absent when nothing waits, and sent like the rest of the status only when it changes.
+
 `status.taken` is `[{ submission, text }]`: what the session took and is not in the conversation yet, in order, whatever it waits for (the line of queued messages, a compaction, a hook, the start of the agent). `text` is a label: the first line of the message, of 200 characters at most, empty for images alone; the number is what counts. `status.steering` and `status.followUp` tell the messages in line whole, as before. Nothing is left out to make a frame fit: one that is too large ends as before, and until the next whole one the session is an older one to a client. The snapshot's status always holds it, empty when nothing waits; a status frame holds it whole whenever it changes. For the client that sent a message:
 
 - the status frame whose `taken` first holds it comes before the answer to its `prompt`;
@@ -1170,11 +1175,17 @@ The entry that comes of a numbered message has it as `message.submission`, and i
 
 So at an answer without `cancelled`, a number not in `taken` is in the conversation already, and one that leaves `taken` without its entry was taken back. Only a terminal session's own socket takes numbered messages: `omp --mode rpc` refuses them. A message from the socket does not pass the extensions' `input` hooks, numbered or not.
 
-#### Messages written for the user
+#### Supervision
 
-A supervisor session writes into the sessions it owns as if the user had typed them: `prompt`, `steer` and `follow_up` take `sentBy`, the id of the session that writes. The entry keeps it as `message.sentBy`; no provider sees it, and every reader of the user's own words (the block a compaction keeps, `session://<id>/conversation`, `archive.messages`) leaves the message out. A terminal session's socket tells `ready.supportsSentBy: true`; a supervisor writes only into a session that tells it, since an older one would take its words for the user's. See [Supervisor sessions](./supervisor.md).
+A supervisor session writes into the sessions it owns as if the user had typed it (see [Supervisor sessions](./supervisor.md)), through their own sockets, which tell `ready.supportsSupervision: true`; a session that does not is read only for a supervisor.
 
-`status.agents` lists every running subagent and the last ten that ended: what each does now and with which tool, its tool calls, its context in percent, and in `call` the tool call that started it. It changes at most once a second. `status.retry` is set while a failed provider waits to be asked again. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
+- `supervise_assign { supervisor, conversation, prior }` makes the conversation `supervisor` the supervisor of the session's conversation `conversation`, in place of `prior` (`null` for none), and answers `{ token, since }`. It is refused when another conversation is open there, when another supervisor holds it than `prior`, when the session supervises others itself, and for the session itself: no chains. The session writes it in its own journal, bound to its conversation.
+- `supervise_release { supervisor, conversation, token }` ends it; nothing when another holds it now.
+- `supervisor_say { supervisor, token, conversation, read?, item?, message, submission }` is a message of the supervisor's, let in only now, as plain words, never a command or a skill: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the user is not writing there and nothing of theirs waits for the agent, they wrote nothing there in the last 5 minutes, `read` is their newest words there, no question of the agent's waits for them, and the supervisor's last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. The entry keeps `message.sentBy`, the supervisor's conversation, which no provider sees; every reader of the user's own words (the block a compaction keeps, `session://<id>/conversation`, `archive.messages`) leaves the message out. A client's own `sentBy` on `prompt`, `steer` or `follow_up` is no supervisor's: it is not taken.
+
+`edit_queued_message { submission, message, images? }` changes a numbered message while it waits for the agent (a session that takes it says `supportsEditQueuedMessage: true` in its `ready` frame; `omp --mode rpc`, which refuses it, and older sessions leave that out): `message` takes the place of its text and `images` of its pictures (absent keeps those it has, so an app that knows only the text of another client's message does not drop them; `[]` removes them; empty text with pictures kept leaves a message of pictures alone, and an edit that would leave neither text nor pictures is refused), at its place in the line, with its number; the hidden notices its text brings are made anew. It runs after the input sent before it, and its text follows the rules of a numbered message. The answer is `{ edited: true }` when the message waits with the new text now, and `{ edited: false }` when the agent has it already or is taking it, or the session has no such message waiting: it goes on as it was. After `edited: true`, the status frame that tells `taken` with the new label comes before the answer, and the message's entry has the new text.
+
+`status.agents` lists every running subagent and the last ten that ended: what each does now and with which tool, its tool calls, its context in percent, and in `call` the tool call that started it. It changes at most once a second. A phone that follows with `early` through `omp remote` gets the list whole in a snapshot and in the answer to its follow, which say so with `agentChanges: true`, with or without `asking`; a status frame then holds in `agents` only the agents that changed or came, by `id`, and in `agentsGone` the ids of those that left the list. Order them as the session does: the running ones first, in the order they started, then those that ended, the last to end first. `status.retry` is set while a failed provider waits to be asked again. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
 
 Entries are compact. `get_entry` returns the whole one, and `elided` counts the characters missing from a block.
 

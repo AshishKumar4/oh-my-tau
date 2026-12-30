@@ -23,7 +23,7 @@ export interface TakenMessage {
 }
 
 interface Item {
-	readonly text: string;
+	text: string;
 	/** The conversation it is on its way into: what holds it holds it there. */
 	sessionId: string;
 	holds: number;
@@ -119,6 +119,14 @@ export class TakenMessages {
 		const release = this.hold(submission);
 		this.#changed();
 		return release;
+	}
+
+	/** The client changed a message while it waits (CONTRACT 3e): the listeners hear its new text at once. */
+	relabel(submission: string, text: string): void {
+		const item = this.#items.get(submission);
+		if (!item) return;
+		item.text = messageLabel(text);
+		this.#changed();
 	}
 
 	/** Holds a taken message while a step of its way has it, until it lets go, once. Nothing for one not taken. */

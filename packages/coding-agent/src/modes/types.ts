@@ -1245,7 +1245,8 @@ export interface InteractiveModeContext {
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
-	setLoopPrompt(prompt: string): void;
+	/** `typed` is what the prompt's submission carried when an input hook wrote it; each repetition carries it too. */
+	setLoopPrompt(prompt: string, typed?: string): void;
 	armLoopAutoSubmit(): void;
 	disableLoopMode(message?: string): void;
 	cancelGoalContinuation(): void;

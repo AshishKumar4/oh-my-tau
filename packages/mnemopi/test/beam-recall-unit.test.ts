@@ -559,3 +559,21 @@ describe("fact recall respects source lifecycle", () => {
 		expect(find()).toEqual(["fact-orphan"]);
 	});
 });
+
+describe("a recalled row", () => {
+	it("comes back as its preview, not the megabytes it was scored by, from the ranking and from the cache", async () => {
+		using beam = makeBeam();
+		const transcript = "the parser never initializes and the parser waits ".repeat(40_000);
+		insertWorking(beam, "transcript", transcript);
+		beam.db.run("UPDATE working_memory SET embed_text = ? WHERE id = ?", [transcript, "transcript"]);
+
+		const options = { ...FACT_RANKING, useCache: true };
+		const ranked = await recallEnhanced(beam, "parser", 5, options);
+		const cached = await recallEnhanced(beam, "parser", 5, options);
+
+		for (const results of [ranked, cached]) {
+			expect(results.map(result => result.id)).toEqual(["transcript"]);
+			expect(JSON.stringify(results).length).toBeLessThan(transcript.length / 100);
+		}
+	});
+});

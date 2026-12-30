@@ -19,6 +19,9 @@ declare module "@oh-my-pi/pi-agent-core" {
 
 export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
 
+/** What `/reground` brings: the conversation as it was, quoted at the user's level, with its short instruction. */
+export const REGROUND_MESSAGE_TYPE = "reground";
+
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";

@@ -130,6 +130,7 @@ function registerMnemopiState(entries: () => unknown[]): MnemopiSessionState {
 			sessionManager: {
 				getEntries: entries,
 				getBranch: entries,
+				getHeader: () => null,
 				appendCustomEntry: () => {},
 				getCwd: () => "/work/project-alpha",
 			} as never,

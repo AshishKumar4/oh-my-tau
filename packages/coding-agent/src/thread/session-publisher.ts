@@ -200,6 +200,8 @@ export class SessionPublisher {
 	/** Entries main holds (kept across watches), by identity, in order, and the body revision they were read at. */
 	#entries: SessionEntry[] = [];
 	#entriesRevision = 0;
+	/** The session manager's `memoryOnlyRevision` main has the changes of. */
+	#memoryOnlyRevision = 0;
 	#scheduled = false;
 	#closed = false;
 	/** Meter revision and open-bucket length main's tok/s mirror was last brought to (this watch). */
@@ -445,12 +447,18 @@ export class SessionPublisher {
 			revision === this.#entriesRevision &&
 			current.length >= published.length &&
 			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
-		if (extends_ && current.length === published.length) return undefined;
+		const changed = extends_ ? manager.memoryOnlyChangesSince(this.#memoryOnlyRevision) : [];
+		this.#memoryOnlyRevision = manager.memoryOnlyRevision;
+		if (extends_ && current.length === published.length && changed.length === 0) return undefined;
 		this.#entriesRevision = revision;
 		if (extends_) {
 			const added = current.slice(published.length);
 			for (const entry of added) published.push(entry);
-			return { kind: "append", entries: toWireData(added.map(materializeEntry)) };
+			return {
+				kind: "append",
+				entries: toWireData(added.map(materializeEntry)),
+				changed: toWireData(changed.map(materializeEntry)),
+			};
 		}
 		this.#entries = [...current];
 		// Copies read cold history from disk: mirroring a lane must not warm the history it left there.

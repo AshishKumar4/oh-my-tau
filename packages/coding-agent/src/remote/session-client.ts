@@ -28,6 +28,7 @@ import type { RpcCommand, RpcFormFormat, RpcResponse } from "../modes/rpc/rpc-ty
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../modes/skill-command";
 import type { InteractiveModeContext } from "../modes/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { EMPTY_MESSAGE_REFUSAL } from "../session/queued-messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
@@ -100,6 +101,7 @@ export class SessionClient {
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
 			supportsSupervision: true,
+			supportsEditQueuedMessage: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),
@@ -219,6 +221,8 @@ export class SessionClient {
 				return this.#submit(command, "steer");
 			case "follow_up":
 				return this.#submit(command, "followUp");
+			case "edit_queued_message":
+				return this.#edit(command);
 
 			case "supervise_assign": {
 				const held = await this.#supervised(command).assign(command.supervisor);
@@ -366,9 +370,9 @@ export class SessionClient {
 	): Promise<RpcResponse> {
 		const { id, type, message, images } = command;
 		const { taken } = this.#ctx.session;
-		if (message.startsWith("/") || isKnownSkillCommand(this.#ctx, message))
-			return rpcError(id, type, "A command, a template or a skill goes without a number");
-		if (!message.trim() && !images?.length) return rpcError(id, type, "An empty message has nothing to take");
+		const refusal =
+			this.#numberedRefusal(message) ?? (!message.trim() && !images?.length ? EMPTY_MESSAGE_REFUSAL : undefined);
+		if (refusal) return rpcError(id, type, refusal);
 		if (taken.knows(submission)) return rpcSuccess(id, type);
 		// An interrupt or a session change sent after it came first: it is not taken, and never will be.
 		if (!this.#gate.isCurrent(command)) return rpcSuccess(id, type, { cancelled: true });
@@ -384,6 +388,29 @@ export class SessionClient {
 		}
 		this.#letGoOnAnswer(answer, release);
 		return answer;
+	}
+
+	/** Why `message` cannot go with a number; undefined when it can. */
+	#numberedRefusal(message: string): string | undefined {
+		if (message.startsWith("/") || isKnownSkillCommand(this.#ctx, message))
+			return "A command, a template or a skill goes without a number";
+		return undefined;
+	}
+
+	/**
+	 * Changes a numbered message while it waits for the agent (CONTRACT 3e), after the input sent before it, by the
+	 * rules of {@link #take} for its text: `edited` is false once the agent has it.
+	 */
+	#edit(command: Extract<RpcCommand, { type: "edit_queued_message" }>): Promise<RpcResponse> {
+		return this.#gate.enqueue(async () => {
+			const { id, type, submission, message, images } = command;
+			const refusal = this.#numberedRefusal(message);
+			if (refusal) return rpcError(id, type, refusal);
+			// Text alone may go: the message keeps its pictures unless `images` says otherwise.
+			const edited = await this.#ctx.session.editQueuedMessage(submission, message, images);
+			if (edited) this.#ctx.updatePendingMessagesDisplay();
+			return rpcSuccess(id, type, { edited });
+		});
 	}
 
 	/** Lets go of a taken message once `answer` went out, or the client left before. */

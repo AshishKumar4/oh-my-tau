@@ -406,6 +406,17 @@ export const stateDefs = {
 		},
 		"A message the session took and that is not in the conversation yet.",
 	),
+	FollowWaiting: doc(
+		{
+			text: doc("string", "A label, as `taken` has: its first line, of 200 characters at most."),
+			kind: "'steering' | 'followUp'",
+			"submission?": doc(
+				"string",
+				"The client's number of it; absent for one typed in the terminal or sent without one.",
+			),
+		},
+		"A message waiting for the agent.",
+	),
 	FollowStatus: doc(
 		{
 			"sessionId?": "string",
@@ -418,17 +429,36 @@ export const stateDefs = {
 			"compacting?": "boolean",
 			"contextWindow?": "number",
 			"contextPercent?": doc("number.integer", "Rounded, so that it changes seldom."),
+			"cacheHitPercent?": doc(
+				"number",
+				"Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.",
+			),
 			"steering?": "string[]",
 			"followUp?": "string[]",
 			"todos?": "TodoPhase[]",
 			"goal?": "FollowGoal",
-			"agents?": doc("FollowAgent[]", "Every running agent and the last ones that ended."),
+			"agents?": doc(
+				"FollowAgent[]",
+				"Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.",
+			),
+			"agentsGone?": doc(
+				"string[]",
+				"For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.",
+			),
 			"usageLimit?": "UsageLimitState",
 			"cost?": doc("number", "US dollars, to the cent."),
 			"retry?": "FollowRetry",
+			"waiting?": doc(
+				"FollowWaiting[]",
+				"Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.",
+			),
 			"taken?": doc(
 				"FollowTaken[]",
 				"What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.",
+			),
+			"asking?": doc(
+				"boolean",
+				"From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.",
 			),
 		},
 		"What a phone shows of a session around its transcript; a field without a value is absent.",
@@ -441,6 +471,10 @@ export const stateDefs = {
 			"leaf?": doc("string", "What to name as `after` when that is not the last entry."),
 			status: "FollowStatus",
 			"reply?": doc("LiveFrame[]", "The reply being written: the frames that told of it so far, or of its end."),
+			"agentChanges?": doc(
+				"boolean",
+				"From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.",
+			),
 		},
 		"Where a followed session stands: all a client needs to draw it.",
 	),

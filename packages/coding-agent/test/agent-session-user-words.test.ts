@@ -53,7 +53,7 @@ function sessionWith(
 
 function say(manager: SessionManager, model: Model, text: string, extra: object = {}): string {
 	const id = manager.appendMessage({ role: "user", content: text, timestamp: Date.now(), ...extra });
-	manager.appendMessage(assistant(model, `noted: ${text.slice(0, 20)}`));
+	manager.appendMessage(assistant(model, "noted"));
 	return id;
 }
 
@@ -137,6 +137,65 @@ describe("the user's own words a compaction keeps", () => {
 		expect(JSON.stringify(sent.slice(0, blockAt(session)))).toContain("KEPT-TAIL-REQUEST");
 	});
 
+	it("brings the agent's own newest answers to the user, dated, and only counts its answers to notices", async () => {
+		const ids: Record<string, string> = {};
+		const session = sessionWith(OPUS, {}, manager => {
+			manager.appendMessage({ role: "user", content: "RULE-A: stage first", timestamp: Date.now() });
+			ids.claimA = manager.appendMessage(assistant(OPUS, "CLAIM-A: staging is deployed"));
+			manager.appendCustomMessageEntry("async-result", "job 7 finished", false, undefined, "agent");
+			manager.appendMessage(assistant(OPUS, "NOTICE-REPLY: job 7 is done"));
+			manager.appendMessage({ role: "user", content: "RULE-B: run the tests", timestamp: Date.now() });
+			ids.claimB = manager.appendMessage(assistant(OPUS, "CLAIM-B: all tests pass"));
+			say(manager, OPUS, "KEPT-TAIL-REQUEST");
+		});
+		stubSummary();
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(block).toContain(`[${entryTime(session.sessionManager, ids.claimA)}] your answer`);
+		expect(block).toContain("CLAIM-A: staging is deployed");
+		expect(block).toContain("CLAIM-B: all tests pass");
+		expect(block).not.toContain("NOTICE-REPLY");
+		// Oldest first, each answer after the words it answered.
+		const order = ["RULE-A", "CLAIM-A", "RULE-B", "CLAIM-B"].map(text => block.indexOf(text));
+		expect(order).toEqual(order.toSorted((a, b) => a - b));
+	});
+
+	it("keeps the user's words first: the answers take what the words leave, and a floor of their own", async () => {
+		const model = pinnedModel("anthropic", "claude-opus-5-5", 200_000);
+		const build = (manager: SessionManager, exchanges: number) => {
+			for (let i = 0; i < exchanges; i++) {
+				const n = String(i).padStart(2, "0");
+				manager.appendMessage({
+					role: "user",
+					content: `WORDS-${n} ${"keep it ".repeat(10)}`,
+					timestamp: Date.now(),
+				});
+				manager.appendMessage(assistant(model, `ANSWER-${n} ${"did it ".repeat(300)}`));
+			}
+			say(manager, model, "KEPT-TAIL-REQUEST");
+		};
+		const many = sessionWith(model, { "compaction.userWordsTokens": 2_000 }, manager => build(manager, 60));
+		const few = sessionWith(model, { "compaction.userWordsTokens": 2_000 }, manager => build(manager, 3));
+		stubSummary();
+
+		await many.compact();
+		await few.compact();
+
+		const crowded = compactions(many).at(-1)?.userWords ?? "";
+		const answered = [...crowded.matchAll(/ANSWER-(\d\d)/g)].map(match => Number(match[1]));
+		const words = [...crowded.matchAll(/WORDS-(\d\d)/g)].map(match => Number(match[1]));
+		// The newest answers hold their floor; the user's words reach further back than they do.
+		expect(answered).toContain(59);
+		expect(answered.length).toBeGreaterThan(0);
+		expect(Math.min(...words)).toBeLessThan(Math.min(...answered));
+		expect(many.agent.tokenizer.countTokens(crowded)).toBeLessThanOrEqual(2_000);
+		// With room left by the words, every answer comes.
+		const roomy = compactions(few).at(-1)?.userWords ?? "";
+		for (const n of ["00", "01", "02"]) expect(roomy).toContain(`ANSWER-${n}`);
+	});
+
 	it("cuts a quote to its start and end and keeps the words after it, a fence ending only at a mark as long", async () => {
 		const own = `OWN-START ${"because the deploy broke twice ".repeat(40)}OWN-END`;
 		// A four-backtick quote holding a three-backtick one: the inner marks do not end it.
@@ -189,6 +248,49 @@ describe("the user's own words a compaction keeps", () => {
 		expect(block).toContain("QUESTION-HEAD");
 		expect(block).not.toContain(question);
 		expect(block).toContain("RULE-ONE");
+	});
+
+	it("keeps the answers to several long questions apart from the questions, which are cut first", async () => {
+		const long = (tag: string) =>
+			`${tag}-HEAD ${"which of the listed options fits best, given all the constraints? ".repeat(60)}${tag}-TAIL`;
+		const session = sessionWith(OPUS, { "compaction.userWordsTokens": 1_000 }, manager => {
+			manager.appendMessage({
+				...assistant(OPUS, "Asking."),
+				content: [
+					{
+						type: "toolCall",
+						id: "ask-2",
+						name: "ask",
+						arguments: { questions: [{ question: long("FIRST") }, { question: long("SECOND") }] },
+					},
+				],
+				stopReason: "toolUse",
+			});
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "ask-2",
+				toolName: "ask",
+				content: [{ type: "text", text: "answered" }],
+				details: {
+					answers: [
+						{ question: long("FIRST"), answer: "ANSWER-ONE: the second option" },
+						{ question: long("SECOND"), answer: "ANSWER-TWO: none of them" },
+					],
+				},
+				isError: false,
+				timestamp: Date.now(),
+			});
+			say(manager, OPUS, "FILLER");
+		});
+		stubSummary();
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(block).toContain("1. ANSWER-ONE: the second option\n2. ANSWER-TWO: none of them");
+		expect(block).toContain("FIRST-HEAD");
+		expect(block).not.toContain(long("FIRST"));
+		expect(block).not.toContain(long("SECOND"));
 	});
 
 	it.each([1_000, 20_000])(

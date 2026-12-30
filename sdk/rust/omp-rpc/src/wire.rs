@@ -3628,6 +3628,17 @@ pub struct FollowTaken {
 	pub text: String,
 }
 
+/// A message waiting for the agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowWaiting {
+	/// A label, as `taken` has: its first line, of 200 characters at most.
+	pub text: String,
+	pub kind: FollowWaitingKind,
+	/// The client's number of it; absent for one typed in the terminal or sent without one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
+}
+
 /// What a phone shows of a session around its transcript; a field without a value is absent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowStatus {
@@ -3652,6 +3663,9 @@ pub struct FollowStatus {
 	/// Rounded, so that it changes seldom.
 	#[serde(rename = "contextPercent", default, skip_serializing_if = "Option::is_none")]
 	pub context_percent: Option<i64>,
+	/// Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.
+	#[serde(rename = "cacheHitPercent", default, skip_serializing_if = "Option::is_none")]
+	pub cache_hit_percent: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub steering: Option<Vec<String>>,
 	#[serde(rename = "followUp", default, skip_serializing_if = "Option::is_none")]
@@ -3660,9 +3674,12 @@ pub struct FollowStatus {
 	pub todos: Option<Vec<TodoPhase>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal: Option<FollowGoal>,
-	/// Every running agent and the last ones that ended.
+	/// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agents: Option<Vec<FollowAgent>>,
+	/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
+	#[serde(rename = "agentsGone", default, skip_serializing_if = "Option::is_none")]
+	pub agents_gone: Option<Vec<String>>,
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
 	/// US dollars, to the cent.
@@ -3670,9 +3687,15 @@ pub struct FollowStatus {
 	pub cost: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub retry: Option<FollowRetry>,
+	/// Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting: Option<Vec<FollowWaiting>>,
 	/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub taken: Option<Vec<FollowTaken>>,
+	/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub asking: Option<bool>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -3692,6 +3715,9 @@ pub struct FollowSnapshot {
 	/// The reply being written: the frames that told of it so far, or of its end.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reply: Option<Vec<LiveFrame>>,
+	/// From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
+	#[serde(rename = "agentChanges", default, skip_serializing_if = "Option::is_none")]
+	pub agent_changes: Option<bool>,
 }
 
 /// Another conversation is on screen now, or this one was rewound.
@@ -4556,6 +4582,9 @@ pub struct ReadyEvent {
 	/// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
 	#[serde(rename = "supportsSupervision", default, skip_serializing_if = "Option::is_none")]
 	pub supports_supervision: Option<bool>,
+	/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
+	#[serde(rename = "supportsEditQueuedMessage", default, skip_serializing_if = "Option::is_none")]
+	pub supports_edit_queued_message: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5994,6 +6023,21 @@ pub struct SupervisorSayParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageParams {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageResult {
+	pub edited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveQueuedMessageParams {
 	pub message: String,
 	pub queue: QueuedMessageQueue,
@@ -6121,6 +6165,9 @@ pub struct FollowParams {
 	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
+	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub early: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6778,6 +6825,24 @@ impl<'de> Deserialize<'de> for LitCompleted {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FollowWaitingKind {
+	#[serde(rename = "steering")]
+	Steering,
+	#[serde(rename = "followUp")]
+	FollowUp,
+}
+
+impl FollowWaitingKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Steering => "steering",
+			Self::FollowUp => "followUp",
+		}
+	}
+}
+
 /// The constant `"live"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitLive;
@@ -7226,6 +7291,27 @@ impl Command for SupervisorSayCommand {
 	}
 }
 
+/// Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageCommand {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+impl Command for EditQueuedMessageCommand {
+	const NAME: &'static str = "edit_queued_message";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = EditQueuedMessageResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<EditQueuedMessageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
 /// Remove one pending queued message by its queue-chip text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveQueuedMessageCommand {
@@ -7585,6 +7671,9 @@ pub struct FollowCommand {
 	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
+	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub early: Option<bool>,
 }
 
 impl Command for FollowCommand {

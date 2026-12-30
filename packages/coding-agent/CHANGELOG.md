@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A Mnemopi retain reads only the messages after what it retained before, not the whole transcript: a fork of a long session no longer stands still for seconds to store its last turns
+- A forked or moved session no longer retains to Mnemopi the whole history it carried over as one memory of tens of megabytes: with no memory of its own yet, it starts 64 turns back from its end, so what its first conversation left unretained is kept and at most those turns are stored again. A failed store keeps the cursor for the next retain
+- An instance tells the agent mesh only of its live subagents and the last ten that ended, not of every one its session ever ended: a session with thousands of them sent each peer megabytes at every status change, which the shared daemon queued for slow peers (11 GB once) and every other session parsed
+- `agent://<pid>/<id>` and the phone read an agent's own child (`Parent.Child`) and its output where its parent writes them, below the session's folder, also once the peer no longer names it; they looked for it beside the top-level agents
+
 ### Changed
 
 - This fork is now called Omoi, at github.com/AshishKumar4/omoi. The installer adds the command `omoi`; `omp` and `~/.omp` keep their names
@@ -9,6 +16,16 @@
 
 ### Added
 
+- `/reground [2d | since monday | what to look at]`: the agent rereads the user's own words and its answers to them, whole and dated (the newest within 30,000 tokens and 3% of the window, older ones named by their link), checks its work against them, and tells the user in a few lines what had drifted and what is open. Idle it starts a turn, working it steers; compactions keep none of it ([docs](../../docs/compaction.md#reground))
+- The block of the user's own words a compaction keeps also brings back the agent's own newest answers to them, dated and marked as its statements to check before repeating, within the same budget (the user's words first, the answers at least a quarter); its answers to notices are only counted ([docs](../../docs/compaction.md#the-users-own-words))
+- Sessions on Antigravity CLI keep the user's own words too: when agy compacts its conversation by itself (the `CHECKPOINT` in its log), its next request carries the block of the user's words, once per compaction, with no request of its own ([docs](../../docs/compaction.md#the-users-own-words))
+
+- A phone that follows a session with `early` through `omp remote` gets in each status only the agents that changed and the ids of those that left (`agentsGone`), not every agent at each change of one
+- `edit_queued_message` without `images` keeps the message's pictures (an app that edits another client's message knows only its text); `images: []` removes them, and a list replaces them. An edit may remove the caption of a message with pictures; one that would leave neither text nor pictures is refused
+- The Go client sends an empty list or map it is given (`images: []`) instead of leaving it out; it needs Go 1.24
+- A followed session's status tells `waiting`: every message in line once, in the order the agent takes them, with its number where it has one, so an app no longer shows a numbered message twice
+- A terminal session's socket says `supportsEditQueuedMessage: true` in its `ready` frame, so an app offers changing a waiting message only where the session takes it
+- `edit_queued_message` changes a numbered message while it waits for the agent, at its place in the line and with its number, on a terminal session's socket; `{ edited: false }` once the agent has it
 - `omoi` without arguments opens Home: every session and tmux window of this PC in a sidebar, beside the window of the selected one. Go in and back with `Ctrl+\`, select and copy text, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))
 - `omoi` without arguments opens Home: every session and tmux window of this PC on one screen, with a live preview. Open one and come back with `Ctrl+\`, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))
 - Remote clients can show a terminal without an emulator of their own: the service keeps the screen, equal to tmux cell by cell, and sends only what changed, at most 60 times a second and never more than the network takes; typing, keys by tmux name, pastes, the mouse, history lines, the title, copies and the bell come along, and the window takes the size of the latest client that goes in ([docs](../../docs/remote-protocol.md#screens))
@@ -30,6 +47,10 @@
 
 ### Fixed
 
+- An interactive session in a scope that stops once the kernel OOM-kills one of its processes (each tmux pane's) moves, after its first frame, into a systemd user scope of its own that keeps running, with what it has started; the shared daemon's scope keeps running after such a kill too
+- A session file deleted from outside while omp has it open is written again whole by the next entry, which would otherwise land in the deleted file or, before the first entry since opening, in a new file holding that entry alone; the history is streamed into the new file without a second copy in memory. A session deleted together with its directory stays deleted
+- An interactive session in a scope that stops once the kernel OOM-kills one of its processes (each tmux pane's) moves into a systemd user scope of its own that keeps running, with what it has started, before it loads its transcript (systemd-oomd then weighs the session apart from the pane's shell); the shared daemon's scope keeps running after such a kill too
+- The turn budget a message sets (`+500k!`) begins when the agent takes that message, not when it is queued: a message waiting behind another no longer sets the budget of the turn before it
 - Closing a terminal in Home no longer fails for a window whose panes were split out of order
 
 - Confirmations raised by extensions, a reached plan reserve, `/goal drop` and leaving plan mode can be answered by a remote user of the session, as its questions already could

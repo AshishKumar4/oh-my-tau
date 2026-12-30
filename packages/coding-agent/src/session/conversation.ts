@@ -17,6 +17,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { fieldQuestions } from "../tools/html-form/data";
 import { parseHtmlForm } from "../tools/html-form/parse";
 import { type BranchLine, branchLines } from "./branch-file";
+import { materializeEntry } from "./cold-history";
 import { isUserWrittenPrompt } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import { ToolError } from "../tools/tool-errors";
@@ -60,8 +61,9 @@ export interface UserWords {
 	text: string;
 	question?: string;
 	/**
-	 * What the user wrote themselves, when `text` holds more: an answer's own words without the question before them,
-	 * a note without the option it is on. A quote of the user's is checked against these alone.
+	 * What the user wrote themselves, when `text` holds more: in an answer to the agent's question, what they typed
+	 * into its fields and their notes, never a number, a question, or a label they chose. A quote of the user's is
+	 * checked against these alone.
 	 */
 	own?: string[];
 }
@@ -100,16 +102,24 @@ function askAnswerOf(message: ToolResultMessage): UserWords | undefined {
 	if (message.toolName !== ASK_TOOL || message.isError) return undefined;
 	const details = message.details;
 	if (!isRecord(details) || details.timedOut === true || !Array.isArray(details.answers)) return undefined;
-	const questions: string[] = [];
-	const answers: string[] = [];
-	const own: string[] = [];
-	for (const answer of details.answers) {
-		if (!isRecord(answer) || typeof answer.answer !== "string" || !answer.answer.trim()) continue;
-		const question = typeof answer.question === "string" ? answer.question.trim() : "";
-		questions.push(question);
-		own.push(answer.answer.trim());
-		answers.push(details.answers.length > 1 && question ? `${question}: ${own.at(-1)}` : own.at(-1)!);
-	}
+	// Several answers are numbered alike in the answer and the questions, which stay apart: the questions are cut
+	// before the answers.
+	const answered = details.answers.flatMap(answer =>
+		isRecord(answer) && typeof answer.answer === "string" && answer.answer.trim()
+			? [
+					{
+						answer: answer.answer.trim(),
+						question: typeof answer.question === "string" ? answer.question.trim() : "",
+						typed: typeof answer.typed === "string" ? answer.typed.trim() : "",
+					},
+				]
+			: [],
+	);
+	const number = (index: number, text: string) => (answered.length > 1 ? `${index + 1}. ${text}` : text);
+	const questions = answered.flatMap(({ question }, index) => (question ? [number(index, question)] : []));
+	const answers = answered.map(({ answer }, index) => number(index, answer));
+	// What the user wrote themselves: what they typed into a field, and their notes; never a label they chose.
+	const own = answered.flatMap(({ typed }) => (typed ? [typed] : []));
 	if (Array.isArray(details.notes)) {
 		for (const note of details.notes) {
 			if (isRecord(note) && typeof note.text === "string" && note.text.trim()) {
@@ -119,12 +129,10 @@ function askAnswerOf(message: ToolResultMessage): UserWords | undefined {
 		}
 	}
 	if (answers.length === 0) return undefined;
-	const asked = questions.filter(Boolean);
-	const text = answers.join("\n");
 	return {
-		text,
-		...(asked.length > 0 ? { question: asked.join("\n") } : {}),
-		...(own.join("\n") !== text ? { own } : {}),
+		text: answers.join("\n"),
+		...(questions.length > 0 ? { question: questions.join("\n") } : {}),
+		own,
 	};
 }
 
@@ -158,28 +166,55 @@ function callQuestions(call: ToolCall): string[] {
 	);
 }
 
-/**
- * The user's own words in `entry` and when the session took them in. Reads no payload of an entry that cannot hold
- * them, so a session's cold history stays on disk.
- */
-export function userWordsOfEntry(entry: SessionEntry): (UserWords & { at: number }) | undefined {
-	let message: AgentMessage | undefined;
-	if (entry.type === "message") message = entry.message;
-	else if (entry.type === "custom_message" && USER_TURN_CUSTOM_TYPES.has(entry.customType)) {
-		message = customMessageEntryMessage(entry);
+/** What a branch entry tells without its payload, which may wait on disk: its type, role, custom type and tool name. */
+type EntryHead = Pick<BranchLine, "type" | "role" | "customType" | "toolName">;
+
+/** Whether an entry with `head` can be part of the conversation layer; a field the head does not show lets it by. */
+function conversesByHead(head: EntryHead): boolean {
+	if (head.type === "message") {
+		if (head.role === "toolResult") return head.toolName === undefined || head.toolName === ASK_TOOL;
+		return head.role === undefined || head.role === "user" || head.role === "assistant";
 	}
-	const words = message && userWordsOf(message);
-	return words && { ...words, at: Date.parse(entry.timestamp) };
+	if (head.type === "custom_message") {
+		return head.customType === undefined || USER_TURN_CUSTOM_TYPES.has(head.customType);
+	}
+	return head.type === undefined;
+}
+
+/**
+ * The message a live `entry` contributes to the conversation layer, as the layer reads it; undefined when its head
+ * rules it out, and for the agent's replies unless `replies`. What the session left on disk is read into a detached
+ * copy, so its cold history stays cold.
+ */
+export function conversationEntryMessage(entry: SessionEntry, replies: boolean): AgentMessage | undefined {
+	const message = entry.type === "message" ? entry.message : undefined;
+	const head: EntryHead = {
+		type: entry.type,
+		role: message?.role,
+		customType: entry.type === "custom_message" ? entry.customType : undefined,
+		toolName: message?.role === "toolResult" ? message.toolName : undefined,
+	};
+	if (!conversesByHead(head) || (!replies && head.role === "assistant")) return undefined;
+	return conversationView(materializeEntry(entry));
 }
 
 /**
  * The message an entry of a session file contributes to the conversation, timed when the session took it in: a
- * reply is stamped when it starts and written when it ends, and its end is when the user could read it.
+ * reply is stamped when it starts and written when it ends, and its end is when the user could read it. A reply keeps
+ * only what the layer reads: its text, its `ask` calls and how it stopped.
  */
-export function conversationMessageOf(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "message") return { ...entry.message, timestamp: Date.parse(entry.timestamp) };
+function conversationView(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "custom_message") return customMessageEntryMessage(entry);
-	return undefined;
+	if (entry.type !== "message") return undefined;
+	const message: AgentMessage = { ...entry.message, timestamp: Date.parse(entry.timestamp) };
+	if (message.role !== "assistant") return message;
+	return {
+		...message,
+		content: message.content.filter(
+			block => block.type === "text" || (block.type === "toolCall" && block.name === ASK_TOOL),
+		),
+		providerPayload: undefined,
+	};
 }
 
 /** What the messages newer than the one being sorted settled, newest first: whether an older text answered. */
@@ -356,29 +391,9 @@ export async function findConversation(
 	return undefined;
 }
 
-/**
- * The message of a branch line that can be part of the conversation layer, parsed only when its head allows it. An
- * assistant message keeps only what the layer reads: its text, its `ask` calls and how it stopped.
- */
+/** The message of a branch line that can be part of the conversation layer, parsed only when its head allows it. */
 function conversationLineMessage(line: BranchLine): AgentMessage | undefined {
-	if (line.type === "message") {
-		if (line.role === "toolResult" && line.toolName !== undefined && line.toolName !== ASK_TOOL) return undefined;
-		if (line.role !== undefined && line.role !== "user" && line.role !== "assistant" && line.role !== "toolResult") {
-			return undefined;
-		}
-	} else if (line.type === "custom_message") {
-		if (line.customType !== undefined && !USER_TURN_CUSTOM_TYPES.has(line.customType)) return undefined;
-	} else if (line.type !== undefined) {
-		return undefined;
-	}
+	if (!conversesByHead(line)) return undefined;
 	const entry = line.entry();
-	const message = entry && conversationMessageOf(entry);
-	if (message?.role !== "assistant") return message;
-	return {
-		...message,
-		content: message.content.filter(
-			block => block.type === "text" || (block.type === "toolCall" && block.name === ASK_TOOL),
-		),
-		providerPayload: undefined,
-	};
+	return entry && conversationView(entry);
 }

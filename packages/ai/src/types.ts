@@ -1462,6 +1462,13 @@ export interface AntigravityCliPayload {
 	textBlocks?: number;
 	/** Digests of the input agy took while the step ran; the transcript records that input after the step. */
 	steered?: string[];
+	/** Digests of restated words the step held back, agy having ended its turn with nothing else to take. */
+	withheld?: string[];
+	/**
+	 * agy compacted the conversation on its own during the step (a `CHECKPOINT` in its call log): from here it holds
+	 * its summary of what came before, not the conversation itself.
+	 */
+	compacted?: true;
 	/** Written by OMP builds that rewound agy's conversation store; read by none. */
 	checkpoint?: AntigravityCliCheckpoint;
 }
@@ -1499,6 +1506,12 @@ export interface UserMessage {
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */
 	historyRewriteAt?: number;
+	/**
+	 * Earlier words of this conversation restated for a model whose own compaction dropped them (the block of the
+	 * user's words), not a request: a transport that keeps its own copy of the conversation sends them only with other
+	 * input, within the room that input leaves.
+	 */
+	restated?: true;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/**

@@ -119,14 +119,13 @@ it("is on the branch the file selects, or the one the session names, wherever th
 
 	// The session stepped back to the left, which no line of the file tells: a reader opened anew goes there.
 	const cold = new Transcript(file);
-	expect(await cold.goTo(wentLeft.id)).toBe(true);
-	expect(words((await cold.page()).entries)).toEqual(["Start", "Which way?", "Left", "Gone left"]);
+	expect(words((await cold.pageOn(wentLeft.id))!.entries)).toEqual(["Start", "Which way?", "Left", "Gone left"]);
 	// A line after the entry that shows nothing keeps its place: it is the leaf a phone names.
 	const cost = line(wentLeft.id, { purpose: "reply" }, "model_usage");
 	await fs.appendFile(file, cost.json);
-	expect(await cold.goTo(wentLeft.id)).toBe(true);
+	expect(await cold.pageOn(wentLeft.id)).toMatchObject({ leaf: cost.id });
 	expect(cold.leaf).toBe(cost.id);
-	expect(await cold.goTo("nowhere")).toBe(false);
+	expect(await cold.pageOn("nowhere")).toBeUndefined();
 	cold.close();
 });
 
@@ -194,7 +193,7 @@ it.skipIf(process.platform !== "linux")(
 		const before = bytesRead();
 		expect(await transcript.whole("nowhere")).toBeUndefined();
 		expect(await transcript.older("nowhere")).toBeUndefined();
-		expect(await transcript.goTo("nowhere")).toBe(false);
+		expect(await transcript.pageOn("nowhere")).toBeUndefined();
 		expect(bytesRead() - before).toBeLessThan(1 << 20);
 		transcript.close();
 	},
@@ -246,7 +245,7 @@ it("counts the last line of an id, read backward or forward, and ends a walk whe
 	expect(words(page.entries)).toEqual(["Why", "Ex", "Zed"]);
 	expect(page.hasMore).toBe(false);
 	expect(words((await round.since(null))!)).toEqual(["Why", "Ex", "Zed"]);
-	expect(await round.goTo("x")).toBe(true);
+	expect(words((await round.pageOn("x"))!.entries)).toEqual(["Why", "Ex"]);
 	round.close();
 });
 
