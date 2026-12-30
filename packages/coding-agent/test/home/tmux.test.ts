@@ -285,7 +285,9 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	it("a tmux command of a test that names no server of its own fails, and reaches none of the user's", () => {
 		const listed = Bun.spawnSync(["tmux", "-L", "default", "list-sessions"], { stderr: "pipe" });
 		expect(listed.exitCode).not.toBe(0);
-		expect(listed.stderr.toString()).toContain("is not a directory");
+		expect(listed.stdout.toString()).toBe("");
+		// Each tmux says so in words of its own, of the folder of the test process.
+		expect(listed.stderr.toString()).toContain(path.join(Bun.env.TMUX_TMPDIR!, `tmux-${process.getuid?.()}`));
 	});
 
 	it(
