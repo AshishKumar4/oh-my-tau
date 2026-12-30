@@ -12,7 +12,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SgrState, sgrParams, tokens } from "@oh-my-pi/pi-tui/text/ansi";
-import { $which, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, isEnotdir, logger } from "@oh-my-pi/pi-utils";
 import { bufferOwner, inputFolder } from "./tmux-input";
 import { SIZED_BY, SIZED_LAYOUT, SIZER, unlayout, unsizing } from "./tmux-size";
 import { type TmuxWindow, TmuxWindows, type WindowView } from "./tmux-window";
@@ -27,6 +27,7 @@ import {
 	type Server,
 	sameFormat,
 	serverOf,
+	socketFolder,
 	type Target,
 	targetOf,
 	tmux,
@@ -203,14 +204,44 @@ function rowsOf(captured: string): string[] {
 	});
 }
 
-/** Whether this process runs in a systemd service, whose stop would end a tmux server it starts. */
-function inService(): boolean {
+/**
+ * Whether a process of the control groups `cgroup`, as /proc/self/cgroup lists them, runs in a service of the user's
+ * own systemd, `uid`'s: its stop would end a tmux server the process starts, which a scope of that systemd keeps.
+ * A service of the system's, such as a CI runner, has no systemd of the user's to start a scope in.
+ */
+export function inUserService(cgroup: string, uid: number): boolean {
+	const unit = new RegExp(`/user@${uid}\\.service/(.+/)?[^/]+\\.service$`);
+	return cgroup.split("\n").some(line => unit.test(line));
+}
+
+/** The control groups of this process; none where there are none to read, as on macOS. */
+function ownCgroup(): string {
 	try {
-		return fs.readFileSync("/proc/self/cgroup", "utf8").trimEnd().endsWith(".service");
+		return fs.readFileSync("/proc/self/cgroup", "utf8").trimEnd();
 	} catch (error) {
-		if (isEnoent(error)) return false;
+		if (isEnoent(error)) return "";
 		throw error;
 	}
+}
+
+/** What stands at `socket`, told apart from what a server makes there next; nothing where nothing is. */
+async function socketMade(socket: string): Promise<string | undefined> {
+	const made = await fs.promises.stat(socket).catch(error => {
+		if (isEnoent(error) || isEnotdir(error)) return undefined;
+		throw error;
+	});
+	return made && `${made.ino} ${made.ctimeMs}`;
+}
+
+/** Whether a server takes a call at `socket`: one that crashed or was killed left it, and nobody does. */
+function isServed(socket: string): Promise<boolean> {
+	return Bun.connect({ unix: socket, socket: { data() {} } }).then(
+		client => {
+			client.end();
+			return true;
+		},
+		() => false,
+	);
 }
 
 /** `command` through the user's login shell, so that it finds the PATH of their terminal. */
@@ -248,6 +279,8 @@ export class TmuxWorkspace implements Workspace {
 	/** What each server listed last, by its socket, and the pid it runs as. */
 	readonly #listed = new Map<string, { pid: number; windows: TerminalWindow[] }>();
 	readonly #windows = new TmuxWindows();
+	/** Sockets that no server served, by path, as {@link socketMade} told them then. */
+	readonly #unserved = new Map<string, string>();
 
 	constructor(servers: readonly string[]) {
 		const own = ownServer();
@@ -267,15 +300,23 @@ export class TmuxWorkspace implements Workspace {
 	 */
 	async #windowsOf(server: Server, fresh: boolean): Promise<TerminalWindow[]> {
 		const known = this.#listed.get(server.socket);
-		// A server that never ran has no socket; one that crashed leaves one that refuses.
-		if (!fs.existsSync(server.socket)) {
+		// A server that never ran has no socket. One that crashed or was killed leaves one that no server serves, asked
+		// no more until a server makes it anew: no server there is as ordinary as one.
+		const made = await socketMade(server.socket);
+		if (made === undefined || this.#unserved.get(server.socket) === made) {
 			this.#listed.delete(server.socket);
 			return [];
 		}
+		this.#unserved.delete(server.socket);
 		let listed: string;
 		try {
 			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT]);
 		} catch (error) {
+			if (!(await isServed(server.socket))) {
+				this.#unserved.set(server.socket, made);
+				this.#listed.delete(server.socket);
+				return [];
+			}
 			logger.debug("A tmux server did not list its windows", { server: server.name, error: String(error) });
 			if (fresh) throw error;
 			if (known && running(known.pid)) return known.windows;
@@ -388,7 +429,8 @@ export class TmuxWorkspace implements Workspace {
 		if (!path.isAbsolute(cwd) || !(await fs.promises.stat(cwd).catch(() => undefined))?.isDirectory())
 			throw new Error(`${cwd} is not a folder on this PC`);
 		const server = this.#servers[0]!;
-		const scope = inService() ? $which("systemd-run") : null;
+		await socketFolder(server);
+		const scope = inUserService(ownCgroup(), process.getuid?.() ?? -1) ? $which("systemd-run") : null;
 		// Outside the service's control group, or stopping the service would end a server this starts.
 		const wrap = scope ? [scope, "--user", "--scope", "--quiet", "--collect", "--"] : [];
 		const session = sessionName(cwd);
@@ -448,7 +490,8 @@ export class TmuxWorkspace implements Workspace {
 
 /**
  * The windows of the default tmux server, of the one this process runs in, and of the old server of the phone's
- * sessions; or of `servers`, by label as with `tmux -L` or by socket path. New windows go to the first.
+ * sessions; or of `servers`, by label as with `tmux -L` or by socket path, each reached by its socket. New windows go
+ * to the first.
  */
 export function tmuxWorkspace(options: { servers?: readonly string[] } = {}): TmuxWorkspace {
 	return new TmuxWorkspace(options.servers ?? ["default", OLD_SERVER]);

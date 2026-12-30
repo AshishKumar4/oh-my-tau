@@ -126,7 +126,7 @@ describe("terminals over the wire", () => {
 		await home.tmux(["new-session", "-d", "-s", "kept"]);
 		await home.tmux(["new-session", "-d", "-s", "leaving"]);
 		const terminal = new Bun.Terminal({ cols: 80, rows: 24, data() {} });
-		const user = Bun.spawn(["tmux", "-L", "default", "attach", "-t", "leaving"], { env: home.env, terminal });
+		const user = Bun.spawn(["tmux", "-S", home.socket(), "attach", "-t", "leaving"], { env: home.env, terminal });
 		const attached = () => home.tmux(["list-sessions", "-F", "#{session_name} #{session_attached}"]);
 		const deadline = Date.now() + 10_000;
 		while (!(await attached()).includes("leaving 1") && Date.now() < deadline) await Bun.sleep(25);

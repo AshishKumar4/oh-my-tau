@@ -1,7 +1,7 @@
 /** tmux servers, as Home finds and reaches them, and the windows and panes its ids name on them. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which, isEnoent } from "@oh-my-pi/pi-utils";
+import { $which, isEexist, isEnoent } from "@oh-my-pi/pi-utils";
 // tmux reads single-quoted words as a POSIX shell does.
 import { quotePosixArgument as quote } from "../utils/shell-quote";
 
@@ -79,9 +79,11 @@ function unescaped(word: string): string {
 export interface Server {
 	/** How ids name it: the label of `tmux -L`, or the path of its socket. */
 	name: string;
+	/**
+	 * Its socket, by which alone Home reaches it, as `-S`: by a label tmux would look in /tmp once the folder of
+	 * `TMUX_TMPDIR` is not there, at a server Home never named. A server started by that label has this socket too.
+	 */
 	socket: string;
-	/** How tmux reaches it: by label tmux makes the directory of the socket, which a server that never ran lacks. */
-	flags: readonly string[];
 }
 
 function socketDirectory(): string {
@@ -97,8 +99,23 @@ function socketDirectory(): string {
 
 /** The server of a label, as with `tmux -L`, or of a socket path. */
 export function serverOf(name: string): Server {
-	if (name.includes("/")) return { name, socket: name, flags: ["-S", name] };
-	return { name, socket: path.join(socketDirectory(), name), flags: ["-L", name] };
+	return { name, socket: name.includes("/") ? name : path.join(socketDirectory(), name) };
+}
+
+/**
+ * The folder of the socket of `server`, of a label, made as tmux makes it for one: the user's alone. One that is
+ * another's, or open to others, tmux would not use, nor does Home. A socket path of its own has its folder.
+ */
+export async function socketFolder(server: Server): Promise<void> {
+	if (server.name.includes("/")) return;
+	const folder = path.dirname(server.socket);
+	await fs.promises.mkdir(folder, { mode: 0o700 }).catch(error => {
+		if (!isEexist(error)) throw error;
+	});
+	const made = await fs.promises.lstat(folder);
+	if (!made.isDirectory()) throw new Error(`${folder} is not a directory`);
+	if (made.uid !== process.getuid?.() || (made.mode & 0o007) !== 0)
+		throw new Error(`directory ${folder} has unsafe permissions`);
 }
 
 /** The server this process runs in, if it runs in tmux. */
@@ -173,7 +190,7 @@ export async function tmux(server: Server, args: readonly string[], wrap: readon
 	const binary = $which("tmux");
 	if (!binary) throw new Error(MISSING);
 	// -u: names and pictures come through as UTF-8 whatever the locale of this process.
-	const child = Bun.spawn([...wrap, binary, "-u", ...server.flags, ...args], {
+	const child = Bun.spawn([...wrap, binary, "-u", "-S", server.socket, ...args], {
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
