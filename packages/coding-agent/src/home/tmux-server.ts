@@ -86,13 +86,17 @@ export interface Server {
 	socket: string;
 }
 
+/**
+ * The folder tmux keeps the sockets of labels in, `tmux-<uid>` in TMUX_TMPDIR or /tmp: in the real path of that, as
+ * tmux and `$TMUX` name it. The folder itself is taken as it stands, as tmux takes it: a link there is no folder.
+ */
 function socketDirectory(): string {
-	const base = path.join(Bun.env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid?.()}`);
-	// tmux names its sockets by the real path, and so does `$TMUX`.
+	const parent = Bun.env.TMUX_TMPDIR || "/tmp";
+	const folder = `tmux-${process.getuid?.()}`;
 	try {
-		return fs.realpathSync(base);
+		return path.join(fs.realpathSync(parent), folder);
 	} catch (error) {
-		if (isEnoent(error)) return base;
+		if (isEnoent(error)) return path.join(parent, folder);
 		throw error;
 	}
 }
@@ -102,20 +106,29 @@ export function serverOf(name: string): Server {
 	return { name, socket: name.includes("/") ? name : path.join(socketDirectory(), name) };
 }
 
+/** The folder of a label's socket is one tmux would not use: no folder, a link, another's, or open to others. */
+export class FolderError extends Error {}
+
 /**
- * The folder of the socket of `server`, of a label, made as tmux makes it for one: the user's alone. One that is
- * another's, or open to others, tmux would not use, nor does Home. A socket path of its own has its folder.
+ * Checks the folder of the socket of `server`, of a label, as tmux does each time it reaches a server by label: a
+ * folder itself, not a link to one, the user's alone. A socket path of its own is as the user named it.
  */
-export async function socketFolder(server: Server): Promise<void> {
+export async function checkFolder(server: Server): Promise<void> {
 	if (server.name.includes("/")) return;
 	const folder = path.dirname(server.socket);
-	await fs.promises.mkdir(folder, { mode: 0o700 }).catch(error => {
-		if (!isEexist(error)) throw error;
-	});
-	const made = await fs.promises.lstat(folder);
-	if (!made.isDirectory()) throw new Error(`${folder} is not a directory`);
-	if (made.uid !== process.getuid?.() || (made.mode & 0o007) !== 0)
-		throw new Error(`directory ${folder} has unsafe permissions`);
+	const found = await fs.promises.lstat(folder);
+	if (!found.isDirectory()) throw new FolderError(`${folder} is not a directory`);
+	if (found.uid !== process.getuid?.() || (found.mode & 0o007) !== 0)
+		throw new FolderError(`directory ${folder} has unsafe permissions`);
+}
+
+/** Makes the folder of the socket of `server`, of a label, as tmux makes it for a server it starts, and checks it. */
+export async function socketFolder(server: Server): Promise<void> {
+	if (!server.name.includes("/"))
+		await fs.promises.mkdir(path.dirname(server.socket), { mode: 0o700 }).catch(error => {
+			if (!isEexist(error)) throw error;
+		});
+	await checkFolder(server);
 }
 
 /** The server this process runs in, if it runs in tmux. */
@@ -189,6 +202,7 @@ export function commandText(...commands: readonly (readonly string[])[]): string
 export async function tmux(server: Server, args: readonly string[], wrap: readonly string[] = []): Promise<string> {
 	const binary = $which("tmux");
 	if (!binary) throw new Error(MISSING);
+	await checkFolder(server);
 	// -u: names and pictures come through as UTF-8 whatever the locale of this process.
 	const child = Bun.spawn([...wrap, binary, "-u", "-S", server.socket, ...args], {
 		stdin: "ignore",
