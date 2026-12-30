@@ -741,6 +741,34 @@ describe("TermBackend main surface", () => {
 		expect(driver.viewport).toEqual(["c"]);
 	});
 
+	it("draws what a key changed at once, under a frame-rate cap that holds back output", async () => {
+		const label = signal("a");
+		const { driver } = mount(() => ({ main: <text text={label} /> }), { frameInterval: 10_000 });
+		const key = { type: "key", key: { id: "x", kind: "press", raw: "x", text: "x" } } as const;
+		// Output (a streamed reply) waits out the interval.
+		label.set("b");
+		await Bun.sleep(20);
+		expect(driver.viewport).toEqual(["a"]);
+		// A key comes: the frame that waited draws now, with what the key changed.
+		driver.input!(key);
+		label.set("c");
+		await Bun.sleep(20);
+		expect(driver.viewport).toEqual(["c"]);
+		// What the key brings back a moment after its own frame (an echo through another program) is drawn at once.
+		driver.input!(key);
+		label.set("d");
+		await Bun.sleep(10);
+		expect(driver.viewport).toEqual(["d"]);
+		label.set("e");
+		await Bun.sleep(20);
+		expect(driver.viewport).toEqual(["e"]);
+		// Output long after the key waits out the interval again.
+		await Bun.sleep(100);
+		label.set("f");
+		await Bun.sleep(20);
+		expect(driver.viewport).toEqual(["e"]);
+	});
+
 	it("tells painters which hit the pointer is over, repaints as it moves, and forgets it when asked", () => {
 		defineRolePainter("canvas", "test.hover", (node, cx) => {
 			const hover = cx.hovered(node)?.item;

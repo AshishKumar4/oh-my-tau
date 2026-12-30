@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- What you type, paste or click shows at once while a reply streams, instead of waiting for the next frame
 - Inline redraws of a long transcript no longer walk the blocks that already left the screen
 
 ## [19.4.5] - 2026-12-05
