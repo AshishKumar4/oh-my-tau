@@ -162,7 +162,8 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 			expect(mock.calls).toHaveLength(1);
 			const request = JSON.stringify(mock.calls[0]?.context);
 			expect(request).toContain("compacted");
-			expect(request).not.toContain("first turn");
+			// The compacted turn is gone; only the user's own words of it stay, beside the summary.
+			expect(request).not.toContain("first answer");
 			expect(request).toContain("JOB_DELIVERY_MARKER");
 		});
 	}

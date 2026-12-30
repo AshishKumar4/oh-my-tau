@@ -1,0 +1,357 @@
+/**
+ * The user's own words a compaction keeps in context.
+ *
+ * Every compaction, whatever its method, ends what the model reads of the conversation before it. The block puts back
+ * what the user wrote there, word for word, newest first until a fixed budget is spent, shown oldest first with its
+ * date. It is chosen anew from the branch at each compaction, in place of the block before, and never grows: older
+ * words stay readable through `session://<id>/conversation`. A long paste keeps its start and its end, with a
+ * pointer to the whole message. Messages a small model found to hold nothing to keep (a status request, a nudge to
+ * go on) stay out ({@link USER_WORDS_VERDICT_TYPE}); a message without a verdict stays in.
+ */
+import { resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
+import type { Model } from "@oh-my-pi/pi-ai";
+import * as prompt from "@oh-my-pi/pi-utils/prompt";
+import type { Settings } from "../config/settings";
+import userWordsTemplate from "../prompts/system/user-words.md" with { type: "text" };
+import { cfgCompactionUserWordsTokens } from "./context-settings";
+import { type UserWords, userWordsOfEntry } from "./conversation";
+import { resolveModelCompactionSettings } from "./model-compaction-threshold";
+import type { SessionEntry } from "./session-entries";
+import { localMinute } from "./time-window";
+
+/** Custom entry recording whether a message of the user's holds anything to keep: `data` is a {@link UserWordsVerdict}. */
+export const USER_WORDS_VERDICT_TYPE = "user-words-verdict";
+
+/** The small model's verdict on one message of the user's. */
+export interface UserWordsVerdict {
+	/** Entry id of the message. */
+	entry: string;
+	/** False when the message holds no instruction, rule, fact, decision, correction or preference. */
+	keep: boolean;
+}
+
+/** The largest share of the model's window the block may take. */
+const WINDOW_SHARE = 0.02;
+/** And of the compaction trigger: the same 2% of the window at the default 80% trigger, less under a lower one. */
+const TRIGGER_SHARE = 0.025;
+
+/**
+ * Tokens the block may hold for `model`: `compaction.userWordsTokens`, at most 2% of its window and 2.5% of where
+ * compaction triggers, so a session set to compact early keeps room for everything else.
+ */
+export function userWordsTokens(settings: Settings, model: Model | undefined): number {
+	const configured = cfgCompactionUserWordsTokens.get(settings);
+	const window = model?.contextWindow;
+	if (!window) return configured;
+	const trigger = resolveThresholdTokens(window, resolveModelCompactionSettings(settings, model));
+	return Math.min(configured, Math.floor(window * WINDOW_SHARE), Math.floor(trigger * TRIGGER_SHARE));
+}
+
+/** A message of the user's the block holds with no verdict on it yet. */
+export interface UnjudgedWords {
+	entry: string;
+	text: string;
+	/** An answer to the agent's question. */
+	answers: boolean;
+}
+
+/**
+ * Characters a quote keeps (what stands between ``` marks: a paste, a log, a file), from its start and from its end.
+ */
+const QUOTE_HEAD_CHARS = 250;
+const QUOTE_TAIL_CHARS = 100;
+/** Characters a message keeps that is still long once its quotes are cut, from its start and from its end. */
+const HEAD_CHARS = 2000;
+const TAIL_CHARS = 1000;
+/** The share of the block's tokens one message may take at most: no message empties the block. */
+const MESSAGE_SHARE = 4;
+/** A ``` mark, or a longer run of backticks that fences a quote holding one. */
+const FENCE = /`{3,}/g;
+
+/** One message as the block shows it. */
+interface KeptWords {
+	entry: string;
+	at: number;
+	when: string;
+	text: string;
+	/** Characters left out of quotes and pastes, 0 for a whole message. */
+	cut: number;
+	question: string | undefined;
+}
+
+type BlockContext = {
+	session: string;
+	left: number;
+	messages: KeptWords[];
+	older: string | undefined;
+};
+
+function renderBlock(context: BlockContext): string {
+	return prompt.render(userWordsTemplate, context);
+}
+
+/** What of a message the block shows: `text`, with `chars` characters left out before position `at` of it. */
+interface Shown {
+	text: string;
+	cuts: { at: number; chars: number }[];
+}
+
+/**
+ * `text` with each quote cut to its start and end. A quote opens at a ``` mark and ends at the first mark as long or
+ * longer that starts a line, as markdown reads a fence; one left open runs to the end of the message.
+ */
+function quotesCut(text: string): Shown {
+	const shown: Shown = { text: "", cuts: [] };
+	let at = 0;
+	let open: RegExpExecArray | undefined;
+	const quote = (end: number) => {
+		if (!open) return;
+		const start = open.index + open[0].length;
+		append(shown, text.slice(at, start));
+		append(shown, keepEnds({ text: text.slice(start, end), cuts: [] }, QUOTE_HEAD_CHARS, QUOTE_TAIL_CHARS));
+		at = end;
+		open = undefined;
+	};
+	for (const mark of text.matchAll(FENCE)) {
+		if (!open) open = mark;
+		else if (mark[0].length >= open[0].length && startsLine(text, mark.index)) quote(mark.index);
+	}
+	quote(text.length);
+	append(shown, text.slice(at));
+	return shown;
+}
+
+/** Whether only spaces or tabs stand between the line's start and `index`. */
+function startsLine(text: string, index: number): boolean {
+	let before = index - 1;
+	while (before >= 0 && (text[before] === " " || text[before] === "\t")) before--;
+	return before < 0 || text[before] === "\n";
+}
+
+function append(shown: Shown, part: string | Shown): void {
+	if (typeof part === "string") {
+		shown.text += part;
+		return;
+	}
+	for (const cut of part.cuts) shown.cuts.push({ at: shown.text.length + cut.at, chars: cut.chars });
+	shown.text += part.text;
+}
+
+/**
+ * `shown` whole when it is at most `head` + `tail` characters, else its first `head` and last `tail`, the middle left
+ * out in one cut that holds the cuts within it; never inside a surrogate pair.
+ */
+function keepEnds(shown: Shown, head: number, tail: number): Shown {
+	const { text } = shown;
+	if (text.length <= head + tail) return shown;
+	const headEnd = head > 0 && isHighSurrogate(text.charCodeAt(head - 1)) ? head - 1 : head;
+	const tailStart =
+		tail > 0 && isLowSurrogate(text.charCodeAt(text.length - tail)) ? text.length - tail + 1 : text.length - tail;
+	let middle = tailStart - headEnd;
+	const cuts: Shown["cuts"] = [];
+	for (const cut of shown.cuts) {
+		if (cut.at < headEnd) cuts.push(cut);
+		else if (cut.at <= tailStart) middle += cut.chars;
+	}
+	cuts.push({ at: headEnd, chars: middle });
+	for (const cut of shown.cuts)
+		if (cut.at > tailStart) cuts.push({ at: cut.at - (tailStart - headEnd), chars: cut.chars });
+	return { text: text.slice(0, headEnd) + text.slice(tailStart), cuts };
+}
+
+/** `shown` kept to `chars` characters, two thirds from its start and one from its end. */
+function keepChars(shown: Shown, chars: number): Shown {
+	const head = Math.ceil((chars * 2) / 3);
+	return keepEnds(shown, head, chars - head);
+}
+
+/**
+ * `price(chars)` at the most characters, up to `length`, whose tokens fit `share`; at none when even that does not.
+ * The price grows with the characters kept.
+ */
+function mostWithin<T extends { tokens: number }>(length: number, price: (chars: number) => T, share: number): T {
+	let fits = price(0);
+	let low = 0;
+	let high = length;
+	while (high - low > 1) {
+		const chars = Math.floor((low + high) / 2);
+		const candidate = price(chars);
+		if (candidate.tokens <= share) {
+			low = chars;
+			fits = candidate;
+		} else {
+			high = chars;
+		}
+	}
+	return fits;
+}
+
+/** The words of `shown` with a marker where each cut stands, and how many characters it leaves out. */
+function shownWords(shown: Shown): Pick<KeptWords, "text" | "cut"> {
+	let text = "";
+	let at = 0;
+	let cut = 0;
+	for (const { at: position, chars } of shown.cuts) {
+		text += `${shown.text.slice(at, position)}\n[… ${chars} characters …]\n`;
+		at = position;
+		cut += chars;
+	}
+	return { text: text + shown.text.slice(at), cut };
+}
+
+function isHighSurrogate(unit: number): boolean {
+	return unit >= 0xd800 && unit <= 0xdbff;
+}
+
+function isLowSurrogate(unit: number): boolean {
+	return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+export function isUserWordsVerdict(value: unknown): value is UserWordsVerdict {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"entry" in value &&
+		typeof value.entry === "string" &&
+		"keep" in value &&
+		typeof value.keep === "boolean"
+	);
+}
+
+export interface UserWordsCollectorOptions {
+	/** Tokens the whole block may take, as {@link count} counts them. */
+	tokens: number;
+	/** Tokens of a text, as the model that reads the block counts them. */
+	count: (text: string) => number;
+	/** The journal's id of the session, for the block's pointers. */
+	sessionId: string;
+	/**
+	 * The session's own redaction of a text it keeps: a secret recorded before the session scanned for it is not
+	 * copied anew into the block. Applied before a message is cut and priced.
+	 */
+	redact?: (text: string) => string;
+}
+
+/**
+ * Collects the block from a branch, newest entry first, from the compaction back. A `/clear` ends it, and so does the
+ * first message that no longer fits the budget.
+ */
+export class UserWordsCollector {
+	readonly #options: UserWordsCollectorOptions;
+	#remaining: number;
+	readonly #kept: KeptWords[] = [];
+	/** What the block holds that no verdict judged yet, newest first. */
+	readonly unjudged: UnjudgedWords[] = [];
+	/** Verdicts are written after their message, so a newest-first walk meets each before the message it judges. */
+	readonly #verdicts = new Map<string, boolean>();
+	#left = 0;
+	#full = false;
+	#ended = false;
+	/** Tokens of the block with no message in it. */
+	readonly #empty: number;
+
+	constructor(options: UserWordsCollectorOptions) {
+		this.#options = options;
+		this.#empty = options.count(this.#frame([]));
+		// The budget holds the whole block: its lead with the left-out count and the pointer to older words.
+		const frame = renderBlock({
+			session: options.sessionId,
+			left: Number.MAX_SAFE_INTEGER,
+			messages: [],
+			older: new Date(0).toISOString(),
+		});
+		this.#remaining = options.tokens - options.count(frame);
+	}
+
+	/**
+	 * Takes the next older entry; `inContext` when the model still reads it after the compaction (its kept tail),
+	 * which the block never repeats. False once nothing older can be added.
+	 */
+	add(entry: SessionEntry, inContext: boolean): boolean {
+		if (this.#ended) return false;
+		if (entry.type === "reset_boundary") return this.#end();
+		if (entry.type === "custom" && entry.customType === USER_WORDS_VERDICT_TYPE && isUserWordsVerdict(entry.data)) {
+			if (!this.#verdicts.has(entry.data.entry)) this.#verdicts.set(entry.data.entry, entry.data.keep);
+			return true;
+		}
+		if (inContext) return true;
+		const words = userWordsOfEntry(entry);
+		if (!words) return true;
+		const verdict = this.#verdicts.get(entry.id);
+		if (verdict === false) {
+			this.#left++;
+			return true;
+		}
+		const { kept, tokens } = this.#shown(entry.id, words);
+		if (tokens > this.#remaining) {
+			this.#full = true;
+			return this.#end();
+		}
+		this.#remaining -= tokens;
+		this.#kept.push(kept);
+		if (verdict === undefined) {
+			this.unjudged.push({ entry: entry.id, text: words.text, answers: words.question !== undefined });
+		}
+		return true;
+	}
+
+	/**
+	 * The block as the model reads it, "" when no word of the user's is kept. Each message was priced alone; the whole
+	 * block is counted once more, and the oldest messages go while it is over its tokens.
+	 */
+	render(): string {
+		for (;;) {
+			if (this.#kept.length === 0) return "";
+			const messages = this.#kept.toReversed();
+			const block = renderBlock({
+				session: this.#options.sessionId,
+				left: this.#left,
+				messages,
+				// Only a full budget leaves older words of this conversation out; a `/clear` or its start ends it.
+				older: this.#full ? new Date(messages[0].at).toISOString() : undefined,
+			});
+			if (this.#options.count(block) <= this.#options.tokens) return block;
+			this.#kept.pop();
+			this.#full = true;
+		}
+	}
+
+	/**
+	 * A message of the user's as the block shows it, and the tokens it adds: quotes cut to their start and end, what
+	 * is still long cut around its middle, and at most a share of the block's tokens.
+	 */
+	#shown(entry: string, words: UserWords & { at: number }): { kept: KeptWords; tokens: number } {
+		const redact = this.#options.redact ?? (text => text);
+		const answer = keepEnds(quotesCut(redact(words.text)), HEAD_CHARS, TAIL_CHARS);
+		const question: Shown = { text: words.question === undefined ? "" : redact(words.question), cuts: [] };
+		const priced = (answerPart: Shown, questionPart: Shown) => {
+			const kept: KeptWords = {
+				entry,
+				at: words.at,
+				when: localMinute(words.at),
+				...shownWords(answerPart),
+				question: questionPart.text ? shownWords(questionPart).text : undefined,
+			};
+			return { kept, tokens: this.#options.count(this.#frame([kept])) - this.#empty };
+		};
+		const share = this.#options.tokens / MESSAGE_SHARE;
+		const whole = priced(answer, question);
+		if (whole.tokens <= share) return whole;
+		// The question the user answered shares the message's room with their answer and is cut first; then the answer.
+		const noQuestion: Shown = { text: "", cuts: [] };
+		if (question.text && priced(answer, noQuestion).tokens <= share) {
+			return mostWithin(question.text.length, chars => priced(answer, keepChars(question, chars)), share);
+		}
+		return mostWithin(answer.text.length, chars => priced(keepChars(answer, chars), noQuestion), share);
+	}
+
+	/** The block holding only `messages`, to price what each adds to it. */
+	#frame(messages: KeptWords[]): string {
+		return renderBlock({ session: this.#options.sessionId, left: 0, messages, older: undefined });
+	}
+
+	#end(): false {
+		this.#ended = true;
+		return false;
+	}
+}

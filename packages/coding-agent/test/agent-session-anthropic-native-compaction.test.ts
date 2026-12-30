@@ -59,8 +59,8 @@ function answer(turn: number, readPath?: string): Response {
 	return sse(`msg_${turn}`, blocks, { stop_reason: readPath ? "tool_use" : "end_turn" });
 }
 
-const compactionAnswer = () =>
-	sse("msg_compact", [[{ type: "compaction", content: "summary", signature: "sig-compact" }]], {
+const compactionAnswer = (content = "summary", signature = "sig-compact") =>
+	sse("msg_compact", [[{ type: "compaction", content, signature }]], {
 		stop_reason: "compaction",
 	});
 
@@ -95,6 +95,8 @@ interface Ctx {
 	tempDir: TempDir;
 	/** A reminder change is what a date rollover or a cwd move produces; the cwd is the deterministic one. */
 	moveCwd(): void;
+	/** Ends the session and resumes its journal in a new one, as a restart does. */
+	resume(): Promise<void>;
 }
 
 describe("AgentSession Anthropic native compaction", () => {
@@ -135,37 +137,46 @@ describe("AgentSession Anthropic native compaction", () => {
 		);
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("anthropic", "sk-ant-test");
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const { session } = await createAgentSession({
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			sessionManager,
-			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			// Intent tracing is off by default outside the interactive TUI; the prefix check needs its field,
-			// which omp's native surface carries (a captured harness profile serves the vendor's own schema).
-			settings: Settings.isolated({
-				"harness.mode": "native",
-				"compaction.methodOrder": ["remote"],
-				"compaction.keepRecentTokens": 1,
-				"tools.intentTracing": true,
-			}),
-			model,
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-		});
-		ctx.session = session;
+		let sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
+		const open = () =>
+			createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				sessionManager,
+				authStorage,
+				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				// Intent tracing is off by default outside the interactive TUI; the prefix check needs its field,
+				// which omp's native surface carries (a captured harness profile serves the vendor's own schema).
+				settings: Settings.isolated({
+					"harness.mode": "native",
+					"compaction.methodOrder": ["remote"],
+					"compaction.keepRecentTokens": 1,
+					"tools.intentTracing": true,
+				}),
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+			});
+		ctx.session = (await open()).session;
 		ctx.moveCwd = () => vi.spyOn(sessionManager, "getCwd").mockReturnValue(tempDir.join("moved"));
+		ctx.resume = async () => {
+			await sessionManager.flush();
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a session file");
+			await ctx.session.dispose();
+			sessionManager = await SessionManager.open(file);
+			ctx.session = (await open()).session;
+		};
 		try {
 			await drive(ctx);
 		} finally {
-			await session.dispose();
+			await ctx.session.dispose();
 			authStorage.close();
 		}
 		return requests;
@@ -229,10 +240,51 @@ describe("AgentSession Anthropic native compaction", () => {
 			},
 		);
 		const [live, compaction, next] = [requests[4]!, requests[5]!, requests.at(-1)!];
+		// The user's words the first compaction kept stand where it stands, and the next compaction request sends them
+		// there too: the prefix the kept tail's thinking was signed against.
+		expect(JSON.stringify(compaction.messages).split("<user-words>")).toHaveLength(2);
 		expectPrefix(compaction, live);
 		// The next live turn still sends every earlier message unchanged.
 		expect(withoutCacheControl(next.messages.slice(0, live.messages.length))).toEqual(
 			withoutCacheControl(live.messages),
+		);
+	});
+
+	it("keeps the signed answer right after the first block through a second compaction, a new turn and a resume", async () => {
+		const requests = await record(
+			request =>
+				request === 3
+					? compactionAnswer()
+					: request === 5
+						? compactionAnswer("second summary", "sig-compact-2")
+						: answer(request),
+			async ctx => {
+				await prompt(ctx.session, 2);
+				await ctx.session.compact();
+				// The answer that follows the first block is the one the second compaction keeps.
+				await ctx.session.prompt("third question");
+				await ctx.session.compact();
+				await ctx.session.prompt("fifth question");
+				await ctx.resume();
+				await ctx.session.prompt("sixth question");
+			},
+		);
+		const [beforeSecond, second, afterSecond, resumed] = [requests[3]!, requests[4]!, requests[5]!, requests[6]!];
+		const text = (request: MessagesRequest) => JSON.stringify(request.messages);
+		// The second compaction request is the live prefix, the first block at its place, up to the answer it keeps.
+		expectPrefix(second, beforeSecond);
+		expect(text(second).split("<user-words>")).toHaveLength(2);
+		expect(text(second)).toContain("third question");
+		expect(text(second)).not.toContain("answer 4");
+		// After it: the new block alone, and the kept answer with its signed thinking right behind the second summary.
+		const head = JSON.stringify(afterSecond.messages[0]);
+		expect(head).toContain("sig-compact-2");
+		expect(head).toContain("sig-4");
+		expect(text(afterSecond).split("<user-words>")).toHaveLength(2);
+		expect(text(afterSecond)).toContain("third question");
+		// A resumed session sends the same history.
+		expect(withoutCacheControl(resumed.messages.slice(0, afterSecond.messages.length))).toEqual(
+			withoutCacheControl(afterSecond.messages),
 		);
 	});
 });

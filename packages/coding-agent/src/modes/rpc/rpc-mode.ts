@@ -222,9 +222,10 @@ export async function runRpcSkillCommand(
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
+	rewritten?: boolean,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
+	return session.promptCustomMessage(createSkillPromptMessage(built, images, rewritten), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
@@ -253,6 +254,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 	images?: ImageContent[];
 	isCurrent?: () => boolean | Promise<boolean>;
+	/** An input hook wrote `message`: nothing of the skill it invokes is the user's. */
+	rewritten?: boolean;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
@@ -276,6 +279,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				built,
 				onPromptAdmitted,
 				input.images,
+				input.rewritten,
 			),
 		results: input.results,
 		onError: input.onError,
@@ -1969,12 +1973,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
+			// A hook's rewrite counts as the user's words only where a plain prompt, steer or follow-up carries what the
+			// client sent into the session, which redacts it; anything else (a skill, a command) records none of it.
+			let rewrite = text === command.message ? undefined : command.message;
+			const typed = () => (rewrite === undefined ? {} : { typed: rewrite });
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, typed());
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, typed());
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -1989,6 +1997,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					extensionUserMessageTracker,
 					images,
 					isCurrent,
+					rewritten: rewrite !== undefined,
 				});
 				if (skillResult === "cancelled") return "cancelled";
 				if (skillResult) return "admitted";
@@ -2051,6 +2060,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return "local";
 					}
 					text = builtinResult.prompt;
+					if (rewrite !== undefined) rewrite = "";
 				}
 			}
 			if (!(await isCurrent()) || !ticket) return "cancelled";
@@ -2061,6 +2071,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
+						...typed(),
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, CompactionCancelledError, type AgentOptions } from "@oh-my-pi/pi-agent-core";
+import { USER_WORDS_MESSAGE_TYPE } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -261,6 +262,53 @@ describe("experimental context management", () => {
 		}
 	});
 
+	it("keeps the user's earlier words in a block after a rollover, with the owner's method order", async () => {
+		const mock = createMockModel({
+			responses: [
+				{
+					content: ["Working on the task. ".repeat(100), { type: "toolCall", name: "new_context", arguments: {} }],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const manager = SessionManager.inMemory();
+		const fixture = setup({
+			manager,
+			model: mock.model,
+			streamFn: mock.stream,
+			// A pasted file whose fences leave most of it outside them, as the owner's runs had.
+			messages: [
+				user("RULE-OLD: never deploy on fridays"),
+				assistant("noted"),
+				user(
+					Array.from(
+						{ length: 18 },
+						() =>
+							`${"The service reads its queue. ".repeat(200)}\n\`\`\`ts\n${"await queue.read();\n".repeat(40)}\`\`\`\n`,
+					).join(""),
+				),
+				assistant("read it"),
+			],
+			convertToLlm,
+			overrides: {
+				"compaction.keepRecentTokens": 128,
+				"compaction.midTurnEnabled": false,
+				"compaction.methodOrder": ["remote", "shake", "snapcompact", "soft"],
+			},
+		});
+		session = fixture.session;
+		await session.setActiveToolsByName(fixture.tools.map(tool => tool.name));
+
+		await session.prompt("Implement the task.");
+		await session.waitForIdle();
+
+		expect(boundaries(manager)).toHaveLength(1);
+		expect(boundaries(manager)[0]?.userWords).toContain("RULE-OLD");
+		// The request after the rollover reads it.
+		const resumed = JSON.stringify(mock.calls[1]?.context.messages);
+		expect(resumed).toContain("RULE-OLD");
+	});
+
 	function expectAssignment(manager: SessionManager, fromParent = true): void {
 		const rebuilt = JSON.stringify(manager.buildSessionContext().messages);
 		expect(rebuilt).toContain(fromParent ? IDLE_IRC_ASSIGNMENT : STREAMING_PARENT_ASSIGNMENT);
@@ -496,7 +544,10 @@ describe("experimental context management", () => {
 		const { session } = setup({ messages: seed });
 		await session.compact();
 		const messages = session.agent.state.messages;
-		const serialized = JSON.stringify(messages);
+		// The older request comes back only among the user's words the boundary keeps, not as a request to answer.
+		const replayed = JSON.stringify(
+			messages.filter(message => !(message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE)),
+		);
 		expect(
 			messages.filter(
 				message =>
@@ -504,8 +555,9 @@ describe("experimental context management", () => {
 					(message as { customType?: string }).customType === SKILL_PROMPT_MESSAGE_TYPE,
 			),
 		).toHaveLength(1);
-		expect(serialized).toContain("Run the deployment audit skill and report findings.");
-		expect(serialized).not.toContain("plain earlier request");
+		expect(replayed).toContain("Run the deployment audit skill and report findings.");
+		expect(replayed).not.toContain("plain earlier request");
+		expect(JSON.stringify(messages)).toContain("plain earlier request");
 	});
 
 	it("counts the injected notebook and retained request in the persisted rollover tokensAfter", async () => {

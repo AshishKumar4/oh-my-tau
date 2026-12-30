@@ -1502,6 +1502,17 @@ export interface UserMessage {
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/**
+	 * Id of the session that wrote this message in the user's voice (a supervisor). The model never sees it; readers
+	 * of the user's own words leave such a message out.
+	 */
+	sentBy?: string;
+	/**
+	 * What the user typed when an input hook, a command or a prompt template turned it into the content the model reads
+	 * (`/review x` expanded): readers of the user's own words read this instead; `""` when none of it is theirs. Never
+	 * sent to the model.
+	 */
+	authored?: string;
+	/**
 	 * The id a remote client gave the message it sent as this one, once for every try of it: how the client knows the
 	 * message is in the conversation. The model never sees it.
 	 */

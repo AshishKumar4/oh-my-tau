@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `CompactionEntry.userWords`: the user's own words a compaction keeps, sent as a message of its own (`USER_WORDS_MESSAGE_TYPE`, a user turn) where the compaction was committed: after every turn before its entry and the results right after it that answer their calls. Native compaction requests send the previous block where the live request sent it, none to OpenAI V1; a native Anthropic cut moves past it, so a kept tail never replays thinking signed with a block the next context drops
+
 ### Fixed
 
 - Compaction no longer cuts at or counts messages the model never sees, and a `$` Python run can start a kept turn as a `!` run does

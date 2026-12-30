@@ -42,7 +42,10 @@ describe("RPC native input handlers", () => {
 
 	test("handler-transformed text reaches the agent verbatim", async () => {
 		await client.promptAndWait("transform: raw");
-		expect(userTexts(await client.getMessages())).toEqual(["  transformed by hook\n"]);
+		const messages = await client.getMessages();
+		expect(userTexts(messages)).toEqual(["  transformed by hook\n"]);
+		// What the client sent stays the user's words beside what the hook made of it.
+		expect(messages.find(message => message.role === "user")).toMatchObject({ authored: "transform: raw" });
 	}, 30_000);
 
 	test("a later prompt does not overtake an earlier one whose handler is still running", async () => {

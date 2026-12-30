@@ -708,12 +708,14 @@ import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
+	cfgCompactionEnabled,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
-	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
+import { USER_WORDS_VERDICT_TYPE, userWordsTokens } from "./user-words";
+import { UserWordsJudge } from "./user-words-judge";
 import {
 	cfgTitleGenerator,
 	cfgTitleIcons,
@@ -1204,7 +1206,7 @@ type ModelSwitchRun<T> = { kept?: undefined; value: T; compactionError?: string 
  * What a user message keeps of how it was sent, set once where the session admits it and carried through its queues
  * to its entry; never sent to a model (`convertMessageToLlm`).
  */
-type AdmittedUserFields = Pick<UserMessage, "submission">;
+type AdmittedUserFields = Pick<UserMessage, "submission" | "authored">;
 
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
@@ -1447,6 +1449,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  see {@link setPromptDropped}. */
 	#promptDropped: ((prompt: DroppedPrompt) => void) | undefined;
 	#titleGenerationAbortController = new AbortController();
+	/** Judge the user's messages (see {@link AgentSessionConfig.judgeUserWords}). */
+	readonly #judgeUserWords: boolean;
+	readonly #stopJudgingOnNavigation: () => void;
+	/** Verdicts on the user's messages for the block a compaction keeps. */
+	readonly #userWordsJudge = new UserWordsJudge({
+		session: () => (this.isSessionTransitioning ? undefined : this.sessionManager.getSessionId()),
+		branch: () => this.sessionManager.getBranch(),
+		tokens: () => userWordsTokens(this.settings, this.model),
+		count: text => this.agent.tokenizer.countTokens(text),
+		// No session model: a message goes to the small model's provider, never to the session's own model.
+		judge: leadModel =>
+			resolveJudge({
+				settings: this.settings,
+				registry: this.#modelRegistry,
+				sessionId: this.sessionId,
+				metadataResolver: provider => this.agent.metadataForProvider(provider),
+				purpose: "user-words",
+				onUsage: journalJudgmentUsage(this.sessionManager),
+				telemetry: this.agent.telemetry,
+				cache: sharedJudgmentCache(),
+				costGate: this.#costGate,
+				leadModel,
+			}),
+		redact: text => this.#providerBoundary.obfuscateText(text) ?? text,
+		redacting: run => withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), run),
+		record: verdict => {
+			this.sessionManager.appendCustomEntry(USER_WORDS_VERDICT_TYPE, verdict);
+		},
+	});
 	#toolChoiceQueue = new ToolChoiceQueue();
 
 	readonly #bash: BashRunner;
@@ -2567,6 +2598,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		// A step in the tree, a rewind or a retry leaves the branch a judging pass read: it ends, mid-chain too.
+		this.#stopJudgingOnNavigation = this.sessionManager.onBranchNavigation(() => this.#userWordsJudge.cancel());
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -2951,6 +2984,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.serviceTierResolver = model => this.#models.effectiveServiceTier(model);
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
+		this.#judgeUserWords = config.judgeUserWords === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Side requests over this history (native compaction, handoff) send it as
@@ -3478,6 +3512,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
+			agentKind: () => this.#agentKind,
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
@@ -5918,6 +5953,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
+			// Verdicts serve automatic compactions; a session without a file keeps its messages to itself.
+			if (this.#judgeUserWords && this.sessionManager.getSessionFile() && cfgCompactionEnabled.get(this.settings))
+				void this.#userWordsJudge.judgeUnjudged();
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
 			const successfulYieldMessage = yieldOnThisMessage
@@ -7394,6 +7432,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
+		this.#userWordsJudge.cancel();
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
@@ -7708,6 +7747,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
+		this.#userWordsJudge.dispose();
+		this.#stopJudgingOnNavigation();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
 		this.yieldQueue.clear();
@@ -10159,6 +10200,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/**
+	 * What a message records as the user's own words when a hook, command or template wrote `sent` from what they
+	 * typed, as the session's secrets policy lets it be stored; undefined when they typed `sent` itself.
+	 */
+	#authoredOf(sent: string, typed: string): string | undefined {
+		return sent === typed ? undefined : (this.#providerBoundary.obfuscateText(typed) ?? typed);
+	}
+
+	/** What a message steer, follow-up or ACP queues keeps of how it was sent: no number, only {@link #authoredOf}. */
+	#admittedAuthored(sent: string, typed: string): AdmittedUserFields | undefined {
+		const authored = this.#authoredOf(sent, typed);
+		return authored === undefined ? undefined : { authored };
+	}
+
 	async #prepareUserInput(
 		text: string,
 		document: RichText | undefined,
@@ -10201,10 +10256,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
-		// What the user message keeps of how it was sent, whichever way it reaches the agent.
-		const admitted: AdmittedUserFields = {
-			...(options?.submission !== undefined && { submission: options.submission }),
-		};
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -10262,6 +10313,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
+		// What the user message keeps of how it was sent, whichever way it reaches the agent: its number, and what the
+		// user typed when a hook, command or template wrote the content.
+		const authored = this.#authoredOf(templated, options?.typed ?? typedText);
+		const admitted: AdmittedUserFields = {
+			...(options?.submission !== undefined && { submission: options.submission }),
+			...(authored !== undefined && { authored }),
+		};
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			templated,
@@ -11532,6 +11590,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			richText: expanded === text ? options?.richText : undefined,
 			rawText: text,
+			admitted: this.#admittedAuthored(expanded, options?.typed ?? text),
 			onPromptQueued: options?.onPromptQueued,
 		});
 		const tracked = preparing.then(
@@ -11597,6 +11656,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				richText: expandedText === text ? options?.richText : undefined,
 				rawText: text,
+				admitted: this.#admittedAuthored(expandedText, options?.typed ?? text),
 				onPromptQueued: options?.onPromptQueued,
 			});
 			return;
@@ -11706,9 +11766,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const mode = options?.queue === "followUp" ? "followUp" : "steer";
-		return await this.#queueUserMessage(expandPromptTemplate(text, [...this.#promptTemplates]), images, mode, {
+		const expanded = expandPromptTemplate(text, [...this.#promptTemplates]);
+		return await this.#queueUserMessage(expanded, images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
+			admitted: this.#admittedAuthored(expanded, text),
 			requireActiveRun: true,
 			skipIdleDrain: true,
 		});
@@ -11949,6 +12011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					timestamp,
 					item.rawText,
 					rich,
+					item.authored === undefined ? undefined : { authored: item.authored },
 				);
 			}
 			this.#scheduleIdleQueueDrain();
@@ -11961,12 +12024,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
+			// A template wrote the content: the user typed the line that asked for it; a hook: nothing of it is theirs.
+			const typed = typeof draft !== "string" && draft.rewritten ? "" : text;
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
 			const input = await this.#prepareUserInput(templated, source, true, { deferModels: true });
 			const normalized = await this.#normalizeImagesForModel(images);
 			if (sessionId !== this.sessionId) throw new PromptDroppedError();
 			return {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
+				authored: this.#authoredOf(templated, typed),
 				modelText: input.model,
 				richText: input.richText,
 				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],
@@ -17111,7 +17177,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const stateContext = this.sessionManager.buildSessionContext({
 			maxFrameDataBytes: frameDataBytesBudget(this.model),
 			model: this.model,
-			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
 		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
@@ -17146,7 +17211,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const rawContext = this.sessionManager.buildSessionContext({
 				maxFrameDataBytes: frameDataBytesBudget(this.model),
 				model: this.model,
-				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 			});
 			return {
 				editorText,

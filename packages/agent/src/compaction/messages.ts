@@ -189,6 +189,32 @@ export function createCompactionSummaryMessage(
 	};
 }
 
+/**
+ * Custom type of the message holding the user's own words a compaction keeps (`CompactionEntry.userWords`). It stands
+ * where its compaction was committed in the journal: after every turn before the compaction entry, a speculative
+ * compaction's later turns included, since their thinking was signed without it; then past the tool results right after
+ * the entry ({@link userWordsFollow}), before everything else appended later.
+ */
+export const USER_WORDS_MESSAGE_TYPE = "user-words";
+
+/**
+ * Whether the block of a compaction's words comes after `message`, one of the messages right after the compaction
+ * entry: a tool result there answers a call before the entry, and nothing may stand between the two.
+ */
+export function userWordsFollow(message: AgentMessage): boolean {
+	return message.role === "toolResult";
+}
+
+/** Whether `message` is the block of the user's words a compaction keeps ({@link USER_WORDS_MESSAGE_TYPE}). */
+export function isUserWordsMessage(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE;
+}
+
+/** The message of the user's words a compaction keeps, timed as the compaction entry `at` (ISO). */
+export function createUserWordsMessage(words: string, at: string): CustomMessage {
+	return createCustomMessage(USER_WORDS_MESSAGE_TYPE, words, false, undefined, at, "agent");
+}
+
 export function createCustomMessage(
 	customType: string,
 	content: string | (TextContent | ImageContent)[],
@@ -239,6 +265,10 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					typeof message.content === "string"
 						? [{ type: "text" as const, text: message.content }]
 						: message.content;
+				// The user's words are a user turn, as the user's messages were; never system authority.
+				if (message.customType === USER_WORDS_MESSAGE_TYPE) {
+					return { role: "user", content, attribution: "agent", timestamp: message.timestamp };
+				}
 				return {
 					role: "developer",
 					content,
@@ -290,7 +320,13 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 	switch (message.role) {
 		case "user": {
 			// What the session keeps of a message for its own readers; the model never sees it.
-			const { richText: _richText, submission: _submission, ...user } = message;
+			const {
+				richText: _richText,
+				sentBy: _sentBy,
+				authored: _authored,
+				submission: _submission,
+				...user
+			} = message;
 			return { ...user, attribution: user.attribution ?? "user" };
 		}
 		case "developer":

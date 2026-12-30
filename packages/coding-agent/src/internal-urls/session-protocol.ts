@@ -8,10 +8,16 @@
  * - `session://<id>` — transcript of that session (accepts full id or unique prefix).
  *   Supports `?detail=brief|normal|full|user:full,call:brief`, `?budget=<chars>`,
  *   and `?turns=-5|1,3`.
+ * - `session://<id>/conversation` — the user's own words and the answers to them, whole, oldest first
+ *   (`session/conversation.ts`): `?since=` and `?until=` bound it in time, `?after=<entry>` follows it on from an
+ *   entry, `?notices=0` leaves out the answers to what else started a turn, `?entry=<entry>` reads one message.
  */
 import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { prompt } from "@oh-my-pi/pi-utils";
 import sessionPromptDoc from "../prompts/internal-urls/session.md" with { type: "text" };
+import conversationTemplate from "../prompts/internal-urls/session-conversation.md" with { type: "text" };
+import { type ConversationRecord, readConversation, readConversationEntry } from "../session/conversation";
 import {
 	listAllSessionsForPicker,
 	listSessionsForPicker,
@@ -21,6 +27,7 @@ import {
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { sessionDirForCwd } from "../session/session-paths";
 import { FileSessionStorage } from "../session/session-storage";
+import { localMinute, parseTimeWindow } from "../session/time-window";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
@@ -47,6 +54,8 @@ const COMPLETE_DETAIL: TranscriptDetails = {
 };
 const MIN_BUDGET = 500;
 const LIST_CAP = 30;
+/** The query options of `session://<id>/conversation`. */
+const CONVERSATION_OPTIONS = ["since", "until", "after", "entry", "notices"];
 
 function parseDetail(text: string): TranscriptDetailRequest {
 	const all = TRANSCRIPT_LEVELS.find(level => level === text);
@@ -171,9 +180,14 @@ export class SessionProtocolHandler implements ProtocolHandler {
 			throw new Error(`Session not found: ${targetId}. List recent project sessions with session://`);
 		}
 
-		const messages = await loadSessionMessagesReadOnly(found.path);
 		const title = sessionDisplayName(found);
-		const content = renderTranscriptMessages(messages, sessionViewOptions(url, `# ${title} (${found.id})`)).text;
+		const content =
+			url.pathname.replace(/\/+$/, "") === "/conversation"
+				? await conversationText(url, found, title, context?.signal)
+				: renderTranscriptMessages(
+						await loadSessionMessagesReadOnly(found.path),
+						sessionViewOptions(url, `# ${title} (${found.id})`),
+					).text;
 		return {
 			url: url.href,
 			content,
@@ -193,4 +207,65 @@ export class SessionProtocolHandler implements ProtocolHandler {
 			description: formatAge(info.modified),
 		}));
 	}
+}
+
+/**
+ * `session://<id>/conversation`: the session's conversation layer, whole, as `?since=`/`?until=`, `?after=` or
+ * `?entry=` select it.
+ *
+ * @throws {Error} on an unknown or malformed option, or `entry` beside another.
+ */
+async function conversationText(
+	url: InternalUrl,
+	session: SessionInfo,
+	title: string,
+	signal: AbortSignal | undefined,
+): Promise<string> {
+	const options = url.searchParams;
+	for (const key of options.keys()) {
+		if (!CONVERSATION_OPTIONS.includes(key) || options.getAll(key).length > 1) {
+			throw new Error(
+				`session://<id>/conversation takes ?since=, ?until=, ?after=, ?notices=0 or ?entry= once each; got "${key}"`,
+			);
+		}
+	}
+	const entry = options.get("entry");
+	let records: ConversationRecord[];
+	if (entry !== null) {
+		if ([...options.keys()].length > 1) throw new Error("session://<id>/conversation?entry= reads one message alone");
+		const record = await readConversationEntry(session.path, entry, signal);
+		records = record ? [record] : [];
+	} else {
+		const window = parseTimeWindow({
+			since: options.get("since") ?? undefined,
+			until: options.get("until") ?? undefined,
+		});
+		const notices = options.get("notices");
+		if (notices !== null && notices !== "0" && notices !== "1") {
+			throw new Error(`session://<id>/conversation?notices= takes 0 or 1; got "${notices}"`);
+		}
+		records = await readConversation(session.path, {
+			...window,
+			after: options.get("after") ?? undefined,
+			notices: notices !== "0",
+			signal,
+		});
+	}
+	return prompt.render(conversationTemplate, {
+		title,
+		id: session.id,
+		entry,
+		found: records.length > 0,
+		records: records.map(record => ({
+			...record,
+			kind: record.to === "notice" ? "answer to a notice" : record.kind,
+			when: localMinute(record.at),
+			asked: record.kind === "answer" ? record.question : undefined,
+			answered: record.kind === "user" ? record.question : undefined,
+		})),
+		users: records.filter(record => record.kind === "user").length,
+		answers: records.filter(record => record.kind === "answer").length,
+		notices: options.get("notices") !== "0",
+		last: records.at(-1)?.entry,
+	});
 }

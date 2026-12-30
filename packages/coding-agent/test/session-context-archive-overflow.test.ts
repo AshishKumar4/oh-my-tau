@@ -1,18 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { assistant } from "./helpers/t-agent-session-6";
 import * as harness from "./helpers/t-agent-session-7";
 
 /** Stand-in base64 payload: its length is the frame's budget cost. */
 const FRAME_DATA = "A".repeat(1000);
 const INSTRUCTION = "USER_INTENT_SENTINEL: always preserve checksum SILVER-OTTER-663 across every compaction.";
 
-/** A session whose archive holds three frames, the prompts `appendPrompts` writes, and the kept tail after them. */
-function archiveSession(appendPrompts: (sessionManager: SessionManager) => void): SessionManager {
+/**
+ * A session whose archive holds three frames, the prompts `appendPrompts` writes, and the kept tail after them: written
+ * before `CompactionEntry.userWords` unless `userWords` is given.
+ */
+function archiveSession(appendPrompts: (sessionManager: SessionManager) => void, userWords?: string): SessionManager {
 	const sessionManager = SessionManager.inMemory();
 	appendPrompts(sessionManager);
 	const firstKeptEntryId = sessionManager.appendMessage({ role: "user", content: "continue", timestamp: 2 });
@@ -33,6 +41,7 @@ function archiveSession(appendPrompts: (sessionManager: SessionManager) => void)
 				textTail: "TAIL",
 			},
 		},
+		userWords,
 	});
 	return sessionManager;
 }
@@ -53,6 +62,9 @@ function retainedContextText(sessionManager: SessionManager, retainedMessageToke
 	return JSON.stringify(context.messages);
 }
 
+// An archive written before `CompactionEntry.userWords` keeps sending the prompts it was sent with, under the budget
+// that applied, so a session that resumes on a newer build keeps its provider prefix; one written with the field sends
+// its block instead.
 describe("snapcompact archive overflow", () => {
 	const originalAgentDir = getAgentDir();
 	beforeEach(() => setAgentDir(harness.harnessDir().join("agent")));
@@ -156,5 +168,89 @@ describe("snapcompact archive overflow", () => {
 
 		expect(text).toContain("/skill:review focus on retained prompts");
 		expect(text).not.toContain("SKILL-BODY-SENTINEL");
+	});
+
+	it("rebuilds an archive written before the block with the budget that applied, zero included", () => {
+		const sessionManager = overflowingSession();
+
+		expect(retainedContextText(sessionManager, 0)).not.toContain("USER_INTENT_SENTINEL");
+		expect(retainedContextText(sessionManager, 1_000)).toContain("USER_INTENT_SENTINEL");
+	});
+
+	it("sends a newer compaction's own block in place of retained prompts, none when it keeps none", () => {
+		const prompts = (sessionManager: SessionManager) => {
+			sessionManager.appendMessage({ role: "user", content: "TYPED-PROMPT", timestamp: 1 });
+		};
+		const kept = retainedContextText(archiveSession(prompts, "<user-words>BLOCK</user-words>"));
+		expect(kept).toContain("BLOCK");
+		expect(kept).not.toContain("TYPED-PROMPT");
+
+		const none = retainedContextText(archiveSession(prompts, ""));
+		expect(none).not.toContain("TYPED-PROMPT");
+		expect(none).not.toContain("user-words");
+	});
+
+	it("rebuilds such an archive with the configured budget on resume and on every step in the tree", async () => {
+		using dir = TempDir.createSync("@omp-archive-budget-");
+		const model = getBundledModel("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected bundled claude-opus-5-5");
+		const written = SessionManager.create(dir.path(), dir.join("sessions"));
+		written.appendMessage({ role: "user", content: INSTRUCTION, timestamp: 1 });
+		written.appendMessage(assistant(model, "noted"));
+		const firstKeptEntryId = written.appendMessage({ role: "user", content: "continue", timestamp: 2 });
+		const frames = Array.from({ length: 3 }, () => ({
+			data: FRAME_DATA,
+			mimeType: "image/png",
+			cols: 8,
+			rows: 8,
+			chars: 8,
+		}));
+		const compaction = written.appendCompaction("Archived history.", undefined, firstKeptEntryId, 150_000, {
+			preserveData: {
+				[snapcompact.PRESERVE_KEY]: {
+					frames,
+					totalChars: 24,
+					truncatedChars: 0,
+					textHead: "HEAD",
+					textTail: "TAIL",
+				},
+			},
+		});
+		written.appendMessage({ role: "user", content: "after the archive", timestamp: 3 });
+		await written.flush();
+		const file = written.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const authStorage = await AuthStorage.create(dir.join("auth.db"));
+		authStorage.keys.setRuntime("anthropic", "sk-ant-test");
+		const { session } = await createAgentSession({
+			cwd: dir.path(),
+			agentDir: dir.path(),
+			sessionManager: await SessionManager.open(file),
+			authStorage,
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+			// Configured to send none of the prompts beside such an archive.
+			settings: Settings.isolated({ "compaction.v2RetainedMessageBudget": 0 }),
+			model,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+		});
+		try {
+			const sent = () => JSON.stringify(session.agent.state.messages);
+			expect(sent()).toContain("Archived history.");
+			expect(sent()).not.toContain("USER_INTENT_SENTINEL");
+			for (const target of [compaction, session.sessionManager.getBranch().at(-1)?.id ?? ""]) {
+				await session.navigateTree(target);
+				expect(sent()).not.toContain("USER_INTENT_SENTINEL");
+			}
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
 	});
 });

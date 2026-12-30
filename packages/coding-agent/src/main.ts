@@ -443,6 +443,8 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				// A hook wrote it, or a command did after one: nothing of a skill it became is the user's.
+				...(input.typed !== undefined && { rewritten: true }),
 			});
 		} else {
 			let forwarded = false;
@@ -453,6 +455,7 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					...(input.typed !== undefined && { typed: input.typed }),
 					submission: input.submission,
 				});
 			} catch (error: unknown) {
@@ -2163,6 +2166,7 @@ export async function runRootCommand(
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
 				autoTitle: isInteractive,
+				judgeUserWords: isInteractive || isRpcMode(mode),
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,

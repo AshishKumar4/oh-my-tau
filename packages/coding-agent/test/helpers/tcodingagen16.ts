@@ -73,6 +73,7 @@ export interface PromptOptionsLike {
 	richText?: readonly RichTextPart[];
 	streamingBehavior?: "steer" | "followUp";
 	images?: ImageContent[];
+	typed?: string;
 }
 
 type SubmissionInput = {
@@ -100,7 +101,11 @@ function stubSession() {
 		promptTemplates: [] as unknown[],
 		prompt: vi.fn(async (_text: string, _options?: PromptOptionsLike): Promise<unknown> => undefined),
 		followUp: vi.fn(
-			async (_text: string, _images?: ImageContent[], _options?: Pick<PromptOptionsLike, "richText">) => {},
+			async (
+				_text: string,
+				_images?: ImageContent[],
+				_options?: Pick<PromptOptionsLike, "richText" | "typed">,
+			) => {},
 		),
 		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),

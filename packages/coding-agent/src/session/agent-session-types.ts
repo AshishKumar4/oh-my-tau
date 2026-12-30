@@ -485,6 +485,12 @@ export interface AgentSessionConfig {
 	 * RPC, ACP, SDK and subagent sessions stay unnamed. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * After each turn, have a small model judge the user's messages for the block of their words a compaction keeps,
+	 * while automatic compaction is on and the session keeps a file. The interactive TUI and RPC set this. Default:
+	 * false.
+	 */
+	judgeUserWords?: boolean;
 }
 
 /** Options for AgentSession.prompt(). */
@@ -558,6 +564,12 @@ export interface PromptOptions {
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly PromptFollowUp[];
+	/**
+	 * What the user typed or sent, when an input hook rewrote it before the session took it: the message records it,
+	 * redacted, as their words (`UserMessage.authored`) when it differs from what the agent reads; `""` when nothing of
+	 * the message is theirs (a hook's rewrite that went through a command).
+	 */
+	typed?: string;
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -578,8 +590,13 @@ export interface DroppedPrompt {
 	followUps?: PromptFollowUp[];
 }
 
-/** One queued list item: plain SDK input or a complete structured composer draft. */
-export type PromptFollowUp = string | { text: string; richText: readonly RichTextPart[]; images?: ImageContent[] };
+/**
+ * One queued list item: plain SDK input or a structured composer draft; `rewritten` when an input hook wrote the list,
+ * so nothing of the item is the user's words.
+ */
+export type PromptFollowUp =
+	| string
+	| { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[]; rewritten?: boolean };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
@@ -593,6 +610,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.typed}. */
+	typed?: string;
 }
 
 /** Options for AgentSession.steer(). */
@@ -603,6 +622,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.typed}. */
+	typed?: string;
 }
 
 /** Options for AgentSession.sendUserMessage(). */
