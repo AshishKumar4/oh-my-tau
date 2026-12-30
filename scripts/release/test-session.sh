@@ -10,12 +10,19 @@ work="$(mktemp -d)"
 home="$work/home"
 mkdir -p "$work/bin" "$home/.omp/agent"
 tar -xzf "$archive" -C "$work/bin"
+# End what the builds under test left running, and wait until it has: it writes into the folder this removes.
+stop_left() {
+	pkill -f "$1" 2>/dev/null || true
+	for _ in $(seq 1 50); do pgrep -f "$1" >/dev/null || return 0; sleep 0.1; done
+	pkill -9 -f "$1" 2>/dev/null || true
+	sleep 0.2
+}
 server="" service=""
 cleanup() {
 	[ -n "$service" ] && kill "$service" 2>/dev/null
 	[ -n "$server" ] && kill "$server" 2>/dev/null
 	# What the sessions started and left running, the shared daemon above all.
-	pkill -f "$work/bin/omoi" 2>/dev/null
+	stop_left "$work/bin/omoi"
 	rm -rf "$work"
 }
 trap cleanup EXIT
