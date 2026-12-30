@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# omoi updating itself, as built for this runner: two builds that trust a throwaway key, the first installed by
+# the installer in a home of its own, the second published beside it. A client connected to the first keeps
+# running through the update; rollback needs no network. The release key in scripts/install.sh is put back after
+# the builds, so run this after the release's own files are packed.
+#
+#   scripts/release/test-update.sh <target, e.g. linux-x64>
+set -euo pipefail
+
+target="$1"
+repo="$(cd "$(dirname "$0")/../.." && pwd)"
+work="$(mktemp -d)"
+home="$work/home" data="$work/home/.local/share/omoi" bin="$work/home/.local/bin"
+mkdir -p "$home" "$work/releases"
+installer="$repo/scripts/install.sh"
+cp "$installer" "$work/install.sh.orig"
+client=""
+cleanup() {
+	cp "$work/install.sh.orig" "$installer"
+	[ -n "$client" ] && kill "$client" 2>/dev/null
+	rm -rf "$work"
+}
+trap cleanup EXIT
+
+pass() { printf 'ok   %s\n' "$*"; }
+fail() { printf 'FAIL %s\n' "$*" >&2; [ -f "$work/log" ] && cat "$work/log" >&2; exit 1; }
+sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+current() { basename "$(readlink "$data/current")"; }
+
+ssh-keygen -q -t ed25519 -N '' -C omoi-release -f "$work/key"
+key="$(cut -d' ' -f1,2 "$work/key.pub")"
+sed -i.bak "s|^RELEASE_KEY=.*|RELEASE_KEY='$key'|" "$installer"
+cp "$installer" "$work/install.sh"
+for version in 0.0.1 0.0.2; do
+	(cd "$repo/packages/coding-agent" && OMOI_RELEASE_VERSION="$version" CROSS_TARGET="$target" bun run build >/dev/null)
+	mkdir -p "$work/releases/$version"
+	bash "$repo/scripts/release/package.sh" "$repo/packages/coding-agent/dist/omp-$target" \
+		"$work/releases/$version/omoi-$target.tar.gz" >/dev/null
+done
+cp "$work/install.sh.orig" "$installer"
+rm -f "$installer.bak"
+
+# Publish VERSION as the newest release.
+publish() {
+	local dir="$work/releases/$1" file="omoi-$target.tar.gz"
+	{
+		echo "omoi-release 1"
+		echo "version $1"
+		echo "file $file $(wc -c <"$dir/$file" | tr -d ' ') $(sha "$dir/$file") file://$dir/$file"
+	} >"$dir/manifest.txt"
+	rm -f "$dir/manifest.txt.sig"
+	ssh-keygen -q -Y sign -n omoi-release -f "$work/key" "$dir/manifest.txt"
+	cp "$dir/manifest.txt" "$dir/manifest.txt.sig" "$work/releases/"
+}
+
+fresh() {
+	env -i PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$home" TMPDIR="$work" TERM=dumb \
+		OMOI_RELEASES="file://$work/releases" "$@"
+}
+
+publish 0.0.1
+fresh bash "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1"
+fresh omoi --version | grep -q '^omoi 0.0.1 (omp/' || fail "omoi --version after install: $(fresh omoi --version)"
+pass "the installer installs 0.0.1"
+
+# A client of 0.0.1 that stays connected, as the desktop app's is.
+mkfifo "$work/in"
+env -i PATH="$bin:/usr/bin:/bin" HOME="$home" TMPDIR="$work" TERM=dumb "$bin/omoi" remote stdio \
+	<"$work/in" >"$work/client.out" 2>&1 &
+client=$!
+exec 3>"$work/in"
+for _ in $(seq 1 100); do grep -q . "$work/client.out" && break; sleep 0.2; done
+kill -0 "$client" || fail "the connected client did not start: $(cat "$work/client.out")"
+
+fresh omoi update >"$work/log" 2>&1 || fail "omoi update with nothing newer"
+grep -q "0.0.1 is the newest release" "$work/log" || fail "omoi update with nothing newer said: $(cat "$work/log")"
+pass "omoi update: 0.0.1 is the newest"
+
+publish 0.0.2
+fresh omoi update --check >"$work/log" 2>&1 && grep -q "0.0.2 is out" "$work/log" || fail "omoi update --check"
+fresh omoi update >"$work/log" 2>&1 || fail "omoi update to 0.0.2"
+[ "$(current)" = 0.0.2 ] && fresh omoi --version | grep -q '^omoi 0.0.2 ' || fail "after the update, omoi is $(fresh omoi --version)"
+kill -0 "$client" || fail "the update stopped the connected client"
+if [ -e "/proc/$client/exe" ]; then
+	[ "$(readlink "/proc/$client/exe")" = "$(cd "$data/versions/0.0.1" && pwd -P)/omoi" ] || fail "the client now runs $(readlink "/proc/$client/exe")"
+fi
+pass "omoi update installs 0.0.2, checked and started once; the connected client of 0.0.1 runs on, unchanged"
+
+fresh omoi update --rollback >"$work/log" 2>&1 || fail "omoi update --rollback"
+[ "$(current)" = 0.0.1 ] && fresh omoi --version | grep -q '^omoi 0.0.1 ' || fail "rollback"
+fresh omoi update >"$work/log" 2>&1 && grep -q "0.0.1 is the newest release" "$work/log" && [ "$(current)" = 0.0.1 ] ||
+	fail "after a rollback, omoi update took 0.0.2 again"
+pass "omoi update --rollback: 0.0.1 again, and 0.0.2 is not taken again"
+
+# The background look a session starts: a fresh install of 0.0.1 with 0.0.2 out.
+exec 3>&-
+wait "$client" 2>/dev/null || true
+client=""
+fresh bash "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
+publish 0.0.1
+fresh bash "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1 again"
+publish 0.0.2
+fresh omoi update --background >"$work/log" 2>&1 || fail "omoi update --background"
+[ "$(current)" = 0.0.2 ] && grep -q "Omoi 0.0.2 now (it was 0.0.1)" "$data/update/notice" || fail "background update: $(cat "$data/update/notice" 2>&1)"
+pass "omoi update --background installs 0.0.2 and leaves the next session one line"
+fresh omoi config set update.auto false >/dev/null && fresh omoi config get update.auto | grep -q false || fail "update.auto off"
+pass "update.auto can be turned off"
+
+fresh bash "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
+! [ -e "$data" ] && ! [ -e "$bin/omoi" ] && ! [ -e "$bin/omp" ] || fail "uninstall left $(ls -la "$bin" "$data" 2>&1)"
+pass "the installer's --uninstall takes all of it away"
+
+echo "update: all passed"
