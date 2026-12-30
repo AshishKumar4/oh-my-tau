@@ -111,7 +111,6 @@ function fakeWindow(
 	room: { columns: number; rows: number },
 	noted: Noted,
 	copy: PassCopy,
-	windows: () => readonly TerminalWindow[],
 ): OpenWindow {
 	const refs = window.panes.map(pane => ({ id: pane.id, pid: pane.pid }));
 	const firstActive = window.panes.find(pane => pane.active) ?? window.panes[0];
@@ -183,14 +182,6 @@ function fakeWindow(
 		panes,
 		keys,
 		keyTable: async () => BINDINGS,
-		sessionWindows: async () =>
-			windows()
-				.filter(each => each.group === window.group && each.server === window.server)
-				.sort((a, b) => a.index - b.index)
-				.map(each => {
-					const active = each.panes.find(pane => pane.active) ?? each.panes[0]!;
-					return { id: each.id, index: each.index, active: { id: active.id, pid: active.pid } };
-				}),
 		async deliver(pane, typed) {
 			if (!live.has(pane.id)) return false;
 			for (const each of typed) {
@@ -328,7 +319,7 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 		windows: async () => [...windows],
 		picture: async id => [`\x1b[32mon ${id}\x1b[0m`, ""],
 		openWindow: (window, room, copy) => {
-			const fake = fakeWindow(window, room, noted, copy, () => windows);
+			const fake = fakeWindow(window, room, noted, copy);
 			opened.push(fake);
 			return fake;
 		},
