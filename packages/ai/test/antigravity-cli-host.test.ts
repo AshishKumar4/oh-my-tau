@@ -1284,7 +1284,7 @@ describe("AgyHost stateful steps", () => {
 		const writer = new StepWriter(model, stream);
 		writer.thinking("reasoning");
 		writer.text("answer");
-		writer.finish("stop", { type: "antigravityCli", conversationId: crypto.randomUUID(), digest: "a".repeat(64) });
+		writer.finish("stop", { type: "antigravityCli", conversationId: crypto.randomUUID() });
 		const snapshot = JSON.stringify(writer.output);
 		writer.text("late");
 		writer.thinking("late");

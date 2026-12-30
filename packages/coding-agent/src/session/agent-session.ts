@@ -57,10 +57,10 @@ import {
 	generateBranchSummary,
 	getMessageFromEntry,
 	ManualCompactionNoOpError,
-	messageEstimateVersion,
 	NativeCompactionError,
 	type ShakeConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { messageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
@@ -906,7 +906,7 @@ interface PromptCacheShape {
  */
 function historyRevision(messages: readonly AgentMessage[], length: number): number {
 	let revision = 0;
-	for (let index = 0; index < length; index++) revision += messageEstimateVersion(messages[index]);
+	for (let index = 0; index < length; index++) revision += messageVersion(messages[index]);
 	return revision;
 }
 

@@ -63,7 +63,7 @@ import {
 	type TurnPlan,
 	handoffPrompt,
 	toolResultImagesPrompt,
-	transcriptDigest,
+	messageDigest,
 	updatePrompt,
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
@@ -591,7 +591,7 @@ export class AgyHost implements ProviderSessionState {
 					this.#prompt(blocks);
 				}
 				claim.accept();
-				step.steered.push(...claim.messages.map(message => transcriptDigest([message])));
+				step.steered.push(...claim.messages.map(messageDigest));
 				logger.debug("Antigravity CLI steered its running turn", { messages: claim.messages.length });
 				this.#endStepAtSteer(step);
 				return;
@@ -1165,7 +1165,6 @@ export class AgyHost implements ProviderSessionState {
 		step.writer.output.providerPayload = {
 			type: "antigravityCli",
 			conversationId: turn.conversationId,
-			digest: transcriptDigest([...step.messages, step.writer.output]),
 			textBlocks: this.#conversation?.textBlocks,
 		};
 		const settled = this.#cancelTurn()
@@ -1579,7 +1578,6 @@ export class AgyHost implements ProviderSessionState {
 		step.writer.finish(reason, {
 			type: "antigravityCli",
 			conversationId,
-			digest: transcriptDigest(transcript),
 			textBlocks: this.#conversation?.textBlocks,
 			steered: step.steered.length > 0 ? step.steered : undefined,
 		});
