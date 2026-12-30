@@ -299,7 +299,7 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		phone.session.close();
 	}, 30_000);
 
-	it("tells each line once that the session wrote after its error and told of after it", async () => {
+	it("tells each line once, in order, that the session wrote after its error and told of after it", async () => {
 		const sessionHome = home.join("session");
 		fs.mkdirSync(sessionHome);
 		await using live = await LiveSession.start(sessionHome);
@@ -315,16 +315,22 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		expect((await phone.answer("follow")).data?.status).toMatchObject({ asking: true });
 		await until(() => relay.heard.includes('"command":"follow"'), "the session's answer");
 
-		// The session writes on after its error, and its word of that comes behind the error: the page has it already.
-		const between = await live.do({ do: "say", text: "Between" });
+		// The session writes on after its error, more than a page, and its word of that comes behind the error.
+		const between: string[] = [];
+		for (let n = 0; n < 9; n++) between.push(...(await live.do({ do: "say", text: `Between ${n}` })));
 		await until(() => between.every(id => relay.heard.includes(`"${id}"`)), "the word of what it wrote");
 		relay.release();
 		const now = await until(() => phone.snapshots()[0], "the end of asking");
-		expect(now).toMatchObject({ reset: false });
-		expect(ids(now)).toEqual(between);
+		expect(now.status.asking).toBeUndefined();
+		// The newest page of the file: from then on the file alone tells the conversation, and the session's word of
+		// an entry goes unheard.
+		const written = [...live.hello, ...between];
+		expect(ids(now)).toEqual(written.slice(-now.entries.length));
 		const after = await live.do({ do: "say", text: "After" });
 		await until(() => phone.entries().includes(after.at(-1)!), "what came after");
-		expect(phone.entries()).toEqual([...live.hello, ...between, ...after]);
+		const held = phone.entries();
+		expect(held).toEqual([...written, ...after].slice(-held.length));
+		expect(held.length).toBeGreaterThanOrEqual(now.entries.length + after.length);
 		phone.session.close();
 	}, 30_000);
 
