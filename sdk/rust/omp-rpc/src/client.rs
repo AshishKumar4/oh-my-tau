@@ -827,6 +827,7 @@ impl Client {
 				max_frame_bytes:                    None,
 				max_reassembled_frame_bytes:        None,
 				supports_bash_exclude_from_context: None,
+				supports_edit_queued_message:       None,
 			},
 			shared,
 			child,
