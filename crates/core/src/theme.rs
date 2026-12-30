@@ -137,7 +137,7 @@ impl Theme {
 }
 
 static THEMES: LazyLock<Vec<Theme>> = LazyLock::new(|| {
-	let list: Vec<(String, u8, String)> = serde_json::from_str(include_str!("../../data/themes.json")).expect("the themes are JSON");
+	let list: Vec<(String, u8, String)> = serde_json::from_str(include_str!("../data/themes.json")).expect("the themes are JSON");
 	list.into_iter()
 		.map(|(name, dark, hex)| {
 			let colors: Vec<Rgb> = hex.as_bytes().chunks(6).map(|part| u32::from_str_radix(std::str::from_utf8(part).unwrap_or("0"), 16).unwrap_or(0)).collect();
