@@ -1195,6 +1195,11 @@ impl Conversation {
 	/// takes, which tells that it was taken back there.
 	fn change_to(&mut self, next: String, found: Found) {
 		let along: Vec<Pending> = if self.knows_numbers() { self.outbox.iter().filter(|message| message.taken).cloned().collect() } else { Vec::new() };
+		// The message being written down to go stays with its own conversation, where it never went.
+		if let Delivery::Writing { outgoing, .. } = &self.delivery {
+			let id = outgoing.id.clone();
+			self.did_not_go(&id);
+		}
 		if self.session_id.is_some() {
 			self.outbox.retain(|message| !message.taken);
 			self.save();

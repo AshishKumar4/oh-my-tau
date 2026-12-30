@@ -1438,6 +1438,26 @@ fn the_line_leaves_out_what_the_conversation_has() {
 	assert!(changes.iter().any(|change| matches!(change, Change::Waiting { line, had, .. } if line.len() == 1 && had == &["n1".to_owned()])));
 }
 
+/// A message marked sent to be written down so did not go when the session stopped being followed before it was on
+/// disk: followed again, it goes as one never sent, and is not doubted as one that may have arrived.
+#[test]
+fn a_message_written_down_as_its_session_is_let_go_did_not_go() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	conversation.set_takes_messages(true);
+	app.holds_saves = true;
+	app.send(&mut conversation, "one");
+	conversation.lost_connection();
+	app.write_held(&mut conversation);
+	assert!(app.calls.is_empty(), "nothing goes to a session not followed");
+	assert!(!conversation.outbox()[0].sent && conversation.outbox()[0].problem.is_none());
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	assert!(conversation.outbox()[0].problem.is_none(), "not doubted: {:?}", conversation.outbox()[0].problem);
+	let (_, command) = app.calls.pop_front().expect("it goes once followed again");
+	assert!(matches!(command, Command::Prompt(prompt) if prompt.message == "one"));
+}
+
 /// While the computer asks the session, a copy unlocked meanwhile concludes nothing of what went out: the session's
 /// own snapshot does (review, P1).
 #[test]

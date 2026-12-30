@@ -397,10 +397,22 @@ impl Conversation {
 	fn release(&mut self, outgoing: Outgoing) {
 		let Some(command) = self.command(&outgoing) else {
 			self.delivery = Delivery::Idle;
+			if self.did_not_go(&outgoing.id) {
+				self.save();
+			}
 			return self.deliver();
 		};
 		let call = self.call(Purpose::Prompt, Command::Prompt(command));
 		self.delivery = Delivery::Calling { outgoing, call, seen: None };
+	}
+
+	/// A message marked sent to be written down so, which did not go after all: the session stopped being followed, or
+	/// the conversation changed, before it was on disk. It goes as one never sent, and is not doubted; false when it is
+	/// not here.
+	pub(super) fn did_not_go(&mut self, id: &str) -> bool {
+		let Some(message) = self.outbox.iter_mut().find(|message| message.id == id && message.sent && !message.taken) else { return false };
+		(message.sent, message.numbered) = (false, false);
+		true
 	}
 
 	/// The command that sends it, unless the conversation changed or the message went meanwhile.
