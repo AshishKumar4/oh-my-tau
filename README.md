@@ -16,51 +16,81 @@ The goal is to reduce interface differences, not to reproduce the original clien
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh | bash
+curl -fsSL https://omoi.sh/install | bash
 ```
 
-The installer builds OMP from source and puts `omoi` and `omp` on your PATH. They are the same program. It:
+For macOS (Apple silicon and Intel) and Linux (x64 and arm64, with glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 and later, and WSL). The installer:
 
-1. Checks for Bun and Rust and offers to install the ones you lack.
-2. Keeps the source in `~/.omp/src/oh-my-pi`.
-3. Builds `omp` and installs it over your current `omp`, or into `~/.local/bin`. It keeps a copy of the old binary in `~/.omp`.
-4. Records the Claude Code, Codex and Gemini CLI prompts for the clients it finds (see [profiles](#profiles-and-forks)).
-5. Offers to set up [Antigravity CLI](#gemini-through-antigravity-cli-agy).
+1. Downloads the finished build for your computer from this repository's [releases](https://github.com/AshishKumar4/omoi/releases), built on GitHub's own machines, and checks it against the release's signature and checksums.
+2. Starts it once to see that it works, keeps it in `~/.local/share/omoi`, and puts `omoi` and `omp` into `~/.local/bin`. They are the same program. If `omp` is already Oh My Pi's own, that one keeps its name and Omoi is `omoi`. The installer never writes over a program it did not install.
+3. Records the Claude Code, Codex and Gemini CLI prompts for the clients it finds (see [profiles](#profiles-and-forks)), and offers to set up [Antigravity CLI](#gemini-through-antigravity-cli-agy).
 
-You need git. The first build takes a few minutes. On Windows, run the installer in WSL.
+What you need: [tmux](https://github.com/tmux/tmux) 3.2 or newer for Home (`brew install tmux`, `sudo apt install tmux`), an account with a model provider (Claude, ChatGPT, Gemini, or an API key), and OpenSSH's `ssh-keygen`, which checks the signature (every Mac has it; on Linux it is in `openssh-client`).
 
-Then start it in your project:
+### First steps
 
-```sh
-cd /path/to/your/project
-omp
-```
-
-Or type `omoi` for [Home](docs/home.md): every session and terminal of your PC on one screen, also over SSH.
+1. Type `omoi`. [Home](docs/home.md) opens: every session and terminal of your computer on one screen, in tmux, so they go on when you close the terminal. Press `n` to start a session in a folder. Or, for one session in the current folder, type `omp` (`omoi launch` where `omp` is Oh My Pi's).
+2. In the session, `/login` connects a provider.
+3. `/model` picks a model. Then say what you want done.
 
 <img alt="Omoi Home: a sidebar with every session by what it needs, beside the window of the selected one and the question it asks" src="assets/omoi-home.png">
 
-Inside OMP, use `/login` to connect a provider and `/model` to choose a model. Or choose the model when you start:
+You can also choose the model when you start:
 
 ```sh
 omp --model openai-codex/gpt-6-astra
 omp --model anthropic/claude-opus-5
 ```
 
-To update, run the installer again: `~/.omp/src/oh-my-pi/scripts/install.sh`. Its options:
+### Your phone and your other computers
+
+- **iPhone**: on Linux, `omoi remote install` keeps the phone service running and starts it with the computer; on a Mac, keep `omoi remote serve` running. Then `omoi remote pair` shows a code to scan with [the iPhone app](https://github.com/AshishKumar4/omoi-ios). The phone reaches your computer over a private network such as Tailscale; tell Omoi the address it has there with `omoi config set remote.host <address>`.
+- **Another computer**: install Omoi there too. `ssh yourpc -t omoi` opens its Home from anywhere.
+
+### Updates
+
+Omoi updates itself. Once a day it looks at the newest release's signed manifest, and when there is a newer version it downloads it beside the one you use, checks its signature and checksum, and starts it once. The next session you start is the new version and says so in one line; nothing that runs is stopped or changed. The request carries nothing about you or your computer.
+
+| Command | Effect |
+| --- | --- |
+| `omoi update` | Look now, and install a newer release. `--check` only says whether there is one. |
+| `omoi update --rollback` | Go back to the version before, without the network. That version stays until a newer release comes. |
+| `omoi config set update.auto false` | No more updates by themselves; `omoi update` still works. |
+
+If Omoi will not start at all, the installer goes back too: `curl -fsSL https://omoi.sh/install | bash -s -- --rollback`. A build from source is never updated by itself.
+
+### Uninstall
+
+```sh
+curl -fsSL https://omoi.sh/install | bash -s -- --uninstall
+```
+
+It takes away what the installer put there, and nothing else. Your sessions, settings and logins stay in `~/.omp`; remove that folder too if you want them gone.
+
+### Installer options
 
 | Option | Effect |
 | --- | --- |
+| `--app` / `--no-app` | Install the Omoi app too, or leave it out, without asking. |
+| `--version <v>` | Install release `<v>` instead of the newest. |
 | `--agy` / `--no-agy` | Set up Antigravity CLI without asking, or skip it. |
 | `--no-record` | Skip recording client profiles. |
 | `--record-only` | Only record client profiles. Run it after you update Claude Code, Codex or Gemini CLI. |
 | `-y`, `--yes` | Answer yes to every question. |
 
-`--help` also lists the environment variables, such as `OMP_INSTALL_DIR` for another install location.
+`--help` lists every option and the environment variables, such as `OMOI_BIN` for another folder for the commands.
+
+### From source
+
+```sh
+curl -fsSL https://omoi.sh/install | bash -s -- --from-source
+```
+
+This builds Omoi from source, as before: it checks for Bun and Rust and offers to install the ones you lack, keeps the source in `~/.omp/src/oh-my-pi`, and installs `omp` over your current `omp` or into `~/.local/bin`, with `omoi` beside it. You need git; the first build takes a few minutes. To update, run `~/.omp/src/oh-my-pi/scripts/install.sh --from-source` again.
 
 ### My working setup (optional)
 
-To also use my working rules, the `expert` and `debugger` agents, and my lane-orchestration playbook, install the profile from the installer's checkout:
+To also use my working rules, the `expert` and `debugger` agents, and my lane-orchestration playbook, install the profile from a checkout made with `--from-source`:
 
 ```sh
 omp plugin install ~/.omp/src/oh-my-pi/profile
