@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# omoi updating itself, as built for this runner: two builds that trust a throwaway key, the first installed by
-# the installer in a home of its own, the second published beside it. A client connected to the first keeps
-# running through the update; rollback needs no network. The release key in scripts/install.sh is put back after
-# the builds, so run this after the release's own files are packed.
+# omoi updating itself, as built for this runner: two builds that trust a throwaway key (OMOI_RELEASE_KEY, which the
+# build takes in place of the installer's), the first installed by the installer in a home of its own, the second
+# published beside it. A client connected to the first keeps running through the update; rollback needs no network.
 #
 #   scripts/release/test-update.sh <target, e.g. linux-x64>
 set -euo pipefail
@@ -12,8 +11,6 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
 home="$work/home" data="$work/home/.local/share/omoi" bin="$work/home/.local/bin"
 mkdir -p "$home" "$work/releases"
-installer="$repo/scripts/install.sh"
-cp "$installer" "$work/install.sh.orig"
 # End what the builds under test left running, and wait until it has: it writes into the folder this removes.
 stop_left() {
 	pkill -f "$1" 2>/dev/null || true
@@ -23,7 +20,6 @@ stop_left() {
 }
 client=""
 cleanup() {
-	cp "$work/install.sh.orig" "$installer"
 	[ -n "$client" ] && kill "$client" 2>/dev/null
 	# What the versions under test started and left running.
 	stop_left "$work/home/.local/share/omoi/"
@@ -38,16 +34,13 @@ current() { basename "$(readlink "$data/current")"; }
 
 ssh-keygen -q -t ed25519 -N '' -C omoi-release -f "$work/key"
 key="$(cut -d' ' -f1,2 "$work/key.pub")"
-sed -i.bak "s|^RELEASE_KEY=.*|RELEASE_KEY='$key'|" "$installer"
-cp "$installer" "$work/install.sh"
+sed "s|^RELEASE_KEY=.*|RELEASE_KEY='$key'|" "$repo/scripts/install.sh" >"$work/install.sh"
 for version in 0.0.1 0.0.2; do
-	(cd "$repo/packages/coding-agent" && OMOI_RELEASE_VERSION="$version" CROSS_TARGET="$target" bun run build >/dev/null)
+	(cd "$repo/packages/coding-agent" && OMOI_RELEASE_VERSION="$version" OMOI_RELEASE_KEY="$key" CROSS_TARGET="$target" bun run build >/dev/null)
 	mkdir -p "$work/releases/$version"
 	bash "$repo/scripts/release/package.sh" "$repo/packages/coding-agent/dist/omp-$target" \
 		"$work/releases/$version/omoi-$target.tar.gz" >/dev/null
 done
-cp "$work/install.sh.orig" "$installer"
-rm -f "$installer.bak"
 
 # The build the installer picks on this machine. An Intel build tested on Apple silicon (under Rosetta) is listed
 # under that name too: the installer takes the Mac's own, omoi updating itself takes its own.
@@ -79,8 +72,9 @@ fresh() {
 }
 
 publish 0.0.1
-fresh bash "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1"
-fresh omoi --version | grep -q '^omoi 0.0.1 (omp/' || fail "omoi --version after install: $(fresh omoi --version)"
+fresh sh "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1"
+said="$(fresh omoi --version)"
+case "$said" in "omoi 0.0.1 (omp/"*) ;; *) fail "omoi --version after install: $said" ;; esac
 pass "the installer installs 0.0.1"
 
 # A client of 0.0.1 that stays connected, as the desktop app's is: its input a pipe, as an app or ssh gives it,
@@ -99,7 +93,8 @@ pass "omoi update: 0.0.1 is the newest"
 publish 0.0.2
 fresh omoi update --check >"$work/log" 2>&1 && grep -q "0.0.2 is out" "$work/log" || fail "omoi update --check"
 fresh omoi update >"$work/log" 2>&1 || fail "omoi update to 0.0.2"
-[ "$(current)" = 0.0.2 ] && fresh omoi --version | grep -q '^omoi 0.0.2 ' || fail "after the update, omoi is $(fresh omoi --version)"
+said="$(fresh omoi --version)"
+[ "$(current)" = 0.0.2 ] && case "$said" in "omoi 0.0.2 "*) ;; *) false ;; esac || fail "after the update, omoi is $said"
 kill -0 "$client" || fail "the update stopped the connected client"
 if [ -e "/proc/$client/exe" ]; then
 	[ "$(readlink "/proc/$client/exe")" = "$(cd "$data/versions/0.0.1" && pwd -P)/omoi" ] || fail "the client now runs $(readlink "/proc/$client/exe")"
@@ -107,7 +102,8 @@ fi
 pass "omoi update installs 0.0.2, checked and started once; the connected client of 0.0.1 runs on, unchanged"
 
 fresh omoi update --rollback >"$work/log" 2>&1 || fail "omoi update --rollback"
-[ "$(current)" = 0.0.1 ] && fresh omoi --version | grep -q '^omoi 0.0.1 ' || fail "rollback"
+said="$(fresh omoi --version)"
+[ "$(current)" = 0.0.1 ] && case "$said" in "omoi 0.0.1 "*) ;; *) false ;; esac || fail "rollback: omoi is $said"
 fresh omoi update >"$work/log" 2>&1 && grep -q "0.0.1 is the newest release" "$work/log" && [ "$(current)" = 0.0.1 ] ||
 	fail "after a rollback, omoi update took 0.0.2 again"
 pass "omoi update --rollback: 0.0.1 again, and 0.0.2 is not taken again"
@@ -124,17 +120,25 @@ if kill -0 "$client" 2>/dev/null; then
 fi
 client=""
 pass "the connected client ends as soon as its input, a pipe, does"
-fresh bash "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
+fresh sh "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
 publish 0.0.1
-fresh bash "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1 again"
+fresh sh "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1 again"
 publish 0.0.2
 fresh omoi update --background >"$work/log" 2>&1 || fail "omoi update --background"
 [ "$(current)" = 0.0.2 ] && grep -q "Omoi 0.0.2 now (it was 0.0.1)" "$data/update/notice" || fail "background update: $(cat "$data/update/notice" 2>&1)"
 pass "omoi update --background installs 0.0.2 and leaves the next session one line"
-fresh omoi config set update.auto false >/dev/null && fresh omoi config get update.auto | grep -q false || fail "update.auto off"
-pass "update.auto can be turned off"
+fresh omoi config set update.auto false >/dev/null
+said="$(fresh omoi config get update.auto --json)"
+case "$said" in *'"value": false'*) ;; *) fail "update.auto off: $said" ;; esac
+fresh sh "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
+publish 0.0.1
+fresh sh "$work/install.sh" --no-app --no-record --no-agy </dev/null >"$work/log" 2>&1 || fail "install 0.0.1 a third time"
+publish 0.0.2
+fresh omoi update --background >"$work/log" 2>&1 || fail "omoi update --background, turned off"
+[ "$(current)" = 0.0.1 ] && ! [ -e "$data/update/notice" ] || fail "update.auto off, the background look installed $(current)"
+pass "update.auto turned off: the background look installs nothing"
 
-fresh bash "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
+fresh sh "$work/install.sh" --uninstall </dev/null >"$work/log" 2>&1 || fail "uninstall"
 ! [ -e "$data" ] && ! [ -e "$bin/omoi" ] && ! [ -e "$bin/omp" ] || fail "uninstall left $(ls -la "$bin" "$data" 2>&1)"
 pass "the installer's --uninstall takes all of it away"
 
