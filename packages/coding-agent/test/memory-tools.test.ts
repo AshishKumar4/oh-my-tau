@@ -834,6 +834,27 @@ describe("Mnemopi backend lifecycle", () => {
 		await fork.dispose({ consolidate: false });
 	});
 
+	it("restores the cursor at the next retain when reading it failed, instead of starting from the beginning", async () => {
+		const state = conversation("session", { entries: () => turnsAt(1, 8) });
+		await state.retainMessages(
+			turnsAt(1, 4).map(entry => ({ role: "user", content: entry.message.content })),
+			"session-1",
+			{ retainedThroughUserTurn: 4 },
+		);
+		const prepare = vi.spyOn(state.memory.beam.db, "prepare").mockImplementationOnce(() => {
+			throw new Error("database is locked");
+		});
+		await expect(state.maybeRetainOnAgentEnd([] as never)).rejects.toThrow("database is locked");
+		prepare.mockRestore();
+
+		await state.maybeRetainOnAgentEnd([] as never);
+		expect(retainedTurns(state, "session")).toEqual([
+			["turn 1", "turn 2", "turn 3", "turn 4"],
+			["turn 5", "turn 6", "turn 7", "turn 8"],
+		]);
+		await state.dispose({ consolidate: false });
+	});
+
 	it("keeps the cursor where it was when the store fails, and stores the turns at the next retain", async () => {
 		const state = conversation("session", { entries: () => turnsAt(1, 4) });
 		const store = vi.spyOn(state, "rememberInScope").mockReturnValueOnce(undefined);

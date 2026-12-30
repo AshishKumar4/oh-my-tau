@@ -1018,17 +1018,18 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 
 	#restoreRetainedTurnCursor(): void {
 		if (this.#retentionCursorLoaded) return;
-		this.#retentionCursorLoaded = true;
 		const rows = this.#transcriptRows(this.sessionId);
 		this.lastRetainedTurn = Math.max(
 			this.lastRetainedTurn,
 			rows.length > 0 ? deriveRetainedTurnCursor(rows, this.sessionId) : this.#inheritedRetainedTurns(),
 		);
+		// Only now: a restore that failed is tried again by the next retain instead of starting from the beginning.
+		this.#retentionCursorLoaded = true;
 	}
 
 	/**
 	 * Where a session with no row of its own that carries another's transcript (a fork, a move to another file: its
-	 * header names a `parentSession`) starts: {@link inheritedRetainTurns} user turns back from its end. What its
+	 * header names a `parentSession`) starts: {@link INHERITED_RETAIN_TURNS} user turns back from its end. What its
 	 * conversation left unretained is the tail since its last retain, a few turns; the rest of the window is stored
 	 * once more, bounded. Without a parent it starts at the beginning, as an import does.
 	 */
