@@ -207,7 +207,10 @@ export class Supervised {
 			const above = (id: string) => (owns.some(each => each.sessionId === id) ? conversation : supervisorOf(id));
 			const seen = new Set<string>();
 			for (let at: string | undefined = supervisor; at && !seen.has(at); at = above(at)) {
-				if (at === conversation) throw new Error("It would supervise itself: it stands above that supervisor.");
+				if (at === conversation)
+					throw new Error(
+						"It already supervises this session, itself or through another, so this session cannot supervise it.",
+					);
 				seen.add(at);
 			}
 			const holder = this.#record()?.supervisor ?? null;

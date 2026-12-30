@@ -153,7 +153,7 @@ async function exchange(peer: MeshPeer, command: Frame & { type: string }, curre
 	// Asked right before it goes: what changed while the line opened sends nothing.
 	if (!current()) throw new Refused("The supervision changed meanwhile: nothing was sent.");
 	const answer = await link.call(command);
-	if (!answer.success) throw new Refused(`It did not take it: ${answer.error}`);
+	if (!answer.success) throw new Refused(`${answer.error}`);
 	return answer.data;
 }
 

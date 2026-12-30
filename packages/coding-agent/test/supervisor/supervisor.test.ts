@@ -737,14 +737,14 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			const above = (id: string) => room.get(id);
 			await expect(
 				supervisedSide.assign({ supervisor: conversation(), conversation: conversation(), prior: null }, above),
-			).rejects.toThrow("supervise itself");
+			).rejects.toThrow("cannot supervise it");
 			await expect(
 				supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null }, above),
-			).rejects.toThrow("supervise itself");
+			).rejects.toThrow("cannot supervise it");
 			// Whom it owns, its own journal tells, before any room shows it.
 			await expect(
 				supervisedSide.assign({ supervisor: "child", conversation: conversation(), prior: null }, above),
-			).rejects.toThrow("supervise itself");
+			).rejects.toThrow("cannot supervise it");
 			room.delete("supervisor-c");
 			await supervisedSide.assign({ supervisor: "supervisor-b", conversation: conversation(), prior: null }, above);
 			expect(supervisedSide.held?.supervisor).toBe("supervisor-b");
