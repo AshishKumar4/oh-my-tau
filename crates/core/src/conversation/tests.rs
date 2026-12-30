@@ -1027,7 +1027,7 @@ fn the_line_shows_each_message_once() {
 	let other = app.send(&mut conversation, "not yet taken");
 	let line = conversation.line();
 	assert_eq!(line.iter().map(|item| (item.text.as_str(), item.message.as_deref())).collect::<Vec<_>>(), [("from the terminal", None), (long.as_str(), Some(ours.as_str()))]);
-	assert_eq!(conversation.shown_outbox().iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), [other.as_str()]);
+	assert_eq!(conversation.shown_outbox().iter().map(|ours| ours.message.id.as_str()).collect::<Vec<_>>(), [other.as_str()]);
 }
 
 // MARK: Keeping

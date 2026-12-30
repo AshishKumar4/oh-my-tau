@@ -154,10 +154,10 @@ public final class Conversation {
 	/// The words of the change of `submission` that did not take were given back to the user.
 	public func gaveBack(_ submission: String) { act { $0.gaveBack(submission: submission) } }
 
-	/// Our message `id` waits in the computer's line and can be changed there now.
-	public func canEdit(_ id: String) -> Bool { line.contains { $0.message == id && $0.editable } }
-	/// Our message `id` waits in the computer's line and can be taken out of it now.
-	public func canTakeBack(_ id: String) -> Bool { line.contains { $0.message == id && $0.canTakeBack } }
+	/// Our message `id` waits for the agent and can be changed where it stands now.
+	public func canEdit(_ id: String) -> Bool { outbox.contains { $0.id == id && $0.editable } || line.contains { $0.message == id && $0.editable } }
+	/// Our message `id` waits for the agent and can be taken out of the computer's line now.
+	public func canTakeBack(_ id: String) -> Bool { outbox.contains { $0.id == id && $0.canTakeBack } || line.contains { $0.message == id && $0.canTakeBack } }
 
 	// MARK: What was written before a restart
 
