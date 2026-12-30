@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { quotePosixArgument } from "../../src/utils/shell-quote";
+import { sizedSession } from "../home/sized-session";
 
 export const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
 
@@ -39,7 +40,11 @@ export class Home implements AsyncDisposable {
 	/** tmux on the server `label` of this home, as the user would run it. */
 	async tmux(args: readonly string[], label = "default"): Promise<string> {
 		this.#labels.add(label);
-		const child = Bun.spawn(["tmux", "-L", label, ...args], { env: this.env, stdout: "pipe", stderr: "pipe" });
+		const child = Bun.spawn(["tmux", "-L", label, ...sizedSession(args)], {
+			env: this.env,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
 		const [stdout, stderr, code] = await Promise.all([
 			new Response(child.stdout).text(),
 			new Response(child.stderr).text(),
