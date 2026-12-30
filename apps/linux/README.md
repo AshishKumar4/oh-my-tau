@@ -49,7 +49,7 @@ In a terminal, all other keys go to the program, and your tmux prefix to tmux.
 Omoi's installer offers the app on a Linux desktop, and keeps it up to date with Omoi:
 
 ```sh
-curl -fsSL https://omoi.sh/install | bash -s -- --app
+curl -fsSL https://omoi.sh/install | sh -s -- --app
 ```
 
 It puts `omoi-desktop` into `~/.local/bin` (`omoi` is Home, in the terminal), and its entry and icon where GNOME
