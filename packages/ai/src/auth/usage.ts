@@ -1029,13 +1029,16 @@ export class UsageService implements UsageApi {
 			lastKnown = () => this.#deps.cache.lastGood(cacheKey);
 			refresh = this.#fetchUsageCached(request, { timeoutMs: this.requestTimeoutMs });
 		}
-		const report = await settledWithoutIo(
-			refresh.catch(error => {
-				logger.debug("Background usage refresh failed", { provider, error: String(error) });
-				return lastKnown();
-			}),
-			lastKnown,
-		);
+		// A failed refresh answers null for its cooldown, while the last success still holds unless an explicit
+		// invalidation forgot it.
+		const report =
+			(await settledWithoutIo(
+				refresh.catch(error => {
+					logger.debug("Background usage refresh failed", { provider, error: String(error) });
+					return null;
+				}),
+				lastKnown,
+			)) ?? lastKnown();
 		if (!report) return null;
 		const nowMs = Date.now();
 		const limits = report.limits.filter(limit => isCurrentUsageWindow(limit, report, nowMs));
