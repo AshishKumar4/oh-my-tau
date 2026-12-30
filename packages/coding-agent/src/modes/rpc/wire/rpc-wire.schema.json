@@ -55,11 +55,11 @@
 			},
 			{
 				"name": "supervise_assign",
-				"doc": "Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.",
+				"doc": "Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.",
 				"params": "SuperviseAssignParams",
 				"result": "SuperviseAssignResult",
 				"nullable": false,
-				"unwrap": "token",
+				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
@@ -7633,10 +7633,14 @@
 			"properties": {
 				"token": {
 					"type": "string"
+				},
+				"since": {
+					"type": "number"
 				}
 			},
 			"required": [
-				"token"
+				"token",
+				"since"
 			]
 		},
 		"SuperviseReleaseParams": {

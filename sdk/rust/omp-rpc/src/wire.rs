@@ -5973,6 +5973,7 @@ pub struct SuperviseAssignParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseAssignResult {
 	pub token: String,
+	pub since: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7168,7 +7169,7 @@ impl Command for FollowUpCommand {
 	}
 }
 
-/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.
+/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseAssignCommand {
 	pub supervisor: String,
@@ -7177,10 +7178,10 @@ pub struct SuperviseAssignCommand {
 impl Command for SuperviseAssignCommand {
 	const NAME: &'static str = "supervise_assign";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = String;
+	type Output = SuperviseAssignResult;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		serde_json::from_value::<SuperviseAssignResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.token)
+		serde_json::from_value::<SuperviseAssignResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

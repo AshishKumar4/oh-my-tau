@@ -683,7 +683,13 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "get_entry"; success: true; data: { entry: object } }
 	| { id?: string; type: "response"; command: "follow"; success: true; data: RpcFollowSnapshot }
-	| { id?: string; type: "response"; command: "supervise_assign"; success: true; data: { token: string } }
+	| {
+			id?: string;
+			type: "response";
+			command: "supervise_assign";
+			success: true;
+			data: { token: string; since: number };
+	  }
 	| { id?: string; type: "response"; command: "supervise_release"; success: true }
 	| { id?: string; type: "response"; command: "supervisor_say"; success: true }
 	| {

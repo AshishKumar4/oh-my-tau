@@ -1994,6 +1994,7 @@ export interface SuperviseAssignParams {
 
 export interface SuperviseAssignResult {
 	token: string;
+	since: number;
 }
 
 export interface SuperviseReleaseParams {

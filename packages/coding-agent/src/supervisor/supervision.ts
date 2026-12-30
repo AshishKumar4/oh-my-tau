@@ -18,9 +18,10 @@ export interface OwnedSession {
 	file?: string;
 }
 
-/** An owned session and the token its own record gave the supervisor. */
+/** An owned session, the token its own record gave the supervisor, and since when that record holds. */
 export interface Held extends OwnedSession {
 	token: string;
+	since: number;
 }
 
 export interface Supervision {
@@ -36,6 +37,7 @@ function isHeld(value: unknown): value is Held {
 		isRecord(value) &&
 		typeof value.sessionId === "string" &&
 		typeof value.token === "string" &&
+		typeof value.since === "number" &&
 		(value.title === undefined || typeof value.title === "string") &&
 		(value.file === undefined || typeof value.file === "string")
 	);

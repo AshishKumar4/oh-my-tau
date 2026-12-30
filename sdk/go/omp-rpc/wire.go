@@ -8633,7 +8633,8 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 }
 
 type SuperviseAssignResult struct {
-	Token string `json:"token"`
+	Token string  `json:"token"`
+	Since float64 `json:"since"`
 }
 
 func (v *SuperviseAssignResult) UnmarshalJSON(data []byte) error {
@@ -8644,6 +8645,7 @@ func (v *SuperviseAssignResult) decodeFrom(raw map[string]json.RawMessage) error
 	var out SuperviseAssignResult
 	d := fieldDecoder{raw: raw, owner: "SuperviseAssignResult"}
 	d.required("token", &out.Token)
+	d.required("since", &out.Since)
 	if d.err != nil {
 		return d.err
 	}
@@ -9374,11 +9376,11 @@ type SuperviseAssignCommand struct {
 	Supervisor string `json:"supervisor"`
 }
 
-// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.
-func (c Commands) SuperviseAssign(ctx context.Context, p SuperviseAssignCommand) (string, error) {
+// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.
+func (c Commands) SuperviseAssign(ctx context.Context, p SuperviseAssignCommand) (SuperviseAssignResult, error) {
 	var out SuperviseAssignResult
 	err := c.call(ctx, "supervise_assign", p, 0, &out)
-	return out.Token, err
+	return out, err
 }
 
 // SuperviseReleaseCommand holds the parameters of "supervise_release".

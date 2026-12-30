@@ -221,13 +221,13 @@ export class SessionClient {
 				return this.#submit(command, "followUp");
 
 			case "supervise_assign": {
-				const token = await this.#supervised(command).assign(command.supervisor);
+				const held = await this.#supervised(command).assign(command.supervisor);
 				agentMesh()?.republish();
 				const by = agentMesh()
 					?.peers({ allProjects: true })
 					.find(peer => peer.sessionId === command.supervisor);
 				this.#ctx.showStatus(`Supervised by ${by?.title ?? command.supervisor.slice(0, 8)} from now on.`);
-				return rpcSuccess(id, command.type, { token });
+				return rpcSuccess(id, command.type, held);
 			}
 			case "supervise_release":
 				await this.#supervised(command).release(command.token);

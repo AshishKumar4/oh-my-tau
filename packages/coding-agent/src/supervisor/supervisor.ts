@@ -262,19 +262,20 @@ export class Supervisor {
 		try {
 			for (const session of sessions) {
 				const peer = this.#peerOf(session);
-				if (peer) {
-					const token = await this.#courier.assign(peer, epoch.supervisor);
-					assigned.push({ peer, token });
-					owns.push({ ...session, file: peer.sessionFile ?? session.file, token });
+				const held = before?.owns.find(each => each.sessionId === session.sessionId);
+				// What it holds still, as the session's own record shows, it keeps; what does not run, too.
+				if (held && (!peer || peer.supervisedBy?.supervisor === epoch.supervisor)) {
+					owns.push({ ...held, ...session, file: peer?.sessionFile ?? session.file ?? held.file });
 					continue;
 				}
-				const held = before?.owns.find(each => each.sessionId === session.sessionId);
-				if (!held) {
+				if (!peer) {
 					throw new ToolError(
 						`${session.title ?? session.sessionId} does not run: it can be assigned once it does.`,
 					);
 				}
-				owns.push({ ...session, token: held.token });
+				const { token, since } = await this.#courier.assign(peer, epoch.supervisor);
+				assigned.push({ peer, token });
+				owns.push({ ...session, file: peer.sessionFile ?? session.file, token, since });
 			}
 			const kept = new Set(owns.map(each => each.sessionId));
 			const dropped = [
@@ -284,11 +285,13 @@ export class Supervisor {
 			epoch.releasing = await this.#release(dropped.filter(each => !kept.has(each.sessionId)));
 			await this.#write(epoch, { supervisor: epoch.supervisor, owns, releasing: epoch.releasing });
 		} catch (error) {
+			// What this assigned is let go of again, and what it owned before goes on.
 			for (const { peer, token } of assigned) {
 				await this.#courier
 					.release(peer, token)
 					.catch(failure => logger.warn("A supervisor could not let go again", { error: String(failure) }));
 			}
+			if (this.#isCurrent(epoch)) await this.#take(epoch, before);
 			throw error;
 		}
 		await this.#take(epoch, { supervisor: epoch.supervisor, owns, releasing: epoch.releasing });
@@ -315,11 +318,12 @@ export class Supervisor {
 
 	/** What it follows now, as its journal keeps it. */
 	#supervision(epoch: Epoch): Supervision {
-		const owns = [...epoch.owned.values()].map(({ sessionId, title, file, token }) => ({
+		const owns = [...epoch.owned.values()].map(({ sessionId, title, file, token, since }) => ({
 			sessionId,
 			title,
 			file,
 			token,
+			since,
 		}));
 		return { supervisor: epoch.supervisor, owns, releasing: epoch.releasing };
 	}
@@ -484,9 +488,10 @@ export class Supervisor {
 	 */
 	async #look(epoch: Epoch, owned: Owned): Promise<Wake[]> {
 		const peer = this.#peerOf(owned);
-		// Its own record names another supervisor now: it was taken over.
-		if (peer?.supervisedBy !== undefined && peer.supervisedBy !== epoch.supervisor) {
-			await this.#lost(epoch, owned, peer);
+		// Its own record names another supervisor, since after this one's: it was taken over.
+		const by = peer?.supervisedBy;
+		if (peer && by && by.supervisor !== epoch.supervisor && by.since > owned.since) {
+			await this.#lost(epoch, owned, peer, by.supervisor);
 			return [];
 		}
 		if (peer?.sessionFile && peer.sessionFile !== owned.file) {
@@ -538,11 +543,11 @@ export class Supervisor {
 		return wakes;
 	}
 
-	/** Another supervisor holds `owned` now: it is let go of here, and the owner hears so. */
-	async #lost(epoch: Epoch, owned: Owned, peer: MeshPeer): Promise<void> {
+	/** The supervisor `holder` holds `owned` now: it is let go of here, and the owner hears so. */
+	async #lost(epoch: Epoch, owned: Owned, peer: MeshPeer, holder: string): Promise<void> {
 		epoch.owned.delete(owned.sessionId);
 		await this.#write(epoch, this.#supervision(epoch));
-		const by = this.#room().find(other => other.sessionId === peer.supervisedBy);
+		const by = this.#room().find(other => other.sessionId === holder);
 		this.#session.emitNotice(
 			"info",
 			`${nameOf(owned, peer)} is supervised by ${by?.title ?? "another session"} now: I let it go.`,

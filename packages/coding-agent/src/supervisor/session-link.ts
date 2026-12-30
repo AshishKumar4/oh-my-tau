@@ -90,8 +90,8 @@ export interface SayRequest extends Admission {
 
 /** How a supervisor reaches the sessions it owns. Each refusal of theirs is a {@link ToolError} with their reason. */
 export interface Courier {
-	/** Asks `peer` to take the conversation `supervisor` as its supervisor; its token comes back. */
-	assign(peer: MeshPeer, supervisor: string): Promise<string>;
+	/** Asks `peer` to take the conversation `supervisor` as its supervisor; its token, and since when, come back. */
+	assign(peer: MeshPeer, supervisor: string): Promise<{ token: string; since: number }>;
 	/** Lets go of `peer`, whose token is `token`. */
 	release(peer: MeshPeer, token: string): Promise<void>;
 	/** Writes a message into `peer`, as the owner would, marked as the supervisor's by `peer` itself. */
@@ -102,8 +102,10 @@ export interface Courier {
 export const socketCourier: Courier = {
 	async assign(peer, supervisor) {
 		const data = await exchange(peer, { type: "supervise_assign", supervisor });
-		if (!isRecord(data) || typeof data.token !== "string") throw new ToolError(`${nameOf(peer)} gave no token.`);
-		return data.token;
+		if (!isRecord(data) || typeof data.token !== "string" || typeof data.since !== "number") {
+			throw new ToolError(`${nameOf(peer)} gave no token.`);
+		}
+		return { token: data.token, since: data.since };
 	},
 	async release(peer, token) {
 		await exchange(peer, { type: "supervise_release", token });

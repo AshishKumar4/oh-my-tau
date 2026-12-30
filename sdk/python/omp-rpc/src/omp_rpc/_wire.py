@@ -2124,6 +2124,12 @@ class NegotiateProtocolResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SuperviseAssignResult:
+    token: str
+    since: float
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AbortAndDeliverQueueResult:
     aborted: bool
 
@@ -4069,6 +4075,14 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
     )
 
 
+def parse_supervise_assign_result(value: object, path: str = "SuperviseAssignResult") -> SuperviseAssignResult:
+    payload = expect_object(value, path)
+    return SuperviseAssignResult(
+        token=required(payload, "token", decode_str, path),
+        since=required(payload, "since", decode_float, path),
+    )
+
+
 def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
     payload = expect_object(value, path)
     return AbortAndDeliverQueueResult(
@@ -4288,11 +4302,11 @@ class WireClient:
             params["submission"] = submission
         return parse_prompt_ack(self._command("follow_up", params), "follow_up")
 
-    def supervise_assign(self, supervisor: str) -> str:
-        """Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act."""
+    def supervise_assign(self, supervisor: str) -> SuperviseAssignResult:
+        """Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act."""
         params: dict[str, object] = {}
         params["supervisor"] = supervisor
-        return required(expect_object(self._command("supervise_assign", params), "supervise_assign"), "token", decode_str, "supervise_assign")
+        return parse_supervise_assign_result(self._command("supervise_assign", params), "supervise_assign")
 
     def supervise_release(self, token: str) -> None:
         """End the supervision `token` belongs to; nothing when another supervisor holds the session now."""
@@ -5273,6 +5287,7 @@ __all__ = [
     "SubagentSnapshot",
     "SubagentStatus",
     "SubagentSubscriptionLevel",
+    "SuperviseAssignResult",
     "TextContent",
     "ThinkingConfig",
     "ThinkingContent",
@@ -5488,6 +5503,7 @@ __all__ = [
     "parse_subagent_progress_event",
     "parse_subagent_progress_payload",
     "parse_subagent_snapshot",
+    "parse_supervise_assign_result",
     "parse_text_content",
     "parse_thinking_config",
     "parse_thinking_content",

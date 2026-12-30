@@ -130,6 +130,10 @@ export class Supervised {
 	readonly #room: () => readonly MeshPeer[];
 	/** How long nothing of a supervisor's goes in after the owner's last message. */
 	readonly quietMs: number;
+	/** The record found in the entries read so far: what is appended is read when asked, entries read anew anew. */
+	#seen:
+		| { entries: readonly SessionEntry[]; conversation: string; scanned: number; record?: SupervisedBy }
+		| undefined;
 
 	constructor(session: AgentSession, room: () => readonly MeshPeer[], quietMs = OWNER_QUIET_MS) {
 		this.#session = session;
@@ -141,40 +145,49 @@ export class Supervised {
 		return this.#session.sessionManager.getSessionId();
 	}
 
-	/** The record that holds for this conversation now. */
+	/** The record that holds for this conversation now: the newest in its file. */
 	#record(): SupervisedBy | undefined {
 		const entries = this.#session.sessionManager.getEntriesView();
-		for (let index = entries.length - 1; index >= 0; index--) {
+		const conversation = this.#conversation;
+		let seen = this.#seen;
+		if (!seen || seen.entries !== entries || seen.conversation !== conversation || seen.scanned > entries.length) {
+			seen = { entries, conversation, scanned: 0 };
+		}
+		for (let index = seen.scanned; index < entries.length; index++) {
 			const entry = entries[index]!;
 			if (entry.type !== "custom" || entry.customType !== SUPERVISED_BY_TYPE || !isSupervisedBy(entry.data))
 				continue;
-			if (entry.data.supervised === this.#conversation) return entry.data;
+			if (entry.data.supervised === conversation) seen.record = entry.data;
 		}
-		return undefined;
+		seen.scanned = entries.length;
+		this.#seen = seen;
+		return seen.record;
 	}
 
-	/** The conversation id of this session's supervisor; none when nobody supervises it. */
-	get supervisor(): string | undefined {
-		return this.#record()?.supervisor ?? undefined;
+	/** This session's supervisor and since when; none when nobody supervises it. */
+	get held(): { supervisor: string; since: number } | undefined {
+		const record = this.#record();
+		return record?.supervisor ? { supervisor: record.supervisor, since: record.since } : undefined;
 	}
 
 	/**
-	 * Makes `supervisor` this session's supervisor, in place of one before, and gives it its token. Refused for this
-	 * session itself and for a supervisor this session supervises, however far up.
+	 * Makes `supervisor` this session's supervisor, in place of one before, and gives it its token and since when it
+	 * holds. Refused for this session itself and for a supervisor this session supervises, however far up.
 	 */
-	async assign(supervisor: string): Promise<string> {
+	async assign(supervisor: string): Promise<{ token: string; since: number }> {
 		const conversation = this.#conversation;
 		if (supervisor === conversation) throw new Error("A session cannot supervise itself.");
 		const room = this.#room();
 		const seen = new Set<string>();
 		for (let above: string | undefined = supervisor; above !== undefined && !seen.has(above);) {
 			seen.add(above);
-			above = room.find(peer => peer.sessionId === above)?.supervisedBy;
+			above = room.find(peer => peer.sessionId === above)?.supervisedBy?.supervisor;
 			if (above === conversation) throw new Error("This session supervises that one: it cannot supervise this.");
 		}
 		const token = crypto.randomUUID();
-		await this.#write({ supervised: conversation, supervisor, since: Date.now(), token: digest(token) });
-		return token;
+		const since = Date.now();
+		await this.#write({ supervised: conversation, supervisor, since, token: digest(token) });
+		return { token, since };
 	}
 
 	/** Ends the supervision `token` belongs to; nothing when another supervisor holds this session now. */

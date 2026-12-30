@@ -7840,19 +7840,23 @@ extension Wire {
 extension Wire {
 	public struct SuperviseAssignResult: Codable, Hashable, Sendable {
 		public var token: String
+		public var since: Double
 
-		public init(token: String) {
+		public init(token: String, since: Double) {
 			self.token = token
+			self.since = since
 		}
 
 		public init(from decoder: any Decoder) throws {
 			let object = try decoder.container(keyedBy: WireKey.self)
 			self.token = try object.decode(String.self, forKey: "token")
+			self.since = try object.decode(Double.self, forKey: "since")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(token, forKey: "token")
+			try object.encode(since, forKey: "since")
 		}
 	}
 }
@@ -8640,7 +8644,7 @@ extension Wire {
 			}
 		}
 
-		/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.
+		/// Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.
 		public struct SuperviseAssign: WireCommand {
 			public typealias Response = Wire.SuperviseAssignResult
 			public static let name = "supervise_assign"

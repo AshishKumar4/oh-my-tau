@@ -69,10 +69,9 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "supervise_assign",
-		doc: "Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`). A terminal session's socket only; the owner's act.",
+		doc: "Make the conversation `supervisor` this session's supervisor, in place of one before; refused for a cycle. Its `token` lets its messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only; the owner's act.",
 		params: { supervisor: "string" },
-		result: { token: "string" },
-		unwrap: "token",
+		result: { token: "string", since: "number" },
 	},
 	{
 		name: "supervise_release",

@@ -17,10 +17,11 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 	const candidates = supervisor.candidates();
 	const self = supervisor.sessionId;
 	/** The session that supervises `peer`, as its own record says; none for itself or nobody. */
-	const holder = (peer: MeshPeer) =>
-		peer.supervisedBy === undefined || peer.supervisedBy === self
-			? undefined
-			: (candidates.find(other => other.sessionId === peer.supervisedBy) ?? { title: "a session not running now" });
+	const holder = (peer: MeshPeer) => {
+		const by = peer.supervisedBy?.supervisor;
+		if (by === undefined || by === self) return undefined;
+		return candidates.find(other => other.sessionId === by) ?? { title: "a session not running now" };
+	};
 	const args = command.args.trim();
 	if (!args) {
 		if (candidates.length === 0) return ctx.showStatus("No other session runs now.");
@@ -28,7 +29,7 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 			const by = holder(peer);
 			const facts = [
 				peer.status === "running" ? "working" : "idle",
-				peer.supervisedBy === self ? "yours" : by && `supervised by ${by.title ?? "another session"}`,
+				peer.supervisedBy?.supervisor === self ? "yours" : by && `supervised by ${by.title ?? "another session"}`,
 			].filter(Boolean);
 			return `${index + 1}. ${titleOf(peer)} (${facts.join(", ")})`;
 		});

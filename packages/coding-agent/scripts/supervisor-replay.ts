@@ -197,7 +197,7 @@ async function run(): Promise<void> {
 		source: async () => source,
 		courier: {
 			async assign() {
-				return "replayed";
+				return { token: "replayed", since: clock };
 			},
 			async release() {},
 			async say(_peer, request) {

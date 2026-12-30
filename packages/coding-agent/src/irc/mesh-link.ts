@@ -307,7 +307,7 @@ export class AgentMesh {
 				lastActivity: main?.lastActivity,
 				agents,
 				title: sessionManager.getSessionName(),
-				supervisedBy: supervisedOf(this.#session)?.supervisor,
+				supervisedBy: supervisedOf(this.#session)?.held,
 			},
 		});
 	}

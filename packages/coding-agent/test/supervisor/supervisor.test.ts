@@ -485,6 +485,41 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		}
 	}, 30_000);
 
+	it("lets go of a session another supervisor took over, and tells the owner", async () => {
+		await using owned = await Owned.start(home.path());
+		const first = supervisorSession(home);
+		const second = supervisorSession(home);
+		// The room shows the session's own record, as the session publishes it.
+		let by: MeshPeer["supervisedBy"];
+		const room = () => [{ ...owned.room(), supervisedBy: by }];
+		const options = { model: () => undefined, readClaims: async () => [], room, lookMs: 50 };
+		const firstSupervisor = new Supervisor(first.session, options);
+		const secondSupervisor = new Supervisor(second.session, options);
+		const notices: string[] = [];
+		first.session.subscribe(event => {
+			if (event.type === "notice" && event.source === "supervisor") notices.push(event.message);
+		});
+		try {
+			await firstSupervisor.own([{ sessionId: owned.sessionId, title: "Child" }]);
+			by = { supervisor: first.session.sessionManager.getSessionId(), since: Date.now() };
+			await Bun.sleep(200);
+			expect(firstSupervisor.owned).toHaveLength(1);
+			await secondSupervisor.own([{ sessionId: owned.sessionId, title: "Child" }]);
+			by = { supervisor: second.session.sessionManager.getSessionId(), since: Date.now() };
+			await until(() => firstSupervisor.owned.length === 0, "the first letting go");
+			expect(notices.at(-1)).toContain("I let it go");
+			expect(first.session.getEnabledToolNames()).not.toContain("supervise");
+			expect(secondSupervisor.owned).toHaveLength(1);
+		} finally {
+			firstSupervisor.close();
+			secondSupervisor.close();
+			await first.session.dispose();
+			await second.session.dispose();
+			first.authStorage.close();
+			second.authStorage.close();
+		}
+	}, 30_000);
+
 	it("keeps who supervises a session in the session itself: not in a fork, not back on an older branch, never in a cycle", async () => {
 		const cwd = home.join("supervised");
 		const authStorage = createInMemoryAuthStorage();
@@ -500,13 +535,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		try {
 			session.sessionManager.appendMessage({ role: "user", content: "Hello", timestamp: Date.now() });
 			const before = session.sessionManager.appendMessage(createAssistantMessage("Hello, owner"));
-			const token = await supervisedSide.assign("supervisor-a");
-			expect(supervisedSide.supervisor).toBe("supervisor-a");
+			const { token } = await supervisedSide.assign("supervisor-a");
+			expect(supervisedSide.held?.supervisor).toBe("supervisor-a");
 			await supervisedSide.release(token);
-			expect(supervisedSide.supervisor).toBeUndefined();
+			expect(supervisedSide.held?.supervisor).toBeUndefined();
 			// Back on the branch from before it ended: it stays ended.
 			session.sessionManager.branch(before);
-			expect(supervisedSide.supervisor).toBeUndefined();
+			expect(supervisedSide.held?.supervisor).toBeUndefined();
 
 			await supervisedSide.assign("supervisor-b");
 			// A supervisor this session supervises cannot supervise it.
@@ -515,15 +550,15 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				project: cwd,
 				sessionFile: null,
 				sessionId: "supervisor-c",
-				supervisedBy: session.sessionManager.getSessionId(),
+				supervisedBy: { supervisor: session.sessionManager.getSessionId(), since: Date.now() },
 				status: "idle",
 				agents: [],
 			});
 			await expect(supervisedSide.assign("supervisor-c")).rejects.toThrow("cannot supervise");
-			expect(supervisedSide.supervisor).toBe("supervisor-b");
+			expect(supervisedSide.held?.supervisor).toBe("supervisor-b");
 			// A fork is another conversation: nobody supervises it.
 			await session.fork();
-			expect(supervisedSide.supervisor).toBeUndefined();
+			expect(supervisedSide.held?.supervisor).toBeUndefined();
 		} finally {
 			await session.dispose();
 			authStorage.close();
