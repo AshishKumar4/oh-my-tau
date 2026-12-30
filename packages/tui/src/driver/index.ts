@@ -293,6 +293,7 @@ export function createTerminalDriver(
 			tmux(),
 		renewsSynchronizedOutput: tmux,
 		growsBeforeResize: tmux,
+		ambiguousNarrow: () => terminal.capabilities.ambiguousNarrow,
 		resizeScrollback,
 		settleMs: options.resizeSettleMs,
 		queryCursor: () => {

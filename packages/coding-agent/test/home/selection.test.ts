@@ -7,11 +7,99 @@ import * as fs from "node:fs";
 import { signal } from "@oh-my-pi/pi-tui";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { Terminal } from "@oh-my-pi/pi-utils/vterm";
-import type { OpenPane } from "../../src/home/workspace";
+import { InputStream, LeftError } from "../../src/home/input-stream";
+import type { OpenWindow, PaneRef, ShownPane, WindowLayout } from "../../src/home/workspace";
 import { PaneScreen, Selections } from "../../src/ui/apps/home/pane-screen";
+import { WindowScreen } from "../../src/ui/apps/home/window-screen";
 import { Home, Lab, Pty, showing, until } from "./lab";
 
 const TEST_MS = 60_000;
+
+const edge = (text: string) => text;
+
+/**
+ * A window of one pane, 40 by 5, whose picture the test replaces, or whose program another takes the place of, and
+ * which notes what reaches its pane, and the pid it was sent for.
+ */
+function oneWindow(
+	text: string,
+): OpenWindow & { replace(text: string): void; respawn(text: string): void; got: string[]; pids: number[] } {
+	let ref = { id: "%1", pid: 1 };
+	let terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+	terminal.write(text);
+	const version = signal(1);
+	const paneOf = (shown: PaneRef): ShownPane => ({
+		ref: shown,
+		version,
+		title: signal(""),
+		get terminal() {
+			return terminal;
+		},
+	});
+	const layout = signal<WindowLayout>({
+		layout: "c0de,40x5,0,0,1",
+		visible: "c0de,40x5,0,0,1",
+		zoomed: false,
+		panes: [ref],
+		active: ref,
+	});
+	const closed = Promise.withResolvers<void>();
+	const got: string[] = [];
+	const pids: number[] = [];
+	const answer = { terminal: "@1", pane: ref, zoomed: false };
+	const panes = signal<ReadonlyMap<string, ShownPane>>(new Map([[ref.id, paneOf(ref)]]));
+	return {
+		got,
+		pids,
+		replace(next) {
+			terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+			terminal.write(next);
+			version.set(version.peek() + 1);
+		},
+		respawn(next) {
+			ref = { id: ref.id, pid: ref.pid + 1 };
+			terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
+			terminal.write(next);
+			layout.set({ ...layout.peek(), panes: [ref], active: ref });
+			panes.set(new Map([[ref.id, paneOf(ref)]]));
+		},
+		closed: closed.promise,
+		layout,
+		panes,
+		keys: signal({ prefix: "C-b", repeatTime: 500 }),
+		keyTable: async () => new Map(),
+		async deliver(pane, typed) {
+			for (const each of typed) {
+				pids.push(pane.pid);
+				got.push(
+					each.kind === "mouse"
+						? each.event.action
+						: `${each.kind} ${each.kind === "key" ? each.name : each.text}`,
+				);
+			}
+			return true;
+		},
+		run: async () => answer,
+		select: async () => answer,
+		resizePane: async () => answer,
+		zoom: async () => answer,
+		killPane: async () => answer,
+		resize() {},
+		takeRoom: async () => {},
+		sizing: () => false,
+		close() {
+			got.push("closed");
+			closed.resolve();
+		},
+	};
+}
+
+function streamOf(window: OpenWindow) {
+	return new InputStream<WindowScreen>(
+		() => window,
+		() => {},
+	);
+}
 
 /** SGR mouse reports as a terminal sends them, at column `x`, row `y` of the screen, from 1; `mods` 8 for Alt. */
 const press = (x: number, y: number, mods = 0) => `\x1b[<${mods};${x};${y}M`;
@@ -240,113 +328,92 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it("holds a press on a picture the pane has replaced until a frame of the new one went out, then takes it there", () => {
+	it("selects on the picture the user saw, as they press, though the pane has a new one whose frame has not gone out", () => {
 		const theme = loadThemeSync("dark");
-		let terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
-		terminal.write("first picture");
-		const pane: OpenPane = {
-			closed: Promise.withResolvers<void>().promise,
-			version: signal(0),
-			get terminal() {
-				return terminal;
-			},
-			key: () => {},
-			paste: () => {},
-			mouse: () => {},
-			resize: () => {},
-			close: () => {},
-			isPrefix: () => false,
-			knowsPrefix: () => true,
-			takeRoom: () => {},
-			sizing: () => false,
-		};
+		const window = oneWindow("first picture");
 		const copies: string[] = [];
-		const screen = new PaneScreen(pane, new Selections(text => copies.push(text)));
+		const screen = new WindowScreen(window, streamOf(window), new Selections(text => copies.push(text)));
 		const left = { button: "left", mods: [] } as const;
-		screen.view(40, 5, theme);
+		screen.view(40, 5, theme, edge);
 		screen.commit();
 		// A new picture comes; the frame of it has not gone out when the user presses.
-		terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
-		terminal.write("second picture");
-		screen.view(40, 5, theme);
+		window.replace("second picture");
+		screen.view(40, 5, theme, edge);
 		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0);
 		expect(screen.isHolding).toBe(true);
-		screen.mouse({ ...left, action: "drag", row: 0, col: 5 }, 0, 5);
-		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
-		expect(copies).toEqual([]);
-		screen.commit();
-		expect(copies).toEqual(["second"]);
+		screen.mouse({ ...left, action: "drag", row: 0, col: 4 }, 0, 4);
+		screen.mouse({ ...left, action: "release", row: 0, col: 4 }, 0, 4);
+		expect(copies).toEqual(["first"]);
 		expect(screen.isHolding).toBe(false);
 	});
 
-	it("keeps what is typed and pasted behind a press that waits for the new picture", () => {
+	it("gives up a command of the user's that runs on as they leave, and closes once what they typed went out", async () => {
 		const theme = loadThemeSync("dark");
-		let terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
-		const got: string[] = [];
-		const pane: OpenPane = {
-			closed: Promise.withResolvers<void>().promise,
-			version: signal(0),
-			get terminal() {
-				return terminal;
-			},
-			key: event => void got.push(`key ${event.id}`),
-			paste: text => void got.push(`paste ${text}`),
-			mouse: event => void got.push(event.action),
-			resize: () => {},
-			close: () => void got.push("closed"),
-			isPrefix: () => false,
-			knowsPrefix: () => true,
-			takeRoom: () => {},
-			sizing: () => false,
-		};
-		const screen = new PaneScreen(pane, new Selections(() => {}));
-		const left = { button: "left", mods: [] } as const;
-		screen.view(40, 5, theme);
+		const window = oneWindow("");
+		const given: unknown[] = [];
+		window.run = (_written, _pane, signal) =>
+			new Promise((_, reject) =>
+				signal?.addEventListener("abort", () => {
+					given.push(signal.reason);
+					reject(signal.reason);
+				}),
+			);
+		const dropped: string[] = [];
+		const stream = new InputStream<WindowScreen>(
+			() => window,
+			() => dropped.push("dropped"),
+		);
+		const screen = new WindowScreen(window, stream, new Selections(() => {}));
+		screen.view(40, 5, theme, edge);
 		screen.commit();
-		terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
-		terminal.write("two fields\x1b[?1000h\x1b[?1006h");
-		screen.view(40, 5, theme);
-		screen.mouse({ button: "none", mods: [], action: "move", row: 0, col: 1 }, 0, 1);
-		// Motion holds nothing: the next click may be the sidebar's.
-		expect(screen.isHolding).toBe(false);
-		screen.mouse({ ...left, action: "press", row: 0, col: 5 }, 0, 5);
-		screen.key({ id: "a", text: "a", kind: "press" });
-		screen.paste("text");
-		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
-		expect(got).toEqual([]);
-		screen.commit();
-		expect(got).toEqual(["move", "press", "key a", "paste text", "release"]);
-		// The user leaves before a frame of the next picture went out: all of it still reaches the pane, before it closes.
-		got.length = 0;
-		terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
-		terminal.write("a command that runs\x1b[?1000h\x1b[?1006h");
-		screen.mouse({ ...left, action: "press", row: 0, col: 5 }, 0, 5);
-		screen.mouse({ ...left, action: "release", row: 0, col: 5 }, 0, 5);
-		screen.key({ id: "ctrl+c", kind: "press" });
+		const pane = screen.activeSeen()!;
+		const script = screen.run('run-shell "sleep 600"', pane);
+		screen.key({ id: "b", text: "b", kind: "press" }, pane);
+		// The script runs now, and goes on.
+		await Bun.sleep(1);
 		screen.close();
-		expect(got).toEqual(["press", "release", "key ctrl+c", "closed"]);
+		await screen.closed;
+		await expect(script.ran).rejects.toBeInstanceOf(LeftError);
+		expect(given).toHaveLength(1);
+		// Typed for the pane, it went there before the window closed.
+		expect(dropped).toEqual([]);
+		expect(window.got).toEqual(["text b", "closed"]);
+	});
+
+	it("sends what the user does on a frame to the program it showed, not one that took the pane over since", async () => {
+		const theme = loadThemeSync("dark");
+		const mouse = "\x1b[?1000h\x1b[?1006h";
+		const window = oneWindow(`old program${mouse}`);
+		const screen = new WindowScreen(window, streamOf(window), new Selections(() => {}));
+		const left = { button: "left", mods: [] } as const;
+		screen.view(40, 5, theme, edge);
+		screen.commit();
+		// Another program takes the pane over; a frame of it is drawn, and has not gone to the terminal yet.
+		window.respawn(`new program${mouse}`);
+		screen.view(40, 5, theme, edge);
+		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1);
+		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1);
+		// Home takes it for the pane the frame the user saw showed active.
+		screen.key({ id: "a", text: "a", kind: "press" }, screen.activeSeen()!);
+		await Bun.sleep(1);
+		// The click on a program that is gone goes nowhere; what is typed is for it, which tmux refuses then.
+		expect(window.got).toEqual(["text a"]);
+		expect(window.pids).toEqual([1]);
+		screen.commit();
+		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1);
+		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1);
+		await Bun.sleep(1);
+		expect(window.got).toEqual(["text a", "press", "release"]);
+		expect(window.pids).toEqual([1, 2, 2]);
 	});
 
 	it("copies the text the user saw, or nothing, when the program changes it just before the release", () => {
 		const theme = loadThemeSync("dark");
 		const terminal = new Terminal({ cols: 40, rows: 5, scrollback: 10 });
 		terminal.write("rm one.txt\r\n");
-		const pane: OpenPane = {
-			closed: Promise.withResolvers<void>().promise,
-			version: signal(0),
-			terminal,
-			key: () => {},
-			paste: () => {},
-			mouse: () => {},
-			resize: () => {},
-			close: () => {},
-			isPrefix: () => false,
-			knowsPrefix: () => true,
-			takeRoom: () => {},
-			sizing: () => false,
-		};
+		const pane: ShownPane = { ref: { id: "%1", pid: 1 }, version: signal(0), title: signal(""), terminal };
 		const copies: string[] = [];
-		const screen = new PaneScreen(pane, new Selections(text => copies.push(text)));
+		const screen = new PaneScreen(pane, new Selections(text => copies.push(text)), () => {});
 		// Drawn, and gone to the terminal.
 		const show = () => {
 			screen.view(40, 5, theme);

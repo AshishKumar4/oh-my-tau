@@ -185,6 +185,7 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		italics: italicsDefault(env),
 		// Only the Glyph Protocol handshake confirms in-band icons.
 		glyphs: false,
+		ambiguousNarrow: false,
 	};
 }
 

@@ -19,6 +19,13 @@ export class ChangedError extends Error {
 		super(CHANGED);
 	}
 }
+/** The window ended, by what was done in it or otherwise: there is nothing more to it. */
+export class EndedError extends Error {
+	constructor() {
+		super("This window has ended");
+	}
+}
+
 /** Opening a pane needs control mode as tmux 3.2 has it: pausing output, subscriptions. */
 const OPENS_FROM = [3, 2] as const;
 /**
@@ -215,14 +222,24 @@ export async function tmux(server: Server, args: readonly string[], wrap: readon
 
 let version: Promise<string> | undefined;
 
+/** tmux's version, as `tmux -V` tells it: its words, and its number. */
+export async function versionOf(binary: string): Promise<{ text: string; at: readonly [number, number] }> {
+	version ??= new Response(Bun.spawn([binary, "-V"], { stdout: "pipe", stderr: "ignore" }).stdout).text();
+	const text = (await version).trim();
+	const [, major = "", minor = ""] = /(\d+)\.(\d+)/.exec(text) ?? [];
+	return { text, at: [Number(major), Number(minor)] };
+}
+
+/** Whether version `at` is `from` or newer. */
+export function isFrom(at: readonly [number, number], from: readonly [number, number]): boolean {
+	return at[0] > from[0] || (at[0] === from[0] && at[1] >= from[1]);
+}
+
 /** Opening needs tmux {@link OPENS_FROM}: older ones would fail with messages of their own. */
 export async function checkVersion(binary: string): Promise<void> {
-	version ??= new Response(Bun.spawn([binary, "-V"], { stdout: "pipe", stderr: "ignore" }).stdout).text();
-	const running = (await version).trim();
-	const [, major = "", minor = ""] = /(\d+)\.(\d+)/.exec(running) ?? [];
-	const [wantMajor, wantMinor] = OPENS_FROM;
-	if (Number(major) > wantMajor || (Number(major) === wantMajor && Number(minor) >= wantMinor)) return;
+	const { text, at } = await versionOf(binary);
+	if (isFrom(at, OPENS_FROM)) return;
 	throw new Error(
-		`Opening a window needs tmux ${OPENS_FROM.join(".")} or newer; this PC has ${running || "an unknown tmux"}`,
+		`Opening a window needs tmux ${OPENS_FROM.join(".")} or newer; this PC has ${text || "an unknown tmux"}`,
 	);
 }

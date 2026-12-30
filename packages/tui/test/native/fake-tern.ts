@@ -270,6 +270,7 @@ const CAPABILITIES: TerminalCapabilities = {
 	styledUnderlines: false,
 	italics: true,
 	glyphs: false,
+	ambiguousNarrow: false,
 };
 
 /** See the module docs. */

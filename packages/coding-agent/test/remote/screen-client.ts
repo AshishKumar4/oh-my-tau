@@ -36,6 +36,10 @@ export class ScreenClient {
 	bells = 0;
 	clips: string[] = [];
 	ended: string | undefined;
+	/** The pane it shows, as its last step that moved it said; none while it shows the one it opened. */
+	pane: { id: string; pid: number } | undefined;
+	/** Steps that said something it sent went nowhere. */
+	lost = 0;
 	/** Every step, as it came. */
 	readonly steps: Frame[] = [];
 	#heard = Promise.withResolvers<void>();
@@ -57,6 +61,9 @@ export class ScreenClient {
 
 	#step(frame: Frame): void {
 		this.steps.push(frame);
+		const { pane, lost } = frame as Step;
+		if (pane) this.pane = pane;
+		if (lost) this.lost++;
 		this.apply(frame as Step);
 		const n = Number(frame.n);
 		if (this.#ackMs > 0) setTimeout(() => this.#ack(n), this.#ackMs);
@@ -69,8 +76,9 @@ export class ScreenClient {
 		if (this.ended === undefined) this.#wire.send({ v: this.v, ack: n });
 	}
 
-	send(input: Frame[]): void {
-		this.#wire.send({ v: this.v, input });
+	/** What the user does; with `seen`, the last command whose outcome they could see, as a client of the stream. */
+	send(input: Frame[], seen?: number): void {
+		this.#wire.send({ v: this.v, input, ...(seen === undefined ? {} : { seen }) });
 	}
 
 	/** Until no step came for `ms`. */

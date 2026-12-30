@@ -124,20 +124,34 @@ describe("a view of a pane over the wire", () => {
 		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
 	}, 60_000);
 
-	it("tells a view that asked to size a split window that it does not", async () => {
+	it("sizes a split window whole for a view that asks, gives its layout back, and not a window of a size its own", async () => {
 		await using home = new Home();
 		const pane = await home.shell();
 		await home.tmux(["split-window", "-d", "-t", pane.pane]);
+		const layout = async () =>
+			(await home.tmux(["display-message", "-p", "-t", pane.window, "#{window_layout}"])).trim();
+		const before = await layout();
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
 		const view = new ScreenClient(wire, "a");
 		view.open(pane, 60, 20);
 		await view.until(() => view.steps.length > 0);
-		expect(view.steps[0]!.sizes).toBe(false);
-		// Asked again, it hears so again.
-		wire.send({ v: "a", sizes: true });
-		await view.until(() => view.steps.filter(step => step.sizes === false).length === 2);
+		expect(view.steps[0]!.sizes).toBe(true);
+		expect(await home.windowSize(pane.window)).toBe("60x20");
+		wire.send({ v: "a", close: true });
+		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
+		expect(await layout()).toBe(before);
+
+		// A size the user gave the window stays: a view that asks hears that it does not size it, also asked again.
+		await home.tmux(["set-option", "-w", "-t", pane.window, "window-size", "manual"]);
+		const refused = new ScreenClient(wire, "b");
+		refused.open(pane, 60, 20);
+		await refused.until(() => refused.steps.length > 0);
+		expect(refused.steps[0]!.sizes).toBe(false);
+		wire.send({ v: "b", sizes: true });
+		await refused.until(() => refused.steps.filter(step => step.sizes === false).length === 2);
+		expect(await home.windowSize(pane.window)).toBe("100x30");
 		// One that only looks hears nothing of it.
-		const looks = new ScreenClient(wire, "b");
+		const looks = new ScreenClient(wire, "c");
 		looks.open(pane, 60, 20, false);
 		await looks.until(() => looks.steps.length > 0);
 		expect(looks.steps[0]!.sizes).toBeUndefined();
@@ -165,39 +179,58 @@ describe("a view of a pane over the wire", () => {
 		await using home = new Home();
 		const [one, two] = [await home.shell(["sleep", "1000"]), await home.shell(["sleep", "1000"])];
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		await wire.next(frame => frame.t === "ready");
 		const [a, b] = [new ScreenClient(wire, "a"), new ScreenClient(wire, "b")];
-		// Taken as each opens, before either pane shows: it all waits. Three bytes a character.
-		a.open(one, 60, 20, false);
-		b.open(two, 60, 20, false);
-		a.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2) }]);
-		b.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2 + 1) }]);
+		// tmux holds still while both pastes come: neither pane shows, so all of both waits. Three bytes a character.
+		const server = Number((await home.tmux(["display-message", "-p", "#{pid}"])).trim());
+		process.kill(server, "SIGSTOP");
+		try {
+			a.open(one, 60, 20, false);
+			b.open(two, 60, 20, false);
+			a.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2) }]);
+			b.send([{ p: "日".repeat(WAITING_INPUT / 3 / 2 + 1) }]);
+			// Answered in order: the service has read both.
+			await wire.ask("ping");
+			expect([a.rows, b.rows]).toEqual([0, 0]);
+		} finally {
+			process.kill(server, "SIGCONT");
+		}
 		await b.until(() => b.ended !== undefined);
 		expect(b.ended).toBe(`More was typed than waits at once: ${WAITING_INPUT} bytes`);
 		await a.until(() => a.rows > 0);
 		expect(a.ended).toBeUndefined();
 	}, 60_000);
 
-	it.each([1, 2])("gives a window back whose sizing %d tmux carried out but never answered", async loses => {
-		await using home = new Home();
-		const pane = await home.shell();
-		const bin = home.path("bin");
-		fs.mkdirSync(bin);
-		const fixture = path.join(import.meta.dir, "fixtures", "tmux-loses-reply.ts");
-		fs.writeFileSync(path.join(bin, "tmux"), `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, {
-			mode: 0o755,
-		});
-		const env = { ...home.env, PATH: `${bin}:${home.env.PATH}`, REAL_TMUX: Bun.which("tmux")!, LOSES: String(loses) };
-		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], env);
-		const view = new ScreenClient(wire, "a");
-		view.open(pane, 60, 20);
-		if (loses > 1) {
-			await view.until(() => view.rows === 20);
-			wire.send({ v: "a", size: [70, 25] });
-		}
-		await view.until(() => view.ended !== undefined);
-		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
-		expect((await home.tmux(["show-options", "-wqv", "-t", pane.window, "@omoi-home"])).trim()).toBe("");
-	}, 60_000);
+	it.each([1, 2])(
+		"gives a window back whose sizing %d tmux carried out but never answered",
+		async loses => {
+			await using home = new Home();
+			const pane = await home.shell();
+			const bin = home.path("bin");
+			fs.mkdirSync(bin);
+			const fixture = path.join(import.meta.dir, "fixtures", "tmux-loses-reply.ts");
+			fs.writeFileSync(path.join(bin, "tmux"), `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, {
+				mode: 0o755,
+			});
+			const env = {
+				...home.env,
+				PATH: `${bin}:${home.env.PATH}`,
+				REAL_TMUX: Bun.which("tmux")!,
+				LOSES: String(loses),
+			};
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], env);
+			const view = new ScreenClient(wire, "a");
+			view.open(pane, 60, 20);
+			if (loses > 1) {
+				await view.until(() => view.rows === 20);
+				wire.send({ v: "a", size: [70, 25] });
+			}
+			await view.until(() => view.ended !== undefined);
+			await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
+			expect((await home.tmux(["show-options", "-wqv", "-t", pane.window, "@omoi-home"])).trim()).toBe("");
+		},
+		60_000,
+	);
 
 	it("runs a command through a view of the pane that is open, beside one that closes", async () => {
 		await using home = new Home();
@@ -215,7 +248,7 @@ describe("a view of a pane over the wire", () => {
 		expect((await home.tmux(["list-panes", "-t", pane.window])).trim().split("\n")).toHaveLength(2);
 	}, 60_000);
 
-	it("runs the commands of the user's keys on the pane, with its target put in", async () => {
+	it("runs the commands of the user's keys as written for the pane, and leaves the owner's other clients where they were", async () => {
 		await using home = new Home();
 		const pane = await home.shell();
 		fs.mkdirSync(home.path("sub"));
@@ -233,6 +266,8 @@ describe("a view of a pane over the wire", () => {
 			(await home.tmux(["list-panes", "-t", pane.window, "-F", "#{pane_id} #{pane_current_path}"]))
 				.trim()
 				.split("\n");
+		const current = async () => (await home.tmux(["display-message", "-p", "#{window_id}"])).trim();
+		const before = await current();
 
 		// As list-keys writes the user's bindings: in the pane's window, from the pane's folder. The answer names where
 		// tmux has the keys then: the pane the split made.
@@ -243,20 +278,29 @@ describe("a view of a pane over the wire", () => {
 		]);
 		expect(split).toEqual(await activeOf(home));
 		expect(split.pane.id).not.toBe(pane.id);
-		expect((await command("next-layout")).data).toEqual(split);
-		// A new window, and one made without going there: the answer names the active one each time.
+		// From the view's pane, which is not the active one: it runs there, the active pane stays as it was, and the keys
+		// are there after it, in the window it ran in.
+		expect((await command("next-layout")).data).toMatchObject({ pane: split.pane });
+		expect(await activeOf(home)).toEqual(split);
+		// A new window: the answer names it, and the session's current window, which a client of the owner shows, stays.
 		const made = (await command("new-window")).data as Keys;
-		expect(made).toEqual(await activeOf(home));
 		expect(made.terminal).not.toBe(split.terminal);
-		expect((await command("new-window -d")).data).toEqual(made);
+		expect(await current()).toBe(before);
+		expect((await command("new-window -d")).data).toMatchObject({ terminal: split.terminal });
 		expect((await home.tmux(["list-windows", "-F", "#{session_name}"])).trim().split("\n")).toHaveLength(3);
-
-		// What it cannot put the pane's target in, and what tmux refuses, needs tmux itself: nothing of it runs.
-		expect((await command("split-window ; kill-server")).error).toStartWith("This needs tmux itself");
-		expect((await command("if-shell true { kill-server }")).error).toStartWith("This needs tmux itself");
-		expect((await command("select-window -t :0")).error).toStartWith("This needs tmux itself");
-		expect((await command("kill-server")).error).toStartWith("This needs tmux itself");
-		expect(await panes()).toHaveLength(2);
+		// Lists run whole, targets of their own too; what tmux refuses comes in its own words, and nothing of it runs.
+		await command("split-window -h \\; select-layout even-vertical");
+		expect(await panes()).toHaveLength(3);
+		// What changes the session's current window by itself does so for all of the session's clients, as in tmux; the
+		// keys stay in the window it ran in.
+		expect(
+			(await command(`select-window -t ${made.terminal.slice(made.terminal.lastIndexOf("@"))}`)).data,
+		).toMatchObject({
+			terminal: split.terminal,
+		});
+		expect(await current()).toBe(made.terminal.slice(made.terminal.lastIndexOf("@")));
+		expect((await command("split-window \\; no-such-command")).error).toContain("unknown command");
+		expect(await panes()).toHaveLength(3);
 	}, 60_000);
 
 	it("answers where tmux has the keys after a command on a pane of the old server too", async () => {

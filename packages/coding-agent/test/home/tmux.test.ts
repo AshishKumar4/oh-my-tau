@@ -171,15 +171,13 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			// A pane the user added since Home listed the window.
 			await lab.tmux(["split-window", "-d", "-t", tmuxId(window!), "--", "cat", "-"]);
 			expect((await lab.call("close", [window!.id, JSON.stringify(window!.panes)])).error).toBe(refused);
-			// The same numbers on a server that started again, and another process in the same pane.
+			// The same numbers on a server that started again.
 			const [listed] = window!.panes;
 			const elsewhere = lab.openPane({ ...listed!, id: `${restarted}${tmuxPane(active)}` });
 			await elsewhere.child.exited;
 			expect(elsewhere.events()).toBe(`error ${refused}\n`);
+			// Another process in the same pane.
 			await lab.tmux(["respawn-pane", "-k", "-t", tmuxPane(active), "--", "cat", "-"]);
-			const respawned = lab.openPane(listed!);
-			await respawned.child.exited;
-			expect(respawned.events()).toBe(`error ${refused}\n`);
 			expect(await lab.sessions()).toEqual(["work"]);
 
 			// All of its panes, but one with the program it ran before: tmux kept the pane's id.
@@ -209,8 +207,11 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			expect(id).toMatch(/^default\.\d+@\d+$/);
 			await until(() => fs.existsSync(where) && fs.readFileSync(where, "utf8").trim(), "the command to run");
 			expect(fs.readFileSync(where, "utf8").trim()).toBe(cwd);
-			// The login shell gave its process to the command.
-			expect(fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0]).toBe("sleep");
+			// The login shell gives its process to the command, once it wrote where it runs.
+			await until(
+				() => fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0] === "sleep",
+				"the command in the shell's process",
+			);
 			expect((await lab.windows()).map(window => window.id)).toEqual([id]);
 			// The size of a screen, as its own, though no client shows it yet.
 			expect(await windowState(lab, `=${(await lab.sessions())[0]}:`)).toBe("140x45 unmarked own");
@@ -436,8 +437,9 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 				env,
 				stdout: "pipe",
 			});
-			const { value }: Called = JSON.parse((await new Response(child.stdout).text()).trim());
-			if (!isRecord(value)) throw new Error("start answered nothing");
+			const answered: Called = JSON.parse((await new Response(child.stdout).text()).trim());
+			const { value } = answered;
+			if (!isRecord(value)) throw new Error(`start answered nothing: ${JSON.stringify(answered)}`);
 			const id = String(value.id);
 			// tmux runs the user's configuration, and the restore it starts, before the command that started the server.
 			const windows = await lab.tmux(["list-windows", "-a", "-F", "#{session_name} #{window_name} #{window_id}"]);
@@ -473,7 +475,7 @@ it("without tmux lists no window, and says what to install to open or start one"
 	const events = lab.path("events");
 	fs.writeFileSync(events, "");
 	const open = Bun.spawn(
-		[process.execPath, FIXTURE, "open", JSON.stringify({ id: "default.1@1%1", pid: 1 }), events],
+		[process.execPath, FIXTURE, "view", JSON.stringify({ id: "default.1@1%1", pid: 1 }), events],
 		{ env },
 	);
 	await open.exited;

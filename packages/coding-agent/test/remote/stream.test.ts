@@ -1,0 +1,389 @@
+/**
+ * CONTRACT 3b: what a client does in its views is one stream in the order it came, which the PC delivers where tmux
+ * says, through `omp remote stdio` on a tmux server of the test's own.
+ */
+import { describe, expect, it } from "bun:test";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { until } from "../home/lab";
+import { Phone, Service } from "./phone";
+import { ScreenClient } from "./screen-client";
+import { CLI, type Frame, Home, Wire } from "./wire";
+
+/** What tmux shows of the pane its workspace id names, a line each. */
+async function screenOf(home: Home, id: string): Promise<string[]> {
+	return (await home.tmux(["capture-pane", "-p", "-t", /%\d+$/.exec(id)![0]])).split("\n").map(line => line.trimEnd());
+}
+
+const ranOf = (n: number) => (frame: Frame) => isRecord(frame.ran) && frame.ran.n === n;
+
+/** Where in what the hub sent the first frame that `match` takes stands, after the client's frame `after`. */
+function heardAt(wire: Wire, after: number, match: (frame: Frame) => boolean): number {
+	return wire.log.findIndex((entry, at) => at > after && entry.from === "hub" && match(entry.frame));
+}
+
+describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream of what a client does", () => {
+	it("keeps the order of what two views of one pane send, a command between them", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		expect((await wire.next(frame => frame.t === "ready")).features).toContain("input-stream");
+		const [a, b] = [new ScreenClient(wire, "a"), new ScreenClient(wire, "b")];
+		a.open(pane, 100, 30, false);
+		b.open(pane, 100, 30, false);
+		await a.until(() => a.rows > 0);
+		await b.until(() => b.rows > 0);
+		// Typed in one view, a command in the other, Enter in the first: the pane gets them in that order.
+		a.send([{ t: "echo first" }], 0);
+		b.send([{ c: "send-keys -l ' second'", n: 1 }], 0);
+		a.send([{ k: "Enter" }], 1);
+		expect(await wire.next(ranOf(1))).toMatchObject({ v: "b", ran: { n: 1, pane: { id: pane.id, pid: pane.pid } } });
+		await until(async () => (await screenOf(home, pane.id)).includes("first second"), "the line in its order");
+	}, 60_000);
+
+	it("sends what comes behind a command where the command leaves the keys, and nothing after one tmux refuses", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+
+		// A split, and typing right behind it before its outcome showed: the typing goes to the new pane.
+		view.send([{ c: "split-window", n: 1 }, { t: "echo in-new" }, { k: "Enter" }], 0);
+		const { ran } = (await wire.next(ranOf(1))) as { ran: { pane: { id: string } } };
+		expect(ran.pane.id).not.toBe(pane.id);
+		// Typed before its shell read it, the line shows as the terminal echoed it.
+		await until(
+			async () => (await screenOf(home, ran.pane.id)).join("\n").includes("echo in-new"),
+			"the typing there",
+		);
+		expect((await screenOf(home, pane.id)).join("\n")).not.toContain("in-new");
+
+		// One tmux refuses: what came behind it, unseen, goes nowhere, and the view says so.
+		view.send([{ c: "no-such-command", n: 2 }, { t: "echo never" }, { k: "Enter" }], 1);
+		expect((await wire.next(ranOf(2))) as { ran: { error?: string } }).toMatchObject({
+			ran: { error: expect.any(String) },
+		});
+		await view.until(() => view.lost > 0);
+		const shown = [...(await screenOf(home, pane.id)), ...(await screenOf(home, ran.pane.id))].join("\n");
+		expect(shown).not.toContain("never");
+	}, 60_000);
+
+	it("never lets one client's command redirect another's typing", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using service = new Service(home);
+		const [phone, other] = [await Phone.create(), await Phone.create()];
+		const [device, otherDevice] = [await service.pair(phone), await service.pair(other)];
+		const [link, otherLink] = [await service.connect(phone, device), await service.connect(other, otherDevice)];
+		const [view, otherView] = [new ScreenClient(link, "a"), new ScreenClient(otherLink, "b")];
+		view.open(pane, 100, 30, false);
+		otherView.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		await otherView.until(() => otherView.rows > 0);
+
+		// One client splits the window and has not seen the outcome; the other types meanwhile, into the pane it shows.
+		view.send([{ c: "split-window", n: 1 }], 0);
+		otherView.send([{ t: "echo from-the-other" }, { k: "Enter" }], 0);
+		const { ran } = (await link.next(ranOf(1))) as { ran: { pane: { id: string } } };
+		await until(async () => (await screenOf(home, pane.id)).includes("from-the-other"), "the other's typing");
+		expect((await screenOf(home, ran.pane.id)).join("\n")).not.toContain("from-the-other");
+		link.close();
+		otherLink.close();
+	}, 60_000);
+
+	it("tells a command's outcome before any step that shows what it did", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env, true);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		await view.quiet();
+
+		// What the pane shows after it.
+		let sent = wire.log.length;
+		view.send([{ c: "send-keys -l shown-after", n: 1 }], 0);
+		await view.until(() => view.text().some(line => line.includes("shown-after")));
+		const told = heardAt(wire, sent, ranOf(1));
+		expect(told).toBeGreaterThan(-1);
+		expect(told).toBeLessThan(
+			heardAt(wire, sent, frame => frame.v === "a" && JSON.stringify(frame).includes("shown-after")),
+		);
+
+		// What the window looks like after it: the pane is half as high.
+		await view.quiet();
+		sent = wire.log.length;
+		view.send([{ c: "split-window", n: 2 }], 1);
+		await view.until(() => view.rows < 30);
+		const toldSplit = heardAt(wire, sent, ranOf(2));
+		expect(toldSplit).toBeGreaterThan(-1);
+		expect(toldSplit).toBeLessThan(heardAt(wire, sent, frame => frame.v === "a" && Array.isArray(frame.size)));
+	}, 60_000);
+
+	it("lets the screen go on while a command runs long, and tells its outcome when it ran", async () => {
+		await using home = new Home();
+		const pane = await home.shell(["sh", "-c", "while :; do date +%s%N; sleep 0.05; done"]);
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env, true);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		const sent = wire.log.length;
+		view.send([{ c: "run-shell 'sleep 1'", n: 1 }], 0);
+		await wire.next(ranOf(1), 10_000);
+		const told = heardAt(wire, sent, ranOf(1));
+		// The pane wrote twenty times a second all along: its steps went on before the outcome came.
+		const steps = wire.log
+			.slice(sent, told)
+			.filter(({ from, frame }) => from === "hub" && frame.v === "a" && "n" in frame);
+		expect(steps.length).toBeGreaterThan(5);
+	}, 60_000);
+
+	it("gives up a long command of a client that left, and gives its window back at once", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		const wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 60, 20);
+		await view.until(() => view.steps.some(step => step.sizes === true));
+		view.send([{ c: "run-shell 'sleep 30'", n: 1 }, { t: "echo typed-before-it-left" }], 0);
+		await Bun.sleep(300);
+		// The client goes: its service ends once all it changed is given back, not once the command would have ended.
+		const at = performance.now();
+		wire.child.stdin.end();
+		expect(
+			await Promise.race([wire.child.exited.then(() => "ended"), Bun.sleep(10_000).then(() => "still there")]),
+		).toBe("ended");
+		expect(performance.now() - at).toBeLessThan(10_000);
+		expect(await home.windowSize(pane.window)).toBe("100x30");
+		expect((await home.tmux(["list-clients"])).trim()).toBe("");
+	}, 60_000);
+
+	it("says beside its end what went nowhere once its window was gone", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		// A command that takes its time, typing behind it, and the window ends meanwhile.
+		view.send([{ c: "run-shell 'sleep 1'", n: 1 }, { t: "echo after-the-end" }, { k: "Enter" }], 0);
+		await home.tmux(["kill-window", "-t", pane.window]);
+		await view.until(() => view.ended !== undefined);
+		// Told once, beside its end or in a step just before it.
+		expect(view.steps.at(-1)).toMatchObject({ end: "closed" });
+		expect(view.lost).toBe(1);
+	}, 60_000);
+
+	it("goes on with the pane tmux made active when its own ends, and ends with its window", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		const [other, pid] = (
+			await home.tmux(["split-window", "-t", pane.pane, "-P", "-F", "#{pane_id} #{pane_pid}", "--", "sh", "-i"])
+		)
+			.trim()
+			.split(" ");
+		const split = { id: pane.id.replace(/%\d+$/, other!), pid: Number(pid) };
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(split, 100, 30, false);
+		await view.until(() => view.rows > 0);
+
+		await home.tmux(["kill-pane", "-t", other!]);
+		await view.until(() => view.pane !== undefined);
+		expect(view.pane).toEqual({ id: pane.id, pid: pane.pid });
+		expect(view.ended).toBeUndefined();
+		view.send([{ t: "echo moved" }, { k: "Enter" }]);
+		await until(async () => (await screenOf(home, pane.id)).includes("moved"), "the typing in the pane it shows now");
+		await view.until(() => view.text().some(line => line.trim() === "moved"));
+
+		await home.tmux(["kill-window", "-t", pane.window]);
+		await view.until(() => view.ended !== undefined);
+		expect(view.ended).toBe("closed");
+	}, 60_000);
+
+	it.each(["command", "numbered"] as const)(
+		"makes the pane of a view that is not active the active one with select-pane, through %s, and it stays so",
+		async how => {
+			await using home = new Home();
+			const pane = await home.shell(["sleep", "600"]);
+			// The split is the active pane; the view shows the first.
+			await home.tmux(["split-window", "-t", pane.pane, "--", "sleep", "600"]);
+			const active = async () =>
+				(await home.tmux(["list-panes", "-t", pane.window, "-F", "#{pane_id}#{?pane_active, active,}"]))
+					.trim()
+					.split("\n");
+			expect(await active()).not.toContain(`${pane.pane} active`);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const view = new ScreenClient(wire, "a");
+			view.open(pane, 50, 30, false);
+			await view.until(() => view.rows > 0);
+			if (how === "command") {
+				const answer = await wire.ask("terminal", { do: "command", pane, command: "select-pane" });
+				expect(answer.error).toBeUndefined();
+			} else {
+				view.send([{ c: "select-pane", n: 1 }], 0);
+				await wire.next(ranOf(1));
+			}
+			expect(await active()).toContain(`${pane.pane} active`);
+			await Bun.sleep(500);
+			expect(await active()).toContain(`${pane.pane} active`);
+		},
+		60_000,
+	);
+
+	it("types through each view into its own pane, of windows in sessions of their own", async () => {
+		await using home = new Home();
+		const [one, two] = [await home.shell(), await home.shell()];
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const [a, b] = [new ScreenClient(wire, "a"), new ScreenClient(wire, "b")];
+		a.open(one, 100, 30, false);
+		b.open(two, 100, 30, false);
+		await a.until(() => a.rows > 0);
+		await b.until(() => b.rows > 0);
+		b.send([{ t: "echo into-two" }, { k: "Enter" }]);
+		a.send([{ t: "echo into-one" }, { k: "Enter" }]);
+		await until(async () => (await screenOf(home, two.id)).includes("into-two"), "the typing of the second view");
+		await until(async () => (await screenOf(home, one.id)).includes("into-one"), "the typing of the first view");
+		expect(b.ended).toBeUndefined();
+	}, 60_000);
+
+	it("takes no window's size for a view closed before its window opened, from a view of another client that holds it", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using first = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const holds = new ScreenClient(first, "a");
+		holds.open(pane, 60, 20);
+		await holds.until(() => holds.steps.some(step => step.sizes === true));
+		// Another client, whose window opens anew: its view asks for the size, and closes before the window opened.
+		await using second = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		await second.next(frame => frame.t === "ready");
+		const leaves = new ScreenClient(second, "b");
+		leaves.open(pane, 80, 24);
+		second.send({ v: "b", close: true });
+		await Bun.sleep(1500);
+		expect(await home.windowSize(pane.window)).toBe("60x20");
+		expect(holds.steps.some(step => step.sizes === false)).toBe(false);
+	}, 60_000);
+
+	it("sends nothing typed behind the last pane of a window closed by a command into another window of its session", async () => {
+		await using home = new Home();
+		const first = await home.shell();
+		// A second window of the session, not its current one: its last pane closes.
+		const session = (await home.tmux(["display-message", "-p", "-t", first.pane, "#{session_id}"])).trim();
+		const [window, id, pid] = (
+			await home.tmux([
+				"new-window",
+				"-d",
+				"-t",
+				`${session}:`,
+				"-P",
+				"-F",
+				"#{window_id} #{pane_id} #{pane_pid}",
+				"--",
+				"sh",
+				"-i",
+			])
+		)
+			.trim()
+			.split(" ");
+		const closing = { id: first.id.replace(/@\d+%\d+$/, `${window}${id}`), pid: Number(pid) };
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(closing, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		view.send([{ c: "kill-pane", n: 1 }, { t: "echo stray" }, { k: "Enter" }], 0);
+		const told = (await wire.next(ranOf(1))) as { ran: { error?: string } };
+		expect(told.ran.error).toBeDefined();
+		await Bun.sleep(800);
+		expect((await screenOf(home, first.id)).join("\n")).not.toContain("stray");
+	}, 60_000);
+
+	/** A window more in `first`'s session, not its current one, with a shell: its pane as a client names it. */
+	async function windowBeside(home: Home, first: { id: string }, session: string) {
+		const [window, id, pid] = (
+			await home.tmux([
+				"new-window",
+				"-d",
+				"-t",
+				`${session}:`,
+				"-P",
+				"-F",
+				"#{window_id} #{pane_id} #{pane_pid}",
+				"--",
+				"sh",
+				"-i",
+			])
+		)
+			.trim()
+			.split(" ");
+		return { window: window!, id: first.id.replace(/@\d+%\d+$/, `${window}${id}`), pid: Number(pid) };
+	}
+
+	it("keeps typing behind a slow command in its window, while another terminal of the user goes to another window", async () => {
+		await using home = new Home();
+		const first = await home.shell();
+		const session = (await home.tmux(["display-message", "-p", "-t", first.pane, "#{session_id}"])).trim();
+		const viewed = await windowBeside(home, first, session);
+		const elsewhere = await windowBeside(home, first, session);
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(viewed, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		view.send([{ c: "run-shell 'sleep 1'", n: 1 }, { t: "echo after-the-script" }, { k: "Enter" }], 0);
+		await Bun.sleep(300);
+		// The owner, in a terminal of their own, goes from the first window to a third while the script runs.
+		await home.tmux(["select-window", "-t", elsewhere.window]);
+		const { ran } = (await wire.next(ranOf(1), 10_000)) as { ran: { pane: { id: string } } };
+		expect(ran.pane.id).toBe(viewed.id);
+		await until(async () => (await screenOf(home, viewed.id)).join("\n").includes("after-the-script"), "the typing");
+		expect((await screenOf(home, elsewhere.id)).join("\n")).not.toContain("after-the-script");
+	}, 60_000);
+
+	it("sends nothing typed behind the last pane of the session's current window, closed by a command, anywhere", async () => {
+		await using home = new Home();
+		const first = await home.shell();
+		const session = (await home.tmux(["display-message", "-p", "-t", first.pane, "#{session_id}"])).trim();
+		const other = await windowBeside(home, first, session);
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(first, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		// The first window is the session's current one: as it closes, tmux makes the other one current.
+		view.send([{ c: "kill-pane", n: 1 }, { t: "echo stray" }, { k: "Enter" }], 0);
+		const told = (await wire.next(ranOf(1))) as { ran: { error?: string } };
+		expect(told.ran.error).toBeDefined();
+		await Bun.sleep(800);
+		expect((await screenOf(home, other.id)).join("\n")).not.toContain("stray");
+	}, 60_000);
+
+	it("runs one client's command while another's runs long in the same window, and the other's leaving ends only its own", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		await using service = new Service(home);
+		const [phone, other] = [await Phone.create(), await Phone.create()];
+		const [device, otherDevice] = [await service.pair(phone), await service.pair(other)];
+		const [link, otherLink] = [await service.connect(phone, device), await service.connect(other, otherDevice)];
+		const [view, otherView] = [new ScreenClient(link, "a"), new ScreenClient(otherLink, "b")];
+		view.open(pane, 100, 30, false);
+		otherView.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		await otherView.until(() => otherView.rows > 0);
+		view.send([{ c: "run-shell 'sleep 30'", n: 1 }], 0);
+		await Bun.sleep(300);
+		otherView.send([{ c: "send-keys -l from-the-other", n: 1 }], 0);
+		const told = (await otherLink.next(ranOf(1), 5_000)) as { ran: { error?: string } };
+		expect(told.ran.error).toBeUndefined();
+		// The first client goes; a command of the other's, still running, is not given up with it.
+		otherView.send([{ c: "run-shell 'sleep 1'", n: 2 }], 1);
+		await Bun.sleep(300);
+		link.close();
+		const second = (await otherLink.next(ranOf(2), 10_000)) as { ran: { error?: string } };
+		expect(second.ran.error).toBeUndefined();
+		await until(
+			async () => (await screenOf(home, pane.id)).join("\n").includes("from-the-other"),
+			"the other's command",
+		);
+		otherLink.close();
+	}, 60_000);
+});

@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type CellAttributes, type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
-import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-pane";
+import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-picture";
 import { ScreenEncoder, STYLES_AT_MOST } from "../../src/remote/screen";
 import { type Cell, type Line, ScreenClient } from "./screen-client";
 import { CLI, type Frame, Frames, Home, Wire } from "./wire";

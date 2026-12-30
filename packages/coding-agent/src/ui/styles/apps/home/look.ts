@@ -17,13 +17,15 @@ import {
 	type Layout,
 	type Act,
 	type Mode,
-	paneKey,
 	plain,
 	type Rect,
+	windowKey,
 	type Section,
 	SECTIONS,
 } from "../../../apps/home/model";
 import type { PaneView } from "../../../apps/home/pane-screen";
+import { describe } from "../../../apps/home/tmux-actions";
+import type { Binding } from "../../../../home/tmux-keys";
 import { keyLabel } from "../../../keys/hints";
 import { shortenPath } from "../../../../utils/render-utils";
 import { ownHue, type Palette, paletteOf } from "./palette";
@@ -221,14 +223,24 @@ function footLines(model: HomeModel, theme: Theme, palette: Palette, width: numb
 		return [`${quiet}Name ${palette.fg(palette.accent)}❯ ${palette.fg(palette.ink)}${model.input()}`];
 	if (mode === "end" && row) {
 		// All of it shows, or `y` does nothing: names can differ in their last letters only.
-		const panes = row.window?.panes.length ?? 1;
-		const what = row.session
-			? "It saves first, to resume."
-			: panes > 1
-				? `Its ${panes} panes end.`
-				: "What runs in it ends.";
+		const ends = model.endsWhat();
+		const panes = ends === "window" ? model.endsPanes() : (row.window?.panes.length ?? 1);
+		const what =
+			ends === "pane"
+				? "What runs in it ends."
+				: ends === "row" && row.session
+					? "It saves first, to resume."
+					: panes > 1
+						? `Its ${panes} panes end.`
+						: "What runs in it ends.";
 		const keys = `${palette.fg(palette.accent)}y ${quiet}yes ${palette.fg(palette.accent)}${keyLabel(theme, "escape")} ${quiet}no`;
-		const name = wrap(`${row.session ? "End" : "Close"} ${row.name}?`, width);
+		const asked =
+			ends === "pane"
+				? `Close this pane of ${row.name}?`
+				: ends === "window"
+					? `Close the window of ${row.name}?`
+					: `${row.session ? "End" : "Close"} ${row.name}?`;
+		const name = wrap(asked, width);
 		const told = wrap(what, width).map(text => `${quiet}${text}`);
 		const isBeside = told.length === 1 && visibleWidth(what) + 1 + visibleWidth(keys) <= width;
 		return [
@@ -430,7 +442,9 @@ function emptyLines(model: HomeModel, cx: PaintContext, palette: Palette, width:
 }
 
 /** The keys of Home, in groups: those of the sidebar, and those of the window. */
-const KEYS: readonly { readonly title: string; readonly keys: readonly (readonly [string, string])[] }[] = [
+type KeyGroup = { readonly title: string; readonly keys: readonly (readonly [string, string])[] };
+
+const KEYS: readonly KeyGroup[] = [
 	{
 		title: "In the sidebar",
 		keys: [
@@ -447,25 +461,62 @@ const KEYS: readonly { readonly title: string; readonly keys: readonly (readonly
 		],
 	},
 	{ title: "Without the prefix", keys: [["ctrl+\\", "to the window and back"]] },
-	{ title: "After your tmux prefix", keys: [["z", "only the window"]] },
 ];
 
-/** The keys, as a panel `width` wide: two columns of the sidebar's, then those of the window. */
-function keyLines(theme: Theme, palette: Palette, width: number): string[] {
-	const key = (id: string) => `\x1b[1m${palette.fg(palette.ink)}${id.length > 3 ? keyLabel(theme, id) : id}\x1b[22m`;
+/**
+ * The user's keys of tmux after the prefix, as the panel lists them: those of commands it knows words for, keys of the
+ * same words together, such as `n p`, digits as `0…9`; with `all`, every key, its command's words or its first word.
+ */
+function tmuxKeys(prefix: string, table: ReadonlyMap<string, Binding>, all: boolean): KeyGroup {
+	const byWords = new Map<string, string[]>();
+	for (const [key, { command }] of table) {
+		const words = describe(command) ?? (all ? command.split(/\s/, 1)[0]! : undefined);
+		if (words) byWords.set(words, [...(byWords.get(words) ?? []), key]);
+	}
+	const keys = [...byWords].map(([words, named]): [string, string] => {
+		const digits = named.filter(key => /^\d$/.test(key));
+		const rest = named.filter(key => !/^\d$/.test(key));
+		const shown = [...(digits.length > 2 ? [`${digits[0]}…${digits.at(-1)}`] : digits), ...rest];
+		return [shown.join(" "), words];
+	});
+	return { title: `After ${prefix}, your tmux keys${all ? "" : "   ? all of them"}`, keys };
+}
+
+/**
+ * The keys as a panel at most `room` columns wide: as wide as its longest entry wants, in two columns but for a group
+ * of one, the keys of all groups in one column of their own.
+ */
+function keyPanel(
+	theme: Theme,
+	palette: Palette,
+	room: number,
+	groups: readonly KeyGroup[],
+): { lines: string[]; width: number } {
+	const label = (id: string) => (id.length > 3 && !id.includes(" ") && !id.includes("…") ? keyLabel(theme, id) : id);
+	const keyWidth = Math.max(0, ...groups.flatMap(({ keys }) => keys.map(([id]) => visibleWidth(label(id)))));
+	// An entry is two blanks, its key, a blank and its words; a line is a blank, one or two entries, and a blank.
+	const wants = (group: KeyGroup) => {
+		const widest = Math.max(0, ...group.keys.map(([, words]) => 3 + keyWidth + visibleWidth(words)));
+		return Math.max(2 + visibleWidth(group.title), 2 + (group.keys.length > 1 ? 2 : 1) * widest);
+	};
+	const width = Math.min(room, Math.max(...groups.map(wants)));
 	const lines: string[] = [""];
-	for (const { title, keys } of KEYS) {
-		lines.push(` \x1b[1m${palette.fg(palette.accent)}${title}\x1b[22m`);
-		const half = Math.ceil(keys.length / 2);
-		const column = Math.floor((width - 2) / 2);
-		for (let at = 0; at < half; at++) {
-			const pair = (entry: readonly [string, string] | undefined) =>
-				entry ? padTo(`  ${padTo(key(entry[0]), 7)} ${palette.fg(palette.quiet)}${entry[1]}`, column) : "";
-			lines.push(` ${pair(keys[at])}${keys.length > 1 ? pair(keys[at + half]) : ""}`);
-		}
+	for (const { title, keys } of groups) {
+		lines.push(` \x1b[1m${palette.fg(palette.accent)}${truncate(title, width - 2)}\x1b[22m`);
+		const across = keys.length > 1 ? 2 : 1;
+		const column = Math.floor((width - 2) / across);
+		const entry = (each: readonly [string, string] | undefined) =>
+			each
+				? padTo(
+						`  \x1b[1m${palette.fg(palette.ink)}${padTo(label(each[0]), keyWidth)}\x1b[22m ${palette.fg(palette.quiet)}${truncate(each[1], column - 3 - keyWidth)}`,
+						column,
+					)
+				: "";
+		const down = Math.ceil(keys.length / across);
+		for (let at = 0; at < down; at++) lines.push(` ${entry(keys[at])}${across > 1 ? entry(keys[at + down]) : ""}`);
 		lines.push("");
 	}
-	return lines;
+	return { lines, width };
 }
 
 /**
@@ -486,7 +537,11 @@ function windowLines(model: HomeModel, cx: PaintContext, palette: Palette, layou
 		return chooserLines(model, cx, palette, span, rows).map(line => ({ ...line, text: `${left}${line.text}` }));
 	}
 	const shown = model.shown();
-	if (shown) return shown.screen.view(columns, rows, cx.theme);
+	if (shown) {
+		// The active pane's edge, in its session's color.
+		const tone = palette.fg(hueOf(shown.row, palette) ?? palette.accent);
+		return shown.screen.view(columns, rows, cx.theme, glyph => `${tone}${glyph}${RESET}`);
+	}
 	const row = model.current();
 	if (!row || model.isLoading()) return emptyLines(model, cx, palette, columns, rows);
 	return rowLines(row, model, palette);
@@ -554,10 +609,23 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 		covers.push({ row: firstOver, col: layout.side, rows: over.length, columns: width - layout.side });
 	if (card) covers.push({ row: cardTop, col: shownFrom, rows: card.lines.length, columns: shownColumns });
 	const keysCover: Rect[] = [];
-	if (model.keysShown()) {
-		const span = Math.min(66, layout.window.columns - 2);
+	// The keys as read when the prefix came last; before that, those of tmux as it comes.
+	const prefix = model.shown()?.screen.window.keys()?.prefix;
+	const table = model.keyTable();
+	const prefixPanel = model.prefixPanel();
+	const groups: readonly KeyGroup[] | undefined = model.keysShown()
+		? [
+				...KEYS,
+				prefix && table
+					? tmuxKeys(prefix, table, false)
+					: { title: "After your tmux prefix", keys: [["z", "only the window"]] },
+			]
+		: prefixPanel && prefix && table
+			? [tmuxKeys(prefix, table, prefixPanel === "all"), KEYS[1]!]
+			: undefined;
+	if (groups) {
+		const { lines: panel, width: span } = keyPanel(cx.theme, palette, layout.window.columns - 2, groups);
 		const left = layout.window.left + Math.max(0, Math.floor((layout.window.columns - span) / 2));
-		const panel = keyLines(cx.theme, palette, span);
 		const top = Math.max(0, Math.floor((height - panel.length) / 2));
 		const shownRows = Math.min(panel.length, height - top);
 		keysCover.push({ row: top, col: left, rows: shownRows, columns: span });
@@ -592,8 +660,8 @@ defineRolePainter("canvas", HOME_ROLE, (node, cx): Block => {
 	const asksWhole = isWhole
 		? height >= HEAD_ROWS + asked.length + 2
 		: over.length === asked.length && over.length <= height && !isUnder(askedRect, keysCover);
-	const asks = subject && asked.length > 0 && asksWhole ? subject.key : undefined;
-	const paneRow = shown && model.rows().find(each => paneKey(each) === shown.key);
+	const asks = subject && asked.length > 0 && asksWhole ? model.ending() : undefined;
+	const paneRow = shown && model.rows().find(each => windowKey(each) === shown.key);
 	model.paints({
 		row,
 		answers,

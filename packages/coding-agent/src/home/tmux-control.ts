@@ -24,6 +24,11 @@ export interface ControlHandlers {
 /** Which of the replies after one line of commands belong to it: asked with those so far, true while more do. */
 export type Expecting = (replies: readonly Reply[]) => boolean;
 
+/** `count` lines of a command each: one that fails ends no other. */
+export function lines(count: number): Expecting {
+	return replies => replies.length < count;
+}
+
 /** `count` commands: a command that fails ends the line, and tmux skips the rest. */
 export function commands(count: number): Expecting {
 	return replies => replies.length < count && replies.at(-1)?.ok !== false;
@@ -61,7 +66,15 @@ interface Pending {
 	expecting: Expecting;
 	replies: Reply[];
 	settled?: (replies: Reply[]) => void;
+	/** tmux may take its time with it: it runs what the user bound to a key, such as a script. */
+	patient: boolean;
 	done: PromiseWithResolvers<Reply[]>;
+}
+
+/** How a line is sent: `settled` gets its replies at once, and a `patient` one has as long as tmux takes. */
+export interface Sending {
+	settled?: (replies: Reply[]) => void;
+	patient?: boolean;
 }
 
 export class TmuxControl {
@@ -92,25 +105,40 @@ export class TmuxControl {
 	 * Sends one line of commands; settles with the replies `expecting` takes as its own. `settled` gets them at once,
 	 * before the parser reads on: what comes after the last reply comes after it.
 	 */
-	send(line: string, expecting: Expecting, settled?: (replies: Reply[]) => void): Promise<Reply[]> {
+	send(line: string, expecting: Expecting, { settled, patient = false }: Sending = {}): Promise<Reply[]> {
 		if (this.#over) return Promise.reject(new Error(this.#exit));
 		const done = Promise.withResolvers<Reply[]>();
-		this.#pending.push({ expecting, replies: [], settled, done });
-		this.#waiting ??= this.#wait();
+		this.#pending.push({ expecting, replies: [], settled, patient, done });
+		if (!this.#waiting) this.#wait();
 		this.#child.stdin.write(encoder.encode(`${line}\n`));
 		this.#child.stdin.flush();
 		return done.promise;
 	}
 
 	/**
-	 * A while for tmux to answer, from the last reply on: a client whose commands tmux leaves unanswered ends, for
-	 * the replies after them could not be told apart any more.
+	 * A while for tmux to answer the first line that waits, from the last reply on, unless that line may take its time:
+	 * a client whose commands tmux leaves unanswered ends, for the replies after them could not be told apart any more.
 	 */
-	#wait(): Timer {
-		return setTimeout(() => {
-			this.#unanswered = !this.#over;
-			this.#stop("tmux did not answer");
-		}, TIMEOUT_MS);
+	#wait(): void {
+		clearTimeout(this.#waiting);
+		const first = this.#pending[0];
+		this.#waiting =
+			first && !first.patient
+				? setTimeout(() => {
+						this.#unanswered = !this.#over;
+						this.#stop("tmux did not answer");
+					}, TIMEOUT_MS)
+				: undefined;
+	}
+
+	/** Whether it ended, or is ending: what is sent now fails. */
+	get isOver(): boolean {
+		return this.#over;
+	}
+
+	/** Gives up on what tmux has not answered, as on a command that takes too long for those who waited for it. */
+	abandon(why: string): void {
+		this.#stop(why);
 	}
 
 	/**
@@ -215,14 +243,11 @@ export class TmuxControl {
 		const pending = this.#pending[0];
 		if (!pending) return;
 		pending.replies.push(reply);
-		clearTimeout(this.#waiting);
-		this.#waiting = undefined;
-		if (pending.expecting(pending.replies)) this.#waiting = this.#wait();
-		else {
+		if (!pending.expecting(pending.replies)) {
 			this.#pending.shift();
-			if (this.#pending.length > 0) this.#waiting = this.#wait();
 			pending.settled?.(pending.replies);
 			pending.done.resolve(pending.replies);
 		}
+		this.#wait();
 	}
 }

@@ -96,6 +96,7 @@ const BASE_CAPABILITIES: TerminalCapabilities = {
 	styledUnderlines: false,
 	italics: true,
 	glyphs: false,
+	ambiguousNarrow: false,
 };
 
 /** Printable text of a bare key id (`a`, `space`, `shift+a`), if it produces any. */

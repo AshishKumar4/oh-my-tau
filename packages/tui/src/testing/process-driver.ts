@@ -64,9 +64,11 @@ export async function startProcessDriver(
 	const started = driver.start();
 	const answers = typeof replies === "string" ? replies : replies(output.join(""));
 	feed(`${answers}\x1b[?62c\x1b[?62c\x1b[?62c`);
+	// The width of characters of ambiguous width, as a terminal that draws them narrow answers it, with its batch's DA1.
+	feed("\x1b[1;1R\x1b[1;10R\x1b[?62c");
 	const emojiProbe = output.some(chunk => chunk.includes(EMOJI_PROBE));
 	if (emojiProbe) feed("\x1b[1;1R\x1b[1;3R\x1b[?62c");
-	const expectedQueries = emojiProbe ? 3 : 1;
+	const expectedQueries = emojiProbe ? 5 : 3;
 	for (let turn = 0; output.join("").split("\x1b[6n").length - 1 < expectedQueries; turn++) {
 		if (turn > 1000) throw new Error("the driver never queried the cursor position");
 		await Promise.resolve();

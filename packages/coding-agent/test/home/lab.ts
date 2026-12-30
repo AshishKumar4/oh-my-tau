@@ -91,11 +91,14 @@ export class Lab implements AsyncDisposable {
 		return Array.isArray(value) ? value : [];
 	}
 
-	/** The workspace opening the pane `listed` in a process of its own, which tells how it went in `events`. */
+	/**
+	 * The workspace opening the pane `listed` in a process of its own, as the phone's view of one pane does, which tells
+	 * how it went in `events`.
+	 */
 	openPane(listed: TerminalPane, size = { columns: 100, rows: 30 }) {
 		const file = this.path(`events-${this.#events++}`);
 		fs.writeFileSync(file, "");
-		const open = ["open", JSON.stringify(listed), file, String(size.columns), String(size.rows)];
+		const open = ["view", JSON.stringify(listed), file, String(size.columns), String(size.rows)];
 		const child = Bun.spawn([process.execPath, FIXTURE, ...open], {
 			env: this.env,
 			stdout: "ignore",
@@ -114,17 +117,18 @@ export class Lab implements AsyncDisposable {
 
 	/** Ends the servers of the test, which must not have crashed meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
-		for (const label of this.#labels) await this.#watch.watch(label);
-		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
 		try {
-			await this.#watch.check();
+			await this.#watch.end(this.#labels);
 		} finally {
 			await this.#dir.remove();
 		}
 	}
 }
 
-/** A terminal, and what a person sees on it. A `rate` in bytes a second makes it as slow to take output as SSH. */
+/**
+ * A terminal, and what a person sees on it. A `rate` in bytes a second makes it as slow to take output as SSH. One
+ * that `answers` tells where its cursor is when asked, as terminals do, its characters of ambiguous width narrow.
+ */
 export class Pty implements AsyncDisposable {
 	readonly terminal: Bun.Terminal;
 	readonly #screen: VirtualTerminal;
@@ -132,9 +136,16 @@ export class Pty implements AsyncDisposable {
 	readonly copies: string[] = [];
 	/** How many bytes the terminal got. */
 	received = 0;
+	/** All the terminal got, as text: what it drew at any time, also what it drew over since. */
+	written = "";
+	readonly #decoder = new TextDecoder();
 
-	constructor(cols = 80, rows = 20, rate?: number) {
+	constructor(cols = 80, rows = 20, rate?: number, answers = false) {
 		this.#screen = new VirtualTerminal({ cols, rows, scrollback: 0 });
+		if (answers)
+			this.#screen.onData(data => {
+				if (/^\x1b\[\d+;\d+R$/.test(data)) this.terminal.write(data);
+			});
 		this.#screen.onString((kind, body) => {
 			const [, data] = /^52;[^;]*;([A-Za-z0-9+/=]*)$/.exec(kind === "osc" ? body : "") ?? [];
 			if (data !== undefined) this.copies.push(Buffer.from(data, "base64").toString("utf8"));
@@ -144,6 +155,7 @@ export class Pty implements AsyncDisposable {
 			rows,
 			data: (_terminal, data) => {
 				this.received += data.length;
+				this.written += this.#decoder.decode(data, { stream: true });
 				this.#screen.write(data);
 				// Nothing more is read meanwhile: the PTY fills up, and the writer waits, as for a slow terminal.
 				if (rate) Bun.sleepSync((data.length / rate) * 1000);

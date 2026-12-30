@@ -3,7 +3,7 @@
  * program's as far as it asked for it, as in tmux; Home's for selecting and scrolling where it did not. Coordinates are
  * the pane's own, so that it can stand anywhere on the screen.
  */
-import type { Accessor, KeyEvent } from "@oh-my-pi/pi-tui";
+import type { Accessor } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
@@ -11,7 +11,7 @@ import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { MULTI_CLICK_MS } from "@oh-my-pi/pi-tui/text/words";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { type BufferLine, type BufferView, type SgrOptions, styledRow, type Terminal } from "@oh-my-pi/pi-utils/vterm";
-import type { OpenPane } from "../../../home/workspace";
+import type { ShownPane } from "../../../home/workspace";
 import { locate, markOf, type Range, rangeOf, type Span, spanAt, textOf, type Unit } from "./selection";
 
 /** How many rows one turn of the wheel scrolls. */
@@ -23,7 +23,10 @@ const RESET = "\x1b[0m";
 /** What a pane shows in the room it has: styled rows, and the cursor where it is in view. */
 export interface PaneView {
 	rows: string[];
+	/** The cursor, as the program shows it: none while it hides it, or the view shows history. */
 	cursor?: { row: number; col: number };
+	/** Where the cursor is, shown or not: what of the pane a view smaller than it follows. */
+	focus?: { row: number; col: number };
 	/** Whether it shows the pane's screen as it is now: a picture of it, not its history. */
 	isLive: boolean;
 	/** Whether a picture of the pane is there at all. */
@@ -57,7 +60,15 @@ export class Selections {
 		if (this.#owner !== owner) this.#owner?.unselect();
 		this.#owner = owner;
 	}
+
+	/** `owner` is gone, and holds nothing any more. */
+	release(owner: PaneScreen): void {
+		if (this.#owner === owner) this.#owner = undefined;
+	}
 }
+
+/** Sends a mouse event to the pane's program at its cell `x`, `y`, which gets it as it asked, or not if it did not. */
+export type SendMouse = (event: MouseEvent, x: number, y: number) => void;
 
 interface Selection {
 	readonly buffer: BufferView;
@@ -84,8 +95,14 @@ type Gesture =
 			readonly y: number;
 			readonly program: boolean;
 	  }
-	/** A selection being made. */
-	| { readonly kind: "select" };
+	/** A selection being made, from a cell of the view to the cell the mouse is at, in `unit`s. */
+	| {
+			readonly kind: "select";
+			readonly from: { readonly row: number; readonly col: number };
+			to: { row: number; col: number };
+			readonly unit: Unit;
+			readonly block: boolean;
+	  };
 
 /** Whether two spans are the same columns of the same line. */
 function same(a: Span, b: Span): boolean {
@@ -93,19 +110,15 @@ function same(a: Span, b: Span): boolean {
 }
 
 export class PaneScreen {
-	readonly pane: OpenPane;
+	readonly pane: ShownPane;
 	readonly #selections: Selections;
+	readonly #send: SendMouse;
 	readonly #sgr: SgrOptions;
 	readonly #version = signal(0);
 	#terminal: Terminal | undefined;
 	/** What the last view drew, and what the user sees: the view of the last frame that went to the terminal. */
 	#composed = NO_GEOMETRY;
 	#seen = NO_GEOMETRY;
-	/**
-	 * The mouse on a picture the pane has replaced since, and all that came after it: they wait for a frame of the new
-	 * picture, in their order, the mouse for the same cells.
-	 */
-	#queued: { readonly mouse?: MouseEvent; readonly pass: () => void }[] = [];
 	/** How many rows above the live screen the view shows; 0 follows the pane. Above, it stays on the same line. */
 	#scroll = 0;
 	#viewLine: { line: BufferLine; at: number } | undefined;
@@ -115,9 +128,10 @@ export class PaneScreen {
 	#edge: { row: number; col: number } | undefined;
 	#edgeTimer: Timer | undefined;
 
-	constructor(pane: OpenPane, selections: Selections, sgr: SgrOptions = {}) {
+	constructor(pane: ShownPane, selections: Selections, send: SendMouse, sgr: SgrOptions = {}) {
 		this.pane = pane;
 		this.#selections = selections;
+		this.#send = send;
 		this.#sgr = sgr;
 	}
 
@@ -128,11 +142,15 @@ export class PaneScreen {
 
 	/** Whether a press of the mouse is still going on: what follows it is the pane's wherever it is. */
 	get isHolding(): boolean {
-		const last = this.#queued.findLast(
-			({ mouse }) =>
-				mouse && (mouse.action === "press" || mouse.action === "release") && !mouse.button.startsWith("wheel"),
-		);
-		return last ? last.mouse?.action === "press" : this.#gesture !== undefined;
+		return this.#gesture !== undefined;
+	}
+
+	/**
+	 * Whether what the user sees of it is of a picture it has replaced since: its lines are gone, the cells are where
+	 * they were, and the mouse waits for a frame of the new one.
+	 */
+	get isReplaced(): boolean {
+		return this.pane.terminal !== undefined && this.#seen.terminal !== this.pane.terminal;
 	}
 
 	/** The mouse reports Home needs of the terminal: drags always, to select; all motion when the program asked for it. */
@@ -186,55 +204,49 @@ export class PaneScreen {
 		}
 		this.#composed = { terminal, shown, drawn, first, left, top };
 		const isLive = this.#scroll === 0;
-		const seen = isLive && terminal.modes.cursorVisible;
-		const cursor = seen ? { row: cursorY - top, col: cursorX - left } : undefined;
-		return cursor && cursor.row < rows && cursor.col < columns
-			? { rows: texts, cursor, isLive, hasPicture: true }
-			: { rows: texts, isLive, hasPicture: true };
+		const focus = { row: cursorY - top, col: cursorX - left };
+		const seen = isLive && terminal.modes.cursorVisible && focus.row < rows && focus.col < columns;
+		return seen
+			? { rows: texts, cursor: focus, focus, isLive, hasPicture: true }
+			: { rows: texts, focus, isLive, hasPicture: true };
 	}
 
-	/** The last view went to the terminal: what the mouse points at and what is copied are of it from now on. */
+	/**
+	 * The last view went to the terminal: what the mouse points at and what is copied are of it from now on. A
+	 * selection being made on a picture that another took the place of goes on in that one, at the same cells.
+	 */
 	commit(): void {
 		this.#seen = this.#composed;
-		if (this.#seen.terminal !== this.pane.terminal) return;
-		for (const { pass } of this.#queued.splice(0)) pass();
+		const gesture = this.#gesture;
+		const buffer = this.#seen.terminal?.buffer.active;
+		if (gesture?.kind !== "select" || !buffer || this.#selection?.buffer === buffer) return;
+		this.#select(gesture.from.row, gesture.from.col, gesture.unit, gesture.block);
+		this.#extend(gesture.to.row, gesture.to.col);
 	}
 
-	/** The user leaves the pane: what still waits for a frame reaches it first, in its order. */
+	/** It is not shown any more: nothing goes on of it, a drag past its edge and its selection neither. */
 	close(): void {
-		this.#seen = { ...this.#composed, terminal: this.pane.terminal };
-		for (const { pass } of this.#queued.splice(0)) pass();
-		this.pane.close();
+		this.#stopEdge();
+		this.#gesture = undefined;
+		this.#selections.release(this);
 	}
 
-	key(event: Pick<KeyEvent, "id" | "text" | "kind">): void {
-		if (event.kind === "release") return;
-		if (this.#queued.length > 0) return void this.#queued.push({ pass: () => this.key(event) });
+	/** What the user types goes to the pane: a press held back goes first, and the view comes back to the live screen. */
+	typing(): void {
 		this.#passHeld();
 		this.#typed();
-		this.pane.key(event);
 	}
 
-	paste(text: string): void {
-		if (this.#queued.length > 0) return void this.#queued.push({ pass: () => this.paste(text) });
-		this.#passHeld();
-		this.#typed();
-		this.pane.paste(text);
-	}
-
-	/** A mouse event at `row`, `col` of what {@link view} drew, which may be past its edges while a press goes on. */
+	/**
+	 * A mouse event at `row`, `col` of what {@link view} drew, which may be past its edges while a press goes on; of
+	 * the picture the user sees, which a replaced one waits for.
+	 */
 	mouse(event: MouseEvent, row: number, col: number): void {
-		// What the user saw is of a picture the pane has replaced: its lines are gone, the cells are where they were.
-		const replaced = this.pane.terminal !== undefined && this.#seen.terminal !== this.pane.terminal;
-		if (replaced || this.#queued.length > 0) {
-			this.#queued.push({ mouse: event, pass: () => this.mouse(event, row, col) });
-			return;
-		}
 		const terminal = this.#follow();
 		const x = col + this.#seen.left;
 		const y = row + this.#seen.top;
-		// Before the pane first showed, what its program asks for is not known: the event waits in line for it.
-		if (!terminal) return this.pane.mouse(event, x, y);
+		// Before the pane first showed, what its program asks for is not known.
+		if (!terminal) return;
 		const asked = terminal.modes.mouseTrackingMode !== "none";
 		const gesture = this.#gesture;
 		if (event.button.startsWith("wheel")) {
@@ -248,7 +260,7 @@ export class PaneScreen {
 			}
 			if (asked) {
 				this.#passHeld();
-				return this.pane.mouse(event, x, y);
+				return this.#send(event, x, y);
 			}
 			if (lines) this.#scrollBy(lines);
 			return;
@@ -256,7 +268,7 @@ export class PaneScreen {
 		if (event.action === "press") return this.#press(event, row, col, x, y, terminal);
 		if (gesture) return this.#follows(gesture, event, row, col, x, y);
 		// Motion with no press of Home's: of all motion, which the program asked for.
-		if (asked) this.pane.mouse(event, x, y);
+		if (asked) this.#send(event, x, y);
 	}
 
 	/** Lets go of the selection, as another pane takes it. */
@@ -337,7 +349,7 @@ export class PaneScreen {
 		const gesture = this.#gesture;
 		if (gesture?.kind !== "held" || !gesture.program) return;
 		this.#gesture = { kind: "program" };
-		this.pane.mouse(gesture.press, gesture.x, gesture.y);
+		this.#send(gesture.press, gesture.x, gesture.y);
 	}
 
 	#press(event: MouseEvent, row: number, col: number, x: number, y: number, terminal: Terminal): void {
@@ -351,7 +363,7 @@ export class PaneScreen {
 		if (event.button !== "left") {
 			if (!program) return;
 			this.#gesture = { kind: "program" };
-			return this.pane.mouse(event, x, y);
+			return this.#send(event, x, y);
 		}
 		// Alt selects a block, also of a program that asked for drags; a program that asked for clicks alone cannot
 		// use a drag, which selects. Either way the press waits to see whether the mouse moves.
@@ -361,7 +373,7 @@ export class PaneScreen {
 		}
 		if (program) {
 			this.#gesture = { kind: "program" };
-			return this.pane.mouse(event, x, y);
+			return this.#send(event, x, y);
 		}
 		// Home's own clicks: one selects from a cell on, two a word, three a line.
 		const shown = this.#lineAt(row);
@@ -378,7 +390,7 @@ export class PaneScreen {
 	#follows(gesture: Gesture, event: MouseEvent, row: number, col: number, x: number, y: number): void {
 		const released = event.action === "release" || event.button === "none";
 		if (gesture.kind === "program") {
-			this.pane.mouse(event, x, y);
+			this.#send(event, x, y);
 			if (event.action === "release") this.#gesture = undefined;
 			return;
 		}
@@ -386,8 +398,8 @@ export class PaneScreen {
 			if (released) {
 				this.#gesture = undefined;
 				if (!gesture.program) return;
-				this.pane.mouse(gesture.press, gesture.x, gesture.y);
-				return this.pane.mouse(event, x, y);
+				this.#send(gesture.press, gesture.x, gesture.y);
+				return this.#send(event, x, y);
 			}
 			// It moved to another cell: a selection from where it was pressed.
 			if (row === gesture.row && col === gesture.col) return;
@@ -403,17 +415,19 @@ export class PaneScreen {
 
 	#select(row: number, col: number, unit: Unit, block: boolean): void {
 		const shown = this.#lineAt(row);
-		const buffer = this.#terminal?.buffer.active;
+		// Of the picture the user saw, a later one taking its place or not: its lines are those they pressed on.
+		const buffer = this.#seen.terminal?.buffer.active;
 		if (!shown || !buffer) return;
 		const anchor = this.#spanAt(shown.line, col, unit);
 		this.#selection = { buffer, anchor, focus: anchor, unit, block, at: { anchor: shown.at, focus: shown.at } };
-		this.#gesture = { kind: "select" };
+		this.#gesture = { kind: "select", from: { row, col }, to: { row, col }, unit, block };
 		this.#selections.take(this);
 		this.#changed();
 	}
 
 	/** The selection goes on to `row`, `col`; at the top or bottom edge, the view scrolls on while it stays there. */
 	#extend(row: number, col: number): void {
+		if (this.#gesture?.kind === "select") this.#gesture.to = { row, col };
 		const selection = this.#selection;
 		const shown = this.#lineAt(row);
 		if (!selection || !shown) return;

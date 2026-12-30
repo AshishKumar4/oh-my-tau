@@ -55,8 +55,8 @@ function setup(options: Partial<ProcessInputOptions> = {}) {
 	const out = () => writes.join("");
 	const ids = () => received.map(event => (event.type === "key" ? event.key.id : event.type));
 	const backgroundQueries = () => writes.filter(write => write.includes("\x1b]11;?")).length;
-	/** Answer the three startup sentinels (keyboard, background, modes). */
-	const settle = () => feed(DA1, DA1, DA1);
+	/** Answer the four startup sentinels (keyboard, background, modes, the width of ambiguous characters). */
+	const settle = () => feed(DA1, DA1, DA1, DA1);
 	return {
 		clock,
 		stdin,
@@ -106,7 +106,8 @@ describe("ProcessTerminalInput lifecycle", () => {
 		// No focus reporting; image support comes from the identity and SIXEL geometry, never a Kitty graphics probe.
 		expect(out).not.toContain("\x1b[?1004h");
 		expect(out).not.toContain("\x1b_G");
-		expect(out.match(/\x1b\[c/g)).toHaveLength(3);
+		expect(out.match(/\x1b\[c/g)).toHaveLength(4);
+		expect(out).toContain(`\x1b[6n${AMBIGUOUS}\x1b[6n\x1b[c`);
 		// Every query of the batch sits between the guard's begin and end.
 		expect(out.indexOf("\x1b[28m\x1b[?7h\x1b8")).toBeGreaterThan(out.lastIndexOf("\x1b[c"));
 		h.settle();
@@ -448,7 +449,8 @@ describe("ProcessTerminalInput probe replies", () => {
 		const h = begin();
 		const position = h.input.queryCursor();
 		expect(h.out()).toContain("\x1b[6n");
-		h.bytes("\x1b[12;40R");
+		// The width probe's two reports come first, as asked first.
+		h.bytes("\x1b[3;1R\x1b[3;10R\x1b[12;40R");
 		expect(await position).toEqual({ row: 11, col: 39 });
 		const silent = h.input.queryCursor();
 		h.clock.advance(500);
@@ -784,6 +786,70 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(h.received).toEqual([]);
 		expect(begin({ env: TMUX }).out()).not.toContain("\x1b_25a1;");
 		expect(begin({ env: { PI_NO_GLYPH_PROTOCOL: "1" } }).out()).not.toContain("\x1b_25a1;");
+	});
+});
+
+/** The characters of ambiguous width the startup probe prints, as it asks. */
+const AMBIGUOUS = "─│▎…→éαЖ°";
+
+describe("ProcessTerminalInput width of characters of ambiguous width", () => {
+	/** Started, the probe's reports answered with the column after it, as a terminal reports it (from 1). */
+	async function reported(after: number | undefined, options: Partial<ProcessInputOptions> = {}) {
+		const h = setup(options);
+		const done = h.input.start();
+		h.feed(DA1, DA1, DA1);
+		if (after !== undefined) h.feed(`\x1b[4;1R\x1b[4;${after}R`);
+		h.feed(DA1);
+		await done;
+		return h;
+	}
+
+	it("prints its sample concealed with the startup probes, put back and erased, waiting for none of it", async () => {
+		const h = setup();
+		const done = h.input.start();
+		const out = h.out();
+		const sample = out.indexOf(`\x1b[6n${AMBIGUOUS}\x1b[6n`);
+		expect(sample).toBeGreaterThan(out.indexOf("\x1b7\x1b[?7l\x1b[8m"));
+		expect(out.indexOf("\x1b[28m\x1b[?7h\x1b8\x1b[18X")).toBeGreaterThan(sample);
+		// Started on the other answers alone: a terminal that answers no cursor report holds up nothing.
+		h.feed(DA1, DA1, DA1);
+		await done;
+		expect(h.input.capabilities.ambiguousNarrow).toBe(false);
+	});
+
+	it("counts them sure once the terminal drew them narrow, and goes on counting them unsure when it drew them wide", async () => {
+		const narrow = await reported(10);
+		expect(narrow.input.capabilities.ambiguousNarrow).toBe(true);
+		expect(narrow.capabilities.at(-1)?.ambiguousNarrow).toBe(true);
+		const wide = await reported(19);
+		expect(wide.input.capabilities.ambiguousNarrow).toBe(false);
+		const silent = await reported(undefined);
+		expect(silent.input.capabilities.ambiguousNarrow).toBe(false);
+	});
+
+	it("asks a multiplexer too, which answers for its own grid", async () => {
+		const h = await reported(10, { env: TMUX });
+		expect(h.out()).toContain(`\x1b[6n${AMBIGUOUS}\x1b[6n`);
+		expect(h.input.capabilities.ambiguousNarrow).toBe(true);
+	});
+
+	it("goes on counting them unsure when the answer comes after its time", async () => {
+		const h = setup();
+		const done = h.input.start();
+		h.feed(DA1, DA1, DA1);
+		await done;
+		h.clock.advance(5000);
+		h.feed("\x1b[4;1R\x1b[4;10R", DA1);
+		expect(h.input.capabilities.ambiguousNarrow).toBe(false);
+		expect(h.received).toEqual([]);
+	});
+
+	it("ignores a width measured against the right edge", async () => {
+		const h = setup();
+		const done = h.input.start();
+		h.feed(DA1, DA1, DA1, "\x1b[4;90R\x1b[4;99R", DA1);
+		await done;
+		expect(h.input.capabilities.ambiguousNarrow).toBe(false);
 	});
 });
 

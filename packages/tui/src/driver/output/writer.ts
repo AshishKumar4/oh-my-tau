@@ -56,6 +56,7 @@ import {
 	SYNC_END,
 	up,
 } from "./ansi";
+import { changedColumns, type RowCells, rowCells } from "./cells";
 import { planRegionScroll, planShift } from "./shift";
 
 /** Where frames go: the terminal's output stream. */
@@ -130,6 +131,8 @@ export interface FrameWriterOptions {
 	 * replays history instead of trusting the damaged copy.
 	 */
 	readonly growsBeforeResize?: () => boolean;
+	/** The terminal draws characters of ambiguous width narrow, as a probe found: they are as sure as any. */
+	readonly ambiguousNarrow?: () => boolean;
 	/** Initial {@link FrameWriter.setResizeScrollback} policy. Default `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
 	/** Quiet window ending a resize burst, in ms. Default 100. */
@@ -251,6 +254,10 @@ export class FrameWriter {
 	#altAnchors = false;
 	#altShownGraphics = false;
 	#altNormalized = new Map<string, NormalizedRow>();
+	/** The cells of rows on the alternate screen, by their normalized text, at the width and epoch of the above. */
+	#altCells = new Map<string, RowCells | undefined>();
+	/** Whether {@link #altCells} counted characters of ambiguous width as sure. */
+	#altCellsNarrow = false;
 	#altNormalizedWidth = 0;
 	#altNormalizedEpoch = widthEpoch();
 
@@ -936,15 +943,16 @@ export class FrameWriter {
 		const damaged = this.#altShown && (anchors || hadAltAnchors) ? rasterDamage(shown, next) : undefined;
 		this.#altAnchors = anchors;
 		let baseline = shown;
-		if (
+		// Rows of text alone, before and now: what is on screen is known cell by cell.
+		const isText =
 			this.#altShown !== null &&
 			!anchors &&
 			!hadAltAnchors &&
 			!placements &&
 			!hadAltPlacements &&
 			!altGraphics &&
-			!this.#altShownGraphics
-		) {
+			!this.#altShownGraphics;
+		if (isText) {
 			const scroll = planRegionScroll(shown, next);
 			if (scroll) {
 				const { top } = scroll;
@@ -965,11 +973,27 @@ export class FrameWriter {
 			}
 		}
 		this.#altShownGraphics = altGraphics;
+		// What a probe learned since counts from now on: rows known before are known anew.
+		const ambiguousNarrow = this.#options.ambiguousNarrow?.() ?? false;
+		const knownCells = prevNorm && this.#altCellsNarrow === ambiguousNarrow ? this.#altCells : undefined;
+		this.#altCellsNarrow = ambiguousNarrow;
+		const cells = new Map<string, RowCells | undefined>();
+		const cellsOf = (text: string) => {
+			if (!cells.has(text))
+				cells.set(text, knownCells?.has(text) ? knownCells.get(text) : rowCells(text, width, ambiguousNarrow));
+			return cells.get(text);
+		};
 		for (let row = 0; row < height; row++) {
 			const text = next[row]!;
 			if (this.#altShown && baseline[row] === text && !damaged?.[row]) continue;
-			body += `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
+			const whole = `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
+			// Only the columns that changed, where that is shorter than the whole row.
+			const before = isText ? cellsOf(baseline[row] ?? "") : undefined;
+			const after = before && cellsOf(text);
+			const changed = after ? changedColumns(before, after, row) : whole;
+			body += changed.length < whole.length ? changed : whole;
 		}
+		this.#altCells = cells;
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
 		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";

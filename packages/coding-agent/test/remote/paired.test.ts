@@ -212,7 +212,7 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 		const events = home.path("home-events");
 		fs.writeFileSync(events, "");
 		const homeView = Bun.spawn(
-			[process.execPath, FIXTURE, "open", JSON.stringify({ id: pane.id, pid: pane.pid }), events, "80", "24"],
+			[process.execPath, FIXTURE, "view", JSON.stringify({ id: pane.id, pid: pane.pid }), events, "80", "24"],
 			{ env: home.env, stdout: "ignore", stderr: "inherit" },
 		);
 		try {
