@@ -40,6 +40,7 @@
 - Sessions on Antigravity CLI no longer keep their whole history in memory: once omp's copy passes the compaction threshold it is cut at a boundary that calls no model and that only agy reads (agy keeps the conversation itself); a model switched in later still reads and compacts the whole history as before
 - A model fallback chain takes over once the quota retries of a model run out, instead of waiting for another credential of the same model
 - An MCP server signed in from another omp process connects with that login in sessions that were already running, instead of without credentials until a restart
+- `read` of a SQLite database shows INTEGER values past 2^53 exactly instead of rounded
 - Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 
 ## [19.4.5] - 2026-12-05
