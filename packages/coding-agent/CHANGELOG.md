@@ -27,6 +27,9 @@
 
 ### Fixed
 
+- An interactive session in a scope that stops once the kernel OOM-kills one of its processes (each tmux pane's) moves, after its first frame, into a systemd user scope of its own that keeps running, with what it has started; the shared daemon's scope keeps running after such a kill too
+- A session file deleted from outside while omp has it open is written again whole by the next entry, which would otherwise land in the deleted file or, before the first entry since opening, in a new file holding that entry alone; the history is streamed into the new file without a second copy in memory. A session deleted together with its directory stays deleted
+- An interactive session in a scope that stops once the kernel OOM-kills one of its processes (each tmux pane's) moves into a systemd user scope of its own that keeps running, with what it has started, before it loads its transcript (systemd-oomd then weighs the session apart from the pane's shell); the shared daemon's scope keeps running after such a kill too
 - Closing a terminal in Home no longer fails for a window whose panes were split out of order
 
 - Confirmations raised by extensions, a reached plan reserve, `/goal drop` and leaving plan mode can be answered by a remote user of the session, as its questions already could

@@ -1,38 +1,85 @@
 //! Moving this process into a systemd user scope of its own.
 //!
-//! A process starts in its parent's cgroup. A process that outlives its
-//! parent and serves others (the omp daemon, started by whichever session
-//! needed it first) would share that parent's fate: whatever stops or kills
-//! the parent's cgroup, such as systemd-oomd under memory pressure or a scope
-//! a terminal closes, takes it down too. [`enter_user_scope`] asks the user's
-//! service manager for a transient scope holding this process and the
-//! children it has started (a re-executed image keeps its children); children
-//! it starts later are born there.
+//! A process starts in its parent's cgroup and shares that cgroup's fate.
+//! Two omp processes should not:
+//!
+//! - The omp daemon outlives the session that started it and serves others;
+//!   whatever stops or kills that session's cgroup, such as systemd-oomd under
+//!   memory pressure or a scope a terminal closes, would take it down too.
+//!   [`enter_user_scope`] always moves it.
+//! - An interactive session in a scope that stops once the kernel OOM-kills one
+//!   of its processes: tmux puts each pane in a `tmux-spawn-*.scope` with the
+//!   default `OOMPolicy=stop`. omp makes the commands it runs the kernel's
+//!   first choice, and killing one would then stop the scope with omp in it.
+//!   [`leave_oom_stopping_scope`] moves it out of such a scope only.
+//!
+//! The process takes the children it has started along (the units it
+//! restored, a re-executed image's); children it starts later are born in the
+//! new scope. A scope made here keeps running when the kernel kills one of its
+//! processes (`OOMPolicy=continue`), so the kernel's choice costs only the
+//! process it chose.
 
 use napi_derive::napi;
 
 use crate::task;
 
+/// How a request to run in a scope of its own ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum ScopeEntry {
+	/// The process runs in the requested scope: moved now, or already there
+	/// (a re-executed image keeps its cgroup).
+	#[napi(value = "entered")]
+	Entered,
+	/// It stays: the unit it runs in is not a scope that stops when the kernel
+	/// OOM-kills one of its processes.
+	#[napi(value = "unneeded")]
+	Unneeded,
+	/// It stays: no systemd user manager answers within a few seconds, or it
+	/// does not manage this process (off Linux, without a session bus, with no
+	/// systemd on it, a bus that stalls, a login session's scope).
+	#[napi(value = "unavailable")]
+	Unavailable,
+}
+
 /// Move this process into the transient systemd user scope `name` (ending in
-/// `.scope`), described as `description`.
-///
-/// Resolves true once the process is in that scope (also when it already
-/// was: a re-executed image keeps its cgroup), false where no systemd user
-/// manager answers within a few seconds: off Linux, without a session bus,
-/// with no systemd on it, or with a bus that stalls. The process then stays
-/// where it is.
+/// `.scope`), described as `description`, whatever unit it runs in now.
 ///
 /// # Errors
 /// When the manager is there but refuses the scope.
 #[napi]
-pub fn enter_user_scope(name: String, description: String) -> task::Promise<bool> {
-	task::blocking("user_scope.enter", (), move |_| platform::enter(&name, &description))
+pub fn enter_user_scope(name: String, description: String) -> task::Promise<ScopeEntry> {
+	task::blocking("user_scope.enter", (), move |_| {
+		platform::enter(&name, &description, Need::Always)
+	})
+}
+
+/// Move this process into the transient systemd user scope `name` (ending in
+/// `.scope`), described as `description`, when the scope it runs in stops
+/// once the kernel OOM-kills one of its processes (`OOMPolicy=stop`).
+///
+/// # Errors
+/// When the manager is there but cannot be read or refuses the scope.
+#[napi]
+pub fn leave_oom_stopping_scope(name: String, description: String) -> task::Promise<ScopeEntry> {
+	task::blocking("user_scope.leave_oom_stopping", (), move |_| {
+		platform::enter(&name, &description, Need::WhenOomStops)
+	})
+}
+
+/// When a process leaves the unit it runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+	Always,
+	WhenOomStops,
 }
 
 #[cfg(not(target_os = "linux"))]
 mod platform {
-	pub fn enter(_name: &str, _description: &str) -> napi::Result<bool> {
-		Ok(false)
+	use super::{Need, ScopeEntry};
+
+	pub fn enter(_name: &str, _description: &str, _need: Need) -> napi::Result<ScopeEntry> {
+		Ok(ScopeEntry::Unavailable)
 	}
 }
 
@@ -46,69 +93,126 @@ mod platform {
 		Connection, MatchRule, MessageStream,
 		connection::Builder,
 		message::Type,
-		zvariant::{OwnedObjectPath, Value},
+		zvariant::{OwnedObjectPath, OwnedValue, Value},
 	};
 
+	use super::{Need, ScopeEntry};
 	use crate::dbus_rt::run;
 
 	const SYSTEMD: &str = "org.freedesktop.systemd1";
 	const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 	const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
+	const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+	/// The manager's answer for a process outside every unit it loaded.
+	const NO_UNIT_FOR_PID: &str = "org.freedesktop.systemd1.NoUnitForPID";
+	const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
 	/// Bounds the whole move: connecting, authenticating, subscribing,
 	/// starting the unit and its job. A bus that stalls costs this, once.
 	const DEADLINE: Duration = Duration::from_secs(5);
 
-	pub fn enter(name: &str, description: &str) -> Result<bool> {
+	pub fn enter(name: &str, description: &str, need: Need) -> Result<ScopeEntry> {
 		let membership = std::fs::read_to_string("/proc/self/cgroup")
 			.map_err(|error| Error::from_reason(format!("read /proc/self/cgroup: {error}")))?;
 		// The unified hierarchy's line; a host without it has no scope to move
 		// into.
 		let Some(cgroup) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
-			return Ok(false);
+			return Ok(ScopeEntry::Unavailable);
 		};
 		if cgroup.rsplit('/').next() == Some(name) {
-			return Ok(true);
+			return Ok(ScopeEntry::Entered);
 		}
 		let properties: Vec<(&str, Value<'_>)> = vec![
 			("Description", Value::from(description)),
 			("PIDs", Value::from(own_tree(cgroup)?)),
 			// Forget the scope once its processes are gone, failed or not.
 			("CollectMode", Value::from("inactive-or-failed")),
+			// The kernel's OOM choice costs the process it chose, not the scope.
+			("OOMPolicy", Value::from("continue")),
 		];
 		let attempt = async {
-			match tokio::time::timeout(DEADLINE, start(name, properties)).await {
-				Ok(entered) => entered,
-				Err(_) => Ok(false),
+			match tokio::time::timeout(DEADLINE, start(name, properties, need)).await {
+				Ok(entry) => entry,
+				Err(_) => Ok(ScopeEntry::Unavailable),
 			}
 		};
 		run(attempt)
 			.map_err(|error| Error::from_reason(format!("StartTransientUnit {name}: {error}")))
 	}
 
-	/// Connect to the session bus and start the scope; false where no
-	/// systemd user manager is there to ask.
-	async fn start(name: &str, properties: Vec<(&str, Value<'_>)>) -> zbus::Result<bool> {
+	/// Connect to the session bus and start the scope where `need` asks for
+	/// it.
+	async fn start(
+		name: &str,
+		properties: Vec<(&str, Value<'_>)>,
+		need: Need,
+	) -> zbus::Result<ScopeEntry> {
 		let connect = async { Builder::session()?.build().await };
 		let connection = match connect.await {
 			Ok(connection) => connection,
-			Err(zbus::Error::Address(_)) => return Ok(false),
+			Err(zbus::Error::Address(_)) => return Ok(ScopeEntry::Unavailable),
 			Err(zbus::Error::Connection(source, _) | zbus::Error::InputOutput(source))
 				if source.kind() == std::io::ErrorKind::NotFound =>
 			{
-				return Ok(false);
+				return Ok(ScopeEntry::Unavailable);
 			},
 			Err(error) => return Err(error),
 		};
+		if need == Need::WhenOomStops {
+			match stops_on_oom(&connection).await {
+				Ok(true) => {},
+				Ok(false) => return Ok(ScopeEntry::Unneeded),
+				Err(error) if answers_absent(&error) => return Ok(ScopeEntry::Unavailable),
+				Err(error) => return Err(error),
+			}
+		}
 		match start_scope(&connection, name, properties).await {
-			Ok(result) if result == "done" => Ok(true),
+			Ok(result) if result == "done" => Ok(ScopeEntry::Entered),
 			Ok(result) => Err(zbus::Error::Failure(format!("the scope's start job ended {result}"))),
-			Err(zbus::Error::MethodError(error, ..))
-				if error.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
-			{
-				Ok(false)
-			},
+			Err(error) if answers_absent(&error) => Ok(ScopeEntry::Unavailable),
 			Err(error) => Err(error),
 		}
+	}
+
+	/// The manager is not on the bus, or does not manage this process.
+	fn answers_absent(error: &zbus::Error) -> bool {
+		matches!(error, zbus::Error::MethodError(name, ..)
+			if name.as_str() == SERVICE_UNKNOWN || name.as_str() == NO_UNIT_FOR_PID)
+	}
+
+	/// Whether this process runs in a scope that stops when the kernel
+	/// OOM-kills one of its processes. Only a scope is left: a service's
+	/// process belongs to it.
+	async fn stops_on_oom(connection: &Connection) -> zbus::Result<bool> {
+		let unit: OwnedObjectPath = connection
+			.call_method(
+				Some(SYSTEMD),
+				SYSTEMD_PATH,
+				Some(SYSTEMD_MANAGER),
+				"GetUnitByPID",
+				&(std::process::id(),),
+			)
+			.await?
+			.body()
+			.deserialize()?;
+		let id = string_property(connection, &unit, "org.freedesktop.systemd1.Unit", "Id").await?;
+		if !id.ends_with(".scope") {
+			return Ok(false);
+		}
+		let policy =
+			string_property(connection, &unit, "org.freedesktop.systemd1.Scope", "OOMPolicy").await?;
+		Ok(policy == "stop")
+	}
+
+	async fn string_property(
+		connection: &Connection,
+		unit: &OwnedObjectPath,
+		interface: &str,
+		property: &str,
+	) -> zbus::Result<String> {
+		let reply = connection
+			.call_method(Some(SYSTEMD), unit, Some(PROPERTIES), "Get", &(interface, property))
+			.await?;
+		Ok(String::try_from(reply.body().deserialize::<OwnedValue>()?)?)
 	}
 
 	/// Start the scope and wait for its start job, which moves the processes:
