@@ -259,7 +259,7 @@ export class HubClient {
 	}
 
 	/**
-	 * What the user did in `view`, in order: each item to the pane of the view, or behind the newest command whose number
+	 * What the user did in `view`, in order: each item to the pane they saw there, or behind the newest command whose number
 	 * is above `seen`, the last one whose outcome the user could see. A client without `seen` numbers no commands.
 	 */
 	input(view: PaneView, input: readonly unknown[], seen: unknown): void {
@@ -268,7 +268,7 @@ export class HubClient {
 			if (this.#waiting + bytesOf(item) > WAITING_INPUT) return view.tooMuch();
 			const latest = this.#latest;
 			const to: Recipient =
-				latest && typeof seen === "number" && seen < latest.n ? { behind: latest.ticket } : { pane: view.pane };
+				latest && typeof seen === "number" && seen < latest.n ? { behind: latest.ticket } : { pane: view.seen };
 			if (typeof item.c === "string") {
 				if (item.c && isCount(item.n)) this.#numbered(view, item.c, item.n, to);
 				continue;
@@ -1194,7 +1194,12 @@ export class Hub {
 				if (by === null) return {};
 				const peer = [...this.#peers.values()].find(({ sessionId }) => sessionId === by);
 				if (!peer) throw new Error("The session that supervises does not run");
-				await askToSupervise(peer.pid, { conversation, owned: typeof supervisor === "string", prior });
+				await askToSupervise(peer.pid, {
+					supervisor: by,
+					conversation,
+					owned: typeof supervisor === "string",
+					prior,
+				});
 				return {};
 			}
 			case "answer": {

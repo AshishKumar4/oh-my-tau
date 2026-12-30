@@ -4406,9 +4406,10 @@ class WireClient:
         params["token"] = token
         self._command("supervise_release", params)
 
-    def supervise_own(self, conversation: str, *, owned: bool, prior: str | None) -> None:
-        """The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only."""
+    def supervise_own(self, supervisor: str, conversation: str, *, owned: bool, prior: str | None) -> None:
+        """The owner's choice from outside, as `/supervise` is here: `supervisor`, the conversation open here, supervises the running conversation `conversation` too, or no longer (`owned` false); refused when another is open by now. `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only."""
         params: dict[str, object] = {}
+        params["supervisor"] = supervisor
         params["conversation"] = conversation
         params["owned"] = owned
         params["prior"] = prior

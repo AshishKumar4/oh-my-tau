@@ -269,7 +269,7 @@ export class SessionClient {
 			case "supervise_own": {
 				const supervisor = supervisorOf(session);
 				if (!supervisor) return rpcError(id, command.type, "This session cannot supervise");
-				await supervisor.change(command.conversation, command.owned, command.prior);
+				await supervisor.change(command);
 				const name = this.#nameOf(command.conversation);
 				this.#ctx.showStatus(command.owned ? `Supervising ${name} too.` : `No longer supervising ${name}.`);
 				return rpcSuccess(id, command.type);

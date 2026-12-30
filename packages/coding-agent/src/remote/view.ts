@@ -205,6 +205,10 @@ export class PaneView {
 	readonly #over = Promise.withResolvers<void>();
 	/** The pane it shows: the one opened, or the one tmux made active after that one ended. */
 	#pane: PaneRef;
+	/** The pane of the newest step the client acknowledged, or the one it named: what the user types is for that one. */
+	#seen: PaneRef;
+	/** The steps on the way that go on with another pane, oldest first. */
+	#moves: { readonly n: number; readonly pane: PaneRef }[] = [];
 	#showed = false;
 	/** The pane changed since the last step, which says so. */
 	#moved = false;
@@ -243,7 +247,7 @@ export class PaneView {
 		gone: () => void,
 	) {
 		this.v = v;
-		this.#pane = pane;
+		[this.#pane, this.#seen] = [pane, pane];
 		this.#link = link;
 		this.#view = workspace.view(pane, room, text => {
 			this.#clip = text;
@@ -307,9 +311,17 @@ export class PaneView {
 		}
 	}
 
-	/** The pane it shows, and what the user types in it goes to unless a command before decides otherwise. */
+	/** The pane it shows. */
 	get pane(): PaneRef {
 		return this.#pane;
+	}
+
+	/**
+	 * The pane the user has seen, which what they type goes to unless a command before decides otherwise. While the step
+	 * with another one is on its way, that is still the one that ended: what was typed for it goes nowhere.
+	 */
+	get seen(): PaneRef {
+		return this.#seen;
 	}
 
 	/**
@@ -387,6 +399,10 @@ export class PaneView {
 	}
 
 	#ack(n: number): void {
+		for (let next = this.#moves[0]; next && next.n <= n; next = this.#moves[0]) {
+			this.#seen = next.pane;
+			this.#moves.shift();
+		}
 		this.#window.ack(n, performance.now());
 		this.#watchStall();
 		this.#next();
@@ -434,6 +450,7 @@ export class PaneView {
 		if (Object.keys(step).length === 0) return;
 		this.#sentAt = now;
 		const n = ++this.#n;
+		if (step.pane) this.#moves.push({ n, pane: this.#pane });
 		this.#window.sent(n, now);
 		this.#watchStall();
 		this.#link.send({ v: this.v, n, ...step });

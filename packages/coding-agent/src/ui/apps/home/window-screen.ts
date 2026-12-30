@@ -190,7 +190,9 @@ export class WindowScreen {
 		this.#composed = { places, active: layout.active, layout };
 		const isLive = [...views.values()].every(view => view.isLive);
 		const hasPicture = active !== undefined && views.get(active.id)?.hasPicture === true;
-		const cursor = active && at && { row: at.row + active.top - top, col: at.col + active.left - left };
+		// Shown only where the program shows it, and the view is of the live screen.
+		const shown = active && views.get(active.id)?.cursor;
+		const cursor = shown && { row: shown.row + active.top - top, col: shown.col + active.left - left };
 		return cursor && cursor.row >= 0 && cursor.row < rows && cursor.col >= 0 && cursor.col < columns
 			? { rows: drawn, cursor, isLive, hasPicture, places }
 			: { rows: drawn, isLive, hasPicture, places };

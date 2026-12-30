@@ -202,6 +202,34 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 		expect(view.ended).toBe("closed");
 	}, 60_000);
 
+	it("types into the pane it went on with only once the client has that pane's picture", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		const [other, pid] = (
+			await home.tmux(["split-window", "-t", pane.pane, "-P", "-F", "#{pane_id} #{pane_pid}", "--", "sh", "-i"])
+		)
+			.trim()
+			.split(" ");
+		const split = { id: pane.id.replace(/%\d+$/, other!), pid: Number(pid) };
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		// A slow road: what the client has seen is told two seconds later.
+		const view = new ScreenClient(wire, "a", 2_000);
+		view.open(split, 100, 30, false);
+		await view.until(() => view.rows > 0);
+		await Bun.sleep(2_200);
+		await home.tmux(["kill-pane", "-t", other!]);
+		await view.until(() => view.pane !== undefined);
+		view.send([{ t: "echo stray" }, { k: "Enter" }]);
+		await view.until(() => view.lost > 0);
+		expect((await screenOf(home, pane.id)).join("\n")).not.toContain("stray");
+		await Bun.sleep(2_200);
+		view.send([{ t: "echo meant" }, { k: "Enter" }]);
+		await until(
+			async () => (await screenOf(home, pane.id)).includes("meant"),
+			"the typing after its picture was seen",
+		);
+	}, 60_000);
+
 	it.each(["command", "numbered"] as const)(
 		"makes the pane of a view that is not active the active one with select-pane, through %s, and it stays so",
 		async how => {

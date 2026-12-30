@@ -6034,6 +6034,7 @@ pub struct SuperviseReleaseParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseOwnParams {
+	pub supervisor: String,
 	pub conversation: String,
 	pub owned: bool,
 	#[serde(deserialize_with = "Deserialize::deserialize")]
@@ -7319,9 +7320,10 @@ impl Command for SuperviseReleaseCommand {
 	}
 }
 
-/// The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.
+/// The owner's choice from outside, as `/supervise` is here: `supervisor`, the conversation open here, supervises the running conversation `conversation` too, or no longer (`owned` false); refused when another is open by now. `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuperviseOwnCommand {
+	pub supervisor: String,
 	pub conversation: String,
 	pub owned: bool,
 	#[serde(deserialize_with = "Deserialize::deserialize")]

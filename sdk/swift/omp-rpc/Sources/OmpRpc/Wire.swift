@@ -8840,15 +8840,17 @@ extension Wire {
 			}
 		}
 
-		/// The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.
+		/// The owner's choice from outside, as `/supervise` is here: `supervisor`, the conversation open here, supervises the running conversation `conversation` too, or no longer (`owned` false); refused when another is open by now. `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.
 		public struct SuperviseOwn: WireCommand {
 			public typealias Response = NoData
 			public static let name = "supervise_own"
+			public var supervisor: String
 			public var conversation: String
 			public var owned: Bool
 			public var prior: String?
 
-			public init(conversation: String, owned: Bool, prior: String? = nil) {
+			public init(supervisor: String, conversation: String, owned: Bool, prior: String? = nil) {
+				self.supervisor = supervisor
 				self.conversation = conversation
 				self.owned = owned
 				self.prior = prior
@@ -8857,6 +8859,7 @@ extension Wire {
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
+				try object.encode(supervisor, forKey: "supervisor")
 				try object.encode(conversation, forKey: "conversation")
 				try object.encode(owned, forKey: "owned")
 				try object.encode(prior, forKey: "prior")

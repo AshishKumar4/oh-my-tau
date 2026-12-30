@@ -80,8 +80,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "supervise_own",
-		doc: "The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.",
-		params: { conversation: "string", owned: "boolean", prior: "string | null" },
+		doc: "The owner's choice from outside, as `/supervise` is here: `supervisor`, the conversation open here, supervises the running conversation `conversation` too, or no longer (`owned` false); refused when another is open by now. `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.",
+		params: { supervisor: "string", conversation: "string", owned: "boolean", prior: "string | null" },
 	},
 	{
 		name: "supervisor_say",

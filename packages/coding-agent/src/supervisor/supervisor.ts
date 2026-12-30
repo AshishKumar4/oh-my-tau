@@ -343,22 +343,22 @@ export class Supervisor {
 	 * Owns `sessions` from now on, in place of those before; an empty list ends the supervision. Each that runs is
 	 * asked to take this supervisor and gives its token; one that does not run keeps the token it gave before, and a
 	 * new one has to run. Those no longer owned are let go of, now or once they run again. All or nothing: what was
-	 * assigned before a refusal is let go of again.
+	 * assigned before a refusal is let go of again. One it owned that `keeps` stays as it is, and is not asked.
 	 */
-	async own(sessions: readonly (OwnedSession & { prior?: string | null })[]): Promise<void> {
+	async own(sessions: readonly (OwnedSession & { prior?: string | null; keeps?: boolean })[]): Promise<void> {
 		const epoch = this.#renew();
 		const entries = this.#session.sessionManager.getEntriesView();
 		const before = supervisionOf(entries, epoch.supervisor);
 		const owns: Held[] = [];
 		const assigned: { peer: MeshPeer; conversation: string; token: string }[] = [];
 		try {
-			for (const { prior, ...session } of sessions) {
+			for (const { prior, keeps, ...session } of sessions) {
 				// Another session change or assignment since: nothing more is asked, and what was is let go of again.
 				if (!this.#isCurrent(epoch)) throw new ToolError("The supervision changed meanwhile: assign again.");
 				const peer = this.#peerOf(session);
 				const held = before?.owns.find(each => each.sessionId === session.sessionId);
 				// What it holds still, as the session's own record shows, it keeps; what does not run, too.
-				if (held && (!peer || peer.supervisedBy?.supervisor === epoch.supervisor)) {
+				if (held && (keeps || !peer || peer.supervisedBy?.supervisor === epoch.supervisor)) {
 					owns.push({ ...held, ...session, file: peer?.sessionFile ?? session.file ?? held.file });
 					continue;
 				}
@@ -411,14 +411,20 @@ export class Supervisor {
 	}
 
 	/**
-	 * Owns `conversation` beside what it owns now, or no longer; one such change after the other, each from what the one
-	 * before left. `prior`: the supervisor the owner saw it under.
+	 * The conversation `supervisor`, open here, owns `conversation` beside what it owns now, or no longer; one such change
+	 * after the other, each from what the one before left. `prior`: the supervisor the owner saw it under. The others stay
+	 * as they are: one that another supervisor holds by now is that one's, and is never asked for again.
 	 */
-	change(conversation: string, owned: boolean, prior: string | null): Promise<void> {
+	change(request: { supervisor: string; conversation: string; owned: boolean; prior: string | null }): Promise<void> {
+		const { supervisor, conversation, owned, prior } = request;
 		const change = this.#changes.then(async () => {
-			const now = supervisionOf(this.#session.sessionManager.getEntriesView(), this.sessionId)?.owns ?? [];
-			const others = now.filter(each => each.sessionId !== conversation);
-			if (!owned) return others.length < now.length ? this.own(others) : undefined;
+			if (this.sessionId !== supervisor) throw new ToolError("Another conversation is open there now.");
+			const now = supervisionOf(this.#session.sessionManager.getEntriesView(), supervisor)?.owns ?? [];
+			const others = now
+				.filter(each => each.sessionId !== conversation)
+				.filter(each => (this.#peerOf(each)?.supervisedBy?.supervisor ?? supervisor) === supervisor)
+				.map(each => ({ ...each, keeps: true }));
+			if (!owned) return now.some(each => each.sessionId === conversation) ? this.own(others) : undefined;
 			const candidates = this.candidates();
 			const peer = candidates.find(each => each.sessionId === conversation);
 			if (!peer) throw new ToolError("It does not run any more.");

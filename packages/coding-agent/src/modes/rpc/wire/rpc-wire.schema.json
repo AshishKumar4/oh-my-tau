@@ -77,7 +77,7 @@
 			},
 			{
 				"name": "supervise_own",
-				"doc": "The owner's choice from outside, as `/supervise` is here: this session supervises the running conversation `conversation` too, or no longer (`owned` false). `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.",
+				"doc": "The owner's choice from outside, as `/supervise` is here: `supervisor`, the conversation open here, supervises the running conversation `conversation` too, or no longer (`owned` false); refused when another is open by now. `prior` is the supervisor they saw it under (null: none); refused when it has another by now. A terminal session's socket only.",
 				"params": "SuperviseOwnParams",
 				"result": null,
 				"nullable": false,
@@ -7790,6 +7790,9 @@
 		"SuperviseOwnParams": {
 			"type": "object",
 			"properties": {
+				"supervisor": {
+					"type": "string"
+				},
 				"conversation": {
 					"type": "string"
 				},
@@ -7808,6 +7811,7 @@
 				}
 			},
 			"required": [
+				"supervisor",
 				"conversation",
 				"owned",
 				"prior"

@@ -2039,6 +2039,7 @@ export interface SuperviseReleaseParams {
 }
 
 export interface SuperviseOwnParams {
+	supervisor: string;
 	conversation: string;
 	owned: boolean;
 	prior: string | null;

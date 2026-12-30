@@ -756,6 +756,34 @@ function twoPanes(pid: number, firstActive: boolean): TerminalWindow {
 	});
 }
 
+test("what is typed behind a command goes to the pane it led to, or nowhere once another client has the keys elsewhere", async () => {
+	const home = await open([], [twoPanes(5, true)]);
+	await home.press("enter");
+	const other = home.noted.panes.get("%6")!;
+	// The command goes to the second pane, and what is typed before the frame shows it waits for that one.
+	home.noted.answer = () => {
+		other.activates();
+		return { terminal: "@5", pane: { id: "%6", pid: 6 }, zoomed: false };
+	};
+	await home.press("ctrl+b", "o");
+	home.pressUnseen("a");
+	await home.frame();
+	expect(home.typed.at(-1)).toBe("%6 a");
+	// tmux says the first pane has the keys; before a frame shows it, another client goes to the second.
+	home.noted.answer = () => ({ terminal: "@5", pane: { id: "%5", pid: 5 }, zoomed: false });
+	const before = home.typed.length;
+	await home.press("ctrl+b", "o");
+	home.pressUnseen("b");
+	await Bun.sleep(1);
+	other.activates();
+	await home.frame();
+	expect(home.typed).toHaveLength(before);
+	expect(home.model.notice.peek()?.text).toContain("another pane has the keys");
+	home.noted.answer = undefined;
+	await home.press("c");
+	expect(home.typed.at(-1)).toBe("%6 c");
+});
+
 test("a window shows all its panes, and a click goes into the pane it is on, what is typed after it too", async () => {
 	const home = await open([], [twoPanes(5, true)]);
 	const screen = home.screen();

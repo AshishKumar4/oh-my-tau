@@ -150,7 +150,7 @@ export const socketCourier: Courier = {
  */
 export async function askToSupervise(
 	pid: number,
-	request: { conversation: string; owned: boolean; prior: string | null },
+	request: { supervisor: string; conversation: string; owned: boolean; prior: string | null },
 ): Promise<void> {
 	await exchange({ pid }, { type: "supervise_own", ...request }, () => true);
 }

@@ -18,6 +18,7 @@ import { ChangedError, EndedError } from "../../../home/tmux-server";
 import {
 	type Answer,
 	BACK_KEY,
+	isSamePane,
 	type PaneRef,
 	type PassCopy,
 	type TerminalPane,
@@ -292,10 +293,14 @@ interface Busy {
 	readonly kind: "command" | "navigation" | "table";
 	readonly from: Shown;
 	to?: string;
+	/** The pane tmux had the keys in after a command. */
+	pane?: PaneRef;
 }
 
 /** What Home says of what the user did that went nowhere. */
 const LOST = "What was typed there went nowhere: its pane ended, or a command before it failed.";
+/** What was typed behind a command, for a pane that no longer has the keys. */
+const ELSEWHERE = "What was typed went nowhere: another pane has the keys by now.";
 /** What the user left behind, out of the window while what they typed waited there. */
 const LEFT = "What was typed while Home waited for the window went nowhere.";
 
@@ -530,9 +535,17 @@ export class HomeModel {
 	 * the user sees is what they act on then. One that changed nothing on the screen needs no other frame.
 	 */
 	#shownOutcome(): void {
-		const to = this.#busy?.to;
+		const busy = this.#busy;
 		const seen = this.#paintedPane();
-		if (to !== undefined && seen?.key === to && seen.screen.isCurrent()) this.#busy = undefined;
+		if (busy?.to === undefined || seen?.key !== busy.to || !seen.screen.isCurrent()) return;
+		// What was typed behind a command is for the pane it led to. Where another client took the keys elsewhere since, or
+		// another program runs there, it goes nowhere.
+		const active = seen.screen.activeSeen();
+		if (busy.pane && !(active && isSamePane(active, busy.pane))) {
+			if (this.#letGo()) this.say(ELSEWHERE, true);
+			return;
+		}
+		this.#busy = undefined;
 	}
 
 	/** The pane the user sees in the window, if it is the one Home holds open. */
@@ -875,8 +888,9 @@ export class HomeModel {
 	/** Open one of the modes the hints name. */
 	enter(mode: Mode): void {
 		const seen = this.#seen();
-		// What ends is the row as the user saw it, with the panes it had then: tmux checks them as it closes.
-		const row = mode === "end" && seen ? this.#onScreen.row : seen;
+		// What ends is the row as the user saw it, with the panes it had then: tmux checks them as it closes. So is what gets
+		// a supervisor, with the one it had then: the session checks that.
+		const row = (mode === "end" || mode === "supervise") && seen ? this.#onScreen.row : seen;
 		this.#subject = row;
 		// Asked about a pane or a window of tmux's keys, only by those keys.
 		this.#ending = { kind: "row" };
@@ -1356,7 +1370,7 @@ export class HomeModel {
 		ticket.ran.then(
 			answer => {
 				if (this.#busy !== busy) return;
-				busy.to = answer.terminal;
+				[busy.to, busy.pane] = [answer.terminal, answer.pane];
 				then?.(answer);
 				if (answer.terminal !== from.key) return void this.#followTo(answer.terminal, busy);
 				this.#shownOutcome();

@@ -1777,17 +1777,22 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		it("takes a session in beside those it owns, and lets go of that one alone", async () => {
 			const session = scripted([]);
 			const { session: agent, authStorage } = supervisorSession(home);
+			let taken: string | undefined;
 			// As the room tells it: a session that took a supervisor shows it.
 			const room = (): MeshPeer[] =>
-				session
-					.room()
-					.flatMap(peer =>
-						[peer, { ...peer, pid: 2, sessionId: "other", title: "Other" }].map(each =>
-							session.assigned.some(({ conversation }) => conversation === each.sessionId)
-								? { ...each, supervisedBy: { supervisor: agent.sessionManager.getSessionId(), since: 1 } }
-								: each,
-						),
-					);
+				session.room().flatMap(peer =>
+					[peer, { ...peer, pid: 2, sessionId: "other", title: "Other" }].map(each =>
+						session.assigned.some(({ conversation }) => conversation === each.sessionId)
+							? {
+									...each,
+									supervisedBy: {
+										supervisor: each.sessionId === taken ? "boss" : agent.sessionManager.getSessionId(),
+										since: 1,
+									},
+								}
+							: each,
+					),
+				);
 			const supervisor = new Supervisor(agent, {
 				model: () => undefined,
 				readClaims: async () => [],
@@ -1802,16 +1807,25 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				);
 			try {
 				// Asked one right after the other, as two clicks are: neither undoes the other.
-				await Promise.all([supervisor.change("child", true, null), supervisor.change("other", true, "boss")]);
+				const self = supervisor.sessionId;
+				const change = (conversation: string, owned: boolean, prior: string | null) =>
+					supervisor.change({ supervisor: self, conversation, owned, prior });
+				await Promise.all([change("child", true, null), change("other", true, "boss")]);
 				expect(owns()).toEqual(["child", "other"]);
 				expect(session.assigned).toEqual([
 					{ conversation: "child", prior: null },
 					{ conversation: "other", prior: "boss" },
 				]);
-				await expect(supervisor.change("gone", true, null)).rejects.toThrow("does not run");
-				await supervisor.change("child", false, supervisor.sessionId);
-				expect(owns()).toEqual(["other"]);
-				expect(session.released).toEqual(["child"]);
+				await expect(change("gone", true, null)).rejects.toThrow("does not run");
+				// Chosen while another conversation was open here: this one takes nothing.
+				const elsewhere = { supervisor: "elsewhere", conversation: "other", owned: false, prior: null };
+				await expect(supervisor.change(elsewhere)).rejects.toThrow("Another conversation");
+				// Another supervisor took one of them meanwhile: a change of the other does not take it back.
+				taken = "other";
+				const asked = session.assigned.length;
+				await change("child", false, self);
+				expect(owns()).toEqual([]);
+				expect(session.assigned).toHaveLength(asked);
 			} finally {
 				supervisor.close();
 				await agent.dispose();

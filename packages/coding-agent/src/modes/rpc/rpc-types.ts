@@ -70,7 +70,14 @@ export type RpcCommand =
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
 	| { id?: string; type: "supervise_assign"; supervisor: string; conversation: string; prior: string | null }
 	| { id?: string; type: "supervise_release"; supervisor: string; conversation: string; token: string }
-	| { id?: string; type: "supervise_own"; conversation: string; owned: boolean; prior: string | null }
+	| {
+			id?: string;
+			type: "supervise_own";
+			supervisor: string;
+			conversation: string;
+			owned: boolean;
+			prior: string | null;
+	  }
 	| {
 			id?: string;
 			type: "supervisor_say";
