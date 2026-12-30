@@ -306,7 +306,8 @@ install_omoi() {
 		return 0
 	fi
 	if ! [ -x "$target/omoi" ]; then
-		has_file "$name" || die "Omoi $VERSION has no build for $OS-$ARCH."
+		has_file "$name" ||
+			die "Omoi $VERSION has no finished build for $OS-$ARCH. Build it from source instead: curl -fsSL https://omoi.sh/install | bash -s -- --from-source"
 		step "Downloading Omoi $VERSION for $OS-$ARCH"
 		download_checked "$name" "$DL_DIR/$name"
 		ok "the checksum is the signed one"
