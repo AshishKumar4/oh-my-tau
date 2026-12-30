@@ -1,6 +1,6 @@
 /** What Home does for the commands the user bound to keys of tmux, and how it reads and writes tmux's layouts. */
 import { describe, expect, it } from "bun:test";
-import { commandGroups, commandList, detachedMaking } from "../../../../src/home/tmux-keys";
+import { commandGroups, detachedMaking, laysOut } from "../../../../src/home/tmux-keys";
 import { layoutText, panePlaces, parseLayout, scaleLayout, smallest } from "../../../../src/home/tmux-layout";
 import { actionOf, describe as wordsOf } from "../../../../src/ui/apps/home/tmux-actions";
 
@@ -61,23 +61,16 @@ describe("a key's commands, as Home does them", () => {
 describe("commands as list-keys writes them", () => {
 	it("reads every command of a list, the separators tmux writes between them, quotes and blocks kept whole", () => {
 		const written = String.raw`split-window -h \; display-message "a;b" \;\; send-keys "x \; y"`;
-		expect(commandList(written)?.map(command => command.name)).toEqual([
-			"split-window",
-			"display-message",
-			"send-keys",
-		]);
-		expect(commandList(written)?.[1]?.args).toEqual(["a;b"]);
 		// A line a group, as tmux sources them: an error ends no more than its own.
 		expect(commandGroups(written)).toEqual([
 			String.raw`split-window -h ; display-message "a;b"`,
 			String.raw`send-keys "x \; y"`,
 		]);
 		const block = String.raw`command-prompt -I "#W" { rename-window -- "%%" }`;
-		expect(commandList(block)?.[0]?.args.at(-1)).toEqual([
-			{ name: "rename-window", args: ["--", "%%"], text: 'rename-window -- "%%"', group: 0 },
-		]);
 		expect(commandGroups(block)).toEqual([block]);
-		expect(commandList("split-window {")).toBeUndefined();
+		expect(commandGroups("split-window {")).toBeUndefined();
+		expect(laysOut("split-window -h")).toBe(true);
+		expect(laysOut(String.raw`split-window \; kill-pane`)).toBe(false);
 	});
 
 	it("runs a window made by one command alone with the session's current window left as it is, naming it", () => {

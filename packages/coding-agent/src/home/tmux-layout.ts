@@ -4,6 +4,7 @@
  * `[<cells>]` for cells one above another, a column or row between each two (layout-custom.c in tmux). Home reads it
  * to show the panes where tmux has them, and writes one to give each pane its share of a window of another size.
  */
+import { type TmuxCell, tmuxLayout } from "@oh-my-pi/pi-natives";
 
 /** A pane's place in its window, in cells. */
 export interface PanePlace {
@@ -23,45 +24,17 @@ export type LayoutCell =
 /** The smallest a pane gets in tmux 3.6 (`PANE_MINIMUM`): one cell. */
 const PANE_MINIMUM = 1;
 
-/** The cells of `layout`; none for a window that tells no layout. */
+/** The cells of `layout`, as the core the omoi apps share reads them; none for a window that tells no layout. */
 export function parseLayout(layout: string): LayoutCell | undefined {
 	if (!layout) return undefined;
-	let at = layout.indexOf(",") + 1;
-	const fail = (): never => {
-		throw new Error(`Not a tmux layout at ${at}: ${layout}`);
-	};
-	const number = (): number => {
-		const start = at;
-		while (at < layout.length && layout.charCodeAt(at) >= 48 && layout.charCodeAt(at) <= 57) at++;
-		return start === at ? fail() : Number(layout.slice(start, at));
-	};
-	const expect = (char: string): void => {
-		if (layout[at++] !== char) fail();
-	};
-	const cell = (): LayoutCell => {
-		const columns = number();
-		expect("x");
-		const rows = number();
-		expect(",");
-		const left = number();
-		expect(",");
-		const top = number();
-		const open = layout[at++];
-		if (open === ",") return { kind: "pane", pane: number(), left, top, columns, rows };
-		const close = open === "{" ? "}" : open === "[" ? "]" : fail();
-		const cells: LayoutCell[] = [];
-		for (;;) {
-			cells.push(cell());
-			if (layout[at] === close) {
-				at++;
-				return { kind: open === "{" ? "across" : "down", cells, left, top, columns, rows };
-			}
-			expect(",");
-		}
-	};
-	const root = cell();
-	if (at !== layout.length) fail();
-	return root;
+	const cell = tmuxLayout(layout);
+	if (!cell) throw new Error(`Not a tmux layout: ${layout}`);
+	return cellOf(cell);
+}
+
+function cellOf({ kind, pane, left, top, columns, rows, cells }: TmuxCell): LayoutCell {
+	if (kind === "pane") return { kind, pane: pane!, left, top, columns, rows };
+	return { kind: kind as "across" | "down", cells: cells!.map(cellOf), left, top, columns, rows };
 }
 
 /** The panes `layout` places, in its order, which is tmux's order of the window's panes. */

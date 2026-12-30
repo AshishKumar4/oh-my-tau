@@ -12,7 +12,7 @@ use gtk::glib::{self, ControlFlow};
 use gtk::subclass::prelude::*;
 use gtk::graphene;
 use omoi_core::hub::{PaneRef, Request, Terminal, TerminalAct};
-use omoi_core::keys::{Action, WindowStep, action, panel, plain_key};
+use omoi_core::keys::{Action, PaneStep, WindowStep, action, panel, plain_key};
 use omoi_core::layout::{PaneBox, pane_number, panes};
 use omoi_core::theme::Tint;
 use omoi_core::wire::{Input, Keys};
@@ -753,24 +753,30 @@ impl TerminalView {
 				}
 			}
 			Action::Window(step) => self.window(step),
-			Action::Pane(next) => {
+			Action::Pane(step @ (PaneStep::Next | PaneStep::Previous)) => {
 				let panes: Vec<String> = self.last.borrow().panes.iter().map(|pane| pane.id.clone()).collect();
 				let count = panes.len();
 				let at = panes.iter().position(|other| *other == pane.id).unwrap_or(0);
-				let target = &panes[if next { (at + 1) % count } else { (at + count - 1) % count }];
+				let target = &panes[if step == PaneStep::Next { (at + 1) % count } else { (at + count - 1) % count }];
 				self.choose(target);
 				if let Some(widget) = self.part_widget(target) {
 					widget.grab_focus();
 				}
 			}
-			Action::Sidebar => (self.around.sidebar)(),
+			// tmux goes there, and what is typed after it goes where tmux has the keys then; and tmux zooms.
+			Action::Pane(PaneStep::Side(_) | PaneStep::Last) | Action::Zoom => {
+				if let Some(n) = view.command(command) {
+					self.keys_of.borrow_mut().insert(n, key.to_owned());
+				}
+			}
+			Action::Sidebar | Action::Find => (self.around.sidebar)(),
 			Action::Rename => self.rename(),
 			Action::ClosePane => self.end(&pane, Closing::Pane, key),
 			Action::CloseOthers => self.end(&pane, Closing::Others, key),
 			Action::CloseWindow => self.end(&pane, Closing::Window, key),
 			Action::Respawn(command) => self.end(&pane, Closing::Respawn(command), key),
-			Action::Confirm(command) => self.end(&pane, Closing::AsWritten(command), key),
-			Action::NeedsTmux(why) => (self.around.say)(format!("{key}: only tmux itself can do this. {why}")),
+			Action::Ending(command) => self.end(&pane, Closing::AsWritten(command), key),
+			Action::NeedsTmux(needs) => (self.around.say)(format!("{key}: only tmux itself can do this. {}", needs.reason())),
 			Action::CopyMode => {
 				if let Some(widget) = self.part_widget(&pane.id) {
 					widget.copy_mode();
@@ -898,7 +904,7 @@ impl TerminalView {
 		let title = line_label("your tmux keys", &["quiet"]);
 		title.set_hexpand(true);
 		head.append(&title);
-		if let Some(key) = bindings.key_for("list-keys").filter(|_| !all) {
+		if let Some(key) = bindings.all_keys().filter(|_| !all) {
 			head.append(&line_label(&format!("{key}  all of them"), &["quiet"]));
 		}
 		self.panel.append(&head);
@@ -915,7 +921,7 @@ impl TerminalView {
 			let scroller = gtk::ScrolledWindow::builder().child(&grid).hscrollbar_policy(gtk::PolicyType::Never).min_content_height(420).propagate_natural_width(true).build();
 			self.panel.append(&scroller);
 		} else {
-			let lines = panel(&bindings);
+			let lines: Vec<(String, String)> = panel(&bindings, false).into_iter().map(|(keys, words)| (keys.join(" "), words)).collect();
 			let height = lines.len().div_ceil(2).max(1) as i32;
 			for (index, (keys, words)) in lines.iter().enumerate() {
 				let (column, row) = (index as i32 / height * 2, index as i32 % height);

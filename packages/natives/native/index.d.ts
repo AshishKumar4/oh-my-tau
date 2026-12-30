@@ -5341,6 +5341,73 @@ export declare enum ThinkingReplay {
   SignatureGated = 4,
 }
 
+/** A key of the prefix table and what it runs, as `list-keys` writes it. */
+export interface TmuxBinding {
+  key: string
+  command: string
+  repeat: boolean
+}
+
+/** A cell of a window's layout: a pane (`pane`), or cells side by side (`across`) or one above another (`down`). */
+export interface TmuxCell {
+  /** `pane`, `across` or `down`. */
+  kind: string
+  /** The number of the pane, as in `%3`. */
+  pane?: number
+  left: number
+  top: number
+  columns: number
+  rows: number
+  cells?: Array<TmuxCell>
+}
+
+/**
+ * Commands as `list-keys` writes them, as lines of a file tmux sources: a line a group; none for what tmux would not
+ * have written.
+ */
+export declare function tmuxCommandGroups(written: string): Array<string> | null
+
+/**
+ * `written` when it is one command that makes a window, as tmux runs it with the session's current window left as it
+ * is and naming the window it made by `format`; none for any other.
+ */
+export declare function tmuxDetachedMaking(written: string, format: string): string | null
+
+/**
+ * What Home does for a key bound to `written`: what it does itself, or runs in tmux as written. What an app opens,
+ * goes to, sends or asks about first, Home runs as written; what closes windows no app has open, Home, which has them
+ * all, runs too.
+ */
+export declare function tmuxKeyAction(written: string): TmuxKeyAction
+
+/** What Home does for a key bound to a command. */
+export interface TmuxKeyAction {
+  /** `run`, `zoom`, `sidebar`, `rename`, `kill`, `window`, `keys`, `copy` or `needsTmux`. */
+  kind: string
+  /** What runs as written, or needs tmux. */
+  written?: string
+  /** For `kill`: `pane` or `window`. */
+  what?: string
+  /** For `window`: `next`, `previous` or `last`, else `number`. */
+  which?: string
+  number?: number
+}
+
+/**
+ * The prefix table as `list-keys -T prefix` prints it, a line each, in its order; a key listed again as the later line
+ * binds it.
+ */
+export declare function tmuxKeyTable(lines: Array<string>): Array<TmuxBinding>
+
+/** What the panel of keys says a command does, in a few words; none for one it leaves out. */
+export declare function tmuxKeyWords(written: string): string | null
+
+/** The cells of `#{window_layout}`; none for what is no layout. */
+export declare function tmuxLayout(layout: string): TmuxCell | null
+
+/** Whether `written` is one command that lays out the panes as Home knows it to. */
+export declare function tmuxLaysOut(written: string): boolean
+
 /** One pane's place in its window, in cells. Panes are one cell apart, where tmux draws its border. */
 export interface TmuxPane {
   /** Its number, as in `%3`. */

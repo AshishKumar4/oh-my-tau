@@ -18,6 +18,8 @@ use serde_json::{Map, Value};
 
 uniffi::setup_scaffolding!();
 
+mod terminal;
+
 // MARK: What the core keeps, as it crosses
 
 /// The arguments of a tool call: any JSON object, which crosses as its text.
