@@ -3353,6 +3353,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUps?: PromptFollowUp[];
 			typed?: string;
 			submission?: string;
+			sentBy?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -3368,6 +3369,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			followUps: input.followUps,
 			...(input.typed !== undefined && { typed: input.typed }),
 			submission: input.submission,
+			...(input.sentBy !== undefined && { sentBy: input.sentBy }),
 			cancelled: false,
 			started: false,
 		};

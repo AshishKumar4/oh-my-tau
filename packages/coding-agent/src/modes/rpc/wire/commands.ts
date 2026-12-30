@@ -30,6 +30,10 @@ export interface RpcCommandSpec {
 }
 
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
+const SENT_BY = doc(
+	"string",
+	"Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.",
+);
 const SUBMISSION = doc(
 	"string",
 	"The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.",
@@ -51,6 +55,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"streamingBehavior?": "StreamingBehavior",
 			"sessionId?": "string",
 			"submission?": SUBMISSION,
+			"sentBy?": SENT_BY,
 		},
 		result: "PromptAck",
 		completion: "prompt_result",
@@ -58,13 +63,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "steer",
 		doc: "Queue a steering message.",
-		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION, "sentBy?": SENT_BY },
 		result: "PromptAck",
 	},
 	{
 		name: "follow_up",
 		doc: "Queue a follow-up message.",
-		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION, "sentBy?": SENT_BY },
 		result: "PromptAck",
 	},
 	{

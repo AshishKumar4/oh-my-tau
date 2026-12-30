@@ -150,6 +150,8 @@ export type SubmittedUserInput = {
 	followUps?: PromptFollowUp[];
 	/** The id a remote client gave this message (CONTRACT 3c): the session holds it as taken while it waits here. */
 	submission?: string;
+	/** The supervisor that wrote it in the user's voice (`UserMessage.sentBy`). */
+	sentBy?: string;
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -940,6 +942,7 @@ export interface InteractiveModeContext {
 			followUps?: PromptFollowUp[];
 			typed?: string;
 			submission?: string;
+			sentBy?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;

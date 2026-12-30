@@ -46,6 +46,7 @@ import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
+import { handleSuperviseTui } from "../supervisor/supervise-command";
 import { buildUsageReportText } from "./helpers/usage-report";
 import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -388,6 +389,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommandOptional: true,
 		allowArgs: true,
 		handleTui: handleSecretsTui,
+	},
+	{
+		name: "supervise",
+		icon: "session",
+		description: "Own running sessions as their supervisor: list them, or name those to own",
+		inlineHint: "[names or numbers, comma-separated | off]",
+		allowArgs: true,
+		handleTui: handleSuperviseTui,
 	},
 	{
 		name: "schedule",

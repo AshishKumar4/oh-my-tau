@@ -1,0 +1,70 @@
+/**
+ * `/supervise` (SUPERVISOR-BUILD.md 1): which running sessions this one owns. Alone it lists them; with names or
+ * numbers of that list, separated by commas, it owns those in place of the ones before; `off` owns none. Taking a
+ * session another supervisor owns says so and asks.
+ */
+import type { MeshPeer } from "../irc/mesh-protocol";
+import { clearSubmittedText } from "../slash-commands/helpers/draft";
+import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../slash-commands/types";
+import { supervisorOf } from ".";
+
+export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
+	const { ctx } = runtime;
+	clearSubmittedText(runtime);
+	const supervisor = supervisorOf(ctx.session);
+	if (!supervisor) return ctx.showWarning("This session cannot supervise.");
+	const candidates = supervisor.candidates();
+	const owners = (peer: MeshPeer) =>
+		candidates.find(other => other !== peer && peer.sessionId && other.owns?.includes(peer.sessionId));
+	const owned = new Set(supervisor.owned.map(each => each.sessionId));
+	const args = command.args.trim();
+	if (!args) {
+		if (candidates.length === 0) return ctx.showStatus("No other session runs now.");
+		const rows = candidates.map((peer, index) => {
+			const owner = owners(peer);
+			const facts = [
+				peer.status === "running" ? "working" : "idle",
+				peer.sessionId && owned.has(peer.sessionId) ? "yours" : owner && `owned by ${titleOf(owner)}`,
+			].filter(Boolean);
+			return `${index + 1}. ${titleOf(peer)} (${facts.join(", ")})`;
+		});
+		return ctx.showStatus(`${rows.join("\n")}\n/supervise 1, 3 or by name owns those; /supervise off owns none.`);
+	}
+	if (args === "off") {
+		await supervisor.own([]);
+		return ctx.showStatus("This session supervises nothing now.");
+	}
+	const chosen: MeshPeer[] = [];
+	for (const wanted of args
+		.split(",")
+		.map(part => part.trim())
+		.filter(Boolean)) {
+		const peer = pick(candidates, wanted);
+		if (!peer) return ctx.showWarning(`No running session is "${wanted}". /supervise alone lists them.`);
+		if (!chosen.includes(peer)) chosen.push(peer);
+	}
+	const taken = chosen.filter(peer => owners(peer));
+	if (taken.length > 0) {
+		const which = taken.map(peer => `${titleOf(peer)} (owned by ${titleOf(owners(peer)!)})`).join(", ");
+		if (!(await ctx.showHookConfirm("Take over?", `${which}: another supervisor owns it. Take it over?`))) return;
+	}
+	await supervisor.own(
+		chosen.map(peer => ({ sessionId: peer.sessionId!, title: peer.title, file: peer.sessionFile ?? undefined })),
+	);
+	ctx.showStatus(`Supervising ${chosen.map(titleOf).join(", ")}.`);
+}
+
+/** A session of the list by its number, its title, or the one title that contains `wanted`. */
+function pick(candidates: readonly MeshPeer[], wanted: string): MeshPeer | undefined {
+	const number = Number(wanted);
+	if (Number.isInteger(number) && number >= 1) return candidates[number - 1];
+	const lower = wanted.toLowerCase();
+	const exact = candidates.find(peer => titleOf(peer).toLowerCase() === lower || peer.sessionId === wanted);
+	if (exact) return exact;
+	const partial = candidates.filter(peer => titleOf(peer).toLowerCase().includes(lower));
+	return partial.length === 1 ? partial[0] : undefined;
+}
+
+function titleOf(peer: MeshPeer): string {
+	return peer.title ?? peer.sessionId?.slice(0, 8) ?? String(peer.pid);
+}

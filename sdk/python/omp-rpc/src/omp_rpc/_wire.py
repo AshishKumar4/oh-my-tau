@@ -1553,6 +1553,8 @@ class ReadyEvent:
     max_reassembled_frame_bytes: int | None = None
     supports_bash_exclude_from_context: bool | None = None
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
+    supports_sent_by: bool | None = None
+    """`prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -3427,6 +3429,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
+        supports_sent_by=optional(payload, "supportsSentBy", decode_bool, path),
     )
 
 
@@ -4265,7 +4268,7 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None, sent_by: str | None = None) -> PromptAck:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
@@ -4273,9 +4276,11 @@ class WireClient:
             params["images"] = list(images)
         if submission is not None:
             params["submission"] = submission
+        if sent_by is not None:
+            params["sentBy"] = sent_by
         return parse_prompt_ack(self._command("steer", params), "steer")
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None) -> PromptAck:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, submission: str | None = None, sent_by: str | None = None) -> PromptAck:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
@@ -4283,6 +4288,8 @@ class WireClient:
             params["images"] = list(images)
         if submission is not None:
             params["submission"] = submission
+        if sent_by is not None:
+            params["sentBy"] = sent_by
         return parse_prompt_ack(self._command("follow_up", params), "follow_up")
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:

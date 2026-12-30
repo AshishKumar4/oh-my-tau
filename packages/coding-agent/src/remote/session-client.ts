@@ -94,6 +94,7 @@ export class SessionClient {
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
+			supportsSentBy: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),
@@ -281,7 +282,7 @@ export class SessionClient {
 		behavior: StreamingBehavior,
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
-			const { id, type, message, images, submission } = command;
+			const { id, type, message, images, submission, sentBy } = command;
 			if (submission !== undefined) return this.#take(command, submission, behavior);
 			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
@@ -296,7 +297,7 @@ export class SessionClient {
 			const result = builtin && (await this.#runBuiltin(message));
 			if (result && !("prompt" in result))
 				return rpcSuccess(id, type, { agentInvoked: result.agentInvoked === true });
-			await this.#deliver(result ? result.prompt : message, images, behavior);
+			await this.#deliver(result ? result.prompt : message, images, behavior, { sentBy });
 			return rpcSuccess(id, type);
 		});
 	}
@@ -325,7 +326,7 @@ export class SessionClient {
 		const release = taken.take(submission, message);
 		let answer: RpcResponse;
 		try {
-			await this.#deliver(message, images, behavior, submission);
+			await this.#deliver(message, images, behavior, { submission, sentBy: command.sentBy });
 			answer = rpcSuccess(id, type);
 		} catch (error) {
 			answer = rpcError(id, type, toError(error).message);
@@ -358,12 +359,14 @@ export class SessionClient {
 		});
 	}
 
+	/** `from`: the client's number of the message, and the supervisor that writes it in the user's voice. */
 	async #deliver(
 		text: string,
 		images: ImageContent[] | undefined,
 		behavior: StreamingBehavior,
-		submission?: string,
+		from: { submission?: string; sentBy?: string } = {},
 	): Promise<void> {
+		const { submission, sentBy } = from;
 		const ctx = this.#ctx;
 		if (isKnownSkillCommand(ctx, text)) {
 			await invokeSkillCommandFromText(ctx, text, behavior, { images, propagateErrors: true });
@@ -371,7 +374,12 @@ export class SessionClient {
 		}
 		// An idle terminal waits for input: hand it over as a submission that leaves the draft in its composer alone.
 		if (!ctx.session.isStreaming && ctx.onInputCallback) {
-			ctx.onInputCallback(ctx.startPendingSubmission({ text, images, submission }, { preserveDraft: true }));
+			ctx.onInputCallback(
+				ctx.startPendingSubmission(
+					{ text, images, submission, ...(sentBy !== undefined && { sentBy }) },
+					{ preserveDraft: true },
+				),
+			);
 			return;
 		}
 		const admitted = Promise.withResolvers<void>();
@@ -383,6 +391,7 @@ export class SessionClient {
 					streamingBehavior: behavior,
 					onPromptAdmitted: admitted.resolve,
 					submission,
+					sentBy,
 				}),
 			{ imageCount: images?.length },
 		);

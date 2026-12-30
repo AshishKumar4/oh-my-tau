@@ -47,6 +47,8 @@ export interface MeshState {
 	agents: MeshSubagent[];
 	/** Title of the root session; peers show it in place of the pid. */
 	title?: string;
+	/** Conversations this instance supervises (`sessionId`s); absent for one that supervises none. */
+	owns?: string[];
 }
 
 /** One instance in the room, as the roster shows it. */

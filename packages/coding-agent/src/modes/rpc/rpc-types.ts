@@ -64,9 +64,11 @@ export type RpcCommand =
 			sessionId?: string;
 			/** The client's id of this message, sent with every try: the session takes it once. */
 			submission?: string;
+			/** The session that writes it in the user's voice (a supervisor); see `UserMessage.sentBy`. */
+			sentBy?: string;
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string; sentBy?: string }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string; sentBy?: string }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
@@ -549,6 +551,8 @@ export interface RpcReadyFrame {
 	maxReassembledFrameBytes: number;
 	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `prompt`, `steer` and `follow_up` take `sentBy` (a terminal session's socket). Require exactly `true`. */
+	supportsSentBy?: boolean;
 }
 
 export interface RpcChunkFrame {

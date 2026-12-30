@@ -5504,13 +5504,16 @@ extension Wire {
 		public var maxReassembledFrameBytes: Int?
 		/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 		public var supportsBashExcludeFromContext: Bool?
+		/// `prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true.
+		public var supportsSentBy: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSentBy: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
 			self.maxReassembledFrameBytes = maxReassembledFrameBytes
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
+			self.supportsSentBy = supportsSentBy
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -5520,6 +5523,7 @@ extension Wire {
 			self.maxFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxFrameBytes")
 			self.maxReassembledFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxReassembledFrameBytes")
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
+			self.supportsSentBy = try object.decodeIfPresent(Bool.self, forKey: "supportsSentBy")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -5530,6 +5534,7 @@ extension Wire {
 			try object.encodeIfPresent(maxFrameBytes, forKey: "maxFrameBytes")
 			try object.encodeIfPresent(maxReassembledFrameBytes, forKey: "maxReassembledFrameBytes")
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
+			try object.encodeIfPresent(supportsSentBy, forKey: "supportsSentBy")
 		}
 	}
 }
@@ -8545,13 +8550,16 @@ extension Wire {
 			public var sessionId: String?
 			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
+			/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
+			public var sentBy: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil, submission: String? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil, submission: String? = nil, sentBy: String? = nil) {
 				self.message = message
 				self.images = images
 				self.streamingBehavior = streamingBehavior
 				self.sessionId = sessionId
 				self.submission = submission
+				self.sentBy = sentBy
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8562,6 +8570,7 @@ extension Wire {
 				try object.encodeIfPresent(streamingBehavior, forKey: "streamingBehavior")
 				try object.encodeIfPresent(sessionId, forKey: "sessionId")
 				try object.encodeIfPresent(submission, forKey: "submission")
+				try object.encodeIfPresent(sentBy, forKey: "sentBy")
 			}
 		}
 
@@ -8574,11 +8583,14 @@ extension Wire {
 			public var images: [Wire.ImageContent]?
 			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
+			/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
+			public var sentBy: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil, sentBy: String? = nil) {
 				self.message = message
 				self.images = images
 				self.submission = submission
+				self.sentBy = sentBy
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8587,6 +8599,7 @@ extension Wire {
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(submission, forKey: "submission")
+				try object.encodeIfPresent(sentBy, forKey: "sentBy")
 			}
 		}
 
@@ -8599,11 +8612,14 @@ extension Wire {
 			public var images: [Wire.ImageContent]?
 			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 			public var submission: String?
+			/// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
+			public var sentBy: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil, sentBy: String? = nil) {
 				self.message = message
 				self.images = images
 				self.submission = submission
+				self.sentBy = sentBy
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8612,6 +8628,7 @@ extension Wire {
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(submission, forKey: "submission")
+				try object.encodeIfPresent(sentBy, forKey: "sentBy")
 			}
 		}
 

@@ -1170,6 +1170,10 @@ The entry that comes of a numbered message has it as `message.submission`, and i
 
 So at an answer without `cancelled`, a number not in `taken` is in the conversation already, and one that leaves `taken` without its entry was taken back. Only a terminal session's own socket takes numbered messages: `omp --mode rpc` refuses them. A message from the socket does not pass the extensions' `input` hooks, numbered or not.
 
+#### Messages written for the user
+
+A supervisor session writes into the sessions it owns as if the user had typed them: `prompt`, `steer` and `follow_up` take `sentBy`, the id of the session that writes. The entry keeps it as `message.sentBy`; no provider sees it, and every reader of the user's own words (the block a compaction keeps, `session://<id>/conversation`, `archive.messages`) leaves the message out. A terminal session's socket tells `ready.supportsSentBy: true`; a supervisor writes only into a session that tells it, since an older one would take its words for the user's. See [Supervisor sessions](./supervisor.md).
+
 `status.agents` lists every running subagent and the last ten that ended: what each does now and with which tool, its tool calls, its context in percent, and in `call` the tool call that started it. It changes at most once a second. `status.retry` is set while a failed provider waits to be asked again. `get_subagent_messages` with `compact: true` reads an agent's transcript in the same compact form.
 
 Entries are compact. `get_entry` returns the whole one, and `elided` counts the characters missing from a block.

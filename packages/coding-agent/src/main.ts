@@ -7,6 +7,7 @@ import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
+import { bindSupervisor } from "./supervisor";
 import { SessionServer } from "./remote/session-server";
 import {
 	APP_NAME,
@@ -457,6 +458,7 @@ export async function submitInteractiveInput(
 					followUps: input.followUps,
 					...(input.typed !== undefined && { typed: input.typed }),
 					submission: input.submission,
+					...(input.sentBy !== undefined && { sentBy: input.sentBy }),
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));
@@ -2407,6 +2409,8 @@ export async function runRootCommand(
 		if (isInteractive || isRpcMode(mode)) {
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
+		// A terminal session can own others as their supervisor.
+		if (isInteractive) session.addDisposer(bindSupervisor(session));
 		if (!isInteractive) session.validateRetryFallbackChains();
 		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.
 		if (presetThinkingLevel !== undefined && !explicitSessionSelection && !autoResumed) {

@@ -1,0 +1,93 @@
+/**
+ * A terminal session in a process of its own, for a supervisor to own: the real InteractiveMode on an in-memory
+ * terminal, its socket, and its file in `HOME`. Its model answers every message with "Understood: <message>". Once it
+ * serves its socket it prints `{file, sessionId}`, then takes one JSON command a line on stdin:
+ * - `{do:"type", text}`: the owner types `text` at its terminal, as they would; answers `{}` at once.
+ * - `{do:"ask", text}`: its agent asks the owner `text` with the `ask` tool; answers `{}`.
+ * - `{do:"compact"}`: it compacts; answers `{}` once it did.
+ * What it prints goes out at once.
+ */
+import * as fs from "node:fs";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { ModelRegistry } from "../../../src/config/model-registry";
+import { Settings } from "../../../src/config/settings";
+import { submitInteractiveInput } from "../../../src/main";
+import { InteractiveMode } from "../../../src/modes/interactive-mode";
+import { SessionServer } from "../../../src/remote/session-server";
+import { AgentSession } from "../../../src/session/agent-session";
+import { SessionManager } from "../../../src/session/session-manager";
+import { initTheme } from "../../../src/ui/theme/service";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { createModeTerminal } from "../../helpers/mode-terminal";
+import { getTestModel } from "../../helpers/model-fixtures";
+
+const tell = (answer: object) => fs.writeSync(1, `${JSON.stringify(answer)}\n`);
+
+initTheme();
+const cwd = process.env.HOME!;
+await Settings.init({ inMemory: true, cwd });
+const authStorage = createInMemoryAuthStorage();
+const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+const mock = createMockModel({
+	id: model.id,
+	provider: model.provider,
+	handler: context => {
+		const last = context.messages.findLast(message => message.role === "user");
+		const text =
+			typeof last?.content === "string"
+				? last.content
+				: (last?.content.map(part => (part.type === "text" ? part.text : "")).join("") ?? "");
+		return { content: [`Understood: ${text}`] };
+	},
+});
+authStorage.keys.setRuntime(model.provider, "test-key");
+const session = new AgentSession({
+	agent: new Agent({
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		streamFn: mock.stream,
+	}),
+	sessionManager: SessionManager.create(cwd, cwd),
+	settings: Settings.isolated({ "compaction.enabled": false }),
+	modelRegistry: new ModelRegistry(authStorage),
+});
+const terminal = createModeTerminal();
+const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
+await mode.init();
+const server = new SessionServer(mode);
+mode.sessionServer = server;
+await server.start();
+void (async () => {
+	for (;;) await submitInteractiveInput(mode, session, await mode.getUserInput());
+})();
+
+// The file is there from the first answer on.
+const { sessionManager } = session;
+sessionManager.appendMessage({ role: "user", content: "Hello", timestamp: Date.now() });
+sessionManager.appendMessage(createAssistantMessage("Hello, owner"));
+tell({ file: sessionManager.getSessionFile(), sessionId: sessionManager.getSessionId() });
+
+let buffered = "";
+for await (const chunk of process.stdin) {
+	buffered += Buffer.from(chunk).toString();
+	const lines = buffered.split("\n");
+	buffered = lines.pop()!;
+	for (const line of lines) {
+		const command = JSON.parse(line) as { do: string; text: string };
+		if (command.do === "type") {
+			mode.onInputCallback?.(mode.startPendingSubmission({ text: command.text }));
+		} else if (command.do === "ask") {
+			sessionManager.appendMessage({
+				...createAssistantMessage(command.text),
+				content: [
+					{ type: "text", text: command.text },
+					{ type: "toolCall", id: "ask-1", name: "ask", arguments: { questions: [{ question: command.text }] } },
+				],
+				stopReason: "toolUse",
+			});
+		} else if (command.do === "compact") {
+			await session.compact();
+		}
+		tell({});
+	}
+}

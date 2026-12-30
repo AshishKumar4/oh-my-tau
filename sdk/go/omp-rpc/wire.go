@@ -5477,6 +5477,8 @@ type ReadyEvent struct {
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
+	// `prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true.
+	SupportsSentBy *bool `json:"supportsSentBy,omitempty"`
 }
 
 func (v *ReadyEvent) UnmarshalJSON(data []byte) error {
@@ -5492,6 +5494,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
+	d.optional("supportsSentBy", &out.SupportsSentBy)
 	if d.err != nil {
 		return d.err
 	}
@@ -9305,6 +9308,8 @@ type PromptCommand struct {
 	SessionID         *string            `json:"sessionId,omitempty"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
+	// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
+	SentBy *string `json:"sentBy,omitempty"`
 }
 
 // Prompt sends "prompt": Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.
@@ -9322,6 +9327,8 @@ type SteerCommand struct {
 	Images []ImageContent `json:"images,omitempty"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
+	// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
+	SentBy *string `json:"sentBy,omitempty"`
 }
 
 // Steer sends "steer": Queue a steering message.
@@ -9338,6 +9345,8 @@ type FollowUpCommand struct {
 	Images []ImageContent `json:"images,omitempty"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
+	// Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`.
+	SentBy *string `json:"sentBy,omitempty"`
 }
 
 // FollowUp sends "follow_up": Queue a follow-up message.

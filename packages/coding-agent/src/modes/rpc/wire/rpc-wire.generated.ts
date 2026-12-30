@@ -1327,6 +1327,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true. */
+	supportsSentBy?: boolean;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";
@@ -1968,6 +1970,8 @@ export interface PromptParams {
 	sessionId?: string;
 	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
+	/** Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`. */
+	sentBy?: string;
 }
 
 export interface SteerParams {
@@ -1976,6 +1980,8 @@ export interface SteerParams {
 	images?: ImageContent[];
 	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
+	/** Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`. */
+	sentBy?: string;
 }
 
 export interface FollowUpParams {
@@ -1984,6 +1990,8 @@ export interface FollowUpParams {
 	images?: ImageContent[];
 	/** The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message. */
 	submission?: string;
+	/** Id of the session that writes this message in the user's voice (a supervisor): the entry keeps it as `message.sentBy`, which the model never sees, and readers of the user's own words leave the message out. Taken by a terminal session's socket that tells `ready.supportsSentBy`. */
+	sentBy?: string;
 }
 
 export interface RemoveQueuedMessageParams {

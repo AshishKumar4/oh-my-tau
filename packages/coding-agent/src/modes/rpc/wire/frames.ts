@@ -19,6 +19,10 @@ export const frameDefs = {
 				"boolean",
 				"`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.",
 			),
+			"supportsSentBy?": doc(
+				"boolean",
+				"`prompt`, `steer` and `follow_up` take `sentBy`; a supervisor writes to a session only when this is exactly true.",
+			),
 		},
 		"First frame after startup; transport fields are absent on servers without protocol v2.",
 	),

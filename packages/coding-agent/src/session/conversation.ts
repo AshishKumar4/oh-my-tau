@@ -320,6 +320,24 @@ export async function readConversationEntry(
 }
 
 /**
+ * The newest of the user's own words on the branch of `file` that `matches`, with its entry and when the session took
+ * it in; none when no message of theirs does. Reads from the end, only as far back as it must.
+ */
+export async function findUserWords(
+	file: string,
+	matches: (text: string) => boolean,
+	signal?: AbortSignal,
+): Promise<(UserWords & { entry: string; at: number }) | undefined> {
+	for await (const line of branchLines(file, signal)) {
+		const message = conversationLineMessage(line);
+		if (!message || message.role === "assistant") continue;
+		const words = userWordsOf(message);
+		if (words && matches(words.text)) return { ...words, entry: line.id, at: message.timestamp };
+	}
+	return undefined;
+}
+
+/**
  * The message of a branch line that can be part of the conversation layer, parsed only when its head allows it. An
  * assistant message keeps only what the layer reads: its text, its `ask` calls and how it stopped.
  */
