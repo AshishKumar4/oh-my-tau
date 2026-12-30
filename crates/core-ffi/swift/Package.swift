@@ -9,8 +9,7 @@ let package = Package(
 	products: [.library(name: "OmoiCore", targets: ["OmoiCore"])],
 	targets: [
 		.binaryTarget(name: "omoi_core_ffiFFI", path: "omoi_core_ffiFFI.xcframework"),
-		// The Swift is made, not written: it keeps the language mode UniFFI writes it for.
-		.target(name: "OmoiCore", dependencies: ["omoi_core_ffiFFI"], swiftSettings: [.swiftLanguageMode(.v5)]),
+		.target(name: "OmoiCore", dependencies: ["omoi_core_ffiFFI"]),
 		.testTarget(name: "OmoiCoreTests", dependencies: ["OmoiCore"]),
 	]
 )

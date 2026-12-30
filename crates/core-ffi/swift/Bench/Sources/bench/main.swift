@@ -81,25 +81,30 @@ func fingerprint(_ words: [String]) -> String {
 	let copyFile = try keptCopy().file(of: session)
 	var openedShared: [String] = []
 	let coreOpen = try times(rounds) {
-		let shared = OmoiCore.Conversation(pid: 1, sessionId: session, found: .bytes(try Data(contentsOf: copyFile)))
-		_ = try shared.read(frame: open)
-		openedShared = shared.view().entries.map(\.id)
+		// As the layer opens it: the copy whole, once; then the first snapshot, as what it changed.
+		let shared = OmoiCore.Core(pid: 1, sessionId: session, found: .bytes(try Data(contentsOf: copyFile)))
+		var entries = shared.view().entries
+		for change in try shared.read(frame: open).changes {
+			if case .put(let put) = change { entries += put.filter { entry in !entries.contains { $0.id == entry.id } } }
+			if case .entries(let all) = change { entries = all }
+		}
+		openedShared = entries.map(\.id)
 	}
 	shown.append(Shown(what: "entries, opened", today: openedToday, shared: openedShared))
 	rows.append(Row(what: "open: copy of \(copyBytes.count / 1024) KB, first snapshot of \(open.count / 1024) KB", swift: swiftOpen, core: coreOpen))
 
 	// The whole conversation at once, which the next cases go on with.
 	var lastToday: Session?
-	var lastShared: OmoiCore.Conversation?
+	var lastShared: OmoiCore.Core?
 	let swiftLong = try times(5) {
 		let next = Session(pid: 1, sessionId: session, connection: connection, copy: LocalCopy(id: "bench-\(UUID().uuidString)"))
 		next.receive(try decoded(long))
 		lastToday = next
 	}
 	let coreLong = try times(5) {
-		let next = OmoiCore.Conversation(pid: 1, sessionId: session, found: .nothing)
-		_ = try next.read(frame: long)
+		let next = OmoiCore.Core(pid: 1, sessionId: session, found: .nothing)
 		_ = next.view()
+		_ = try next.read(frame: long)
 		lastShared = next
 	}
 	guard let today = lastToday, let shared = lastShared else { fatalError("no round ran") }

@@ -32,6 +32,17 @@ pub enum EditError {
 	NotEditable,
 }
 
+impl std::fmt::Display for EditError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str(match self {
+			EditError::NotFollowed => "The session is not followed now.",
+			EditError::NotEditable => "This message cannot be changed here.",
+		})
+	}
+}
+
+impl std::error::Error for EditError {}
+
 fn content(images: &[Image]) -> Vec<ImageContent> {
 	images
 		.iter()
