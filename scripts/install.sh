@@ -965,21 +965,25 @@ path_hint() {
 # ─── summary ────────────────────────────────────────────────────────────────
 
 summary() {
-	local omp="$1" name=omp
-	[ "$MODE" = source ] || name=omoi
+	local omp="$1" name=omp session=omp
+	if [ "$MODE" != source ]; then
+		name=omoi
+		# Where omp is oh-my-pi's own, a session in this folder is `omoi launch`.
+		recorded link "$BIN_DIR/omp" || session="omoi launch"
+	fi
 	printf '\n%s%s✓ Omoi is ready.%s %s\n' "$BOLD" "$GREEN" "$RESET" "$("$omp" --version 2>/dev/null)"
-	command -v tmux >/dev/null || warn "Home, Omoi's view of every session, runs in tmux. Install tmux with your package manager (or brew install tmux)."
+	command -v tmux >/dev/null || warn "Home, Omoi's view of every session, runs in tmux 3.2 or newer. Install tmux with your package manager (on a Mac: brew install tmux)."
 	cat <<EOF
 
 ${BOLD}Start${RESET}
-    cd your-project
-    $name                       # then /login to connect a provider, and /model to pick a model
-    $name home                  # every session and terminal, in tmux
+    omoi                       # Home: every session and terminal on one screen; n starts a session
+    cd your-project && $session    # or one session in this folder
+    In a session, /login connects a provider (Claude, ChatGPT, Gemini, an API key) and /model picks a model.
 
-${BOLD}Pair a phone or another computer${RESET}
-    $name remote install        # Linux: keep the phone service running (elsewhere: $name remote serve)
-    $name remote pair           # show a code for the iPhone app
-    ssh -T <host> $name remote stdio   # what the apps run to reach another computer
+${BOLD}Your phone and your other computers${RESET}
+    $name remote install        # Linux: the phone service, started with the computer (macOS: keep $name remote serve running)
+    $name remote pair           # a code for the iPhone app to scan
+    ssh yourpc -t omoi         # Home of another computer where Omoi is installed
 
 EOF
 	if agy_enabled "$omp"; then
