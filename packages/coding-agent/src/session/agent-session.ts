@@ -1581,8 +1581,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
-	/** Persistence keys of the messages in `branch` (a live branch view) up to `scanned`. */
-	#persistedMessageKeys: { branch: readonly SessionEntry[]; scanned: number; keys: Set<string> } | undefined;
+	/** Persistence keys of the messages in `branch` (a live branch view, by identity only) up to `scanned`. */
+	#persistedMessageKeys: { branch: WeakRef<readonly SessionEntry[]>; scanned: number; keys: Set<string> } | undefined;
 
 	// Custom commands (TypeScript slash commands)
 	#customCommands: LoadedCustomCommand[] = [];
@@ -5236,7 +5236,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#indexPersistedMessageKeys(): Set<string> {
 		const branch = this.sessionManager.getBranchView();
 		let index = this.#persistedMessageKeys;
-		if (index?.branch !== branch) index = this.#persistedMessageKeys = { branch, scanned: 0, keys: new Set() };
+		// Its identity, not the view: a view the manager replaced (and the messages it held) must be free to go.
+		if (index?.branch.deref() !== branch)
+			index = this.#persistedMessageKeys = { branch: new WeakRef(branch), scanned: 0, keys: new Set() };
 		for (; index.scanned < branch.length; index.scanned++) {
 			const entry = branch[index.scanned]!;
 			if (entry.type !== "message") continue;

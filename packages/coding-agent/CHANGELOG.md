@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A session no longer keeps a branch of its history alive after the session manager replaced it, nor after it is disposed: the index of persisted messages held the branch view it last read, and with it every message in it (a restored reply among them)
 - A terminal session's start loads the SDK, the TUI host, the Python kernel and the archive reader again only when it needs them: its socket's subagent registry took three channel names from the task tool's index, which pulled the whole SDK into the graph every start evaluates (launch and main: 555 ms to 329 ms)
 - The per-turn pass that elides superseded reads and uneventful results (a `wait` poll's) no longer rewrites the whole session history to free a few hundred tokens: while the provider cache is warm it prunes only what frees at least as much as the overflow pass asks (20k tokens); the rest goes at the idle flush or the next compaction
 - A Mnemopi retain reads only the messages after what it retained before, not the whole transcript: a fork of a long session no longer stands still for seconds to store its last turns
