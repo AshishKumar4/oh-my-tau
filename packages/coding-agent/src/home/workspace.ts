@@ -124,13 +124,6 @@ export interface KeyFacts {
 	readonly missing?: string;
 }
 
-/** A window of a session, in tmux's order: its number there, and the pane tmux has the keys in. */
-export interface SessionWindow {
-	readonly id: string;
-	readonly index: number;
-	readonly active: PaneRef;
-}
-
 /**
  * A window of tmux open in Home: all that tmux shows of its panes, where tmux lays them out, under a line of its own;
  * what its programs copy goes to the `copy` it was opened with while they are in view. Typing goes through a stream of
@@ -146,8 +139,6 @@ export interface OpenWindow extends WindowPort {
 	readonly keys: Accessor<KeyFacts | undefined>;
 	/** What the keys after the prefix run, as the session's server has them now. */
 	keyTable(): Promise<ReadonlyMap<string, Binding>>;
-	/** The windows of its session, in tmux's order. */
-	sessionWindows(): Promise<readonly SessionWindow[]>;
 	/** Makes `pane` the active one, as a click there does. */
 	select(pane: PaneRef): Promise<Answer>;
 	/** Sizes `pane` along `axis` to `size` cells, as dragging the edge after it does. */

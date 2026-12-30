@@ -8,6 +8,7 @@ import {
 	updatePrompt,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { AssistantMessage, Message, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { bumpMessageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(text: string): UserMessage {
@@ -29,6 +30,18 @@ function answer(content: AssistantMessage["content"]): AssistantMessage {
 }
 
 describe("antigravity-cli planTurn", () => {
+	it("sees a message its owner rewrote in place once the owner bumps its version", () => {
+		const earlier = user("check foo");
+		const messages = [earlier, ...turn().slice(1)];
+		const ledger = { entries: ledgerEntries(messages) };
+		const next = [...messages, user("next")];
+		expect(ledgerDrift(next, ledger)).toBeUndefined();
+		// Pruning, shaking and stripping images rewrite a message under its identity and bump its version.
+		earlier.content = "check bar";
+		bumpMessageVersion(earlier);
+		expect(ledgerDrift(next, ledger)).toEqual({ rewritten: 1, moved: 0, lastMessage: [] });
+	});
+
 	it("resumes the live conversation after omp prunes a tool result agy already received", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages) };

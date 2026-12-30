@@ -68,7 +68,6 @@ function oneWindow(
 		panes,
 		keys: signal({ prefix: "C-b", repeatTime: 500 }),
 		keyTable: async () => new Map(),
-		sessionWindows: async () => [],
 		async deliver(pane, typed) {
 			for (const each of typed) {
 				pids.push(pane.pid);

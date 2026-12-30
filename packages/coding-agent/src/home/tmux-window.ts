@@ -45,7 +45,6 @@ import type {
 	OpenWindow,
 	PaneRef,
 	PassCopy,
-	SessionWindow,
 	ShownPane,
 	Typed,
 	WindowLayout,
@@ -388,28 +387,6 @@ export class TmuxWindow {
 		if (this.#paused.has(id)) return;
 		this.#paused.add(id);
 		void this.#control?.send(`refresh-client -A ${quote(`${id}:pause`)}`, commands(1)).catch(() => undefined);
-	}
-
-	/** The windows of its session, in tmux's order. */
-	async sessionWindows(): Promise<readonly SessionWindow[]> {
-		const replies = await this.#send(
-			commandText([
-				"list-windows",
-				"-t",
-				this.#session,
-				"-F",
-				"#{window_id} #{window_index} #{pane_id} #{pane_pid}",
-			]),
-		);
-		return (replies[0]?.lines ?? []).map(line => {
-			const [window = "", index = "", pane = "", pid = ""] = line.split(" ");
-			this.#windows.note(idOf({ ...this.target, window }), this.#session);
-			return {
-				id: idOf({ ...this.target, window }),
-				index: Number(index),
-				active: { id: this.paneIdOf(pane, window), pid: Number(pid) },
-			};
-		});
 	}
 
 	/** The keys of the prefix table, as the server has them now. */
@@ -1135,10 +1112,6 @@ export class WindowView implements OpenWindow {
 
 	keyTable(): Promise<ReadonlyMap<string, Binding>> {
 		return this.#window.keyTable();
-	}
-
-	sessionWindows(): Promise<readonly SessionWindow[]> {
-		return this.#window.sessionWindows();
 	}
 
 	deliver(pane: PaneRef, typed: readonly Typed[]): Promise<boolean> {

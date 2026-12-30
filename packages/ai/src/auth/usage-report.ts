@@ -292,7 +292,7 @@ export function isUsageLimitExhausted(limit: UsageLimit): boolean {
  * that has since passed says nothing about now; a retained report can carry one
  * for days, and read as current it would hold a healthy account exhausted.
  */
-function isCurrentUsageWindow(limit: UsageLimit, report: UsageReport, nowMs: number): boolean {
+export function isCurrentUsageWindow(limit: UsageLimit, report: UsageReport, nowMs: number): boolean {
 	const resetsAt = limit.window?.resetsAt;
 	return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
 }

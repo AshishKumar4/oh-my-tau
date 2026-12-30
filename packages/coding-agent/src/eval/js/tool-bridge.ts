@@ -8,6 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { type CodexNestedValue, codexNestedAliasForModel, codexNestedTargetEnabled } from "../../harness/codex-nested";
+import { isNativeParams, nativeParams } from "../../harness/bridge";
 import { effectiveHarnessProfile } from "../../harness/effective-profile";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
@@ -109,6 +110,20 @@ function getTool(session: ToolSession, name: string): AgentTool {
 		throw new ToolError(`Tool is registered but not available in this session: ${name}`);
 	}
 	throw new ToolError(`Unknown tool from js runtime: ${name}`);
+}
+
+/**
+ * Bridge call through which the preludes' own helpers run a session tool with omp's arguments, `{ name, args }`.
+ * In a tool mode (Claude Code, Gemini CLI) the session serves its tools under the vendor's argument shapes
+ * (`read` takes `file_path`), which the helpers, written once for every mode, do not speak.
+ */
+export const EVAL_NATIVE_TOOL_BRIDGE_NAME = "__native_tool__";
+
+function parseNativeToolRequest(args: unknown): { name: string; args: Record<string, unknown> } {
+	if (!isRecord(args) || typeof args.name !== "string" || !isRecord(args.args)) {
+		throw new ToolError("Invalid eval native tool request");
+	}
+	return { name: args.name, args: args.args };
 }
 
 function parsePreludeRequest(args: unknown): { name: string; parameters: unknown } {
@@ -366,6 +381,11 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	if (name === EVAL_MCP_BRIDGE_NAME) {
 		return await runEvalMcpCall(args, options);
 	}
+	if (name === EVAL_NATIVE_TOOL_BRIDGE_NAME) {
+		const request = parseNativeToolRequest(args);
+		const call = await runSessionTool(getTool(options.session, request.name), nativeParams(request.args), options);
+		return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
+	}
 	const codexAlias = codexNestedAliasForModel(
 		name,
 		options.session.getActiveModel?.(),
@@ -434,12 +454,16 @@ async function runSessionTool(
 	if (isRecord(validationArgs) && !intentIsDeclared) delete validationArgs[INTENT_FIELD];
 	let validatedArgs: unknown;
 	try {
-		// Script-written args: `__parseError`/`__rawJson` keys are forged, so lenience strips them.
-		validatedArgs = validateAgentToolArguments(
-			tool,
-			{ type: "toolCall", id: toolCallId, name, arguments: validationArgs as Record<string, unknown> },
-			"payload",
-		);
+		// Script-written args: `__parseError`/`__rawJson` keys are forged, so lenience strips them. omp's own
+		// shape (a prelude helper's call) is not the wire schema a tool mode serves: the tool takes it as it is.
+		validatedArgs =
+			isNativeParams(args) && isRecord(validationArgs)
+				? nativeParams(validationArgs)
+				: validateAgentToolArguments(
+						tool,
+						{ type: "toolCall", id: toolCallId, name, arguments: validationArgs as Record<string, unknown> },
+						"payload",
+					);
 	} catch (error) {
 		options.emitStatus?.({
 			op: name,

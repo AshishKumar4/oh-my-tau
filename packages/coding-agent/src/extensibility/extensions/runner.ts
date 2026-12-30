@@ -141,7 +141,7 @@ import {
 	cfgExtensionHandlersToolCallTimeoutMs,
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
-import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
+import { messageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
 import { setContextHistorySource } from "../../session/context-history-source";
 
 /** Combined result from all before_agent_start handlers */
@@ -3093,7 +3093,7 @@ export class ExtensionRunner {
 	 * reused until the position moves.
 	 */
 	#historyCopy(message: AgentMessage, position: number): AgentMessage {
-		const version = messageEstimateVersion(message);
+		const version = messageVersion(message);
 		const cached = this.#historyCopies.get(message);
 		const source = cached?.version === version ? cached.source : detachedHistoryMessage(message);
 		if (cached?.source === source && cached.position === position) return cached.copy;

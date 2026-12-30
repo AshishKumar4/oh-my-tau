@@ -1,17 +1,19 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { appendFile, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { setDisabledProviders } from "@oh-my-pi/pi-ai/oauth";
+import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { conversationCallLogPath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/call-usage";
 import {
 	AgyHost,
 	describeToolArguments,
 	type AgyConnection,
 	type AgyHostOptions,
+	type AgyHostSession,
 	type AgyScheduler,
 	type AgyStepOptions,
 	type AgyTransport,
@@ -25,6 +27,7 @@ import type {
 	LiveSteerClaim,
 	LiveSteering,
 	Message,
+	ProviderSessionState,
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
@@ -60,6 +63,8 @@ const model = buildModel({
 });
 const tools: Tool[] = [{ name: "lsp", description: "Read a file", parameters: type({ path: "string" }) }];
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
+/** The host's default idle stop, armed after every step. */
+const IDLE_STOP_MS = 10 * 60_000;
 
 class Queue<T> {
 	#items: T[] = [];
@@ -312,27 +317,33 @@ class FakeAgy implements AgyTransport {
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 	for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
-async function fixture(options: AgyHostOptions = {}, roster?: readonly string[]) {
+async function fixture(options: AgyHostOptions = {}, roster?: readonly string[], session?: AgyHostSession) {
 	const dir = await mkdtemp(path.join(tmpdir(), "agy-host-test-"));
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
 	const instances: FakeAgy[] = [];
-	const host = new AgyHost(dir, {
-		startupTimeoutMs: 500,
-		cancelTimeoutMs: 60,
-		announcementTimeoutMs: 30,
-		schedule: clock.schedule,
-		startTransport: async input => {
-			const fake = new FakeAgy(input, roster);
-			instances.push(fake);
-			started.push(fake);
-			return fake;
+	const host = new AgyHost(
+		dir,
+		{
+			startupTimeoutMs: 500,
+			cancelTimeoutMs: 60,
+			announcementTimeoutMs: 30,
+			schedule: clock.schedule,
+			startTransport: async input => {
+				const fake = new FakeAgy(input, roster);
+				instances.push(fake);
+				started.push(fake);
+				return fake;
+			},
+			...options,
 		},
-		...options,
-	});
+		session,
+	);
 	cleanup.push(async () => {
 		await host.dispose();
 		await rm(dir, { recursive: true, force: true });
@@ -402,6 +413,45 @@ function replyText(message: AssistantMessage): string {
 function textOf(blocks: ContentBlock[]): string {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
+
+describe("implicit host retention", () => {
+	it("does not let a rejected overlapping request retire the running one", async () => {
+		// Without a session-state map the provider makes its own host: its first step stays running.
+		const running = Promise.withResolvers<void>();
+		let active = false;
+		const step = vi.spyOn(AgyHost.prototype, "step").mockImplementation(async () => {
+			if (active) throw new Error("Antigravity CLI is already running a request for this session");
+			active = true;
+			await running.promise;
+			active = false;
+		});
+		// Bun's spyOn cannot take getters: swap them on the prototype for this test only.
+		const getters = ["hasActiveStep", "hasPendingTurn"].map(name => {
+			const original = Object.getOwnPropertyDescriptor(AgyHost.prototype, name);
+			if (!original) throw new Error(`AgyHost has no ${name}`);
+			Object.defineProperty(AgyHost.prototype, name, { get: () => active, configurable: true });
+			return { name, original };
+		});
+		const close = vi.spyOn(AgyHost.prototype, "close");
+		vi.useFakeTimers();
+		try {
+			const sessionId = crypto.randomUUID();
+			const ask = (text: string) =>
+				streamAntigravityCli(model, { messages: [user(text)], tools }, { apiKey: "test", sessionId });
+			ask("first");
+			await Promise.resolve();
+			expect(step).toHaveBeenCalledTimes(1);
+			const rejected = await ask("second").result();
+			expect(rejected.errorMessage).toContain("already running");
+
+			vi.advanceTimersByTime(60 * 60_000);
+			expect(close).not.toHaveBeenCalled();
+		} finally {
+			running.resolve();
+			for (const { name, original } of getters) Object.defineProperty(AgyHost.prototype, name, original);
+		}
+	});
+});
 
 describe("AgyHost stateful steps", () => {
 	it("rejects an ACP end that contains no usable model response", async () => {
@@ -749,7 +799,7 @@ describe("AgyHost stateful steps", () => {
 		state.clock.fire(10);
 		await state.fake.cancellations.next();
 		expect((await state.output).isError).toBe(true);
-		expect(state.clock.timers.size).toBe(0);
+		expect([...state.clock.timers.values()].map(timer => timer.ms)).toEqual([IDLE_STOP_MS]);
 		expect(state.fake.promptHistory).toHaveLength(1);
 
 		const late = step(state.host, [...state.messages, result(state.first.writer.output, "late actual body")]);
@@ -990,6 +1040,71 @@ describe("AgyHost stateful steps", () => {
 		restarted.text("Image received.");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await next.done;
+	});
+
+	it("releasing a finished side request stops its agy and forgets it, while the main session continues", async () => {
+		const states = new Map<string, ProviderSessionState>();
+		const main = await fixture({}, undefined, { id: "main", key: "main-key", states });
+		const side = await fixture({}, undefined, { id: "main:side", key: "side-key", states });
+		states.set("main-key", main.host).set("side-key", side.host);
+		const answer = async (state: typeof main, messages: Message[]) => {
+			const run = step(state.host, messages);
+			const fake = await state.started.next();
+			const prompt = await fake.prompts.next();
+			fake.text("Answered.");
+			prompt.response.resolve({ stopReason: "end_turn" });
+			await run.done;
+			return { fake, output: run.writer.output };
+		};
+		const first = await answer(main, [user("hello")]);
+		const aside = await answer(side, [user("summarize this")]);
+
+		expect(main.host.releaseSession("main:side")).toBeUndefined();
+		const released = side.host.releaseSession("main:side");
+		expect([...states.keys()]).toEqual(["main-key"]);
+		await released;
+		expect(aside.fake.closed).toBe(true);
+		expect(first.fake.closed).toBe(false);
+
+		const next = step(main.host, [user("hello"), first.output, user("go on")]);
+		const prompt = await first.fake.prompts.next();
+		first.fake.text("Going on.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+		expect(replyText(next.writer.output)).toBe("Going on.");
+	});
+
+	it("stops an idle process and continues the same conversation in a new one, but never under a parked call", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const id = state.host.conversationId;
+		state.clock.fire(IDLE_STOP_MS);
+		expect(fake.closed).toBe(true);
+		expect(state.host.conversationId).toBe(id);
+
+		const messages = [user("hello"), first.writer.output, user("read a.txt")];
+		const second = step(state.host, messages);
+		const restarted = await state.started.next();
+		const continuation = await restarted.prompts.next();
+		expect(restarted.loads).toEqual([id!]);
+		expect(continuation.request.prompt).toEqual([{ type: "text", text: "read a.txt" }]);
+		restarted.text("Reading.");
+		const output = restarted.call();
+		await second.done;
+		// A call agy waits on keeps its process however long OMP takes to answer it.
+		state.clock.fire(IDLE_STOP_MS);
+		expect(restarted.closed).toBe(false);
+		const third = step(state.host, [...messages, second.writer.output, result(second.writer.output)]);
+		await output;
+		restarted.text("Done.");
+		continuation.response.resolve({ stopReason: "end_turn" });
+		await third.done;
+		expect(replyText(third.writer.output)).toBe("Done.");
 	});
 
 	it("reloads completed conversation state on a tool-set change without leaking replay chunks", async () => {
@@ -1284,7 +1399,7 @@ describe("AgyHost stateful steps", () => {
 		const writer = new StepWriter(model, stream);
 		writer.thinking("reasoning");
 		writer.text("answer");
-		writer.finish("stop", { type: "antigravityCli", conversationId: crypto.randomUUID(), digest: "a".repeat(64) });
+		writer.finish("stop", { type: "antigravityCli", conversationId: crypto.randomUUID() });
 		const snapshot = JSON.stringify(writer.output);
 		writer.text("late");
 		writer.thinking("late");
@@ -1597,7 +1712,7 @@ describe("agy's own errors", () => {
 	}
 
 	function pauses(clock: { timers: Map<object, { ms: number }> }): number[] {
-		return [...clock.timers.values()].map(timer => timer.ms).filter(ms => ms >= 30_000);
+		return [...clock.timers.values()].map(timer => timer.ms).filter(ms => ms >= 30_000 && ms !== IDLE_STOP_MS);
 	}
 
 	it("continues the same conversation after a pause when the step already has output", async () => {
@@ -2567,7 +2682,9 @@ describe("steering a running agy turn", () => {
 		expect(steering.settled).toEqual(["accepted"]);
 		expect(replyText(run.writer.output)).not.toContain("Verify your account");
 		// The input took the pause's place: no continue prompt follows.
-		expect([...state.clock.timers.values()].filter(timer => timer.ms >= 30_000)).toEqual([]);
+		expect([...state.clock.timers.values()].filter(timer => timer.ms >= 30_000 && timer.ms !== IDLE_STOP_MS)).toEqual(
+			[],
+		);
 		expect(fake.promptHistory).toHaveLength(2);
 	});
 });

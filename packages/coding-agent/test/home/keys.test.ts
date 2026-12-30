@@ -757,4 +757,97 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		},
 		TEST_MS,
 	);
+
+	it(
+		"goes on to a window of the session a key of the prefix led to, in another session too, behind a key's script",
+		async () => {
+			await using lab = new Lab();
+			const started = lab.path("started");
+			fs.writeFileSync(lab.path("tmux.conf"), `bind-key R run-shell "touch ${started}; sleep 2"\n`);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"alpha",
+				"-n",
+				"alone",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("AAA"),
+			]);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"beta",
+				"-n",
+				"bzero",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("B0"),
+			]);
+			await lab.tmux(["new-window", "-d", "-t", "=beta:", "-n", "bone", "--", ...program("B1")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("alone");
+			await home.open();
+			await until(() => pty.sees("AAA"), "the window of the session of one window");
+			pty.type(`${PREFIX}R`);
+			await until(() => fs.existsSync(started), "the script running");
+			// Behind the script: to the next window, which is of the next session, then to its window 0, and a paste.
+			pty.type(`${PREFIX}n${PREFIX}0\x1b[200~pasted\x1b[201~`);
+			await until(() => showing(lab, "=beta:bzero", "pasted"), "the paste in window 0 of the second session");
+			expect(await showing(lab, "=alpha:alone", "pasted")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"keeps what comes behind a key's script that a key of the prefix led to another window, as Home goes there",
+		async () => {
+			await using lab = new Lab();
+			const started = lab.path("started");
+			fs.writeFileSync(
+				lab.path("tmux.conf"),
+				`bind-key R run-shell "touch ${started}; sleep 2" \\; select-pane -t :.1\n`,
+			);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"first",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("AAA"),
+			]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "split", "--", ...program("BLEFT")]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:split", "--", ...program("BRIGHT")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("first");
+			await home.open();
+			await until(() => pty.sees("AAA"), "the first window");
+			pty.type(PREFIX);
+			await Bun.sleep(1000);
+			// To the next window, and the script there, which then makes its right pane the active one.
+			pty.type(`n${PREFIX}R`);
+			await until(() => fs.existsSync(started), "the script running");
+			await until(() => pty.sees("BLEFT"), "Home in the next window");
+			pty.type("\x1b[200~pasted\x1b[201~");
+			await until(() => showing(lab, "=work:split.1", "pasted"), "the paste in the pane the script made active");
+			expect(await showing(lab, "=work:split.0", "pasted")).toBe(false);
+		},
+		TEST_MS,
+	);
 });

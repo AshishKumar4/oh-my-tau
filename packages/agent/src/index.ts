@@ -8,6 +8,8 @@ export * from "./inherited-tool-descriptions";
 export * from "./append-only-context";
 // Compaction
 export * from "./compaction";
+// Which messages stay out of model context
+export * from "./message-context";
 // Output cap sized to the remaining context window
 export * from "./output-budget";
 // Process-global pause gate

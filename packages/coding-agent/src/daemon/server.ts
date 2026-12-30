@@ -5,7 +5,14 @@
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
-import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
+import {
+	enterUserScope,
+	execReplace,
+	FileLock,
+	type IpcConnection,
+	IpcServer,
+	TouchBroker,
+} from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
@@ -535,6 +542,22 @@ function graceMsFromEnv(name: string, fallback: number): number {
 	return graceMs > 0 ? graceMs : fallback;
 }
 
+/**
+ * Every session shares the daemon, so it must not share the fate of the one that started it: whatever stops or
+ * kills that session's cgroup (systemd-oomd picks the scope with the most swap) would take the daemon down too.
+ * Once it serves, it moves into a systemd user scope of its own with the units it restored; without a user manager
+ * that answers in time it stays. Clients never wait for the move.
+ */
+async function leaveStartingSessionCgroup(): Promise<void> {
+	try {
+		if (!(await enterUserScope(`omp-daemon-${process.pid}.scope`, "omp daemon"))) {
+			logger.debug("No systemd user manager answered: the daemon stays in the cgroup it started in");
+		}
+	} catch (error) {
+		logger.warn("The daemon could not move into a scope of its own", { error: errorMessage(error) });
+	}
+}
+
 /** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */
 export async function startDaemonFromEnvironment(): Promise<void> {
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
@@ -565,6 +588,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		try {
 			await daemon.start();
 			started = true;
+			void leaveStartingSessionCgroup();
 			// Best-effort: a stale backoff record that cannot be removed must not tear down a daemon that is serving.
 			await fs.rm(daemonStartFailurePath(), { force: true }).catch(error => {
 				logger.warn("Could not remove the daemon start-failure record", { error: errorMessage(error) });

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { AuthStorage, REMOTE_REFRESH_SENTINEL, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { OAuthCredential, RemoteOAuthCredential } from "@oh-my-pi/pi-ai/auth/types";
@@ -13,6 +13,7 @@ import {
 	type SnapshotEntry,
 	type SnapshotResponse,
 	startAuthBroker,
+	type UsageResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { snapshotResponseSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
 import { serializeCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
@@ -201,6 +202,65 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		);
 		return { client, store, fetchUsage };
 	}
+
+	test("dispatches cold and pinned credentials while the broker quota request is pending", async () => {
+		const accounts = ["first", "second"].map(id =>
+			oauth({ accountId: id, email: `${id}@example.com`, access: id, expires: Date.now() + 3_600_000 }),
+		);
+		const { store, fetchUsage } = offlineStore({
+			initialSnapshot: snapshot(accounts.map((account, index) => entry(index + 1, account))),
+		});
+		const pending = Promise.withResolvers<UsageResponse>();
+		fetchUsage.mockReturnValue(pending.promise);
+		const storage = track(new AuthStorage(store));
+		await storage.credentials.reload();
+		try {
+			const selected = await storage.keys.get("anthropic", "session");
+			expect(selected === "first" || selected === "second").toBe(true);
+			expect(await storage.keys.get("anthropic", "session")).toBe(selected);
+			expect(fetchUsage).toHaveBeenCalledTimes(1);
+			pending.resolve({
+				generatedAt: Date.now(),
+				reports: accounts.map(account =>
+					report("anthropic", { accountId: account.accountId, email: account.email }, [
+						limit("anthropic:5h", account.access === selected ? 100 : 10, { scope: { shared: true } }),
+					]),
+				),
+			});
+			await store.fetchUsageReports(undefined, "anthropic");
+			expect(await storage.keys.get("anthropic", "session")).toBe(selected === "first" ? "second" : "first");
+		} finally {
+			pending.resolve({ generatedAt: Date.now(), reports: [] });
+		}
+	});
+
+	test("ranks by the broker's last successful usage while a failed refresh cools down", async () => {
+		const accounts = ["first", "second"].map(id =>
+			oauth({ accountId: id, email: `${id}@example.com`, access: id, expires: Date.now() + 3_600_000 }),
+		);
+		const { store, fetchUsage } = offlineStore({
+			initialSnapshot: snapshot(accounts.map((account, index) => entry(index + 1, account))),
+			reports: accounts.map(account =>
+				report("anthropic", { accountId: account.accountId, email: account.email }, [
+					limit("anthropic:5h", account.access === "first" ? 90 : 10, { scope: { shared: true } }),
+				]),
+			),
+		});
+		const storage = track(new AuthStorage(store));
+		await storage.credentials.reload();
+		await store.fetchUsageReports(undefined, "anthropic");
+		// The broker's answer expires and the next one fails: the failure is cached for its cooldown.
+		fetchUsage.mockRejectedValue(new Error("broker unreachable"));
+		setSystemTime(Date.now() + 60_000);
+		try {
+			const sessions = ["one", "two", "three", "four"];
+			const selected = await Promise.all(sessions.map(session => storage.keys.get("anthropic", session)));
+			expect(selected).toEqual(sessions.map(() => "second"));
+			expect(fetchUsage).toHaveBeenCalledTimes(2);
+		} finally {
+			setSystemTime();
+		}
+	});
 
 	async function freshenServerCredential() {
 		const [row] = serverStore.listAuthCredentials("anthropic");
