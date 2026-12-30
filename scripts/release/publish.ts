@@ -76,7 +76,8 @@ const GENERIC_PATTERNS = [
 	// Absolute only: `../home/x` and `src/home/x` are folders of the repository.
 	/(?<![\w.])\/home\/(?!me\b|runner\b|user\b|linuxbrew\b)[a-z_][a-z0-9_.-]*/i,
 	/(?<![\w.])\/Users\/(?!runner\b|me\b|user\b|Shared\b)[A-Za-z][A-Za-z0-9_.-]*/,
-	/[A-Za-z0-9._%+-]+@(?!(?:users\.)?noreply\.github\.com\b|example\.(?:com|org)\b)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/,
+	// Mail addresses, but GitHub's noreply ones and the names RFC 2606 keeps for examples and tests.
+	/[A-Za-z0-9._%+-]+@(?!(?:users\.)?noreply\.github\.com\b|example\.(?:com|org|net)\b)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?!(?:test|example|invalid|localhost)\b)[A-Za-z]{2,}\b/,
 	/\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?!0\.0\/10\b)\d{1,3}\.\d{1,3}\b/,
 ];
 
