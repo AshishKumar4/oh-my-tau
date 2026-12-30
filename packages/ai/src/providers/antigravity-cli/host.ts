@@ -481,17 +481,12 @@ export class AgyHost implements ProviderSessionState {
 				const recorded = this.#conversation?.textBlocks;
 				try {
 					const replayed = await this.#setup(this.#loadConversation(loadId, cwd));
-					// Unloaded, the saved copy is any reader's: another fork may have moved it on. As `#restore` does, it
-					// resumes only holding what this lane recorded, plus input this transcript sent.
-					if (plan.kind === "resume") {
-						const owed = owedInput(plan.input, replayed, recorded);
-						if (owed === undefined) {
-							const reason = "agy's saved conversation holds input the transcript lacks";
-							plan = { kind: "fresh", replay: [...transcript], reason, diverged: true };
-						} else {
-							plan = { ...plan, input: owed };
-							if (this.#conversation) this.#conversation.textBlocks = replayed.length;
-						}
+					// Unloaded, the saved copy is any reader's: another fork may have moved it on. The live conversation
+					// counted every prompt this lane sent (`#prompt`), continue prompts and updates too: it resumes only
+					// on exactly that many.
+					if (plan.kind === "resume" && replayed.length !== recorded) {
+						const reason = "agy's saved conversation holds input the transcript lacks";
+						plan = { kind: "fresh", replay: [...transcript], reason, diverged: true };
 					}
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
@@ -1534,8 +1529,9 @@ export class AgyHost implements ProviderSessionState {
 				const recorded = conversation.textBlocks;
 				const replayed = await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
 				// Loaded, the saved copy is any reader's: another fork may have moved it on, and a continuation would
-				// answer that fork's turns. As a reload does, it continues only holding what this lane sent.
-				if (owedInput([], replayed, recorded) === undefined) {
+				// answer that fork's turns. This lane counted every prompt it sent (`#prompt`), continue prompts and
+				// updates too: it continues only on exactly that many.
+				if (replayed.length !== recorded) {
 					await this.#setup(this.#unloadConversation());
 					this.#conversation = undefined;
 					this.#ledger = undefined;

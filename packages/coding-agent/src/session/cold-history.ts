@@ -121,8 +121,16 @@ interface ColdRef extends LineRef {
 }
 
 const coldRefs = new WeakMap<object, ColdRef>();
-/** The line a read warmed a holder from: the bytes behind its file never move, so it may go cold there again. */
-const warmedLines = new WeakMap<object, LineRef>();
+/**
+ * The line a read warmed a holder from: the bytes behind its file never move, so it may go cold there again. The file
+ * is held weakly: once a rewrite published another, nothing goes cold in the old one, which may close.
+ */
+interface WarmedLine {
+	file: WeakRef<SourceFile>;
+	offset: number;
+	length: number;
+}
+const warmedLines = new WeakMap<object, WarmedLine>();
 
 /** The entry as its line holds it, with blob refs resolved the way a load resolves them. */
 function readEntry(ref: ColdRef): SessionEntry {
@@ -173,7 +181,7 @@ function hydrate(holder: object): void {
 	const parsed = readEntry(ref);
 	const source = parsed.type === "message" ? parsed.message : parsed;
 	coldRefs.delete(holder);
-	warmedLines.set(holder, { file: ref.file, offset: ref.offset, length: ref.length });
+	warmedLines.set(holder, { file: new WeakRef(ref.file), offset: ref.offset, length: ref.length });
 	for (const key of ref.keys) {
 		const value = Reflect.get(source, key);
 		Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true });
@@ -379,8 +387,14 @@ export class ColdHistory {
 			const { holder } = fields;
 			const current = coldRefs.get(holder);
 			if (!current && isHot(entry)) continue;
-			const warmed = recoolWarmed ? warmedLines.get(holder) : undefined;
-			const position = this.#pairing.position(entry) ?? (warmed?.file === this.#pairing.file ? warmed : undefined);
+			let position = this.#pairing.position(entry);
+			const warmed = !position && recoolWarmed ? warmedLines.get(holder) : undefined;
+			if (warmed && warmed.file.deref() === this.#pairing.file) {
+				const line = { file: this.#pairing.file, offset: warmed.offset, length: warmed.length };
+				// Edited since the read warmed it, the entry is no longer its line: it stays warm, as any other does.
+				if (this.#holdsLine(entry, holder, fields.keys, line)) position = line;
+				else warmedLines.delete(holder);
+			}
 			if (!position) continue;
 			this.#pairing.forget(entry);
 			warmedLines.delete(holder);
@@ -397,5 +411,11 @@ export class ColdHistory {
 			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
 			onCooled?.(entry);
 		}
+	}
+	/** Whether `holder`'s payload `keys` are still what `line` holds for `entry`. */
+	#holdsLine(entry: SessionEntry, holder: object, keys: readonly string[], line: LineRef): boolean {
+		const parsed = readEntry({ ...line, id: entry.id, keys, blobs: this.#blobs, warm: 0 });
+		const source = parsed.type === "message" ? parsed.message : parsed;
+		return keys.every(key => Bun.deepEquals(Reflect.get(source, key), Reflect.get(holder, key), true));
 	}
 }

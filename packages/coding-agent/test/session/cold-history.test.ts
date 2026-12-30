@@ -291,3 +291,74 @@ it("leaves history of a journal with CRLF line ends on disk, and rewrites it who
 	expect(JSON.stringify(reopened.getEntry(replies[3]!))).toContain(`answer 3 ${"a".repeat(2000)}`);
 	await reopened.close();
 });
+
+/** A journal of `turns` rounds, a long reply and a long result each: what a reader may hold of it stays on disk. */
+async function heldJournal(root: string, turns = 20) {
+	const writer = SessionManager.create(root, path.join(root, "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const replies: string[] = [];
+	const ids: string[] = [];
+	for (let turn = 0; turn < turns; turn++) {
+		ids.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+		ids.push(writer.appendMessage(toolResult(`call-${turn}`, `output ${turn} ${"o".repeat(4000)}`)));
+	}
+	await writer.flush();
+	await writer.close();
+	const reader = await SessionManager.open(sessionFile);
+	// The reader holds the conversation through the last result.
+	reader.setReaderHeldThrough(ids.at(-1));
+	return { reader, sessionFile, replies };
+}
+
+it("puts back on disk what a read warmed under a reader that holds it, but never an entry edited since", async () => {
+	await using root = await TempDir.create("@pi-cold-held-");
+	const { reader, sessionFile, replies } = await heldJournal(root.path());
+	const read = reader.getEntry(replies[2]!)!;
+	const edited = reader.getEntry(replies[3]!)!;
+	if (read.type !== "message" || read.message.role !== "assistant") throw new Error("expected a reply");
+	if (edited.type !== "message" || edited.message.role !== "assistant") throw new Error("expected a reply");
+	expect(isColdEntry(read) && isColdEntry(edited)).toBe(true);
+	JSON.stringify(read.message.content);
+	edited.message.content = [{ type: "text", text: "edited while held" }];
+
+	reader.setReaderHeldThrough(reader.readerHeldThrough);
+
+	expect(isColdEntry(read)).toBe(true);
+	expect(isColdEntry(edited)).toBe(false);
+	await reader.rewriteEntries();
+	expect(entriesOnDisk(sessionFile).get(edited.id)).toContain("edited while held");
+	await reader.close();
+});
+
+it.skipIf(process.platform !== "linux")(
+	"lets the journal a rewrite replaced close, whatever a read warmed in it",
+	async () => {
+		await using root = await TempDir.create("@pi-cold-held-");
+		const { reader, sessionFile, replies } = await heldJournal(root.path());
+		const read = reader.getEntry(replies[2]!)!;
+		if (read.type !== "message" || read.message.role !== "assistant") throw new Error("expected a reply");
+		JSON.stringify(read.message.content);
+		// A reader that holds nothing: what the read warmed stays warm.
+		reader.setReaderHeldThrough(undefined);
+		expect(isColdEntry(read)).toBe(false);
+
+		await reader.rewriteEntries();
+		const replaced = () =>
+			fs.readdirSync("/proc/self/fd").filter(fd => {
+				try {
+					const target = fs.readlinkSync(`/proc/self/fd/${fd}`);
+					return target.startsWith(sessionFile) && target.endsWith("(deleted)");
+				} catch {
+					return false;
+				}
+			});
+		for (let pass = 0; pass < 5 && replaced().length > 0; pass++) {
+			Bun.gc(true);
+			await Bun.sleep(20);
+		}
+
+		expect(replaced()).toEqual([]);
+		await reader.close();
+	},
+);

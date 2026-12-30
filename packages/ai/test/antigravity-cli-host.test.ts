@@ -1181,30 +1181,36 @@ describe("AgyHost stateful steps", () => {
 		expect(replyText(third.writer.output)).toBe("Done.");
 	});
 
-	it("after an idle stop, starts over when another fork moved the saved conversation on", async () => {
-		const state = await restartWith([["hello"]]);
-		const first = step(state.host, [user("hello")]);
-		const fake = await state.started.next();
-		const prompt = await fake.prompts.next();
-		fake.text("Hello.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		await first.done;
-		state.clock.fire(IDLE_STOP_MS);
+	it.each([
+		["a question", "the other fork's question"],
+		["a continue prompt of its own", "Continue."],
+	])(
+		"after an idle stop, starts over when another fork moved the saved conversation on with %s",
+		async (_, foreign) => {
+			const state = await restartWith([["hello"]]);
+			const first = step(state.host, [user("hello")]);
+			const fake = await state.started.next();
+			const prompt = await fake.prompts.next();
+			fake.text("Hello.");
+			prompt.response.resolve({ stopReason: "end_turn" });
+			await first.done;
+			state.clock.fire(IDLE_STOP_MS);
 
-		// Meanwhile a fork sharing the saved conversation took another turn in it.
-		const messages = [user("hello"), first.writer.output, user("read a.txt")];
-		const second = step(state.host, messages);
-		const restarted = await state.started.next();
-		restarted.replayed = [["hello"], ["the other fork's question"]];
-		const handoff = await restarted.prompts.next();
-		expect(restarted.created).toHaveLength(1);
-		const text = textOf(handoff.request.prompt);
-		expect(text).toContain("<handoff>");
-		expect(text).toContain("read a.txt");
-		restarted.text("Reading.");
-		handoff.response.resolve({ stopReason: "end_turn" });
-		await second.done;
-	});
+			// Meanwhile a fork sharing the saved conversation took another turn in it.
+			const messages = [user("hello"), first.writer.output, user("read a.txt")];
+			const second = step(state.host, messages);
+			const restarted = await state.started.next();
+			restarted.replayed = [["hello"], [foreign]];
+			const handoff = await restarted.prompts.next();
+			expect(restarted.created).toHaveLength(1);
+			const text = textOf(handoff.request.prompt);
+			expect(text).toContain("<handoff>");
+			expect(text).toContain("read a.txt");
+			restarted.text("Reading.");
+			handoff.response.resolve({ stopReason: "end_turn" });
+			await second.done;
+		},
+	);
 
 	it("reloads completed conversation state on a tool-set change without leaking replay chunks", async () => {
 		const state = await fixture();
@@ -1950,34 +1956,40 @@ describe("following agy's sign-in", () => {
 		expect(run.writer.output.stopReason).toBe("stop");
 	});
 
-	it("does not continue on the new account a saved conversation another fork moved on, and starts over after", async () => {
-		const state = await signedIn("u-alice");
-		const messages = [user("check the runs")];
-		const run = step(state.host, messages);
-		const alice = await state.started.next();
-		const prompt = await alice.prompts.next();
-		alice.text("Checking the runs.");
-		alice.usage();
-		// Meanwhile a fork sharing the saved conversation took a turn in it.
-		savedConversations.get(alice.created[0]!)?.push(["the other fork's question"]);
-		state.account.scope = "u-bob";
-		alice.text("\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 127h53m50s.\n");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		const bob = await state.started.next();
-		await expect(run.done).rejects.toThrow("another session moved it on");
-		expect(bob.promptHistory).toHaveLength(0);
+	it.each([
+		["a question", "the other fork's question"],
+		["a continue prompt of its own", "Continue."],
+	])(
+		"does not continue on the new account a saved conversation another fork moved on with %s, and starts over after",
+		async (_, foreign) => {
+			const state = await signedIn("u-alice");
+			const messages = [user("check the runs")];
+			const run = step(state.host, messages);
+			const alice = await state.started.next();
+			const prompt = await alice.prompts.next();
+			alice.text("Checking the runs.");
+			alice.usage();
+			// Meanwhile a fork sharing the saved conversation took a turn in it.
+			savedConversations.get(alice.created[0]!)?.push([foreign]);
+			state.account.scope = "u-bob";
+			alice.text("\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 127h53m50s.\n");
+			prompt.response.resolve({ stopReason: "end_turn" });
+			const bob = await state.started.next();
+			await expect(run.done).rejects.toThrow("another session moved it on");
+			expect(bob.promptHistory).toHaveLength(0);
 
-		// The failed step stopped its process: the next one starts a conversation of its own with a brief.
-		const again = step(state.host, [...messages, run.writer.output, user("try again")]);
-		const carol = await state.started.next();
-		const handoff = await carol.prompts.next();
-		expect(carol.created).toHaveLength(1);
-		expect(handoff.request.sessionId).toBe(carol.created[0]);
-		expect(textOf(handoff.request.prompt)).toContain("<handoff>");
-		carol.text("On it.");
-		handoff.response.resolve({ stopReason: "end_turn" });
-		await again.done;
-	});
+			// The failed step stopped its process: the next one starts a conversation of its own with a brief.
+			const again = step(state.host, [...messages, run.writer.output, user("try again")]);
+			const carol = await state.started.next();
+			const handoff = await carol.prompts.next();
+			expect(carol.created).toHaveLength(1);
+			expect(handoff.request.sessionId).toBe(carol.created[0]);
+			expect(textOf(handoff.request.prompt)).toContain("<handoff>");
+			carol.text("On it.");
+			handoff.response.resolve({ stopReason: "end_turn" });
+			await again.done;
+		},
+	);
 
 	it("continues on the new account also when the old process does not confirm that its retries stopped", async () => {
 		const state = await signedIn("u-alice");
