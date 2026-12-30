@@ -386,6 +386,44 @@ describe("the user's own words a compaction keeps", () => {
 		expect(JSON.stringify(convertToLlm(sent))).not.toContain("authored");
 	});
 
+	it("keeps a numbered message's number and what the user typed when a template wrote it, queued or not", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] }, id: OPUS.id, provider: OPUS.provider });
+		const session = harness.create(
+			OPUS,
+			{},
+			{
+				streamFn: mock.stream,
+				promptTemplates: [
+					{ name: "review", description: "", content: "TEMPLATE-BODY review $@", source: "(user)" },
+				],
+			},
+		);
+
+		const running = session.prompt("start");
+		await session.prompt("/review queued", { submission: "n-2", streamingBehavior: "followUp" });
+		// Taken onto the running turn's queue.
+		expect(session.agent.peekFollowUpQueue()).toHaveLength(1);
+		await running;
+		await session.prompt("/review idle", { submission: "n-3" });
+		await session.waitForIdle();
+
+		const numbered = session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []))
+			.filter(message => message.submission !== undefined)
+			.map(({ submission, authored, content }) => ({ submission, authored, content: JSON.stringify(content) }));
+		expect(numbered).toEqual([
+			{
+				submission: "n-2",
+				authored: "/review queued",
+				content: expect.stringContaining("TEMPLATE-BODY review queued"),
+			},
+			{ submission: "n-3", authored: "/review idle", content: expect.stringContaining("TEMPLATE-BODY review idle") },
+		]);
+		// Neither reaches a model.
+		expect(JSON.stringify(convertToLlm(session.agent.state.messages))).not.toMatch(/"(authored|submission)"/);
+	});
+
 	it("keeps two queued invocations a template renders alike as two messages, each with what the user typed", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] }, id: OPUS.id, provider: OPUS.provider });
 		const session = harness.create(
