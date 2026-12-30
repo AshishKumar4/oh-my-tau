@@ -6,6 +6,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
+import { keysTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
 /** A program that says each line it reads. */
@@ -28,7 +29,7 @@ function tmuxChildren(pid: number): number[] {
 }
 
 describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
-	it(
+	keysTest(
 		"takes what is typed, ctrl+c and C-b too, marks a paste as its program asked, takes Home's size and gives it back",
 		async () => {
 			await using lab = new Lab();

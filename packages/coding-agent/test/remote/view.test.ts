@@ -10,6 +10,7 @@ import { WAITING_INPUT } from "../../src/remote/view";
 import { until } from "../home/lab";
 import { ScreenClient } from "./screen-client";
 import { CLI, Home, Wire } from "./wire";
+import { keysTest } from "../home/tmux-at";
 
 /** Where tmux has the keys, as a `command` answers it. */
 interface Keys {
@@ -232,139 +233,182 @@ describe("a view of a pane over the wire", () => {
 		60_000,
 	);
 
-	it("runs a command through a view of the pane that is open, beside one that closes", async () => {
+	it("answers a command with what the user's keys need on a tmux older than 3.4, and types on", async () => {
 		await using home = new Home();
 		const pane = await home.shell();
-		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
-		const [closing, open] = [new ScreenClient(wire, "closing"), new ScreenClient(wire, "open")];
-		closing.open(pane, 100, 30, false);
-		open.open(pane, 100, 30, false);
-		await open.until(() => open.rows > 0);
-		await closing.until(() => closing.rows > 0);
-		wire.send({ v: "closing", close: true });
+		// The tmux of the computer says it is 3.3a; it is the one on the PATH in every other way.
+		const bin = home.path("bin");
+		fs.mkdirSync(bin);
+		const real = Bun.which("tmux")!;
+		fs.writeFileSync(
+			`${bin}/tmux`,
+			`#!/bin/sh\nif [ "$1" = "-V" ]; then echo "tmux 3.3a"; exit 0; fi\nexec '${real}' "$@"\n`,
+			{ mode: 0o755 },
+		);
+		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], {
+			...home.env,
+			PATH: `${bin}:${home.env.PATH}`,
+		});
+		const view = new ScreenClient(wire, "older");
+		view.open(pane, 100, 30, false);
+		await view.until(() => view.rows > 0);
 		const named = { id: pane.id, pid: pane.pid };
 		const answer = await wire.ask("terminal", { do: "command", pane: named, command: "split-window" });
-		expect(answer.error).toBeUndefined();
-		expect((await home.tmux(["list-panes", "-t", pane.window])).trim().split("\n")).toHaveLength(2);
+		expect(answer.error).toBe("Your tmux keys need tmux 3.4 or newer in Home; this PC has tmux 3.3a. Typing works.");
+		expect((await home.tmux(["list-panes", "-t", pane.window])).trim().split("\n")).toHaveLength(1);
+		view.send([{ t: "echo typed-on" }, { k: "Enter" }], 0);
+		await view.until(() => view.text().some(line => line.includes("typed-on")));
 	}, 60_000);
 
-	it("runs the commands of the user's keys as written for the pane, and leaves the owner's other clients where they were", async () => {
-		await using home = new Home();
-		const pane = await home.shell();
-		fs.mkdirSync(home.path("sub"));
-		await home.tmux(["send-keys", "-t", pane.pane, `cd ${home.path("sub")}`, "Enter"]);
-		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
-		const named = { id: pane.id, pid: pane.pid };
-		const command = (text: string, on = named) => wire.ask("terminal", { do: "command", pane: on, command: text });
-		expect((await command("split-window -h")).error).toBe("Open the pane first");
-		const client = new ScreenClient(wire, "keys");
-		client.open(pane, 100, 30, false);
-		await client.until(() => client.rows > 0);
-		// Another program in the same pane is not the one the view shows.
-		expect((await command("split-window -h", { ...named, pid: named.pid + 1 })).error).toBe("Open the pane first");
-		const panes = async () =>
-			(await home.tmux(["list-panes", "-t", pane.window, "-F", "#{pane_id} #{pane_current_path}"]))
+	keysTest(
+		"runs a command through a view of the pane that is open, beside one that closes",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell();
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const [closing, open] = [new ScreenClient(wire, "closing"), new ScreenClient(wire, "open")];
+			closing.open(pane, 100, 30, false);
+			open.open(pane, 100, 30, false);
+			await open.until(() => open.rows > 0);
+			await closing.until(() => closing.rows > 0);
+			wire.send({ v: "closing", close: true });
+			const named = { id: pane.id, pid: pane.pid };
+			const answer = await wire.ask("terminal", { do: "command", pane: named, command: "split-window" });
+			expect(answer.error).toBeUndefined();
+			expect((await home.tmux(["list-panes", "-t", pane.window])).trim().split("\n")).toHaveLength(2);
+		},
+		60_000,
+	);
+
+	keysTest(
+		"runs the commands of the user's keys as written for the pane, and leaves the owner's other clients where they were",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell();
+			fs.mkdirSync(home.path("sub"));
+			await home.tmux(["send-keys", "-t", pane.pane, `cd ${home.path("sub")}`, "Enter"]);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const named = { id: pane.id, pid: pane.pid };
+			const command = (text: string, on = named) => wire.ask("terminal", { do: "command", pane: on, command: text });
+			expect((await command("split-window -h")).error).toBe("Open the pane first");
+			const client = new ScreenClient(wire, "keys");
+			client.open(pane, 100, 30, false);
+			await client.until(() => client.rows > 0);
+			// Another program in the same pane is not the one the view shows.
+			expect((await command("split-window -h", { ...named, pid: named.pid + 1 })).error).toBe("Open the pane first");
+			const panes = async () =>
+				(await home.tmux(["list-panes", "-t", pane.window, "-F", "#{pane_id} #{pane_current_path}"]))
+					.trim()
+					.split("\n");
+			const current = async () => (await home.tmux(["display-message", "-p", "#{window_id}"])).trim();
+			const before = await current();
+
+			// As list-keys writes the user's bindings: in the pane's window, from the pane's folder. The answer names where
+			// tmux has the keys then: the pane the split made.
+			const split = (await command('split-window -v -c "#{pane_current_path}"')).data as Keys;
+			expect((await panes()).map(line => line.split(" ")[1])).toEqual([
+				fs.realpathSync(home.path("sub")),
+				fs.realpathSync(home.path("sub")),
+			]);
+			expect(split).toEqual(await activeOf(home));
+			expect(split.pane.id).not.toBe(pane.id);
+			// From the view's pane, which is not the active one: it runs there, the active pane stays as it was, and the keys
+			// are there after it, in the window it ran in.
+			expect((await command("next-layout")).data).toMatchObject({ pane: split.pane });
+			expect(await activeOf(home)).toEqual(split);
+			// A new window: the answer names it, and the session's current window, which a client of the owner shows, stays.
+			const made = (await command("new-window")).data as Keys;
+			expect(made.terminal).not.toBe(split.terminal);
+			expect(await current()).toBe(before);
+			expect((await command("new-window -d")).data).toMatchObject({ terminal: split.terminal });
+			expect((await home.tmux(["list-windows", "-F", "#{session_name}"])).trim().split("\n")).toHaveLength(3);
+			// Lists run whole, targets of their own too; what tmux refuses comes in its own words, and nothing of it runs.
+			await command("split-window -h \\; select-layout even-vertical");
+			expect(await panes()).toHaveLength(3);
+			// What changes the session's current window by itself does so for all of the session's clients, as in tmux; the
+			// keys stay in the window it ran in.
+			expect(
+				(await command(`select-window -t ${made.terminal.slice(made.terminal.lastIndexOf("@"))}`)).data,
+			).toMatchObject({
+				terminal: split.terminal,
+			});
+			expect(await current()).toBe(made.terminal.slice(made.terminal.lastIndexOf("@")));
+			expect((await command("split-window \\; no-such-command")).error).toContain("unknown command");
+			expect(await panes()).toHaveLength(3);
+		},
+		60_000,
+	);
+
+	keysTest(
+		"answers where tmux has the keys after a command on a pane of the old server too",
+		async () => {
+			await using home = new Home();
+			await home.tmux(["new-session", "-d", "-x", "100", "-y", "30", "--", "sh", "-i"], "omp-remote");
+			const [server, window, id, pid] = (
+				await home.tmux(["display-message", "-p", "#{pid} #{window_id} #{pane_id} #{pane_pid}"], "omp-remote")
+			)
 				.trim()
-				.split("\n");
-		const current = async () => (await home.tmux(["display-message", "-p", "#{window_id}"])).trim();
-		const before = await current();
+				.split(" ");
+			const pane = { id: `omp-remote.${server}${window}${id}`, pid: Number(pid) };
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const client = new ScreenClient(wire, "old");
+			client.open(pane, 100, 30, false);
+			await client.until(() => client.rows > 0);
+			const keys = (await wire.ask("terminal", { do: "command", pane, command: "split-window" })).data as Keys;
+			expect(keys.terminal).toBe(`omp-remote.${server}${window}`);
+			expect(keys.pane.id).toStartWith(`omp-remote.${server}${window}%`);
+			expect(keys.pane.id).not.toBe(pane.id);
+		},
+		60_000,
+	);
 
-		// As list-keys writes the user's bindings: in the pane's window, from the pane's folder. The answer names where
-		// tmux has the keys then: the pane the split made.
-		const split = (await command('split-window -v -c "#{pane_current_path}"')).data as Keys;
-		expect((await panes()).map(line => line.split(" ")[1])).toEqual([
-			fs.realpathSync(home.path("sub")),
-			fs.realpathSync(home.path("sub")),
-		]);
-		expect(split).toEqual(await activeOf(home));
-		expect(split.pane.id).not.toBe(pane.id);
-		// From the view's pane, which is not the active one: it runs there, the active pane stays as it was, and the keys
-		// are there after it, in the window it ran in.
-		expect((await command("next-layout")).data).toMatchObject({ pane: split.pane });
-		expect(await activeOf(home)).toEqual(split);
-		// A new window: the answer names it, and the session's current window, which a client of the owner shows, stays.
-		const made = (await command("new-window")).data as Keys;
-		expect(made.terminal).not.toBe(split.terminal);
-		expect(await current()).toBe(before);
-		expect((await command("new-window -d")).data).toMatchObject({ terminal: split.terminal });
-		expect((await home.tmux(["list-windows", "-F", "#{session_name}"])).trim().split("\n")).toHaveLength(3);
-		// Lists run whole, targets of their own too; what tmux refuses comes in its own words, and nothing of it runs.
-		await command("split-window -h \\; select-layout even-vertical");
-		expect(await panes()).toHaveLength(3);
-		// What changes the session's current window by itself does so for all of the session's clients, as in tmux; the
-		// keys stay in the window it ran in.
-		expect(
-			(await command(`select-window -t ${made.terminal.slice(made.terminal.lastIndexOf("@"))}`)).data,
-		).toMatchObject({
-			terminal: split.terminal,
-		});
-		expect(await current()).toBe(made.terminal.slice(made.terminal.lastIndexOf("@")));
-		expect((await command("split-window \\; no-such-command")).error).toContain("unknown command");
-		expect(await panes()).toHaveLength(3);
-	}, 60_000);
+	keysTest(
+		"passes on what is typed and clicked, and tells the title, a copy and how it ends",
+		async () => {
+			await using home = new Home();
+			fs.writeFileSync(home.path(".tmux.conf"), "set -g set-clipboard on\n");
+			const pane = await home.shell();
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const client = new ScreenClient(wire, 1);
+			client.open(pane, 100, 30, false);
+			await client.until(() => client.rows > 0);
 
-	it("answers where tmux has the keys after a command on a pane of the old server too", async () => {
-		await using home = new Home();
-		await home.tmux(["new-session", "-d", "-x", "100", "-y", "30", "--", "sh", "-i"], "omp-remote");
-		const [server, window, id, pid] = (
-			await home.tmux(["display-message", "-p", "#{pid} #{window_id} #{pane_id} #{pane_pid}"], "omp-remote")
-		)
-			.trim()
-			.split(" ");
-		const pane = { id: `omp-remote.${server}${window}${id}`, pid: Number(pid) };
-		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
-		const client = new ScreenClient(wire, "old");
-		client.open(pane, 100, 30, false);
-		await client.until(() => client.rows > 0);
-		const keys = (await wire.ask("terminal", { do: "command", pane, command: "split-window" })).data as Keys;
-		expect(keys.terminal).toBe(`omp-remote.${server}${window}`);
-		expect(keys.pane.id).toStartWith(`omp-remote.${server}${window}%`);
-		expect(keys.pane.id).not.toBe(pane.id);
-	}, 60_000);
+			client.send([{ t: "printf '\\033]2;a title\\007\\033]52;c;aGVsbG8=\\007'" }, { k: "Enter" }]);
+			await client.until(() => client.modes.title === "a title" && client.clips.includes("hello"));
 
-	it("passes on what is typed and clicked, and tells the title, a copy and how it ends", async () => {
-		await using home = new Home();
-		fs.writeFileSync(home.path(".tmux.conf"), "set -g set-clipboard on\n");
-		const pane = await home.shell();
-		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
-		const client = new ScreenClient(wire, 1);
-		client.open(pane, 100, 30, false);
-		await client.until(() => client.rows > 0);
+			// A program that asked for the mouse gets the click as it asked for it.
+			client.send([{ t: "printf '\\033[?1000h\\033[?1006h'; cat -v" }, { k: "Enter" }]);
+			await client.until(() => client.modes.mouse === "click");
+			client.send([{ m: ["press", "left", 4, 2, "C"] }]);
+			await client.until(() => client.text().some(row => row.includes("^[[<16;3;5M")));
 
-		client.send([{ t: "printf '\\033]2;a title\\007\\033]52;c;aGVsbG8=\\007'" }, { k: "Enter" }]);
-		await client.until(() => client.modes.title === "a title" && client.clips.includes("hello"));
+			// A name that is not one of tmux's keys reaches nothing.
+			client.send([{ k: "-X" }, { k: "send-keys" }, { k: "\n" }, { k: "C-c" }]);
+			await client.until(() => client.modes.mouse === undefined || client.text().some(row => row.includes("^C")));
 
-		// A program that asked for the mouse gets the click as it asked for it.
-		client.send([{ t: "printf '\\033[?1000h\\033[?1006h'; cat -v" }, { k: "Enter" }]);
-		await client.until(() => client.modes.mouse === "click");
-		client.send([{ m: ["press", "left", 4, 2, "C"] }]);
-		await client.until(() => client.text().some(row => row.includes("^[[<16;3;5M")));
+			// The program ends, and so does the view.
+			client.send([{ t: "exit" }, { k: "Enter" }]);
+			await client.until(() => client.ended !== undefined);
+			expect(client.ended).toBe("closed");
+			expect(client.text().join("\n")).not.toContain("send-keys");
 
-		// A name that is not one of tmux's keys reaches nothing.
-		client.send([{ k: "-X" }, { k: "send-keys" }, { k: "\n" }, { k: "C-c" }]);
-		await client.until(() => client.modes.mouse === undefined || client.text().some(row => row.includes("^C")));
+			// What was typed into a view closed before its first picture still reaches its pane, once that showed.
+			const other = await home.shell();
+			const typed = home.path("typed");
+			wire.send({ v: "brief", op: "view", pane: { id: other.id, pid: other.pid }, columns: 100, rows: 30 });
+			wire.send({ v: "brief", input: [{ t: `touch ${typed}` }, { k: "Enter" }] });
+			wire.send({ v: "brief", close: true });
+			await until(() => fs.existsSync(typed), "what was typed before the pane showed");
 
-		// The program ends, and so does the view.
-		client.send([{ t: "exit" }, { k: "Enter" }]);
-		await client.until(() => client.ended !== undefined);
-		expect(client.ended).toBe("closed");
-		expect(client.text().join("\n")).not.toContain("send-keys");
-
-		// What was typed into a view closed before its first picture still reaches its pane, once that showed.
-		const other = await home.shell();
-		const typed = home.path("typed");
-		wire.send({ v: "brief", op: "view", pane: { id: other.id, pid: other.pid }, columns: 100, rows: 30 });
-		wire.send({ v: "brief", input: [{ t: `touch ${typed}` }, { k: "Enter" }] });
-		wire.send({ v: "brief", close: true });
-		await until(() => fs.existsSync(typed), "what was typed before the pane showed");
-
-		// A pane that runs another program than the one listed is not opened; a command sent at once does not run.
-		const late = new ScreenClient(wire, "late");
-		const changed = { id: other.id, pid: other.pid + 1 };
-		late.open(changed, 100, 30);
-		const command = await wire.ask("terminal", { do: "command", pane: changed, command: "split-window" });
-		expect(command.error).toBe("This window has closed or changed since Home showed it");
-		await late.until(() => late.ended !== undefined);
-		expect(late.ended).toBe("changed");
-	}, 60_000);
+			// A pane that runs another program than the one listed is not opened; a command sent at once does not run.
+			const late = new ScreenClient(wire, "late");
+			const changed = { id: other.id, pid: other.pid + 1 };
+			late.open(changed, 100, 30);
+			const command = await wire.ask("terminal", { do: "command", pane: changed, command: "split-window" });
+			expect(command.error).toBe("This window has closed or changed since Home showed it");
+			await late.until(() => late.ended !== undefined);
+			expect(late.ended).toBe("changed");
+		},
+		60_000,
+	);
 });

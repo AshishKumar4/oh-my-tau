@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type CellAttributes, type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-picture";
+import { asCaptured } from "../home/tmux-at";
 import { ScreenEncoder, STYLES_AT_MOST } from "../../src/remote/screen";
 import { type Cell, type Line, ScreenClient } from "./screen-client";
 import { CLI, type Frame, Frames, Home, Wire } from "./wire";
@@ -28,7 +29,7 @@ const SEQUENCES = path.join(import.meta.dir, "..", "home", "fixtures", "sequence
 
 /** The same cell to the eye and to a program reading it back: a blank is a blank, written or not. */
 function described(chars: string, width: number, attrs: Readonly<CellAttributes>): string {
-	const shown = Object.entries(attrs)
+	const shown = Object.entries(asCaptured(attrs))
 		.filter(([key, value]) => value && !(key.endsWith("Mode") && value === 0))
 		.map(([key, value]) => (value === true ? key : `${key}=${value}`))
 		.join(",");

@@ -16,6 +16,7 @@ import type { PaneRef } from "../../src/home/workspace";
 import { typedOf } from "../../src/ui/apps/home/window-screen";
 import { labEnv } from "./lab-env";
 import { ServerWatch } from "./server-watch";
+import { asCaptured } from "./tmux-at";
 
 const COLUMNS = 100;
 const ROWS = 30;
@@ -161,7 +162,7 @@ interface Difference {
 
 function described(cell: CellData | undefined): string {
 	if (!cell) return "none";
-	const attrs = Object.entries(cell.attrs)
+	const attrs = Object.entries(asCaptured(cell.attrs))
 		.filter(([key, value]) => value && !(key.endsWith("Mode") && value === 0))
 		.map(([key, value]) => (value === true ? key : `${key}=${value}`))
 		.join(",");
