@@ -177,27 +177,36 @@ describe("a view of a pane over the wire", () => {
 		expect(a.ended).toBeUndefined();
 	}, 60_000);
 
-	it.each([1, 2])("gives a window back whose sizing %d tmux carried out but never answered", async loses => {
-		await using home = new Home();
-		const pane = await home.shell();
-		const bin = home.path("bin");
-		fs.mkdirSync(bin);
-		const fixture = path.join(import.meta.dir, "fixtures", "tmux-loses-reply.ts");
-		fs.writeFileSync(path.join(bin, "tmux"), `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, {
-			mode: 0o755,
-		});
-		const env = { ...home.env, PATH: `${bin}:${home.env.PATH}`, REAL_TMUX: Bun.which("tmux")!, LOSES: String(loses) };
-		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], env);
-		const view = new ScreenClient(wire, "a");
-		view.open(pane, 60, 20);
-		if (loses > 1) {
-			await view.until(() => view.rows === 20);
-			wire.send({ v: "a", size: [70, 25] });
-		}
-		await view.until(() => view.ended !== undefined);
-		await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
-		expect((await home.tmux(["show-options", "-wqv", "-t", pane.window, "@omoi-home"])).trim()).toBe("");
-	}, 60_000);
+	it.each([1, 2])(
+		"gives a window back whose sizing %d tmux carried out but never answered",
+		async loses => {
+			await using home = new Home();
+			const pane = await home.shell();
+			const bin = home.path("bin");
+			fs.mkdirSync(bin);
+			const fixture = path.join(import.meta.dir, "fixtures", "tmux-loses-reply.ts");
+			fs.writeFileSync(path.join(bin, "tmux"), `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, {
+				mode: 0o755,
+			});
+			const env = {
+				...home.env,
+				PATH: `${bin}:${home.env.PATH}`,
+				REAL_TMUX: Bun.which("tmux")!,
+				LOSES: String(loses),
+			};
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], env);
+			const view = new ScreenClient(wire, "a");
+			view.open(pane, 60, 20);
+			if (loses > 1) {
+				await view.until(() => view.rows === 20);
+				wire.send({ v: "a", size: [70, 25] });
+			}
+			await view.until(() => view.ended !== undefined);
+			await until(async () => (await home.windowSize(pane.window)) === "100x30", "the size given back");
+			expect((await home.tmux(["show-options", "-wqv", "-t", pane.window, "@omoi-home"])).trim()).toBe("");
+		},
+		60_000,
+	);
 
 	it("runs a command through a view of the pane that is open, beside one that closes", async () => {
 		await using home = new Home();
