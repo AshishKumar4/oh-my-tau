@@ -83,9 +83,12 @@ export async function usageSummary(agy: AgyAccounts): Promise<UsageSummary> {
 	);
 	const rows = reports.map(report => {
 		const identity = usageReportIdentity(report);
+		const credentialId = report.metadata?.credentialId;
 		return {
 			identity,
 			provider: report.provider as string,
+			// A report read off a stored row's blocks names that row, a sign-in or not.
+			credentialId: typeof credentialId === "number" ? credentialId : undefined,
 			label: identity.email ?? identity.accountId ?? identity.orgName ?? "API key",
 			limits: report.limits.map(limit => ({
 				label: limit.label,
@@ -117,9 +120,11 @@ export async function usageSummary(agy: AgyAccounts): Promise<UsageSummary> {
 			const same = rows.filter(
 				row =>
 					row.provider === provider &&
-					(email
-						? row.identity.email?.toLowerCase() === email.toLowerCase()
-						: isOnly && credential.type === "oauth"),
+					(row.credentialId !== undefined
+						? row.credentialId === id
+						: email
+							? row.identity.email?.toLowerCase() === email.toLowerCase()
+							: isOnly && credential.type === "oauth"),
 			);
 			const row = same.find(row => row.identity.accountId === accountId) ?? same[0];
 			if (row) rows.splice(rows.indexOf(row), 1);

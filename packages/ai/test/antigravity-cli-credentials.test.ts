@@ -112,10 +112,11 @@ console.log(JSON.stringify({ credentials, prompts }));
 		}
 	});
 
-	it("lifts agy's own spent quota once agy is signed in to another account, and keeps a manual hold", async () => {
+	it("lifts agy's own spent quota for every reader once agy is signed in to another account, and keeps a manual hold", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-switch-"));
 		directories.push(root);
 		const url = (file: string) => JSON.stringify(new URL(`../src/${file}`, import.meta.url).href);
+		// Each step reads the blocks as the usage report and the phone do, before any session picks a key.
 		const runner = `
 import * as fs from "node:fs";
 import { AuthStorage, SqliteAuthCredentialStore } from ${url("auth-storage.ts")};
@@ -125,24 +126,40 @@ const now = Date.now() / 1000;
 signIn(now - 3600);
 const storage = new AuthStorage(await SqliteAuthCredentialStore.open(process.env.HOME + "/agent.db"));
 const { id } = await storage.credentials.addApiKey("antigravity-cli", "agy");
-const scopes = async () => { await storage.keys.get("antigravity-cli", "s"); return storage.blocks.list([id]).map(block => block.blockScope); };
-const seen = [await scopes()];
-await storage.limits.rotate("antigravity-cli", "s", { apiKey: "agy", error: Object.assign(new Error("Individual quota reached. Resets in 66h35m0s."), { status: 429 }) });
-seen.push(await scopes());
+const refused = () => storage.limits.rotate("antigravity-cli", "s", { apiKey: "agy", error: Object.assign(new Error("Individual quota reached. Resets in 66h35m0s."), { status: 429 }) });
+const seen = () => ({
+	blocks: storage.blocks.list([id]).map(block => block.blockScope),
+	usageLimits: storage.blocks.usageLimitBlocks("antigravity-cli").length,
+});
+const steps = [seen()];
+await refused();
+steps.push(seen());
+// Signed in to another account: nothing of the first one's limit is left, and the next request takes it.
 signIn(now + 5);
-seen.push(await scopes());
+steps.push({ ...seen(), key: await storage.keys.get("antigravity-cli", "s") });
+// Back to the first account, which is still out of quota: its next refusal blocks it again. (A sign-in is the
+// time on agy's marker file; any other time is another sign-in, and this one comes before the refusal.)
+signIn(now - 1800);
+await refused();
+steps.push(seen());
 storage.holdCredential("antigravity-cli", id);
 signIn(now + 10);
-seen.push(await scopes());
+steps.push(seen());
 storage.close();
-console.log(JSON.stringify(seen));
+console.log(JSON.stringify(steps));
 `;
 		const child = Bun.spawn([process.execPath, "--eval", runner], {
 			env: { ...process.env, HOME: root, USERPROFILE: root, PI_CONFIG_DIR: ".omp-fixture" },
 			stdout: "pipe",
 			stderr: "inherit",
 		});
-		expect(JSON.parse(await new Response(child.stdout).text())).toEqual([[], [""], [], ["hold"]]);
+		expect(JSON.parse(await new Response(child.stdout).text())).toEqual([
+			{ blocks: [], usageLimits: 0 },
+			{ blocks: [""], usageLimits: 1 },
+			{ blocks: [], usageLimits: 0, key: "agy" },
+			{ blocks: [""], usageLimits: 1 },
+			{ blocks: ["hold"], usageLimits: 0 },
+		]);
 	}, 15_000);
 
 	it.skipIf(process.platform === "win32")(

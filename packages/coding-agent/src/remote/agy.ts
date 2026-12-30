@@ -5,7 +5,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { agyAccountHome, signInAgy } from "@oh-my-pi/pi-ai/providers/antigravity-cli/accounts";
-import { agyAccountsDir, agyLaunchEnv, resolveAgyBinary } from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
+import {
+	agyAccountsDir,
+	agyLaunchEnv,
+	agySignInScope,
+	resolveAgyBinary,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import {
 	AGY_PROVIDER,
 	AGY_PROVIDER_MARKER,
@@ -100,16 +105,20 @@ export class AgyAccounts {
 	readonly #facts = new Map<string, { at: number; read: Promise<Facts> }>();
 	#signIn: SignIn | undefined;
 
-	/** What a phone shows of the account `marker` names; Google is asked again only once that is old. */
+	/**
+	 * What a phone shows of the account `marker` names; Google is asked again only once that is old, or once agy signed
+	 * in again there: the marker of agy's own sign-in names whichever account the user signed agy in to last.
+	 */
 	async facts(marker: string): Promise<Facts> {
-		const known = this.#facts.get(marker);
+		const key = `${marker} ${agySignInScope(agyAccountHome(marker)) ?? "signed out"}`;
+		const known = this.#facts.get(key);
 		if (known && Date.now() - known.at < QUOTA_MS) return known.read;
 		const read = readFacts(marker).catch(async error => {
 			logger.debug("Could not read the quota of agy", { error: String(error) });
 			// What was left before says more than nothing.
 			return (await known?.read) ?? { label: agyAccountEmail(marker) ?? "agy", limits: [] };
 		});
-		this.#facts.set(marker, { at: Date.now(), read });
+		this.#facts.set(key, { at: Date.now(), read });
 		return read;
 	}
 

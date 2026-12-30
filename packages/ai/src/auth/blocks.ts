@@ -1,7 +1,7 @@
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getAgentDbPath, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { agyGeminiDir, agySignedInAtMs } from "../providers/antigravity-cli/binary";
-import { AGY_PROVIDER } from "../providers/antigravity-cli/credentials";
+import { AGY_PROVIDER, AGY_PROVIDER_MARKER } from "../providers/antigravity-cli/credentials";
 import type { Provider, ServiceTier } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, UsageReport } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
@@ -198,7 +198,7 @@ export interface CredentialBlocksDeps {
 /** Temporary rate-limit blocks: id-keyed in memory, mirrored to the store, healed by live usage. */
 export class CredentialBlocks implements BlocksApi {
 	readonly #deps: CredentialBlocksDeps;
-	/** agy's sign-in the blocks of its own marker were last checked against. */
+	/** agy's sign-in the blocks of its own marker were last held against (see {@link CredentialBlocks.#followAgySignIn}). */
 	#agySignedInAtMs: number | undefined;
 	/** Backoff key (provider:type, optionally scoped) -> credential row id -> live in-memory block. */
 	#credentialBackoff: Map<string, Map<number, CredentialBackoff>> = new Map();
@@ -358,6 +358,7 @@ export class CredentialBlocks implements BlocksApi {
 		credentialIndex: number,
 		blockScopeOrScopes: string | readonly string[] | undefined = undefined,
 	): number | undefined {
+		this.#followAgySignIn();
 		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
 		if (credentialId === undefined) return undefined;
 		const persistedScopes = this.#readPersistedCredentialBlockScopes(credentialId, providerKey);
@@ -496,6 +497,7 @@ export class CredentialBlocks implements BlocksApi {
 	 * the protected and unscoped blocks {@link CredentialBlocks.blockedUntil} merges in.
 	 */
 	isScopeBlocked(provider: string, providerKey: string, credentialIndex: number, blockScope: string): boolean {
+		this.#followAgySignIn();
 		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
 		return credentialId !== undefined && this.#exactBlockedUntil(credentialId, providerKey, blockScope) !== undefined;
 	}
@@ -507,6 +509,7 @@ export class CredentialBlocks implements BlocksApi {
 	 * service-tier refusals are left out: they say nothing about quota.
 	 */
 	usageLimitBlocks(provider: string): UsageLimitBlock[] {
+		this.#followAgySignIn();
 		const blocks: UsageLimitBlock[] = [];
 		for (const { id, credential } of this.#deps.pool.entries(provider)) {
 			const providerKey = providerTypeKey(provider, credential.type);
@@ -690,19 +693,26 @@ export class CredentialBlocks implements BlocksApi {
 	}
 
 	/**
-	 * The user can sign agy in to another Google account while the stored marker of agy's own sign-in stays the same:
-	 * a block from before that sign-in was the previous account's. Manual holds stay.
+	 * agy's own marker stands for whatever Google account agy is signed in to now, and the user can sign agy in to
+	 * another one at any time. A block is what a refusal said of the account it was seen under: once agy signed in
+	 * again, each block of that marker seen before the sign-in is lifted, whoever reads the blocks next (a session
+	 * choosing an account, the usage report, the phone). Manual holds are the user's own and stay. Going back to the
+	 * first account takes its block again from that account's next refusal.
 	 */
-	liftBeforeAgySignIn(credentialId: number): void {
+	#followAgySignIn(): void {
 		const signedInAt = agySignedInAtMs(agyGeminiDir());
 		if (signedInAt === undefined || signedInAt === this.#agySignedInAtMs) return;
 		this.#agySignedInAtMs = signedInAt;
+		const own = this.#deps.pool
+			.entries(AGY_PROVIDER)
+			.find(({ credential }) => credential.type === "api_key" && credential.key === AGY_PROVIDER_MARKER);
+		if (!own) return;
 		// The store keeps whole seconds.
 		const since = Math.floor(signedInAt / 1000) * 1000;
-		const own = this.list([credentialId]).some(
-			block => !isManualCredentialHoldScope(block.blockScope) && (block.updatedAtMs ?? 0) >= since,
-		);
-		if (!own) this.clearAll(AGY_PROVIDER, credentialId);
+		for (const block of this.#listStored([own.id])) {
+			if (isManualCredentialHoldScope(block.blockScope) || (block.updatedAtMs ?? 0) >= since) continue;
+			this.delete(own.id, block.providerKey, block.blockScope);
+		}
 	}
 
 	/** Clear exactly one block scope, preserving unrelated account and model blocks. */
@@ -931,6 +941,11 @@ export class CredentialBlocks implements BlocksApi {
 	 * Broker-server seam: list non-expired persisted blocks for snapshot entries.
 	 */
 	list(credentialIds: readonly number[]): StoredCredentialBlock[] {
+		this.#followAgySignIn();
+		return this.#listStored(credentialIds);
+	}
+
+	#listStored(credentialIds: readonly number[]): StoredCredentialBlock[] {
 		if (this.#deps.health.damaged) return [];
 		const listCredentialBlocks = this.#deps.store.listCredentialBlocks?.bind(this.#deps.store);
 		if (!listCredentialBlocks) return [];
