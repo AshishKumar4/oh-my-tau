@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 pub use self::sending::{EditError, InLine};
 use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending};
 use crate::entry::Entry;
-use crate::turn::{self, Turn, TurnBounds};
+use crate::turn::{Turn, TurnBounds, Turns};
 
 /// Why a command did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,7 +333,7 @@ pub struct Conversation {
 	/// Built when asked, once for each version of the entries.
 	turns: OnceCell<Vec<Turn>>,
 	/// Where each turn stands among the entries.
-	turn_bounds: Vec<TurnBounds>,
+	turn_bounds: Turns,
 	has_more: bool,
 	status: FollowStatus,
 	/// The reply being written; its saved entry takes its place.
@@ -439,7 +439,7 @@ impl Conversation {
 			pid,
 			folder: None,
 			turns: OnceCell::new(),
-			turn_bounds: turn::bounds(&kept.entries),
+			turn_bounds: Turns::of(&kept.entries),
 			entries: kept.entries,
 			has_more: kept.has_more,
 			status: FollowStatus::default(),
@@ -976,19 +976,16 @@ impl Conversation {
 	fn set_entries(&mut self, entries: Vec<Entry>, changed: usize) {
 		self.entries = entries;
 		self.turns = OnceCell::new();
-		let bounds = turn::bounds(&self.entries);
-		let same = self.turn_bounds.iter().zip(&bounds).take_while(|(was, now)| was == now).count();
-		// A turn whose bounds stay changes too when one of its entries, or a result of its calls, is new.
-		let touched = bounds.iter().position(|turn| turn.first + turn.count > changed || turn.results.last().is_some_and(|&at| at >= changed));
-		let from = touched.map_or(same, |touched| touched.min(same));
-		if from < bounds.len() || from < self.turn_bounds.len() {
-			self.changes.push(Change::Turns { from, turns: bounds[from..].to_vec() });
+		// The turns lose what changed, take it again, and those that changed on the way are told.
+		let taken_back = self.turn_bounds.take_back(changed);
+		let added = self.entries[changed..].iter().map(|entry| self.turn_bounds.add(entry)).min();
+		if let Some(from) = taken_back.into_iter().chain(added).min() {
+			self.changes.push(Change::Turns { from, turns: self.turn_bounds.bounds()[from..].to_vec() });
 		}
-		self.turn_bounds = bounds;
 	}
 
 	pub fn turn_bounds(&self) -> &[TurnBounds] {
-		&self.turn_bounds
+		self.turn_bounds.bounds()
 	}
 
 	fn append(&mut self, received: Vec<Entry>) {

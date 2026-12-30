@@ -81,7 +81,13 @@ fn main() {
 		let start = Instant::now();
 		let update = conversation.read(entry.clone()).expect("an entry");
 		written.push(start.elapsed());
-		assert_eq!(changed(&update), 1);
+		// The entry, and the one turn it is in: no more crosses, however long the conversation.
+		let told = |change: &Change| match change {
+			Change::Put { entries } => Some(("entries", entries.len())),
+			Change::Turns { turns, .. } => Some(("turns", turns.len())),
+			_ => None,
+		};
+		assert_eq!(update.changes.iter().filter_map(told).collect::<Vec<_>>(), [("entries", 1), ("turns", 1)]);
 	}
 	println!("an entry written, long open:   {}", took(&mut written));
 
