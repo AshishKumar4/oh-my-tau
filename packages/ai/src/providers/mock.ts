@@ -51,6 +51,7 @@ import type {
 	AssistantMessage,
 	Context,
 	Model,
+	ProviderPayload,
 	ServiceTier,
 	SimpleStreamOptions,
 	StopDetails,
@@ -104,6 +105,8 @@ export interface MockResponse {
 	upstreamModel?: string;
 	/** Pre-set responseId. */
 	responseId?: string;
+	/** What the provider records with the reply for its next request, as a stateful provider's transport writes it. */
+	providerPayload?: ProviderPayload;
 	/** If set, the stream emits a terminal error event instead of completing. */
 	throw?: string | Error;
 	/** Delay before any event is emitted. Honors the call's AbortSignal. */
@@ -422,6 +425,7 @@ async function runMock(
 	partial.usage = mergeUsage(response.usage);
 	partial.serviceTier = response.serviceTier;
 	partial.upstreamModel = response.upstreamModel;
+	partial.providerPayload = response.providerPayload;
 	partial.duration = performance.now() - perfStart;
 
 	if (reason === "aborted" || reason === "error") {

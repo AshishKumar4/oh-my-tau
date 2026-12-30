@@ -648,6 +648,34 @@ describe("AgyHost stateful steps", () => {
 		expect(third.writer.output.usage).toMatchObject({ input: 0, cacheRead: 0, output: 0 });
 	});
 
+	it("tells the step in which agy compacted the conversation on its own, once", async () => {
+		const state = await fixture();
+		const messages = [user("first question")];
+		const first = step(state.host, messages);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		const log = conversationCallLogPath(state.dir, fake.created[0]!);
+		await mkdir(path.dirname(log), { recursive: true });
+		const record = (source: string, type: string) =>
+			`${JSON.stringify({ step_index: 1, source, type, created_at: new Date().toISOString(), input_tokens: 780_000, cache_read_tokens: 0, output_tokens: 8_000, content: "# Resuming from a compaction" })}\n`;
+		await appendFile(log, record("SYSTEM", "CHECKPOINT"));
+		fake.text("First answer.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		expect(first.writer.output.providerPayload).toMatchObject({ type: "antigravityCli", compacted: true });
+		// Its summary is a call like any other.
+		expect(first.writer.output.usage).toMatchObject({ input: 780_000, output: 8_000 });
+
+		const second = step(state.host, [...messages, first.writer.output, user("second question")]);
+		const next = await fake.prompts.next();
+		await appendFile(log, record("MODEL", "PLANNER_RESPONSE"));
+		fake.text("Second answer.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await second.done;
+		expect(second.writer.output.providerPayload).toMatchObject({ type: "antigravityCli" });
+		expect(second.writer.output.providerPayload).not.toHaveProperty("compacted");
+	});
+
 	it("keeps a parked turn when only the effort changes, and applies the effort from the next turn", async () => {
 		const state = await parked();
 		const toolResult = result(state.first.writer.output);

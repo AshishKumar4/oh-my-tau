@@ -10,6 +10,7 @@
 ### Added
 
 - `/reground [2d | since monday | what to look at]`: the agent rereads the user's own words and its answers to them, whole and dated (the newest within 30,000 tokens and 3% of the window, older ones named by their link), checks its work against them, and tells the user in a few lines what had drifted and what is open. Idle it starts a turn, working it steers; compactions keep none of it ([docs](../../docs/compaction.md#reground))
+- Sessions on Antigravity CLI keep the user's own words too: when agy compacts its conversation by itself (the `CHECKPOINT` in its log), its next request carries the block of the user's words, once per compaction, with no request of its own ([docs](../../docs/compaction.md#the-users-own-words))
 
 - `omoi` without arguments opens Home: every session and tmux window of this PC in a sidebar, beside the window of the selected one. Go in and back with `Ctrl+\`, select and copy text, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))
 - `omoi` without arguments opens Home: every session and tmux window of this PC on one screen, with a live preview. Open one and come back with `Ctrl+\`, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))

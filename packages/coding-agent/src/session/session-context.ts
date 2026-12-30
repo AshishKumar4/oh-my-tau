@@ -7,6 +7,7 @@ import {
 	getAnthropicCompactionPayload,
 	getMessageFromEntry,
 	isTurnStartEntry,
+	USER_WORDS_MESSAGE_TYPE,
 	userWordsFollow,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
@@ -667,6 +668,16 @@ export function buildSessionContext(
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
 
+	// The newest block of the user's words stands alone: one a provider's own compaction recorded in the journal
+	// replaces every earlier one, a compaction's own included, and a later compaction's replaces it.
+	const wordsIndex = path.findLastIndex(
+		entry => entry.type === "custom_message" && entry.customType === USER_WORDS_MESSAGE_TYPE,
+	);
+	const recordedWords =
+		wordsIndex >= 0 && !(compaction?.userWords && path.lastIndexOf(compaction) > wordsIndex)
+			? path[wordsIndex]
+			: undefined;
+
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
@@ -684,7 +695,8 @@ export function buildSessionContext(
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
 					entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
-					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE)
+					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE ||
+					(entry.customType === USER_WORDS_MESSAGE_TYPE && entry !== recordedWords))
 			) {
 				return;
 			}
@@ -877,7 +889,7 @@ export function buildSessionContext(
 		// every turn before its entry and the results right after it that answer their calls, before everything else
 		// appended later. Requests that summarize this window send them there too.
 		let words =
-			compaction.userWords && !options?.transcript
+			compaction.userWords && !options?.transcript && recordedWords === undefined
 				? createUserWordsMessage(compaction.userWords, compaction.timestamp)
 				: undefined;
 

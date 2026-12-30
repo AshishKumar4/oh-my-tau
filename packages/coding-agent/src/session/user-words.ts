@@ -65,7 +65,7 @@ const QUOTE_TAIL_CHARS = 100;
 const HEAD_CHARS = 2000;
 const TAIL_CHARS = 1000;
 /** The share of the block's tokens one message may take at most: no message empties the block. */
-const MESSAGE_SHARE = 4;
+export const MESSAGE_SHARE = 4;
 /** A ``` mark, or a longer run of backticks that fences a quote holding one. */
 const FENCE = /`{3,}/g;
 
