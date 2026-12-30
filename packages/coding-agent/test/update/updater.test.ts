@@ -277,7 +277,9 @@ describe.skipIf(process.platform !== "darwin")("the Mac app", () => {
 		expect(macAppPending(home)).toBe(false);
 		publish("0.2.0", pack("0.2.0"), undefined, packApp("0.2.0"));
 		await update(options("0.1.0"));
-		expect(fs.readFileSync(path.join(home, "versions", "0.2.0", "Omoi.app", "Contents", "version"), "utf8")).toBe("0.2.0");
+		expect(fs.readFileSync(path.join(home, "versions", "0.2.0", "Omoi.app", "Contents", "version"), "utf8")).toBe(
+			"0.2.0",
+		);
 		expect(macAppPending(home)).toBe(true);
 		expect(await placeMacApp(home)).toBeUndefined();
 		expect(placed()).toBe("0.2.0");
@@ -292,7 +294,11 @@ describe.skipIf(process.platform !== "darwin")("the Mac app", () => {
 		const program = path.join(applications(), "Contents", "MacOS", "Omoi");
 		const running = Bun.spawn([program, "30"]);
 		// Until it runs the app's program, not the one that started it.
-		while (!Bun.spawnSync(["ps", "-o", "comm=", "-p", String(running.pid)]).stdout.toString().includes("Omoi")) {
+		while (
+			!Bun.spawnSync(["ps", "-o", "comm=", "-p", String(running.pid)])
+				.stdout.toString()
+				.includes("Omoi")
+		) {
 			await Bun.sleep(20);
 		}
 		try {
