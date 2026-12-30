@@ -148,6 +148,8 @@ async function run(): Promise<void> {
 				text: content.flatMap(block => (block.type === "text" ? [block.text] : [])).join(""),
 				tokens: { input: usage.input, cacheRead: usage.cacheRead, output: usage.output },
 			});
+		} else if (event.type === "notice" && event.source === "supervisor") {
+			note({ type: "notice", text: event.message });
 		} else if (event.type === "message_end" && event.message.role === "custom") {
 			note({ type: "told", text: event.message.content });
 		} else if (event.type === "tool_execution_end" && event.toolName === "supervise") {
@@ -179,6 +181,8 @@ async function run(): Promise<void> {
 		readClaims: smallModelReader(settings, registry, () => SESSION_ID),
 		timers: false,
 		beatMs: BEAT_MS,
+		// The model asked for; else the supervisor's own role, as a session that supervises has it.
+		...(resolved?.model && { model: () => resolved.model }),
 	});
 	await supervisor.own([{ sessionId: SESSION_ID, title: values.title }]);
 	await session.waitForIdle();
@@ -196,7 +200,7 @@ async function run(): Promise<void> {
 	const owner = records.filter(record => record.kind === "user");
 	const summary = {
 		window: { from: values.from, to: values.to },
-		model: resolved?.model ? `${resolved.model.provider}/${resolved.model.id}` : "default",
+		model: session.model ? `${session.model.provider}/${session.model.id}` : "none",
 		said: said.map(each => ({
 			at: new Date(each.at).toISOString(),
 			kind: each.kind,
@@ -223,7 +227,7 @@ async function run(): Promise<void> {
 /** One line of the replay's log. */
 interface LogEntry {
 	t: string;
-	type: "reply" | "told" | "tool" | "call" | "said";
+	type: "reply" | "told" | "tool" | "call" | "said" | "notice";
 	stopReason?: string;
 	stopDetails?: string;
 	text?: unknown;

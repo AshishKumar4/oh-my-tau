@@ -6,7 +6,9 @@
  * promise whose time is over or another baseline, and on its beat; and it speaks into them as if the owner had typed
  * it, each of its messages marked `sentBy` in their journal so that nothing of it counts as the owner's words.
  */
+import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import { resolveRoleSelection } from "../config/model-resolver";
 import type { MeshPeer } from "../irc/mesh-protocol";
 import type { AgentSession } from "../session/agent-session";
 import { type ConversationRecord, findConversation } from "../session/conversation";
@@ -60,6 +62,11 @@ export interface SupervisorOptions {
 	readClaims?: ReadClaims;
 	/** Looks and beats run on timers; a replay drives them itself. */
 	timers?: boolean;
+	/**
+	 * The model its turns run on: the `supervisor` role's, `slow` while that is unset, since the primary model may
+	 * refuse what the sessions work on. None keeps the session's own.
+	 */
+	model?: () => Model | undefined;
 	lookMs?: number;
 	beatMs?: number;
 	ownerQuietMs?: number;
@@ -99,6 +106,9 @@ export class Supervisor {
 	readonly #courier: Courier;
 	readonly #readClaims: ReadClaims;
 	readonly #hasTimers: boolean;
+	readonly #model: () => Model | undefined;
+	/** Its model refused what it was to read: the owner heard so, once, until a reply comes through again. */
+	#isRefused = false;
 	readonly #lookMs: number;
 	readonly #beatMs: number;
 	readonly #ownerQuietMs: number;
@@ -121,11 +131,19 @@ export class Supervisor {
 		this.#readClaims =
 			options.readClaims ?? smallModelReader(session.settings, session.modelRegistry, () => this.sessionId);
 		this.#hasTimers = options.timers ?? true;
+		this.#model =
+			options.model ??
+			(() =>
+				resolveRoleSelection(["supervisor", "slow"], session.settings, session.modelRegistry.getAvailable())
+					?.model);
 		this.#lookMs = options.lookMs ?? LOOK_MS;
 		this.#beatMs = options.beatMs ?? BEAT_MS;
 		this.#ownerQuietMs = options.ownerQuietMs ?? OWNER_QUIET_MS;
 		this.#unsubscribe = session.subscribe(event => {
 			if (event.type === "message_start" && event.message.role === "assistant") this.#readAt = this.#now();
+			if (event.type === "message_end" && event.message.role === "assistant" && this.#owned.size > 0) {
+				this.#refused(event.message.stopDetails?.type === "refusal");
+			}
 			// Its own compaction summarized what it saw: the view comes anew after it, as one hidden message.
 			const compacted =
 				(event.type === "auto_compaction_end" || event.type === "manual_compaction_end") &&
@@ -183,10 +201,32 @@ export class Supervisor {
 		await this.#session.setFeatureTool("supervise", this.#owned.size > 0 ? new SuperviseTool(this) : undefined);
 		this.#changed?.();
 		if (this.#owned.size === 0) return;
+		await this.#useModel();
 		await this.#tell(await this.#view(), false);
 		if (!this.#hasTimers) return;
 		this.#timers.push(setInterval(() => void this.look(), this.#lookMs));
 		this.#timers.push(setInterval(() => void this.beat(), this.#beatMs));
+	}
+
+	/** Its turns run on its own model from now on, for this session only. */
+	async #useModel(): Promise<void> {
+		const model = this.#model();
+		const current = this.#session.model;
+		if (!model || (current?.provider === model.provider && current.id === model.id)) return;
+		await this.#session.setModelTemporary(model);
+	}
+
+	/** A refusal of its model never passes silently: the owner hears of it once, until a reply comes through. */
+	#refused(isRefused: boolean): void {
+		if (isRefused && !this.#isRefused) {
+			const model = this.#session.model;
+			this.#session.emitNotice(
+				"warning",
+				`I could not read what the sessions I supervise said: ${model ? `${model.provider}/${model.id}` : "my model"} refused it. Set another model for the supervisor role.`,
+				"supervisor",
+			);
+		}
+		this.#isRefused = isRefused;
 	}
 
 	/** The newest of each owned session and its ledger, within one budget shared among them. */

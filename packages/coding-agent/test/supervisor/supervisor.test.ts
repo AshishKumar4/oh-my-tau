@@ -166,7 +166,12 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 	it("owns a session, sees the owner's words to it, and corrects it with their quote, marked as its own", async () => {
 		await using owned = await Owned.start(home.path());
 		const { session, mock, replies, authStorage } = supervisorSession(home);
-		const supervisor = new Supervisor(session, { room: () => [owned.room()], lookMs: 50, ownerQuietMs: 500 });
+		const supervisor = new Supervisor(session, {
+			model: () => undefined,
+			room: () => [owned.room()],
+			lookMs: 50,
+			ownerQuietMs: 500,
+		});
 		try {
 			// Owning: kept in the journal by the conversation's id; the tool is there; it sees the newest at once.
 			await supervisor.own([{ sessionId: owned.sessionId, title: "Child" }]);
@@ -246,7 +251,12 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 	it("wakes at once for a question and a compaction, and on its beat with the answers collected", async () => {
 		await using owned = await Owned.start(home.path());
 		const { session, mock, authStorage } = supervisorSession(home);
-		const supervisor = new Supervisor(session, { room: () => [owned.room()], lookMs: 50, beatMs: 1_500 });
+		const supervisor = new Supervisor(session, {
+			model: () => undefined,
+			room: () => [owned.room()],
+			lookMs: 50,
+			beatMs: 1_500,
+		});
 		const woke = (text: string) =>
 			mock.calls.some(call => call.context.messages.some(message => JSON.stringify(message).includes(text)));
 		try {
@@ -289,7 +299,12 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				}
 				return [];
 			});
-		const supervisor = new Supervisor(session, { room: () => [owned.room()], lookMs: 50, readClaims });
+		const supervisor = new Supervisor(session, {
+			model: () => undefined,
+			room: () => [owned.room()],
+			lookMs: 50,
+			readClaims,
+		});
 		const woke = (text: string) =>
 			mock.calls.some(call => call.context.messages.some(message => JSON.stringify(message).includes(text)));
 		try {
@@ -329,6 +344,49 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			expect(
 				mock.calls.slice(calls).some(call => JSON.stringify(call.context.messages).includes("claimed done (")),
 			).toBe(false);
+		} finally {
+			supervisor.close();
+			await session.dispose();
+			authStorage.close();
+		}
+	}, 30_000);
+
+	it("tells the owner once that its model refused what it was to read, and again after a reply came through", async () => {
+		await using owned = await Owned.start(home.path());
+		const { session, mock, replies, authStorage } = supervisorSession(home);
+		const refusal: MockResponse = {
+			content: [],
+			stopReason: "error",
+			errorMessage: "Refusal",
+			stopDetails: { type: "refusal" },
+		};
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "supervisor") notices.push(event.message);
+		});
+		const supervisor = new Supervisor(session, { model: () => undefined, room: () => [owned.room()], lookMs: 50 });
+		/** The owned session asks the owner something; settles once the supervisor's turn for it ended. */
+		const asks = async (text: string) => {
+			const calls = mock.calls.length;
+			await owned.ask(text);
+			await until(() => mock.calls.length > calls, "the wake");
+			await session.waitForIdle();
+		};
+		try {
+			await supervisor.own([{ sessionId: owned.sessionId, title: "Child" }]);
+			replies.push(refusal);
+			await asks("Which way?");
+			expect(notices).toHaveLength(1);
+			expect(notices[0]).toContain("refused");
+			replies.push(refusal);
+			await asks("Which way now?");
+			expect(notices).toHaveLength(1);
+
+			// A reply came through: the next refusal is news again.
+			await asks("And now?");
+			replies.push(refusal);
+			await asks("Last one?");
+			expect(notices).toHaveLength(2);
 		} finally {
 			supervisor.close();
 			await session.dispose();
