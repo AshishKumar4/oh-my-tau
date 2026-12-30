@@ -28,7 +28,10 @@ import Testing
 	var files: [String: Data] = [:]
 	var commands: [String] = []
 
-	func save(_ bytes: Data, of conversation: String) async throws { files[conversation] = bytes }
+	func save(_ bytes: Data, of conversation: String, written: @escaping @MainActor @Sendable (String?) -> Void) {
+		files[conversation] = bytes
+		written(nil)
+	}
 	func open(_ conversation: String) -> Found { files[conversation].map { .bytes($0) } ?? .nothing }
 	func note(_ bytes: Data, of pid: Int64) { files["note-\(pid)"] = bytes }
 	func forgetNote(of pid: Int64) { files["note-\(pid)"] = nil }
@@ -75,4 +78,38 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	conversation.send("look")
 	try await until("it is taken") { conversation.outbox.first?.isTaken == true }
 	#expect(memory.files["a"] != nil && memory.commands.contains { $0.contains(#""message":"look""#) })
+}
+
+/// What the user does acts on the conversation they see: a frame read but not shown yet changes nothing of it. A
+/// message sent while the terminal's next conversation is on its way goes to the one it was written in (review, P0).
+@Test @MainActor func aMessageGoesToTheConversationItWasWrittenIn() async throws {
+	let memory = Memory()
+	let conversation = Conversation(pid: 1, sessionId: "a", found: .nothing, platform: memory)
+	conversation.setTakesMessages(true)
+	conversation.read(carried(#"{"type":"snapshot","snapshot":{"entries":[],"reset":true,"hasMore":false,"status":{"sessionId":"a"}}}"#))
+	await conversation.caughtUp()
+	conversation.read(carried(#"{"type":"status","status":{"sessionId":"b"}}"#))
+	conversation.send("for a")
+	let prompt = try #require(memory.commands.last)
+	#expect(prompt.contains(#""message":"for a""#) && prompt.contains(#""sessionId":"a""#))
+	#expect(memory.files["a"].map { String(decoding: $0, as: UTF8.self).contains("for a") } == true)
+	await conversation.caughtUp()
+	#expect(conversation.sessionId == "b")
+}
+
+/// A tool's output shows while it runs, and goes once its result is an entry, or a new page leaves it behind (review,
+/// P1).
+@Test @MainActor func aToolThatEndedGoes() async throws {
+	let conversation = Conversation(pid: 1, sessionId: "a", found: .nothing, platform: Memory())
+	conversation.read(carried(#"{"type":"snapshot","snapshot":{"entries":[],"reset":true,"hasMore":false,"status":{"sessionId":"a"}}}"#))
+	conversation.read(carried(#"{"type":"tool","toolCallId":"c1","output":"half"}"#))
+	conversation.read(carried(#"{"type":"tool","toolCallId":"c2","output":"more"}"#))
+	await conversation.caughtUp()
+	#expect(Set(conversation.tools.keys) == ["c1", "c2"])
+	conversation.read(carried(#"{"type":"entry","entry":{"type":"message","id":"r1","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"done"}]}}}"#))
+	await conversation.caughtUp()
+	#expect(Set(conversation.tools.keys) == ["c2"])
+	conversation.read(carried(#"{"type":"snapshot","snapshot":{"entries":[],"reset":true,"hasMore":false,"status":{"sessionId":"a"}}}"#))
+	await conversation.caughtUp()
+	#expect(conversation.tools.isEmpty)
 }

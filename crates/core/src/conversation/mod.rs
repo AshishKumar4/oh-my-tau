@@ -211,6 +211,8 @@ pub enum Change {
 	Waiting { outbox: Vec<Ours>, line: Vec<InLine> },
 	/// A tool's output so far.
 	Tool { call: String, tool: RunningTool },
+	/// Tools whose result is an entry now, or that a new page of the conversation left behind.
+	ToolsGone(Vec<String>),
 	Notices(Vec<Notice>),
 	State(State),
 	/// The words of changes that did not take, for the drafts they came from.
@@ -630,8 +632,11 @@ impl Conversation {
 	}
 
 	/// Nothing is on its way out, and nothing waits to go.
+	/// Nothing is on its way out, nothing waits to go, and no request of the app waits for its answer: a change of a
+	/// waiting message, a take back, a whole entry or a page above. The app may close the session when it is not shown;
+	/// one closed before an answer would never hear it.
 	pub fn is_settled(&self) -> bool {
-		self.delivery == Delivery::Idle && !self.is_sending()
+		self.delivery == Delivery::Idle && !self.is_sending() && self.edits_saving.is_empty() && self.purposes.values().all(|purpose| *purpose == Purpose::Follow)
 	}
 
 	/// The pictures of a message sent from here, while the app has them: the computer's copy leaves them out.
@@ -678,15 +683,8 @@ impl Conversation {
 		self.read_value(value)
 	}
 
-	/// A message of the computer's hub for this session, as the connection read it: the frame it carries.
-	pub fn read_message(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
-		let carried: Carried<Value> = serde_json::from_slice(bytes).map_err(FrameError::of)?;
-		self.read_value(carried.f)
-	}
-
 	fn read_value(&mut self, value: Value) -> Result<(), FrameError> {
-		let frame = RpcNotification::from_value(value).map_err(|error| FrameError::Malformed(error.to_string()))?;
-		self.receive(frame);
+		self.receive(frame_of(value)?);
 		Ok(())
 	}
 
@@ -1061,7 +1059,10 @@ impl Conversation {
 	fn show(&mut self, received: Vec<Entry>, reset: bool, has_more: bool) {
 		if reset {
 			self.has_more = has_more;
-			self.tools.clear();
+			let gone: Vec<String> = self.tools.drain().map(|(call, _)| call).collect();
+			if !gone.is_empty() {
+				self.changes.push(Change::ToolsGone(gone));
+			}
 			self.changes.push(Change::Entries(received.clone()));
 			self.set_entries(received, 0);
 		} else {
@@ -1092,12 +1093,15 @@ impl Conversation {
 		self.changes.push(Change::Put(received.clone()));
 		let mut next = std::mem::take(&mut self.entries);
 		let mut changed = next.len();
+		let mut gone = Vec::new();
 		for entry in received {
 			if entry.role() == Some("assistant") {
 				self.set_reply(None);
 			}
-			if let Some(call) = entry.message.as_ref().and_then(|message| message.tool_call_id.as_ref()) {
-				self.tools.remove(call);
+			if let Some(call) = entry.message.as_ref().and_then(|message| message.tool_call_id.as_ref())
+				&& self.tools.remove(call).is_some()
+			{
+				gone.push(call.clone());
 			}
 			// The snapshot and the first frames after it can both carry an entry.
 			match next.iter().rposition(|known| known.id == entry.id) {
@@ -1109,6 +1113,9 @@ impl Conversation {
 			}
 		}
 		self.set_entries(next, changed);
+		if !gone.is_empty() {
+			self.changes.push(Change::ToolsGone(gone));
+		}
 	}
 
 	fn set_reply(&mut self, reply: Option<Reply>) {
@@ -1215,7 +1222,8 @@ impl Conversation {
 		let Some(conversation) = self.session_id.clone().filter(|_| self.is_copy_closed) else { return };
 		let Some(found) = self.copy_of(&conversation, || Wired::Unlocked) else { return };
 		self.open_copy(found);
-		if self.is_current {
+		// While the computer asks the session, nothing is concluded: the session's own snapshot reconciles.
+		if self.is_current && !self.is_asking() {
 			self.reconcile();
 		}
 		self.save();
@@ -1371,11 +1379,21 @@ impl Conversation {
 	}
 }
 
-/// The answer to a command, read as the command's own.
 /// What the computer's hub carries for a session: a frame, or an answer, in `f`.
 #[derive(Deserialize)]
 struct Carried<T> {
 	f: T,
+}
+
+/// A message of the computer's hub for a session, as the connection read it: the frame it carries, read whole, so that
+/// the conversation only takes it in.
+pub fn frame_of_message(bytes: &[u8]) -> Result<RpcNotification, FrameError> {
+	let carried: Carried<Value> = serde_json::from_slice(bytes).map_err(FrameError::of)?;
+	frame_of(carried.f)
+}
+
+fn frame_of(value: Value) -> Result<RpcNotification, FrameError> {
+	RpcNotification::from_value(value).map_err(|error| FrameError::Malformed(error.to_string()))
 }
 
 impl FrameError {

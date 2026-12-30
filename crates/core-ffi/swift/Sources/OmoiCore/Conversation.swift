@@ -4,8 +4,10 @@ import Observation
 /// What the app gives the core: files and the connection. The core never opens either. It is asked on the main
 /// actor, where the layer does what the core asks.
 @MainActor public protocol ConversationPlatform: AnyObject {
-	/// Keep `bytes` as the copy of `conversation`, in place of the one before; throws when it could not be written.
-	func save(_ bytes: Data, of conversation: String) async throws
+	/// Keep `bytes` as the copy of `conversation`, in place of the one before, from now: `open` gives them at once, and a
+	/// flush of the platform before the app ends writes them. `written` tells, on the main actor, once they are on disk:
+	/// with nil, or with why they could not be.
+	func save(_ bytes: Data, of conversation: String, written: @escaping @MainActor @Sendable (String?) -> Void)
 	/// The copy of `conversation` as it was saved last, also while that is still being written.
 	func open(_ conversation: String) -> Found
 	/// Keep `bytes` as the note of process `pid`, which does not know its conversation yet, in place of the one before.
@@ -18,8 +20,11 @@ import Observation
 }
 
 /// One open session as SwiftUI reads it: one object for as long as it is open, whose properties change in place with
-/// what the core says changed, never anew for one event. The core runs on a serial queue of its own, so that frames
-/// are read off the main actor; what each changed is applied on the main actor, in the order it came.
+/// what the core says changed, never anew for one event. The core is asked on the main actor, so that what it holds is
+/// what shows: what the user does acts on the conversation they see, at once, and a message is handed to the platform
+/// to keep in the same step it is sent. Each answer of the core is applied, and what it asks for is done, before the
+/// core is asked anything else. The bytes of a frame are read off the main actor, on a serial queue; what the connection
+/// and the app's following tell goes by that queue too, so that the core hears it all in the order it came.
 @MainActor @Observable
 public final class Conversation {
 	/// The process it runs in, which changes when its session is resumed in another.
@@ -59,6 +64,10 @@ public final class Conversation {
 	/// What waits for the outcome of a request the app made: a change, a take back, a page above. The core answers each
 	/// once; whoever waits keeps this object alive meanwhile.
 	@ObservationIgnored private var requests: [String: CheckedContinuation<Outcome, Never>] = [:]
+	/// What the core is asked while an answer of it is applied: asked next, in order, so that what was asked for first is
+	/// done first (a save before the one after it).
+	@ObservationIgnored private var asked: [(Core) -> Update] = []
+	@ObservationIgnored private var isApplying = false
 
 	/// - Parameter found: what the platform has of the copy of `sessionId`.
 	public init(pid: Int64, sessionId: String?, found: Found, platform: any ConversationPlatform) {
@@ -76,10 +85,10 @@ public final class Conversation {
 
 	/// A message of the computer's hub for this session, as the connection read it: the bytes of `{"s": …, "f": frame}`.
 	public nonisolated func read(_ message: Data) {
-		queue.async { [core] in
+		queue.async {
 			do {
-				let update = try core.readMessage(message: message)
-				DispatchQueue.main.async { MainActor.assumeIsolated { self.apply(update) } }
+				let frame = try readFrame(message: message)
+				DispatchQueue.main.async { MainActor.assumeIsolated { self.act { $0.receive(frame: frame) } } }
 			} catch let error as FrameError {
 				DispatchQueue.main.async { MainActor.assumeIsolated { self.unreadable = error } }
 			} catch {
@@ -88,37 +97,40 @@ public final class Conversation {
 		}
 	}
 
-	public func lostConnection() { act { $0.lostConnection() } }
-	public func interrupted() { act { $0.interrupted() } }
+	public func lostConnection() { inOrder { $0.lostConnection() } }
+	public func interrupted() { inOrder { $0.interrupted() } }
 
 	// MARK: Following
 
 	/// Asks for the conversation: at once, or once a wait after refusals is over.
-	public func follow() { act { $0.follow() } }
+	public func follow() { inOrder { $0.follow() } }
 	/// The computer closed it right after answering: the next follow waits.
-	public func refused() { act { $0.refused() } }
+	public func refused() { inOrder { $0.refused() } }
 	/// Loads the page above the first entry: `done(true)` once it came, `done(false)` when there is none to load now.
 	public func loadOlder() async -> Outcome {
 		await request { request in self.act { $0.loadOlder(request: request) } }
 	}
 	/// The copy that could not be read while the phone was locked can be read now.
-	public func unlocked() { act { $0.unlocked() } }
+	public func unlocked() { inOrder { $0.unlocked() } }
 	/// Whether the session takes messages: one that is only read would refuse them for good.
-	public func setTakesMessages(_ takes: Bool) { act { $0.setTakesMessages(takes: takes) } }
-	public func setEnded(_ ended: Bool) { act { $0.setEnded(ended: ended) } }
+	public func setTakesMessages(_ takes: Bool) { inOrder { $0.setTakesMessages(takes: takes) } }
+	public func setEnded(_ ended: Bool) { inOrder { $0.setEnded(ended: ended) } }
 	/// The folder the list says it works in: with its process, it names what was written before it knew its conversation.
-	public func setFolder(_ folder: String?) { act { $0.setFolder(folder: folder) } }
+	public func setFolder(_ folder: String?) { inOrder { $0.setFolder(folder: folder) } }
 	/// The conversation goes on in process `pid`: what is asked from now on goes there.
 	public func moved(to pid: Int64) {
 		self.pid = pid
-		queue.async { [core] in core.moved(pid: pid) }
+		inOrder { core in
+			core.moved(pid: pid)
+			return Update(changes: [], effects: [])
+		}
 	}
 
 	/// Opened again after the app let it go, in process `pid`, which has its conversation now: the next follow goes at
 	/// once, from where it was left.
 	public func goesOn(in pid: Int64) {
 		self.pid = pid
-		act { $0.goesOn(pid: pid) }
+		inOrder { $0.goesOn(pid: pid) }
 	}
 
 	// MARK: What the user does
@@ -177,19 +189,26 @@ public final class Conversation {
 	/// The draft of before a restart was let go: the user emptied it.
 	public func settleDraft() { act { $0.settleDraft() } }
 
-	/// Returns once everything handed to the core so far has been applied here, such as the answer to a follow.
+	/// Returns once every frame read so far, and all the connection and the following told, has been taken in and applied
+	/// here.
 	public func caughtUp() async {
 		await withCheckedContinuation { done in queue.async { DispatchQueue.main.async { done.resume() } } }
 	}
 
 	// MARK: Within
 
-	/// Hands something to the core in its turn, after all that came before it, and applies what it changed.
-	private func act(_ work: @escaping @Sendable (Core) -> Update) {
-		queue.async { [core] in
-			let update = work(core)
-			DispatchQueue.main.async { MainActor.assumeIsolated { self.apply(update) } }
-		}
+	/// Asks the core after all the connection told before, which may still be read: in the order it came.
+	private func inOrder(_ work: @escaping @Sendable (Core) -> Update) {
+		queue.async { DispatchQueue.main.async { MainActor.assumeIsolated { self.act(work) } } }
+	}
+
+	/// Asks the core, applies what it changed and does what it asks for; asked while an answer is applied, once that is.
+	private func act(_ work: @escaping (Core) -> Update) {
+		asked.append(work)
+		guard !isApplying else { return }
+		isApplying = true
+		defer { isApplying = false }
+		while !asked.isEmpty { apply(asked.removeFirst()(core)) }
 	}
 
 	private func apply(_ update: Update) {
@@ -232,6 +251,7 @@ public final class Conversation {
 		case .allAgents(let agents): status.agents = agents
 		case .waiting(let outbox, let line): (self.outbox, self.line) = (outbox, line)
 		case .tool(let call, let tool): tools[call] = tool
+		case .toolsGone(let calls): for call in calls { tools[call] = nil }
 		case .notices(let notices): self.notices = notices
 		case .state(let state): self.state = state
 		case .notTaken(let changes): editsNotTaken = changes
@@ -246,13 +266,8 @@ public final class Conversation {
 		guard let platform else { return }
 		switch effect {
 		case .save(let conversation, let save, let bytes):
-			Task {
-				do {
-					try await platform.save(bytes, of: conversation)
-					act { $0.saved(save: save) }
-				} catch {
-					act { $0.notSaved(save: save, why: error.localizedDescription) }
-				}
+			platform.save(bytes, of: conversation) { [weak self] why in
+				self?.act { core in why.map { core.notSaved(save: save, why: $0) } ?? core.saved(save: save) }
 			}
 		case .note(let pid, let bytes): platform.note(bytes, of: pid)
 		case .forgetNote(let pid): platform.forgetNote(of: pid)
@@ -261,7 +276,7 @@ public final class Conversation {
 			act { $0.opened(conversation: conversation, found: found) }
 		case .call(let call, let command, let opens):
 			platform.call(Data(command.utf8), in: pid, opens: opens) { [weak self] answer in
-				self?.act { $0.answered(call: call, answer: answer) }
+				self?.inOrder { $0.answered(call: call, answer: answer) }
 			}
 		case .wake(let wake, let afterMs):
 			Task { [weak self] in

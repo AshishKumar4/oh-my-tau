@@ -1381,6 +1381,67 @@ fn a_follow_that_keeps_closing_waits() {
 	assert!(matches!(app.calls.front(), Some((_, Command::Follow(_)))));
 }
 
+/// The app may close a session that is settled: never while a request of its own waits for an answer, which would then
+/// never come. A change of a message the computer took holds it open, from its save to its answer (review, P0).
+#[test]
+fn a_change_on_its_way_keeps_the_session_open() {
+	let mut pc = Pc { edits: true, ..Pc::knowing_numbers() };
+	let (mut app, mut conversation, number) = changing(&mut pc, "old words");
+	assert!(conversation.is_settled(), "a message the computer took is settled");
+	app.holds_saves = true;
+	conversation.edit(&id(), &number, "new words".into(), None);
+	app.run(&mut conversation);
+	assert!(!conversation.is_settled(), "the change waits for its save");
+	app.write_held(&mut conversation);
+	assert!(!conversation.is_settled(), "the change waits for its answer");
+	app.exchange(&mut conversation, &mut pc);
+	assert!(conversation.is_settled() && conversation.outbox()[0].text == "new words");
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, true, pc.status()));
+	conversation.load_older(Some("page".into()));
+	app.run(&mut conversation);
+	assert!(!conversation.is_settled(), "a page on its way");
+}
+
+/// While the computer asks the session, a copy unlocked meanwhile concludes nothing of what went out: the session's
+/// own snapshot does (review, P1).
+#[test]
+fn a_copy_unlocked_while_the_computer_asks_concludes_nothing() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "taken": []})));
+	let number = app.send(&mut conversation, "waits in line");
+	app.receive(&mut conversation, status(json!({"taken": [{"submission": number, "text": "waits in line"}]})));
+	app.answer(&mut conversation, ack());
+	// The phone locks; the copy cannot be read when the session opens again, early, from its file.
+	app.unreadable.insert("a".into());
+	let mut opened = app.open(1, Some("a"));
+	app.receive(&mut opened, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "asking": true, "taken": []})));
+	app.unreadable.clear();
+	opened.unlocked();
+	app.run(&mut opened);
+	assert!(opened.outbox()[0].taken && !opened.outbox()[0].taken_back, "nothing concluded while asking");
+	// The session's own snapshot tells: still taken.
+	app.receive(&mut opened, snapshot(vec![], false, false, json!({"sessionId": "a", "taken": [{"submission": number, "text": "waits in line"}]})));
+	assert!(opened.outbox()[0].taken && !opened.outbox()[0].taken_back);
+}
+
+/// A tool's output shows while it runs; its result's entry, or a new page of the conversation, takes it away, and that
+/// is told (review, P1).
+#[test]
+fn a_tool_that_ended_is_told_gone() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	app.receive(&mut conversation, json!({"type": "tool", "toolCallId": "c1", "output": "half"}));
+	app.receive(&mut conversation, json!({"type": "tool", "toolCallId": "c2", "output": "more"}));
+	conversation.changes();
+	let result = json!({"type": "message", "id": "r1", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "done"}]}});
+	app.receive(&mut conversation, entry(result));
+	assert!(conversation.changes().contains(&Change::ToolsGone(vec!["c1".into()])));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	assert!(conversation.changes().contains(&Change::ToolsGone(vec!["c2".into()])) && conversation.tools().is_empty());
+}
+
 /// A session the app let go and opens again goes on as it was left: in its new process, and followed at once, whatever
 /// the last follows were refused.
 #[test]

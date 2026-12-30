@@ -4,14 +4,14 @@
 //! way, pictures shared as bytes) crosses as a record of what an app shows of it.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use omoi_core::conversation::{self, BlockKind, Failure, FrameError, InLine, Notice, Outcome, Reply, ReplyBlock, RunningTool};
 use omoi_core::copy::{self, Found, Why};
 use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, NoticeNote, Phase, Source, TodoTask};
 use omoi_core::list::{Section, Sign};
 use omp_rpc::{
-	ConfiguredThinkingLevel, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
+	ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
 	SubagentStatus, TodoItem, TodoPhase, TodoStatus, UsageLimitLowPriority, UsageLimitState, UsageLimitWrapUp,
 };
 use serde_json::{Map, Value};
@@ -597,6 +597,8 @@ pub enum Change {
 	/// Every message of ours, and the computer's line, each message once, ours by their number.
 	Waiting { outbox: Vec<Pending>, line: Vec<InLine> },
 	Tool { call: String, tool: RunningTool },
+	/// Tools whose result is an entry now, or that a new page of the conversation left behind.
+	ToolsGone { calls: Vec<String> },
 	Notices { notices: Vec<Notice> },
 	State { state: ConversationState },
 	NotTaken { changes: Vec<NotTaken> },
@@ -622,6 +624,7 @@ impl From<conversation::Change> for Change {
 			Core::AllAgents(agents) => Self::AllAgents { agents },
 			Core::Waiting { outbox, line } => Self::Waiting { outbox: outbox.into_iter().map(Pending::from).collect(), line },
 			Core::Tool { call, tool } => Self::Tool { call, tool },
+			Core::ToolsGone(calls) => Self::ToolsGone { calls },
 			Core::Notices(notices) => Self::Notices { notices },
 			Core::State(state) => Self::State { state: state.into() },
 			Core::NotTaken(changes) => Self::NotTaken { changes: changes.into_iter().map(NotTaken::from).collect() },
@@ -709,6 +712,17 @@ pub struct Draft {
 
 // MARK: The conversation
 
+/// A frame of a session, read whole from the hub's message where reading takes long, for `Core::receive`: the
+/// conversation takes it in where the app shows it, so that what it holds is what shows.
+#[derive(uniffi::Object)]
+pub struct Frame(Mutex<Option<RpcNotification>>);
+
+/// A message of the computer's hub for a session, as the connection read it: `{"s": …, "f": frame}`.
+#[uniffi::export]
+pub fn read_frame(message: Vec<u8>) -> Result<Arc<Frame>, FrameError> {
+	Ok(Arc::new(Frame(Mutex::new(Some(conversation::frame_of_message(&message)?)))))
+}
+
 /// The core of one open session; `Conversation`, in Swift, is the layer over it that `SwiftUI` reads. Calls from any
 /// thread take their turn.
 #[derive(uniffi::Object)]
@@ -761,11 +775,10 @@ impl Core {
 		read.map(|()| update)
 	}
 
-	/// A message of the computer's hub for this session, as the connection read it: `{"s": …, "f": frame}`.
-	pub fn read_message(&self, message: Vec<u8>) -> Result<Update, FrameError> {
-		let mut read = Ok(());
-		let update = self.update(|core| read = core.read_message(&message));
-		read.map(|()| update)
+	/// A frame read by `read_frame`, taken in: once.
+	pub fn receive(&self, frame: Arc<Frame>) -> Update {
+		let frame = frame.0.lock().expect("a frame is taken by one").take().expect("a frame is received once");
+		self.update(|core| core.receive(frame))
 	}
 
 	pub fn answered(&self, call: u64, answer: CallAnswer) -> Update {
@@ -956,8 +969,10 @@ pub enum Sign {
 	Nothing,
 }
 
-/// What one computer lists: its sessions and its terminals as the hub tells them (each a JSON array of its records), its
-/// home folder, and when the owner last looked at each conversation, where the app keeps that.
+/// What one computer lists.
+///
+/// Its sessions and its terminals as the hub tells them (each a JSON array of its records), its home folder, and when the
+/// owner last looked at each conversation, where the app keeps that.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Listing {
 	pub sessions: Vec<u8>,
@@ -1116,9 +1131,9 @@ mod tests {
 		assert!(matches!(refused.changes.as_slice(), [Change::Answered { request, outcome: Outcome::Failed(_) }] if request == "c1"));
 
 		// As the hub carries them: a frame in its message, and an answer that says no, in its own words.
-		let carried = conversation.read_message(br#"{"s":1,"f":{"type":"live","text":"!"}}"#.to_vec()).expect("a frame in its message");
+		let carried = conversation.receive(read_frame(br#"{"s":1,"f":{"type":"live","text":"!"}}"#.to_vec()).expect("a frame in its message"));
 		assert_eq!(carried.changes, [Change::Appended { block: 0, text: "!".into() }]);
-		assert!(matches!(conversation.read_message(br#"{"s":1}"#.to_vec()), Err(FrameError::Malformed(_))));
+		assert!(matches!(read_frame(br#"{"s":1}"#.to_vec()), Err(FrameError::Malformed(_))));
 		let kept = conversation.send("m2".into(), "again".into(), vec![], false);
 		let Some(Effect::Save { save, .. }) = kept.effects.last() else { panic!("kept first: {kept:?}") };
 		let sent = conversation.saved(*save);
