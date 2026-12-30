@@ -29,7 +29,7 @@ import { ScreenEncoder, type Step } from "./screen";
 import { paneNamed } from "./terminals";
 
 /** At most 60 steps a second. */
-const STEP_MS = 1000 / 60;
+export const STEP_MS = 1000 / 60;
 /** Steps that may always be on the way to the client at once. */
 const ON_THE_WAY = 2;
 /** The round trips the acks measured in this long stand for the network: a phone moves from one to another. */
@@ -97,7 +97,7 @@ export interface ViewLink {
 	send(frame: object): void;
 	/** Whether the client's transport takes more now; once it does again, {@link PaneView.drained} is called. */
 	readonly flowing: boolean;
-	/** A command of the client runs: what it did shows only after the client heard how it went. */
+	/** A command of the client runs, a step at most: what it did shows only after the client heard how it went. */
 	readonly holding: boolean;
 	/** What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. */
 	input(view: PaneView, input: readonly unknown[], seen: unknown): void;
