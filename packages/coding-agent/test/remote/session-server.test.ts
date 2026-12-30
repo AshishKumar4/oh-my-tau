@@ -23,7 +23,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { until } from "../home/lab";
-import { bytesRead, longConversation } from "./conversations";
+import { longConversation, readsOf } from "./conversations";
 import { linkTo } from "./wire";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
@@ -609,11 +609,11 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 
 			// The characters the page left out, of an agent's entry the phone kept from before the service started
 			// again: the agents' files come before the conversation's own.
-			const before = bytesRead();
+			using reads = await readsOf(main);
 			open.receive({ type: "get_entry", id: "whole", entryId: "a1" });
 			const answer = await until(() => frames.find(frame => frame.id === "whole"), "the whole entry");
 			expect(JSON.stringify(answer)).toContain("the agent's task");
-			expect(bytesRead() - before).toBeLessThan(1 << 20);
+			expect(reads.bytes).toBeLessThan(1 << 20);
 
 			// One that is in no file is told so, as an older page before one.
 			open.receive({ type: "get_entry", id: "none", entryId: "nowhere" });
