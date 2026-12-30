@@ -8,7 +8,7 @@ use omp_rpc::PromptCommand;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::copy::Waits;
+use crate::copy::{Waits, Why};
 
 /// A number no other message, entry or note of the tests has.
 fn id() -> String {
@@ -930,7 +930,7 @@ fn a_change_is_kept_until_its_outcome_is_known() {
 	conversation.edit(&number, "too late".into(), None).expect("a change");
 	app.run(&mut conversation);
 	app.exchange(&mut conversation, &mut pc);
-	assert_eq!(conversation.edits_not_taken().iter().map(|change| change.edit.text.as_str()).collect::<Vec<_>>(), ["too late"]);
+	assert_eq!(conversation.edits_not_taken().iter().map(|change| (change.edit.text.as_str(), change.why)).collect::<Vec<_>>(), [("too late", Why::Late)]);
 	assert!(app.kept("a").is_some_and(|kept| kept.edits_not_taken[0].submission == number));
 	conversation.gave_back(&number);
 	app.run(&mut conversation);
@@ -983,6 +983,7 @@ fn a_message_taken_back_by_its_number_goes_back_to_the_field() {
 	assert!(conversation.outbox().is_empty());
 	let words = &conversation.edits_not_taken()[0];
 	assert!(words.submission == number && words.edit.text == "take me back" && words.edit.images.as_deref() == Some(std::slice::from_ref(&picture)));
+	assert_eq!(words.why, Why::TakenBack);
 	assert!(app.kept("a").is_some_and(|kept| kept.edits_not_taken.len() == 1 && kept.outbox.is_empty()));
 	conversation.gave_back(&number);
 
@@ -1094,11 +1095,16 @@ fn what_cannot_be_written_down_is_not_sent() {
 // MARK: Following
 
 /// A follow refused, or answered and closed, is not asked for again at once: each next one waits twice as long, up to
-/// half a minute, until the session tells something of itself.
+/// half a minute, until the session tells something of itself; its `ready` tells nothing. One the connection could not
+/// send ("not now") sets no wait: the next goes at once.
 #[test]
 fn a_follow_that_keeps_closing_waits() {
 	let mut app = App::default();
 	let mut conversation = app.open(1, Some("a"));
+	conversation.follow();
+	app.run(&mut conversation);
+	app.answer(&mut conversation, Err(Failure::Disconnected));
+	assert!(app.wakes.is_empty());
 	conversation.follow();
 	app.run(&mut conversation);
 	app.answer(&mut conversation, Err(Failure::Refused("not now".into())));
@@ -1114,9 +1120,11 @@ fn a_follow_that_keeps_closing_waits() {
 	conversation.refused();
 	app.run(&mut conversation);
 	assert_eq!(app.wakes.last().map(|(_, after)| *after), Some(4_000));
-	// The session tells something of itself: the wait is over.
+	// The session tells something of itself: the wait is over. Its `ready` comes with every answer, and tells nothing.
 	conversation.follow();
 	app.run(&mut conversation);
+	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true}));
+	assert!(app.calls.is_empty());
 	app.receive(&mut conversation, status(json!({"working": true})));
 	assert!(matches!(app.calls.front(), Some((_, Command::Follow(_)))));
 }

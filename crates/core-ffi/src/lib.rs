@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use omoi_core::conversation::{self, BlockKind, EditError, Failure, FrameError, InLine, Notice, Reply, ReplyBlock, RunningTool};
-use omoi_core::copy::{self, Found};
+use omoi_core::copy::{self, Found, Why};
 use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, NoticeNote, Phase, Source, TodoTask};
 use omp_rpc::{
 	ConfiguredThinkingLevel, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
@@ -448,11 +448,18 @@ impl From<copy::Edit> for Edit {
 pub struct NotTaken {
 	pub submission: String,
 	pub edit: Edit,
+	pub why: Why,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Why {
+	Late,
+	TakenBack,
 }
 
 impl From<copy::NotTaken> for NotTaken {
 	fn from(change: copy::NotTaken) -> Self {
-		Self { submission: change.submission, edit: change.edit.into() }
+		Self { submission: change.submission, edit: change.edit.into(), why: change.why }
 	}
 }
 
@@ -850,9 +857,25 @@ impl Core {
 	}
 }
 
+/// An entry as the computer writes it, read as the core reads those of a conversation: for what the app asks for itself,
+/// a whole entry (`get_entry`) or an agent's transcript (`get_subagent_messages`).
+#[uniffi::export]
+pub fn read_entry(json: Vec<u8>) -> Result<Entry, FrameError> {
+	serde_json::from_slice(&json).map_err(|error| if error.is_data() { FrameError::Malformed(error.to_string()) } else { FrameError::NotJson(error.to_string()) })
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// An entry the app asked for itself reads as the conversation's do; what is no entry says why.
+	#[test]
+	fn an_entry_asked_for_reads_as_the_conversations() {
+		let entry = read_entry(br#"{"type":"message","id":"e1","message":{"role":"toolResult","toolCallId":"c1","content":[{"type":"text","text":"done"}]}}"#.to_vec()).expect("an entry");
+		assert_eq!((entry.id.as_str(), entry.text()), ("e1", "done".to_owned()));
+		assert!(matches!(read_entry(b"{".to_vec()), Err(FrameError::NotJson(_))));
+		assert!(matches!(read_entry(br#"{"id":"e1"}"#.to_vec()), Err(FrameError::Malformed(_))));
+	}
 
 	/// What crosses is what the core holds: the first snapshot in the view, then a word as only that word; bytes that are
 	/// no frame come back as an error. A message goes once its copy is saved, and its answer settles it.
