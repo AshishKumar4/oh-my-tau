@@ -1238,3 +1238,22 @@ test("Tab goes on in the folder that was pasted, and a folder that is not there 
 	await home.press("enter");
 	expect(home.entered).toEqual([]);
 });
+
+test("the prefix and n go to the next window of the session, also from a window with two sessions of omp in it", async () => {
+	const both = windowOf(1, {
+		panes: [
+			{ id: "%1", tty: "/dev/pts/1", pid: 1, active: true },
+			{ id: "%2", tty: "/dev/pts/2", pid: 2, active: false },
+		],
+		layout: "b25d,80x24,0,0{40x24,0,0,1,39x24,41,0,2}",
+	});
+	const home = await open([session(1, "docs", "idle"), session(2, "shop", "idle")], [both, windowOf(3)]);
+	await home.press("enter");
+	await home.press("ctrl+b", "n");
+	// What is typed after it waits until a frame shows the window it went to.
+	await Bun.sleep(20);
+	home.screen();
+	await home.press("x");
+	await Bun.sleep(20);
+	expect(home.typed).toEqual(["%3 x"]);
+});
