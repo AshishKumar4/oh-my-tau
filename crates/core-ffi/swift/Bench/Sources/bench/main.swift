@@ -133,6 +133,21 @@ func fingerprint(_ words: [String]) -> String {
 
 	shown.append(Shown(what: "entries, at the end", today: today.entries.map(\.id), shared: shared.view().entries.map(\.id)))
 
+	// What the app still does in Swift with the shared core until slice 3 moves it: the turns, built again from all entries
+	// when they change.
+	let entries = today.entries
+	rows.append(Row(what: "the turns of \(entries.count) entries, which the app builds in Swift until slice 3", swift: times(rounds) { _ = Turn.turns(of: entries) }, core: []))
+
+	// One field of the status changed; and one agent, as the Swift core gets it today (all named) and as the shared core
+	// gets it once it follows early (that one alone).
+	let field = try bytes("field.json")
+	rows.append(Row(what: "a status, one field changed", swift: try times(rounds) { today.receive(try decoded(field)) }, core: try times(rounds) { _ = try shared.read(frame: field) }))
+	let early = OmoiCore.Core(pid: 1, sessionId: session, found: .nothing)
+	_ = early.view()
+	_ = try early.read(frame: try bytes("long-early.json"))
+	let statusEarly = try bytes("status-early.json")
+	rows.append(Row(what: "one agent changed: today all named, \(status.count / 1024) KB; shared, early, that one", swift: try times(rounds) { today.receive(try decoded(status)) }, core: try times(rounds) { _ = try early.read(frame: statusEarly) }))
+
 	// A call that changes nothing: what the border alone costs.
 	rows.append(Row(what: "a call that changes nothing", swift: [], core: times(rounds * 100) { _ = shared.setTakesMessages(takes: false) }))
 

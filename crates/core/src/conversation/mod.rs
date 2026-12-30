@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use omp_rpc::{
 	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowSnapshot, FollowStatus, GetHistoryPageCommand, HistoryPage,
-	LiveFrame, NotifyType, PromptCommand, ReplyPhase, RpcAgentEvent, RpcNotification, encode_command,
+	LiveFrame, NotifyType, PromptCommand, RemoveWaitingMessageCommand, ReplyPhase, RpcAgentEvent, RpcNotification, encode_command,
 };
 use serde_json::{Map, Value};
 
@@ -224,6 +224,7 @@ pub enum Command {
 	Follow(FollowCommand),
 	Prompt(PromptCommand),
 	Edit(EditQueuedMessageCommand),
+	Remove(RemoveWaitingMessageCommand),
 	History(GetHistoryPageCommand),
 }
 
@@ -234,6 +235,7 @@ impl Command {
 			Command::Follow(command) => encode_command(id, command),
 			Command::Prompt(command) => encode_command(id, command),
 			Command::Edit(command) => encode_command(id, command),
+			Command::Remove(command) => encode_command(id, command),
 			Command::History(command) => encode_command(id, command),
 		};
 		match frame.expect("a command is JSON") {
@@ -275,6 +277,8 @@ enum Purpose {
 	Follow,
 	Prompt,
 	Edit { submission: String, edit: Edit },
+	/// Taking back a waiting message of ours.
+	Remove { submission: String },
 	/// The page above `first`.
 	History { first: String },
 }
@@ -345,6 +349,8 @@ pub struct Conversation {
 	/// The follow's answer said `agentChanges`: a status tells only the agents that changed or came, and in `agentsGone`
 	/// the ids of those that left; a snapshot tells them whole.
 	agents_by_change: bool,
+	/// Where each agent of the status stands, by its id.
+	agent_at: HashMap<String, usize>,
 	early: Option<Early>,
 	/// The entry known last before a break whose history is not read yet: until it is, nothing waiting from before it is
 	/// taken for taken back or for never arrived.
@@ -357,8 +363,12 @@ pub struct Conversation {
 	delivery: Delivery,
 	/// The session takes messages: one that is only read would refuse them for good, so they wait.
 	takes_messages: bool,
-	/// The session's own `ready` says it changes a waiting message where it stands; false again at each follow.
+	/// The session's own `ready` says it changes a waiting message where it stands, and takes one out by its number;
+	/// false again at each follow.
 	edits_allowed: bool,
+	removes_allowed: bool,
+	/// Ours being taken back: until the answer, a status without them tells nothing. Only while the app runs.
+	taking_back: HashSet<String>,
 	/// Changes that did not take, until the app gave their words back.
 	edits_not_taken: Vec<NotTaken>,
 	/// Changes of waiting messages written down and waiting for that save, by save.
@@ -437,6 +447,7 @@ impl Conversation {
 			leaf: kept.leaf,
 			fields: Map::new(),
 			agents_by_change: false,
+			agent_at: HashMap::new(),
 			early: None,
 			gap: kept.gap,
 			line: Vec::new(),
@@ -444,6 +455,8 @@ impl Conversation {
 			delivery: Delivery::Idle,
 			takes_messages: false,
 			edits_allowed: false,
+			removes_allowed: false,
+			taking_back: HashSet::new(),
 			edits_not_taken: kept.edits_not_taken,
 			edits_saving: BTreeMap::new(),
 			is_kept,
@@ -733,7 +746,10 @@ impl Conversation {
 				let tool = tool.clone();
 				self.changes.push(Change::Tool { call: frame.tool_call_id, tool });
 			}
-			RpcNotification::Ready(ready) => self.edits_allowed = ready.supports_edit_queued_message == Some(true),
+			RpcNotification::Ready(ready) => {
+				self.edits_allowed = ready.supports_edit_queued_message == Some(true);
+				self.removes_allowed = ready.supports_remove_waiting_message == Some(true);
+			}
 			RpcNotification::RpcAgentEvent(RpcAgentEvent::Notice(notice)) => {
 				let keep = self.notices.len().saturating_sub(4);
 				self.notices.drain(..keep);
@@ -788,7 +804,7 @@ impl Conversation {
 		}
 		(self.wants_follow, self.following) = (false, true);
 		// The session tells these again right after the answer, from the process it runs in now.
-		(self.agents_by_change, self.edits_allowed, self.early) = (false, false, None);
+		(self.agents_by_change, self.edits_allowed, self.removes_allowed, self.early) = (false, false, false, None);
 		let after = if self.entries.is_empty() { None } else { self.leaf.clone() };
 		self.call(Purpose::Follow, Command::Follow(FollowCommand { after, limit: None, early: Some(true) }));
 	}
@@ -849,6 +865,7 @@ impl Conversation {
 			}
 			Purpose::Prompt => self.answered_prompt(call, result.and_then(decoded::<PromptCommand>)),
 			Purpose::Edit { submission, edit } => self.answered_edit(&submission, edit, result.and_then(decoded::<EditQueuedMessageCommand>).map(|answer| answer.edited)),
+			Purpose::Remove { submission } => self.answered_take_back(&submission, result.and_then(decoded::<RemoveWaitingMessageCommand>).map(|answer| answer.removed)),
 			Purpose::History { first } => {
 				self.loading_older = false;
 				if let Ok(page) = result.and_then(decoded::<GetHistoryPageCommand>) {
@@ -1013,17 +1030,18 @@ impl Conversation {
 			}
 		}
 		let old = self.status.agents.take();
-		let named = agents.map(|agents| if agents.is_null() { None } else { serde_json::from_value::<Vec<FollowAgent>>(agents).ok() });
+		// Absent: as they were; null: none; else the list, whole or by id.
+		let named: Option<Option<Vec<FollowAgent>>> = agents.map(|agents| if agents.is_null() { None } else { serde_json::from_value(agents).ok() });
+		let by_id = !snapshot && (self.agents_by_change || named.is_none());
 		let (list, change) = match named {
-			// Not named: as they were, unless the snapshot leaves them out.
-			None if snapshot => (None, agents_anew(old.as_deref().unwrap_or_default(), &[])),
+			None if snapshot => self.agents_whole(old.as_deref(), None),
 			None if gone.is_empty() => (old, None),
-			None => by_change(old.unwrap_or_default(), Vec::new(), &gone),
-			Some(named) if self.agents_by_change && !snapshot => by_change(old.unwrap_or_default(), named.unwrap_or_default(), &gone),
-			Some(named) => {
-				let change = agents_anew(old.as_deref().unwrap_or_default(), named.as_deref().unwrap_or_default());
-				(named, change)
+			named if by_id => {
+				let mut list = old.unwrap_or_default();
+				let change = by_change(&mut list, &mut self.agent_at, named.flatten().unwrap_or_default(), &gone);
+				(Some(list), change)
 			}
+			named => self.agents_whole(old.as_deref(), named.flatten()),
 		};
 		match serde_json::from_value::<FollowStatus>(Value::Object(self.fields.clone())) {
 			Ok(status) if status != self.status => {
@@ -1034,6 +1052,13 @@ impl Conversation {
 		}
 		self.changes.extend(change);
 		self.status.agents = list;
+	}
+
+	/// The agents told whole: by id where that gives them as they are, else anew; the index follows them.
+	fn agents_whole(&mut self, old: Option<&[FollowAgent]>, new: Option<Vec<FollowAgent>>) -> (Option<Vec<FollowAgent>>, Option<Change>) {
+		let change = agents_anew(old.unwrap_or_default(), new.as_deref().unwrap_or_default());
+		self.agent_at = index_of(new.as_deref().unwrap_or_default());
+		(new, change)
 	}
 
 	/// Another conversation in this terminal. What waits to be sent stays with its own; what the computer took goes along:
@@ -1218,26 +1243,35 @@ fn decoded<C: omp_rpc::Command>(data: Option<Value>) -> Result<C::Output, Failur
 	C::decode(data).map_err(|error| Failure::Refused(format!("An answer that could not be read: {error}")))
 }
 
-/// The agents after a change told by id: each in its place or at the end, those gone out; and that change.
-fn by_change(mut known: Vec<FollowAgent>, named: Vec<FollowAgent>, gone: &[String]) -> (Option<Vec<FollowAgent>>, Option<Change>) {
+/// Where each agent stands in `list`, by its id.
+fn index_of(list: &[FollowAgent]) -> HashMap<String, usize> {
+	list.iter().enumerate().map(|(at, agent)| (agent.id.clone(), at)).collect()
+}
+
+/// A change told by id: each agent in its place, found by `at`, or at the end; those gone out. One agent changed costs
+/// the same however many there are; one gone moves those after it.
+fn by_change(known: &mut Vec<FollowAgent>, at: &mut HashMap<String, usize>, named: Vec<FollowAgent>, gone: &[String]) -> Option<Change> {
 	let mut put = Vec::new();
 	for agent in named {
-		match known.iter_mut().find(|found| found.id == agent.id) {
-			Some(found) if *found == agent => {}
-			Some(found) => {
-				*found = agent.clone();
+		match at.get(&agent.id) {
+			Some(&index) if known[index] == agent => {}
+			Some(&index) => {
+				known[index] = agent.clone();
 				put.push(agent);
 			}
 			None => {
+				at.insert(agent.id.clone(), known.len());
 				known.push(agent.clone());
 				put.push(agent);
 			}
 		}
 	}
-	let gone: Vec<String> = gone.iter().filter(|id| known.iter().any(|agent| agent.id == **id)).cloned().collect();
-	known.retain(|agent| !gone.contains(&agent.id));
-	let change = (!put.is_empty() || !gone.is_empty()).then_some(Change::Agents { put, gone });
-	(Some(known), change)
+	let gone: Vec<String> = gone.iter().filter(|id| at.contains_key(*id)).cloned().collect();
+	if !gone.is_empty() {
+		known.retain(|agent| !gone.contains(&agent.id));
+		*at = index_of(known);
+	}
+	(!put.is_empty() || !gone.is_empty()).then_some(Change::Agents { put, gone })
 }
 
 /// What changed from `old` to `new`, told whole: by id where that gives `new` as it is, else the list anew.
@@ -1245,8 +1279,10 @@ fn agents_anew(old: &[FollowAgent], new: &[FollowAgent]) -> Option<Change> {
 	if old == new {
 		return None;
 	}
-	let gone: Vec<String> = old.iter().filter(|agent| !new.iter().any(|now| now.id == agent.id)).map(|agent| agent.id.clone()).collect();
-	let put: Vec<FollowAgent> = new.iter().filter(|agent| !old.contains(agent)).cloned().collect();
-	let (told, _) = by_change(old.to_vec(), put.clone(), &gone);
-	if told.as_deref() == Some(new) { Some(Change::Agents { put, gone }) } else { Some(Change::AllAgents(new.to_vec())) }
+	let (was, now) = (index_of(old), index_of(new));
+	let gone: Vec<String> = old.iter().filter(|agent| !now.contains_key(&agent.id)).map(|agent| agent.id.clone()).collect();
+	let put: Vec<FollowAgent> = new.iter().filter(|agent| was.get(&agent.id).is_none_or(|&at| old[at] != **agent)).cloned().collect();
+	let mut told = old.to_vec();
+	by_change(&mut told, &mut was.clone(), put.clone(), &gone);
+	if told == new { Some(Change::Agents { put, gone }) } else { Some(Change::AllAgents(new.to_vec())) }
 }
