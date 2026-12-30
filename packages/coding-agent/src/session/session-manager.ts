@@ -136,6 +136,7 @@ import {
 	visitEntriesFromFile,
 } from "./session-loader";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
+import { applyRetryMarks, RETRY_RECOVERY_ENTRY_TYPE, type RetryRecoveryEntryData, retryMarksOf } from "./retry-marks";
 import {
 	computeDefaultSessionDir,
 	computeDefaultSessionDirAsync,
@@ -2605,6 +2606,7 @@ export class SessionManager {
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
 		this.#index.rebuild(entries);
+		for (const entry of entries) applyRetryMarks(entry, id => this.#index.get(id));
 		this.#memoryOnlyChanges.clear();
 	}
 
@@ -2636,6 +2638,8 @@ export class SessionManager {
 		}
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		// The marked replies changed in memory only: watchers of this session take them from there.
+		for (const reply of applyRetryMarks(entry, id => this.#index.get(id))) this.noteMemoryOnlyChange(reply);
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -4954,24 +4958,43 @@ export class SessionManager {
 			),
 		};
 
-		const labels: LabelEntry[] = [];
+		// Labels and retry marks in effect for kept entries, recreated after them.
+		const carried: Array<LabelEntry | CustomEntry> = [];
 		let parentId = entriesToKeep[entriesToKeep.length - 1]?.id ?? null;
-		for (const carried of labelsToCarry) {
+		for (const { targetId, label } of labelsToCarry) {
 			const labelEntry: LabelEntry = {
 				type: "label",
-				id: generateId(new Set([...keptIds, ...labels.map(entry => entry.id)])),
+				id: generateId(new Set([...keptIds, ...carried.map(entry => entry.id)])),
 				parentId,
 				timestamp: nowIso(),
 				runtime: currentRuntimeIdentity(),
-				targetId: carried.targetId,
-				label: carried.label,
+				targetId,
+				label,
 			};
-			labels.push(labelEntry);
+			carried.push(labelEntry);
 			parentId = labelEntry.id;
+		}
+		// Retry marks of kept replies whose entry stays behind (a fork at the retried reply) go along as one entry.
+		const marks = this.#entries.flatMap(entry =>
+			keptIds.has(entry.id) ? [] : retryMarksOf(entry).filter(mark => keptIds.has(mark.entryId)),
+		);
+		if (marks.length > 0) {
+			const data: RetryRecoveryEntryData = { marks };
+			const marksEntry: CustomEntry = {
+				type: "custom",
+				customType: RETRY_RECOVERY_ENTRY_TYPE,
+				data,
+				id: generateId(new Set([...keptIds, ...carried.map(entry => entry.id)])),
+				parentId,
+				timestamp: nowIso(),
+				runtime: currentRuntimeIdentity(),
+			};
+			carried.push(marksEntry);
+			parentId = marksEntry.id;
 		}
 
 		this.#header = header;
-		this.#entries = [...entriesToKeep, ...labels];
+		this.#entries = [...entriesToKeep, ...carried];
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
