@@ -21,6 +21,10 @@
 - Sessions on Antigravity CLI keep the user's own words too: when agy compacts its conversation by itself (the `CHECKPOINT` in its log), its next request carries the block of the user's words, once per compaction, with no request of its own ([docs](../../docs/compaction.md#the-users-own-words))
 
 - A phone that follows a session with `early` through `omp remote` gets in each status only the agents that changed and the ids of those that left (`agentsGone`), not every agent at each change of one
+- `edit_queued_message` without `images` keeps the message's pictures (an app that edits another client's message knows only its text); `images: []` removes them, and a list replaces them. An edit may remove the caption of a message with pictures; one that would leave neither text nor pictures is refused
+- The Go client sends an empty list or map it is given (`images: []`) instead of leaving it out; it needs Go 1.24
+- A followed session's status tells `waiting`: every message in line once, in the order the agent takes them, with its number where it has one, so an app no longer shows a numbered message twice
+- A terminal session's socket says `supportsEditQueuedMessage: true` in its `ready` frame, so an app offers changing a waiting message only where the session takes it
 - `edit_queued_message` changes a numbered message while it waits for the agent, at its place in the line and with its number, on a terminal session's socket; `{ edited: false }` once the agent has it
 - `omoi` without arguments opens Home: every session and tmux window of this PC in a sidebar, beside the window of the selected one. Go in and back with `Ctrl+\`, select and copy text, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))
 - `omoi` without arguments opens Home: every session and tmux window of this PC on one screen, with a live preview. Open one and come back with `Ctrl+\`, answer questions, and start, resume, rename and end sessions and terminals there. They go on when the terminal closes ([docs](../../docs/home.md))

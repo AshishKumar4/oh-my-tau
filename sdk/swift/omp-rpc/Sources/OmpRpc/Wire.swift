@@ -3569,6 +3569,43 @@ extension Wire {
 }
 
 extension Wire {
+	/// A message waiting for the agent.
+	public struct FollowWaiting: Codable, Hashable, Sendable {
+		public struct Kind: RawRepresentable, Codable, Hashable, Sendable {
+			public var rawValue: String
+			public init(rawValue: String) { self.rawValue = rawValue }
+			public static let steering = Self(rawValue: "steering")
+			public static let followUp = Self(rawValue: "followUp")
+		}
+		/// A label, as `taken` has: its first line, of 200 characters at most.
+		public var text: String
+		public var kind: Kind
+		/// The client's number of it; absent for one typed in the terminal or sent without one.
+		public var submission: String?
+
+		public init(text: String, kind: Kind, submission: String? = nil) {
+			self.text = text
+			self.kind = kind
+			self.submission = submission
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.text = try object.decode(String.self, forKey: "text")
+			self.kind = try object.decode(Kind.self, forKey: "kind")
+			self.submission = try object.decodeIfPresent(String.self, forKey: "submission")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(text, forKey: "text")
+			try object.encode(kind, forKey: "kind")
+			try object.encodeIfPresent(submission, forKey: "submission")
+		}
+	}
+}
+
+extension Wire {
 	/// What a phone shows of a session around its transcript; a field without a value is absent.
 	public struct FollowStatus: Codable, Hashable, Sendable {
 		public var sessionId: String?
@@ -3596,12 +3633,14 @@ extension Wire {
 		/// US dollars, to the cent.
 		public var cost: Double?
 		public var retry: Wire.FollowRetry?
+		/// Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.
+		public var waiting: [Wire.FollowWaiting]?
 		/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
 		public var taken: [Wire.FollowTaken]?
 		/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 		public var asking: Bool?
 
-		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.model = model
@@ -3622,6 +3661,7 @@ extension Wire {
 			self.usageLimit = usageLimit
 			self.cost = cost
 			self.retry = retry
+			self.waiting = waiting
 			self.taken = taken
 			self.asking = asking
 		}
@@ -3648,6 +3688,7 @@ extension Wire {
 			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
 			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
 			self.retry = try object.decodeIfPresent(Wire.FollowRetry.self, forKey: "retry")
+			self.waiting = try object.decodeIfPresent([Wire.FollowWaiting].self, forKey: "waiting")
 			self.taken = try object.decodeIfPresent([Wire.FollowTaken].self, forKey: "taken")
 			self.asking = try object.decodeIfPresent(Bool.self, forKey: "asking")
 		}
@@ -3674,6 +3715,7 @@ extension Wire {
 			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
 			try object.encodeIfPresent(cost, forKey: "cost")
 			try object.encodeIfPresent(retry, forKey: "retry")
+			try object.encodeIfPresent(waiting, forKey: "waiting")
 			try object.encodeIfPresent(taken, forKey: "taken")
 			try object.encodeIfPresent(asking, forKey: "asking")
 		}
@@ -5524,13 +5566,16 @@ extension Wire {
 		public var maxReassembledFrameBytes: Int?
 		/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 		public var supportsBashExcludeFromContext: Bool?
+		/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
+		public var supportsEditQueuedMessage: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
 			self.maxReassembledFrameBytes = maxReassembledFrameBytes
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
+			self.supportsEditQueuedMessage = supportsEditQueuedMessage
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -5540,6 +5585,7 @@ extension Wire {
 			self.maxFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxFrameBytes")
 			self.maxReassembledFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxReassembledFrameBytes")
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
+			self.supportsEditQueuedMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsEditQueuedMessage")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -5550,6 +5596,7 @@ extension Wire {
 			try object.encodeIfPresent(maxFrameBytes, forKey: "maxFrameBytes")
 			try object.encodeIfPresent(maxReassembledFrameBytes, forKey: "maxReassembledFrameBytes")
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
+			try object.encodeIfPresent(supportsEditQueuedMessage, forKey: "supportsEditQueuedMessage")
 		}
 	}
 }
@@ -8662,7 +8709,7 @@ extension Wire {
 			/// The number the client sent the message with.
 			public var submission: String
 			public var message: String
-			/// Images attached to the message.
+			/// Its pictures from now on: absent keeps those it has, `[]` removes them.
 			public var images: [Wire.ImageContent]?
 
 			public init(submission: String, message: String, images: [Wire.ImageContent]? = nil) {

@@ -56,7 +56,8 @@ interface StructField {
 /** How a struct field is typed and decoded. */
 interface FieldPlan {
 	type: string;
-	omitempty: boolean;
+	/** How an absent value is left out of the JSON. */
+	omit?: "omitempty" | "omitzero";
 	decoder: "required" | "nullable" | "optional" | "defaulted";
 }
 
@@ -154,9 +155,9 @@ function goLiteral(text: string): string {
 	return text.includes("`") || text.includes("\r") ? JSON.stringify(text) : `\`${text}\``;
 }
 
-function jsonTag(key: string, omitempty: boolean): string {
+function jsonTag(key: string, omit: FieldPlan["omit"]): string {
 	if (!KEY.test(key)) throw new Error(`Wire key ${JSON.stringify(key)} cannot be a Go struct tag`);
-	return `\`json:"${key}${omitempty ? ",omitempty" : ""}"\``;
+	return `\`json:"${key}${omit ? `,${omit}` : ""}"\``;
 }
 
 function comment(text: string | undefined, indent: string): string {
@@ -412,11 +413,11 @@ class GoEmitter {
 
 	#fieldPlan(owner: string, field: WireField): FieldPlan {
 		const type = this.#goType(field.type, `${owner}${pascal(field.key)}`);
-		if (field.hasDefault) return { type, omitempty: false, decoder: "defaulted" };
-		if (field.required) {
-			return { type, omitempty: false, decoder: nonNull(field.type) ? "nullable" : "required" };
-		}
-		return { type: nilable(type) ? type : `*${type}`, omitempty: true, decoder: "optional" };
+		if (field.hasDefault) return { type, decoder: "defaulted" };
+		if (field.required) return { type, decoder: nonNull(field.type) ? "nullable" : "required" };
+		// nil is absent; an empty slice or map is sent, since it may say something absence does not (`images: []`).
+		const omit = type.startsWith("[]") || type.startsWith("map[") ? "omitzero" : "omitempty";
+		return { type: nilable(type) ? type : `*${type}`, omit, decoder: "optional" };
 	}
 
 	#syntheticEnum(name: string, values: string[]): string {
@@ -565,7 +566,7 @@ class GoEmitter {
 			}
 			fieldNames.add(name);
 			const plan = this.#fieldPlan(def.name, field);
-			fields.push({ doc: field.doc, name, type: plan.type, tag: jsonTag(field.key, plan.omitempty) });
+			fields.push({ doc: field.doc, name, type: plan.type, tag: jsonTag(field.key, plan.omit) });
 			const args = `${goString(field.key)}, &out.${name}`;
 			if (field.scalarOrArray) {
 				if ((nonNull(field.type) ?? field.type).kind !== "array") {
@@ -657,7 +658,7 @@ class GoEmitter {
 						doc: field.doc,
 						name: pascal(field.key),
 						type: plan.type,
-						tag: jsonTag(field.key, plan.omitempty),
+						tag: jsonTag(field.key, plan.omit),
 					};
 				});
 				parts.push(renderStruct(struct, `${struct} holds the parameters of ${goString(command.name)}.`, fields));

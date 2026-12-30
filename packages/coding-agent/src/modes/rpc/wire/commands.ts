@@ -73,7 +73,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: {
 			submission: doc("string", "The number the client sent the message with."),
 			message: "string",
-			"images?": IMAGES,
+			"images?": doc("ImageContent[]", "Its pictures from now on: absent keeps those it has, `[]` removes them."),
 		},
 		result: { edited: "boolean" },
 	},

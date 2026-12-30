@@ -544,6 +544,8 @@ import {
 import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "./provider-refusal";
 import {
 	isAdvisorCard,
+	EMPTY_MESSAGE_REFUSAL,
+	isAttachmentSourceNotice,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
@@ -1370,6 +1372,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * behind other input does not set the budget of the turns before it, and a change to one waiting leaves the rest.
 	 */
 	readonly #turnBudgets = new WeakMap<AgentMessage, TurnBudget | null>();
+	/** For each held message, the queue it is put back into, and the conversation a session change takes it from. */
+	readonly #heldPlaces = new WeakMap<AgentMessage, { queue: "steering" | "followUp"; leaving?: string }>();
 	/** Held messages a client changed meanwhile (CONTRACT 3e): what their holder puts back in their place. */
 	readonly #editedHeldMessages = new WeakMap<AgentMessage, readonly AgentMessage[]>();
 	/** Queued extension/agent messages that an editor-restoring interrupt withdrew
@@ -2344,7 +2348,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: [];
 		const parkedQueueDrainBlocked = parkedFollowUps.length > 0 && this.#queuedMessageDrainBlocked;
 		if (parkedFollowUps.length > 0) {
-			this.#holdQueuedMessages(parkedFollowUps);
+			this.#holdQueuedMessages(parkedFollowUps, "followUp");
 			this.agent.replaceQueues([...this.agent.peekSteeringQueue()], []);
 			if (parkedQueueDrainBlocked) this.#queuedMessageDrainBlocked = false;
 		}
@@ -13102,6 +13106,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/**
+	 * Every user message waiting for the agent, once, in the order it takes them: the steering it took for the running
+	 * response or its next request and the steering line, then the follow-ups on their way, those held aside to be
+	 * put back (in front of the line), and the follow-up line.
+	 */
+	getWaitingMessages(): { message: AgentMessage; kind: "steering" | "followUp" }[] {
+		// Held for this line, not the line of a conversation a session change has left (kept for a rollback).
+		const heldFor = (queue: "steering" | "followUp") =>
+			[...this.#heldQueuedMessages].filter(message => {
+				const place = this.#heldPlaces.get(message);
+				return (
+					place?.queue === queue &&
+					(place.leaving === undefined || place.leaving === this.sessionManager.getSessionId())
+				);
+			});
+		const steering = [
+			...this.agent.peekLiveSteeredMessages(),
+			...this.agent.peekDeliveringMessages("steering"),
+			...heldFor("steering"),
+			...this.agent.peekSteeringQueue(),
+		];
+		const followUp = [
+			...this.agent.peekDeliveringMessages("followUp"),
+			...heldFor("followUp"),
+			...this.agent.peekFollowUpQueue(),
+		];
+		return [
+			...steering.filter(isUserAuthoredQueuedMessage).map(message => ({ message, kind: "steering" as const })),
+			...followUp.filter(isUserAuthoredQueuedMessage).map(message => ({ message, kind: "followUp" as const })),
+		];
+	}
+
 	/** Last {@link getQueuedMessages} snapshot emitted as a `queue_update` event.
 	 *  Coalesces the agent's internal `onQueueChange` notification down to the
 	 *  externally observable transitions RPC/ACP/TUI subscribers actually care
@@ -13302,9 +13338,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
-	/** Hold `messages`, just taken out of the agent queues, until {@link #releaseHeldQueuedMessages}. */
-	#holdQueuedMessages(messages: readonly AgentMessage[]): void {
-		for (const message of messages) this.#heldQueuedMessages.add(message);
+	/**
+	 * Hold `messages`, just taken out of the agent queues, until {@link #releaseHeldQueuedMessages}; `leaving` names
+	 * the conversation a session change takes them from, to give back should it roll back.
+	 */
+	#holdQueuedMessages(messages: readonly AgentMessage[], queue: "steering" | "followUp", leaving?: string): void {
+		const place = { queue, leaving };
+		for (const message of messages) {
+			this.#heldQueuedMessages.add(message);
+			this.#heldPlaces.set(message, place);
+		}
 	}
 
 	/** End the hold on `messages`; returns them as edited meanwhile, without those the editor took back. */
@@ -13323,11 +13366,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Puts `text` with `images` in place of the waiting message the client numbered `submission` (CONTRACT 3e): at
-	 * its place in its line, with its number and its time. The hidden notices its text brings are made anew from the
-	 * new text, the agents a notice of it announced stay announced, and its turn budget is the new text's. False once
-	 * nothing waits with it: the agent has it or is taking it, or the conversation it waited in is gone. Nothing of a
-	 * refused edit stays: the secrets and ^model mentions of the new text are activated only once it is in place.
+	 * Puts `text` with `images` in place of the waiting message the client numbered `submission` (CONTRACT 3e): at its
+	 * place in its line, with its number and its time. Without `images` it keeps its pictures (a client that edits
+	 * another's message knows only its text); `[]` removes them. The hidden notices its text brings are made anew from
+	 * the new text, the agents a notice of it announced stay announced, and its turn budget is the new text's. False
+	 * once nothing waits with it: the agent has it or is taking it, or the conversation it waited in is gone. Nothing
+	 * of a refused edit stays: the secrets and ^model mentions of the new text are activated only once it is in place.
+	 * Throws when the message would be left with neither text nor pictures.
 	 */
 	async editQueuedMessage(submission: string, text: string, images?: ImageContent[]): Promise<boolean> {
 		// A session change in flight decides first whether the line it holds comes back.
@@ -13347,12 +13392,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const waiting = this.#waitingGroup(submission);
 		if (!waiting) return false;
 		const { queue, group, ahead, message } = waiting;
+		const pictures =
+			images !== undefined
+				? (normalizedImages ?? [])
+				: typeof message.content === "string"
+					? []
+					: message.content.flatMap(part => (part.type === "image" ? [part] : []));
+		if (!text.trim() && pictures.length === 0) throw new Error(EMPTY_MESSAGE_REFUSAL);
 		const replacement = (): AgentMessage[] => {
 			const input = staged();
 			const { content: _content, richText: _richText, ...kept } = message;
 			const edited: AgentMessage = {
 				...kept,
-				content: [{ type: "text", text: input.display }, ...(normalizedImages ?? [])],
+				content: [{ type: "text", text: input.display }, ...pictures],
 				...(input.richText && { richText: input.richText }),
 			};
 			this.#queuedMessageRawText.set(edited, rawText);
@@ -13364,11 +13416,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const referenced = referencedModelAgents(input.model);
 			const notice =
 				referenced.size > 0 ? this.#tools.takeSessionAgentNotice([...ahead, ...announced], referenced) : undefined;
+			// Kept pictures keep the notices that say where they came from, with their numbers.
+			const attachments =
+				images !== undefined
+					? this.#createAttachmentSourceNotices(images, message.timestamp, input.imageRefs)
+					: group.flatMap(companion => (isAttachmentSourceNotice(companion) ? [{ ...companion }] : []));
 			return [
 				...this.#createMagicKeywordNotices(input.model),
 				...announced,
 				...(notice ? [notice] : []),
-				...this.#createAttachmentSourceNotices(images, message.timestamp, input.imageRefs),
+				...attachments,
 				edited,
 			];
 		};
@@ -13415,6 +13472,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		held.splice(start, group.length, ...edited);
 		this.#heldQueuedMessages.clear();
 		for (const message of held) this.#heldQueuedMessages.add(message);
+		// The new group waits where the old one did, for the same conversation.
+		const [first] = group;
+		const place = first && this.#heldPlaces.get(first);
+		if (place) for (const message of edited) this.#heldPlaces.set(message, place);
 		// The user message stands last in its group: the holder puts the new group back where it was.
 		group.forEach((message, index) =>
 			this.#editedHeldMessages.set(message, index === group.length - 1 ? edited : []),
@@ -16366,7 +16427,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousRewoundToolResultIds = new Set(this.#rewoundToolResultIds);
 
 		this.agent.clearAllQueues();
-		this.#holdQueuedMessages([...previousSteeringMessages, ...previousFollowUpMessages]);
+		this.#holdQueuedMessages(previousSteeringMessages, "steering", previousSessionState.sessionId);
+		this.#holdQueuedMessages(previousFollowUpMessages, "followUp", previousSessionState.sessionId);
 		// Same rationale as newSession: an aborted turn can skip its final aside poll,
 		// stranding IRC/extension asides meant for the outgoing transcript. Snapshot so a
 		// rolled-back switch (catch block below) restores them for the still-live session.

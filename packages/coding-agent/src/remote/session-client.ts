@@ -28,6 +28,7 @@ import type { RpcCommand, RpcFormFormat, RpcResponse } from "../modes/rpc/rpc-ty
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../modes/skill-command";
 import type { InteractiveModeContext } from "../modes/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { EMPTY_MESSAGE_REFUSAL } from "../session/queued-messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
@@ -94,6 +95,7 @@ export class SessionClient {
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
+			supportsEditQueuedMessage: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),
@@ -316,7 +318,8 @@ export class SessionClient {
 	): Promise<RpcResponse> {
 		const { id, type, message, images } = command;
 		const { taken } = this.#ctx.session;
-		const refusal = this.#numberedRefusal(message, images);
+		const refusal =
+			this.#numberedRefusal(message) ?? (!message.trim() && !images?.length ? EMPTY_MESSAGE_REFUSAL : undefined);
 		if (refusal) return rpcError(id, type, refusal);
 		if (taken.knows(submission)) return rpcSuccess(id, type);
 		// An interrupt or a session change sent after it came first: it is not taken, and never will be.
@@ -336,10 +339,9 @@ export class SessionClient {
 	}
 
 	/** Why `message` cannot go with a number; undefined when it can. */
-	#numberedRefusal(message: string, images: readonly ImageContent[] | undefined): string | undefined {
+	#numberedRefusal(message: string): string | undefined {
 		if (message.startsWith("/") || isKnownSkillCommand(this.#ctx, message))
 			return "A command, a template or a skill goes without a number";
-		if (!message.trim() && !images?.length) return "An empty message has nothing to take";
 		return undefined;
 	}
 
@@ -350,8 +352,9 @@ export class SessionClient {
 	#edit(command: Extract<RpcCommand, { type: "edit_queued_message" }>): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
 			const { id, type, submission, message, images } = command;
-			const refusal = this.#numberedRefusal(message, images);
+			const refusal = this.#numberedRefusal(message);
 			if (refusal) return rpcError(id, type, refusal);
+			// Text alone may go: the message keeps its pictures unless `images` says otherwise.
 			const edited = await this.#ctx.session.editQueuedMessage(submission, message, images);
 			if (edited) this.#ctx.updatePendingMessagesDisplay();
 			return rpcSuccess(id, type, { edited });

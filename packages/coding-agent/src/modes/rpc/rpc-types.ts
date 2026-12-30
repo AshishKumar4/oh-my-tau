@@ -67,7 +67,14 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
-	| { id?: string; type: "edit_queued_message"; submission: string; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "edit_queued_message";
+			submission: string;
+			message: string;
+			/** Its pictures from now on: absent keeps those it has, `[]` removes them. */
+			images?: ImageContent[];
+	  }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
@@ -279,6 +286,8 @@ export interface RpcFollowStatus {
 	retry?: { attempt: number; of: number; at: number; error: string };
 	/** What the session took and that is not in the conversation yet, in order; always there once it knows submissions. */
 	taken?: RpcTakenMessage[];
+	/** Every message waiting for the agent, once, in the order it takes them, with its number where it has one. */
+	waiting?: RpcWaitingMessage[];
 	/** `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. */
 	asking?: boolean;
 }
@@ -294,6 +303,15 @@ export interface RpcPromptAck {
 export interface RpcTakenMessage {
 	submission: string;
 	text: string;
+}
+
+/** A message waiting for the agent, as `status.waiting` lists it. */
+export interface RpcWaitingMessage {
+	/** A label, as `taken` has: its first line, of 200 characters at most. */
+	text: string;
+	kind: "steering" | "followUp";
+	/** The client's number of it; absent for one typed in the terminal or sent without one. */
+	submission?: string;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
@@ -564,6 +582,11 @@ export interface RpcReadyFrame {
 	maxReassembledFrameBytes: number;
 	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
 	supportsBashExcludeFromContext?: boolean;
+	/**
+	 * `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where
+	 * the command is refused (`omp --mode rpc`) or unknown (an older session). Require exactly `true`.
+	 */
+	supportsEditQueuedMessage?: boolean;
 }
 
 export interface RpcChunkFrame {

@@ -155,7 +155,7 @@ type ImageContent struct {
 	MimeType     string                     `json:"mimeType"`
 	Detail       *ImageContentDetail        `json:"detail,omitempty"`
 	URL          *string                    `json:"url,omitempty"`
-	ProviderFile map[string]json.RawMessage `json:"providerFile,omitempty"`
+	ProviderFile map[string]json.RawMessage `json:"providerFile,omitzero"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -217,7 +217,7 @@ type ToolCall struct {
 	Intent           *string                    `json:"intent,omitempty"`
 	RawBlock         *string                    `json:"rawBlock,omitempty"`
 	CustomWireName   *string                    `json:"customWireName,omitempty"`
-	ProviderMetadata map[string]json.RawMessage `json:"providerMetadata,omitempty"`
+	ProviderMetadata map[string]json.RawMessage `json:"providerMetadata,omitzero"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -493,11 +493,11 @@ type Usage struct {
 	ContextTokens   *int64                     `json:"contextTokens,omitempty"`
 	PremiumRequests *float64                   `json:"premiumRequests,omitempty"`
 	ReasoningTokens *int64                     `json:"reasoningTokens,omitempty"`
-	Orchestration   map[string]json.RawMessage `json:"orchestration,omitempty"`
-	Cttl            map[string]json.RawMessage `json:"cttl,omitempty"`
-	Server          map[string]json.RawMessage `json:"server,omitempty"`
-	Credits         map[string]json.RawMessage `json:"credits,omitempty"`
-	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
+	Orchestration   map[string]json.RawMessage `json:"orchestration,omitzero"`
+	Cttl            map[string]json.RawMessage `json:"cttl,omitzero"`
+	Server          map[string]json.RawMessage `json:"server,omitzero"`
+	Credits         map[string]json.RawMessage `json:"credits,omitzero"`
+	Aiu             map[string]json.RawMessage `json:"aiu,omitzero"`
 	// The model reports AI credits and this call's billing frame never arrived.
 	AiuMissing *bool `json:"aiuMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
@@ -584,7 +584,7 @@ type UserMessage struct {
 	Attribution      *Attribution   `json:"attribution,omitempty"`
 	// The client's id of the message it sent as this one (`prompt`'s `submission`).
 	Submission      *string                    `json:"submission,omitempty"`
-	ProviderPayload map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	ProviderPayload map[string]json.RawMessage `json:"providerPayload,omitzero"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -627,7 +627,7 @@ type DeveloperMessage struct {
 	Attribution     *Attribution               `json:"attribution,omitempty"`
 	Synthetic       *bool                      `json:"synthetic,omitempty"`
 	UserInitiated   *bool                      `json:"userInitiated,omitempty"`
-	ProviderPayload map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	ProviderPayload map[string]json.RawMessage `json:"providerPayload,omitzero"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -674,7 +674,7 @@ type AssistantMessage struct {
 	ErrorMessage     *string                    `json:"errorMessage,omitempty"`
 	ErrorStatus      *int64                     `json:"errorStatus,omitempty"`
 	ErrorID          *float64                   `json:"errorId,omitempty"`
-	ProviderPayload  map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	ProviderPayload  map[string]json.RawMessage `json:"providerPayload,omitzero"`
 	Duration         *float64                   `json:"duration,omitempty"`
 	Ttft             *float64                   `json:"ttft,omitempty"`
 	CompletedAt      *float64                   `json:"completedAt,omitempty"`
@@ -775,8 +775,8 @@ type BashExecutionMessage struct {
 	Truncated          bool                       `json:"truncated"`
 	Timestamp          float64                    `json:"timestamp"`
 	ExitCode           *int64                     `json:"exitCode,omitempty"`
-	Images             []ImageContent             `json:"images,omitempty"`
-	Meta               map[string]json.RawMessage `json:"meta,omitempty"`
+	Images             []ImageContent             `json:"images,omitzero"`
+	Meta               map[string]json.RawMessage `json:"meta,omitzero"`
 	ExcludeFromContext *bool                      `json:"excludeFromContext,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
@@ -820,7 +820,7 @@ type PythonExecutionMessage struct {
 	Truncated          bool                       `json:"truncated"`
 	Timestamp          float64                    `json:"timestamp"`
 	ExitCode           *int64                     `json:"exitCode,omitempty"`
-	Meta               map[string]json.RawMessage `json:"meta,omitempty"`
+	Meta               map[string]json.RawMessage `json:"meta,omitzero"`
 	ExcludeFromContext *bool                      `json:"excludeFromContext,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
@@ -976,7 +976,7 @@ type CompactionSummaryMessage struct {
 	ShortSummary    *string                    `json:"shortSummary,omitempty"`
 	TokensAfter     *int64                     `json:"tokensAfter,omitempty"`
 	Method          *string                    `json:"method,omitempty"`
-	ProviderPayload map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	ProviderPayload map[string]json.RawMessage `json:"providerPayload,omitzero"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -1810,11 +1810,11 @@ type ThinkingConfig struct {
 	Mode            string             `json:"mode"`
 	Efforts         []Effort           `json:"efforts"`
 	DefaultLevel    *Effort            `json:"defaultLevel,omitempty"`
-	EffortMap       map[string]string  `json:"effortMap,omitempty"`
+	EffortMap       map[string]string  `json:"effortMap,omitzero"`
 	SupportsDisplay *bool              `json:"supportsDisplay,omitempty"`
 	PrefixBinding   *bool              `json:"prefixBinding,omitempty"`
-	EffortRouting   map[string]string  `json:"effortRouting,omitempty"`
-	EffortBudgets   map[string]float64 `json:"effortBudgets,omitempty"`
+	EffortRouting   map[string]string  `json:"effortRouting,omitzero"`
+	EffortBudgets   map[string]float64 `json:"effortBudgets,omitzero"`
 	SuppressWhenOff *bool              `json:"suppressWhenOff,omitempty"`
 	RequiresEffort  *bool              `json:"requiresEffort,omitempty"`
 }
@@ -1858,13 +1858,13 @@ type ModelInfo struct {
 	ContextWindow *int64 `json:"contextWindow"`
 	// Null when the provider does not report a limit.
 	MaxTokens              *int64                     `json:"maxTokens"`
-	Headers                map[string]string          `json:"headers,omitempty"`
+	Headers                map[string]string          `json:"headers,omitzero"`
 	PremiumMultiplier      *float64                   `json:"premiumMultiplier,omitempty"`
 	PreferWebsockets       *bool                      `json:"preferWebsockets,omitempty"`
 	ContextPromotionTarget *string                    `json:"contextPromotionTarget,omitempty"`
 	Priority               *int64                     `json:"priority,omitempty"`
 	Thinking               *ThinkingConfig            `json:"thinking,omitempty"`
-	Compat                 map[string]json.RawMessage `json:"compat,omitempty"`
+	Compat                 map[string]json.RawMessage `json:"compat,omitzero"`
 }
 
 func (v *ModelInfo) UnmarshalJSON(data []byte) error {
@@ -2182,7 +2182,7 @@ type TodoItem struct {
 	Content string     `json:"content"`
 	Status  TodoStatus `json:"status"`
 	Details *string    `json:"details,omitempty"`
-	Notes   []string   `json:"notes,omitempty"`
+	Notes   []string   `json:"notes,omitzero"`
 }
 
 func (v *TodoItem) UnmarshalJSON(data []byte) error {
@@ -2276,7 +2276,7 @@ type ToolDescriptor struct {
 	Name        string            `json:"name"`
 	Description string            `json:"description"`
 	Parameters  json.RawMessage   `json:"parameters,omitempty"`
-	Examples    []json.RawMessage `json:"examples,omitempty"`
+	Examples    []json.RawMessage `json:"examples,omitzero"`
 }
 
 func (v *ToolDescriptor) UnmarshalJSON(data []byte) error {
@@ -2549,7 +2549,7 @@ type SessionState struct {
 	// The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.
 	ConfiguredThinkingLevel *ConfiguredThinkingLevel `json:"configuredThinkingLevel,omitempty"`
 	// Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.
-	ThinkingLevels        []ConfiguredThinkingLevel `json:"thinkingLevels,omitempty"`
+	ThinkingLevels        []ConfiguredThinkingLevel `json:"thinkingLevels,omitzero"`
 	IsStreaming           bool                      `json:"isStreaming"`
 	IsCompacting          bool                      `json:"isCompacting"`
 	SteeringMode          QueueMode                 `json:"steeringMode"`
@@ -2656,8 +2656,8 @@ type BashResult struct {
 	ColumnTruncatedRange *LineRange `json:"columnTruncatedRange,omitempty"`
 	// The per-line column cap in UTF-8 bytes, set when it cut a line.
 	ColumnMax     *int64                     `json:"columnMax,omitempty"`
-	ArtifactError map[string]json.RawMessage `json:"artifactError,omitempty"`
-	Minimized     map[string]json.RawMessage `json:"minimized,omitempty"`
+	ArtifactError map[string]json.RawMessage `json:"artifactError,omitzero"`
+	Minimized     map[string]json.RawMessage `json:"minimized,omitzero"`
 	WorkingDir    *string                    `json:"workingDir,omitempty"`
 	// The command ended in another directory than it started in; the next command starts in its own cwd.
 	MovedCwd *bool `json:"movedCwd,omitempty"`
@@ -2665,9 +2665,9 @@ type BashResult struct {
 	Errexit *bool `json:"errexit,omitempty"`
 	// The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.
 	Exited *bool          `json:"exited,omitempty"`
-	Images []ImageContent `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitzero"`
 	// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
-	Trace map[string]json.RawMessage `json:"trace,omitempty"`
+	Trace map[string]json.RawMessage `json:"trace,omitzero"`
 	// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
 	Fork *ShellForkOutcome `json:"fork,omitempty"`
 }
@@ -2784,7 +2784,7 @@ type CompactionResult struct {
 	TokensBefore                 int64                      `json:"tokensBefore"`
 	ShortSummary                 *string                    `json:"shortSummary,omitempty"`
 	Details                      json.RawMessage            `json:"details,omitempty"`
-	PreserveData                 map[string]json.RawMessage `json:"preserveData,omitempty"`
+	PreserveData                 map[string]json.RawMessage `json:"preserveData,omitzero"`
 	ProviderReplayThroughEntryID *string                    `json:"providerReplayThroughEntryId,omitempty"`
 }
 
@@ -2843,9 +2843,9 @@ type ModelPickerRow struct {
 	// The quick role this row applies (`@` search); pass it to `set_model`.
 	Role *string `json:"role,omitempty"`
 	// Visible roles the model holds, built-in order first.
-	Roles []ModelPickerRole `json:"roles,omitempty"`
+	Roles []ModelPickerRole `json:"roles,omitzero"`
 	// Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick.
-	Thinking []ConfiguredThinkingLevel `json:"thinking,omitempty"`
+	Thinking []ConfiguredThinkingLevel `json:"thinking,omitzero"`
 	// Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry.
 	ThinkingLevel *ConfiguredThinkingLevel `json:"thinkingLevel,omitempty"`
 	// The session's context exceeds the model's window.
@@ -2992,7 +2992,7 @@ func (v *OpenSessionResult) decodeFrom(raw map[string]json.RawMessage) error {
 type RemoveQueuedMessageResult struct {
 	Removed bool `json:"removed"`
 	// The removed message's images, so the client can restore them with its text.
-	Images []ImageContent `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitzero"`
 	// Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened.
 	ImagesDropped *bool `json:"imagesDropped,omitempty"`
 }
@@ -3037,7 +3037,7 @@ func (v *PromoteQueuedMessageResult) decodeFrom(raw map[string]json.RawMessage) 
 type RestoredQueuedMessage struct {
 	Text     string          `json:"text"`
 	RichText json.RawMessage `json:"richText,omitempty"`
-	Images   []ImageContent  `json:"images,omitempty"`
+	Images   []ImageContent  `json:"images,omitzero"`
 }
 
 func (v *RestoredQueuedMessage) UnmarshalJSON(data []byte) error {
@@ -3241,11 +3241,11 @@ type SessionStats struct {
 	Credits           *SessionCredits `json:"credits,omitempty"`
 	// Server-reported AI credits of the session and its subagent tree.
 	Aiu          *SessionAiu        `json:"aiu,omitempty"`
-	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
+	RoutedModels map[string]float64 `json:"routedModels,omitzero"`
 	// Failed edits by the engine's `errorKind`.
-	EditRejections map[string]float64 `json:"editRejections,omitempty"`
+	EditRejections map[string]float64 `json:"editRejections,omitzero"`
 	// Prompt-cache totals per harness profile that served this session's requests.
-	PromptCacheByHarness map[string]HarnessCacheStats `json:"promptCacheByHarness,omitempty"`
+	PromptCacheByHarness map[string]HarnessCacheStats `json:"promptCacheByHarness,omitzero"`
 	ContextUsage         *ContextUsage                `json:"contextUsage,omitempty"`
 }
 
@@ -3376,10 +3376,10 @@ func (v *SlashSubcommand) decodeFrom(raw map[string]json.RawMessage) error {
 type AvailableSlashCommand struct {
 	Name        string             `json:"name"`
 	Source      SlashCommandSource `json:"source"`
-	Aliases     []string           `json:"aliases,omitempty"`
+	Aliases     []string           `json:"aliases,omitzero"`
 	Description *string            `json:"description,omitempty"`
 	Input       *SlashCommandInput `json:"input,omitempty"`
-	Subcommands []SlashSubcommand  `json:"subcommands,omitempty"`
+	Subcommands []SlashSubcommand  `json:"subcommands,omitzero"`
 }
 
 func (v *AvailableSlashCommand) UnmarshalJSON(data []byte) error {
@@ -3549,13 +3549,59 @@ func (v *FollowTaken) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// A message waiting for the agent.
+type FollowWaiting struct {
+	// A label, as `taken` has: its first line, of 200 characters at most.
+	Text string            `json:"text"`
+	Kind FollowWaitingKind `json:"kind"`
+	// The client's number of it; absent for one typed in the terminal or sent without one.
+	Submission *string `json:"submission,omitempty"`
+}
+
+func (v *FollowWaiting) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowWaiting", v.decodeFrom)
+}
+
+func (v *FollowWaiting) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowWaiting
+	d := fieldDecoder{raw: raw, owner: "FollowWaiting"}
+	d.required("text", &out.Text)
+	d.required("kind", &out.Kind)
+	d.optional("submission", &out.Submission)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type FollowWaitingKind string
+
+const (
+	FollowWaitingKindSteering FollowWaitingKind = "steering"
+	FollowWaitingKindFollowUp FollowWaitingKind = "followUp"
+)
+
+func (v *FollowWaitingKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "FollowWaitingKind")
+	if err != nil {
+		return err
+	}
+	switch value := FollowWaitingKind(s); value {
+	case FollowWaitingKindSteering, FollowWaitingKindFollowUp:
+		*v = value
+		return nil
+	}
+	return unknownValue("FollowWaitingKind", s)
+}
+
 // What a phone shows of a session around its transcript; a field without a value is absent.
 type FollowStatus struct {
 	SessionID      *string                   `json:"sessionId,omitempty"`
 	Title          *string                   `json:"title,omitempty"`
 	Model          *FollowModel              `json:"model,omitempty"`
 	ThinkingLevel  *ConfiguredThinkingLevel  `json:"thinkingLevel,omitempty"`
-	ThinkingLevels []ConfiguredThinkingLevel `json:"thinkingLevels,omitempty"`
+	ThinkingLevels []ConfiguredThinkingLevel `json:"thinkingLevels,omitzero"`
 	FastMode       *bool                     `json:"fastMode,omitempty"`
 	Working        *bool                     `json:"working,omitempty"`
 	Compacting     *bool                     `json:"compacting,omitempty"`
@@ -3564,20 +3610,22 @@ type FollowStatus struct {
 	ContextPercent *int64 `json:"contextPercent,omitempty"`
 	// Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.
 	CacheHitPercent *float64    `json:"cacheHitPercent,omitempty"`
-	Steering        []string    `json:"steering,omitempty"`
-	FollowUp        []string    `json:"followUp,omitempty"`
-	Todos           []TodoPhase `json:"todos,omitempty"`
+	Steering        []string    `json:"steering,omitzero"`
+	FollowUp        []string    `json:"followUp,omitzero"`
+	Todos           []TodoPhase `json:"todos,omitzero"`
 	Goal            *FollowGoal `json:"goal,omitempty"`
 	// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
-	Agents []FollowAgent `json:"agents,omitempty"`
+	Agents []FollowAgent `json:"agents,omitzero"`
 	// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
-	AgentsGone []string         `json:"agentsGone,omitempty"`
+	AgentsGone []string         `json:"agentsGone,omitzero"`
 	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
 	// US dollars, to the cent.
 	Cost  *float64     `json:"cost,omitempty"`
 	Retry *FollowRetry `json:"retry,omitempty"`
+	// Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.
+	Waiting []FollowWaiting `json:"waiting,omitzero"`
 	// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
-	Taken []FollowTaken `json:"taken,omitempty"`
+	Taken []FollowTaken `json:"taken,omitzero"`
 	// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 	Asking *bool `json:"asking,omitempty"`
 }
@@ -3609,6 +3657,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("usageLimit", &out.UsageLimit)
 	d.optional("cost", &out.Cost)
 	d.optional("retry", &out.Retry)
+	d.optional("waiting", &out.Waiting)
 	d.optional("taken", &out.Taken)
 	d.optional("asking", &out.Asking)
 	if d.err != nil {
@@ -3630,7 +3679,7 @@ type FollowSnapshot struct {
 	// What to name as `after` when that is not the last entry.
 	Leaf *string `json:"leaf,omitempty"`
 	// The reply being written: the frames that told of it so far, or of its end.
-	Reply []LiveFrame `json:"reply,omitempty"`
+	Reply []LiveFrame `json:"reply,omitzero"`
 	// From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
 	AgentChanges *bool `json:"agentChanges,omitempty"`
 }
@@ -3930,7 +3979,7 @@ type SubagentSnapshot struct {
 	Assignment  *string        `json:"assignment,omitempty"`
 	SessionFile *string        `json:"sessionFile,omitempty"`
 	// Raw `AgentProgress` record.
-	Progress         map[string]json.RawMessage `json:"progress,omitempty"`
+	Progress         map[string]json.RawMessage `json:"progress,omitzero"`
 	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
 }
 
@@ -4024,7 +4073,7 @@ type BtwHistoryTurn struct {
 	CreatedAt int64     `json:"createdAt"`
 	UpdatedAt int64     `json:"updatedAt"`
 	// Images attached to the question.
-	Images []ImageContent `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitzero"`
 	Error  *string        `json:"error,omitempty"`
 }
 
@@ -4059,9 +4108,9 @@ type BtwHistoryRecord struct {
 	ID        string    `json:"id"`
 	LeafID    *string   `json:"leafId"`
 	// Images attached to the question.
-	Images    []ImageContent   `json:"images,omitempty"`
+	Images    []ImageContent   `json:"images,omitzero"`
 	Error     *string          `json:"error,omitempty"`
-	FollowUps []BtwHistoryTurn `json:"followUps,omitempty"`
+	FollowUps []BtwHistoryTurn `json:"followUps,omitzero"`
 }
 
 func (v *BtwHistoryRecord) UnmarshalJSON(data []byte) error {
@@ -4383,7 +4432,7 @@ func (v *NotifyType) UnmarshalJSON(data []byte) error {
 
 type AgentStartEvent struct {
 	// Calls of an unpaired assistant tail a continued run executes before its first model request.
-	ResumedToolCallIds []string `json:"resumedToolCallIds,omitempty"`
+	ResumedToolCallIds []string `json:"resumedToolCallIds,omitzero"`
 }
 
 func (v *AgentStartEvent) UnmarshalJSON(data []byte) error {
@@ -4418,8 +4467,8 @@ type AgentEndEvent struct {
 	Yielded *bool `json:"yielded,omitempty"`
 	// Non-terminal end whose only possible resume is a background-job result.
 	AwaitingAsyncWork *bool                      `json:"awaitingAsyncWork,omitempty"`
-	Telemetry         map[string]json.RawMessage `json:"telemetry,omitempty"`
-	Coverage          map[string]json.RawMessage `json:"coverage,omitempty"`
+	Telemetry         map[string]json.RawMessage `json:"telemetry,omitzero"`
+	Coverage          map[string]json.RawMessage `json:"coverage,omitzero"`
 }
 
 func (v *AgentEndEvent) UnmarshalJSON(data []byte) error {
@@ -5484,11 +5533,13 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 // First frame after startup; transport fields are absent on servers without protocol v2.
 type ReadyEvent struct {
 	ProtocolVersion           *int64  `json:"protocolVersion,omitempty"`
-	SupportedProtocolVersions []int64 `json:"supportedProtocolVersions,omitempty"`
+	SupportedProtocolVersions []int64 `json:"supportedProtocolVersions,omitzero"`
 	MaxFrameBytes             *int64  `json:"maxFrameBytes,omitempty"`
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
+	// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
+	SupportsEditQueuedMessage *bool `json:"supportsEditQueuedMessage,omitempty"`
 }
 
 func (v *ReadyEvent) UnmarshalJSON(data []byte) error {
@@ -5504,6 +5555,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
+	d.optional("supportsEditQueuedMessage", &out.SupportsEditQueuedMessage)
 	if d.err != nil {
 		return d.err
 	}
@@ -6430,13 +6482,13 @@ type SelectUiRequest struct {
 	ID            string               `json:"id"`
 	Title         string               `json:"title"`
 	Options       []string             `json:"options"`
-	OptionDetails []SelectOptionDetail `json:"optionDetails,omitempty"`
+	OptionDetails []SelectOptionDetail `json:"optionDetails,omitzero"`
 	// Index into `options` to focus first.
 	InitialIndex *int64 `json:"initialIndex,omitempty"`
 	// Marker style for the first `markableCount` options.
 	SelectionMarker *SelectUiRequestSelectionMarker `json:"selectionMarker,omitempty"`
 	// For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option.
-	CheckedIndices []int64 `json:"checkedIndices,omitempty"`
+	CheckedIndices []int64 `json:"checkedIndices,omitzero"`
 	// Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.
 	MarkableCount *int64 `json:"markableCount,omitempty"`
 	Timeout       *int64 `json:"timeout,omitempty"`
@@ -7319,7 +7371,7 @@ func (v SetStatusUiRequest) MarshalJSON() ([]byte, error) {
 type SetWidgetUiRequest struct {
 	ID              string           `json:"id"`
 	WidgetKey       string           `json:"widgetKey"`
-	WidgetLines     []string         `json:"widgetLines,omitempty"`
+	WidgetLines     []string         `json:"widgetLines,omitzero"`
 	WidgetPlacement *WidgetPlacement `json:"widgetPlacement,omitempty"`
 }
 
@@ -7768,7 +7820,7 @@ type HostToolResultPayload struct {
 	IsError          *bool                      `json:"isError,omitempty"`
 	Useless          *bool                      `json:"useless,omitempty"`
 	Noop             *bool                      `json:"noop,omitempty"`
-	ProviderMetadata map[string]json.RawMessage `json:"providerMetadata,omitempty"`
+	ProviderMetadata map[string]json.RawMessage `json:"providerMetadata,omitzero"`
 }
 
 func (v *HostToolResultPayload) UnmarshalJSON(data []byte) error {
@@ -7934,7 +7986,7 @@ type HostUriResult struct {
 	// Required for a successful read.
 	Content     *string                   `json:"content,omitempty"`
 	ContentType *HostUriResultContentType `json:"contentType,omitempty"`
-	Notes       []string                  `json:"notes,omitempty"`
+	Notes       []string                  `json:"notes,omitzero"`
 	Immutable   *bool                     `json:"immutable,omitempty"`
 	IsError     *bool                     `json:"isError,omitempty"`
 	Error       *string                   `json:"error,omitempty"`
@@ -9331,7 +9383,7 @@ func (c Commands) NegotiateProtocol(ctx context.Context, p NegotiateProtocolComm
 type PromptCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
-	Images            []ImageContent     `json:"images,omitempty"`
+	Images            []ImageContent     `json:"images,omitzero"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
 	SessionID         *string            `json:"sessionId,omitempty"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
@@ -9350,7 +9402,7 @@ func (c Commands) Prompt(ctx context.Context, p PromptCommand) (PromptAck, error
 type SteerCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
-	Images []ImageContent `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitzero"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
@@ -9366,7 +9418,7 @@ func (c Commands) Steer(ctx context.Context, p SteerCommand) (PromptAck, error) 
 type FollowUpCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
-	Images []ImageContent `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitzero"`
 	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
 	Submission *string `json:"submission,omitempty"`
 }
@@ -9383,8 +9435,8 @@ type EditQueuedMessageCommand struct {
 	// The number the client sent the message with.
 	Submission string `json:"submission"`
 	Message    string `json:"message"`
-	// Images attached to the message.
-	Images []ImageContent `json:"images,omitempty"`
+	// Its pictures from now on: absent keeps those it has, `[]` removes them.
+	Images []ImageContent `json:"images,omitzero"`
 }
 
 // EditQueuedMessage sends "edit_queued_message": Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
@@ -9428,7 +9480,7 @@ func (c Commands) Abort(ctx context.Context) error {
 type AbortAndPromptCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
-	Images []ImageContent `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitzero"`
 }
 
 // AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`.

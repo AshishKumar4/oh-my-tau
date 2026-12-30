@@ -3783,6 +3783,31 @@
 			],
 			"description": "A message the session took and that is not in the conversation yet."
 		},
+		"FollowWaiting": {
+			"type": "object",
+			"properties": {
+				"text": {
+					"type": "string",
+					"description": "A label, as `taken` has: its first line, of 200 characters at most."
+				},
+				"kind": {
+					"enum": [
+						"steering",
+						"followUp"
+					],
+					"type": "string"
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's number of it; absent for one typed in the terminal or sent without one."
+				}
+			},
+			"required": [
+				"text",
+				"kind"
+			],
+			"description": "A message waiting for the agent."
+		},
 		"FollowStatus": {
 			"type": "object",
 			"properties": {
@@ -3868,6 +3893,13 @@
 				},
 				"retry": {
 					"$ref": "#/$defs/FollowRetry"
+				},
+				"waiting": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FollowWaiting"
+					},
+					"description": "Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits."
 				},
 				"taken": {
 					"type": "array",
@@ -5389,6 +5421,10 @@
 				"supportsBashExcludeFromContext": {
 					"type": "boolean",
 					"description": "`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."
+				},
+				"supportsEditQueuedMessage": {
+					"type": "boolean",
+					"description": "`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."
 				}
 			},
 			"required": [
@@ -7625,7 +7661,7 @@
 					"items": {
 						"$ref": "#/$defs/ImageContent"
 					},
-					"description": "Images attached to the message."
+					"description": "Its pictures from now on: absent keeps those it has, `[]` removes them."
 				}
 			},
 			"required": [

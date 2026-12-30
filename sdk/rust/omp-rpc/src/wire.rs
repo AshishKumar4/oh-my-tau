@@ -3628,6 +3628,17 @@ pub struct FollowTaken {
 	pub text: String,
 }
 
+/// A message waiting for the agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowWaiting {
+	/// A label, as `taken` has: its first line, of 200 characters at most.
+	pub text: String,
+	pub kind: FollowWaitingKind,
+	/// The client's number of it; absent for one typed in the terminal or sent without one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
+}
+
 /// What a phone shows of a session around its transcript; a field without a value is absent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowStatus {
@@ -3676,6 +3687,9 @@ pub struct FollowStatus {
 	pub cost: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub retry: Option<FollowRetry>,
+	/// Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting: Option<Vec<FollowWaiting>>,
 	/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub taken: Option<Vec<FollowTaken>>,
@@ -4565,6 +4579,9 @@ pub struct ReadyEvent {
 	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
 	pub supports_bash_exclude_from_context: Option<bool>,
+	/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
+	#[serde(rename = "supportsEditQueuedMessage", default, skip_serializing_if = "Option::is_none")]
+	pub supports_edit_queued_message: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5979,7 +5996,7 @@ pub struct EditQueuedMessageParams {
 	/// The number the client sent the message with.
 	pub submission: String,
 	pub message: String,
-	/// Images attached to the message.
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 }
@@ -6777,6 +6794,24 @@ impl<'de> Deserialize<'de> for LitCompleted {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FollowWaitingKind {
+	#[serde(rename = "steering")]
+	Steering,
+	#[serde(rename = "followUp")]
+	FollowUp,
+}
+
+impl FollowWaitingKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Steering => "steering",
+			Self::FollowUp => "followUp",
+		}
+	}
+}
+
 /// The constant `"live"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitLive;
@@ -7174,7 +7209,7 @@ pub struct EditQueuedMessageCommand {
 	/// The number the client sent the message with.
 	pub submission: String,
 	pub message: String,
-	/// Images attached to the message.
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 }

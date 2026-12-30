@@ -1041,6 +1041,16 @@ class FollowTaken:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class FollowWaiting:
+    """A message waiting for the agent."""
+    text: str
+    """A label, as `taken` has: its first line, of 200 characters at most."""
+    kind: Literal["steering", "followUp"]
+    submission: str | None = None
+    """The client's number of it; absent for one typed in the terminal or sent without one."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FollowStatus:
     """What a phone shows of a session around its transcript; a field without a value is absent."""
     session_id: str | None = None
@@ -1068,6 +1078,8 @@ class FollowStatus:
     cost: float | None = None
     """US dollars, to the cent."""
     retry: FollowRetry | None = None
+    waiting: tuple[FollowWaiting, ...] | None = None
+    """Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits."""
     taken: tuple[FollowTaken, ...] | None = None
     """What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."""
     asking: bool | None = None
@@ -1561,6 +1573,8 @@ class ReadyEvent:
     max_reassembled_frame_bytes: int | None = None
     supports_bash_exclude_from_context: bool | None = None
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
+    supports_edit_queued_message: bool | None = None
+    """`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2888,6 +2902,15 @@ def parse_follow_taken(value: object, path: str = "FollowTaken") -> FollowTaken:
     )
 
 
+def parse_follow_waiting(value: object, path: str = "FollowWaiting") -> FollowWaiting:
+    payload = expect_object(value, path)
+    return FollowWaiting(
+        text=required(payload, "text", decode_str, path),
+        kind=required(payload, "kind", cast('Decoder[Literal["steering", "followUp"]]', literal(frozenset({"steering", "followUp"}))), path),
+        submission=optional(payload, "submission", decode_str, path),
+    )
+
+
 def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStatus:
     payload = expect_object(value, path)
     return FollowStatus(
@@ -2911,6 +2934,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
         cost=optional(payload, "cost", decode_float, path),
         retry=optional(payload, "retry", parse_follow_retry, path),
+        waiting=optional(payload, "waiting", array(parse_follow_waiting), path),
         taken=optional(payload, "taken", array(parse_follow_taken), path),
         asking=optional(payload, "asking", decode_bool, path),
     )
@@ -3444,6 +3468,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
+        supports_edit_queued_message=optional(payload, "supportsEditQueuedMessage", decode_bool, path),
     )
 
 
@@ -5154,6 +5179,7 @@ __all__ = [
     "FollowSnapshot",
     "FollowStatus",
     "FollowTaken",
+    "FollowWaiting",
     "FormBlock",
     "FormCard",
     "FormChoiceField",
@@ -5389,6 +5415,7 @@ __all__ = [
     "parse_follow_snapshot",
     "parse_follow_status",
     "parse_follow_taken",
+    "parse_follow_waiting",
     "parse_form_block",
     "parse_form_card",
     "parse_form_choice_field",

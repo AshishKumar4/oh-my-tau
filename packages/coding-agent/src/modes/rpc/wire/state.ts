@@ -406,6 +406,17 @@ export const stateDefs = {
 		},
 		"A message the session took and that is not in the conversation yet.",
 	),
+	FollowWaiting: doc(
+		{
+			text: doc("string", "A label, as `taken` has: its first line, of 200 characters at most."),
+			kind: "'steering' | 'followUp'",
+			"submission?": doc(
+				"string",
+				"The client's number of it; absent for one typed in the terminal or sent without one.",
+			),
+		},
+		"A message waiting for the agent.",
+	),
 	FollowStatus: doc(
 		{
 			"sessionId?": "string",
@@ -437,6 +448,10 @@ export const stateDefs = {
 			"usageLimit?": "UsageLimitState",
 			"cost?": doc("number", "US dollars, to the cent."),
 			"retry?": "FollowRetry",
+			"waiting?": doc(
+				"FollowWaiting[]",
+				"Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.",
+			),
 			"taken?": doc(
 				"FollowTaken[]",
 				"What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.",
