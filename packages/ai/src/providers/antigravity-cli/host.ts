@@ -52,10 +52,10 @@ import {
 } from "./native-tools";
 import {
 	inputBlocks,
-	inputPrompt,
 	isRestated,
+	promptInput,
 	type Ledger,
-	receivedInput,
+	owedInput,
 	lateToolResultPrompt,
 	CONTINUE_PROMPT,
 	textBlockCount,
@@ -530,7 +530,9 @@ export class AgyHost implements ProviderSessionState {
 				if (plan.toolResult && (pending === undefined || pending.state === "detached")) {
 					this.#releasePending();
 					const beside = [...lateToolResultPrompt(plan.toolResult), ...update.blocks];
-					await this.#send(step, [...beside, ...inputPrompt(plan.input, beside)]);
+					const { send, withheld } = promptInput(plan.input, beside);
+					step.withheld = withheld;
+					await this.#send(step, [...beside, ...send.flatMap(inputBlocks)]);
 				} else {
 					pending?.expiry.cancel();
 					const beside = [...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []), ...update.blocks];
@@ -538,8 +540,9 @@ export class AgyHost implements ProviderSessionState {
 					// Restated words never start a turn of agy's: one it ended meanwhile keeps them for the next input.
 					const alone =
 						bridge?.ended !== undefined && !plan.toolResult && beside.length === 0 && fresh.length === 0;
-					step.withheld = alone ? plan.input : [];
-					const steer = [...beside, ...inputPrompt(alone ? [] : plan.input, beside)];
+					const { send, withheld } = alone ? { send: [], withheld: plan.input } : promptInput(plan.input, beside);
+					step.withheld = withheld;
+					const steer = [...beside, ...send.flatMap(inputBlocks)];
 					const owesReply = !bridge && beside.length === 0 && fresh.length === 0 && !plan.toolResult;
 					if (bridge) this.#attach(bridge, steer.length > 0);
 					// agy holds everything this request carries, yet owes it a reply: an exit or a failure cut its turn off.
@@ -984,7 +987,8 @@ export class AgyHost implements ProviderSessionState {
 			return undefined;
 		}
 		const conversation = this.#conversation;
-		const received = receivedInput(plan.input, replayed, payload.textBlocks);
+		const owed = owedInput(plan.input, replayed, payload.textBlocks);
+		const received = owed && plan.input.length - owed.length;
 		// An aborted reply to input agy never got ran in another conversation (a handoff): agy lacks that work.
 		const input = new Set<Message>(plan.input);
 		let sent = 0;
@@ -993,7 +997,7 @@ export class AgyHost implements ProviderSessionState {
 			if (input.has(message)) sent++;
 			else if (aborted.has(message) && sent > (received ?? 0)) elsewhere = true;
 		}
-		if (conversation?.id !== conversationId || received === undefined || elsewhere) {
+		if (conversation?.id !== conversationId || owed === undefined || elsewhere) {
 			logger.warn("Antigravity CLI cannot resume its saved conversation", {
 				conversationId,
 				reason: elsewhere
@@ -1008,7 +1012,7 @@ export class AgyHost implements ProviderSessionState {
 		}
 		conversation.textBlocks = replayed.length;
 		this.#ledger = ledger;
-		return { ...plan, input: plan.input.slice(received) };
+		return { ...plan, input: owed };
 	}
 
 	async #configure(model: Model, effort: string | undefined): Promise<void> {
