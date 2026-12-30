@@ -297,8 +297,8 @@ export class OpenSession {
 	async #follow(frame: Json, after: string | undefined): Promise<void> {
 		const live = await this.#followSocket();
 		// On the branch the session is on: a step back writes no line.
-		const read = await this.#read(live?.status.sessionId, async transcript =>
-			!live || (await transcript.goTo(leafOf(live))) ? transcript.page({ after }) : undefined,
+		const read = await this.#read(live?.status.sessionId, transcript =>
+			live ? transcript.pageOn(leafOf(live), { after }) : transcript.page({ after }),
 		);
 		const page = read?.found;
 		// Of the very room that named the transcript, or of the room now when none told.
@@ -367,8 +367,8 @@ export class OpenSession {
 
 	/** The newest page of conversation `status.sessionId` from its transcript; on the branch `live` is on, if given. */
 	async #pageAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<TranscriptPage | undefined> {
-		const read = await this.#read(status.sessionId, async transcript =>
-			!live || (await transcript.goTo(leafOf(live))) ? transcript.page() : undefined,
+		const read = await this.#read(status.sessionId, transcript =>
+			live ? transcript.pageOn(leafOf(live)) : transcript.page(),
 		);
 		return read?.found;
 	}

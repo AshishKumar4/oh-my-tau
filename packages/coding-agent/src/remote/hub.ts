@@ -32,7 +32,7 @@ import { GLOBAL_SCOPE } from "../daemon/protocol";
 import { tmuxWorkspace } from "../home/tmux";
 import { InputStream, type Recipient, type Ticket } from "../home/input-stream";
 import { CHANGED, ChangedError } from "../home/tmux-server";
-import { isSamePane } from "../home/workspace";
+import { type Answer, isSamePane, type PaneRef } from "../home/workspace";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
@@ -127,6 +127,14 @@ export interface HubSession {
 	controllable: boolean;
 }
 
+/** How a command went: where tmux has the keys after it, or why it did not run. */
+type Outcome = { answer: Answer } | { error: string };
+
+/** Where tmux has the keys, as the wire names it. */
+function placeOf({ terminal, pane }: Answer): { terminal: string; pane: { id: string; pid: number } } {
+	return { terminal, pane: { id: pane.id, pid: pane.pid } };
+}
+
 /** Sends to the phone; false while more than the network takes is waiting. */
 type Send = (text: string) => boolean;
 
@@ -157,6 +165,13 @@ export class HubClient {
 	readonly #stream: InputStream<PaneView>;
 	/** The newest command the client numbered, which what comes behind it unseen follows. */
 	#latest: { n: number; ticket: Ticket } | undefined;
+	/** Bytes of the client's commands in the stream, until they ran: the stream counts what it delivers. */
+	#commandBytes = 0;
+	/**
+	 * Commands that run, or ran and whose outcome was not told yet: the views hold their steps meanwhile, so that none
+	 * shows what a command did before the client heard how it went.
+	 */
+	#running = 0;
 	/** Answers of history lines that wait for the transport to take more, as the steps of views do. */
 	readonly #lines: (() => void)[] = [];
 	#closed: Promise<void> | undefined;
@@ -169,6 +184,44 @@ export class HubClient {
 			pane => hub.workspace.port(pane),
 			view => view.dropped(),
 		);
+	}
+
+	get holding(): boolean {
+		return this.#running > 0;
+	}
+
+	/** Bytes that wait to reach the panes, or to run on them. */
+	get #waiting(): number {
+		return this.#stream.waiting + this.#commandBytes;
+	}
+
+	/**
+	 * Runs `command` in the stream, on the pane `to` resolves to. `told` hears how it went, and must tell the client at
+	 * once: the steps that show what it did go only after that.
+	 */
+	#run(command: string, to: Recipient, view: PaneView, told: (outcome: Outcome) => void): Ticket {
+		const bytes = Buffer.byteLength(command);
+		let isRunning = false;
+		this.#commandBytes += bytes;
+		const run = (pane: PaneRef) => {
+			isRunning = true;
+			this.#running++;
+			return this.#hub.workspace.port(pane).run(command, pane);
+		};
+		const ticket = this.#stream.act(run, to, view);
+		ticket.ran
+			.then(
+				(answer): Outcome => ({ answer }),
+				(error: unknown): Outcome => ({ error: error instanceof ChangedError ? CHANGED : toError(error).message }),
+			)
+			.then(outcome => {
+				this.#commandBytes -= bytes;
+				told(outcome);
+				if (!isRunning) return;
+				this.#running--;
+				for (const each of this.#views.values()) each.drained();
+			});
+		return ticket;
 	}
 
 	send(frame: object): void {
@@ -187,7 +240,7 @@ export class HubClient {
 	input(view: PaneView, input: readonly unknown[], seen: unknown): void {
 		for (const item of input) {
 			if (!isRecord(item)) continue;
-			if (this.#stream.waiting + bytesOf(item) > WAITING_INPUT) return view.tooMuch();
+			if (this.#waiting + bytesOf(item) > WAITING_INPUT) return view.tooMuch();
 			const latest = this.#latest;
 			const to: Recipient =
 				latest && typeof seen === "number" && seen < latest.n ? { behind: latest.ticket } : { pane: view.pane };
@@ -202,15 +255,11 @@ export class HubClient {
 
 	/** Runs command `n` of the client; it hears the outcome at once, in a frame of its own, while the view is open. */
 	#numbered(view: PaneView, command: string, n: number, to: Recipient): void {
-		const ticket = this.#stream.command(command, to, view);
+		const ticket = this.#run(command, to, view, outcome => {
+			if (!view.open || this.#views.get(view.v) !== view) return;
+			this.send({ v: view.v, ran: "answer" in outcome ? { n, ...placeOf(outcome.answer) } : { n, ...outcome } });
+		});
 		this.#latest = { n, ticket };
-		const tell = (ran: object) => {
-			if (view.open && this.#views.get(view.v) === view) this.send({ v: view.v, ran: { n, ...ran } });
-		};
-		ticket.ran.then(
-			({ terminal, pane }) => tell({ terminal, pane: { id: pane.id, pid: pane.pid } }),
-			(error: unknown) => tell({ error: error instanceof ChangedError ? CHANGED : toError(error).message }),
-		);
 	}
 
 	/** Settles once all the stream took so far went out, was answered or was dropped. */
@@ -237,7 +286,7 @@ export class HubClient {
 		// At once, behind all that came before it: the client learns that its connection is read.
 		else if (request.op === "ping") this.send({ t: "result", id: request.id, data: {} });
 		else if (request.op === "lines") this.#readLines(request);
-		else if (request.op === "terminal" && request.do === "command") void this.#command(request);
+		else if (request.op === "terminal" && request.do === "command") this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid);
 		else if (request.op === "close") this.#closeSession(pid);
@@ -294,25 +343,23 @@ export class HubClient {
 	 * A command bound to a key, on a pane this client has open, after all it sent before: as a client without the
 	 * stream's numbers asks for it.
 	 */
-	async #command(request: Record<string, unknown>): Promise<void> {
+	#command(request: Record<string, unknown>): void {
 		const { id, command } = request;
 		const pane = paneNamed(request.pane);
 		// A view that closes runs nothing more; another of the same pane may.
 		const view = [...this.#views.values()].find(view => view.open && isSamePane(view.pane, pane));
-		try {
-			if (!pane) throw new Error("Name the pane and its pid");
-			if (typeof command !== "string" || !command) throw new Error("Name the command");
-			if (!view) throw new Error("Open the pane first");
-			if (this.#stream.waiting + Buffer.byteLength(command) > WAITING_INPUT) {
-				view.tooMuch();
-				throw new Error(TOO_MUCH);
-			}
-			const { terminal, pane: at } = await this.#stream.command(command, { pane: view.pane }, view).ran;
-			// Where tmux has the keys now: a window or pane the command made, so the client need not guess.
-			this.send({ t: "result", id, data: { terminal, pane: { id: at.id, pid: at.pid } } });
-		} catch (error) {
-			this.send({ t: "result", id, error: error instanceof ChangedError ? CHANGED : toError(error).message });
+		const refuse = (error: string) => this.send({ t: "result", id, error });
+		if (!pane) return refuse("Name the pane and its pid");
+		if (typeof command !== "string" || !command) return refuse("Name the command");
+		if (!view) return refuse("Open the pane first");
+		if (this.#waiting + Buffer.byteLength(command) > WAITING_INPUT) {
+			view.tooMuch();
+			return refuse(TOO_MUCH);
 		}
+		// Where tmux has the keys then: a window or pane the command made, so the client need not guess.
+		this.#run(command, { pane: view.pane }, view, outcome =>
+			this.send({ t: "result", id, ...("answer" in outcome ? { data: placeOf(outcome.answer) } : outcome) }),
+		);
 	}
 
 	#readLines(request: Record<string, unknown>): void {

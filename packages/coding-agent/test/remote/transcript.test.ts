@@ -119,14 +119,14 @@ it("is on the branch the file selects, or the one the session names, wherever th
 
 	// The session stepped back to the left, which no line of the file tells: a reader opened anew goes there.
 	const cold = new Transcript(file);
-	expect(await cold.goTo(wentLeft.id)).toBe(true);
-	expect(words((await cold.page()).entries)).toEqual(["Start", "Which way?", "Left", "Gone left"]);
+	const onLeft = ["Start", "Which way?", "Left", "Gone left"];
+	expect(words((await cold.pageOn(wentLeft.id))!.entries)).toEqual(onLeft);
+	expect(words((await cold.page()).entries)).toEqual(onLeft);
 	// A line after the entry that shows nothing keeps its place: it is the leaf a phone names.
 	const cost = line(wentLeft.id, { purpose: "reply" }, "model_usage");
 	await fs.appendFile(file, cost.json);
-	expect(await cold.goTo(wentLeft.id)).toBe(true);
-	expect(cold.leaf).toBe(cost.id);
-	expect(await cold.goTo("nowhere")).toBe(false);
+	expect((await cold.pageOn(wentLeft.id))?.leaf).toBe(cost.id);
+	expect(await cold.pageOn("nowhere")).toBeUndefined();
 	cold.close();
 });
 
@@ -194,7 +194,7 @@ it.skipIf(process.platform !== "linux")(
 		const before = bytesRead();
 		expect(await transcript.whole("nowhere")).toBeUndefined();
 		expect(await transcript.older("nowhere")).toBeUndefined();
-		expect(await transcript.goTo("nowhere")).toBe(false);
+		expect(await transcript.pageOn("nowhere")).toBeUndefined();
 		expect(bytesRead() - before).toBeLessThan(1 << 20);
 		transcript.close();
 	},
@@ -246,7 +246,7 @@ it("counts the last line of an id, read backward or forward, and ends a walk whe
 	expect(words(page.entries)).toEqual(["Why", "Ex", "Zed"]);
 	expect(page.hasMore).toBe(false);
 	expect(words((await round.since(null))!)).toEqual(["Why", "Ex", "Zed"]);
-	expect(await round.goTo("x")).toBe(true);
+	expect(words((await round.pageOn("x"))!.entries)).toEqual(["Why", "Ex"]);
 	round.close();
 });
 
@@ -320,6 +320,30 @@ it.skipIf(process.platform !== "linux")(
 		await fs.rename(other, file);
 		expect(await finding).toMatchObject({ id: ids[0] });
 		expect(words((await transcript.page()).entries)).toEqual(["Another conversation"]);
+		transcript.close();
+	},
+	60_000,
+);
+
+it.skipIf(process.platform !== "linux")(
+	"pages the branch the session chose when the file is replaced as the reader looks for it",
+	async () => {
+		using dir = TempDir.createSync("@pi-remote-transcript-");
+		const file = dir.join("chosen.jsonl");
+		const start = user(null, "Start");
+		const answered = reply(start.id, text("First answer"));
+		await write(file, [start, answered]);
+		// A long way down another branch: the session then went back to the first answer.
+		await longConversation(file, 200, { parent: answered.id, append: true });
+		const replacement = dir.join("replacement.jsonl");
+		await fs.copyFile(file, replacement);
+		const transcript = new Transcript(file);
+		const before = bytesRead();
+		const paging = transcript.pageOn(answered.id);
+		while (bytesRead() - before < 40 << 20) await Bun.sleep(1);
+		// The session writer replaces the file whole under its name, with the same lines.
+		await fs.rename(replacement, file);
+		expect(words((await paging)!.entries)).toEqual(["Start", "First answer"]);
 		transcript.close();
 	},
 	60_000,

@@ -248,20 +248,22 @@ export class Transcript {
 	}
 
 	/**
-	 * The conversation is on the branch of entry `entry` (of none for null), as the session selected it; false when
-	 * the file does not have that one. A line after it that is no part of the conversation, as what a reply cost,
-	 * keeps its place: the session shows that branch the same.
+	 * The newest page of the branch of entry `leaf` (of none for null), as the session selected it, down to line
+	 * `after`; none when the file does not have that entry. The reader stays on that branch: what the file gains goes
+	 * on from it. A line after the entry that is no part of the conversation, as what a reply cost, keeps its place: the
+	 * session shows that branch the same. One operation: a file replaced under its name between choosing the branch and
+	 * reading it would forget the choice.
 	 */
-	goTo(entry: string | null): Promise<boolean> {
+	pageOn(leaf: string | null, options: { after?: string } = {}): Promise<TranscriptPage | undefined> {
 		return this.#operation(async () => {
-			if (entry === null) {
+			if (leaf === null) {
 				this.#leaf = NONE;
-				return true;
+			} else {
+				const slot = await this.#lookup(leaf);
+				if (slot === NONE) return undefined;
+				if ((await this.#historyFrom(this.#leaf)) !== slot) this.#leaf = slot;
 			}
-			const slot = await this.#lookup(entry);
-			if (slot === NONE) return false;
-			if ((await this.#historyFrom(this.#leaf)) !== slot) this.#leaf = slot;
-			return true;
+			return this.#pageFrom(this.#leaf, undefined, options.after === undefined ? undefined : keyOf(options.after));
 		});
 	}
 

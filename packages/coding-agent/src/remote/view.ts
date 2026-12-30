@@ -97,6 +97,8 @@ export interface ViewLink {
 	send(frame: object): void;
 	/** Whether the client's transport takes more now; once it does again, {@link PaneView.drained} is called. */
 	readonly flowing: boolean;
+	/** A command of the client runs: what it did shows only after the client heard how it went. */
+	readonly holding: boolean;
 	/** What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. */
 	input(view: PaneView, input: readonly unknown[], seen: unknown): void;
 	/** Settles once all the client's stream took so far went out, was answered or was dropped. */
@@ -223,6 +225,8 @@ export class PaneView {
 	#why: string | undefined;
 	/** The client closed it: it hears nothing more. */
 	#closing = false;
+	/** Its window is gone, or it closed: nothing more shows, and its end says what went nowhere. */
+	#isOver = false;
 	#ended = false;
 
 	/**
@@ -263,12 +267,18 @@ export class PaneView {
 			return dispose;
 		});
 		this.#over.promise.catch(() => undefined);
+		void Promise.allSettled([this.#view.closed]).then(() => {
+			this.#isOver = true;
+		});
 		this.closed = Promise.race([this.#view.closed, this.#over.promise])
 			.then(
-				() => this.#end(this.#why ?? "closed"),
-				(error: unknown) => this.#end(error instanceof ChangedError ? "changed" : toError(error).message),
+				() => this.#why ?? "closed",
+				(error: unknown) => (error instanceof ChangedError ? "changed" : toError(error).message),
 			)
-			.then(async () => {
+			.then(async reason => {
+				// What the client sent before it went out or went nowhere: its end says which.
+				await this.#link.idle();
+				this.#end(reason);
 				this.#view.close();
 				await Promise.allSettled([this.#view.closed]);
 			});
@@ -334,7 +344,7 @@ export class PaneView {
 		this.#changes();
 	}
 
-	/** The client's transport takes more again. */
+	/** The client's transport takes more again, or the outcome of its command was told: a step may go. */
 	drained(): void {
 		this.#next();
 	}
@@ -397,7 +407,7 @@ export class PaneView {
 
 	/** Sends what changed as soon as a step may go. */
 	#next(): void {
-		if (!this.#changed || this.#timer || this.#ended) return;
+		if (!this.#changed || this.#timer || this.#ended || this.#isOver || this.#link.holding) return;
 		const now = performance.now();
 		if (!this.#link.flowing || !this.#window.mayGo(now)) return;
 		const wait = this.#sentAt + STEP_MS - now;
