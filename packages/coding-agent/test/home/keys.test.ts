@@ -837,4 +837,218 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		},
 		TEST_MS,
 	);
+
+	it(
+		"lets go of a click on a pane its window took away, held behind a key of the prefix and n that waited for a script",
+		async () => {
+			await using lab = new Lab();
+			const started = lab.path("started");
+			fs.writeFileSync(lab.path("tmux.conf"), `bind-key R run-shell "touch ${started}; sleep 2"\n`);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"two",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("LEFT"),
+			]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:two", "--", ...program("RIGHT")]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "next", "--", ...program("NEXT")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("two");
+			await home.open();
+			await until(() => pty.sees("RIGHT"), "both panes");
+			await until(async () => (await windowState(lab, "=work:two")) === "123x40 marked manual", "Home's size");
+			await Bun.sleep(500);
+			const row = pty.rows().findIndex(line => line.indexOf("RIGHT", 37) >= 0);
+			const col = pty.rows()[row]!.indexOf("RIGHT", 37) + 1;
+			pty.type(`${PREFIX}R`);
+			await until(() => fs.existsSync(started), "the script running");
+			// To the next window, then a click on the right pane of this one, both while the script runs.
+			pty.type(`${PREFIX}n`);
+			await Bun.sleep(100);
+			pty.type(press(col, row + 1) + release(col, row + 1));
+			await until(() => pty.sees("NEXT"), "Home in the next window", 10_000);
+			await Bun.sleep(500);
+			pty.type("typed");
+			await until(() => showing(lab, "=work:next", "typed"), "the typing in the window shown");
+			for (const pane of ["=work:two.0", "=work:two.1"]) expect(await showing(lab, pane, "typed")).toBe(false);
+			// The click went nowhere: the left pane is still the active one.
+			expect((await panes(lab, "=work:two"))[0]).toEndWith(" active");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"gives up a key that waits forever, run in the window a key of the prefix and n went to, as the user leaves that",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key W wait-for never-signalled\n");
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"first",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("AAA"),
+			]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "second", "--", ...program("BBB")]);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"other",
+				"-n",
+				"third",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("CCC"),
+			]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.select("first");
+			await home.open();
+			await until(() => pty.sees("AAA"), "the first window");
+			pty.type(PREFIX);
+			await Bun.sleep(1000);
+			pty.type(`n${PREFIX}W`);
+			await until(() => pty.sees("BBB"), "Home in the second window");
+			await Bun.sleep(1000);
+			// Out of it, into the third window: the key waiting there is given up, and nothing holds the typing there up.
+			await home.back();
+			await home.select("third");
+			await home.open();
+			pty.type("free");
+			await until(() => showing(lab, "=other:third", "free"), "the typing in the third window", 10_000);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"goes to the next window from the one the prefix and c made, with what is typed after it, typed at once",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key c new-window\n");
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"first",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("AAA"),
+			]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:5", "-n", "fifth", "--", ...program("FIFTH")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("first");
+			await home.open();
+			await until(() => pty.sees("AAA"), "the first window");
+			pty.type(PREFIX);
+			await Bun.sleep(1000);
+			// A new window, number 1, then the next one from it, number 5, and typing: all at once.
+			pty.type(`c${PREFIX}ntyped`);
+			await until(() => showing(lab, "=work:fifth", "typed"), "the typing in the window after the new one", 15_000);
+			expect(await showing(lab, "=work:first", "typed")).toBe(false);
+			expect(await showing(lab, "=work:1", "typed")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"goes to the next window five seconds after a key's script that never ends, with what is typed after it",
+		async () => {
+			await using lab = new Lab();
+			const started = lab.path("started");
+			fs.writeFileSync(lab.path("tmux.conf"), `bind-key R run-shell "touch ${started}; sleep 600"\n`);
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"first",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("AAA"),
+			]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "second", "--", ...program("BBB")]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("first");
+			await home.open();
+			await until(() => pty.sees("AAA"), "the first window");
+			pty.type(`${PREFIX}R`);
+			await until(() => fs.existsSync(started), "the script running");
+			const at = performance.now();
+			pty.type(`${PREFIX}ntyped`);
+			await until(() => showing(lab, "=work:second", "typed"), "the typing in the next window", 15_000);
+			expect(performance.now() - at).toBeGreaterThan(4_000);
+			expect(await showing(lab, "=work:first", "typed")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"splits the window the prefix and c made, and types into the new part, all typed at once",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key c new-window\nbind-key % split-window -h\n");
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"first",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("AAA"),
+			]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("first");
+			await home.open();
+			await until(() => pty.sees("AAA"), "the first window");
+			pty.type(PREFIX);
+			await Bun.sleep(1000);
+			pty.type(`c${PREFIX}%typed`);
+			await until(
+				async () => (await panes(lab, "=work:1").catch(() => [])).length === 2,
+				"the new window split",
+				15_000,
+			);
+			await until(() => showing(lab, "=work:1.1", "typed"), "the typing in the new part");
+			expect(await showing(lab, "=work:1.0", "typed")).toBe(false);
+			expect((await panes(lab, "=work:first")).length).toBe(1);
+		},
+		TEST_MS,
+	);
 });

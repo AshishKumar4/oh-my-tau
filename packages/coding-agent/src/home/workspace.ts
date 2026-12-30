@@ -161,8 +161,11 @@ export interface OpenWindow extends WindowPort {
 }
 
 export interface Workspace {
-	/** Every window of the user; none when tmux does not run. */
-	windows(): Promise<TerminalWindow[]>;
+	/**
+	 * Every window of the user, each once; none when tmux does not run. A server that does not answer has those it listed
+	 * last, while it runs; `fresh`, it fails the read instead.
+	 */
+	windows(options?: { readonly fresh?: boolean }): Promise<TerminalWindow[]>;
 	/**
 	 * What is on a pane now, the one `id` names or the active one of the window it names: one string a row, colored
 	 * with SGR sequences only. Rejects once it has closed.

@@ -95,8 +95,6 @@ export class WindowScreen {
 	/** Where the part of a window larger than the room begins, as the last view showed it. */
 	#offset = { left: 0, top: 0 };
 	#isClosed = false;
-	/** A command of the user's led away from it: what they did here and that waits goes on where it leads. */
-	#isLed = false;
 
 	constructor(window: OpenWindow, stream: HomeStream, selections: Selections) {
 		this.window = window;
@@ -361,21 +359,16 @@ export class WindowScreen {
 		return this.window.sizing();
 	}
 
-	/** A command of the user's led them to another window: what they did here after it goes on there. */
-	led(): void {
-		this.#isLed = true;
-	}
-
 	/**
-	 * The window closes once all else the user did there went out. As the user leaves it, a command of theirs that runs
-	 * on is given up, and those that wait run no more; as a command of theirs led away from it, they go on.
+	 * The user leaves the window: a command of theirs that runs on is given up, and the window closes once all else the
+	 * user did there went out.
 	 */
 	close(): void {
 		if (this.#isClosed) return;
 		this.#isClosed = true;
 		for (const screen of this.#screens.values()) screen.close();
 		this.#screens.clear();
-		if (!this.#isLed) this.#stream.leave(this);
+		this.#stream.leave(this);
 		if (this.#stream.isIdle) this.window.close();
 		else void this.#stream.idle().then(() => this.window.close());
 	}

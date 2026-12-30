@@ -257,16 +257,17 @@ export class TmuxWorkspace implements Workspace {
 		this.#servers = all.filter((server, at) => all.findIndex(other => other.socket === server.socket) === at);
 	}
 
-	async windows(): Promise<TerminalWindow[]> {
+	async windows(options: { readonly fresh?: boolean } = {}): Promise<TerminalWindow[]> {
 		if (!$which("tmux")) return [];
-		return (await Promise.all(this.#servers.map(server => this.#windowsOf(server)))).flat();
+		return (await Promise.all(this.#servers.map(server => this.#windowsOf(server, options.fresh ?? false)))).flat();
 	}
 
 	/**
 	 * The windows of `server`. One that did not answer, as one that is busy or stopped, still has those it listed
-	 * last, as long as it runs: only a server that ended, or never ran, has none.
+	 * last, as long as it runs, unless they must be `fresh`: then the read fails. Only a server that ended, or never
+	 * ran, has none.
 	 */
-	async #windowsOf(server: Server): Promise<TerminalWindow[]> {
+	async #windowsOf(server: Server, fresh: boolean): Promise<TerminalWindow[]> {
 		const known = this.#listed.get(server.socket);
 		// A server that never ran has no socket; one that crashed leaves one that refuses.
 		if (!fs.existsSync(server.socket)) {
@@ -278,6 +279,7 @@ export class TmuxWorkspace implements Workspace {
 			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT + ROW.trimEnd()]);
 		} catch (error) {
 			logger.debug("A tmux server did not list its windows", { server: server.name, error: String(error) });
+			if (fresh) throw error;
 			if (known && running(known.pid)) return known.windows;
 			this.#listed.delete(server.socket);
 			return [];
