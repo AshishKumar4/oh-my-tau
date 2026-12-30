@@ -1503,6 +1503,11 @@ export interface UserMessage {
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/**
+	 * The id a remote client gave the message it sent as this one, once for every try of it: how the client knows the
+	 * message is in the conversation. The model never sees it.
+	 */
+	submission?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds

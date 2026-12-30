@@ -574,15 +574,17 @@ func (v ParentIrc) MarshalJSON() ([]byte, error) {
 }
 
 type UserMessage struct {
-	Content          MessageContent             `json:"content"`
-	Timestamp        float64                    `json:"timestamp"`
-	ParentIrc        *ParentIrc                 `json:"parentIrc,omitempty"`
-	Synthetic        *bool                      `json:"synthetic,omitempty"`
-	Steering         *bool                      `json:"steering,omitempty"`
-	LiveSteered      *bool                      `json:"liveSteered,omitempty"`
-	HistoryRewriteAt *float64                   `json:"historyRewriteAt,omitempty"`
-	Attribution      *Attribution               `json:"attribution,omitempty"`
-	ProviderPayload  map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	Content          MessageContent `json:"content"`
+	Timestamp        float64        `json:"timestamp"`
+	ParentIrc        *ParentIrc     `json:"parentIrc,omitempty"`
+	Synthetic        *bool          `json:"synthetic,omitempty"`
+	Steering         *bool          `json:"steering,omitempty"`
+	LiveSteered      *bool          `json:"liveSteered,omitempty"`
+	HistoryRewriteAt *float64       `json:"historyRewriteAt,omitempty"`
+	Attribution      *Attribution   `json:"attribution,omitempty"`
+	// The client's id of the message it sent as this one (`prompt`'s `submission`).
+	Submission      *string                    `json:"submission,omitempty"`
+	ProviderPayload map[string]json.RawMessage `json:"providerPayload,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -604,6 +606,7 @@ func (v *UserMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("liveSteered", &out.LiveSteered)
 	d.optional("historyRewriteAt", &out.HistoryRewriteAt)
 	d.optional("attribution", &out.Attribution)
+	d.optional("submission", &out.Submission)
 	d.optional("providerPayload", &out.ProviderPayload)
 	out.Extra = d.rest()
 	if d.err != nil {
@@ -3523,6 +3526,29 @@ func (v *FollowGoal) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// A message the session took and that is not in the conversation yet.
+type FollowTaken struct {
+	Submission string `json:"submission"`
+	// As the client sent it; empty for images alone.
+	Text string `json:"text"`
+}
+
+func (v *FollowTaken) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowTaken", v.decodeFrom)
+}
+
+func (v *FollowTaken) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowTaken
+	d := fieldDecoder{raw: raw, owner: "FollowTaken"}
+	d.required("submission", &out.Submission)
+	d.required("text", &out.Text)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // What a phone shows of a session around its transcript; a field without a value is absent.
 type FollowStatus struct {
 	SessionID      *string                   `json:"sessionId,omitempty"`
@@ -3546,6 +3572,8 @@ type FollowStatus struct {
 	// US dollars, to the cent.
 	Cost  *float64     `json:"cost,omitempty"`
 	Retry *FollowRetry `json:"retry,omitempty"`
+	// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
+	Taken []FollowTaken `json:"taken,omitempty"`
 }
 
 func (v *FollowStatus) UnmarshalJSON(data []byte) error {
@@ -3573,6 +3601,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("usageLimit", &out.UsageLimit)
 	d.optional("cost", &out.Cost)
 	d.optional("retry", &out.Retry)
+	d.optional("taken", &out.Taken)
 	if d.err != nil {
 		return d.err
 	}
@@ -9271,6 +9300,8 @@ type PromptCommand struct {
 	Images            []ImageContent     `json:"images,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
 	SessionID         *string            `json:"sessionId,omitempty"`
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	Submission *string `json:"submission,omitempty"`
 }
 
 // Prompt sends "prompt": Submit a prompt, only in the session `sessionId` if given; acknowledged once admitted, completed by its `prompt_result`.
@@ -9286,6 +9317,8 @@ type SteerCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	Submission *string `json:"submission,omitempty"`
 }
 
 // Steer sends "steer": Queue a steering message.
@@ -9298,6 +9331,8 @@ type FollowUpCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	Submission *string `json:"submission,omitempty"`
 }
 
 // FollowUp sends "follow_up": Queue a follow-up message.

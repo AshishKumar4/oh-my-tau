@@ -845,6 +845,8 @@ pub struct UserMessage {
 	pub live_steered: Option<bool>,
 	pub history_rewrite_at: Option<f64>,
 	pub attribution: Option<Attribution>,
+	/// The client's id of the message it sent as this one (`prompt`'s `submission`).
+	pub submission: Option<String>,
 	pub provider_payload: Option<Map<String, Value>>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
@@ -877,6 +879,9 @@ impl Serialize for UserMessage {
 		if let Some(value) = &self.attribution {
 			map.serialize_entry("attribution", value)?;
 		}
+		if let Some(value) = &self.submission {
+			map.serialize_entry("submission", value)?;
+		}
 		if let Some(value) = &self.provider_payload {
 			map.serialize_entry("providerPayload", value)?;
 		}
@@ -890,6 +895,7 @@ impl Serialize for UserMessage {
 				"liveSteered" if self.live_steered.is_some() => continue,
 				"historyRewriteAt" if self.history_rewrite_at.is_some() => continue,
 				"attribution" if self.attribution.is_some() => continue,
+				"submission" if self.submission.is_some() => continue,
 				"providerPayload" if self.provider_payload.is_some() => continue,
 				_ => {}
 			}
@@ -911,6 +917,7 @@ impl<'de> Deserialize<'de> for UserMessage {
 			live_steered: take(&mut extra, "liveSteered"),
 			history_rewrite_at: take(&mut extra, "historyRewriteAt"),
 			attribution: take(&mut extra, "attribution"),
+			submission: take(&mut extra, "submission"),
 			provider_payload: take(&mut extra, "providerPayload"),
 			extra,
 		})
@@ -3613,6 +3620,14 @@ pub struct FollowGoal {
 	pub status: GoalStatus,
 }
 
+/// A message the session took and that is not in the conversation yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowTaken {
+	pub submission: String,
+	/// As the client sent it; empty for images alone.
+	pub text: String,
+}
+
 /// What a phone shows of a session around its transcript; a field without a value is absent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowStatus {
@@ -3655,6 +3670,9 @@ pub struct FollowStatus {
 	pub cost: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub retry: Option<FollowRetry>,
+	/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub taken: Option<Vec<FollowTaken>>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -5914,6 +5932,9 @@ pub struct PromptParams {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5922,6 +5943,9 @@ pub struct SteerParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5930,6 +5954,9 @@ pub struct FollowUpParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7049,6 +7076,9 @@ pub struct PromptCommand {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for PromptCommand {
@@ -7068,6 +7098,9 @@ pub struct SteerCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for SteerCommand {
@@ -7088,6 +7121,9 @@ pub struct FollowUpCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for FollowUpCommand {

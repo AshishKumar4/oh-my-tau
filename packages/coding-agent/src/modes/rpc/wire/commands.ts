@@ -30,6 +30,10 @@ export interface RpcCommandSpec {
 }
 
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
+const SUBMISSION = doc(
+	"string",
+	"The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.",
+);
 
 export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
@@ -46,12 +50,21 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"images?": IMAGES,
 			"streamingBehavior?": "StreamingBehavior",
 			"sessionId?": "string",
+			"submission?": SUBMISSION,
 		},
 		result: "PromptAck",
 		completion: "prompt_result",
 	},
-	{ name: "steer", doc: "Queue a steering message.", params: { message: "string", "images?": IMAGES } },
-	{ name: "follow_up", doc: "Queue a follow-up message.", params: { message: "string", "images?": IMAGES } },
+	{
+		name: "steer",
+		doc: "Queue a steering message.",
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+	},
+	{
+		name: "follow_up",
+		doc: "Queue a follow-up message.",
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+	},
 	{
 		name: "remove_queued_message",
 		doc: "Remove one pending queued message by its queue-chip text.",

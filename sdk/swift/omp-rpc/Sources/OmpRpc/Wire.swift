@@ -485,9 +485,11 @@ extension Wire {
 		public var liveSteered: Bool?
 		public var historyRewriteAt: Double?
 		public var attribution: Wire.Attribution?
+		/// The client's id of the message it sent as this one (`prompt`'s `submission`).
+		public var submission: String?
 		public var providerPayload: [String: JSONValue]?
 
-		public init(content: Wire.MessageContent? = nil, timestamp: Double? = nil, parentIrc: Wire.ParentIrc? = nil, synthetic: Bool? = nil, steering: Bool? = nil, liveSteered: Bool? = nil, historyRewriteAt: Double? = nil, attribution: Wire.Attribution? = nil, providerPayload: [String: JSONValue]? = nil) {
+		public init(content: Wire.MessageContent? = nil, timestamp: Double? = nil, parentIrc: Wire.ParentIrc? = nil, synthetic: Bool? = nil, steering: Bool? = nil, liveSteered: Bool? = nil, historyRewriteAt: Double? = nil, attribution: Wire.Attribution? = nil, submission: String? = nil, providerPayload: [String: JSONValue]? = nil) {
 			self.content = content
 			self.timestamp = timestamp
 			self.parentIrc = parentIrc
@@ -496,6 +498,7 @@ extension Wire {
 			self.liveSteered = liveSteered
 			self.historyRewriteAt = historyRewriteAt
 			self.attribution = attribution
+			self.submission = submission
 			self.providerPayload = providerPayload
 		}
 
@@ -509,6 +512,7 @@ extension Wire {
 			self.liveSteered = try? object.decodeIfPresent(Bool.self, forKey: "liveSteered")
 			self.historyRewriteAt = try? object.decodeIfPresent(Double.self, forKey: "historyRewriteAt")
 			self.attribution = try? object.decodeIfPresent(Wire.Attribution.self, forKey: "attribution")
+			self.submission = try? object.decodeIfPresent(String.self, forKey: "submission")
 			self.providerPayload = try? object.decodeIfPresent([String: JSONValue].self, forKey: "providerPayload")
 		}
 
@@ -523,6 +527,7 @@ extension Wire {
 			try object.encodeIfPresent(liveSteered, forKey: "liveSteered")
 			try object.encodeIfPresent(historyRewriteAt, forKey: "historyRewriteAt")
 			try object.encodeIfPresent(attribution, forKey: "attribution")
+			try object.encodeIfPresent(submission, forKey: "submission")
 			try object.encodeIfPresent(providerPayload, forKey: "providerPayload")
 		}
 	}
@@ -3538,6 +3543,32 @@ extension Wire {
 }
 
 extension Wire {
+	/// A message the session took and that is not in the conversation yet.
+	public struct FollowTaken: Codable, Hashable, Sendable {
+		public var submission: String
+		/// As the client sent it; empty for images alone.
+		public var text: String
+
+		public init(submission: String, text: String) {
+			self.submission = submission
+			self.text = text
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.submission = try object.decode(String.self, forKey: "submission")
+			self.text = try object.decode(String.self, forKey: "text")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(submission, forKey: "submission")
+			try object.encode(text, forKey: "text")
+		}
+	}
+}
+
+extension Wire {
 	/// What a phone shows of a session around its transcript; a field without a value is absent.
 	public struct FollowStatus: Codable, Hashable, Sendable {
 		public var sessionId: String?
@@ -3561,8 +3592,10 @@ extension Wire {
 		/// US dollars, to the cent.
 		public var cost: Double?
 		public var retry: Wire.FollowRetry?
+		/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
+		public var taken: [Wire.FollowTaken]?
 
-		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, taken: [Wire.FollowTaken]? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.model = model
@@ -3581,6 +3614,7 @@ extension Wire {
 			self.usageLimit = usageLimit
 			self.cost = cost
 			self.retry = retry
+			self.taken = taken
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3603,6 +3637,7 @@ extension Wire {
 			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
 			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
 			self.retry = try object.decodeIfPresent(Wire.FollowRetry.self, forKey: "retry")
+			self.taken = try object.decodeIfPresent([Wire.FollowTaken].self, forKey: "taken")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3625,6 +3660,7 @@ extension Wire {
 			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
 			try object.encodeIfPresent(cost, forKey: "cost")
 			try object.encodeIfPresent(retry, forKey: "retry")
+			try object.encodeIfPresent(taken, forKey: "taken")
 		}
 	}
 }
@@ -8502,12 +8538,15 @@ extension Wire {
 			public var images: [Wire.ImageContent]?
 			public var streamingBehavior: Wire.StreamingBehavior?
 			public var sessionId: String?
+			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+			public var submission: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, streamingBehavior: Wire.StreamingBehavior? = nil, sessionId: String? = nil, submission: String? = nil) {
 				self.message = message
 				self.images = images
 				self.streamingBehavior = streamingBehavior
 				self.sessionId = sessionId
+				self.submission = submission
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8517,6 +8556,7 @@ extension Wire {
 				try object.encodeIfPresent(images, forKey: "images")
 				try object.encodeIfPresent(streamingBehavior, forKey: "streamingBehavior")
 				try object.encodeIfPresent(sessionId, forKey: "sessionId")
+				try object.encodeIfPresent(submission, forKey: "submission")
 			}
 		}
 
@@ -8527,10 +8567,13 @@ extension Wire {
 			public var message: String
 			/// Images attached to the message.
 			public var images: [Wire.ImageContent]?
+			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+			public var submission: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {
 				self.message = message
 				self.images = images
+				self.submission = submission
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8538,6 +8581,7 @@ extension Wire {
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
+				try object.encodeIfPresent(submission, forKey: "submission")
 			}
 		}
 
@@ -8548,10 +8592,13 @@ extension Wire {
 			public var message: String
 			/// Images attached to the message.
 			public var images: [Wire.ImageContent]?
+			/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`.
+			public var submission: String?
 
-			public init(message: String, images: [Wire.ImageContent]? = nil) {
+			public init(message: String, images: [Wire.ImageContent]? = nil, submission: String? = nil) {
 				self.message = message
 				self.images = images
+				self.submission = submission
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -8559,6 +8606,7 @@ extension Wire {
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(message, forKey: "message")
 				try object.encodeIfPresent(images, forKey: "images")
+				try object.encodeIfPresent(submission, forKey: "submission")
 			}
 		}
 

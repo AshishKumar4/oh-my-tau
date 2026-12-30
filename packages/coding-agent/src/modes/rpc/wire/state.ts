@@ -396,6 +396,10 @@ export const stateDefs = {
 		"The provider failed and is asked again.",
 	),
 	FollowGoal: { objective: "string", status: "GoalStatus" },
+	FollowTaken: doc(
+		{ submission: "string", text: doc("string", "As the client sent it; empty for images alone.") },
+		"A message the session took and that is not in the conversation yet.",
+	),
 	FollowStatus: doc(
 		{
 			"sessionId?": "string",
@@ -416,6 +420,10 @@ export const stateDefs = {
 			"usageLimit?": "UsageLimitState",
 			"cost?": doc("number", "US dollars, to the cent."),
 			"retry?": "FollowRetry",
+			"taken?": doc(
+				"FollowTaken[]",
+				"What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.",
+			),
 		},
 		"What a phone shows of a session around its transcript; a field without a value is absent.",
 	),

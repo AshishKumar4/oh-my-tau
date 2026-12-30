@@ -62,9 +62,11 @@ export type RpcCommand =
 			streamingBehavior?: "steer" | "followUp";
 			/** Refused in any other session: the client's view of it can be older than the last session change. */
 			sessionId?: string;
+			/** The client's id of this message, sent with every try: the session takes it once. */
+			submission?: string;
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; submission?: string }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; submission?: string }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
@@ -267,6 +269,14 @@ export interface RpcFollowStatus {
 	cost?: number;
 	/** The provider failed and is asked again at `at`, epoch ms. */
 	retry?: { attempt: number; of: number; at: number; error: string };
+	/** What the session took and that is not in the conversation yet, in order; always there once it knows submissions. */
+	taken?: RpcTakenMessage[];
+}
+
+/** A message a session took, by the client's id of it, and its text as sent: empty for images alone. */
+export interface RpcTakenMessage {
+	submission: string;
+	text: string;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */

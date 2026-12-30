@@ -1327,6 +1327,10 @@
 				"attribution": {
 					"$ref": "#/$defs/Attribution"
 				},
+				"submission": {
+					"type": "string",
+					"description": "The client's id of the message it sent as this one (`prompt`'s `submission`)."
+				},
 				"providerPayload": {
 					"type": "object",
 					"properties": {},
@@ -3751,6 +3755,23 @@
 				"status"
 			]
 		},
+		"FollowTaken": {
+			"type": "object",
+			"properties": {
+				"submission": {
+					"type": "string"
+				},
+				"text": {
+					"type": "string",
+					"description": "As the client sent it; empty for images alone."
+				}
+			},
+			"required": [
+				"submission",
+				"text"
+			],
+			"description": "A message the session took and that is not in the conversation yet."
+		},
 		"FollowStatus": {
 			"type": "object",
 			"properties": {
@@ -3825,6 +3846,13 @@
 				},
 				"retry": {
 					"$ref": "#/$defs/FollowRetry"
+				},
+				"taken": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FollowTaken"
+					},
+					"description": "What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."
 				}
 			},
 			"description": "What a phone shows of a session around its transcript; a field without a value is absent."
@@ -7494,6 +7522,10 @@
 				},
 				"sessionId": {
 					"type": "string"
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`."
 				}
 			},
 			"required": [
@@ -7512,6 +7544,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`."
 				}
 			},
 			"required": [
@@ -7530,6 +7566,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"submission": {
+					"type": "string",
+					"description": "The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`."
 				}
 			},
 			"required": [
