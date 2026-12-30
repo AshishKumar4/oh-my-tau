@@ -880,8 +880,11 @@ function scoreCandidate(
 	}
 	score *= veracityWeight * currentContentAdjustment(searchableContent, options.currentSensitive === true);
 	const preview = clipToQueryGroups(content, options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS, queryGroups);
+	// The text a row was scored and embedded by stays with the row: a transcript's is tens of megabytes, and a result
+	// is cached and cloned with every recall that returns it.
+	const { embed_text: _embedText, ...row } = candidate.row;
 	const result: RecallResult = {
-		...candidate.row,
+		...row,
 		id: asString(candidate.row.id),
 		content: preview.content,
 		source: asNullableString(candidate.row.source),
