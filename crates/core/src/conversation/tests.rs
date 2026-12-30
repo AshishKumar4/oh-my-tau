@@ -1381,6 +1381,25 @@ fn a_follow_that_keeps_closing_waits() {
 	assert!(matches!(app.calls.front(), Some((_, Command::Follow(_)))));
 }
 
+/// A session the app let go and opens again goes on as it was left: in its new process, and followed at once, whatever
+/// the last follows were refused.
+#[test]
+fn a_session_opened_again_goes_on_at_once() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	conversation.follow();
+	app.run(&mut conversation);
+	app.answer(&mut conversation, Err(Failure::Refused("busy".into())));
+	conversation.set_ended(true);
+	conversation.lost_connection();
+	conversation.goes_on(9);
+	conversation.follow();
+	app.run(&mut conversation);
+	let Some((_, Command::Follow(follow))) = app.calls.front() else { panic!("a follow at once") };
+	assert!(conversation.pid == 9 && !conversation.has_ended() && follow.after.as_deref() == Some("e1"));
+}
+
 // MARK: The app ends at each step
 
 /// What the session did with what it took while the app was away.

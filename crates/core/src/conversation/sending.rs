@@ -122,6 +122,15 @@ impl Conversation {
 		self.input(|this| this.has_ended = ended);
 	}
 
+	/// Opened again after the app let it go, with all it holds, in process `pid`, which has its conversation now: what
+	/// the last one refused is over, and the next follow goes at once, from where it was left.
+	pub fn goes_on(&mut self, pid: i64) {
+		self.input(|this| {
+			this.pid = pid;
+			(this.has_ended, this.refusals, this.backoff, this.wants_follow) = (false, 0, None, false);
+		});
+	}
+
 	/// This message of ours, waiting in the computer's line, can be changed here: the session's own `ready` says it takes
 	/// changes, the computer does not ask it still, and no change of it is open.
 	pub fn can_edit(&self, id: &str) -> bool {

@@ -114,6 +114,13 @@ public final class Conversation {
 		queue.async { [core] in core.moved(pid: pid) }
 	}
 
+	/// Opened again after the app let it go, in process `pid`, which has its conversation now: the next follow goes at
+	/// once, from where it was left.
+	public func goesOn(in pid: Int64) {
+		self.pid = pid
+		act { $0.goesOn(pid: pid) }
+	}
+
 	// MARK: What the user does
 
 	/// Sends a message, now or as soon as the computer can be reached; while the session works, it steers it. Its id

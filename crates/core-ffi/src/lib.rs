@@ -846,6 +846,11 @@ impl Core {
 		self.core().pid = pid;
 	}
 
+	/// Opened again after the app let it go, in process `pid`: the next follow goes at once.
+	pub fn goes_on(&self, pid: i64) -> Update {
+		self.update(|core| core.goes_on(pid))
+	}
+
 	pub fn settle_draft(&self) -> Update {
 		self.update(conversation::Conversation::settle_draft)
 	}
