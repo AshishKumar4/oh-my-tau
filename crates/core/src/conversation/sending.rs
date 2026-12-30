@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use omp_rpc::{EditQueuedMessageCommand, FollowWaitingKind, ImageContent, LitImage, PromptAck, PromptCommand, StreamingBehavior};
+use omp_rpc::{EditQueuedMessageCommand, FollowWaitingKind, ImageContent, LitImage, PromptAck, PromptCommand, RemoveWaitingMessageCommand, StreamingBehavior};
 
 use super::{Command, Conversation, Delivery, Failure, Outgoing, Purpose};
 use crate::copy::{Edit, Image, Note, NotTaken, Pending, Waits};
@@ -21,9 +21,11 @@ pub struct InLine {
 	pub message: Option<String>,
 	/// It can be changed where it stands (CONTRACT 3e).
 	pub editable: bool,
+	/// It can be taken back, out of the line, into the message field.
+	pub can_take_back: bool,
 }
 
-/// Why a change of a waiting message cannot go now.
+/// Why a change of a waiting message, new words or taking it back, cannot go now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditError {
 	/// The session is not followed now, or the computer still asks it.
@@ -113,7 +115,35 @@ impl Conversation {
 	/// This message of ours, waiting in the computer's line, can be changed here: the session's own `ready` says it takes
 	/// changes, the computer does not ask it still, and no change of it is open.
 	pub fn can_edit(&self, id: &str) -> bool {
-		self.edits_allowed && self.is_current && !self.is_asking() && self.outbox.iter().any(|message| message.id == id && message.editing.is_none())
+		self.edits_allowed && self.is_current && !self.is_asking() && self.is_ours_unchanging(id)
+	}
+
+	/// This message of ours, which the computer took, can be taken back out of its line by its number: the session's own
+	/// `ready` says it takes that, the computer does not ask it still, and no change of it is open.
+	pub fn can_take_back(&self, id: &str) -> bool {
+		self.removes_allowed && self.is_current && !self.is_asking() && self.is_ours_unchanging(id) && self.outbox.iter().any(|message| message.id == id && message.listed)
+	}
+
+	fn is_ours_unchanging(&self, id: &str) -> bool {
+		!self.taking_back.contains(id) && self.outbox.iter().any(|message| message.id == id && message.editing.is_none())
+	}
+
+	/// Takes a message of ours out of the computer's line by its number (CONTRACT 3e): its whole words and pictures come
+	/// back for the message field, from the same place as a change that did not take. The agent may have it already;
+	/// then its entry comes.
+	pub fn take_back(&mut self, id: &str) -> Result<(), EditError> {
+		if !self.is_current || self.is_asking() {
+			return Err(EditError::NotFollowed);
+		}
+		if !self.can_take_back(id) {
+			return Err(EditError::NotEditable);
+		}
+		self.input(|this| {
+			this.taking_back.insert(id.to_owned());
+			let command = RemoveWaitingMessageCommand { submission: id.to_owned() };
+			this.call(Purpose::Remove { submission: id.to_owned() }, Command::Remove(command));
+		});
+		Ok(())
 	}
 
 	/// Changes a message of ours that waits in the computer's line, where it stands: the same number, the same place
@@ -202,6 +232,7 @@ impl Conversation {
 						kind: item.kind,
 						message: message.map(|message| message.id.clone()),
 						editable: message.is_some_and(|message| self.can_edit(&message.id)),
+						can_take_back: message.is_some_and(|message| self.can_take_back(&message.id)),
 					}
 				})
 				.collect();
@@ -214,7 +245,13 @@ impl Conversation {
 			.chain(follow_up)
 			.map(|(text, kind)| {
 				let message = taken.iter().position(|message| message.text == *text).map(|at| taken.remove(at));
-				InLine { text: text.clone(), kind, message: message.map(|message| message.id.clone()), editable: message.is_some_and(|message| self.can_edit(&message.id)) }
+				InLine {
+					text: text.clone(),
+					kind,
+					message: message.map(|message| message.id.clone()),
+					editable: message.is_some_and(|message| self.can_edit(&message.id)),
+					can_take_back: message.is_some_and(|message| self.can_take_back(&message.id)),
+				}
 			})
 			.collect()
 	}
@@ -462,8 +499,9 @@ impl Conversation {
 				(message.sent, message.taken, message.listed) = (true, true, true);
 				(message.problem, message.taken_back, message.in_doubt) = (None, false, false);
 				changed = true;
-			} else if Some(&message.id) == flight.as_ref() || gap && message.before_gap {
-				// On its way, or out before a break whose history is not all read: a status without it tells nothing yet.
+			} else if Some(&message.id) == flight.as_ref() || gap && message.before_gap || self.taking_back.contains(&message.id) {
+				// On its way, being taken back, or out before a break whose history is not all read: a status without it
+				// tells nothing yet.
 			} else if message.listed || after_follow && message.numbered && message.taken {
 				// Its entry comes before the status that drops it: without one, it was taken back at the terminal.
 				message.taken_back();
@@ -504,6 +542,22 @@ impl Conversation {
 	}
 
 	// MARK: Changes of a waiting message
+
+	pub(super) fn answered_take_back(&mut self, submission: &str, result: Result<bool, Failure>) {
+		self.taking_back.remove(submission);
+		match result {
+			// Out of the line: its words and pictures go back to the user, from the one place they come from.
+			Ok(true) => {
+				let Some(at) = self.outbox.iter().position(|message| message.id == submission) else { return };
+				let message = self.outbox.remove(at);
+				self.not_taken(submission, Edit { text: message.text, images: Some(message.images) });
+			}
+			// The agent has it: its entry comes. Refused: nothing changed.
+			Ok(false) | Err(Failure::Refused(_)) => {}
+			// The answer was lost: the status, read again, tells whether it is still in line.
+			Err(Failure::Disconnected) => self.listed(false),
+		}
+	}
 
 	pub(super) fn answered_edit(&mut self, submission: &str, edit: Edit, result: Result<bool, Failure>) {
 		match result {
