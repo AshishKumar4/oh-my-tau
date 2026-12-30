@@ -200,6 +200,11 @@ function accessorFor(key: string): PropertyDescriptor {
 }
 
 /** Whether `entry` currently leaves its payload on disk. */
+/** Bytes of the line that holds `message`'s payload while it stays on disk; 0 while it is in memory. */
+export function coldMessageBytes(message: object): number {
+	return coldRefs.get(message)?.length ?? 0;
+}
+
 export function isColdEntry(entry: SessionEntry): boolean {
 	const fields = coldFieldsOf(entry);
 	return fields !== undefined && coldRefs.has(fields.holder);

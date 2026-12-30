@@ -72,6 +72,8 @@ async function createSession(
 }
 
 const unexpected = (model: Model) => new Error(`Unexpected compaction model ${key(model)}`);
+/** Antigravity's answer once the day's quota is used up. */
+const QUOTA_OUT = "429 RESOURCE_EXHAUSTED: Resource has been exhausted (e.g. check quota).";
 const nativeError = (message: string, status?: number) =>
 	new compactionModule.NativeCompactionError(Object.assign(new Error(message), status ? { status } : {}));
 
@@ -129,6 +131,52 @@ describe("compaction prefers the current session model over modelRoles.default",
 
 		expect(attempts[0]).toBe(key(current));
 		expect(spy.mock.calls[0]?.[5]?.promptCacheKey).toBe("inherited-parent-cache");
+	});
+
+	it("past a used-up quota asks no model the owner did not choose for it, as a role or the largest one", async () => {
+		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const defaultRole = bundled("openai", "gpt-5");
+		await createSession(current, makeSettings(SOFT, { default: defaultRole }), {
+			anthropic: "anthropic-token",
+			openai: "openai-token",
+		});
+		const { attempts } = stubCompact(model =>
+			key(model) === key(current) ? new Error(QUOTA_OUT) : "summarized by a model nobody chose",
+		);
+
+		await expect(session!.compact()).rejects.toThrow("RESOURCE_EXHAUSTED");
+
+		expect(attempts).toEqual([key(current)]);
+	});
+
+	it("lets a switch's target write the summary when the active model's quota is out", async () => {
+		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const target = bundled("openai", "gpt-5");
+		const otherRole = bundled("openai", "gpt-5-mini");
+		await createSession(current, makeSettings(SOFT, { default: otherRole }), {
+			anthropic: "anthropic-token",
+			openai: "openai-token",
+		});
+		const { attempts } = stubCompact(model => {
+			if (key(model) === key(current)) return new Error(QUOTA_OUT);
+			return key(model) === key(target) ? "summarized by the target" : unexpected(model);
+		});
+
+		await session!.compact(undefined, { readerModel: target });
+
+		expect(attempts).toEqual([key(current), key(target)]);
+	});
+
+	it("reports the quota when every candidate's is out", async () => {
+		const current = bundled("anthropic", "claude-sonnet-4-5");
+		const defaultRole = bundled("openai", "gpt-5");
+		await createSession(current, makeSettings(SOFT, { default: defaultRole }), {
+			anthropic: "anthropic-token",
+			openai: "openai-token",
+		});
+		stubCompact(() => new Error(QUOTA_OUT));
+
+		await expect(session!.compact()).rejects.toThrow("RESOURCE_EXHAUSTED");
 	});
 
 	it("falls back when the authenticated Bedrock candidate cannot resolve AWS credentials", async () => {
@@ -388,6 +436,22 @@ describe("compaction candidate fallback after native and auth failures", () => {
 		await triggerAutoCompaction();
 
 		expect(attempts).toEqual([key(current), key(same), key(current), key(same), key(cross)]);
+	});
+
+	it("reports a pass whose later method succeeded as done, so a switch waiting on it goes ahead", async () => {
+		const { cross, current, same } = await createNativeSession({ softFallback: true });
+		stubCompact((model, preparation) =>
+			preparation.settings.remoteEnabled === true
+				? nativeError("native compaction failed", 500)
+				: key(model) === key(current) || key(model) === key(same) || key(model) === key(cross)
+					? "summary from the next method"
+					: unexpected(model),
+		);
+		const outcomes: string[] = [];
+
+		await session!.compact(undefined, { beforeRelease: async outcome => void outcomes.push(outcome) });
+
+		expect(outcomes).toEqual(["ok"]);
 	});
 
 	it("tries same-provider native candidates during manual compaction before crossing providers", async () => {

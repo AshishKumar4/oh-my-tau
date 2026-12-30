@@ -50,6 +50,7 @@ import {
 	type ShakeConfig,
 	type ShakeRegion,
 	type SummaryOptions,
+	type SummaryProgress,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
 	keptTailBudget,
@@ -139,6 +140,7 @@ import {
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
+import { coldMessageBytes } from "./cold-history";
 import type { SessionManager } from "./session-manager";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
@@ -206,6 +208,27 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
 /** Whether a configured preference list contains at least one automatic method. */
+/**
+ * Requests one summarization pass may make. A pass replays history only up to what they hold: the old part of a
+ * long lane was mostly summarized before, and summarizing all of it again costs the owner's quota and an hour of
+ * waiting for little.
+ */
+const SUMMARY_REQUESTS = 3;
+
+/** A message's size in tokens, from its line where its payload stays on disk, never by reading it. */
+function summaryEstimate(message: AgentMessage): number {
+	return Math.ceil((coldMessageBytes(message) || (JSON.stringify(message)?.length ?? 0)) / 4);
+}
+
+/** What a bounded summary says of the messages it did not read. */
+function unreadSummaryNote(unread: readonly AgentMessage[]): string {
+	const day = (time: number | undefined) => (time ? new Date(time).toISOString().slice(0, 10) : "?");
+	return [
+		"## Not in this summary",
+		`${unread.length} earlier messages (${day(unread[0]?.timestamp)} to ${day(unread.at(-1)?.timestamp)}) were not read for this summary: it covers what came after them, on top of the previous summary. They are in this session's history: history://current/full.`,
+	].join("\n");
+}
+
 function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
 	return resolveCompactionMethodOrder(settings.methodOrder).length > 0;
 }
@@ -1727,6 +1750,8 @@ export class SessionMaintenance {
 											canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
 										(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
 								: undefined,
+							// A switch's own target, chosen by the user, writes it when the active model cannot.
+							readerModel,
 						);
 			if ((requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
 				// Reached only after an earlier soft pass failed; its warning already named the cause.
@@ -2011,6 +2036,13 @@ export class SessionMaintenance {
 							codexCompaction,
 						},
 						compactionCandidates,
+						undefined,
+						// Past a used-up quota, only models the owner chose for this: the switch's target and the
+						// configured compaction model.
+						[
+							resolveCompactionConfiguredTarget(activeModel, this.#host.modelRegistry.getAvailable()),
+							readerModel,
+						],
 					);
 					summary = result.summary;
 					shortSummary = result.shortSummary;
@@ -2102,15 +2134,16 @@ export class SessionMaintenance {
 					"compaction",
 				);
 				try {
-					return finish(
-						await this.compact(
-							customInstructions,
-							options,
-							fallbackMethodIndex,
-							compactionAbortController,
-							markCommitted,
-						),
+					const fallback = await this.compact(
+						customInstructions,
+						options,
+						fallbackMethodIndex,
+						compactionAbortController,
+						markCommitted,
 					);
+					// The pass succeeded after all: a switch waiting on it goes ahead.
+					manualCompactionError = undefined;
+					return finish(fallback);
 				} catch (fallbackError) {
 					// The end event reports the last method's failure, not the first.
 					manualCompactionError = fallbackError;
@@ -4433,14 +4466,16 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
-	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
-		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter);
+	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean, next?: Model): Model[] {
+		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter, next);
 	}
 
+	/** `next`, when given, is tried right after the preferred model and its configured compaction target. */
 	resolveCompactionModelCandidates(
 		preferredModel: Model | null | undefined,
 		availableModels: Model[],
 		filter?: (model: Model) => boolean,
+		next?: Model,
 	): Model[] {
 		// Shared catalog rows carry the registry's extended-window opt-ins; judge
 		// and compact with the window this session's settings select.
@@ -4471,6 +4506,7 @@ export class SessionMaintenance {
 			addCandidate(resolveCompactionConfiguredTarget(preferredModel, availableModels));
 		}
 		addCandidate(preferredModel ?? undefined);
+		addCandidate(next && registry.fitContextWindow(next, settings));
 		for (const role of CHAT_MODEL_ROLE_IDS) {
 			addCandidate(
 				resolveRoleModelFull(this.#host.settings, role, availableModels, preferredModel ?? undefined).model,
@@ -4545,11 +4581,18 @@ export class SessionMaintenance {
 		precomputedCandidates?: Model[],
 		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 		onAttempt?: (message: AssistantMessage) => void,
+		/** The candidates a pass may still try once one's usage limit was reached; none past it without them. */
+		pastLimit: readonly (Model | undefined)[] = [],
 	): Promise<CompactionResult> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
+		const allowedPastLimit = new Set(pastLimit.flatMap(model => (model ? [`${model.provider}/${model.id}`] : [])));
+		// One pass, one bound: what one model summarized, the next continues from.
+		const progress: SummaryProgress = { done: 0 };
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
+		/** The latest candidate whose usage limit was reached: the reason when no candidate is left. */
+		let exhausted: unknown;
 		const compactionJournal = this.#journalCompaction(method);
 		const journal: CompletionJournal | undefined =
 			onAttempt === undefined
@@ -4560,6 +4603,7 @@ export class SessionMaintenance {
 					};
 
 		for (const candidate of candidates) {
+			if (exhausted !== undefined && !allowedPastLimit.has(`${candidate.provider}/${candidate.id}`)) continue;
 			const apiKey = await candidateApiKey(this.#host.modelRegistry, candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
@@ -4575,6 +4619,7 @@ export class SessionMaintenance {
 					{
 						...options,
 						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						progress,
 						readPreviousSummary: model => this.#previousSummaryAsRead(preparation, model),
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
@@ -4601,6 +4646,11 @@ export class SessionMaintenance {
 			} catch (error) {
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+				// Its quota is out (Antigravity's daily one, a plan's cap): another candidate can still summarize.
+				if (AIError.is(id, AIError.Flag.UsageLimit)) {
+					exhausted = error;
+					continue;
+				}
 				if (error instanceof NativeCompactionError) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
 					continue;
@@ -4610,6 +4660,7 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+		if (exhausted !== undefined) throw exhausted;
 		throw this.#buildCompactionAuthError();
 	}
 
@@ -4622,6 +4673,9 @@ export class SessionMaintenance {
 		return {
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
+			maxWindows: SUMMARY_REQUESTS,
+			estimateTokens: summaryEstimate,
+			unreadNote: unreadSummaryNote,
 			buildProviderContext: (summarized, retained, signal, model) =>
 				this.#host.buildLiveProviderContext(summarized, retained, signal, model),
 			isUserAuthored: isUserAuthoredMessage,
