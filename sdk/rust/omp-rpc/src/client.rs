@@ -821,14 +821,7 @@ impl Client {
 			reader_shared.close(closure);
 		});
 		let mut client = Self {
-			ready: ReadyEvent {
-				protocol_version:                   None,
-				supported_protocol_versions:        None,
-				max_frame_bytes:                    None,
-				max_reassembled_frame_bytes:        None,
-				supports_bash_exclude_from_context: None,
-				supports_edit_queued_message:       None,
-			},
+			ready: ReadyEvent::default(),
 			shared,
 			child,
 			reader: Some(reader),
