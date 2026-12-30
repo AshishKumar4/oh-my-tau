@@ -8,6 +8,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { sessionEntryLeafId } from "../session/session-entries";
+import { messageLabel } from "../session/taken-messages";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
 import type { RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
 import type {
@@ -52,8 +53,9 @@ function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
 		compacting: status.isCompacting,
 		contextWindow: contextUsage?.contextWindow,
 		contextPercent: contextUsage?.percent == null ? undefined : Math.round(contextUsage.percent),
-		steering: queuedMessages.steering.length ? queuedMessages.steering : undefined,
-		followUp: queuedMessages.followUp.length ? queuedMessages.followUp : undefined,
+		// Labels, as `taken` tells: however long the messages in line, the frame stays small.
+		steering: queuedMessages.steering.length ? queuedMessages.steering.map(messageLabel) : undefined,
+		followUp: queuedMessages.followUp.length ? queuedMessages.followUp.map(messageLabel) : undefined,
 		todos: status.todoPhases.length ? status.todoPhases : undefined,
 		goal: goal ? { objective: goal.goal.objective, status: goal.goal.status } : undefined,
 		usageLimit: status.usageLimit,
@@ -114,11 +116,13 @@ export class Follower {
 				// One written to another branch, as the late result of a command started there, is no part of this
 				// conversation: it keeps the leaf where it was, and the session shows it only on that branch.
 				if (isHistoryEntry(entry) && sessionEntryLeafId(entry) === entry.id)
-					this.#output({ type: "entry", entry: compactEntry(entry) });
+					this.#output({ type: "entry", entry: compactEntry(entry, { numbers: this.#tellsNumbers }) });
 				if (entry.type === "message" && entry.message.role === "assistant") this.#readCost();
 				this.#statusLater();
 			}),
 			session.registerSessionChangeCallback(() => this.#restart()),
+			// Numbers are told, or no longer, from a snapshot on: after the entry that went with the change.
+			sessionManager.onWritingFileChange(() => queueMicrotask(() => this.#restart())),
 			// At once: a client hears a message was taken before the answer to its prompt, and that it left after its entry.
 			session.taken.onChange(() => this.#statusNow()),
 			sessionManager.onSessionNameChanged(() => this.#statusLater()),
@@ -154,12 +158,20 @@ export class Follower {
 		this.#tellReply(frame => reply.push(frame));
 		this.#tellCode(frame => reply.push(frame));
 		return {
-			entries: entries.map(entry => compactEntry(entry)),
+			entries: entries.map(entry => compactEntry(entry, { numbers: this.#tellsNumbers })),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
 			reply: running && reply,
 		};
+	}
+
+	/**
+	 * Whether the client hears of numbered messages (CONTRACT 3c): only while the session writes its file, as a number
+	 * it hears lets it forget its own copy. Without, the session is an older one to it: no `taken`, no numbers.
+	 */
+	get #tellsNumbers(): boolean {
+		return this.#session.sessionManager.isWritingFile;
 	}
 
 	#restart(): void {
@@ -204,7 +216,7 @@ export class Follower {
 			agents: this.#agentRows(),
 			cost: this.#cost,
 			retry: this.#retry,
-			taken: this.#session.taken.list(),
+			taken: this.#tellsNumbers ? this.#session.taken.list() : undefined,
 		};
 		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
 			const json = JSON.stringify(value) ?? "null";

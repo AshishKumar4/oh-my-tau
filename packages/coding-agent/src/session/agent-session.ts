@@ -10075,8 +10075,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// it claims the session.
 			// Locally handled commands and failed dispatches release that claim.
 			const { release, interrupted } = await this.#maintenance.waitForMaintenanceCleanup();
-			if (interrupted) {
-				// The user stopped the compaction this waited for, and this prompt with it: it goes back to them.
+			if (interrupted && options?.submission !== undefined) {
+				// The user stopped the compaction a numbered message waited for, and the message with it: it goes back
+				// to them, and leaves `taken` (CONTRACT 3c). Other prompts go on after it, as they always did.
 				release?.(false);
 				this.#reportDroppedPrompt(text, options, followUps);
 				if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -11154,10 +11155,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (maintenanceMessages !== messages && previewToolCommandMountNotice?.notice) {
 				maintenanceMessages.splice(toolCommandMountNoticeIndex, 0, previewToolCommandMountNotice.notice);
 			}
+			const interrupts = this.#maintenance.interrupts;
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
 			);
-			if (this.#promptGeneration !== generation) {
+			// A numbered message whose compaction the user stopped goes back to them, as one that waited for it does.
+			if (
+				this.#promptGeneration !== generation ||
+				(submissionOf(message) !== undefined && this.#maintenance.interrupts !== interrupts)
+			) {
 				return false;
 			}
 			if (autoParallel) {

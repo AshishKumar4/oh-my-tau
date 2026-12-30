@@ -282,8 +282,8 @@ export class SessionClient {
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
 			const { id, type, message, images, submission } = command;
-			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 			if (submission !== undefined) return this.#take(command, submission, behavior);
+			assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 			if (!this.#gate.isCurrent(command) || (!message.trim() && !images?.length)) return rpcSuccess(id, type);
 			agentMesh()?.noteUserInput();
 			const parsed = parseSlashCommand(message);
@@ -304,7 +304,8 @@ export class SessionClient {
 	/**
 	 * A message the client numbered (CONTRACT 3c), which the session takes once: a resend of one it has, in the
 	 * conversation or on its way there, gets the same answer and nothing more. It is in `taken` before its answer goes
-	 * out. Only messages have numbers: what begins with "/" goes without one.
+	 * out. Only messages have numbers: what begins with "/", and what the terminal reads as a skill wherever its
+	 * `/skill:` stands, goes without one.
 	 */
 	async #take(
 		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
@@ -313,11 +314,13 @@ export class SessionClient {
 	): Promise<RpcResponse> {
 		const { id, type, message, images } = command;
 		const { taken } = this.#ctx.session;
-		if (message.startsWith("/")) return rpcError(id, type, 'What begins with "/" goes without a number');
+		if (message.startsWith("/") || isKnownSkillCommand(this.#ctx, message))
+			return rpcError(id, type, "A command, a template or a skill goes without a number");
 		if (!message.trim() && !images?.length) return rpcError(id, type, "An empty message has nothing to take");
 		if (taken.knows(submission)) return rpcSuccess(id, type);
 		// An interrupt or a session change sent after it came first: it is not taken, and never will be.
 		if (!this.#gate.isCurrent(command)) return rpcSuccess(id, type, { cancelled: true });
+		assertPromptSession(command, this.#ctx.sessionManager.getSessionId());
 		agentMesh()?.noteUserInput();
 		const release = taken.take(submission, message);
 		let answer: RpcResponse;

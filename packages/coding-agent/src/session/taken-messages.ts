@@ -24,6 +24,8 @@ export interface TakenMessage {
 
 interface Item {
 	readonly text: string;
+	/** The conversation that took it: what holds it holds it there. */
+	readonly sessionId: string;
 	holds: number;
 }
 
@@ -36,8 +38,8 @@ function submissionOfEntry(entry: SessionEntry): string | undefined {
 	return entry.type === "message" ? submissionOf(entry.message) : undefined;
 }
 
-/** The first line of `text`, of {@link LABEL_CHARS} characters at most. */
-function labelOf(text: string): string {
+/** A label for a message, as a client shows it: its first line, of {@link LABEL_CHARS} characters at most. */
+export function messageLabel(text: string): string {
 	const line = text.trimStart().split("\n", 1)[0]!;
 	const chars = Array.from(line);
 	return chars.length > LABEL_CHARS ? chars.slice(0, LABEL_CHARS).join("") : line;
@@ -45,8 +47,11 @@ function labelOf(text: string): string {
 
 export class TakenMessages {
 	readonly #items = new Map<string, Item>();
-	/** The submissions of the conversation's entries, read once for each conversation. */
-	#written: { sessionId: string; submissions: Set<string> } | undefined;
+	/**
+	 * The submissions of the entries the session has, read from `entries` up to `scanned`: what is appended there is read
+	 * when asked, also what another writer added; entries read anew (a switch, a reload) are read anew.
+	 */
+	#written: { entries: readonly SessionEntry[]; scanned: number; submissions: Set<string> } | undefined;
 	readonly #listeners = new Set<() => void>();
 	#isChecking = false;
 	readonly #sessionId: () => string;
@@ -82,7 +87,7 @@ export class TakenMessages {
 
 	/** Takes a message: it is in the list from now on, and the listeners hear so at once. The caller holds it. */
 	take(submission: string, text: string): () => void {
-		this.#items.set(submission, { text: labelOf(text), holds: 0 });
+		this.#items.set(submission, { text: messageLabel(text), sessionId: this.#sessionId(), holds: 0 });
 		const release = this.hold(submission);
 		this.#changed();
 		return release;
@@ -109,7 +114,6 @@ export class TakenMessages {
 	written(entry: SessionEntry): void {
 		const submission = submissionOfEntry(entry);
 		if (submission === undefined) return;
-		this.#writtenNow().add(submission);
 		if (this.#items.delete(submission)) queueMicrotask(() => this.#changed());
 	}
 
@@ -127,10 +131,13 @@ export class TakenMessages {
 	}
 
 	/**
-	 * The session goes on in another conversation: what nothing holds leaves now, without a word, as the snapshot of
-	 * that conversation tells the list whole. A message still on its way keeps its place until it lets go.
+	 * The session goes on in another conversation: what the one before took leaves now, held or not, and what nothing
+	 * holds; without a word, as the snapshot of the new one tells the list whole. A hold of the one before that ends
+	 * later lets go of nothing.
 	 */
 	settle(): void {
+		const sessionId = this.#sessionId();
+		for (const [submission, item] of this.#items) if (item.sessionId !== sessionId) this.#items.delete(submission);
 		this.#letGo();
 	}
 
@@ -160,15 +167,13 @@ export class TakenMessages {
 	}
 
 	#writtenNow(): Set<string> {
-		const sessionId = this.#sessionId();
-		if (this.#written?.sessionId !== sessionId) {
-			const submissions = new Set<string>();
-			for (const entry of this.#entries()) {
-				const submission = submissionOfEntry(entry);
-				if (submission !== undefined) submissions.add(submission);
-			}
-			this.#written = { sessionId, submissions };
+		const entries = this.#entries();
+		if (this.#written?.entries !== entries) this.#written = { entries, scanned: 0, submissions: new Set() };
+		const written = this.#written;
+		for (; written.scanned < entries.length; written.scanned++) {
+			const submission = submissionOfEntry(entries[written.scanned]!);
+			if (submission !== undefined) written.submissions.add(submission);
 		}
-		return this.#written.submissions;
+		return written.submissions;
 	}
 }

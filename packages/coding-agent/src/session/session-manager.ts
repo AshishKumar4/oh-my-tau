@@ -1323,6 +1323,8 @@ export class SessionManager {
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
+	/** Hear when {@link isWritingFile} changes. */
+	readonly #writingFileCallbacks = new Set<() => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
 	/** Every notice raised so far, replayed to each later subscriber. */
 	#persistenceNotices: SessionPersistenceNotice[] = [];
@@ -1377,8 +1379,14 @@ export class SessionManager {
 	}
 
 	#clearDiskError(): void {
+		const wasFailing = this.#diskFailure !== undefined;
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
+		if (wasFailing) this.#notifyWritingFile();
+	}
+
+	#notifyWritingFile(): void {
+		for (const observer of this.#writingFileCallbacks) this.#invokePersistenceObserver(observer, undefined);
 	}
 
 	/**
@@ -1401,7 +1409,10 @@ export class SessionManager {
 
 	#noteDiskFailure(errorLike: unknown): Error {
 		const error = toError(errorLike);
-		if (!this.#diskFailure) this.#diskFailure = error;
+		if (!this.#diskFailure) {
+			this.#diskFailure = error;
+			this.#notifyWritingFile();
+		}
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
 		forgetExternalizedBlobs(this.#blobs);
@@ -1695,7 +1706,9 @@ export class SessionManager {
 
 	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
 		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
+		const wasFailing = this.#diskFailure !== undefined;
 		this.#diskFailure = error;
+		if (!wasFailing) this.#notifyWritingFile();
 		forgetExternalizedBlobs(this.#blobs);
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
@@ -1741,7 +1754,10 @@ export class SessionManager {
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#atomicRewriteFenceEpoch = epoch;
-		if (!this.#diskFailure) this.#diskFailure = operationError;
+		if (!this.#diskFailure) {
+			this.#diskFailure = operationError;
+			this.#notifyWritingFile();
+		}
 		try {
 			await previousDiskTail.catch(() => undefined);
 			let closeError: Error | undefined;
@@ -4035,6 +4051,22 @@ export class SessionManager {
 		if (latched) this.#invokePersistenceObserver(cb, latched);
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
+		};
+	}
+
+	/**
+	 * Whether what this session holds goes to its file as it comes: it keeps one, written in step (not by a store that
+	 * publishes later), and writing it last worked. A client may forget its own copy of what it sent only then.
+	 */
+	get isWritingFile(): boolean {
+		return this.#persist && !this.#storage.defersSyncPublish && this.#diskFailure === undefined;
+	}
+
+	/** Hear when {@link isWritingFile} changes: writing failed, or works again. */
+	onWritingFileChange(cb: () => void): () => void {
+		this.#writingFileCallbacks.add(cb);
+		return () => {
+			this.#writingFileCallbacks.delete(cb);
 		};
 	}
 

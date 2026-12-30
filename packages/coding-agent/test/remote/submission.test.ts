@@ -18,6 +18,7 @@ import { SessionServer } from "@oh-my-pi/pi-coding-agent/remote/session-server";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
@@ -104,6 +105,27 @@ function submissionOfEntry(entry: Frame): unknown {
 		: entry.submission;
 }
 
+/** A disk that fails to take what is added to a file while `failing`, as a full one does; it writes whole files. */
+class FlakyDisk extends FileSessionStorage {
+	failing = false;
+
+	override openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) {
+		const writer = super.openWriter(path, options);
+		const disk = this;
+		return new Proxy(writer, {
+			get(target, key) {
+				if (key === "appendSync")
+					return (line: string) => {
+						if (disk.failing) throw new Error("No space left on device");
+						target.appendSync!(line);
+					};
+				const value: unknown = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+	}
+}
+
 /** A scripted model: each call takes the next reply, or answers "Answer" when none waits. */
 class Script {
 	readonly replies: (() => MockResponse | Promise<MockResponse>)[] = [];
@@ -125,8 +147,16 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 	let authStorage: AuthStorage;
 	const running: { mode: InteractiveMode; session: AgentSession; terminal: ModeTerminal }[] = [];
 
-	/** A terminal session on `sessionManager`, serving its socket, answered by `script`. */
-	async function start(sessionManager: SessionManager, script: Script, settings: Record<string, unknown> = {}) {
+	/**
+	 * A terminal session on `sessionManager`, serving its socket, answered by `script`; a request of its own to the
+	 * provider (as an automatic compaction makes) goes to `baseUrl`.
+	 */
+	async function start(
+		sessionManager: SessionManager,
+		script: Script,
+		settings: Record<string, unknown> = {},
+		baseUrl?: string,
+	) {
 		const skillFile = home.join("skills", "wave", "SKILL.md");
 		await Bun.write(skillFile, "---\nname: wave\ndescription: Waves\n---\nWave at the user.\n");
 		const skill = {
@@ -136,7 +166,8 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 			baseDir: home.join("skills", "wave"),
 			source: "(test)",
 		};
-		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+		const listed = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+		const model = baseUrl === undefined ? listed : { ...listed, baseUrl };
 		const mock = createMockModel({
 			id: model.id,
 			provider: model.provider,
@@ -188,10 +219,10 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		return { client, snapshot: answer.data as Frame };
 	}
 
-	/** Enough of a conversation that a compaction has something to do. */
-	async function converse(client: Client, session: AgentSession): Promise<void> {
-		for (const n of [0, 1, 2, 3]) {
-			await client.call({ type: "prompt", message: `${n} ${"word ".repeat(20_000)}`, submission: `c0${n}` });
+	/** Enough of a conversation that a compaction has something to do: `count` messages of `words` words. */
+	async function converse(client: Client, session: AgentSession, words = 20_000, count = 4): Promise<void> {
+		for (let n = 0; n < count; n++) {
+			await client.call({ type: "prompt", message: `${n} ${"word ".repeat(words)}`, submission: `c0${n}` });
 			await client.next(entryOf(`c0${n}`));
 			await until(() => !session.isStreaming, "the end of the turn");
 		}
@@ -282,8 +313,9 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		await send({ message: "Again", submission: "b" });
 		await send({ message: "", images: [{ type: "image", data: PIXEL, mimeType: "image/png" }], submission: "p" });
 
-		// A command, a template or a skill has no number: a numbered one is refused, and nothing of it runs.
-		for (const message of ["/greet Bob", "/skill:wave now", "/new"]) {
+		// A command, a template or a skill, wherever the terminal reads one, has no number: a numbered one is refused,
+		// and nothing of it runs.
+		for (const message of ["/greet Bob", "/skill:wave now", "/new", "Please /skill:wave now", "  /skill:wave now"]) {
 			const refused = await client.call({ type: "prompt", message, submission: "slash" });
 			expect(refused.answer).toMatchObject({ success: false });
 		}
@@ -427,8 +459,10 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		await until(() => mock.calls.length > calls, "the compaction's summary");
 		const { at } = await client.call({ type: "prompt", message: "Not after all", submission: "c2" });
 		expect(client.indexOf(tells("c2"))).toBeLessThan(at);
+		// One without a number waits too, and is answered only once the session took it: it is none of 3c's business.
+		client.send({ id: "unnumbered", type: "prompt", message: "Unnumbered" });
 
-		// Esc at the terminal stops the compaction, and the message that waited for it goes to the editor.
+		// Esc at the terminal stops the compaction, and the numbered message that waited for it goes to the editor.
 		terminal.press("escape");
 		await compacting;
 		const gone = await client.next(dropped("c2"), client.indexOf(tells("c2")) + 1);
@@ -436,6 +470,57 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		await until(() => mode.composer.text().includes("Not after all"), "the message in the terminal's editor");
 		await Bun.sleep(300);
 		expect(client.frames.filter(entryOf("c2"))).toEqual([]);
+		expect(JSON.stringify(mock.calls.slice(calls).map(call => call.context.messages))).not.toContain("Not after all");
+		// The other goes on after the compaction, as it always did.
+		await until(
+			() => JSON.stringify(mock.calls.slice(calls).map(call => call.context.messages)).includes("Unnumbered"),
+			"the unnumbered message at the model",
+		);
+		client.close();
+	}, 30_000);
+
+	it("gives a message back to the terminal whose user stopped the compaction that came by itself before its turn", async () => {
+		await setUp();
+		// The provider takes the compaction's request and never answers it.
+		const asked = { count: 0 };
+		await using provider = Bun.serve({
+			port: 0,
+			fetch: () => {
+				asked.count++;
+				return new Promise<Response>(() => {});
+			},
+		});
+		const script = new Script();
+		// A conversation below the threshold, which the next message takes over it: the session compacts before its turn.
+		const { session, mode, terminal, mock } = await start(
+			SessionManager.create(home.path(), home.path()),
+			script,
+			{
+				"compaction.methodOrder": ["soft"],
+				"compaction.enabled": true,
+				"compaction.thresholdPercent": 10,
+				"compaction.modelThresholdsEnabled": false,
+				"compaction.keepRecentTokens": 1_000,
+				// No summary prepared ahead in the background, nor while idle: the compaction blocks the turn.
+				"compaction.asyncEnabled": false,
+				"compaction.idleEnabled": false,
+			},
+			provider.url.origin,
+		);
+		spyOn(session.modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const { client } = await follower();
+		await converse(client, session, 6_000, 2);
+		const calls = mock.calls.length;
+		const message = `Not after all ${"word ".repeat(12_000)}`;
+		const { at } = await client.call({ type: "prompt", message, submission: "c3" });
+		await until(() => asked.count > 0 && session.isCompacting, "the compaction's request");
+
+		terminal.press("escape");
+		const gone = await client.next(dropped("c3"), client.indexOf(tells("c3")) + 1);
+		expect(client.frames.indexOf(gone)).toBeGreaterThan(at);
+		await until(() => mode.composer.text().includes("Not after all"), "the message in the terminal's editor");
+		await until(() => !session.isStreaming && !session.isCompacting, "the end of the compaction");
+		expect(client.frames.filter(entryOf("c3"))).toEqual([]);
 		expect(JSON.stringify(mock.calls.slice(calls).map(call => call.context.messages))).not.toContain("Not after all");
 		client.close();
 	}, 30_000);
@@ -509,22 +594,22 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		const { client } = await follower();
 		const first = session.sessionManager.getSessionFile()!;
 
-		// A follow-up waits on the line when the user starts a new conversation.
+		// A follow-up waits on the line, behind a turn that waits for the model, when the user starts a new conversation.
 		script.gate();
 		await client.call({ type: "prompt", message: "Busy", submission: "n0" });
-		await until(() => session.isStreaming, "the turn");
+		await client.next(entryOf("n0"));
 		await client.call({ type: "follow_up", message: "Left behind", submission: "n1" });
 		const renewed = client.frames.length;
 		expect((await client.call({ type: "new_session" })).answer).toMatchObject({ success: true });
 		const fresh = await client.next(frame => frame.type === "snapshot", renewed);
 		expect(fresh).toMatchObject({ snapshot: { status: { taken: [] } } });
 		await Bun.sleep(200);
-		expect(client.frames.slice(renewed).filter(tells("n1"))).toEqual([]);
+		expect(client.frames.slice(client.frames.indexOf(fresh)).filter(tells("n1"))).toEqual([]);
 
 		// The same as the user goes back to the first conversation.
 		script.gate();
 		await client.call({ type: "prompt", message: "Busy again", submission: "r0" });
-		await until(() => session.isStreaming, "the turn");
+		await client.next(entryOf("r0"));
 		await client.call({ type: "follow_up", message: "Left behind too", submission: "r1" });
 		const resumed = client.frames.length;
 		expect((await client.call({ type: "switch_session", sessionPath: first })).answer).toMatchObject({
@@ -534,9 +619,157 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		const back = await client.next(frame => frame.type === "snapshot", resumed);
 		expect(back).toMatchObject({ snapshot: { status: { taken: [] } } });
 		await Bun.sleep(200);
-		expect(client.frames.slice(resumed).filter(tells("r1"))).toEqual([]);
+		expect(client.frames.slice(client.frames.indexOf(back)).filter(tells("r1"))).toEqual([]);
 		expect(session.taken.list()).toEqual([]);
 		client.close();
+	}, 30_000);
+
+	it("leaves out of a new conversation a message the one before took that was still on its way", async () => {
+		await setUp();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), new Script());
+		const { client } = await follower();
+		await client.call({ type: "prompt", message: "First", submission: "w0" });
+		await client.next(entryOf("w0"));
+		await until(() => !session.isStreaming, "the end of the turn");
+
+		// The next message waits for its credentials when the user starts a new conversation.
+		const credentials = Promise.withResolvers<void>();
+		const lookup = spyOn(session.modelRegistry, "getApiKey").mockImplementation(async () => {
+			await credentials.promise;
+			return "test-key";
+		});
+		await client.call({ type: "prompt", message: "On its way", submission: "w1" });
+		await until(() => lookup.mock.calls.length > 0, "the credentials asked for");
+		const renewed = client.frames.length;
+		expect((await client.call({ type: "new_session" })).answer).toMatchObject({ success: true });
+		const fresh = await client.next(frame => frame.type === "snapshot", renewed);
+		expect(fresh).toMatchObject({ snapshot: { status: { taken: [] } } });
+		credentials.resolve();
+		await Bun.sleep(300);
+		expect(client.frames.slice(client.frames.indexOf(fresh)).filter(tells("w1"))).toEqual([]);
+		expect(session.taken.list()).toEqual([]);
+		client.close();
+	}, 30_000);
+
+	it("knows a number another writer added to a conversation the session goes back to", async () => {
+		await setUp();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), new Script());
+		const { client } = await follower();
+		await client.call({ type: "prompt", message: "In the first", submission: "f0" });
+		await client.next(entryOf("f0"));
+		await until(() => !session.isStreaming, "the end of the turn");
+		const first = session.sessionManager.getSessionFile()!;
+		expect((await client.call({ type: "new_session" })).answer).toMatchObject({ success: true });
+
+		// Another terminal adds a numbered message to the first conversation meanwhile.
+		const lines = (await Bun.file(first).text()).trimEnd().split("\n");
+		const last = JSON.parse(lines.at(-1)!);
+		const sent = JSON.parse(lines.find(line => line.includes('"submission":"f0"'))!);
+		const foreign = {
+			...sent,
+			id: "0f0e1d2c",
+			parentId: last.id,
+			timestamp: new Date().toISOString(),
+			message: { ...sent.message, content: [{ type: "text", text: "From elsewhere" }], submission: "x9" },
+		};
+		await Bun.write(first, `${[...lines, JSON.stringify(foreign)].join("\n")}\n`);
+		expect((await client.call({ type: "switch_session", sessionPath: first })).answer).toMatchObject({
+			success: true,
+			data: { cancelled: false },
+		});
+
+		// Sent again with that number: the session has it, and takes it no more.
+		const again = await client.call({ type: "prompt", message: "From elsewhere", submission: "x9" });
+		expect(again.answer).toMatchObject({ success: true });
+		await Bun.sleep(300);
+		expect(client.frames.filter(tells("x9"))).toEqual([]);
+		const numbered = session.sessionManager
+			.getEntries()
+			.filter(each => each.type === "message" && each.message.role === "user" && each.message.submission === "x9");
+		expect(numbered).toHaveLength(1);
+		client.close();
+	}, 30_000);
+
+	it("tells no numbers in a session without a file: it is an older one to the app", async () => {
+		await setUp();
+		const { session } = await start(SessionManager.inMemory(home.path()), new Script());
+		const { client, snapshot } = await follower();
+		expect(snapshot.status).not.toHaveProperty("taken");
+		await client.call({ type: "prompt", message: "Unkept", submission: "u" });
+		const entry = await client.next(
+			frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("Unkept"),
+		);
+		expect(submissionOfEntry(entry.entry as Frame)).toBeUndefined();
+		await until(() => !session.isStreaming, "the end of the turn");
+		expect(client.frames.filter(frame => takenOf(frame) !== undefined)).toEqual([]);
+		client.close();
+	}, 30_000);
+
+	it("tells no numbers while the session's file cannot be written, and tells them again from a snapshot once it can", async () => {
+		await setUp();
+		const disk = new FlakyDisk();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path(), disk), script);
+		const { client } = await follower();
+		await client.call({ type: "prompt", message: "Kept", submission: "k0" });
+		await client.next(entryOf("k0"));
+		await until(() => !session.isStreaming, "the end of the turn");
+
+		// The disk is full when the next message is written: the app hears of it as of an older session.
+		disk.failing = true;
+		const open = script.gate();
+		const from = client.frames.length;
+		await client.call({ type: "prompt", message: "Not yet kept", submission: "k1" });
+		const entry = await client.next(
+			frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("Not yet kept"),
+			from,
+		);
+		expect(submissionOfEntry(entry.entry as Frame)).toBeUndefined();
+		const older = await client.next(frame => frame.type === "snapshot", from);
+		expect((older.snapshot as Frame).status).not.toHaveProperty("taken");
+		expect(JSON.stringify(older)).not.toContain('"submission"');
+
+		// It takes writes again: a snapshot tells the numbers, the one written meanwhile among them.
+		disk.failing = false;
+		open();
+		const again = await client.next(
+			frame =>
+				frame.type === "snapshot" &&
+				takenOf({ type: "status", status: (frame.snapshot as Frame).status }) !== undefined,
+			client.frames.indexOf(older) + 1,
+		);
+		expect(again).toMatchObject({ snapshot: { status: { taken: [] } } });
+		expect(((again.snapshot as Frame).entries as Frame[]).some(each => submissionOfEntry(each) === "k1")).toBe(true);
+		expect(await Bun.file(session.sessionManager.getSessionFile()!).text()).toContain('"submission":"k1"');
+		client.close();
+	}, 30_000);
+
+	it("keeps a snapshot within the frame, however long the messages in line", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const first = await follower();
+		script.gate();
+		await first.client.call({ type: "prompt", message: "Busy", submission: "q0" });
+		await first.client.next(entryOf("q0"));
+		const long = (n: number) => `${n} ${"x".repeat(600_000)}`;
+		await first.client.call({ type: "follow_up", message: long(1), submission: "q1" });
+		await first.client.call({ type: "follow_up", message: long(2), submission: "q2" });
+		await until(() => session.getQueuedMessages().followUp.length === 2, "the two in line");
+
+		// A client that comes now gets the whole snapshot: the messages in line by their labels.
+		const second = await follower();
+		expect(second.snapshot).toMatchObject({
+			status: {
+				taken: [
+					{ submission: "q1", text: long(1).slice(0, 200) },
+					{ submission: "q2", text: long(2).slice(0, 200) },
+				],
+				followUp: [long(1).slice(0, 200), long(2).slice(0, 200)],
+			},
+		});
+		first.client.close();
+		second.client.close();
 	}, 30_000);
 
 	it("lets a message go that the user takes back at the terminal, after its answer, and takes it again", async () => {

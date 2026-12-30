@@ -258,6 +258,7 @@ export interface RpcFollowStatus {
 	contextWindow?: number;
 	/** Rounded, so that it changes seldom. */
 	contextPercent?: number;
+	/** Messages in line, each by a label: its first line, cut short. */
 	steering?: string[];
 	followUp?: string[];
 	todos?: TodoPhase[];
