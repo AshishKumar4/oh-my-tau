@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 pub use self::sending::{EditError, InLine};
 use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending};
 use crate::entry::Entry;
-use crate::turn::Turn;
+use crate::turn::{self, Turn, TurnBounds};
 
 /// Why a command did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +196,9 @@ pub enum Change {
 	State(State),
 	/// The words of changes that did not take, for the drafts they came from.
 	NotTaken(Vec<NotTaken>),
+	/// The turns from `from` on, in place of those there were: after each change of the entries, from the first turn
+	/// that changed. An app that builds turns itself builds these again, and no others.
+	Turns { from: usize, turns: Vec<TurnBounds> },
 }
 
 /// Why the bytes of a frame were not taken.
@@ -329,6 +332,8 @@ pub struct Conversation {
 	entries: Vec<Entry>,
 	/// Built when asked, once for each version of the entries.
 	turns: OnceCell<Vec<Turn>>,
+	/// Where each turn stands among the entries.
+	turn_bounds: Vec<TurnBounds>,
 	has_more: bool,
 	status: FollowStatus,
 	/// The reply being written; its saved entry takes its place.
@@ -434,6 +439,7 @@ impl Conversation {
 			pid,
 			folder: None,
 			turns: OnceCell::new(),
+			turn_bounds: turn::bounds(&kept.entries),
 			entries: kept.entries,
 			has_more: kept.has_more,
 			status: FollowStatus::default(),
@@ -969,6 +975,16 @@ impl Conversation {
 	fn set_entries(&mut self, entries: Vec<Entry>) {
 		self.entries = entries;
 		self.turns = OnceCell::new();
+		let bounds = turn::bounds(&self.entries);
+		let from = self.turn_bounds.iter().zip(&bounds).take_while(|(was, now)| was == now).count();
+		if from < bounds.len() || from < self.turn_bounds.len() {
+			self.changes.push(Change::Turns { from, turns: bounds[from..].to_vec() });
+		}
+		self.turn_bounds = bounds;
+	}
+
+	pub fn turn_bounds(&self) -> &[TurnBounds] {
+		&self.turn_bounds
 	}
 
 	fn append(&mut self, received: Vec<Entry>) {

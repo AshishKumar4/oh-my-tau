@@ -103,7 +103,7 @@ fn main() {
 	println!("one field changed:             {}", took(&mut fields));
 
 	let (long_early, status_early) = (read(&folder, "long-early.json"), read(&folder, "status-early.json"));
-	let early = Core::new(1, session.clone(), Found::Nothing);
+	let early = Core::new(1, session, Found::Nothing);
 	early.read(long_early).expect("the long snapshot, early");
 	let mut agents = Vec::new();
 	for _ in 0..rounds {

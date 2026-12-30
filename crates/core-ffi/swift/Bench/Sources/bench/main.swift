@@ -6,6 +6,24 @@ import OmoiCore
 import OmpRpc
 @testable import OmpKit
 
+/// A turn as the app builds it from the core's bounds: its own entries as `Turn.turns` reads them, then the results of
+/// its calls that came in later turns.
+func built(_ bounds: ArraySlice<TurnBounds>, entries: [OmpKit.Entry]) -> [Turn] {
+	bounds.map { bound in
+		var turn = Turn.turns(of: Array(entries[Int(bound.first)..<Int(bound.first + bound.count)]))[0]
+		for at in bound.results {
+			let result = entries[Int(at)]
+			guard let call = result.message?.toolCallId,
+				let item = turn.work.lastIndex(where: { if case .step(let step) = $0 { step.call == call } else { false } }),
+				case .step(var step) = turn.work[item]
+			else { continue }
+			step.end(with: result)
+			turn.work[item] = .step(step)
+		}
+		return turn
+	}
+}
+
 func milliseconds(_ duration: Duration) -> String {
 	let (seconds, attoseconds) = duration.components
 	return String(format: "%.3f", Double(seconds) * 1_000 + Double(attoseconds) / 1e15)
@@ -127,8 +145,21 @@ func fingerprint(_ words: [String]) -> String {
 	shown.append(written)
 	rows.append(Row(what: "a reply's frame (\(reply.count) of them)", swift: swiftReply, core: coreReply))
 
-	// An entry written, and a status in which one agent changed.
-	rows.append(Row(what: "an entry written", swift: try times(rounds) { today.receive(try decoded(entry)) }, core: try times(rounds) { _ = try shared.read(frame: entry) }))
+	// An entry written: today all turns are built anew; with the shared core, only those it tells changed.
+	var bounds = shared.view().turns
+	let swiftEntry = try times(rounds) { today.receive(try decoded(entry)) }
+	let coreEntry = try times(rounds) {
+		for change in try shared.read(frame: entry).changes {
+			guard case .turns(let from, let told) = change else { continue }
+			bounds.replaceSubrange(Int(from)..., with: told)
+			_ = built(bounds[Int(from)...], entries: today.entries)
+		}
+	}
+	rows.append(Row(what: "an entry written, its turns built", swift: swiftEntry, core: coreEntry))
+	// The turns from the core's bounds are the turns Swift builds today, whole.
+	let words = { (turns: [Turn]) in turns.map { String(reflecting: $0) } }
+	shown.append(Shown(what: "turns", today: words(Turn.turns(of: today.entries)), shared: words(built(shared.view().turns[...], entries: today.entries))))
+	// A status in which one agent changed.
 	rows.append(Row(what: "a status, one of all agents changed, \(status.count / 1024) KB", swift: try times(rounds) { today.receive(try decoded(status)) }, core: try times(rounds) { _ = try shared.read(frame: status) }))
 
 	shown.append(Shown(what: "entries, at the end", today: today.entries.map(\.id), shared: shared.view().entries.map(\.id)))
