@@ -5566,15 +5566,18 @@ extension Wire {
 		public var maxReassembledFrameBytes: Int?
 		/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 		public var supportsBashExcludeFromContext: Bool?
+		/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
+		public var supportsRemoveWaitingMessage: Bool?
 		/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 		public var supportsEditQueuedMessage: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
 			self.maxReassembledFrameBytes = maxReassembledFrameBytes
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
+			self.supportsRemoveWaitingMessage = supportsRemoveWaitingMessage
 			self.supportsEditQueuedMessage = supportsEditQueuedMessage
 		}
 
@@ -5585,6 +5588,7 @@ extension Wire {
 			self.maxFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxFrameBytes")
 			self.maxReassembledFrameBytes = try object.decodeIfPresent(Int.self, forKey: "maxReassembledFrameBytes")
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
+			self.supportsRemoveWaitingMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsRemoveWaitingMessage")
 			self.supportsEditQueuedMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsEditQueuedMessage")
 		}
 
@@ -5596,6 +5600,7 @@ extension Wire {
 			try object.encodeIfPresent(maxFrameBytes, forKey: "maxFrameBytes")
 			try object.encodeIfPresent(maxReassembledFrameBytes, forKey: "maxReassembledFrameBytes")
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
+			try object.encodeIfPresent(supportsRemoveWaitingMessage, forKey: "supportsRemoveWaitingMessage")
 			try object.encodeIfPresent(supportsEditQueuedMessage, forKey: "supportsEditQueuedMessage")
 		}
 	}
@@ -8744,6 +8749,24 @@ extension Wire {
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(message, forKey: "message")
 				try object.encode(queue, forKey: "queue")
+			}
+		}
+
+		/// Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+		public struct RemoveWaitingMessage: WireCommand {
+			public typealias Response = Wire.RemoveQueuedMessageResult
+			public static let name = "remove_waiting_message"
+			/// The number the client sent the message with.
+			public var submission: String
+
+			public init(submission: String) {
+				self.submission = submission
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(submission, forKey: "submission")
 			}
 		}
 

@@ -365,8 +365,13 @@ describe("RPC queued-message editing", () => {
 				const ready = await next(frame => frame.type === "ready", "Fixture never became ready");
 				// RPC mode refuses edits of numbered messages, and its ready frame does not offer them.
 				expect(ready).not.toHaveProperty("supportsEditQueuedMessage");
+				expect(ready).not.toHaveProperty("supportsRemoveWaitingMessage");
 				await send({ id: "edit", type: "edit_queued_message", submission: "s1", message: "changed" });
 				expect(await next(isResponse("edit"), "edit_queued_message never responded")).toMatchObject({
+					success: false,
+				});
+				await send({ id: "remove", type: "remove_waiting_message", submission: "s1" });
+				expect(await next(isResponse("remove"), "remove_waiting_message never responded")).toMatchObject({
 					success: false,
 				});
 				await send({ id: "start", type: "prompt", message: "start a long turn" });

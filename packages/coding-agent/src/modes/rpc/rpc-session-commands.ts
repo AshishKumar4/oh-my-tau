@@ -237,7 +237,7 @@ export function applyRpcQueueModeCommand(session: AgentSession, command: RpcQueu
 }
 
 /**
- * Build the `remove_queued_message` response within `maxBytes`. The message is already removed,
+ * Build the `remove_queued_message` (or `remove_waiting_message`) response within `maxBytes`. The message is already removed,
  * so an oversized response must not become a transport-limit error that loses it: its images are
  * omitted instead (`imagesDropped`).
  */
@@ -245,14 +245,12 @@ export function fitRemoveQueuedMessageResponse(
 	id: string | undefined,
 	removed: RestoredQueuedMessage | undefined,
 	maxBytes: number,
+	command: "remove_queued_message" | "remove_waiting_message" = "remove_queued_message",
 ): RpcResponse {
-	const response = (data: RpcRemoveQueuedMessageResult): RpcResponse => ({
-		id,
-		type: "response",
-		command: "remove_queued_message",
-		success: true,
-		data,
-	});
+	const response = (data: RpcRemoveQueuedMessageResult): RpcResponse =>
+		command === "remove_waiting_message"
+			? { id, type: "response", command, success: true, data }
+			: { id, type: "response", command, success: true, data };
 	if (!removed?.images) return response({ removed: removed !== undefined });
 	const full = response({ removed: true, images: removed.images });
 	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });

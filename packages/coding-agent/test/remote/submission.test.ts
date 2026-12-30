@@ -18,6 +18,7 @@ import { SessionServer } from "@oh-my-pi/pi-coding-agent/remote/session-server";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { submissionOf } from "@oh-my-pi/pi-coding-agent/session/taken-messages";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -829,11 +830,67 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		});
 	}
 
-	it("says in its ready frame that it changes waiting messages", async () => {
+	it("says in its ready frame that it changes and removes waiting messages by their numbers", async () => {
 		await setUp();
 		await start(SessionManager.create(home.path(), home.path()), new Script());
 		const client = new Client();
-		expect(await client.next(frame => frame.type === "ready")).toMatchObject({ supportsEditQueuedMessage: true });
+		expect(await client.next(frame => frame.type === "ready")).toMatchObject({
+			supportsEditQueuedMessage: true,
+			supportsRemoveWaitingMessage: true,
+		});
+		client.close();
+	}, 30_000);
+
+	it("takes no edit and no removal without a number: unnumbered messages have none", async () => {
+		await setUp();
+		const script = new Script();
+		const { session } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "First", submission: "s0" });
+		await until(() => session.isStreaming, "the turn");
+		await client.call({ type: "steer", message: "Plain" });
+		for (const request of [
+			{ type: "remove_waiting_message" },
+			{ type: "remove_waiting_message", submission: "" },
+			{ type: "edit_queued_message", message: "Changed" },
+		]) {
+			expect((await client.call(request)).answer).toMatchObject({ success: false });
+		}
+		expect(session.getQueuedMessages().steering).toEqual(["Plain"]);
+		open();
+		await until(() => !session.isStreaming, "the end of the turn");
+		client.close();
+	}, 30_000);
+
+	it("removes a waiting message by its number, wherever it waits, and not once the agent has it", async () => {
+		await setUp();
+		const script = new Script();
+		const { session, mock } = await start(SessionManager.create(home.path(), home.path()), script);
+		const { client } = await follower();
+		const open = script.gate();
+		await client.call({ type: "prompt", message: "First", submission: "s0" });
+		await until(() => session.isStreaming, "the turn");
+		// The same text twice: only the number tells them apart.
+		await client.call({ type: "steer", message: "Again", submission: "s1" });
+		await client.call({ type: "follow_up", message: "Again", submission: "s2" });
+		await client.call({ type: "follow_up", message: "Last", submission: "s3" });
+
+		const remove = async (submission: string) =>
+			(await client.call({ type: "remove_waiting_message", submission })).answer;
+		expect(await remove("s2")).toMatchObject({ success: true, data: { removed: true } });
+		expect(session.getWaitingMessages().map(({ message }) => submissionOf(message))).toEqual(["s1", "s3"]);
+		expect(session.taken.list().map(item => item.submission)).toEqual(["s1", "s3"]);
+		expect(await remove("s2")).toMatchObject({ success: true, data: { removed: false } });
+		expect(await remove("none")).toMatchObject({ success: true, data: { removed: false } });
+
+		// The agent takes s1 for its next request: from then on it stays.
+		const next = script.gate();
+		open();
+		await until(() => mock.calls.length === 2, "the next request");
+		expect(await remove("s1")).toMatchObject({ success: true, data: { removed: false } });
+		next();
+		await until(() => !session.isStreaming, "the end of the turn");
 		client.close();
 	}, 30_000);
 

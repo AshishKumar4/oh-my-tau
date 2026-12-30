@@ -5538,6 +5538,8 @@ type ReadyEvent struct {
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
+	// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
+	SupportsRemoveWaitingMessage *bool `json:"supportsRemoveWaitingMessage,omitempty"`
 	// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 	SupportsEditQueuedMessage *bool `json:"supportsEditQueuedMessage,omitempty"`
 }
@@ -5555,6 +5557,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
+	d.optional("supportsRemoveWaitingMessage", &out.SupportsRemoveWaitingMessage)
 	d.optional("supportsEditQueuedMessage", &out.SupportsEditQueuedMessage)
 	if d.err != nil {
 		return d.err
@@ -9456,6 +9459,19 @@ type RemoveQueuedMessageCommand struct {
 func (c Commands) RemoveQueuedMessage(ctx context.Context, p RemoveQueuedMessageCommand) (RemoveQueuedMessageResult, error) {
 	var out RemoveQueuedMessageResult
 	err := c.call(ctx, "remove_queued_message", p, 0, &out)
+	return out, err
+}
+
+// RemoveWaitingMessageCommand holds the parameters of "remove_waiting_message".
+type RemoveWaitingMessageCommand struct {
+	// The number the client sent the message with.
+	Submission string `json:"submission"`
+}
+
+// RemoveWaitingMessage sends "remove_waiting_message": Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+func (c Commands) RemoveWaitingMessage(ctx context.Context, p RemoveWaitingMessageCommand) (RemoveQueuedMessageResult, error) {
+	var out RemoveQueuedMessageResult
+	err := c.call(ctx, "remove_waiting_message", p, 0, &out)
 	return out, err
 }
 

@@ -1346,6 +1346,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it. */
+	supportsRemoveWaitingMessage?: boolean;
 	/** `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit. */
 	supportsEditQueuedMessage?: boolean;
 }
@@ -2024,6 +2026,11 @@ export interface RemoveQueuedMessageParams {
 	queue: QueuedMessageQueue;
 }
 
+export interface RemoveWaitingMessageParams {
+	/** The number the client sent the message with. */
+	submission: string;
+}
+
 export interface PromoteQueuedMessageParams {
 	message: string;
 }
@@ -2430,6 +2437,7 @@ export interface RpcWireCommands {
 	follow_up: { params: FollowUpParams; result: PromptAck };
 	edit_queued_message: { params: EditQueuedMessageParams; result: EditQueuedMessageResult };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
+	remove_waiting_message: { params: RemoveWaitingMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
 	abort: { params: undefined; result: undefined };
 	abort_and_prompt: { params: AbortAndPromptParams; result: undefined };
