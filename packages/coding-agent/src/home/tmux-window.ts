@@ -55,6 +55,10 @@ import {
 
 /** At most how often Home draws a pane anew, as its renderer draws frames: what the pane writes faster comes together. */
 const FRAME_MS = 16;
+/** For how long after something is typed into a pane what it writes is taken for the answer, and drawn at once. */
+const ANSWER_MS = 100;
+/** At most how often the answer is drawn: a pane that writes all the time must not be drawn for each piece. */
+const ANSWER_FRAME_MS = 3;
 /** How many seconds Home may fall behind a pane before tmux pauses it and Home takes a new picture. */
 const PAUSE_AFTER = 1;
 /** How Home's clients attach: of no size of their own. */
@@ -129,6 +133,8 @@ interface PaneState {
 	passing: { clipboard: boolean; passthrough: boolean };
 	redraw: Timer | undefined;
 	drawn: number;
+	/** When something was typed into it last. */
+	typed: number;
 }
 
 /** A view of the window: what it shows, where its program's copies go, and its hold on the window's size. */
@@ -445,6 +451,7 @@ export class TmuxWindow {
 		if (!terminal && typed.some(each => each.kind === "mouse")) return false;
 		const pieces = piecesOf(typed, terminal);
 		if (pieces.length === 0) return true;
+		if (state) this.#expectAnswer(state);
 		let delivery: Delivery;
 		try {
 			delivery = await deliver(
@@ -917,6 +924,7 @@ export class TmuxWindow {
 			passing: { clipboard: false, passthrough: false },
 			redraw: undefined,
 			drawn: 0,
+			typed: Number.NEGATIVE_INFINITY,
 			shown: {
 				ref: { id: this.paneIdOf(id), pid },
 				version,
@@ -955,14 +963,24 @@ export class TmuxWindow {
 			if (viewer.shows === id || (viewer.shows === undefined && visible.has(id))) viewer.copy(text, selections);
 	}
 
+	/** What the pane writes next can be the answer to a key: neither it nor what waits to be drawn waits for a frame. */
+	#expectAnswer(state: PaneState): void {
+		state.typed = performance.now();
+		if (!state.redraw) return;
+		clearTimeout(state.redraw);
+		state.redraw = undefined;
+		this.#changed(state);
+	}
+
 	/**
 	 * Tells the views at once when nothing came for a frame, as of the echo of a key; what comes within the frame after
-	 * it, once that frame is over.
+	 * it, once that frame is over. The answer to a key waits for no frame, also while the pane writes on.
 	 */
 	#changed(state: PaneState): void {
 		if (state.redraw) return;
 		const draw = () => state.version.set(state.version.peek() + 1);
-		const wait = state.drawn + FRAME_MS - performance.now();
+		const now = performance.now();
+		const wait = state.drawn + (now - state.typed < ANSWER_MS ? ANSWER_FRAME_MS : FRAME_MS) - now;
 		if (wait <= 0) {
 			state.drawn = performance.now();
 			return draw();
