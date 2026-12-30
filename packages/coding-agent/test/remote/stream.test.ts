@@ -139,6 +139,26 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 		expect(steps.length).toBeGreaterThan(5);
 	}, 60_000);
 
+	it("gives up a long command of a client that left, and gives its window back at once", async () => {
+		await using home = new Home();
+		const pane = await home.shell();
+		const wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+		const view = new ScreenClient(wire, "a");
+		view.open(pane, 60, 20);
+		await view.until(() => view.steps.some(step => step.sizes === true));
+		view.send([{ c: "run-shell 'sleep 30'", n: 1 }, { t: "echo typed-before-it-left" }], 0);
+		await Bun.sleep(300);
+		// The client goes: its service ends once all it changed is given back, not once the command would have ended.
+		const at = performance.now();
+		wire.child.stdin.end();
+		expect(
+			await Promise.race([wire.child.exited.then(() => "ended"), Bun.sleep(10_000).then(() => "still there")]),
+		).toBe("ended");
+		expect(performance.now() - at).toBeLessThan(10_000);
+		expect(await home.windowSize(pane.window)).toBe("100x30");
+		expect((await home.tmux(["list-clients"])).trim()).toBe("");
+	}, 60_000);
+
 	it("says beside its end what went nowhere once its window was gone", async () => {
 		await using home = new Home();
 		const pane = await home.shell();

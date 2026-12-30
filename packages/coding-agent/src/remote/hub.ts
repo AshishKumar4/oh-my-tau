@@ -204,7 +204,7 @@ export class HubClient {
 		const bytes = Buffer.byteLength(command);
 		this.#commandBytes += bytes;
 		let release: (() => void) | undefined;
-		const run = (pane: PaneRef) => {
+		const run = (pane: PaneRef, signal: AbortSignal) => {
 			this.#holds++;
 			const timer = setTimeout(() => release?.(), STEP_MS);
 			release = () => {
@@ -213,7 +213,7 @@ export class HubClient {
 				this.#holds--;
 				for (const each of this.#views.values()) each.drained();
 			};
-			return this.#hub.workspace.port(pane).run(command, pane);
+			return this.#hub.workspace.port(pane).run(command, pane, signal);
 		};
 		const ticket = this.#stream.act(run, to, view);
 		ticket.ran
@@ -314,6 +314,9 @@ export class HubClient {
 			for (const session of this.#open.values()) session.close();
 			const views = [...this.#views.values()];
 			for (const view of views) view.close();
+			// What it typed still reaches its panes; a command of its that runs, as a long `run-shell`, is given up, and
+			// those that wait run no more: nobody is there to hear how they went.
+			this.#stream.leave();
 			await Promise.all(views.map(view => view.closed));
 			await this.#stream.close();
 		})();
