@@ -25,8 +25,13 @@ process.env.TMUX_TMPDIR = tmuxFolder;
 // server too, not process.env as changed above, which node's child_process and Bun.$ give. Bun.spawn gives it as well.
 type Spawning = [command: unknown, options?: unknown];
 function withEnvironment([command, options]: Spawning): Spawning {
-	if (Array.isArray(command)) return [command, { env: process.env, ...(options as object | undefined) }];
-	return [{ env: process.env, ...(command as object) }];
+	return Array.isArray(command) ? [command, environed(options)] : [environed(command)];
+}
+/** `options` with process.env where they give no `env`, or an `env` of undefined. */
+function environed(options: unknown): object {
+	const given: { env?: unknown } = { ...(options as object | undefined) };
+	given.env ??= process.env;
+	return given;
 }
 const spawning = {
 	spawn: Bun.spawn as (...args: Spawning) => unknown,

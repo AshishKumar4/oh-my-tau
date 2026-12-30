@@ -263,6 +263,27 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
+		"lists no server whose socket folder tmux would not use by label: a link to a folder, or one open to others",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "--", "cat"]);
+			const folder = path.dirname(lab.socket());
+			expect(await lab.windows()).toHaveLength(1);
+			// tmux takes the folder as it stands, as lstat sees it.
+			fs.mkdirSync(lab.path("linked"));
+			fs.symlinkSync(folder, path.join(lab.path("linked"), path.basename(folder)));
+			expect((await lab.call("windows", [], { ...lab.env, TMUX_TMPDIR: lab.path("linked") })).value).toEqual([]);
+			fs.chmodSync(folder, 0o707);
+			try {
+				expect((await lab.call("windows")).value).toEqual([]);
+			} finally {
+				fs.chmodSync(folder, 0o700);
+			}
+		},
+		TEST_MS,
+	);
+
+	it(
 		"starts nothing, and reaches no other server, once the folder of TMUX_TMPDIR is gone",
 		async () => {
 			await using lab = new Lab();

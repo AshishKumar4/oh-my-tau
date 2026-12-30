@@ -26,6 +26,7 @@ import { allFieldsOf, fieldsOf, formatOf, namedOf, PICTURE, pictureCommands, scr
 import { SIZED_BY, SIZER, WindowSize } from "./tmux-size";
 import {
 	ChangedError,
+	checkFolder,
 	checkVersion,
 	EndedError,
 	commandLine,
@@ -476,7 +477,7 @@ export class TmuxWindow {
 		const groups = making === undefined ? commandGroups(written) : [making];
 		if (!groups) throw new Error(`This needs tmux itself: ${written}`);
 		await this.#ready();
-		const runner = this.#freeRunner() ?? this.#startRunner();
+		const runner = this.#freeRunner() ?? (await this.#startRunner());
 		const { window, pane: id } = this.#tmuxOf(pane.id);
 		const known = making !== undefined || laysOut(written);
 		const ran = await runWritten(
@@ -509,9 +510,11 @@ export class TmuxWindow {
 	}
 
 	/** A client the user's commands run on: of its session, with no output, Home's own, until it or the window ends. */
-	#startRunner(): TmuxControl {
+	async #startRunner(): Promise<TmuxControl> {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
+		// The folder of its socket, as tmux checks it by label, before Home attaches by the socket.
+		await checkFolder(this.target.server);
 		const runner = new TmuxControl(
 			[
 				binary,
@@ -679,6 +682,8 @@ export class TmuxWindow {
 				"This window sends what is typed to all its panes (synchronize-panes), which Home would not show: open it in tmux",
 			);
 		this.#layoutFrom(known, ownPanes);
+		// The folder of its socket, as tmux checks it by label, before Home attaches by the socket.
+		await checkFolder(target.server);
 		const control = new TmuxControl(
 			[
 				binary,
