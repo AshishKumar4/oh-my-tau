@@ -49,7 +49,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		return `${path}:${start}-${start + limit - 1}`;
 	};
 	const readToolText = async path => {
-		const res = await globalThis.__omp_call_tool__("read", { path });
+		const res = await globalThis.__omp_call_tool__("__native_tool__", { name: "read", args: { path } });
 		return res && typeof res === "object" && "text" in res ? res.text : res;
 	};
 	// Delegated reads ask for `:raw`, which the bridge returns whole: no row prefixes, pages or cut lines.
@@ -72,7 +72,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		// Schemes without an on-disk root (agent://, out://, ssh://, …) go through the write tool.
 		if (!shouldDelegateRead(path)) return callHelper("writeFile", path, data);
 		if (typeof data !== "string") throw new TypeError(`write() to ${path} expects string data`);
-		await globalThis.__omp_call_tool__("write", { path, content: data });
+		await globalThis.__omp_call_tool__("__native_tool__", { name: "write", args: { path, content: data } });
 		return path;
 	};
 	const env = (key, value) => callHelper("env", key, value);
@@ -184,7 +184,10 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	// `published` is the unannotated file, which a query parses as `agent://<id>/<path>` extraction does.
 	const outputSource = async id => {
 		const path = `agent://${id}`;
-		const located = await globalThis.__omp_call_tool__("read", { path: `${path}:raw:1-1` });
+		const located = await globalThis.__omp_call_tool__("__native_tool__", {
+			name: "read",
+			args: { path: `${path}:raw:1-1` },
+		});
 		const filePath = located?.details?.resolvedPath;
 		const published = typeof filePath === "string" ? await callHelper("read", filePath) : undefined;
 		if (published !== undefined) {
@@ -306,10 +309,9 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		}
 
 		async send(message) {
-			return await globalThis.__omp_call_tool__("write", {
-				path: this.handle,
-				content: String(message),
-				i: "Messaging agent",
+			return await globalThis.__omp_call_tool__("__native_tool__", {
+				name: "write",
+				args: { path: this.handle, content: String(message), i: "Messaging agent" },
 			});
 		}
 

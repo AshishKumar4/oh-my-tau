@@ -111,7 +111,12 @@ describe("python prelude", () => {
 		}));
 		expect(output).toBe("resource contents\n");
 		expect(requests).toEqual([
-			{ session: "test-session", run: "run", name: "read", args: { path: "mcp://server/resource:raw:10-14" } },
+			{
+				session: "test-session",
+				run: "run",
+				name: "__native_tool__",
+				args: { name: "read", args: { path: "mcp://server/resource:raw:10-14" } },
+			},
 		]);
 	});
 

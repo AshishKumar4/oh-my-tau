@@ -35,6 +35,8 @@
 - On Linux, when memory runs out, the kernel kills the commands, eval kernels and debug adapters omp started rather than omp itself (their `oom_score_adj` is raised to 1000)
 - The shared omp daemon runs in a systemd user scope of its own where a user manager is running, so systemd-oomd or a closed terminal ending the session that started it no longer ends the daemon every session uses
 - A tool that kills a session's process tree no longer takes down the shared omp daemon that other sessions use: the daemon starts outside the tree of the session that started it
+- A session file deleted while the session runs is written again at the next save, instead of every later turn going into the deleted file and vanishing
+- Eval's `read()`, `write()` and `output()` work in the Claude Code and Gemini CLI tool modes, where they failed with `file_path must be absolute path to the file to read` for internal URLs and agents' results
 - Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 
 ## [19.4.5] - 2026-12-05
