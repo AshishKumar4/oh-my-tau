@@ -180,6 +180,18 @@ export function commandGroups(written: string): string[] | undefined {
 	return groups.map(group => group.join(" ; "));
 }
 
+/** Commands whose outcome on the layout is known: they split, close or resize a pane, and wait for nothing. */
+const LAYS_OUT: ReadonlySet<string> = new Set(["split-window", "kill-pane", "resize-pane"]);
+
+/**
+ * Whether `written` is one command that lays out the panes as Home knows it to: how the window is laid out after it is
+ * that command's doing, which Home makes its own.
+ */
+export function laysOut(written: string): boolean {
+	const commands = commandList(written);
+	return commands?.length === 1 && LAYS_OUT.has(commands[0]!.name);
+}
+
 /** Commands that make a window, which tmux then makes the current one of the session for all its clients. */
 const MAKES_WINDOW: ReadonlySet<string> = new Set(["new-window", "break-pane"]);
 

@@ -127,29 +127,19 @@ export function sgrPair(style: (text: string) => string): [string, string] {
 	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
 }
 
-/** Attribute SGR codes (bold, faint, italic, blink, inverse, hidden, strike, overline); underline is kept apart. */
-const ATTRIBUTE_CODES: ReadonlySet<number> = new Set([1, 2, 3, 5, 6, 7, 8, 9, 53]);
+/** Attribute SGR codes (bold, faint, italic, underline, blink, inverse, hidden, strike, overline). */
+const ATTRIBUTE_CODES: ReadonlySet<number> = new Set([1, 2, 3, 4, 5, 7, 8, 9, 53]);
 
-/** Attribute-off codes with the attribute codes each turns off: 22 ends bold and faint, 25 both blinks. */
-const ATTRIBUTE_ON: Readonly<Record<number, readonly number[]>> = {
-	22: [1, 2],
-	23: [3],
-	25: [5, 6],
-	27: [7],
-	28: [8],
-	29: [9],
-	55: [53],
-};
+/** Attribute-off codes with the attribute code each turns off (22 is handled apart: it ends both 1 and 2). */
+const ATTRIBUTE_ON: Readonly<Record<number, number>> = { 23: 3, 24: 4, 25: 5, 27: 7, 28: 8, 29: 9, 55: 53 };
 
 /**
  * The SGR state in effect after a run of styled text: foreground, background,
- * underline with its style and color, and attributes, each as the SGR parameters that set it.
+ * underline color and attributes, each as the SGR parameters that set it.
  */
 export class SgrState {
 	#fg: string | undefined;
 	#bg: string | undefined;
-	/** `4`, `21` for a double one as tmux and terminals read it, or `4:<style>` for a curly, dotted or other. */
-	#underline: string | undefined;
 	#underlineColor: string | undefined;
 	readonly #attributes = new Set<number>();
 
@@ -164,13 +154,9 @@ export class SgrState {
 		return this;
 	}
 
-	/**
-	 * Apply the parameters of one SGR sequence. False when some of them set what it does not keep, such as a font, or
-	 * are cut short: the state then tells less than the terminal shows.
-	 */
-	apply(params: string): boolean {
+	/** Apply the parameters of one SGR sequence. */
+	apply(params: string): void {
 		const parts = params.split(";");
-		let isTold = true;
 		for (let i = 0; i < parts.length; i++) {
 			const raw = parts[i]!;
 			if (raw.includes(":")) {
@@ -178,8 +164,7 @@ export class SgrState {
 				if (head === 38) this.#fg = raw;
 				else if (head === 48) this.#bg = raw;
 				else if (head === 58) this.#underlineColor = raw;
-				else if (head === 4) this.#underline = raw === "4:0" ? undefined : raw;
-				else isTold = false;
+				else if (head === 4) this.#attributes.add(4);
 				continue;
 			}
 			const code = raw === "" ? 0 : Number(raw);
@@ -187,7 +172,7 @@ export class SgrState {
 			else if (code === 38 || code === 48 || code === 58) {
 				const mode = parts[i + 1];
 				const extra = mode === "5" ? 2 : mode === "2" ? 4 : 0;
-				if (extra === 0 || i + extra >= parts.length) return false;
+				if (extra === 0 || i + extra >= parts.length) break;
 				const value = parts.slice(i, i + extra + 1).join(";");
 				if (code === 38) this.#fg = value;
 				else if (code === 48) this.#bg = value;
@@ -198,19 +183,18 @@ export class SgrState {
 			else if (code === 59) this.#underlineColor = undefined;
 			else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) this.#fg = raw;
 			else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) this.#bg = raw;
-			else if (code === 4 || code === 21) this.#underline = raw;
-			else if (code === 24) this.#underline = undefined;
 			else if (ATTRIBUTE_CODES.has(code)) this.#attributes.add(code);
-			else if (ATTRIBUTE_ON[code] !== undefined) for (const on of ATTRIBUTE_ON[code]) this.#attributes.delete(on);
-			else isTold = false;
+			else if (code === 21) this.#attributes.delete(4);
+			else if (code === 22) {
+				this.#attributes.delete(1);
+				this.#attributes.delete(2);
+			} else if (ATTRIBUTE_ON[code] !== undefined) this.#attributes.delete(ATTRIBUTE_ON[code]);
 		}
-		return isTold;
 	}
 
 	reset(): void {
 		this.#fg = undefined;
 		this.#bg = undefined;
-		this.#underline = undefined;
 		this.#underlineColor = undefined;
 		this.#attributes.clear();
 	}
@@ -220,16 +204,8 @@ export class SgrState {
 		return (
 			this.#fg === undefined &&
 			this.#bg === undefined &&
-			this.#underline === undefined &&
 			this.#underlineColor === undefined &&
 			this.#attributes.size === 0
-		);
-	}
-
-	/** Whether a blank shows in this state: on a background, underlined, inverse, struck or overlined. */
-	get marksBlank(): boolean {
-		return (
-			this.#bg !== undefined || this.#underline !== undefined || [7, 9, 53].some(code => this.#attributes.has(code))
 		);
 	}
 
@@ -240,9 +216,7 @@ export class SgrState {
 
 	/** One SGR sequence re-establishing the whole state ("" when plain). */
 	open(): string {
-		const attributes: [number, string][] = [...this.#attributes].map(code => [code, String(code)]);
-		if (this.#underline !== undefined) attributes.push([4, this.#underline]);
-		const params = attributes.sort(([a], [b]) => a - b).map(([, param]) => param);
+		const params: string[] = [...this.#attributes].sort((a, b) => a - b).map(String);
 		if (this.#fg !== undefined) params.push(this.#fg);
 		if (this.#bg !== undefined) params.push(this.#bg);
 		if (this.#underlineColor !== undefined) params.push(this.#underlineColor);

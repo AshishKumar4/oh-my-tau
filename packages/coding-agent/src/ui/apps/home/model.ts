@@ -12,19 +12,14 @@ import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
-import {
-	InputStream,
-	LeftError,
-	LostError,
-	NoCommandError,
-	type Ticket,
-} from "../../../home/input-stream";
+import { InputStream, LeftError, LostError, NoCommandError, type Ticket } from "../../../home/input-stream";
 import { keyName } from "../../../home/tmux-input";
 import type { Binding } from "../../../home/tmux-keys";
 import { ChangedError, EndedError } from "../../../home/tmux-server";
 import {
 	type Answer,
 	BACK_KEY,
+	isSamePane,
 	type PaneRef,
 	type PassCopy,
 	type TerminalPane,
@@ -300,14 +295,14 @@ interface WindowInput {
 type Waiting = { readonly input: WindowInput; readonly into: Into } | { readonly press: true };
 
 /**
- * The user's last command, until a frame showed its outcome: what they do meanwhile goes behind it. `shows` is the
- * window whose frame shows it, from tmux's answer; null for any frame, of a command that failed or moved nothing;
- * undefined until it settled.
+ * The user's last command, until a frame showed its outcome: what they do meanwhile goes behind it. `shows` is where
+ * tmux answered it has the keys, the window and its pane by id and process, which a frame shows; null for any frame,
+ * of a command that failed or moved nothing; undefined until it settled.
  */
 interface Behind {
 	readonly ticket: Ticket;
 	readonly from: string;
-	shows?: string | null;
+	shows?: { readonly key: string; readonly pane: PaneRef } | null;
 }
 
 /** The first frame of a window, which what the user did there before it waits for: it shows where the keys are. */
@@ -545,7 +540,9 @@ export class HomeModel {
 
 	/**
 	 * A frame of `pane` went out: the user's last command whose outcome it shows, drawn after it settled, is behind
-	 * them; so is the first frame of a window that waited for one.
+	 * them; so is the first frame of a window that waited for one. It shows the outcome with the pane tmux answered
+	 * active, by id and process; or with another, once the window as tmux listed it after the command has another
+	 * active, by someone else's doing since or as that pane ended: what the user sees is what they act on then.
 	 */
 	#shownOutcome(pane: Shown | undefined): void {
 		const first = this.#firstFrame;
@@ -554,9 +551,14 @@ export class HomeModel {
 			first.settle(pane.screen.activeSeen());
 		}
 		const behind = this.#behind;
-		if (!behind) return;
-		const isDrawnAfter = this.#composedAfter === behind;
-		if (isDrawnAfter && (behind.shows === null || behind.shows === pane?.key)) this.#behind = undefined;
+		if (!behind || this.#composedAfter !== behind || behind.shows === undefined) return;
+		const { shows } = behind;
+		const isShown =
+			shows === null ||
+			(shows.key === pane?.key &&
+				(isSamePane(pane.screen.activeSeen(), shows.pane) ||
+					!isSamePane(pane.screen.window.layout().active, shows.pane)));
+		if (isShown) this.#behind = undefined;
 	}
 
 	/**
@@ -600,12 +602,12 @@ export class HomeModel {
 	#track(ticket: Ticket, shown: Shown): void {
 		const behind: Behind = { ticket, from: shown.key };
 		this.#behind = behind;
-		const settle = (shows: string | null) => {
+		const settle = (shows: Behind["shows"]) => {
 			behind.shows = shows;
 			if (this.#behind === behind) this.#shown.peek()?.screen.redraw();
 		};
 		ticket.ran.then(
-			answer => settle(answer.terminal),
+			answer => settle({ key: answer.terminal, pane: answer.pane }),
 			() => settle(null),
 		);
 	}
@@ -886,7 +888,7 @@ export class HomeModel {
 		if (!shown || shown.key !== key) return;
 		// A command of another window that the user left behind: what they do here is for what they see here.
 		const behind = this.#behind;
-		if (behind && behind.from !== key && behind.shows !== key) this.#behind = undefined;
+		if (behind && behind.from !== key && behind.shows?.key !== key) this.#behind = undefined;
 		this.focus.set("window");
 		shown.screen.takeRoom();
 		// tmux's `last-window` goes by the windows the user went into, in their session.

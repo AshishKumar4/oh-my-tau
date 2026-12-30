@@ -319,8 +319,7 @@ interface Words {
 	readonly answer: string;
 	readonly refused: string;
 	readonly end: string;
-	/** The session's current window before what the user wrote ran, and the replies of that around it. */
-	readonly noted: string;
+	/** The replies around what the user wrote. */
 	readonly start: string;
 	readonly stop: string;
 	/** The window a command of the user's made, as it names it. */
@@ -333,7 +332,6 @@ function wordsOf({ name, step }: Stepping): Words {
 		answer: word("answer"),
 		refused: word("refused"),
 		end: word("done"),
-		noted: word("noted"),
 		start: word("start"),
 		stop: word("stop"),
 		made: word("made"),
@@ -368,8 +366,8 @@ function ranOf(replies: readonly Reply[], answerWords: string, refusedWords: str
 
 /**
  * Runs `commandsOf`, Home's own with their targets put in, on the pane `target` names, with its session and window, as
- * one step behind the same guard as typing, then `after`; answers where `window` has the keys after them, none when it
- * ended with them.
+ * one step behind the same guard as typing, between `before` and `after`; answers where `window` has the keys after
+ * them, none when it ended with them.
  */
 export async function runOwn(
 	control: TmuxControl,
@@ -378,10 +376,12 @@ export async function runOwn(
 	target: string,
 	window: string,
 	commandsOf: readonly (readonly string[])[],
+	before: readonly string[] = [],
 	after: readonly string[] = [],
 ): Promise<Ran> {
 	const words = wordsOf(stepping);
 	const lines = [
+		...before,
 		commandText([
 			"if-shell",
 			"-F",
@@ -402,13 +402,15 @@ export async function runOwn(
 /**
  * Runs `groups`, the commands of a key of the user's tmux a line a group, for the user at `pane` of `session`'s window
  * `window`, as tmux runs them for a client with that pane before it: sourced from a file of Home's own with that pane
- * as theirs (`source-file -t`), while it runs the program Home saw. Nothing of the session is borrowed for it, nor put
- * back after. `before` and `after` go on either side, each a line of its own, so that an error in what the user wrote
- * ends no more than its own group; what tmux could not read of it, `errors` hears of, by the file's name. Answers where
- * tmux has the keys after it, for a client that had that pane before it: in the window that a command which names it
- * made, `made`; in the session's current window, if what ran changed it; else in `window`, if it is still there: in
- * the pane it made the active one, else in that pane. tmux may take its time, as for a script; `signal` gives up on
- * it, ending `control`.
+ * as theirs (`source-file -t`), each group only while that pane is still in that window and runs the program Home saw,
+ * as tmux finds them just before the group runs, with `around.first` before it and `around.last` right after it, as
+ * one with it. Nothing of the session is borrowed for it, nor put back after. `after` goes after all of it, each a line
+ * of its own, so that an error in what the user wrote ends no more than its own group; what tmux could not read of it,
+ * `errors` hears of, by the file's name. Answers where tmux has
+ * the keys after it (CONTRACT 3b): in the window that a command which names it made, `made`; else in `window`, at the
+ * pane active there, if that window is still there; none when it is not. What the session's current window does
+ * meanwhile is never taken for the command's doing. tmux may take its time, as for a script; `signal` gives up on it,
+ * ending `control`.
  */
 export async function runWritten(
 	control: TmuxControl,
@@ -417,7 +419,7 @@ export async function runWritten(
 	session: string,
 	window: string,
 	groups: readonly string[],
-	before: readonly string[],
+	around: { readonly first: readonly string[]; readonly last: readonly string[] },
 	after: readonly string[],
 	errors: Map<string, string>,
 	signal?: AbortSignal,
@@ -428,28 +430,28 @@ export async function runWritten(
 	const opened = fs.openSync(file, "wx", 0o600);
 	try {
 		try {
-			fs.writeFileSync(opened, `${groups.join("\n")}\n`);
-		} finally {
-			fs.closeSync(opened);
-		}
-		const lines = [
-			commandText(["display-message", "-p", "-t", session, `${words.noted} #{window_id}`]),
-			commandText(["display-message", "-p", "-t", `${session}:${window}`, `${words.noted}-pane #{pane_id}`]),
-			...before,
-			commandText(["display-message", "-p", words.start]),
-			commandText([
+			// Each group in braces, which tmux parses with the file: what it cannot read of one is still told by its line.
+			const guard = commandText([
 				"if-shell",
 				"-F",
 				"-t",
 				target,
-				typingGuard(pane.pid),
-				commandText(["source-file", "-t", target, file]),
-				commandText(["display-message", "-p", words.refused]),
-			]),
+				all(`#{==:#{window_id},${window}}`, typingGuard(pane.pid)),
+			]);
+			const refused = commandText(["display-message", "-p", words.refused]);
+			const guarded = groups.map(
+				group => `${guard} { ${[...around.first, group, ...around.last].join(" ; ")} } { ${refused} }`,
+			);
+			fs.writeFileSync(opened, `${guarded.join("\n")}\n`);
+		} finally {
+			fs.closeSync(opened);
+		}
+		const lines = [
+			commandText(["display-message", "-p", words.start]),
+			commandText(["source-file", "-t", target, file]),
 			commandText(["display-message", "-p", words.stop]),
 			...after,
-			commandText(["display-message", "-p", "-t", session, `${words.answer} session ${ANSWER}`]),
-			commandText(["display-message", "-p", "-t", `${session}:${window}`, `${words.answer} window ${ANSWER}`]),
+			commandText(["display-message", "-p", "-t", `${session}:${window}`, `${words.answer} ${ANSWER}`]),
 			commandText(["display-message", "-p", words.end]),
 		];
 		const give = () => control.abandon("Given up, as its window was left");
@@ -457,7 +459,7 @@ export async function runWritten(
 		signal?.addEventListener("abort", give, { once: true });
 		try {
 			const replies = await control.send(lines.join("\n"), upToEnd(words.end), { patient: true });
-			const ran = writtenRan(replies, words, window, pane);
+			const ran = writtenRan(replies, words, window);
 			const unread = errors.get(file);
 			errors.delete(file);
 			return unread === undefined ? ran : { answer: undefined, refused: false, refusal: unread };
@@ -470,41 +472,22 @@ export async function runWritten(
 }
 
 /** What the user's commands did, from the replies of {@link runWritten}. */
-function writtenRan(
-	replies: readonly Reply[],
-	words: Words,
-	window: string,
-	pane: { readonly id: string; readonly pid: number },
-): Ran & { readonly made?: boolean } {
-	const first = (word: string) => replies.find(reply => reply.lines[0]?.startsWith(`${word} `));
-	if (replies.some(reply => reply.lines[0] === words.refused)) return { answer: undefined, refused: true };
-	const answerOf = (line: string | undefined): TmuxAnswer | undefined => {
-		const [window = "", pane = "", pid = "", zoomed = ""] = (line ?? "").split(" ");
+function writtenRan(replies: readonly Reply[], words: Words, window: string): Ran & { readonly made?: boolean } {
+	const lines = replies.flatMap(reply => reply.lines);
+	if (lines.includes(words.refused)) return { answer: undefined, refused: true };
+	const answerOf = (word: string): TmuxAnswer | undefined => {
+		const [window = "", pane = "", pid = "", zoomed = ""] = (
+			lines.find(line => line.startsWith(`${word} `))?.slice(word.length + 1) ?? ""
+		).split(" ");
 		return window && pane ? { window, pane, pid: Number(pid), zoomed: zoomed === "1" } : undefined;
 	};
-	const rest = (word: string) => first(word)?.lines[0]?.slice(word.length + 1);
-	const noted = rest(words.noted);
-	const activeBefore = rest(`${words.noted}-pane`);
-	const inSession = answerOf(rest(`${words.answer} session`));
-	const inWindow = answerOf(rest(`${words.answer} window`));
-	const made = answerOf(
-		replies
-			.flatMap(reply => reply.lines)
-			.find(line => line.startsWith(`${words.made} `))
-			?.slice(words.made.length + 1),
-	);
+	const made = answerOf(words.made);
+	const inWindow = answerOf(words.answer);
 	// What the user's commands said against them, between the guard and its end.
 	const start = replies.findIndex(reply => reply.lines[0] === words.start);
 	const stop = replies.findIndex(reply => reply.lines[0] === words.stop);
 	const failed = replies.slice(start + 1, stop < 0 ? replies.length : stop).find(reply => !reply.ok);
-	// In the window: the pane what ran made the active one, or the pane it ran for, as if that had been the active one.
-	const stayed =
-		inWindow?.window !== window
-			? undefined
-			: inWindow.pane !== activeBefore
-				? inWindow
-				: { ...inWindow, pane: pane.id, pid: pane.pid };
-	const answer = made ?? (inSession && inSession.window !== noted ? inSession : stayed);
+	const answer = made ?? (inWindow?.window === window ? inWindow : undefined);
 	const refusal = failed && (failed.lines.join(" ").trim() || "tmux refused it");
 	return { answer, refused: false, ...(refusal ? { refusal } : {}), ...(made ? { made: true } : {}) };
 }

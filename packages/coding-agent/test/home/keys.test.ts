@@ -459,4 +459,188 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		},
 		TEST_MS,
 	);
+
+	it(
+		"pastes right after the prefix while the keys are read, and Enter behind the paste goes after it",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"pastes",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("PASTES"),
+			]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("pastes");
+			await home.open();
+			await until(() => pty.sees("PASTES"), "the program");
+			// All in one: the prefix, a paste, Enter; the keys after the prefix are still being read.
+			pty.type(`${PREFIX}\x1b[200~pasted\x1b[201~\r`);
+			await until(() => showing(lab, "=work:", "pasted^M"), "the paste, then Enter");
+		},
+		TEST_MS,
+	);
+
+	it(
+		"runs each group of a key only while the pane in view still runs its program: none after a group respawned it",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key Y {\n  respawn-pane -k cat\n  send-keys -l TYPED\n}\n");
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"respawns",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("FIRST"),
+			]);
+			const pid = async () => (await lab.tmux(["display-message", "-p", "-t", "=work:", "#{pane_pid}"])).trim();
+			const first = await pid();
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("respawns");
+			await home.open();
+			await until(() => pty.sees("FIRST"), "the program");
+			pty.type(`${PREFIX}Y`);
+			await until(async () => (await pid()) !== first, "the pane respawned");
+			await Bun.sleep(800);
+			expect(await showing(lab, "=work:", "TYPED")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"types right after a split into the new pane, also while the window's own client has not heard of it yet",
+		async () => {
+			await using lab = new Lab();
+			// What tmux tells the window's own client reaches Home three seconds late; the user's commands run on another.
+			const real = Bun.which("tmux")!;
+			const bin = lab.path("bin");
+			const late = lab.path("late.ts");
+			fs.mkdirSync(bin);
+			fs.writeFileSync(
+				late,
+				"for await (const chunk of Bun.stdin.stream()) setTimeout(() => process.stdout.write(chunk), 3000);\n",
+			);
+			fs.writeFileSync(
+				`${bin}/tmux`,
+				`#!/bin/sh\ncase " $* " in *" -C "*no-output*) ;; *" -C "*) '${real}' "$@" | '${process.execPath}' '${late}'; exit ;; esac\nexec '${real}' "$@"\n`,
+				{ mode: 0o755 },
+			);
+			fs.writeFileSync(lab.path("tmux.conf"), "bind-key % split-window -h cat\n");
+			await lab.tmux([
+				"new-session",
+				"-d",
+				"-s",
+				"work",
+				"-n",
+				"splits",
+				"-x",
+				"120",
+				"-y",
+				"40",
+				"--",
+				...program("OLD"),
+			]);
+			await lab.tmux(["new-window", "-d", "-t", "=work:", "-n", "other", "--", "cat"]);
+			const ids = async () => (await panes(lab, "=work:splits")).map(pane => pane.split(" ")[0]!);
+			const [old] = await ids();
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty, undefined, { PATH: `${bin}:${lab.env.PATH}` });
+			await home.listing("splits");
+			await home.open();
+			await until(() => pty.sees("OLD"), "the program");
+			// The prefix, and Home's keys read for it.
+			pty.type(PREFIX);
+			await Bun.sleep(6500);
+			pty.type("%");
+			await until(async () => (await ids()).length === 2, "the split");
+			// Before the window's own client hears of the split: a frame drawn after tmux answered, as the sidebar changes.
+			await lab.tmux(["rename-window", "-t", "=work:other", "renamed"]);
+			await until(() => pty.sees("renamed"), "the sidebar's change");
+			pty.type("into-new");
+			const fresh = (await ids()).find(id => id !== old)!;
+			await until(() => showing(lab, fresh, "into-new"), "the typing in the new pane");
+			expect(await showing(lab, old!, "into-new")).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	it(
+		"keeps the layout the owner gave the panes while a key's script ran, as Home leaves",
+		async () => {
+			await using lab = new Lab();
+			fs.writeFileSync(lab.path("tmux.conf"), 'bind-key R run-shell "sleep 2"\n');
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "split", "-x", "120", "-y", "40", "--", "cat"]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=work:", "--", "cat"]);
+			await using pty = new Pty(160, 40);
+			await using home = new Home(lab, pty);
+			await home.listing("split");
+			await home.open();
+			await until(async () => (await windowState(lab, "=work:")) === "123x40 marked manual", "Home's size");
+			pty.type(`${PREFIX}R`);
+			await Bun.sleep(500);
+			// While the script runs, the owner moves the edge between the panes in a terminal of their own.
+			await lab.tmux(["resize-pane", "-t", "=work:.0", "-x", "30"]);
+			const theirs = await layoutOf(lab, "=work:");
+			await Bun.sleep(2500);
+			await home.quit();
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
+			expect(await layoutOf(lab, "=work:")).toBe(layoutText(tmuxResize(parseLayout(theirs)!, 120, 40)));
+		},
+		TEST_MS,
+	);
+
+	it(
+		"keeps the zoom as it lays the owner's panes out as before after an older Home gave back only the size",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "big", "-n", "big", "-x", "239", "-y", "65", "--", "cat"]);
+			await lab.tmux(["split-window", "-h", "-d", "-t", "=big:", "--", "cat"]);
+			const ids = (await panes(lab, "=big:")).map(pane => Number(pane.split(" ")[0]!.slice(1)));
+			await lab.tmux([
+				"select-layout",
+				"-t",
+				"=big:",
+				layoutText(parseLayout(`0000,239x65,0,0{82x65,0,0,${ids[0]},156x65,83,0,${ids[1]}}`)!),
+			]);
+			await lab.tmux(["resize-pane", "-Z", "-t", "=big:.0"]);
+			const before = await layoutOf(lab, "=big:");
+			await using pty = new Pty(180, 45);
+			let home = new Home(lab, pty);
+			await home.listing("big");
+			await home.open();
+			await until(async () => (await windowState(lab, "=big:")).startsWith("143x45 marked"), "Home's size");
+			home.child.kill("SIGKILL");
+			await home.child.exited;
+			await home[Symbol.asyncDispose]();
+			// What the installed Home does for a sizer that ended: the size and the policy back, its marks gone, no more.
+			await lab.tmux(["resize-window", "-t", "=big:", "-x", "239", "-y", "65"]);
+			await lab.tmux(["set-option", "-wu", "-t", "=big:", "window-size"]);
+			await lab.tmux(["set-option", "-wu", "-t", "=big:", "@omoi-home"]);
+			await lab.tmux(["set-option", "-wu", "-t", "=big:", "@omoi-sizer"]);
+			expect(await layoutOf(lab, "=big:")).not.toBe(before);
+			home = new Home(lab, pty);
+			await using _next = home;
+			await until(async () => (await layoutOf(lab, "=big:")) === before, "the owner's split back");
+			const zoomed = await lab.tmux(["display-message", "-p", "-t", "=big:", "#{window_zoomed_flag} #{pane_index}"]);
+			expect(zoomed.trim()).toBe("1 0");
+		},
+		TEST_MS,
+	);
 });

@@ -278,8 +278,9 @@ describe("a view of a pane over the wire", () => {
 		]);
 		expect(split).toEqual(await activeOf(home));
 		expect(split.pane.id).not.toBe(pane.id);
-		// From the view's pane, which is not the active one: it runs there, and the active pane stays as it was.
-		expect((await command("next-layout")).data).toMatchObject({ pane: named });
+		// From the view's pane, which is not the active one: it runs there, the active pane stays as it was, and the keys
+		// are there after it, in the window it ran in.
+		expect((await command("next-layout")).data).toMatchObject({ pane: split.pane });
 		expect(await activeOf(home)).toEqual(split);
 		// A new window: the answer names it, and the session's current window, which a client of the owner shows, stays.
 		const made = (await command("new-window")).data as Keys;
@@ -290,11 +291,12 @@ describe("a view of a pane over the wire", () => {
 		// Lists run whole, targets of their own too; what tmux refuses comes in its own words, and nothing of it runs.
 		await command("split-window -h \\; select-layout even-vertical");
 		expect(await panes()).toHaveLength(3);
-		// What changes the session's current window by itself does so for all of the session's clients, as in tmux.
+		// What changes the session's current window by itself does so for all of the session's clients, as in tmux; the
+		// keys stay in the window it ran in.
 		expect(
 			(await command(`select-window -t ${made.terminal.slice(made.terminal.lastIndexOf("@"))}`)).data,
 		).toMatchObject({
-			terminal: made.terminal,
+			terminal: split.terminal,
 		});
 		expect(await current()).toBe(made.terminal.slice(made.terminal.lastIndexOf("@")));
 		expect((await command("split-window \\; no-such-command")).error).toContain("unknown command");

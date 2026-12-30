@@ -20,7 +20,7 @@ import {
 	runWritten,
 	type Stepping,
 } from "./tmux-input";
-import { type Binding, commandGroups, detachedMaking, keyFactsOf, keyTableOf } from "./tmux-keys";
+import { type Binding, commandGroups, detachedMaking, keyFactsOf, keyTableOf, laysOut } from "./tmux-keys";
 import { panePlaces } from "./tmux-layout";
 import { fieldsOf, formatOf, PICTURE, pictureCommands, screenOf } from "./tmux-picture";
 import { SIZED_BY, SIZER, WindowSize } from "./tmux-size";
@@ -218,8 +218,12 @@ export class TmuxWindow {
 	/** What goes through it for a port while no view may hold it: it stays open for that. */
 	#leases = 0;
 	readonly #windows: TmuxWindows;
-	/** A client of its own for the user's commands, which may take their time: a script holds nothing else up. */
-	#runner: TmuxControl | undefined;
+	/**
+	 * Clients of its own for the user's commands, which may take their time: a script holds nothing else up. Each runs
+	 * one command at a time, so that giving up one, which ends its client, gives up no other; those free wait for more.
+	 */
+	readonly #runners = new Set<TmuxControl>();
+	#free: TmuxControl[] = [];
 	/** What tmux could not read of a file of the user's commands, by the file's name. */
 	readonly #unread = new Map<string, string>();
 	/** Names this window's steps, files and buffers apart from those of any other. */
@@ -457,9 +461,11 @@ export class TmuxWindow {
 	}
 
 	/**
-	 * Runs `written` for the user at `pane`, as tmux would for a client in its window, on a client of its own; a command
-	 * that makes a window and alone makes it the session's current one runs with that left as it is, and Home goes into
-	 * the window it made. `signal` gives up on it, ending that client.
+	 * Runs `written` for the user at `pane`, as tmux would for a client in its window, on a client of its own that runs
+	 * nothing else meanwhile; `signal` gives it up, ending that client. A command that makes a window and alone makes it
+	 * the session's current one runs with that left as it is, and Home goes into the window it made. How a command that
+	 * lays out the panes as Home knows lays them out is the sizers' own; after any other, a layout that changed is the
+	 * user's. Answers once the window's own client listed what came of it.
 	 */
 	async run(written: string, pane: PaneRef, signal?: AbortSignal): Promise<Answer> {
 		const stepping = this.#stepping();
@@ -467,8 +473,9 @@ export class TmuxWindow {
 		const groups = making === undefined ? commandGroups(written) : [making];
 		if (!groups) throw new Error(`This needs tmux itself: ${written}`);
 		await this.#ready();
-		const runner = this.#runner ?? this.#startRunner();
+		const runner = this.#freeRunner() ?? this.#startRunner();
 		const { window, pane: id } = this.#tmuxOf(pane.id);
+		const known = making !== undefined || laysOut(written);
 		const ran = await runWritten(
 			runner,
 			stepping,
@@ -476,18 +483,29 @@ export class TmuxWindow {
 			this.#session,
 			window,
 			groups,
-			this.#beforeCommand(),
-			this.#afterCommand(),
+			known ? { first: this.#layoutGivenUp(), last: this.#layoutAdopted() } : { first: [], last: [] },
+			known ? [] : this.#layoutGivenUp(),
 			this.#unread,
 			signal,
-		).catch((error: unknown) => {
-			if (this.#runner === runner && runner.isOver) this.#runner = undefined;
-			throw signal?.aborted ? new LeftError() : error;
-		});
+		)
+			.catch((error: unknown) => {
+				throw signal?.aborted ? new LeftError() : error;
+			})
+			.finally(() => {
+				if (!runner.isOver) this.#free.push(runner);
+			});
+		await this.#listed();
 		return this.#answerOf(ran);
 	}
 
-	/** The client the user's commands run on: of its session, with no output, Home's own. */
+	/** A client that runs no command now, if one is there; one that tmux ended meanwhile is none. */
+	#freeRunner(): TmuxControl | undefined {
+		let runner = this.#free.pop();
+		while (runner?.isOver) runner = this.#free.pop();
+		return runner;
+	}
+
+	/** A client the user's commands run on: of its session, with no output, Home's own, until it or the window ends. */
 	#startRunner(): TmuxControl {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
@@ -515,9 +533,10 @@ export class TmuxWindow {
 				},
 			},
 		);
-		this.#runner = runner;
+		this.#runners.add(runner);
 		void runner.ended.finally(() => {
-			if (this.#runner === runner) this.#runner = undefined;
+			this.#runners.delete(runner);
+			this.#free = this.#free.filter(each => each !== runner);
 		});
 		return runner;
 	}
@@ -550,8 +569,9 @@ export class TmuxWindow {
 	}
 
 	/**
-	 * Runs Home's own `commandsOf` the pane's target on `pane`; answers where its window has the keys after them, none
-	 * when that window ended with them: tmux names another window then, the session's current one.
+	 * Runs Home's own `commandsOf` the pane's target on `pane`, whose layout the sizers make theirs; answers, once the
+	 * window's client listed what came of them, where its window has the keys after them, none when that window ended
+	 * with them: tmux names another window then, the session's current one.
 	 */
 	async #own(pane: PaneRef, commandsOf: (target: string) => string[][]): Promise<Answer | undefined> {
 		const control = await this.#ready();
@@ -564,9 +584,11 @@ export class TmuxWindow {
 			target,
 			`${this.#session}:${window}`,
 			commandsOf(target),
-			[...this.#beforeCommand(), ...this.#afterCommand()],
+			this.#layoutGivenUp(),
+			this.#layoutAdopted(),
 		);
 		if (ran.refused) throw new ChangedError();
+		await this.#listed();
 		return ran.answer?.window === window ? this.#answerOf(ran) : undefined;
 	}
 
@@ -575,16 +597,16 @@ export class TmuxWindow {
 	}
 
 	/**
-	 * What a step does first for the sizers of views that hold the window: one whose panes the user laid out anew since
-	 * gives up the layout before it, which is theirs now.
+	 * What the sizers of views that hold the window do around a step: one whose panes are not as it laid them out gives
+	 * up the layout before, which is the user's now.
 	 */
-	#beforeCommand(): string[] {
-		return [...this.#viewers].flatMap(viewer => viewer.size?.beforeCommand() ?? []);
+	#layoutGivenUp(): string[] {
+		return [...this.#viewers].flatMap(viewer => viewer.size?.layoutGivenUp() ?? []);
 	}
 
-	/** What a step adds for the sizers of views that hold the window: how it laid out the panes is theirs. */
-	#afterCommand(): string[] {
-		return [...this.#viewers].flatMap(viewer => viewer.size?.afterCommand() ?? []);
+	/** What the sizers of views that hold the window do right after a step of a known outcome: its layout is theirs. */
+	#layoutAdopted(): string[] {
+		return [...this.#viewers].flatMap(viewer => viewer.size?.layoutAdopted() ?? []);
 	}
 
 	#answerOf(ran: Ran): Answer {
@@ -706,7 +728,7 @@ export class TmuxWindow {
 		} finally {
 			this.#control = undefined;
 			// A command of the user's that runs on is given up with the window.
-			this.#runner?.abandon("This window has closed");
+			for (const runner of this.#runners.values()) runner.abandon("This window has closed");
 			await Promise.all([...this.#viewers].map(viewer => viewer.size?.release()));
 			await control.close();
 		}
@@ -764,11 +786,7 @@ export class TmuxWindow {
 		this.#again.clear();
 		this.#relist = false;
 		const inWindow = `${this.#session}:${this.target.window}`;
-		const picture = [
-			`display-message -p -t ${quote(inWindow)} ${quote(formatOf(WINDOW))}`,
-			`list-panes -t ${quote(inWindow)} -F ${quote(formatOf(PANES))}`,
-			...ids.flatMap(id => pictureCommands(`${inWindow}.${id}`)),
-		];
+		const picture = [...this.#listing(), ...ids.flatMap(id => pictureCommands(`${inWindow}.${id}`))];
 		const resumes = ids.filter(id => this.#paused.has(id));
 		picture.push(...resumes.map(id => `refresh-client -A ${quote(`${id}:continue`)}`));
 		// The cell of each as the layout has it now: the picture is of that, and of none before.
@@ -788,6 +806,33 @@ export class TmuxWindow {
 				this.#inPicture = new Set();
 				throw error;
 			});
+	}
+
+	/** The window's facts and its panes, which begin a picture. */
+	#listing(): string[] {
+		const inWindow = `${this.#session}:${this.target.window}`;
+		return [
+			`display-message -p -t ${quote(inWindow)} ${quote(formatOf(WINDOW))}`,
+			`list-panes -t ${quote(inWindow)} -F ${quote(formatOf(PANES))}`,
+		];
+	}
+
+	/**
+	 * The layout and the panes as tmux has them now, listed by the window's own client after what ran on another: what
+	 * comes later of the window, it hears after this too, so no frame is drawn from what was before.
+	 */
+	async #listed(): Promise<void> {
+		const control = this.#control;
+		if (!control) return;
+		const listing = this.#listing();
+		const [facts, listed] = await control.send(listing.join(" ; "), commands(listing.length)).catch(() => []);
+		const window = fieldsOf(WINDOW, facts?.lines[0] ?? "");
+		if (!facts?.ok || !listed?.ok || window.pid !== this.target.pid || window.window_id !== this.target.window)
+			return;
+		this.#layoutFrom(
+			window,
+			listed.lines.map(line => fieldsOf(PANES, line)),
+		);
 	}
 
 	/** The replies of a picture, at once as the parser reads the last of them. */

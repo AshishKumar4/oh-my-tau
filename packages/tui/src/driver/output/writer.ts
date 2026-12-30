@@ -56,7 +56,6 @@ import {
 	SYNC_END,
 	up,
 } from "./ansi";
-import { changedColumns, type RowCells, rowCells } from "./cells";
 import { planRegionScroll, planShift } from "./shift";
 
 /** Where frames go: the terminal's output stream. */
@@ -252,8 +251,6 @@ export class FrameWriter {
 	#altAnchors = false;
 	#altShownGraphics = false;
 	#altNormalized = new Map<string, NormalizedRow>();
-	/** The cells of rows on the alternate screen, by their normalized text, at the width and epoch of the above. */
-	#altCells = new Map<string, RowCells | undefined>();
 	#altNormalizedWidth = 0;
 	#altNormalizedEpoch = widthEpoch();
 
@@ -939,16 +936,15 @@ export class FrameWriter {
 		const damaged = this.#altShown && (anchors || hadAltAnchors) ? rasterDamage(shown, next) : undefined;
 		this.#altAnchors = anchors;
 		let baseline = shown;
-		// Rows of text alone, before and now: what is on screen is known cell by cell.
-		const isText =
+		if (
 			this.#altShown !== null &&
 			!anchors &&
 			!hadAltAnchors &&
 			!placements &&
 			!hadAltPlacements &&
 			!altGraphics &&
-			!this.#altShownGraphics;
-		if (isText) {
+			!this.#altShownGraphics
+		) {
 			const scroll = planRegionScroll(shown, next);
 			if (scroll) {
 				const { top } = scroll;
@@ -969,23 +965,11 @@ export class FrameWriter {
 			}
 		}
 		this.#altShownGraphics = altGraphics;
-		const knownCells = prevNorm ? this.#altCells : undefined;
-		const cells = new Map<string, RowCells | undefined>();
-		const cellsOf = (text: string) => {
-			if (!cells.has(text)) cells.set(text, knownCells?.has(text) ? knownCells.get(text) : rowCells(text, width));
-			return cells.get(text);
-		};
 		for (let row = 0; row < height; row++) {
 			const text = next[row]!;
 			if (this.#altShown && baseline[row] === text && !damaged?.[row]) continue;
-			const whole = `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
-			// Only the columns that changed, where that is shorter than the whole row.
-			const before = isText ? cellsOf(baseline[row] ?? "") : undefined;
-			const after = before && cellsOf(text);
-			const changed = after ? changedColumns(before, after, row) : whole;
-			body += changed.length < whole.length ? changed : whole;
+			body += `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
 		}
-		this.#altCells = cells;
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
 		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";

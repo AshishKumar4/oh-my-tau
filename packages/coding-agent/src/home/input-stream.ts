@@ -75,7 +75,8 @@ interface Entry<Origin> {
 	readonly origin: Origin;
 	body: Body;
 	bytes: number;
-	/** The ticket that stands for it, if one does. */
+	/** The ticket that stands for it, if one does, and how the stream tells it. */
+	readonly ticket?: Ticket;
 	readonly told?: Told;
 	/** Its client left before it ran: a command of it runs no more. */
 	left?: boolean;
@@ -105,7 +106,11 @@ export class InputStream<Origin> {
 	#running: { readonly origin: Origin; readonly controller: AbortController } | undefined;
 	#waiting = 0;
 	#pumping = false;
+	/** What it took off the queue and is on its way: a batch going out, or a command that runs. */
+	#onTheWay: readonly Entry<Origin>[] = [];
 	#idle: PromiseWithResolvers<void> | undefined;
+	/** Who waits until nothing of an origin waits or is on its way. */
+	#idleOf: { readonly origin: Origin; readonly settle: () => void }[] = [];
 	#closing = false;
 
 	/** Delivers through `port`, the window of the pane; tells `dropped` of each entry that went nowhere. */
@@ -137,7 +142,7 @@ export class InputStream<Origin> {
 	reserve(on: Recipient, origin: Origin): Slot {
 		const filled = Promise.withResolvers<void>();
 		const { told, ticket } = toldOf();
-		const entry: Entry<Origin> = { body: { kind: "slot", filled }, to: on, origin, bytes: 0, told };
+		const entry: Entry<Origin> = { body: { kind: "slot", filled }, to: on, origin, bytes: 0, ticket, told };
 		this.#push(entry);
 		const fill = (body: Body, bytes: number) => {
 			// Its client left, which skipped it.
@@ -181,11 +186,36 @@ export class InputStream<Origin> {
 		return !this.#pumping && this.#queue.length === 0;
 	}
 
-	/** Settles once all it took so far, and what it takes meanwhile, went out, was answered or was dropped. */
-	idle(): Promise<void> {
+	/**
+	 * Settles once all it took so far, and what it takes meanwhile, went out, was answered or was dropped; of `origin`,
+	 * once nothing of that origin waits or is on its way, whatever others' does.
+	 */
+	idle(origin?: Origin): Promise<void> {
+		if (origin !== undefined) {
+			if (!this.#holds(origin)) return Promise.resolve();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#idleOf.push({ origin, settle: resolve });
+			return promise;
+		}
 		if (this.isIdle) return Promise.resolve();
 		this.#idle ??= Promise.withResolvers<void>();
 		return this.#idle.promise;
+	}
+
+	/** Whether something of `origin` waits, or is on its way. */
+	#holds(origin: Origin): boolean {
+		return (
+			this.#queue.some(entry => entry.origin === origin) || this.#onTheWay.some(entry => entry.origin === origin)
+		);
+	}
+
+	/** Those who wait for an origin of which nothing is left hear of it. */
+	#settleIdleOf(): void {
+		this.#idleOf = this.#idleOf.filter(waiter => {
+			if (this.#holds(waiter.origin)) return true;
+			waiter.settle();
+			return false;
+		});
 	}
 
 	/** Takes nothing more; settles once all it took went out, was answered or was dropped. */
@@ -201,7 +231,7 @@ export class InputStream<Origin> {
 
 	#withTicket(body: Body, bytes: number, on: Recipient, origin: Origin): Ticket {
 		const { told, ticket } = toldOf();
-		this.#push({ body, to: on, origin, bytes, told });
+		this.#push({ body, to: on, origin, bytes, ticket, told });
 		return ticket;
 	}
 
@@ -228,22 +258,30 @@ export class InputStream<Origin> {
 				const { body } = head;
 				if (body.kind === "command") {
 					this.#queue.shift();
+					this.#onTheWay = [head];
 					await this.#runCommand(head, body.run, pane).finally(() => this.#went([head]));
 					continue;
 				}
 				if (body.kind === "skip") {
 					this.#queue.shift();
 					this.#settleTyped([head], pane);
+					this.#settleIdleOf();
 					continue;
 				}
-				// What follows it and goes to the same pane goes with it.
+				// What follows it and goes to the same pane goes with it; not what goes where one of them leads, which is
+				// known once they went.
 				let count = 1;
 				while (true) {
 					const next = this.#queue[count];
-					if (next?.body.kind !== "typed" || !(await this.#isSameRecipient(next.to, head.to, pane))) break;
+					if (next?.body.kind !== "typed") break;
+					const { to } = next;
+					const isBehindBatch =
+						"behind" in to && this.#queue.slice(0, count).some(each => each.ticket === to.behind);
+					if (isBehindBatch || !(await this.#isSameRecipient(to, head.to, pane))) break;
 					count++;
 				}
 				const batch = this.#queue.splice(0, count);
+				this.#onTheWay = batch;
 				const typed = batch.flatMap(entry => (entry.body.kind === "typed" ? [entry.body.typed] : []));
 				// A pane no port reaches, as no window of it is open, takes nothing, as one that ended.
 				const delivered =
@@ -256,9 +294,12 @@ export class InputStream<Origin> {
 				for (const origin of new Set(batch.map(entry => entry.origin))) this.#dropped(origin);
 				// Without what came before it, what waits for the same pane would mean something else: half a line.
 				if (pane) this.#dropFor(pane);
+				this.#settleIdleOf();
 			}
 		} finally {
 			this.#pumping = false;
+			this.#onTheWay = [];
+			this.#settleIdleOf();
 			if (this.#queue.length === 0) {
 				this.#idle?.resolve();
 				this.#idle = undefined;
@@ -298,9 +339,11 @@ export class InputStream<Origin> {
 		this.#queue.splice(0, this.#queue.length, ...kept);
 	}
 
-	/** `entries` went out, or nowhere: they wait no more. */
+	/** `entries` went out, or nowhere: they wait no more, and are on their way no more. */
 	#went(entries: readonly Entry<Origin>[]): void {
 		for (const entry of entries) this.#waiting -= entry.bytes;
+		this.#onTheWay = [];
+		this.#settleIdleOf();
 	}
 
 	/**

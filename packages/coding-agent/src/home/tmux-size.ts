@@ -58,6 +58,23 @@ function literal(text: string): string {
 }
 
 /**
+ * `first`, then the panes of `window` laid out as `layout`, a zoom kept: `select-layout` lets go of it, which the
+ * zoomed pane, the active one, takes again.
+ */
+function relaidOut(window: string, layout: string, first: readonly (readonly string[])[]): string {
+	const relayout = ["select-layout", "-t", window, layout];
+	return commandText([
+		"if-shell",
+		"-F",
+		"-t",
+		window,
+		"#{window_zoomed_flag}",
+		commandText(...first, relayout, ["resize-pane", "-Z", "-t", window]),
+		commandText(...first, relayout),
+	]);
+}
+
+/**
  * The commands that give a window the sizer `sizer` sized, by its mark `mark` and its layouts `layouts`, its own size
  * back: when the mark, the sizer, the manual size and the dimensions are still that sizer's, the size before and the
  * window's own policy come back; and the panes as they were laid out, if they are the same panes in the same order and
@@ -88,9 +105,7 @@ export function unsizing(window: string, serverPid: string, mark: string, sizer:
 		unname,
 		unlayout,
 	];
-	const relayout = ["select-layout", "-t", window, layoutBefore];
-	// Checked before the size changes them; select-layout lets go of a zoom, which the zoomed pane, the active one,
-	// takes again.
+	// Checked before the size changes them.
 	const back =
 		layoutSizer === sizer && layoutBefore !== "-"
 			? commandText([
@@ -99,15 +114,7 @@ export function unsizing(window: string, serverPid: string, mark: string, sizer:
 					"-t",
 					window,
 					all(LAYOUT_IS_ITS, AS_LAID_OUT, inOrder(orderOf(layoutBefore))),
-					commandText([
-						"if-shell",
-						"-F",
-						"-t",
-						window,
-						"#{window_zoomed_flag}",
-						commandText(...unsize, relayout, ["resize-pane", "-Z", "-t", window]),
-						commandText(...unsize, relayout),
-					]),
+					relaidOut(window, layoutBefore, unsize),
 					commandText(...unsize),
 				])
 			: commandText(...unsize);
@@ -145,7 +152,7 @@ export function unlayout(window: string, layouts: string): string[] {
 			"-t",
 			window,
 			all(`#{==:#{window_layout},${literal(givenBack)}}`, inOrder(orderOf(before))),
-			commandText(["select-layout", "-t", window, before], ["set-option", "-wu", "-t", window, SIZED_LAYOUT]),
+			relaidOut(window, before, [["set-option", "-wu", "-t", window, SIZED_LAYOUT]]),
 			unset,
 		]),
 	];
@@ -216,10 +223,11 @@ export class WindowSize {
 	}
 
 	/**
-	 * What a step that may change the panes does first while this sizer holds the window: if the user laid them out
-	 * anew since, elsewhere, the layouts are theirs from then on, and nothing gives back those before.
+	 * What a step does around what it runs while this sizer holds the window: if the panes are not as it laid them out,
+	 * the user laid them out anew, elsewhere or by a command whose outcome Home does not know, and the layouts are theirs
+	 * from then on: nothing gives back those before.
 	 */
-	beforeCommand(): string[] {
+	layoutGivenUp(): string[] {
 		const mark = this.#mark;
 		if (!this.#holding.peek() || !mark) return [];
 		const window = this.#window;
@@ -242,10 +250,10 @@ export class WindowSize {
 	}
 
 	/**
-	 * What a step that changes the panes adds while this sizer holds the window: how its command laid them out is the
-	 * sizer's from then on, as long as its marks are still there, and the layouts its own.
+	 * What a step adds right after a command whose outcome Home knows, while this sizer holds the window: how it laid out
+	 * the panes is the sizer's from then on, as long as its marks are still there, and the layouts its own.
 	 */
-	afterCommand(): string[] {
+	layoutAdopted(): string[] {
 		const mark = this.#mark;
 		if (!this.#holding.peek() || !mark) return [];
 		const window = this.#window;

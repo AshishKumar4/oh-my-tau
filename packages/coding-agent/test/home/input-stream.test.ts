@@ -164,4 +164,51 @@ describe("the stream of what one client does", () => {
 		await closing;
 		expect(stream.waiting).toBe(0);
 	});
+
+	it("goes on with what stands behind an entry of the batch it takes: a paste in a reserved place, Enter behind it", async () => {
+		const { port, noted } = portOf();
+		const stream = new InputStream<string>(
+			() => port,
+			() => {},
+		);
+		// As after the prefix while the keys are read: a place for what comes, filled once it is known.
+		const slot = stream.reserve({ pane: A }, "v");
+		stream.input(text("\r"), { behind: slot.ticket }, "v");
+		slot.input({ kind: "paste", text: "pasted" });
+		const closed = await Promise.race([settled(stream).then(() => true), Bun.sleep(1000).then(() => false)]);
+		expect(closed).toBe(true);
+		expect(noted).toEqual(["%1 paste", "%1 \r"]);
+	});
+
+	it("tells when nothing of one origin waits or is on its way, whatever another's command holds up", async () => {
+		const running = Promise.withResolvers<Answer>();
+		const delivered: string[] = [];
+		const port: WindowPort = {
+			async deliver(pane, typed) {
+				delivered.push(
+					`${pane.id.slice(-2)} ${typed.map(each => (each.kind === "text" ? each.text : "")).join("")}`,
+				);
+				return true;
+			},
+			run: () => running.promise,
+		};
+		const stream = new InputStream<string>(
+			() => port,
+			() => {},
+		);
+		const pending = (promise: Promise<void>) =>
+			Promise.race([promise.then(() => false), Bun.sleep(50).then(() => true)]);
+		expect(await pending(stream.idle("a"))).toBe(false);
+		stream.input(text("x"), { pane: A }, "a");
+		const idleA = stream.idle("a");
+		stream.command("run-shell 'sleep 30'", { pane: B }, "b");
+		expect(await pending(idleA)).toBe(false);
+		expect(delivered).toEqual(["%1 x"]);
+		// The other's command runs on: its origin, and the stream, are not idle.
+		expect(await pending(stream.idle("b"))).toBe(true);
+		expect(await pending(stream.idle())).toBe(true);
+		running.resolve({ terminal: "default.1@1", pane: B, zoomed: false });
+		await stream.idle("b");
+		await stream.idle();
+	});
 });
