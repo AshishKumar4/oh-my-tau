@@ -750,6 +750,8 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 			const [first] = await sizes(lab, "=work:");
 			// The window begins after the sidebar's 37 columns; its edge is right of the first pane.
 			const edge = 38 + first![0]!;
+			// A press is on what the user sees: the edge has to stand there first.
+			await until(() => pty.rows()[4]?.[edge - 1] === "│", "the edge in Home's frame");
 			let moves = press(edge, 5);
 			for (let at = 1; at <= 20; at++) moves += drag(edge - at, 5);
 			pty.type(moves + release(edge - 20, 5));
