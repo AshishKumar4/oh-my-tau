@@ -181,7 +181,7 @@ export class SessionHandoff {
 			throwIfHandoffAborted(cancelSignal);
 			const handoffText = await generateHandoffFromContext(
 				{
-					...obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
+					...obfuscateProviderContext(this.#host.obfuscator(), handoffContext, held?.conversationValues),
 					...(held ? { held: held.messages } : {}),
 				},
 				model,

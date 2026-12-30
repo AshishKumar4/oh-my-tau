@@ -40,7 +40,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { ColdHistory, coldLineBytes, materializeEntry, persistedLine } from "./cold-history";
+import { ColdHistory, coldEntryBytes, materializeEntry, persistedLine } from "./cold-history";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
@@ -1894,12 +1894,6 @@ export class SessionManager {
 		this.#coolHistory();
 	}
 
-	/**
-	 * The active branch's reader keeps the conversation through `entryId` itself (an agent client such as
-	 * Antigravity CLI), so the payloads up to it may stay on disk like history behind a compaction; `undefined`
-	 * once the reader needs the whole branch. Nothing is written: another reader, or another omp, still finds the
-	 * whole history in the file.
-	 */
 	/** The last entry of the active branch its reader keeps itself ({@link setReaderHeldThrough}). */
 	get readerHeldThrough(): string | undefined {
 		return this.#readerHeldThrough;
@@ -1917,18 +1911,18 @@ export class SessionManager {
 		return undefined;
 	}
 
+	/**
+	 * The active branch's reader keeps the conversation through `entryId` itself (an agent client such as
+	 * Antigravity CLI), so the payloads up to it may stay on disk like history behind a compaction; `undefined`
+	 * once the reader needs the whole branch. Nothing is written: another reader, or another omp, still finds the
+	 * whole history in the file.
+	 */
 	setReaderHeldThrough(entryId: string | undefined): void {
 		this.#readerHeldThrough = entryId;
 		// Also puts back what a read warmed since.
 		this.#coolHistory();
 	}
 
-	/**
-	 * Leave the payloads of history the model no longer reads on disk: everything before the active branch's
-	 * latest compaction (from its first kept entry on, the branch stays in memory), what its reader holds itself
-	 * ({@link setReaderHeldThrough}), and every other branch. Checkpoint and rewind entries stay warm: session setup
-	 * scans the whole branch for them. Skipped while memory may hold edits the file lacks.
-	 */
 	/** Where the context of `branch` starts: the latest compaction's kept entries, or after the latest `/clear`. */
 	#contextStart(branch: readonly SessionEntry[]): number {
 		let start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
@@ -1955,11 +1949,17 @@ export class SessionManager {
 		let bytes = 0;
 		for (let index = this.#contextStart(branch); index <= end; index++) {
 			const entry = branch[index]!;
-			bytes += coldLineBytes(entry) || Buffer.byteLength(JSON.stringify(entry), "utf8");
+			bytes += coldEntryBytes(entry) || Buffer.byteLength(JSON.stringify(entry), "utf8");
 		}
 		return bytes;
 	}
 
+	/**
+	 * Leave the payloads of history the model no longer reads on disk: everything before the active branch's
+	 * latest compaction (from its first kept entry on, the branch stays in memory), what its reader holds itself
+	 * ({@link setReaderHeldThrough}), and every other branch. Checkpoint and rewind entries stay warm: session setup
+	 * scans the whole branch for them. Skipped while memory may hold edits the file lacks.
+	 */
 	#coolHistory(): void {
 		const cold = this.#cold;
 		if (!cold || this.#released || this.#rewriteRequired || this.#coldRevision !== this.#bodyRevision) return;

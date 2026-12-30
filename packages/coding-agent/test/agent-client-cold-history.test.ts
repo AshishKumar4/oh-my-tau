@@ -110,7 +110,7 @@ registerCustomApi(WORKING_API, model => {
 const workingAgy: Model = { ...bundledAgy, api: WORKING_API };
 
 /** A session file whose agent-client lane ran `ROUNDS` tool rounds, each result holding `output`. */
-function writeLane(dir: string, output = OLD_OUTPUT): string {
+function writeLane(dir: string, output = OLD_OUTPUT, firstQuestion = "question 0"): string {
 	const file = path.join(dir, "lane.jsonl");
 	const cwd = dir;
 	const lines = [
@@ -125,7 +125,7 @@ function writeLane(dir: string, output = OLD_OUTPUT): string {
 		parentId = id;
 	};
 	for (let round = 0; round < ROUNDS; round++) {
-		append({ role: "user", content: `question ${round}`, timestamp: time++ });
+		append({ role: "user", content: round === 0 ? firstQuestion : `question ${round}`, timestamp: time++ });
 		append({
 			role: "assistant",
 			content: [{ type: "toolCall", id: `call_${round}`, name: "read", arguments: { path: `file-${round}.md` } }],
@@ -168,17 +168,17 @@ describe("an agent client's held history", () => {
 	});
 
 	async function openLane(
-		options: { output?: string; secret?: string; model?: Model } = {},
+		options: { output?: string; secret?: string; secrets?: string; firstQuestion?: string; model?: Model } = {},
 	): Promise<{ session: AgentSession; entries: () => SessionEntry[]; settings: Settings }> {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cold-history-"));
 		dirs.push(dir);
-		if (options.secret)
-			fs.writeFileSync(path.join(dir, "secrets.yml"), `- type: plain\n  content: ${options.secret}\n`);
-		const settings = Settings.isolated({ "harness.mode": "native", "secrets.enabled": options.secret !== undefined });
+		const secrets = options.secrets ?? (options.secret && `- type: plain\n  content: ${options.secret}\n`);
+		if (secrets) fs.writeFileSync(path.join(dir, "secrets.yml"), secrets);
+		const settings = Settings.isolated({ "harness.mode": "native", "secrets.enabled": !!secrets });
 		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 		authStorage.keys.setRuntime("antigravity-cli", "test-key");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		const sessionManager = await SessionManager.open(writeLane(dir, options.output), dir);
+		const sessionManager = await SessionManager.open(writeLane(dir, options.output, options.firstQuestion), dir);
 		const { session } = await createAgentSession({
 			cwd: dir,
 			agentDir: dir,
@@ -277,6 +277,24 @@ describe("an agent client's held history", () => {
 		expect(read).toContain("token=");
 		expect(read).not.toContain(secret);
 		expect(heldResults(entries()).slice(0, -2).every(isColdEntry)).toBe(true);
+	});
+
+	test("a held message's secret label never spells a value a later message reveals", async () => {
+		// A plain secret whose friendly label reads as a value the pattern protects.
+		const { session } = await openLane({
+			secrets:
+				'- type: plain\n  content: OTHERSECRET\n  friendlyName: TOKABC123\n- type: regex\n  content: "tok_[a-z0-9]+"\n',
+			firstQuestion: "first message carries OTHERSECRET",
+		});
+		readsHeld = [];
+
+		await session.prompt("later message reveals tok_abc123");
+
+		const read = [...readsHeld, JSON.stringify(requests.at(-1)?.messages)].join("\n");
+		expect(read).toContain("first message carries");
+		expect(read).not.toContain("OTHERSECRET");
+		expect(read).not.toContain("tok_abc123");
+		expect(read).not.toContain("TOKABC123_");
 	});
 
 	test("after /clear, leaving the client summarizes nothing it held before", async () => {

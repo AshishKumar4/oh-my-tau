@@ -279,6 +279,8 @@ export interface HeldHistory {
 	count: number;
 	/** Those messages as the reader may read them. */
 	messages: Message[];
+	/** Secret values found in them, which a redaction of the rest of the conversation labels as one with its own. */
+	conversationValues?: ReadonlySet<string>;
 }
 
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {

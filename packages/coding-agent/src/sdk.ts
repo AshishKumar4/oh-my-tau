@@ -5291,13 +5291,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
-		const redactForProvider = (messages: Message[]): Message[] => {
-			const obfuscator = secrets.obfuscator;
-			return obfuscator?.hasSecrets() ? obfuscateMessages(obfuscator, messages) : messages;
-		};
 		const heldViews = new HeldHistory(
 			messages => convertToLlm(messages, undefined, secrets.obfuscator),
-			redactForProvider,
+			() => secrets.obfuscator,
 		);
 		// An agent client keeps its conversation: what precedes its latest reply reaches it as it is, read only where
 		// its reconciliation needs it (`HeldHistory`).
@@ -5307,7 +5303,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const count = first ? messages.indexOf(first) : -1;
 			if (count <= 0) return undefined;
 			const held = messages.slice(0, count).filter(message => !isHostImplementationNotice(message));
-			return { count, messages: heldViews.messages(held) };
+			return { count, messages: heldViews.messages(held), conversationValues: heldViews.conversationValues };
 		};
 		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
 			const activeModel = agent?.state.model ?? model;
@@ -5326,7 +5322,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settings,
 				shouldDescribeImagesForTextModel(activeModel, settings) ? undefined : activeModel,
 			);
-			return redactForProvider(converted);
+			if (readerModel && isAgentClient(readerModel)) return heldViews.redactSent(converted);
+			const obfuscator = secrets.obfuscator;
+			return obfuscator?.hasSecrets() ? obfuscateMessages(obfuscator, converted) : converted;
 		};
 
 		const transformContext = async (messages: AgentMessage[], signal?: AbortSignal) => {
@@ -5391,7 +5389,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
-				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
+				transformed = obfuscateProviderContext(secrets.obfuscator, transformed, heldViews.conversationValues);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);

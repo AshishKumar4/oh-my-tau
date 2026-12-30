@@ -478,8 +478,21 @@ export class AgyHost implements ProviderSessionState {
 				if (!conversation.loaded) loadId = conversation.id;
 			}
 			if (loadId) {
+				const recorded = this.#conversation?.textBlocks;
 				try {
-					await this.#setup(this.#loadConversation(loadId, cwd));
+					const replayed = await this.#setup(this.#loadConversation(loadId, cwd));
+					// Unloaded, the saved copy is any reader's: another fork may have moved it on. As `#restore` does, it
+					// resumes only holding what this lane recorded, plus input this transcript sent.
+					if (plan.kind === "resume") {
+						const owed = owedInput(plan.input, replayed, recorded);
+						if (owed === undefined) {
+							const reason = "agy's saved conversation holds input the transcript lacks";
+							plan = { kind: "fresh", replay: [...transcript], reason, diverged: true };
+						} else {
+							plan = { ...plan, input: owed };
+							if (this.#conversation) this.#conversation.textBlocks = replayed.length;
+						}
+					}
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.

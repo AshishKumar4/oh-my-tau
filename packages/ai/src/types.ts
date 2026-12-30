@@ -1518,6 +1518,11 @@ export interface UserMessage {
 	 * input, within the room that input leaves.
 	 */
 	restated?: true;
+	/**
+	 * The rewrite summarizes a branch the conversation left (`/tree`), not history before it on the same branch: a
+	 * reader that kept its own copy of the conversation holds turns the transcript abandoned.
+	 */
+	branchSummary?: true;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/**

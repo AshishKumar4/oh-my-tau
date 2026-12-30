@@ -157,9 +157,12 @@ export function isRestated(message: Message): message is UserMessage {
 	return message.role === "user" && message.restated === true;
 }
 
-/** A compaction's summary of the history it replaced. */
+/**
+ * A compaction's summary of the history it replaced. A branch summary is none: the branch agy's conversation
+ * followed was left, so agy holds turns the transcript abandoned.
+ */
 function isCompactionSummary(message: Message): message is UserMessage & { historyRewriteAt: number } {
-	return message.role === "user" && message.historyRewriteAt !== undefined;
+	return message.role === "user" && message.historyRewriteAt !== undefined && message.branchSummary !== true;
 }
 
 /** Input agy takes as is; a compaction summary reaches it inside an update instead. */

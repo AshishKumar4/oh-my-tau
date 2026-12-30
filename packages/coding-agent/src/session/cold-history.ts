@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import type { BlobStore } from "./blob-store";
-import type { SessionEntry } from "./session-entries";
+import type { SessionEntry, SessionMessageEntry } from "./session-entries";
 import { resolveBlobRefsInEntriesSync } from "./session-loader";
 
 /** The object holding an entry's heavy fields, and the fields that may go cold. */
@@ -203,24 +203,23 @@ function accessorFor(key: string): PropertyDescriptor {
 }
 
 /** Whether `entry` currently leaves its payload on disk. */
-/** Bytes of the line that holds `message`'s payload while it stays on disk; 0 while it is in memory. */
-export function coldMessageBytes(message: object): number {
-	return coldRefs.get(message)?.length ?? 0;
-}
-
 export function isColdEntry(entry: SessionEntry): boolean {
 	const fields = coldFieldsOf(entry);
 	return fields !== undefined && coldRefs.has(fields.holder);
 }
 
 /**
- * Bytes of the line that holds `entry` on disk while its payload stays there, or stayed there until a read warmed
- * it; 0 for an entry that was never cold.
+ * Bytes of the line that holds `holder`'s payload (a message, or the entry of a custom one) while it stays on disk, or
+ * stayed there until a read warmed it; 0 for one that was never cold.
  */
-export function coldLineBytes(entry: SessionEntry): number {
+export function coldLineBytes(holder: object): number {
+	return coldRefs.get(holder)?.length ?? warmedLines.get(holder)?.length ?? 0;
+}
+
+/** {@link coldLineBytes} of `entry`'s payload holder. */
+export function coldEntryBytes(entry: SessionEntry): number {
 	const fields = coldFieldsOf(entry);
-	if (!fields) return 0;
-	return coldRefs.get(fields.holder)?.length ?? warmedLines.get(fields.holder)?.length ?? 0;
+	return fields ? coldLineBytes(fields.holder) : 0;
 }
 
 /** Copy `from`'s warm fields onto `to`, the parsed form of the same object, leaving its cold keys as read. */
@@ -265,6 +264,19 @@ function isFilePrefix(line: Buffer): boolean {
 		return false;
 	}
 	return isRecord(value) && (value.type === "title" || value.type === "session");
+}
+
+/**
+ * `message` with its cold payload read from disk into a detached copy; `message` itself stays cold, and nothing of
+ * the read stays in memory past the copy. A message that is not cold comes back as it is.
+ */
+export function detachedMessage(message: SessionMessageEntry["message"]): SessionMessageEntry["message"] {
+	const ref = coldRefs.get(message);
+	if (!ref) return message;
+	const parsed = readEntry(ref);
+	if (parsed.type !== "message") return message;
+	overlayWarmFields(parsed.message, message, ref.keys);
+	return parsed.message;
 }
 
 /** Pairs a source file's lines with the entries they were written from, in file order. */

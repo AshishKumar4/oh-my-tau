@@ -103,6 +103,26 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...otherBranch, user("next")], ledger)).toMatchObject({ kind: "fresh" });
 	});
 
+	it("starts over after a branch change, which its branch summary tells from a compaction", () => {
+		const messages = turn();
+		const ledger = { entries: ledgerEntries(messages) };
+		const branchSummary: Message = {
+			role: "user",
+			content: "The branch left behind read foo.",
+			attribution: "agent",
+			historyRewriteAt: 10,
+			branchSummary: true,
+			timestamp: 10,
+		};
+		// `/tree` onto a branch without agy's last reply: agy holds the turns of the branch the transcript left.
+		expect(planTurn([user("check foo"), branchSummary, user("next")], ledger)).toMatchObject({
+			kind: "fresh",
+			diverged: true,
+		});
+		const compaction: Message = { ...branchSummary, branchSummary: undefined };
+		expect(planTurn([user("check foo"), compaction, user("next")], ledger)).toMatchObject({ kind: "resume" });
+	});
+
 	it("syncs what other models and compactions added instead of starting over", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages) };

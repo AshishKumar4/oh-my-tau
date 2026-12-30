@@ -140,7 +140,7 @@ import {
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
-import { coldMessageBytes } from "./cold-history";
+import { coldLineBytes, detachedMessage } from "./cold-history";
 import type { SessionManager } from "./session-manager";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
@@ -207,7 +207,6 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
  */
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
-/** Whether a configured preference list contains at least one automatic method. */
 /**
  * Requests one summarization pass may make. A pass replays history only up to what they hold: the old part of a
  * long lane was mostly summarized before, and summarizing all of it again costs the owner's quota and an hour of
@@ -217,7 +216,7 @@ const SUMMARY_REQUESTS = 3;
 
 /** A message's size in tokens, from its line where its payload stays on disk, never by reading it. */
 function summaryEstimate(message: AgentMessage): number {
-	return Math.ceil((coldMessageBytes(message) || (JSON.stringify(message)?.length ?? 0)) / 4);
+	return Math.ceil((coldLineBytes(message) || (JSON.stringify(message)?.length ?? 0)) / 4);
 }
 
 /** What a bounded summary says of the messages it did not read. */
@@ -229,6 +228,7 @@ function unreadSummaryNote(unread: readonly AgentMessage[]): string {
 	].join("\n");
 }
 
+/** Whether a configured preference list contains at least one automatic method. */
 function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
 	return resolveCompactionMethodOrder(settings.methodOrder).length > 0;
 }
@@ -1009,10 +1009,12 @@ export class SessionMaintenance {
 	 * otherwise what the latest compaction summarized is out of every request.
 	 */
 	#pruneBoundaryId(branch: readonly SessionEntry[]): string | undefined {
+		const kept = getLatestCompactionEntry(branch)?.firstKeptEntryId;
 		const heldThrough = this.#host.sessionManager.readerHeldThrough;
-		const unheld =
-			heldThrough === undefined ? undefined : branch[branch.findLastIndex(entry => entry.id === heldThrough) + 1];
-		return unheld?.id ?? getLatestCompactionEntry(branch)?.firstKeptEntryId;
+		const held = heldThrough === undefined ? -1 : branch.findLastIndex(entry => entry.id === heldThrough);
+		// The later of the two: a reply the client gave before the latest compaction holds nothing still sent.
+		if (held < 0 || held < branch.findLastIndex(entry => entry.id === kept)) return kept;
+		return branch[held + 1]?.id ?? kept;
 	}
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
@@ -4583,8 +4585,10 @@ export class SessionMaintenance {
 				signal,
 			);
 		}
+		// A message whose payload stays on disk is read from a detached copy: a summary reads the history in
+		// pieces, and nothing of a piece stays in memory after its request.
 		return messages =>
-			this.#host.convertToLlmForSideRequest(withoutReground(messages), candidate, {
+			this.#host.convertToLlmForSideRequest(withoutReground(messages).map(detachedMessage), candidate, {
 				withImageDescriptions: !!describeFor,
 			});
 	}
@@ -5561,10 +5565,6 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether `reader` cannot replay the native compaction that the active model reads. A compaction
-	 * before the latest `/clear` boundary is not in any context, so it puts no history behind it.
-	 */
-	/**
 	 * How a switch to `reader` sees the history the agent client it leaves holds ({@link
 	 * SessionManager.setReaderHeldThrough}): undefined when it leaves none, else whether `reader` cannot hold it.
 	 * Read back, that history would all come into memory, so it is sized from the lines that hold it, never read:
@@ -5579,9 +5579,22 @@ export class SessionMaintenance {
 		const contextWindow = reader.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
 		const budget = promptBudgetTokens(contextWindow, resolveModelCompactionSettings(this.#host.settings, reader));
-		return Math.ceil(sessionManager.heldContextBytes() / 4) > budget;
+		// All the reader would be sent: the held history by its lines, what follows it, the prompt and the tools.
+		const tokenizer = this.#tokenizerFor(reader);
+		const messages = this.#host.messages();
+		const first = sessionManager.firstUnheldMessage();
+		const suffix = first ? messages.slice(Math.max(0, messages.indexOf(first))) : [];
+		let tokens =
+			Math.ceil(sessionManager.heldContextBytes() / 4) +
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision);
+		for (const message of suffix) tokens += tokenizer.countMessage(message);
+		return tokens > budget;
 	}
 
+	/**
+	 * Whether `reader` cannot replay the native compaction that the active model reads. A compaction
+	 * before the latest `/clear` boundary is not in any context, so it puts no history behind it.
+	 */
 	readsBehindNativeCompaction(reader: Model): boolean {
 		if (!this.#model) return false;
 		const branch = this.#host.sessionManager.getBranch();

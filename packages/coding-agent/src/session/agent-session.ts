@@ -9352,6 +9352,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
 		this.#persistRebuiltEvalStateContext(messages);
 		this.agent.replaceMessages(messages);
+		// Another branch (`/tree`, a fork, a rewind) holds its own latest reply of the agent client, if any.
+		this.#syncReaderHeldHistory();
 	}
 
 	/** Persist the snapshot a rebuild appended to `messages`, if any; see {@link replaceMessagesFromSessionContext}. */
@@ -16737,6 +16739,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordActivation();
 				this.#releasePersistedBrowserTabs();
 			}
+			this.#syncReaderHeldHistory();
 			return true;
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);

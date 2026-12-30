@@ -7,6 +7,7 @@ import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { setDisabledProviders } from "@oh-my-pi/pi-ai/oauth";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { conversationCallLogPath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/call-usage";
 import {
 	AgyHost,
@@ -66,6 +67,9 @@ const model = buildModel({
 });
 const tools: Tool[] = [{ name: "lsp", description: "Read a file", parameters: type({ path: "string" }) }];
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
+
+/** agy's conversation store, shared by every fake process: the prompts sent to each conversation, in runs. */
+const savedConversations = new Map<string, string[][]>();
 /** The host's default idle stop, armed after every step. */
 const IDLE_STOP_MS = 10 * 60_000;
 
@@ -137,9 +141,10 @@ class FakeAgy implements AgyTransport {
 	signedOut = false;
 	/**
 	 * The text blocks a load replays from the saved conversation, in runs agy answered: one user chunk per block, and
-	 * prompts agy took back to back replay as one run (measured on 1.5.25).
+	 * prompts agy took back to back replay as one run (measured on 1.5.25). Unset, what agy's store holds of it:
+	 * the prompts any process sent to that conversation.
 	 */
-	replayed: string[][] = [];
+	replayed: string[][] | undefined;
 	configureGate: Promise<void> | undefined;
 	currentId = "";
 	#pending = new Set<FakePrompt>();
@@ -191,7 +196,7 @@ class FakeAgy implements AgyTransport {
 				if (this.failLoad) throw new Error("Store version is incompatible");
 				this.currentId = params.sessionId;
 				this.loads.push(params.sessionId);
-				for (const run of this.replayed) {
+				for (const run of this.replayed ?? savedConversations.get(params.sessionId) ?? []) {
 					for (const text of run) {
 						this.options.onUpdate({
 							sessionId: this.currentId,
@@ -225,6 +230,8 @@ class FakeAgy implements AgyTransport {
 				}
 				if (this.autoSteer) for (const old of this.#pending) old.response.resolve({ stopReason: "end_turn" });
 				const prompt = { request, response: Promise.withResolvers<PromptResponse>() };
+				const run = request.prompt.flatMap(block => (block.type === "text" ? [block.text] : []));
+				savedConversations.set(request.sessionId, [...(savedConversations.get(request.sessionId) ?? []), run]);
 				this.#pending.add(prompt);
 				this.promptHistory.push(prompt);
 				this.prompts.push(prompt);
@@ -427,6 +434,31 @@ function restatement(words: string): UserMessage & { content: string } {
 function textOf(blocks: ContentBlock[]): string {
 	return blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
+
+describe("streamSimple's dispatch to agy", () => {
+	it("passes on a request that must continue agy's conversation", async () => {
+		const seen: (boolean | undefined)[] = [];
+		vi.spyOn(AgyHost.prototype, "step").mockImplementation(async (_model, _context, options, writer) => {
+			seen.push(options.continueConversation);
+			writer.finish("stop", { type: "antigravityCli", conversationId: "c" });
+		});
+		const request = (continueConversation?: boolean) =>
+			streamSimple(
+				model,
+				{ messages: [user("write the handoff")], tools },
+				{
+					apiKey: "test",
+					sessionId: crypto.randomUUID(),
+					continueConversation,
+				},
+			).result();
+
+		await request(true);
+		await request();
+
+		expect(seen).toEqual([true, undefined]);
+	});
+});
 
 describe("implicit host retention", () => {
 	it("does not let a rejected overlapping request retire the running one", async () => {
@@ -1117,7 +1149,7 @@ describe("AgyHost stateful steps", () => {
 	});
 
 	it("stops an idle process and continues the same conversation in a new one, but never under a parked call", async () => {
-		const state = await fixture();
+		const state = await restartWith([["hello"]]);
 		const first = step(state.host, [user("hello")]);
 		const fake = await state.started.next();
 		const prompt = await fake.prompts.next();
@@ -1147,6 +1179,31 @@ describe("AgyHost stateful steps", () => {
 		continuation.response.resolve({ stopReason: "end_turn" });
 		await third.done;
 		expect(replyText(third.writer.output)).toBe("Done.");
+	});
+
+	it("after an idle stop, starts over when another fork moved the saved conversation on", async () => {
+		const state = await restartWith([["hello"]]);
+		const first = step(state.host, [user("hello")]);
+		const fake = await state.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Hello.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		state.clock.fire(IDLE_STOP_MS);
+
+		// Meanwhile a fork sharing the saved conversation took another turn in it.
+		const messages = [user("hello"), first.writer.output, user("read a.txt")];
+		const second = step(state.host, messages);
+		const restarted = await state.started.next();
+		restarted.replayed = [["hello"], ["the other fork's question"]];
+		const handoff = await restarted.prompts.next();
+		expect(restarted.created).toHaveLength(1);
+		const text = textOf(handoff.request.prompt);
+		expect(text).toContain("<handoff>");
+		expect(text).toContain("read a.txt");
+		restarted.text("Reading.");
+		handoff.response.resolve({ stopReason: "end_turn" });
+		await second.done;
 	});
 
 	it("reloads completed conversation state on a tool-set change without leaking replay chunks", async () => {
@@ -1195,6 +1252,8 @@ describe("AgyHost stateful steps", () => {
 		fake.text("Remembered.");
 		initial.response.resolve({ stopReason: "end_turn" });
 		await first.done;
+		// The store agy left is one this agy cannot read.
+		savedConversations.delete(state.host.conversationId ?? "");
 		const second = step(state.host, [user("remember image"), first.writer.output, user("continue")], { tools: [] });
 		const reloader = await state.started.next();
 		reloader.failLoad = true;
