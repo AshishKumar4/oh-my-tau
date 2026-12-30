@@ -262,7 +262,7 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
-		"lists no server whose socket folder tmux would not use by label: a link to a folder, or one open to others",
+		"lists no server whose socket folder tmux would not use by label: a link, one open to others, one it cannot read",
 		async () => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "--", "cat"]);
@@ -272,9 +272,11 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			fs.mkdirSync(lab.path("linked"));
 			fs.symlinkSync(folder, path.join(lab.path("linked"), path.basename(folder)));
 			expect((await lab.call("windows", [], { ...lab.env, TMUX_TMPDIR: lab.path("linked") })).value).toEqual([]);
-			fs.chmodSync(folder, 0o707);
 			try {
-				expect((await lab.call("windows")).value).toEqual([]);
+				for (const mode of [0o707, 0o000]) {
+					fs.chmodSync(folder, mode);
+					expect((await lab.call("windows")).value).toEqual([]);
+				}
 			} finally {
 				fs.chmodSync(folder, 0o700);
 			}

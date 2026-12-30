@@ -219,10 +219,7 @@ function ownCgroup(): string {
 
 /** What stands at `socket`, told apart from what a server makes there next; nothing where nothing is. */
 async function socketMade(socket: string): Promise<string | undefined> {
-	const made = await fs.promises.stat(socket).catch(error => {
-		if (isEnoent(error) || isEnotdir(error)) return undefined;
-		throw error;
-	});
+	const made = await fs.promises.stat(socket).catch(() => undefined);
 	return made && `${made.ino} ${made.ctimeMs}`;
 }
 
@@ -306,8 +303,9 @@ export class TmuxWorkspace implements Workspace {
 		try {
 			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT]);
 		} catch (error) {
-			if (!(error instanceof FolderError) && (await isRefused(server.socket))) {
-				this.#unserved.set(server.socket, made);
+			const isOurs = !(error instanceof FolderError);
+			if (!isOurs || (await isRefused(server.socket))) {
+				if (isOurs) this.#unserved.set(server.socket, made);
 				this.#listed.delete(server.socket);
 				return [];
 			}
