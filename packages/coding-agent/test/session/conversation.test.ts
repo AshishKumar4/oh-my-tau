@@ -295,7 +295,8 @@ describe("conversation layer of a session file", () => {
 		manager.appendMessage(user("Also format it.", T0 + 8));
 		manager.appendMessage(assistant([{ type: "text", text: "Linted and formatted." }], "stop", T0 + 9));
 		await manager.ensureOnDisk();
-		const records = await readConversation(manager.getSessionFile()!);
+		const file = manager.getSessionFile()!;
+		const records = await readConversation(file);
 		expect(records.map(record => [record.kind, record.text, record.submissions])).toEqual([
 			["user", "Use tabs and write the docs.", undefined],
 			["answer", "On it.", undefined],
@@ -304,6 +305,11 @@ describe("conversation layer of a session file", () => {
 			["user", "Also format it.", undefined],
 			["answer", "Linted and formatted.", ["s-4"]],
 		]);
+
+		// Read on from the user's words a reader saw before the answer came: the message before them is still its.
+		const seen = records.find(record => record.text === "Also format it.")!.entry;
+		expect((await readConversation(file, { after: seen })).map(record => record.submissions)).toEqual([["s-4"]]);
+		expect((await readConversation(file, { limit: 1 })).map(record => record.submissions)).toEqual([["s-4"]]);
 	});
 
 	it("reads what the user typed in place of what a hook wrote, and nothing of a message none of which is theirs", () => {

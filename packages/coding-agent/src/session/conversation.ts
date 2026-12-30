@@ -336,10 +336,19 @@ export async function readConversation(file: string, read: ConversationRead = {}
 	let selected = 0;
 	/** Index in `records` of the newest record the user's words have not settled yet. */
 	let unsettled = 0;
+	/**
+	 * Past its start, the read goes on only to the answer before it: the supervisor's messages between them belong to
+	 * the first answer it keeps, whatever the user wrote after them.
+	 */
+	let settling = false;
 	for await (const line of branchLines(file, read.signal)) {
 		if (line.id === read.after) afterAt = records.length;
 		const message = conversationLineMessage(line);
 		if (!message) continue;
+		if (settling) {
+			if (sorter.add(line.id, message)?.kind === "answer") break;
+			continue;
+		}
 		// The journal's own time: a queued message can carry an older one than the entry before it.
 		if (read.since !== undefined && line.type === "message" && message.timestamp < read.since) beforeSince = true;
 		const record = sorter.add(line.id, message);
@@ -353,7 +362,7 @@ export async function readConversation(file: string, read: ConversationRead = {}
 			(read.after !== undefined || read.since !== undefined) &&
 			(read.after === undefined || afterAt !== undefined) &&
 			(read.since === undefined || beforeSince);
-		if (atStart || (read.limit !== undefined && selected >= read.limit)) break;
+		if (atStart || (read.limit !== undefined && selected >= read.limit)) settling = true;
 	}
 	if (read.after !== undefined && afterAt === undefined) {
 		throw new ToolError(`No entry ${read.after} on the branch of ${file}.`);
