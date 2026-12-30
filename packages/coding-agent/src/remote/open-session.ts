@@ -5,7 +5,7 @@
 import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
 import { createConnection, type Socket } from "node:net";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { lineReader, type MeshPeer, subagentTranscriptPath } from "../irc/mesh-protocol";
+import { lineReader, MESH_ENDED_AGENTS, type MeshPeer, subagentTranscriptPath } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import { sessionEndpoint } from "./session-endpoint";
 import { Transcript, type TranscriptPage } from "./transcript";
@@ -15,7 +15,6 @@ type Json = Record<string, unknown>;
 /** How long an entry the session told of may take to reach its file, or a session to name another file. */
 const FILE_WAIT_MS = 1_500;
 const FILE_RETRY_MS = 30;
-const ENDED_AGENTS = 10;
 const FOLLOW = "hub-follow";
 const READ_ONLY = "This session was started with an older omp. Restart it on your PC to write to it from here.";
 
@@ -35,10 +34,10 @@ function leafOf(snapshot: RpcFollowSnapshot): string | null {
 	return isRecord(last) && typeof last.id === "string" ? last.id : null;
 }
 
-/** The room keeps every agent there ever was: those that run, and the last that ended. */
+/** Those that run, and the last that ended. */
 function recentAgents(agents: MeshPeer["agents"]): MeshPeer["agents"] {
 	const running = agents.filter(({ status }) => status === "running");
-	return [...running, ...agents.filter(({ status }) => status !== "running").slice(-ENDED_AGENTS)];
+	return [...running, ...agents.filter(({ status }) => status !== "running").slice(-MESH_ENDED_AGENTS)];
 }
 
 export class OpenSession {

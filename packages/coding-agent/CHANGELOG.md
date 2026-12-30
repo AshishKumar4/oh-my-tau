@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- An instance tells the agent mesh only of its live subagents, not of every one its session ever parked: a session with thousands of them sent each peer megabytes at every status change, which the shared daemon queued for slow peers (11 GB once) and every other session parsed
+- An instance tells the agent mesh only of its live subagents and the last ten that ended, not of every one its session ever ended: a session with thousands of them sent each peer megabytes at every status change, which the shared daemon queued for slow peers (11 GB once) and every other session parsed
 - `agent://<pid>/<id>` and the phone read an agent's own child (`Parent.Child`) and its output where its parent writes them, below the session's folder, also once the peer no longer names it; they looked for it beside the top-level agents
 
 ### Changed

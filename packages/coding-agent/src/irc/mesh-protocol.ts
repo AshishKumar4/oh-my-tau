@@ -21,6 +21,8 @@ export const AGENT_MESH_KIND = "agents";
 export const AGENT_MESH_VERSION = 3;
 /** Key of the one room unit, in the global scope. */
 export const AGENT_MESH_ROOM_KEY = "room";
+/** How many of its ended subagents an instance advertises besides the live ones: the last to end. */
+export const MESH_ENDED_AGENTS = 10;
 
 /** An agent id: a name, and `<parent id>.<name>` for an agent's own child (`task/output-manager.ts`). */
 const AGENT_ID = /^[\w-]+(?:\.[\w-]+)*$/;
@@ -60,6 +62,7 @@ export interface MeshState {
 	 * publish. Republished on status transitions, not per event. Optional: older builds omit it.
 	 */
 	lastActivity?: number;
+	/** Its live subagents and the last {@link MESH_ENDED_AGENTS} that ended, in the order they came. */
 	agents: MeshSubagent[];
 	/** Title of the root session; peers show it in place of the pid. */
 	title?: string;
