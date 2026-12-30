@@ -12,8 +12,8 @@ import Observation
 	func note(_ bytes: Data, of pid: Int64)
 	func forgetNote(of pid: Int64)
 	/// Send `command` (its JSON with its `type`; the platform adds an id of its own) to the session in process `pid`,
-	/// opening the session first when `opens`, and hand its answer back in its place among the frames of this
-	/// connection; `disconnected` when the connection is lost before it.
+	/// opening the session first when `opens`, and hand the hub's message with its answer back in its place among the
+	/// frames of this connection; `disconnected` when the connection is lost before it, or the call cannot go now.
 	func call(_ command: Data, in pid: Int64, opens: Bool, answer: @escaping @MainActor (CallAnswer) -> Void)
 }
 
@@ -22,7 +22,8 @@ import Observation
 /// are read off the main actor; what each changed is applied on the main actor, in the order it came.
 @MainActor @Observable
 public final class Conversation {
-	public let pid: Int64
+	/// The process it runs in, which changes when its session is resumed in another.
+	public private(set) var pid: Int64
 	public private(set) var entries: [Entry]
 	/// Grows with each change of `entries`, and with nothing else: what is drawn from the entries is drawn again then.
 	public private(set) var entriesRevision = 0
@@ -68,11 +69,11 @@ public final class Conversation {
 
 	// MARK: In the order the connection read it
 
-	/// A frame of this session as the connection read it: the bytes of its JSON.
-	public nonisolated func read(_ frame: Data) {
+	/// A message of the computer's hub for this session, as the connection read it: the bytes of `{"s": …, "f": frame}`.
+	public nonisolated func read(_ message: Data) {
 		queue.async { [core] in
 			do {
-				let update = try core.read(frame: frame)
+				let update = try core.readMessage(message: message)
 				DispatchQueue.main.async { MainActor.assumeIsolated { self.apply(update) } }
 			} catch let error as FrameError {
 				DispatchQueue.main.async { MainActor.assumeIsolated { self.unreadable = error } }
@@ -99,6 +100,11 @@ public final class Conversation {
 	public func setEnded(_ ended: Bool) { act { $0.setEnded(ended: ended) } }
 	/// The folder the list says it works in: with its process, it names what was written before it knew its conversation.
 	public func setFolder(_ folder: String?) { act { $0.setFolder(folder: folder) } }
+	/// The conversation goes on in process `pid`: what is asked from now on goes there.
+	public func moved(to pid: Int64) {
+		self.pid = pid
+		queue.async { [core] in core.moved(pid: pid) }
+	}
 
 	// MARK: What the user does
 
@@ -148,6 +154,11 @@ public final class Conversation {
 	/// The words of the change of `submission` that did not take were given back to the user.
 	public func gaveBack(_ submission: String) { act { $0.gaveBack(submission: submission) } }
 
+	/// Our message `id` waits in the computer's line and can be changed there now.
+	public func canEdit(_ id: String) -> Bool { line.contains { $0.message == id && $0.editable } }
+	/// Our message `id` waits in the computer's line and can be taken out of it now.
+	public func canTakeBack(_ id: String) -> Bool { line.contains { $0.message == id && $0.canTakeBack } }
+
 	// MARK: What was written before a restart
 
 	/// A note the platform kept for this process and folder before a restart; false for bytes that hold none.
@@ -156,12 +167,6 @@ public final class Conversation {
 	public func takeDraft() -> Draft? { core.takeDraft() }
 	/// The draft of before a restart was let go: the user emptied it.
 	public func settleDraft() { act { $0.settleDraft() } }
-
-	/// A command that the core has no rule for (`get_entry`, `get_subagent_messages`): through the platform, its answer.
-	public func run(_ command: Data) async -> CallAnswer {
-		guard let platform else { return .disconnected }
-		return await withCheckedContinuation { done in platform.call(command, in: pid, opens: false) { done.resume(returning: $0) } }
-	}
 
 	// MARK: Within
 

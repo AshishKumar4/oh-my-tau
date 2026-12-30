@@ -1,5 +1,6 @@
 //! A saved piece of a conversation, in the compact form `follow` sends. Kept as it is in the app's own copy.
 
+use omp_rpc::TodoStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -176,6 +177,13 @@ pub struct AgentRun {
 	pub task: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub status: Option<String>,
+	/// How many tools it called, how long it took, and what it cost.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tools: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ms: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cost: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub output: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,8 +209,7 @@ pub struct Answer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoTask {
 	pub content: String,
-	/// `pending`, `in_progress`, `completed` or `abandoned`.
-	pub status: String,
+	pub status: TodoStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
