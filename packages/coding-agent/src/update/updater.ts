@@ -161,11 +161,20 @@ async function run(command: string[], options: { env?: Record<string, string>; t
 	return stdout;
 }
 
-/** Start a new version once, as on a new machine: an empty home, none of this process's settings. */
+/**
+ * Start a new version once, as on a new machine: an empty home and a tmux of its own, none of this process's
+ * settings, so nothing the user runs is reached.
+ */
 async function startCheck(binary: string, version: string, scratch: string): Promise<void> {
 	const home = path.join(scratch, "home");
 	fs.mkdirSync(home, { recursive: true });
-	const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, TMPDIR: scratch, TERM: "dumb" };
+	const env = {
+		PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+		HOME: home,
+		TMPDIR: scratch,
+		TMUX_TMPDIR: scratch,
+		TERM: "dumb",
+	};
 	try {
 		const line = (await run([binary, "--version"], { env, timeoutMs: START_TIMEOUT_MS })).trim();
 		if (!line.startsWith(`omoi ${version} `)) throw new Error(`it says it is "${line}"`);
