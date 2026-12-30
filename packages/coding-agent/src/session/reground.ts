@@ -12,7 +12,7 @@ import type { CustomMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import { instantAt, localMinute, type TimeWindow } from "./time-window";
 import { REGROUND_MESSAGE_TYPE } from "./transcript/messages";
-import { MESSAGE_SHARE, UserWordsCollector } from "./user-words";
+import { blockAnswers, MESSAGE_SHARE, UserWordsCollector } from "./user-words";
 
 /** The most tokens what a reground brings may take, and its share of the model's window. */
 const REGROUND_TOKENS = 30_000;
@@ -97,15 +97,16 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
 		count: source.count,
 		sessionId: source.sessionId,
 		redact: source.redact,
-		answersShare: 1,
+		answers: blockAnswers(cap, true),
 		since,
 		frame: { template: regroundTemplate, context },
 	});
 	const { branch } = source;
 	for (let index = branch.length - 1; index >= 0 && collector.add(branch[index], false); index--);
+	const rendered = collector.render();
 	const messages = collector.size;
 	if (messages === 0 && context.focus === undefined) return { kind: "empty" };
-	const content = messages > 0 ? collector.render() : bare;
+	const content = messages > 0 ? rendered : bare;
 	const details: RegroundDetails = {
 		messages,
 		tokens: messages > 0 ? source.count(content) : bareTokens,

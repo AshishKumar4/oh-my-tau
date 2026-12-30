@@ -31,7 +31,7 @@ function session(responses: MockHandler[], kind: "main" | "sub" = "main") {
 	const manager = SessionManager.inMemory();
 	setSystemTime(new Date(NOW - 86_400_000));
 	manager.appendMessage({ role: "user", content: "RULE-ALPHA: never push to main", timestamp: Date.now() });
-	manager.appendMessage({ ...assistant(MODEL, "noted"), timestamp: Date.now() + 1 });
+	manager.appendMessage({ ...assistant(MODEL, "CLAIM: pushes go through review"), timestamp: Date.now() + 1 });
 	setSystemTime(new Date(NOW));
 	const mock = createMockModel({ responses, handler: { content: ["done"] }, id: MODEL.id, provider: MODEL.provider });
 	const created: AgentSession = harness.create(
@@ -71,6 +71,8 @@ describe("the user's words after a provider's own compaction", () => {
 		const next = blocks(mock.calls[1]?.context);
 		expect(next.count).toBe(1);
 		expect(next.newest).toContain("RULE-ALPHA");
+		// What the agent told the user comes back with the user's words.
+		expect(next.newest).toContain("CLAIM: pushes go through review");
 		expect(next.newest).toContain("go on with the release");
 		// Once: the step after carries the same block, and no other.
 		expect(blocks(mock.calls[2]?.context).count).toBe(1);

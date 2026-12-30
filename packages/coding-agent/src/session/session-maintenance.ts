@@ -158,7 +158,7 @@ import {
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { ContextReader } from "./session-stats";
 import { withoutReground } from "./reground";
-import { UserWordsCollector, userWordsTokens } from "./user-words";
+import { blockAnswers, UserWordsCollector, userWordsTokens } from "./user-words";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 import { MODEL_SWITCH_SUPERSEDED } from "./model-switch";
 import { getOpenAiRemoteCompactionPayload, replaysInContext } from "./session-context";
@@ -5176,6 +5176,7 @@ export class SessionMaintenance {
 			count: text => tokenizer.countTokens(text),
 			sessionId: this.#host.sessionManager.getSessionId(),
 			redact: text => this.#host.obfuscateTextForProvider(text) ?? text,
+			answers: blockAnswers(tokens, false),
 		});
 		for (let index = last; index >= 0 && collector.add(path[index], inContext(index)); index--);
 		return collector.render();
