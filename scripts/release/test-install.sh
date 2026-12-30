@@ -137,9 +137,10 @@ pass "--from-source refuses while a release is installed"
 run_installer --uninstall >"$work/log" 2>&1 || { cat "$work/log"; fail "uninstall"; }
 ! [ -e "$data" ] && ! [ -L "$bin/omoi" ] && [ "$("$bin/omp")" = "other omp" ] || fail "uninstall"
 pass "--uninstall takes away what it installed, and the omp of its own stays"
-[ "$(cd "$home" && find . -mindepth 1 | grep -v '^./.local/bin/omp$' | grep -vE '^\./\.local(/bin|/share)?$' | head -1)" = "" ] ||
-	fail "left in the home: $(cd "$home" && find . -mindepth 1)"
-pass "nothing else left in the home"
+# What omoi itself keeps (~/.omp: sessions, settings, logins) is the user's, and stays.
+[ "$(cd "$home" && find . -mindepth 1 | grep -v '^./.local/bin/omp$' | grep -vE '^\./\.local(/bin|/share)?$|^\./\.omp(/|$)' | head -1)" = "" ] ||
+	fail "left in the home: $(cd "$home" && find . -mindepth 1 -not -path './.omp/*')"
+pass "nothing else left in the home but what omoi keeps for the user in ~/.omp"
 
 # A foreign omoi: nothing is written.
 rm -rf "$home" && mkdir -p "$bin"
