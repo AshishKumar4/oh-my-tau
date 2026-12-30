@@ -874,8 +874,10 @@ impl Conversation {
 		self.input(Self::ask_follow);
 	}
 
+	/// A follow goes only to a session not current, and none goes while one is on its way: the app asks whenever its list
+	/// or its connection may have changed that, and the core decides in its turn, after all the connection told before.
 	fn ask_follow(&mut self) {
-		if self.following {
+		if self.following || self.is_current {
 			return;
 		}
 		if self.backoff.is_some() {

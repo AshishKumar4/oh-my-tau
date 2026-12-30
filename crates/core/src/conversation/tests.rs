@@ -937,6 +937,8 @@ fn editing_is_offered_where_the_session_says_so() {
 	assert!(!conversation.can_edit(&ours) && !conversation.ours()[0].editable);
 	app.receive(&mut conversation, status(pc.status()));
 	assert!(conversation.can_edit(&ours));
+	// Followed again after a break: the session tells anew whether it takes changes.
+	conversation.lost_connection();
 	conversation.follow();
 	app.run(&mut conversation);
 	assert!(!conversation.can_edit(&ours));
@@ -1369,16 +1371,30 @@ fn a_follow_that_keeps_closing_waits() {
 	app.run(&mut conversation);
 	let Command::Follow(follow) = app.answer(&mut conversation, Ok(json!({"entries": [], "reset": true, "hasMore": false, "status": {"sessionId": "a"}}))) else { panic!("a follow") };
 	assert_eq!(follow.early, Some(true));
+	// The computer closes it right after answering, as the hub tells.
+	conversation.interrupted();
 	conversation.refused();
 	app.run(&mut conversation);
 	assert_eq!(app.wakes.last().map(|(_, after)| *after), Some(4_000));
-	// The session tells something of itself: the wait is over. Its `ready` comes with every answer, and tells nothing.
-	conversation.follow();
-	app.run(&mut conversation);
-	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true}));
-	assert!(app.calls.is_empty());
-	app.receive(&mut conversation, status(json!({"working": true})));
-	assert!(matches!(app.calls.front(), Some((_, Command::Follow(_)))));
+	// Followed again once the wait is over. Its `ready` comes with every answer, and tells nothing: closed again, the
+	// next waits longer still.
+	let answered_and_closed = |app: &mut App, conversation: &mut Conversation, told: Option<Value>| {
+		let (wake, _) = *app.wakes.last().expect("a wake");
+		conversation.woke(wake);
+		app.run(conversation);
+		app.answer(conversation, Ok(json!({"entries": [], "reset": true, "hasMore": false, "status": {"sessionId": "a"}})));
+		app.receive(conversation, json!({"type": "ready", "supportsEditQueuedMessage": true}));
+		if let Some(told) = told {
+			app.receive(conversation, told);
+		}
+		conversation.interrupted();
+		conversation.refused();
+		app.run(conversation);
+		app.wakes.last().map(|(_, after)| *after)
+	};
+	assert_eq!(answered_and_closed(&mut app, &mut conversation, None), Some(8_000));
+	// The session tells something of itself after the answer: the follow took, and the wait starts over.
+	assert_eq!(answered_and_closed(&mut app, &mut conversation, Some(status(json!({"working": true})))), Some(2_000));
 }
 
 /// The app may close a session that is settled: never while a request of its own waits for an answer, which would then
@@ -1458,6 +1474,22 @@ fn a_message_written_down_as_its_session_is_let_go_did_not_go() {
 	assert!(matches!(command, Command::Prompt(prompt) if prompt.message == "one"));
 }
 
+/// A follow is asked of a session only when it is not current: the app asks whenever its list or its connection may
+/// have changed that, also before the loss of a connection reached the core, which decides in its turn (review, P1).
+#[test]
+fn a_follow_is_asked_only_of_a_session_not_current() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	conversation.follow();
+	app.run(&mut conversation);
+	assert!(app.calls.is_empty(), "current: nothing is asked");
+	conversation.lost_connection();
+	conversation.follow();
+	app.run(&mut conversation);
+	assert!(matches!(app.calls.pop_front(), Some((_, Command::Follow(_)))));
+}
+
 /// While the computer asks the session, a copy unlocked meanwhile concludes nothing of what went out: the session's
 /// own snapshot does (review, P1).
 #[test]
@@ -1505,6 +1537,7 @@ fn a_session_opened_again_goes_on_at_once() {
 	let mut app = App::default();
 	let mut conversation = app.open(1, Some("a"));
 	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	conversation.interrupted();
 	conversation.follow();
 	app.run(&mut conversation);
 	app.answer(&mut conversation, Err(Failure::Refused("busy".into())));
