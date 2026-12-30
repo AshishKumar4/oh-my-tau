@@ -87,7 +87,8 @@ jobs:
            shell: bash
            run: |
               bash scripts/release/test-install.sh "dist/omoi-$TARGET.tar.gz"
-              (cd packages/coding-agent && bun test test/update test/update-command.test.ts)
+              # The unit tests load the runner's own addon, which a build for the other Mac does not make.
+              if [ -z "$OMP_NATIVE_TARGET" ]; then (cd packages/coding-agent && bun test test/update test/update-command.test.ts); fi
               bash scripts/release/test-update.sh "$TARGET"
               bash scripts/release/test-publish.sh
               bash scripts/release/test-session.sh "dist/omoi-$TARGET.tar.gz"
