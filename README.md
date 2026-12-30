@@ -47,6 +47,10 @@ omp --model anthropic/claude-opus-5
 - **iPhone**: on Linux, `omoi remote install` keeps the phone service running and starts it with the computer; on a Mac, keep `omoi remote serve` running. Then `omoi remote pair` shows a code to scan with [the iPhone app](https://github.com/AshishKumar4/omoi-ios). The phone reaches your computer over a private network such as Tailscale; tell Omoi the address it has there with `omoi config set remote.host <address>`.
 - **Another computer**: install Omoi there too. `ssh yourpc -t omoi` opens its Home from anywhere.
 
+### The apps
+
+On a Mac with macOS 27 and Apple silicon, and on a Linux desktop with GTK 4.22 and libadwaita 1.9 (Ubuntu 26.04, Fedora 44), the installer offers the Omoi app: one window with every session and terminal of your computers, live, to read, answer and steer them. On a Mac it goes to `~/Applications/Omoi.app`; on Linux it is in your applications and `omoi-desktop` starts it. `--app` installs it without asking, `--no-app` leaves it out. The Linux app's source is in [apps/linux](apps/linux), the Mac's in [omoi-ios](https://github.com/AshishKumar4/omoi-ios).
+
 ### Updates
 
 Omoi updates itself. Once a day it looks at the newest release's signed manifest, and when there is a newer version it downloads it beside the one you use, checks its signature and checksum, and starts it once. The next session you start is the new version and says so in one line; nothing that runs is stopped or changed. The request carries nothing about you or your computer.
@@ -57,7 +61,7 @@ Omoi updates itself. Once a day it looks at the newest release's signed manifest
 | `omoi update --rollback` | Go back to the version before, without the network. That version stays until a newer release comes. |
 | `omoi config set update.auto false` | No more updates by themselves; `omoi update` still works. |
 
-If Omoi will not start at all, the installer goes back too: `curl -fsSL https://omoi.sh/install | bash -s -- --rollback`. A build from source is never updated by itself.
+If Omoi will not start at all, the installer goes back too: `curl -fsSL https://omoi.sh/install | bash -s -- --rollback`. A build from source is never updated by itself. The Linux app is updated with Omoi; the Mac app is updated by running the installer again while it is closed.
 
 ### Uninstall
 
