@@ -45,6 +45,8 @@ export interface ConversationRecord {
 	text: string;
 	/** The question a user's answer replies to, or the questions an answer asks. */
 	question?: string;
+	/** Set on the user's words when `text` holds more than they wrote; see {@link UserWords.own}. */
+	own?: string[];
 	/** Set on answers. */
 	ending?: AnswerEnding;
 	/**
@@ -58,6 +60,17 @@ export interface ConversationRecord {
 export interface UserWords {
 	text: string;
 	question?: string;
+	/**
+	 * What the user wrote themselves, when `text` holds more: in an answer to the agent's question, what they typed
+	 * into its fields and their notes, never a number, a question, or a label they chose. A quote of the user's is
+	 * checked against these alone.
+	 */
+	own?: string[];
+}
+
+/** What the user wrote themselves in `words`. */
+export function ownWords(words: UserWords): string[] {
+	return words.own ?? [words.text];
 }
 
 /**
@@ -97,6 +110,7 @@ function askAnswerOf(message: ToolResultMessage): UserWords | undefined {
 					{
 						answer: answer.answer.trim(),
 						question: typeof answer.question === "string" ? answer.question.trim() : "",
+						typed: typeof answer.typed === "string" ? answer.typed.trim() : "",
 					},
 				]
 			: [],
@@ -104,15 +118,22 @@ function askAnswerOf(message: ToolResultMessage): UserWords | undefined {
 	const number = (index: number, text: string) => (answered.length > 1 ? `${index + 1}. ${text}` : text);
 	const questions = answered.flatMap(({ question }, index) => (question ? [number(index, question)] : []));
 	const answers = answered.map(({ answer }, index) => number(index, answer));
+	// What the user wrote themselves: what they typed into a field, and their notes; never a label they chose.
+	const own = answered.flatMap(({ typed }) => (typed ? [typed] : []));
 	if (Array.isArray(details.notes)) {
 		for (const note of details.notes) {
 			if (isRecord(note) && typeof note.text === "string" && note.text.trim()) {
-				answers.push(`${typeof note.option === "string" ? `${note.option}: ` : ""}${note.text.trim()}`);
+				own.push(note.text.trim());
+				answers.push(`${typeof note.option === "string" ? `${note.option}: ` : ""}${own.at(-1)}`);
 			}
 		}
 	}
 	if (answers.length === 0) return undefined;
-	return { text: answers.join("\n"), ...(questions.length > 0 ? { question: questions.join("\n") } : {}) };
+	return {
+		text: answers.join("\n"),
+		...(questions.length > 0 ? { question: questions.join("\n") } : {}),
+		own,
+	};
 }
 
 /** The text of an assistant message, without thinking. */
@@ -349,6 +370,25 @@ export async function readConversationEntry(
 		}
 	}
 	return found;
+}
+
+/**
+ * The newest record of `kind` on the branch of `file` that `matches`: the user's own words, or an answer; none when no
+ * such record does. Reads from the end, only as far back as it must.
+ */
+export async function findConversation(
+	file: string,
+	kind: ConversationKind,
+	matches: (record: ConversationRecord) => boolean,
+	signal?: AbortSignal,
+): Promise<ConversationRecord | undefined> {
+	const sorter = new ConversationSorter();
+	for await (const line of branchLines(file, signal)) {
+		const message = conversationLineMessage(line);
+		const record = message && sorter.add(line.id, message);
+		if (record?.kind === kind && matches(record)) return record;
+	}
+	return undefined;
 }
 
 /** The message of a branch line that can be part of the conversation layer, parsed only when its head allows it. */

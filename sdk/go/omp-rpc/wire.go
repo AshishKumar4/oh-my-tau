@@ -5544,6 +5544,8 @@ type ReadyEvent struct {
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
+	// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
+	SupportsSupervision *bool `json:"supportsSupervision,omitempty"`
 	// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 	SupportsRemoveWaitingMessage *bool `json:"supportsRemoveWaitingMessage,omitempty"`
 	// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
@@ -5563,6 +5565,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
+	d.optional("supportsSupervision", &out.SupportsSupervision)
 	d.optional("supportsRemoveWaitingMessage", &out.SupportsRemoveWaitingMessage)
 	d.optional("supportsEditQueuedMessage", &out.SupportsEditQueuedMessage)
 	if d.err != nil {
@@ -8702,6 +8705,27 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 	return nil
 }
 
+type SuperviseAssignResult struct {
+	Token string  `json:"token"`
+	Since float64 `json:"since"`
+}
+
+func (v *SuperviseAssignResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SuperviseAssignResult", v.decodeFrom)
+}
+
+func (v *SuperviseAssignResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SuperviseAssignResult
+	d := fieldDecoder{raw: raw, owner: "SuperviseAssignResult"}
+	d.required("token", &out.Token)
+	d.required("since", &out.Since)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type EditQueuedMessageResult struct {
 	Edited bool `json:"edited"`
 }
@@ -9437,6 +9461,48 @@ func (c Commands) FollowUp(ctx context.Context, p FollowUpCommand) (PromptAck, e
 	var out PromptAck
 	err := c.call(ctx, "follow_up", p, 0, &out)
 	return out, err
+}
+
+// SuperviseAssignCommand holds the parameters of "supervise_assign".
+type SuperviseAssignCommand struct {
+	Supervisor   string  `json:"supervisor"`
+	Conversation string  `json:"conversation"`
+	Prior        *string `json:"prior"`
+}
+
+// SuperviseAssign sends "supervise_assign": Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
+func (c Commands) SuperviseAssign(ctx context.Context, p SuperviseAssignCommand) (SuperviseAssignResult, error) {
+	var out SuperviseAssignResult
+	err := c.call(ctx, "supervise_assign", p, 0, &out)
+	return out, err
+}
+
+// SuperviseReleaseCommand holds the parameters of "supervise_release".
+type SuperviseReleaseCommand struct {
+	Supervisor   string `json:"supervisor"`
+	Conversation string `json:"conversation"`
+	Token        string `json:"token"`
+}
+
+// SuperviseRelease sends "supervise_release": End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.
+func (c Commands) SuperviseRelease(ctx context.Context, p SuperviseReleaseCommand) error {
+	return c.call(ctx, "supervise_release", p, 0, nil)
+}
+
+// SupervisorSayCommand holds the parameters of "supervisor_say".
+type SupervisorSayCommand struct {
+	Supervisor   string  `json:"supervisor"`
+	Token        string  `json:"token"`
+	Conversation string  `json:"conversation"`
+	Message      string  `json:"message"`
+	Submission   string  `json:"submission"`
+	Read         *string `json:"read,omitempty"`
+	Item         *string `json:"item,omitempty"`
+}
+
+// SupervisorSay sends "supervisor_say": A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+func (c Commands) SupervisorSay(ctx context.Context, p SupervisorSayCommand) error {
+	return c.call(ctx, "supervisor_say", p, 0, nil)
 }
 
 // EditQueuedMessageCommand holds the parameters of "edit_queued_message".

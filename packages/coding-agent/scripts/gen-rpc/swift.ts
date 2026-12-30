@@ -283,8 +283,11 @@ class SwiftEmitter {
 				`\ttry object.encode(${typeof value === "string" ? string(value) : String(value)}, forKey: ${string(field.key)})`,
 			);
 		}
-		for (const { field, name, optional } of stored)
-			out += line(`\ttry object.${optional ? "encodeIfPresent" : "encode"}(${name}, forKey: ${string(field.key)})`);
+		// A required field that may be null is sent as null, never left out: only an optional one is.
+		for (const { field, name, optional } of stored) {
+			const omitted = optional && !(field.required && !open);
+			out += line(`\ttry object.${omitted ? "encodeIfPresent" : "encode"}(${name}, forKey: ${string(field.key)})`);
+		}
 		return `${out}${line("}")}${indent}}\n`;
 	}
 

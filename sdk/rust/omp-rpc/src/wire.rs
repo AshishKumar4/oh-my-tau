@@ -4585,6 +4585,9 @@ pub struct ReadyEvent {
 	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
 	pub supports_bash_exclude_from_context: Option<bool>,
+	/// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
+	#[serde(rename = "supportsSupervision", default, skip_serializing_if = "Option::is_none")]
+	pub supports_supervision: Option<bool>,
 	/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 	#[serde(rename = "supportsRemoveWaitingMessage", default, skip_serializing_if = "Option::is_none")]
 	pub supports_remove_waiting_message: Option<bool>,
@@ -6001,6 +6004,40 @@ pub struct FollowUpParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignParams {
+	pub supervisor: String,
+	pub conversation: String,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignResult {
+	pub token: String,
+	pub since: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseReleaseParams {
+	pub supervisor: String,
+	pub conversation: String,
+	pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayParams {
+	pub supervisor: String,
+	pub token: String,
+	pub conversation: String,
+	pub message: String,
+	pub submission: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub read: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditQueuedMessageParams {
 	/// The number the client sent the message with.
 	pub submission: String,
@@ -7215,6 +7252,69 @@ impl Command for FollowUpCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignCommand {
+	pub supervisor: String,
+	pub conversation: String,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
+}
+
+impl Command for SuperviseAssignCommand {
+	const NAME: &'static str = "supervise_assign";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SuperviseAssignResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SuperviseAssignResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseReleaseCommand {
+	pub supervisor: String,
+	pub conversation: String,
+	pub token: String,
+}
+
+impl Command for SuperviseReleaseCommand {
+	const NAME: &'static str = "supervise_release";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayCommand {
+	pub supervisor: String,
+	pub token: String,
+	pub conversation: String,
+	pub message: String,
+	pub submission: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub read: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item: Option<String>,
+}
+
+impl Command for SupervisorSayCommand {
+	const NAME: &'static str = "supervisor_say";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
 	}
 }
 

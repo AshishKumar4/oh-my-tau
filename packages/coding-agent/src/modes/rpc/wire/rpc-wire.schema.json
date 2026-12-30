@@ -54,6 +54,39 @@
 				"clientOmit": []
 			},
 			{
+				"name": "supervise_assign",
+				"doc": "Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.",
+				"params": "SuperviseAssignParams",
+				"result": "SuperviseAssignResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "supervise_release",
+				"doc": "End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.",
+				"params": "SuperviseReleaseParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "supervisor_say",
+				"doc": "A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.",
+				"params": "SupervisorSayParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "edit_queued_message",
 				"doc": "Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
 				"params": "EditQueuedMessageParams",
@@ -5441,6 +5474,10 @@
 					"type": "boolean",
 					"description": "`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."
 				},
+				"supportsSupervision": {
+					"type": "boolean",
+					"description": "`supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true."
+				},
 				"supportsRemoveWaitingMessage": {
 					"type": "boolean",
 					"description": "`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."
@@ -7667,6 +7704,99 @@
 			},
 			"required": [
 				"message"
+			]
+		},
+		"SuperviseAssignParams": {
+			"type": "object",
+			"properties": {
+				"supervisor": {
+					"type": "string"
+				},
+				"conversation": {
+					"type": "string"
+				},
+				"prior": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"supervisor",
+				"conversation",
+				"prior"
+			]
+		},
+		"SuperviseAssignResult": {
+			"type": "object",
+			"properties": {
+				"token": {
+					"type": "string"
+				},
+				"since": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"token",
+				"since"
+			]
+		},
+		"SuperviseReleaseParams": {
+			"type": "object",
+			"properties": {
+				"supervisor": {
+					"type": "string"
+				},
+				"conversation": {
+					"type": "string"
+				},
+				"token": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"supervisor",
+				"conversation",
+				"token"
+			]
+		},
+		"SupervisorSayParams": {
+			"type": "object",
+			"properties": {
+				"supervisor": {
+					"type": "string"
+				},
+				"token": {
+					"type": "string"
+				},
+				"conversation": {
+					"type": "string"
+				},
+				"message": {
+					"type": "string"
+				},
+				"submission": {
+					"type": "string"
+				},
+				"read": {
+					"type": "string"
+				},
+				"item": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"supervisor",
+				"token",
+				"conversation",
+				"message",
+				"submission"
 			]
 		},
 		"EditQueuedMessageParams": {
