@@ -8,9 +8,11 @@
 - Added `StreamOptions.rotateApiKey`: a provider that can continue a reply it has begun on another credential asks for the next one
 - `AntigravityCliPayload.compacted`: agy compacted the conversation by itself during the step (a `CHECKPOINT` record in its call log), so it holds its summary from there, not the conversation; the mock provider can return a `providerPayload`
 - `UserMessage.sentBy`: the id of the session that wrote a message in the user's voice, and `UserMessage.authored`: what the user typed or sent when an input hook, command or template wrote the message; neither is sent to providers
+- Added `Context.held`, the leading messages a reader keeps in its own conversation, and `StreamOptions.continueConversation`, for a request such a reader must answer from that conversation or refuse; `setMessageOrigin` names the message a converted or lazily read copy stands for
 
 ### Fixed
 
+- Antigravity CLI reconciles with the whole transcript without reading what agy holds: its record of what agy received recognizes a message by origin and version, measures only agy's latest reply, and a new conversation's brief reads the history newest first, stopping at its budget
 - Credential selection and model usage health read the usage they already know instead of waiting on a quota fetch: a slow or unreachable usage endpoint or auth broker no longer delays model requests (up to 15 s before), and the fetch finishes in the background for later requests
 - Codex retries a response the gateway ends with `upstream_stream_truncated`, as it does a stream that ends before its terminal event
 - OpenAI Responses side requests that share the parent's prompt-cache key send the parent's `session_id`, so they land on its cache, while keeping their own thread and request ids

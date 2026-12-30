@@ -7,9 +7,12 @@
 - `pruneSupersededToolResults` takes `minimumSavings`: while the cache is warm it prunes only candidates that free at least that many tokens together
 - `CompactionEntry.userWords`: the user's own words a compaction keeps, sent as a message of its own (`USER_WORDS_MESSAGE_TYPE`, a user turn) where the compaction was committed: after every turn before its entry and the results right after it that answer their calls. Native compaction requests send the previous block where the live request sent it, none to OpenAI V1; a native Anthropic cut moves past it, so a kept tail never replays thinking signed with a block the next context drops
 - `Agent.replaceQueuedGroup` puts new messages in place of a run of pending queued ones, only while none of it was claimed for delivery
+- `SummaryOptions.maxWindows`, `estimateTokens`, `unreadNote` and `progress`: a summary bounded to a number of requests reads the newest history first and names what it left out, sized without reading what it leaves out; a pass carries its progress from one model to the next. Each summary request converts only its own messages
+- `AgentOptions.heldHistory`: the leading messages a reader keeps in its own conversation reach it as `Context.held`, outside `transformContext`, conversion and `transformProviderContext`, which would read all of them on every request; `Agent.heldHistoryFor` gives side requests the same
 
 ### Fixed
 
+- An agent client's output cap and handoff are no longer sized by omp's copy of its history, which it already holds
 - Compaction no longer cuts at or counts messages the model never sees, and a `$` Python run can start a kept turn as a `!` run does
 - Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing
 

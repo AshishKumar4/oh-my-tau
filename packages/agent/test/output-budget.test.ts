@@ -257,6 +257,21 @@ describe("fitOutputTokensToContextWindow", () => {
 	});
 });
 
+describe("an agent client", () => {
+	// It keeps its own conversation and is sent only what is new: omp's copy of the history says nothing about
+	// its window, so none of it is counted.
+	const agy: Model = { ...getBundledModel("antigravity-cli", "gemini-4-carbon"), contextWindow: 1_000_000 };
+	const tokenizer = new Tokenizer();
+
+	test("keeps its output cap over a stored history far past its window", () => {
+		expect(fitOutputTokensToContextWindow(agy, promptOf(5_000_000), 8_192, tokenizer)).toBe(8_192);
+	});
+
+	test("is never refused for the size of the history it holds", () => {
+		expect(countContextOverrun(promptOf(5_000_000), agy, tokenizer)).toBeUndefined();
+	});
+});
+
 describe("countContextOverrun", () => {
 	const tokenizer = new Tokenizer();
 	const minimumRequest = OUTPUT_FIT_HEADWAY_TOKENS + MIN_FITTED_OUTPUT_TOKENS;

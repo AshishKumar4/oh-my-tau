@@ -287,6 +287,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					],
 					attribution: "agent",
 					historyRewriteAt: message.timestamp,
+					branchSummary: true,
 					timestamp: message.timestamp,
 				};
 			case "compactionSummary":

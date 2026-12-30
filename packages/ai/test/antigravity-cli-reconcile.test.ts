@@ -61,11 +61,14 @@ describe("antigravity-cli planTurn", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages) };
 		const resumed: TurnPlan = { kind: "resume", toolResult: undefined, foreign: [], input: [user("next")] };
-		// agy keeps its own copy of what it received: a rewritten earlier result does not matter.
+		// agy keeps its own copy of what it received: an earlier result OMP rewrote in place does not matter.
 		const rewritten = turn();
-		rewritten[2] = toolResultMessage("agy_1", "different output", { timestamp: 2 });
-		expect(planTurn([...rewritten, user("next")], ledger)).toEqual(resumed);
-		expect(ledgerDrift([...rewritten, user("next")], ledger)).toEqual({ rewritten: 1, moved: 0, lastMessage: [] });
+		const sameTurn = { entries: ledgerEntries(rewritten) };
+		const result = rewritten[2]!;
+		if (result.role === "toolResult") result.content = [{ type: "text", text: "different output" }];
+		bumpMessageVersion(result);
+		expect(planTurn([...rewritten, user("next")], sameTurn)).toEqual(resumed);
+		expect(ledgerDrift([...rewritten, user("next")], sameTurn)).toEqual({ rewritten: 1, moved: 0, lastMessage: [] });
 
 		// Nor does a rewrite of its last reply, which the drift names block by block.
 		const edited = turn();
@@ -98,6 +101,26 @@ describe("antigravity-cli planTurn", () => {
 			timestamp: 4,
 		});
 		expect(planTurn([...otherBranch, user("next")], ledger)).toMatchObject({ kind: "fresh" });
+	});
+
+	it("starts over after a branch change, which its branch summary tells from a compaction", () => {
+		const messages = turn();
+		const ledger = { entries: ledgerEntries(messages) };
+		const branchSummary: Message = {
+			role: "user",
+			content: "The branch left behind read foo.",
+			attribution: "agent",
+			historyRewriteAt: 10,
+			branchSummary: true,
+			timestamp: 10,
+		};
+		// `/tree` onto a branch without agy's last reply: agy holds the turns of the branch the transcript left.
+		expect(planTurn([user("check foo"), branchSummary, user("next")], ledger)).toMatchObject({
+			kind: "fresh",
+			diverged: true,
+		});
+		const compaction: Message = { ...branchSummary, branchSummary: undefined };
+		expect(planTurn([user("check foo"), compaction, user("next")], ledger)).toMatchObject({ kind: "resume" });
 	});
 
 	it("syncs what other models and compactions added instead of starting over", () => {

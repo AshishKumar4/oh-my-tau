@@ -79,6 +79,7 @@ async function runStep(
 		onToolResult: options.onToolResult,
 		liveSteering: options.liveSteering,
 		elicit: options.elicit,
+		continueConversation: options.continueConversation,
 	};
 	const sessions = options.providerSessionState;
 	const sessionId = options.sessionId ?? "default";
@@ -95,7 +96,7 @@ async function runStep(
 	// SDK callers may omit a session-state map. A stable session id owns the
 	// host; otherwise the native conversation recorded on the last assistant
 	// step identifies the parked turn. This never requires a caller-visible key.
-	const latest = context.messages.findLast(message => message.role === "assistant");
+	const latest = [...(context.held ?? []), ...context.messages].findLast(message => message.role === "assistant");
 	const payload = latest?.role === "assistant" ? latest.providerPayload : undefined;
 	let implicitKey = options.sessionId ? key : undefined;
 	if (!implicitKey && payload?.type === "antigravityCli") {

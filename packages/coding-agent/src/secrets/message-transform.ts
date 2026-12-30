@@ -646,7 +646,11 @@ function obfuscateAnthropicCompactionFiles(
 	return { ...payload, filesText, retainedFiles };
 }
 
-function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages: Message[]): SecretValueSet {
+/**
+ * The values regex secrets match in `messages`: a pass that labels them must know every one in the conversation it
+ * sends, or two values could share a friendly label.
+ */
+export function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages: Message[]): SecretValueSet {
 	const values = new SecretValueSet();
 	const addText = (text: string | undefined): void => {
 		if (text === undefined) return;
@@ -701,13 +705,23 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  * Assistant replay is also scanned for plaintext (including in legacy history).
  * Inline image bytes are never walked.
  */
-export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
+export function obfuscateMessages(
+	obfuscator: SecretObfuscator,
+	messages: Message[],
+	/** Values matched in the rest of the conversation (what a reader keeps itself), labelled as one with these. */
+	conversationValues?: ReadonlySet<string>,
+): Message[] {
 	if (!obfuscator.obfuscates()) return messages;
-	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages));
+	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages, conversationValues));
 }
 
-function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
+function obfuscateMessageBatch(
+	obfuscator: SecretObfuscator,
+	messages: Message[],
+	conversationValues: ReadonlySet<string> | undefined,
+): Message[] {
 	const sharedRegexSecretValues = collectMessageRegexSecretValues(obfuscator, messages);
+	for (const value of conversationValues ?? []) sharedRegexSecretValues.add(value);
 	let changed = false;
 	const result = messages.map((message): Message => {
 		let current = message;
@@ -761,8 +775,12 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
  * Redact outbound provider context. Only conversation messages are rewritten;
  * the static system prompt and tool schemas pass through unchanged.
  */
-export function obfuscateProviderContext(obfuscator: SecretObfuscator | undefined, context: Context): Context {
+export function obfuscateProviderContext(
+	obfuscator: SecretObfuscator | undefined,
+	context: Context,
+	conversationValues?: ReadonlySet<string>,
+): Context {
 	if (!obfuscator?.obfuscates()) return context;
-	const messages = obfuscateMessages(obfuscator, context.messages);
+	const messages = obfuscateMessages(obfuscator, context.messages, conversationValues);
 	return messages === context.messages ? context : { ...context, messages };
 }

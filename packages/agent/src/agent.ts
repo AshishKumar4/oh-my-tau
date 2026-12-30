@@ -71,6 +71,7 @@ import type {
 	AgentToolContext,
 	AgentTurnEndContext,
 	AsideBoundary,
+	HeldHistory,
 	AsideMessage,
 	PrepareQueuedMessages,
 	QueuedMessageGate,
@@ -143,6 +144,14 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * telemetry capture/provider send.
 	 */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+
+	/**
+	 * For a reader that keeps its own conversation (an agent client): how many leading messages of the context it
+	 * holds, with those messages as it may read them ({@link Context.held}). They skip `transformContext`,
+	 * `convertToLlm` and `transformProviderContext`, which would read all of them on every request; the reader's
+	 * reconciliation reads what it needs.
+	 */
+	heldHistory?: (messages: AgentMessage[], model: Model) => HeldHistory | undefined;
 
 	/**
 	 * Steering mode: "all" = send all steering messages at once, "one-at-a-time" = one per turn
@@ -416,6 +425,7 @@ export class Agent {
 	#convertToLlm: AgentLoopConfig["convertToLlm"];
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	#transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	#heldHistory?: (messages: AgentMessage[], model: Model) => HeldHistory | undefined;
 	#sentToolDefinitions = new SentToolDefinitions();
 	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
@@ -639,6 +649,7 @@ export class Agent {
 		this.#telemetry = opts.telemetry;
 		this.#appendOnlyContext = opts.appendOnlyContext;
 		this.#transformProviderContext = opts.transformProviderContext;
+		this.#heldHistory = opts.heldHistory;
 	}
 
 	/**
@@ -1000,6 +1011,11 @@ export class Agent {
 			names.add(tool.name);
 		}
 		return merged ?? this.#state.tools;
+	}
+
+	/** The leading `messages` that `model` keeps itself, for a side request to carry as such ({@link AgentOptions.heldHistory}). */
+	heldHistoryFor(messages: AgentMessage[], model: Model): HeldHistory | undefined {
+		return this.#heldHistory?.(messages, model);
 	}
 
 	/**
@@ -2149,6 +2165,7 @@ export class Agent {
 			preferWebsockets: this.#preferWebsockets,
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,
+			heldHistory: this.#heldHistory,
 			sentToolDefinitions: this.#sentToolDefinitions,
 			transformContext: this.#transformContext,
 			onPayload: this.#onPayload,

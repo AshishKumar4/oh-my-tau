@@ -129,6 +129,8 @@ export interface AgyStepOptions {
 	 * home of another account to continue on, or undefined when none is left.
 	 */
 	nextAccountHome?: (error: Error) => Promise<string | undefined>;
+	/** Continue agy's conversation or throw: see {@link StreamOptions.continueConversation}. */
+	continueConversation?: boolean;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -389,11 +391,13 @@ export class AgyHost implements ProviderSessionState {
 		if (options.signal?.aborted) throw new Error("Request was aborted");
 		this.#cancelIdleStop();
 		assertAdmitted();
+		// The whole transcript: what agy keeps itself is read below only where reconciling needs it.
+		const transcript = context.held ? [...context.held, ...context.messages] : context.messages;
 		const step: ActiveStep = {
 			writer,
 			model,
 			effort: options.reasoning,
-			messages: context.messages,
+			messages: transcript,
 			offered: new Set((context.tools ?? []).map(tool => tool.name)),
 			onToolResult: options.onToolResult,
 			elicit: options.elicit,
@@ -437,7 +441,7 @@ export class AgyHost implements ProviderSessionState {
 							: undefined;
 			const processMoves = !agy || moved !== undefined;
 			if (moved) logger.debug("Antigravity CLI moves to a new process", { reason: moved });
-			let plan = planTurn(context.messages, this.#ledger);
+			let plan = planTurn(transcript, this.#ledger);
 			const pendingBeforeSetup = this.#pending;
 			const parked = pendingBeforeSetup !== undefined && pendingBeforeSetup.state !== "detached";
 			// A live conversation that cannot take this request in place resyncs from agy's saved copy below.
@@ -451,10 +455,10 @@ export class AgyHost implements ProviderSessionState {
 							: plan.toolResult && !this.#pending
 								? "the parked call is gone"
 								: undefined;
-				if (reason) plan = { kind: "fresh", replay: [...context.messages], reason };
+				if (reason) plan = { kind: "fresh", replay: [...transcript], reason };
 			}
 			if (plan.kind === "resume" && this.#ledger) {
-				const drift = ledgerDrift(context.messages, this.#ledger);
+				const drift = ledgerDrift(transcript, this.#ledger);
 				// agy keeps what it received; a rewrite of its last message is rare enough to name.
 				if (drift) {
 					const report = drift.lastMessage.length > 0 ? logger.warn : logger.debug;
@@ -474,21 +478,32 @@ export class AgyHost implements ProviderSessionState {
 				if (!conversation.loaded) loadId = conversation.id;
 			}
 			if (loadId) {
+				const recorded = this.#conversation?.textBlocks;
 				try {
-					await this.#setup(this.#loadConversation(loadId, cwd));
+					const replayed = await this.#setup(this.#loadConversation(loadId, cwd));
+					// Unloaded, the saved copy is any reader's: another fork may have moved it on. The live conversation
+					// counted every prompt this lane sent (`#prompt`), continue prompts and updates too: it resumes only
+					// on exactly that many.
+					if (plan.kind === "resume" && replayed.length !== recorded) {
+						const reason = "agy's saved conversation holds input the transcript lacks";
+						plan = { kind: "fresh", replay: [...transcript], reason, diverged: true };
+					}
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
 					await this.#startProcess(tools, toolsKey, cwd, step);
-					plan = { kind: "fresh", replay: [...context.messages], reason: "agy could not load its conversation" };
+					plan = { kind: "fresh", replay: [...transcript], reason: "agy could not load its conversation" };
 				}
 			}
 			// Whatever stopped the live conversation (an OMP restart, a failed turn, a process that had to move),
 			// agy's saved copy resumes when it still matches this transcript; only otherwise does agy start over.
 			if (plan.kind === "fresh" && !plan.diverged) {
-				const restored = await this.#setup(this.#restore(context.messages, cwd));
+				const restored = await this.#setup(this.#restore(transcript, cwd));
 				if (restored) plan = restored;
+			}
+			if (plan.kind === "fresh" && options.continueConversation) {
+				throw new Error(`Antigravity CLI cannot continue its conversation: ${plan.reason}`);
 			}
 			if (plan.kind === "fresh") {
 				if (this.#conversation) {
@@ -1511,7 +1526,19 @@ export class AgyHost implements ProviderSessionState {
 			try {
 				// Starting stops the old process and waits for it to exit, so it lets go of the conversation first.
 				await this.#startProcess([...agy.tools.values()], agy.toolsKey, agy.cwd, step);
-				await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
+				const recorded = conversation.textBlocks;
+				const replayed = await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
+				// Loaded, the saved copy is any reader's: another fork may have moved it on, and a continuation would
+				// answer that fork's turns. This lane counted every prompt it sent (`#prompt`), continue prompts and
+				// updates too: it continues only on exactly that many.
+				if (replayed.length !== recorded) {
+					await this.#setup(this.#unloadConversation());
+					this.#conversation = undefined;
+					this.#ledger = undefined;
+					throw new Error(
+						"Antigravity CLI cannot continue its conversation on another account: another session moved it on",
+					);
+				}
 				await this.#setup(this.#configure(step.model, step.effort));
 				break;
 			} catch (error) {

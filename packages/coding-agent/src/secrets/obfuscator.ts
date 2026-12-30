@@ -736,6 +736,11 @@ export class SecretObfuscator {
 		return this.#hasConfiguredSecrets || this.#namedSecrets.size > 0;
 	}
 
+	/** Whether a secret is a pattern, whose values a pass has to find in the text before it labels them. */
+	hasRegexSecrets(): boolean {
+		return this.#regexEntries.length > 0;
+	}
+
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
 	obfuscates(): boolean {
 		return (this.#obfuscating || this.#forcingOutputRedaction) && this.hasSecrets();

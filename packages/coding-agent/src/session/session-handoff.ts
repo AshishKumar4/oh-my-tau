@@ -25,6 +25,7 @@ import type { SessionManager } from "./session-manager";
 
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "./context-settings";
 import { effectiveHarnessProfile } from "../harness/effective-profile";
+import { isAgentClient } from "@oh-my-pi/pi-catalog/compat/harness";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -146,7 +147,14 @@ export class SessionHandoff {
 			});
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
-			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
+			// An agent client writes the document from its own conversation: what it holds goes as it is, and it must
+			// continue that conversation, since a document written from a brief would replace history it lacks.
+			const held = this.#host.agent.heldHistoryFor(handoffSnapshot, model);
+			const handoffLlmMessages = await this.#host.convertMessagesToLlm(
+				held ? handoffSnapshot.slice(held.count) : handoffSnapshot,
+				signal,
+				model,
+			);
 			// Base system prompt, not a per-turn `before_agent_start` hook override —
 			// the document seeds the post-compaction context and must not carry
 			// prompt-specific hook state.
@@ -166,12 +174,16 @@ export class SessionHandoff {
 					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
 					initiatorOverride: "agent",
 					signal,
+					continueConversation: isAgentClient(model),
 				},
 				model.provider,
 			);
 			throwIfHandoffAborted(cancelSignal);
 			const handoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
+				{
+					...obfuscateProviderContext(this.#host.obfuscator(), handoffContext, held?.conversationValues),
+					...(held ? { held: held.messages } : {}),
+				},
 				model,
 				{
 					streamOptions: handoffStreamOptions,
