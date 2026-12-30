@@ -375,6 +375,10 @@ export class TmuxWorkspace implements Workspace {
 				make.map(tmuxArgument),
 				// The user's `destroy-unattached on` would end it as soon as a client comes or goes.
 				["set-option", "-t", `=${session}:`, "destroy-unattached", "off"],
+				// tmux 3.2 gives a window started without a client 80x24, whatever -x and -y say: it takes their size as its
+				// own, its policy as ever.
+				["resize-window", "-t", `=${session}:`, ...START_SIZE.split(" ")],
+				["set-option", "-wu", "-t", `=${session}:`, "window-size"],
 			),
 			wrap,
 		);
