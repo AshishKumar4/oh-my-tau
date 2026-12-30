@@ -2342,6 +2342,86 @@ describe("agy as its own agent", () => {
 		await resumed.done;
 	});
 
+	it("keeps restated words a cancelled step held back owed, in this process and after a restart", async () => {
+		const state = await fixture();
+		const first = step(state.host, [user("remember zebra")]);
+		const fake = await state.started.next();
+		const opened = await fake.prompts.next();
+		fake.text("Noted.");
+		opened.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const reply = first.writer.output;
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated = restatement("w".repeat(60_000));
+		const history = [user("remember zebra"), reply, restated, user(paste)];
+		const controller = new AbortController();
+		const cut = step(state.host, history, {}, controller.signal);
+		const prompt = await fake.prompts.next();
+		expect(textOf(prompt.request.prompt)).toBe(paste);
+		fake.text("Reading the paste");
+		controller.abort();
+		await expect(cut.done).rejects.toThrow("Request was aborted");
+		await fake.cancellations.next();
+		const aborted: AssistantMessage = { ...cut.writer.output, stopReason: "aborted" };
+
+		const next = step(state.host, [...history, aborted, user("what was it?")]);
+		const nextPrompt = await fake.prompts.next();
+		expect(textOf(nextPrompt.request.prompt)).toBe(`${restated.content}\nwhat was it?`);
+		fake.text("Zebra.");
+		nextPrompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+
+		// A restart before that next input reads the same from the aborted reply, which agy answered after the paste.
+		const restarted = await restartWith([["remember zebra"], [paste]]);
+		const resumed = step(restarted.host, [...history, aborted, user("what was it?")]);
+		const agy = await restarted.started.next();
+		const resumedPrompt = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(textOf(resumedPrompt.request.prompt)).toBe(`${restated.content}\nwhat was it?`);
+		agy.text("Zebra.");
+		resumedPrompt.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+	});
+
+	it("resumes after an exit cut a reply short that answered a paste agy got, beside restated words it lacks", async () => {
+		const first = await fixture();
+		const run = step(first.host, [user("remember zebra")]);
+		const fake = await first.started.next();
+		const prompt = await fake.prompts.next();
+		fake.text("Noted.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		const reply = run.writer.output;
+		const paste = "p".repeat(PROMPT_BUDGET_BYTES - 20_000);
+		const restated = restatement("w".repeat(60_000));
+		// An older build left the cut-short reply unmarked.
+		const unmarked: AssistantMessage = {
+			...reply,
+			content: [{ type: "text", text: "Reading the paste" }],
+			stopReason: "aborted",
+			providerPayload: undefined,
+		};
+
+		const cut = await restartWith([["remember zebra"], [paste]]);
+		const resumed = step(cut.host, [
+			user("remember zebra"),
+			reply,
+			restated,
+			user(paste),
+			unmarked,
+			user("what was it?"),
+		]);
+		const agy = await cut.started.next();
+		const next = await agy.prompts.next();
+		expect(agy.loads).toEqual([fake.currentId]);
+		expect(agy.created).toEqual([]);
+		expect(textOf(next.request.prompt)).toBe(`${restated.content}\nwhat was it?`);
+		agy.text("Zebra.");
+		next.response.resolve({ stopReason: "end_turn" });
+		await resumed.done;
+	});
+
 	it("resumes agy's saved conversation after an OMP exit cut a step short, sending only what agy lacks", async () => {
 		const first = await fixture();
 		const run = step(first.host, [user("remember zebra")]);

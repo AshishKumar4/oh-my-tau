@@ -988,14 +988,14 @@ export class AgyHost implements ProviderSessionState {
 		}
 		const conversation = this.#conversation;
 		const owed = owedInput(plan.input, replayed, payload.textBlocks);
-		const received = owed && plan.input.length - owed.length;
 		// An aborted reply to input agy never got ran in another conversation (a handoff): agy lacks that work.
-		const input = new Set<Message>(plan.input);
-		let sent = 0;
+		// Restated words agy lacks start no reply.
+		const lacking = new Set<Message>(owed?.filter(message => !isRestated(message)));
+		let lacks = false;
 		let elsewhere = false;
 		for (const message of messages.slice(index + 1)) {
-			if (input.has(message)) sent++;
-			else if (aborted.has(message) && sent > (received ?? 0)) elsewhere = true;
+			if (lacking.has(message)) lacks = true;
+			else if (aborted.has(message) && lacks) elsewhere = true;
 		}
 		if (conversation?.id !== conversationId || owed === undefined || elsewhere) {
 			logger.warn("Antigravity CLI cannot resume its saved conversation", {
@@ -1227,13 +1227,15 @@ export class AgyHost implements ProviderSessionState {
 		step.cancelledInPlace = true;
 		this.#settleNative(step, "interrupted");
 		// agy keeps the cancelled reply and its own tool calls. Input steered into the step goes back to the user,
-		// so a resend reaches agy again.
-		this.#ledger = { entries: ledgerEntries(step.messages), nativeToolCallIds: nativeIds(step) };
+		// so a resend reaches agy again; restated words the step held back stay owed.
+		const withheld = step.withheld.map(messageDigest);
+		this.#ledger = { entries: ledgerEntries(step.messages), nativeToolCallIds: nativeIds(step), withheld };
 		// The aborted message names the conversation and its text blocks, so an OMP restart resumes it too.
 		step.writer.output.providerPayload = {
 			type: "antigravityCli",
 			conversationId: turn.conversationId,
 			textBlocks: this.#conversation?.textBlocks,
+			...(withheld.length > 0 && { withheld }),
 		};
 		const settled = this.#cancelTurn()
 			.catch(() => {
