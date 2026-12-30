@@ -256,6 +256,12 @@ function deriveRetainedTurnCursor(rows: readonly MnemopiRetentionCursorRow[], se
 	return cursor;
 }
 
+/**
+ * The user turns back from its end a session that carries another's transcript retains on its first retain: many
+ * times what a conversation leaves unretained between retains, however its transcript branched.
+ */
+const INHERITED_RETAIN_TURNS = 64;
+
 function sliceUnretainedMessages(
 	messages: MnemopiRetentionMessage[],
 	lastRetainedTurn: number,
@@ -948,10 +954,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const flat = extractMessages(this.session.sessionManager.getEntries());
 			return sliceUnretainedMessages(flat, this.lastRetainedTurn);
 		});
-		await this.retainMessages(messages, `${this.sessionId}-${Date.now()}`, {
+		const kept = await this.retainMessages(messages, `${this.sessionId}-${Date.now()}`, {
 			retainedThroughUserTurn: userTurns,
 		});
-		this.lastRetainedTurn = userTurns;
+		if (kept) this.lastRetainedTurn = userTurns;
 	}
 
 	async forceRetainCurrentSession(options: { extract?: boolean } = {}): Promise<void> {
@@ -962,27 +968,31 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			return flat.filter(message => message.role === "user").length;
 		});
 		const messages = withLoopPhase("mnemopi.retain", () => sliceUnretainedMessages(flat, this.lastRetainedTurn));
-		await this.retainMessages(messages, this.sessionId, {
+		const kept = await this.retainMessages(messages, this.sessionId, {
 			...options,
 			retainedThroughUserTurn: userTurns,
 		});
-		this.lastRetainedTurn = Math.max(this.lastRetainedTurn, userTurns);
+		if (kept) this.lastRetainedTurn = Math.max(this.lastRetainedTurn, userTurns);
 	}
 
+	/**
+	 * Stores `messages` as one transcript row; whether they are kept now: stored, or nothing in them to keep. A
+	 * failed store keeps nothing, and the cursor stays for the next retain to try again.
+	 */
 	async retainMessages(
 		messages: Array<{ role: string; content: string }>,
 		sourceId: string,
 		options: { extract?: boolean; retainedThroughUserTurn?: number } = {},
-	): Promise<void> {
+	): Promise<boolean> {
 		// Label this body's transcript formatting and synchronous remember() work;
 		// callers label their preceding cursor and history extraction.
 		return withLoopPhase("mnemopi.retain", () => {
 			const { transcript, messageCount } = prepareRetentionTranscript(messages, true);
-			if (!transcript) return;
+			if (!transcript) return true;
 			const { transcript: extractText } = prepareUserRetentionTranscript(messages);
 			const { transcript: embedText } = prepareEmbeddableRetentionTranscript(messages);
 			const shouldExtract = options.extract !== false && extractText !== null;
-			this.rememberInScope(transcript, {
+			const stored = this.rememberInScope(transcript, {
 				source: "coding-agent-transcript",
 				importance: 0.65,
 				metadata: {
@@ -1002,12 +1012,35 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				veracity: "unknown",
 				memoryType: "episode",
 			});
+			return stored !== undefined;
 		});
 	}
 
 	#restoreRetainedTurnCursor(): void {
 		if (this.#retentionCursorLoaded) return;
 		this.#retentionCursorLoaded = true;
+		const rows = this.#transcriptRows(this.sessionId);
+		this.lastRetainedTurn = Math.max(
+			this.lastRetainedTurn,
+			rows.length > 0 ? deriveRetainedTurnCursor(rows, this.sessionId) : this.#inheritedRetainedTurns(),
+		);
+	}
+
+	/**
+	 * Where a session with no row of its own that carries another's transcript (a fork, a move to another file: its
+	 * header names a `parentSession`) starts: {@link inheritedRetainTurns} user turns back from its end. What its
+	 * conversation left unretained is the tail since its last retain, a few turns; the rest of the window is stored
+	 * once more, bounded. Without a parent it starts at the beginning, as an import does.
+	 */
+	#inheritedRetainedTurns(): number {
+		const { sessionManager } = this.session;
+		if (!sessionManager.getHeader()?.parentSession) return 0;
+		const window = Math.max(INHERITED_RETAIN_TURNS, 4 * this.config.retainEveryNTurns);
+		return Math.max(0, countUserTurns(sessionManager.getEntries()) - window);
+	}
+
+	/** The transcript rows of session `sessionId` in the retain bank, oldest first. */
+	#transcriptRows(sessionId: string): MnemopiRetentionCursorRow[] {
 		using statement = this.memory.beam.db.prepare<MnemopiRetentionCursorRow, [string]>(`
 				SELECT
 					content,
@@ -1019,8 +1052,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				  AND json_extract(metadata_json, '$.session_id') = ?
 				ORDER BY rowid
 		`);
-		const rows = statement.all(this.sessionId);
-		this.lastRetainedTurn = Math.max(this.lastRetainedTurn, deriveRetainedTurnCursor(rows, this.sessionId));
+		return statement.all(sessionId);
 	}
 
 	attachSessionListeners(): void {
