@@ -519,6 +519,9 @@ pub struct State {
 	pub held_messages: u64,
 	/// Nothing is on its way out, and nothing waits to go: the app may close the session when it is not shown.
 	pub is_settled: bool,
+	/// The session's own process changes a waiting message, and takes one back, by its number: its `ready` says so.
+	pub can_edit_waiting: bool,
+	pub can_remove_waiting: bool,
 }
 
 impl From<conversation::State> for State {
@@ -531,6 +534,8 @@ impl From<conversation::State> for State {
 			has_ended: state.has_ended,
 			held_messages: u64::try_from(state.held_messages).expect("a count fits 64 bits"),
 			is_settled: state.is_settled,
+			can_edit_waiting: state.can_edit_waiting,
+			can_remove_waiting: state.can_remove_waiting,
 		}
 	}
 }
