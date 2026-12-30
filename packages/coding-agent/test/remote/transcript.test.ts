@@ -59,7 +59,7 @@ it("reads back from the end, with long messages in parts and each result after i
 	const transcript = new Transcript(file);
 	const pages = [await transcript.page()];
 	while (pages[0]!.hasMore) pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id)))!);
-	expect(pages.length).toBeGreaterThan(2);
+	expect(pages.length).toBeGreaterThan(1);
 	for (const { entries } of pages) expect(words(entries)[0]).not.toStartWith("=");
 	const whole = pages.flatMap(page => page.entries);
 	expect(new Set(whole.map(entry => entry.id)).size).toBe(whole.length);
@@ -185,7 +185,9 @@ it.skipIf(process.platform !== "linux")(
 		const transcript = new Transcript(file);
 		expect(await transcript.whole(ids[0]!)).toMatchObject({ id: ids[0] });
 		const page = await transcript.older(ids[1_000]!);
-		expect(page?.entries.map(entry => entry.id)).toEqual(ids.slice(1_000 - 16, 1_000));
+		const read = page?.entries.map(entry => entry.id) ?? [];
+		expect(read.length).toBeGreaterThan(40);
+		expect(read).toEqual(ids.slice(1_000 - read.length, 1_000));
 		expect(page?.hasMore).toBe(true);
 		expect(heldBytes() - held).toBeLessThan(INDEX_BYTES);
 

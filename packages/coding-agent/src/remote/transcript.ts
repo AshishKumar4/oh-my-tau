@@ -17,10 +17,23 @@ import { keyOf, LineIndex, type LineKeys, readKeys } from "./line-index";
 const CHUNK_BYTES = 1 << 20;
 /** A long way back is read in pieces growing to this size: few reads, and no more than this in memory at once. */
 const LONG_CHUNK_BYTES = 16 << 20;
-/** A page holds this many messages, or parts of long ones; the results of their tool calls come with them. */
-const PAGE_MESSAGES = 16;
-/** And no more than about this much JSON, a fifth of it on the wire. */
-const PAGE_CHARS = 48_000;
+/** How much of a conversation a client gets at once. */
+interface PageSize {
+	/** Messages, or parts of long ones; the results of their tool calls come with them. */
+	messages: number;
+	/** About this much JSON, a third of it on the wire. */
+	chars: number;
+}
+
+/**
+ * The newest page fills a screen also where the agent worked long: an app shows a stretch of steps as one line, and
+ * sixteen of them were less than a line.
+ */
+const NEWEST: PageSize = { messages: 48, chars: 120_000 };
+/** Read ahead of a reader on their way up: each page is a trip over the network. */
+const OLDER: PageSize = { messages: 96, chars: 200_000 };
+/** What came since a client looked last: what does not fit takes the place of all it has, and of where they read. */
+const SINCE: PageSize = { messages: 200, chars: 400_000 };
 /** Some providers write hundreds of thoughts, words and calls as one message: it is shown in parts of this size. */
 const PART_BLOCKS = 8;
 const PART_CHARS = 6_000;
@@ -114,7 +127,7 @@ export class Transcript {
 	page(options: { after?: string } = {}): Promise<TranscriptPage> {
 		return this.#operation(async () => {
 			const after = options.after === undefined ? undefined : keyOf(options.after);
-			return this.#pageFrom(this.#leaf, undefined, after);
+			return this.#pageFrom(this.#leaf, undefined, after, after ? SINCE : NEWEST);
 		});
 	}
 
@@ -127,8 +140,8 @@ export class Transcript {
 			const [id, parts] = partOf(before);
 			const slot = await this.#lookup(id);
 			if (slot === NONE) return undefined;
-			if (parts === undefined) return this.#pageFrom(await this.#parentOf(slot), undefined, undefined);
-			return this.#pageFrom(slot, parts, undefined, await this.#resultsAfter(slot));
+			if (parts === undefined) return this.#pageFrom(await this.#parentOf(slot), undefined, undefined, OLDER);
+			return this.#pageFrom(slot, parts, undefined, OLDER, await this.#resultsAfter(slot));
 		});
 	}
 
@@ -141,10 +154,11 @@ export class Transcript {
 		from: number,
 		fromParts: number | undefined,
 		after: Buffer | undefined,
+		size: PageSize,
 		carried = new Map<string, string>(),
 	): Promise<TranscriptPage> {
 		const leaf = this.leaf;
-		const page = new Page();
+		const page = new Page(size);
 		/** Results met on the way back, until the message that called for them. */
 		let results = carried;
 		let parts = fromParts;
@@ -264,7 +278,7 @@ export class Transcript {
 				if ((await this.#historyFrom(this.#leaf)) !== slot) this.#leaf = slot;
 			}
 			const after = options.after === undefined ? undefined : keyOf(options.after);
-			return this.#pageFrom(this.#leaf, undefined, after);
+			return this.#pageFrom(this.#leaf, undefined, after, after ? SINCE : NEWEST);
 		});
 	}
 
@@ -520,9 +534,14 @@ function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<st
 
 /** Collects a page from its newest entry back. */
 class Page {
+	readonly #size: PageSize;
 	readonly #entries: string[] = [];
 	#messages = 0;
 	#chars = 0;
+
+	constructor(size: PageSize) {
+		this.#size = size;
+	}
 
 	/** Adds a message and the results of its calls; true once the page is full. */
 	add(message: string, results: readonly string[]): boolean {
@@ -531,7 +550,7 @@ class Page {
 			this.#chars += json.length;
 		}
 		this.#messages++;
-		return this.#messages >= PAGE_MESSAGES || this.#chars >= PAGE_CHARS;
+		return this.#messages >= this.#size.messages || this.#chars >= this.#size.chars;
 	}
 
 	entries(): Json[] {

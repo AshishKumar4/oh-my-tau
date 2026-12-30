@@ -21,6 +21,7 @@
 
 ### Changed
 
+- The apps get a conversation in larger pages: the newest holds 48 messages, an earlier one 96, what came since a client looked last up to 200, where each held 16. A stretch of an agent's steps shows as one line, so a screen took many trips over the network, and a client back after a while lost its place
 - This fork is now called Omoi, at github.com/AshishKumar4/omoi. The installer adds the command `omoi`; `omp` and `~/.omp` keep their names
 - `compaction.v2RetainedMessageBudget` now only rebuilds snapcompact archives written before the block of the user's words, with the budget they were sent with, on every rebuild (start, resume, `/tree`); a value set for it carries over to `compaction.userWordsTokens`. OpenAI V2 compaction keeps no user messages of its own: the user's words follow its history as for every method
 
