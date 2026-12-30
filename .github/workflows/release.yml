@@ -112,9 +112,63 @@ jobs:
               (cd packages/coding-agent && bun test test/update test/update-command.test.ts)
               bash scripts/release/test-update.sh "$TARGET"
 
+   # The installer on the Linux systems people have, each in a container of its own with only what the installer
+   # asks for: curl, tar and ssh-keygen. Every one installs the build made above and starts it.
+   distros:
+      name: "install on ${{ matrix.image }} ${{ matrix.target }}"
+      needs: omoi
+      strategy:
+         fail-fast: false
+         matrix:
+            include:
+               - { image: "ubuntu:22.04", runner: ubuntu-24.04, target: linux-x64 }
+               - { image: "ubuntu:24.04", runner: ubuntu-24.04, target: linux-x64 }
+               - { image: "ubuntu:26.04", runner: ubuntu-24.04, target: linux-x64 }
+               - { image: "debian:12", runner: ubuntu-24.04, target: linux-x64 }
+               - { image: "fedora:latest", runner: ubuntu-24.04, target: linux-x64 }
+               - { image: "archlinux:latest", runner: ubuntu-24.04, target: linux-x64 }
+               - { image: "ubuntu:22.04", runner: ubuntu-24.04-arm, target: linux-arm64 }
+               - { image: "fedora:latest", runner: ubuntu-24.04-arm, target: linux-arm64 }
+      runs-on: ${{ matrix.runner }}
+      container: ${{ matrix.image }}
+      timeout-minutes: 20
+      steps:
+         - name: What the installer needs
+           shell: sh
+           run: |
+              if command -v apt-get >/dev/null; then
+                apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl ca-certificates openssh-client
+              elif command -v dnf >/dev/null; then
+                dnf install -y -q curl openssh-clients tar gzip
+              else
+                pacman -Sy --noconfirm --needed curl openssh tar gzip
+              fi
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              persist-credentials: false
+         - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: omoi-${{ matrix.target }}
+              path: dist
+         - name: Install, update, roll back, uninstall
+           shell: bash
+           run: bash scripts/release/test-install.sh "dist/omoi-${{ matrix.target }}.tar.gz"
+
+   # The Mac app, from omoi-ios at the commit named twice below (a called workflow is named by a fixed commit), built
+   # and checked by that repository's own workflow on GitHub's Mac. Not on main or pull requests: omoi's changes do not
+   # change the app.
+   mac-app:
+      name: Omoi.app
+      needs: version
+      if: github.event_name != 'pull_request' && github.ref != 'refs/heads/main'
+      uses: AshishKumar4/omoi-ios/.github/workflows/mac.yml@8bd851f6c9f66c75154281a5c5151effd83ba3a2
+      with:
+         ref: 8bd851f6c9f66c75154281a5c5151effd83ba3a2
+         version: ${{ needs.version.outputs.version }}
+
    draft:
       name: Draft release
-      needs: [version, omoi]
+      needs: [version, omoi, distros, mac-app]
       if: needs.version.outputs.release == 'true'
       runs-on: ubuntu-22.04
       permissions:
@@ -129,9 +183,11 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
            with:
               persist-credentials: false
+         # The release's files only: the Mac workflow uploads its logs beside the app.
          - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
               path: dist
+              pattern: omoi-*
               merge-multiple: true
          - name: Checksums
            working-directory: dist
