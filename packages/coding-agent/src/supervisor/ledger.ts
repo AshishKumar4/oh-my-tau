@@ -20,8 +20,12 @@ export interface Said {
 export interface LedgerItem {
 	/** The supervisor's short name for it. */
 	name: string;
-	/** The owner's own words that ask for it. */
+	/** The owner's own words that ask for it, the last time they asked. */
 	request: Said;
+	/** How often the owner asked for it; once when unset. */
+	asked?: number;
+	/** When the supervisor last raised it with the session. */
+	raised?: number;
 	/** What the session last said of its state, in its own words. */
 	claim?: Said;
 	/** What the supervisor saw itself that bears the claim out. */
@@ -48,6 +52,8 @@ function isLedgerItem(value: unknown): value is LedgerItem {
 		isRecord(value) &&
 		typeof value.name === "string" &&
 		isSaid(value.request) &&
+		(value.asked === undefined || typeof value.asked === "number") &&
+		(value.raised === undefined || typeof value.raised === "number") &&
 		(value.claim === undefined || isSaid(value.claim)) &&
 		(value.proof === undefined || isSaid(value.proof)) &&
 		(value.figures === undefined || (Array.isArray(value.figures) && value.figures.every(isSaid))) &&
@@ -75,17 +81,25 @@ export function ledgersOf(entries: readonly SessionEntry[]): Map<string, LedgerI
 	return ledgers;
 }
 
-/** The ledger as the supervisor reads it. */
+/** Which item comes first: what the owner asked for last, then what they asked for most often. */
+export function byPriority(a: LedgerItem, b: LedgerItem): number {
+	return b.request.at - a.request.at || (b.asked ?? 1) - (a.asked ?? 1);
+}
+
+/** The ledger as the supervisor reads it, what the owner asked for last and most often first. */
 export function shownLedger(items: readonly LedgerItem[], when: (at: number) => string): string {
 	return items
+		.toSorted(byPriority)
 		.map(item => {
-			const lines = [`- ${item.name}: asked ${when(item.request.at)}: "${item.request.text}"`];
+			const asked = (item.asked ?? 1) > 1 ? `asked ${item.asked} times, last` : "asked";
+			const lines = [`- ${item.name}: ${asked} ${when(item.request.at)}: "${item.request.text}"`];
 			if (item.claim) lines.push(`  claims ${when(item.claim.at)}: "${item.claim.text}"`);
 			lines.push(item.proof ? `  proof seen ${when(item.proof.at)}: ${item.proof.text}` : "  proof seen: none");
 			const figures = item.figures?.slice(-3);
 			if (figures?.length)
 				lines.push(`  figures: ${figures.map(each => `${each.text} (${when(each.at)})`).join(", ")}`);
 			if (item.due) lines.push(`  announced: ${item.due.text}, by ${when(item.due.at)}`);
+			if (item.raised !== undefined) lines.push(`  you raised it ${when(item.raised)}`);
 			lines.push(`  last moved ${when(item.moved)}`);
 			return lines.join("\n");
 		})

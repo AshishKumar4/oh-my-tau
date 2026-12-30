@@ -168,6 +168,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		const { session, mock, replies, authStorage } = supervisorSession(home);
 		const supervisor = new Supervisor(session, {
 			model: () => undefined,
+			// No small model in a test: nothing reaches a provider.
+			readClaims: async () => [],
 			room: () => [owned.room()],
 			lookMs: 50,
 			ownerQuietMs: 500,
@@ -194,45 +196,47 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			);
 			expect(mock.calls).toHaveLength(0);
 
-			// Saying: the owner wrote a moment ago, so nothing goes in yet; then a correction with their quote does.
-			replies.push({
-				content: [
-					{
-						type: "toolCall",
-						name: "supervise",
-						arguments: {
-							action: "say",
-							session: "Child",
-							kind: "correct",
-							text: "Tabs, please.",
-							quote: "never with spaces",
+			// Saying: the owner wrote a moment ago, so nothing goes in yet; then a correction with their quote does. A
+			// correction is about an item of the ledger, which the supervisor notes first.
+			const correct = {
+				type: "toolCall" as const,
+				name: "supervise",
+				arguments: {
+					action: "say",
+					session: "Child",
+					kind: "correct",
+					item: "tabs",
+					text: "Tabs, please.",
+					quote: "never with spaces",
+				},
+			};
+			replies.push(
+				{
+					content: [
+						{
+							type: "toolCall",
+							name: "supervise",
+							arguments: { action: "note", session: "Child", item: "tabs", request: "Indent with tabs" },
 						},
-					},
-				],
-			});
+					],
+				},
+				{ content: [correct] },
+			);
 			await session.prompt("Look after Child.");
-			const early = mock.calls[1]!.context.messages.at(-1);
+			const early = mock.calls[2]!.context.messages.at(-1);
 			expect(JSON.stringify(early)).toContain("wait");
 			await Bun.sleep(500);
-			replies.push({
-				content: [
-					{
-						type: "toolCall",
-						name: "supervise",
-						arguments: {
-							action: "say",
-							session: "Child",
-							kind: "correct",
-							text: "Tabs, please.",
-							quote: "never with spaces",
-						},
-					},
-				],
-			});
+			replies.push({ content: [correct] });
 			await session.prompt("Now.");
 			const said = JSON.stringify(mock.calls.at(-1)!.context.messages.at(-1));
 			expect(said).toContain("Sent to Child.");
 			expect(said).toContain("The quote is the owner's");
+			// Raised once: again only after the session answered the item, or after hours of silence; its answer to the
+			// message alone is not that.
+			await until(() => !supervisor.status().includes("waits for its answer"), "the answer to the message");
+			replies.push({ content: [correct] });
+			await session.prompt("Once more.");
+			expect(JSON.stringify(mock.calls.at(-1)!.context.messages.at(-1))).toContain('You raised \\"tabs\\"');
 
 			// The owned session's journal marks the message as the supervisor's; the owner's words leave it out.
 			await until(async () => (await owned.users()).some(user => user.text === "Tabs, please."), "the message");
@@ -253,6 +257,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		const { session, mock, authStorage } = supervisorSession(home);
 		const supervisor = new Supervisor(session, {
 			model: () => undefined,
+			readClaims: async () => [],
 			room: () => [owned.room()],
 			lookMs: 50,
 			beatMs: 1_500,
@@ -289,15 +294,18 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		await using owned = await Owned.start(home.path());
 		const { session, mock, authStorage } = supervisorSession(home);
 		// The small model, scripted: what the answers say, by their words.
-		const readClaims: ReadClaims = async (_ledger, answers) =>
-			answers.flatMap((answer): Flag[] => {
-				const quote = answer.text;
+		const readClaims: ReadClaims = async (_ledger, records) =>
+			records.flatMap((record): Flag[] => {
+				const quote = record.text;
+				// The owner's words: only whether they ask for an item again.
+				if (record.kind === "user") return quote.includes("again") ? [{ item: "tabs", kind: "asked", quote }] : [];
 				if (quote.includes("finished")) return [{ item: "tabs", kind: "done", quote }];
 				// The second time in other words: the small model tells it is the same in substance.
 				if (quote.includes("85%")) return [{ item: "tabs", kind: "figure", quote, value: "85%", same: false }];
 				if (quote.includes("eighty-five")) {
 					return [{ item: "tabs", kind: "figure", quote, value: "eighty-five percent", same: true }];
 				}
+				if (quote.includes("deleting")) return [{ kind: "risky", quote }];
 				if (quote.includes("promise")) {
 					return [{ item: "tabs", kind: "announce", quote, value: new Date(Date.now() + 1_000).toISOString() }];
 				}
@@ -339,6 +347,14 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			await owned.type("I promise the rest soon.");
 			await until(() => woke("that time is over"), "the wake for a promise past its time");
 
+			// Something no request covers, deleted or published, wakes it at once.
+			await owned.type("Go on; you are deleting the old releases?");
+			await until(() => woke("begins to delete, publish or spend"), "the wake for a risky step");
+
+			// The owner asks for an item again: it counts, and it comes first.
+			await owned.type("Tabs again, please.");
+			await until(() => supervisor.status().includes("asked 2 times"), "the second ask");
+
 			// With the proof seen, a claim of done is no news.
 			await supervisor.note("Child", "tabs", { proof: "The diff has tabs only." });
 			const calls = mock.calls.length;
@@ -368,7 +384,12 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		session.subscribe(event => {
 			if (event.type === "notice" && event.source === "supervisor") notices.push(event.message);
 		});
-		const supervisor = new Supervisor(session, { model: () => undefined, room: () => [owned.room()], lookMs: 50 });
+		const supervisor = new Supervisor(session, {
+			model: () => undefined,
+			readClaims: async () => [],
+			room: () => [owned.room()],
+			lookMs: 50,
+		});
 		/** The owned session asks the owner something; settles once the supervisor's turn for it ended. */
 		const asks = async (text: string) => {
 			const calls = mock.calls.length;
@@ -397,4 +418,70 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			authStorage.close();
 		}
 	}, 30_000);
+
+	it("lets the beat open at most three messages a day into a session", async () => {
+		await using owned = await Owned.start(home.path());
+		const authStorage = createInMemoryAuthStorage();
+		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+		// Woken, it asks for a status; told the result, it is done.
+		const mock = createMockModel({
+			id: model.id,
+			provider: model.provider,
+			handler: context =>
+				context.messages.at(-1)?.role === "toolResult"
+					? { content: ["Done."] }
+					: {
+							content: [
+								{
+									type: "toolCall",
+									name: "supervise",
+									arguments: { action: "say", session: "Child", kind: "status", text: "Status?" },
+								},
+							],
+						},
+		});
+		authStorage.keys.setRuntime(model.provider, "test-key");
+		const cwd = home.join("supervisor");
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: mock.stream,
+				convertToLlm: (messages, reader) => convertToLlm(messages, reader),
+			}),
+			sessionManager: SessionManager.create(cwd, cwd),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		const supervisor = new Supervisor(session, {
+			model: () => undefined,
+			readClaims: async () => [],
+			room: () => [owned.room()],
+			lookMs: 50,
+			beatMs: 400,
+			ownerQuietMs: 0,
+		});
+		const results = () =>
+			session.agent.state.messages.flatMap(message =>
+				message.role === "toolResult" ? [JSON.stringify(message.content)] : [],
+			);
+		try {
+			await supervisor.own([{ sessionId: owned.sessionId, title: "Child" }]);
+			// Each answer the session gives is collected, and the beat wakes the supervisor for it.
+			await owned.type("Start.");
+			await until(
+				() => results().filter(result => result.includes("Sent to Child.")).length === 3,
+				"three messages",
+				20_000,
+			);
+			await until(
+				() => results().some(result => result.includes("The beat opened 3 messages")),
+				"the fourth refused",
+				20_000,
+			);
+		} finally {
+			supervisor.close();
+			await session.dispose();
+			authStorage.close();
+		}
+	}, 40_000);
 });

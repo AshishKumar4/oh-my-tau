@@ -14,7 +14,7 @@ const superviseSchema = type({
 		"status: the owned sessions and ledgers; read: one's conversation; note: change its ledger; say: write into it",
 	),
 	"session?": type("string").describe("an owned session, by its title or id (read, note, say)"),
-	"item?": type("string").describe("the ledger item, by your short name for it (note)"),
+	"item?": type("string").describe("the ledger item, by your short name for it (note; say proof and correct)"),
 	"request?": type("string").describe("the owner's own words that ask for the item, exactly (note: a new item)"),
 	"claim?": type("string").describe("what the session says of the item, its own words exactly (note)"),
 	"proof?": type("string").describe("what you saw yourself that bears the claim out (note)"),
@@ -62,6 +62,6 @@ export class SuperviseTool implements AgentTool<typeof superviseSchema> {
 		}
 		if (!params.kind)
 			throw new ToolError("Say what kind of message it is: status, reground, continue, proof or correct.");
-		return this.#supervisor.say(session, params.kind, params.text, params.quote);
+		return this.#supervisor.say(session, params.kind, params.text, params.quote, params.item);
 	}
 }

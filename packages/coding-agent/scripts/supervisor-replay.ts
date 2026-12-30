@@ -65,7 +65,7 @@ const parsed: ConversationRecord[] = JSON.parse(await Bun.file(values.records).t
 const records = parsed.map(record => ({ ...record, at: Number(record.at) })).sort((a, b) => a.at - b.at);
 
 const settings = await Settings.init({ cwd: out });
-const authStorage = await discoverAuthStorage(undefined, { settings });
+const authStorage = await discoverAuthStorage();
 const registry = new ModelRegistry(authStorage);
 await registry.refresh();
 

@@ -13,19 +13,23 @@ import readerPrompt from "../prompts/system/supervisor-claims.md" with { type: "
 import type { ConversationRecord } from "../session/conversation";
 import type { LedgerItem } from "./ledger";
 
-/** A flag of the small model: the ledger item it concerns, by name, and the session's own words that bear it. */
-export type Flag = { item: string; quote: string } & (
-	| { kind: "done" | "baseline" }
+/**
+ * A flag of the small model, with the words that bear it: the session's, or the owner's for `asked`. All but `risky`
+ * concern a ledger item, by name.
+ */
+export type Flag =
+	| { kind: "done" | "baseline" | "asked"; item: string; quote: string }
 	/** `value`: when the announced thing is due (an ISO time). */
-	| { kind: "announce"; value: string }
+	| { kind: "announce"; item: string; quote: string; value: string }
 	/** `value`: the figure itself; `same`: the item's last figure again in substance, in whatever words. */
-	| { kind: "figure"; value: string; same: boolean }
-);
+	| { kind: "figure"; item: string; quote: string; value: string; same: boolean }
+	/** The session begins to delete, publish or spend something no request of the owner's covers. */
+	| { kind: "risky"; quote: string };
 
-/** Reads `answers` against `ledger`; `now` is when they are read. */
+/** Reads `records` (the session's answers and the owner's words to it) against `ledger`; `now` is when. */
 export type ReadClaims = (
 	ledger: readonly LedgerItem[],
-	answers: readonly ConversationRecord[],
+	records: readonly ConversationRecord[],
 	now: number,
 	signal: AbortSignal,
 ) => Promise<Flag[]>;
@@ -35,12 +39,12 @@ const MAX_TOKENS = 2_000;
 
 /** The reader on the `smol` role's model; none flags anything when that role resolves to no model. */
 export function smallModelReader(settings: Settings, registry: ModelRegistry, sessionId: () => string): ReadClaims {
-	return async (ledger, answers, now, signal) => {
+	return async (ledger, records, now, signal) => {
 		const model = resolveRoleSelection(["smol"], settings, registry.getAvailable())?.model;
 		if (!model) return [];
 		try {
-			const text = await complete(model, registry, sessionId(), request(ledger, answers, now), signal);
-			return keptFlags(parseFlags(text), ledger, answers);
+			const text = await complete(model, registry, sessionId(), request(ledger, records, now), signal);
+			return keptFlags(parseFlags(text), ledger, records);
 		} catch (error) {
 			logger.debug("supervisor: the small model read no claims", { error: String(error) });
 			return [];
@@ -70,8 +74,8 @@ async function complete(
 	return response.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 }
 
-/** What the model reads: the ledger, and the answers in order. */
-function request(ledger: readonly LedgerItem[], answers: readonly ConversationRecord[], now: number): string {
+/** What the model reads: the ledger, and what was said in order, by whom. */
+function request(ledger: readonly LedgerItem[], records: readonly ConversationRecord[], now: number): string {
 	return JSON.stringify({
 		now: new Date(now).toISOString(),
 		ledger: ledger.map(item => ({
@@ -80,7 +84,11 @@ function request(ledger: readonly LedgerItem[], answers: readonly ConversationRe
 			claim: item.claim?.text,
 			lastFigure: item.figures?.at(-1)?.text,
 		})),
-		answers: answers.map(answer => ({ at: new Date(answer.at).toISOString(), text: answer.text })),
+		said: records.map(record => ({
+			at: new Date(record.at).toISOString(),
+			by: record.kind === "user" ? "owner" : "agent",
+			text: record.text,
+		})),
 	});
 }
 
@@ -95,9 +103,11 @@ export function parseFlags(text: string): Flag[] {
 	}
 	if (!isRecord(parsed) || !Array.isArray(parsed.flags)) return [];
 	return parsed.flags.flatMap((flag): Flag[] => {
-		if (!isRecord(flag) || typeof flag.item !== "string" || typeof flag.quote !== "string") return [];
+		if (!isRecord(flag) || typeof flag.quote !== "string") return [];
 		const { item, quote, kind, value } = flag;
-		if (kind === "done" || kind === "baseline") return [{ item, quote, kind }];
+		if (kind === "risky") return [{ kind, quote }];
+		if (typeof item !== "string") return [];
+		if (kind === "done" || kind === "baseline" || kind === "asked") return [{ item, quote, kind }];
 		if (kind === "announce" && typeof value === "string") return [{ item, quote, kind, value }];
 		if (kind === "figure" && typeof value === "string")
 			return [{ item, quote, kind, value, same: flag.same === true }];
@@ -105,17 +115,24 @@ export function parseFlags(text: string): Flag[] {
 	});
 }
 
-/** Flags of a ledger item whose quote the answers hold word for word, and a figure the quote holds. */
+/**
+ * Flags whose quote stands word for word in what `records` hold: the owner's words for `asked`, the session's for
+ * the rest; of a ledger item but for `risky`; a figure its quote holds, a time that is one.
+ */
 export function keptFlags(
 	flags: readonly Flag[],
 	ledger: readonly LedgerItem[],
-	answers: readonly ConversationRecord[],
+	records: readonly ConversationRecord[],
 ): Flag[] {
-	const said = answers.map(answer => plain(answer.text));
+	const said = (kind: ConversationRecord["kind"]) =>
+		records.filter(record => record.kind === kind).map(record => plain(record.text));
+	const owner = said("user");
+	const session = said("answer");
 	return flags.filter(flag => {
 		const quote = plain(flag.quote);
-		if (!quote || !ledger.some(item => item.name === flag.item) || !said.some(text => text.includes(quote)))
-			return false;
+		if (!quote || !(flag.kind === "asked" ? owner : session).some(text => text.includes(quote))) return false;
+		if (flag.kind === "risky") return true;
+		if (!ledger.some(item => item.name === flag.item)) return false;
 		if (flag.kind === "figure") return quote.includes(plain(flag.value));
 		if (flag.kind === "announce") return !Number.isNaN(Date.parse(flag.value));
 		return true;

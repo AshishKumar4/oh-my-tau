@@ -15,7 +15,7 @@ import { type ConversationRecord, findConversation } from "../session/conversati
 import { localMinute, type TimeWindow } from "../session/time-window";
 import { ToolError } from "../tools/tool-errors";
 import { type Flag, plain, type ReadClaims, smallModelReader } from "./claim-reader";
-import { LEDGER_TYPE, type Ledger, type LedgerItem, ledgersOf, shownLedger } from "./ledger";
+import { byPriority, LEDGER_TYPE, type Ledger, type LedgerItem, ledgersOf, shownLedger } from "./ledger";
 import { type OwnedSource, OwnedWatch } from "./owned-watch";
 import { type Courier, socketCourier } from "./session-link";
 import { SuperviseTool } from "./supervise-tool";
@@ -32,9 +32,13 @@ const LOOK_MS = 1_000;
 const BEAT_MS = 30 * MINUTE_MS;
 /** Nothing goes into a session this soon after the owner's last message to it. */
 const OWNER_QUIET_MS = 5 * MINUTE_MS;
-/** At most this many messages a day into one session, whatever they say. */
-const SAYS_PER_DAY = 6;
 const DAY_MS = 24 * 60 * MINUTE_MS;
+/** A safety stop: at most this many messages a day into one session, whatever brought them. */
+const SAYS_PER_DAY = 12;
+/** Of those, what the beat brought (no finding of the ledger): at most this many a day. */
+const BEAT_SAYS_PER_DAY = 3;
+/** An item raised once is raised again only after the session answered it, or after this much silence. */
+const RAISE_AGAIN_MS = 4 * 60 * MINUTE_MS;
 /** Answers to notices go to the small model together: this many, or after this long, whichever comes first. */
 const NOTICE_BATCH = 20;
 const NOTICE_BATCH_MS = 10 * MINUTE_MS;
@@ -94,8 +98,8 @@ interface Owned extends OwnedSession {
 	toldAt?: number;
 	/** When the supervisor's last message went in; until an answer came after it, nothing more goes. */
 	sentAt?: number;
-	/** When its messages of the last day went in. */
-	says: number[];
+	/** Its messages of the last day: when each went in, and whether the beat brought it. */
+	says: { at: number; fromBeat: boolean }[];
 	/** The newest record when the beat last told it stands still: it is told once for each standstill. */
 	stillAt?: ConversationRecord;
 	/** Announced things whose passed time was told already. */
@@ -114,6 +118,8 @@ export class Supervisor {
 	readonly #model: () => Model | undefined;
 	/** Its model refused what it was to read: the owner heard so, once, until a reply comes through again. */
 	#isRefused = false;
+	/** The turn under way was woken by the beat, with no finding of the ledger. */
+	#isBeatTurn = false;
 	readonly #lookMs: number;
 	readonly #beatMs: number;
 	readonly #ownerQuietMs: number;
@@ -276,11 +282,11 @@ export class Supervisor {
 	 */
 	async look(): Promise<void> {
 		const wakes = await this.#inTurn(async () => {
-			const wakes: string[] = [];
+			const wakes: Wake[] = [];
 			for (const owned of this.#owned.values()) wakes.push(...(await this.#look(owned)));
 			return wakes;
-		}).catch((): string[] => []);
-		if (wakes.length > 0) await this.#wake(wakes);
+		}).catch((): Wake[] => []);
+		if (wakes.length > 0) await this.#wake(wakes, false);
 	}
 
 	/** Runs `work` after the looks before it; a failed one is logged and holds up none after it. */
@@ -297,7 +303,7 @@ export class Supervisor {
 	 * What the owned session said since the last look: the owner's words go into the supervisor's context at once,
 	 * answers are collected and read against the ledger. What should wake it comes back.
 	 */
-	async #look(owned: Owned): Promise<string[]> {
+	async #look(owned: Owned): Promise<Wake[]> {
 		const file = this.#peerOf(owned)?.sessionFile;
 		if (file && file !== owned.file) {
 			owned.file = file;
@@ -305,65 +311,74 @@ export class Supervisor {
 		}
 		const seen = await owned.source?.look();
 		const name = nameOf(owned, this.#peerOf(owned));
-		const wakes: string[] = [];
+		const wakes: Wake[] = [];
 		const words: ConversationRecord[] = [];
-		let answersOwner = false;
+		let isUrgent = false;
 		for (const record of seen?.records ?? []) {
 			owned.last = record;
+			// The owner's words too are read against the ledger: they may ask for an item again.
+			owned.unread.push(record);
+			owned.unreadSince ??= this.#now();
 			if (record.kind === "user") {
 				words.push(record);
 				owned.ownerAt = record.at;
+				isUrgent = true;
 				continue;
 			}
 			if (owned.sentAt !== undefined && record.at >= owned.sentAt) owned.sentAt = undefined;
 			owned.collected.push(record);
-			owned.unread.push(record);
-			owned.unreadSince ??= this.#now();
-			answersOwner ||= record.to === "user";
-			if (record.ending === "ask") wakes.push(`${name} asks the owner something.`);
+			isUrgent ||= record.to === "user";
+			if (record.ending === "ask") wakes.push({ text: `${name} asks the owner something.`, at: record.at });
 		}
-		if (seen?.compacted) wakes.push(`${name} has compacted.`);
+		if (seen?.compacted) wakes.push({ text: `${name} has compacted.`, at: this.#now() });
 		if (words.length > 0) {
 			owned.toldAt = this.#now();
 			await this.#tell(`The owner to ${name}:\n${words.map(record => shownRecord(record)).join("\n")}`, false);
 		}
-		// Only a session with a ledger is read against it: an answer to the owner at once, the rest together.
+		// Only a session with a ledger is read against it: the owner's words and an answer to them at once, the
+		// answers to notices together.
 		const batchDue =
 			owned.unread.length >= NOTICE_BATCH ||
 			(owned.unreadSince !== undefined && this.#now() - owned.unreadSince >= NOTICE_BATCH_MS);
-		if (owned.ledger.length > 0 && owned.unread.length > 0 && (answersOwner || batchDue)) {
+		if (owned.ledger.length === 0) owned.unread = [];
+		else if (owned.unread.length > 0 && (isUrgent || batchDue))
 			wakes.push(...(await this.#readAgainstLedger(owned, name)));
-		}
 		wakes.push(...this.#overdue(owned, name));
 		return wakes;
 	}
 
-	/** Reads the unread answers against the ledger; the flags change it, and some wake the supervisor. */
-	async #readAgainstLedger(owned: Owned, name: string): Promise<string[]> {
-		const answers = owned.unread.splice(0);
+	/** Reads what came unread against the ledger; the flags change it, and some wake the supervisor. */
+	async #readAgainstLedger(owned: Owned, name: string): Promise<Wake[]> {
+		const records = owned.unread.splice(0);
 		owned.unreadSince = undefined;
-		const flags = await this.#readClaims(owned.ledger, answers, this.#now(), this.#reading.signal);
-		const wakes: string[] = [];
+		const flags = await this.#readClaims(owned.ledger, records, this.#now(), this.#reading.signal);
+		const wakes: Wake[] = [];
+		const hint = "(hint of a small model: look yourself before you say anything)";
 		for (const flag of flags) {
+			const at = records.find(record => plain(record.text).includes(plain(flag.quote)))?.at ?? this.#now();
+			if (flag.kind === "risky") {
+				const text = `${name} begins to delete, publish or spend what no request of the owner's covers: "${flag.quote}" ${hint}`;
+				wakes.push({ text, at, isFinding: true });
+				continue;
+			}
 			const item = owned.ledger.find(each => each.name === flag.item);
-			const at = answers.find(answer => plain(answer.text).includes(plain(flag.quote)))?.at ?? this.#now();
 			if (!item) continue;
 			const wake = applyFlag(item, flag, at);
-			if (wake)
-				wakes.push(`${name}, ${item.name}: ${wake} (hint of a small model: look yourself before you say anything)`);
+			if (wake) wakes.push({ text: `${name}, ${item.name}: ${wake} ${hint}`, at, item, isFinding: true });
 		}
 		if (flags.length > 0) this.#record(owned);
 		return wakes;
 	}
 
 	/** Announced things whose time passed with no claim after them: each is told once. */
-	#overdue(owned: Owned, name: string): string[] {
+	#overdue(owned: Owned, name: string): Wake[] {
 		const now = this.#now();
 		return owned.ledger.flatMap(item => {
 			const due = item.due;
 			if (!due || due.at > now || owned.dueTold.has(due) || (item.claim && item.claim.at > due.at)) return [];
 			owned.dueTold.add(due);
-			return [`${name}, ${item.name}: announced "${due.text}" by ${localMinute(due.at)}; that time is over.`];
+			const text = `${name}, ${item.name}: announced "${due.text}" by ${localMinute(due.at)}; that time is over.`;
+			return [{ text, at: due.at, item, isFinding: true }];
 		});
 	}
 
@@ -376,29 +391,38 @@ export class Supervisor {
 	/** The beat: what collected, or the sessions that stand still with work open; nothing new wakes nobody. */
 	async beat(): Promise<void> {
 		await this.#looking;
-		const still = [...this.#owned.values()].flatMap(owned => {
+		const still = [...this.#owned.values()].flatMap((owned): Wake[] => {
 			const peer = this.#peerOf(owned);
 			if (!peer || peer.status === "running" || owned.collected.length > 0) return [];
 			const last = owned.last;
 			const open = owned.sentAt !== undefined || last?.kind === "user" || last?.ending === "ask";
 			if (!open || owned.stillAt === last) return [];
 			owned.stillAt = last;
-			return [`${nameOf(owned, peer)} stands still with work open.`];
+			return [{ text: `${nameOf(owned, peer)} stands still with work open.`, at: this.#now() }];
 		});
 		const collected = [...this.#owned.values()].some(owned => owned.collected.length > 0);
-		if (still.length > 0 || collected) await this.#wake(still);
+		if (still.length > 0 || collected) await this.#wake(still, true);
 	}
 
-	/** Wakes the supervisor with `reasons` and every answer collected; it stays small after the turn. */
-	async #wake(reasons: string[]): Promise<void> {
-		const parts = [...reasons];
+	/**
+	 * Wakes the supervisor with `wakes` and every answer collected: findings of the ledger by what the owner asked for
+	 * last and most often, a newer one first. It stays small after the turn. `fromBeat`: the beat woke it.
+	 */
+	async #wake(wakes: Wake[], fromBeat: boolean): Promise<void> {
+		const parts = wakes.toSorted(byUrgency).map(wake => wake.text);
 		for (const owned of this.#owned.values()) {
 			if (owned.collected.length === 0) continue;
 			const answers = owned.collected.map(record => shownRecord(record)).join("\n");
 			parts.push(`${nameOf(owned, this.#peerOf(owned))} answered:\n${answers}`);
 			owned.collected = [];
 		}
-		await this.#tell(parts.join("\n\n"), true);
+		// A finding of the ledger opens a turn that is not the beat's, even when the beat brings it.
+		this.#isBeatTurn = fromBeat && !wakes.some(wake => wake.isFinding);
+		try {
+			await this.#tell(parts.join("\n\n"), true);
+		} finally {
+			this.#isBeatTurn = false;
+		}
 		await this.#keepSmall();
 	}
 
@@ -497,7 +521,13 @@ export class Supervisor {
 	 * the supervisor has not read, for a correction whose quote is not the owner's word for word, and for a session
 	 * that cannot tell its messages from the owner's.
 	 */
-	async say(target: string, kind: SayKind, text: string | undefined, quote: string | undefined): Promise<string> {
+	async say(
+		target: string,
+		kind: SayKind,
+		text: string | undefined,
+		quote: string | undefined,
+		about: string | undefined,
+	): Promise<string> {
 		const owned = this.#find(target);
 		const peer = this.#peerOf(owned);
 		const name = nameOf(owned, peer);
@@ -506,10 +536,17 @@ export class Supervisor {
 		if (owned.sentAt !== undefined) {
 			throw new ToolError(`${name} has not answered your message of ${localMinute(owned.sentAt)} yet.`);
 		}
-		owned.says = owned.says.filter(at => now - at < DAY_MS);
+		const item = this.#raisable(owned, kind, about, now);
+		owned.says = owned.says.filter(said => now - said.at < DAY_MS);
 		if (owned.says.length >= SAYS_PER_DAY) {
 			throw new ToolError(
-				`You wrote to ${name} ${owned.says.length} times in a day: no more until ${localMinute(owned.says[0]! + DAY_MS)}. Bring what cannot wait to the owner.`,
+				`You wrote to ${name} ${owned.says.length} times in a day: no more until ${localMinute(owned.says[0]!.at + DAY_MS)}. Bring what cannot wait to the owner.`,
+			);
+		}
+		const fromBeat = this.#isBeatTurn;
+		if (fromBeat && owned.says.filter(said => said.fromBeat).length >= BEAT_SAYS_PER_DAY) {
+			throw new ToolError(
+				`The beat opened ${BEAT_SAYS_PER_DAY} messages to ${name} today: more only for a finding of the ledger.`,
 			);
 		}
 		await this.#lookNow(owned);
@@ -529,8 +566,33 @@ export class Supervisor {
 		if (!message) throw new ToolError(`Say what you want ${name} to hear.`);
 		await this.#courier.send(peer.pid, name, message, this.sessionId);
 		owned.sentAt = now;
-		owned.says.push(now);
+		owned.says.push({ at: now, fromBeat });
+		if (item) {
+			item.raised = now;
+			this.#record(owned);
+		}
 		return [`Sent to ${name}.`, quoted].filter(Boolean).join("\n");
+	}
+
+	/**
+	 * The ledger item a proof or a correction is about. An item is raised once; again only once the session answered
+	 * it since (a claim, a figure, an announcement after it), or after {@link RAISE_AGAIN_MS} of silence.
+	 */
+	#raisable(owned: Owned, kind: SayKind, about: string | undefined, now: number): LedgerItem | undefined {
+		if (kind !== "proof" && kind !== "correct") return undefined;
+		if (!about) throw new ToolError("Name the ledger `item` it is about; note it first if it is not there.");
+		const item = owned.ledger.find(each => each.name === about);
+		if (!item)
+			throw new ToolError(`No item "${about}" in the ledger of ${owned.title ?? owned.sessionId}: note it first.`);
+		const raised = item.raised;
+		if (raised === undefined) return item;
+		const answered = [item.claim?.at, item.figures?.at(-1)?.at, item.due?.at].some(
+			at => at !== undefined && at > raised,
+		);
+		if (answered || now - raised >= RAISE_AGAIN_MS) return item;
+		throw new ToolError(
+			`You raised "${item.name}" at ${localMinute(raised)} and the session has not answered it since: again after its answer, or from ${localMinute(raised + RAISE_AGAIN_MS)}.`,
+		);
 	}
 
 	/** The newest of the owner's own words that hold `words`: in an owned session, or to the supervisor itself. */
@@ -573,7 +635,7 @@ export class Supervisor {
 	#lookNow(owned: Owned): Promise<void> {
 		return this.#inTurn(async () => {
 			const wakes = await this.#look(owned);
-			if (wakes.length > 0) await this.#wake(wakes);
+			if (wakes.length > 0) await this.#wake(wakes, false);
 		});
 	}
 
@@ -609,9 +671,14 @@ export class Supervisor {
  * What a flag of the small model changes in `item`, said at `at`; the reason to wake the supervisor, if it is one: a
  * claim of done with no proof seen after it, the same figure twice, another baseline.
  */
-function applyFlag(item: LedgerItem, flag: Flag, at: number): string | undefined {
+function applyFlag(item: LedgerItem, flag: Exclude<Flag, { kind: "risky" }>, at: number): string | undefined {
 	item.moved = at;
 	switch (flag.kind) {
+		case "asked":
+			// The owner asked for it again: it comes first now.
+			item.asked = (item.asked ?? 1) + 1;
+			item.request = { text: flag.quote, at };
+			return undefined;
 		case "done":
 			item.claim = { text: flag.quote, at };
 			return item.proof ? undefined : `claimed done ("${flag.quote}"), and you have seen no proof`;
@@ -628,6 +695,24 @@ function applyFlag(item: LedgerItem, flag: Flag, at: number): string | undefined
 		case "baseline":
 			return `compared with another baseline than asked ("${flag.quote}")`;
 	}
+}
+
+/** What should wake the supervisor: its words, when it arose, and the ledger item and finding it is, if any. */
+interface Wake {
+	text: string;
+	at: number;
+	item?: LedgerItem;
+	/** A finding of the ledger (a claim without proof, the same figure, …): it opens no beat turn. */
+	isFinding?: boolean;
+}
+
+/**
+ * Which wake comes first: what is no finding (a question to the owner, a compaction), then findings by their item,
+ * what the owner asked for last and most often first, and between findings of one item, the newer.
+ */
+function byUrgency(a: Wake, b: Wake): number {
+	if (!a.item || !b.item) return Number(Boolean(a.item)) - Number(Boolean(b.item));
+	return byPriority(a.item, b.item) || b.at - a.at;
 }
 
 function nameOf(owned: OwnedSession, peer: MeshPeer | undefined): string {
