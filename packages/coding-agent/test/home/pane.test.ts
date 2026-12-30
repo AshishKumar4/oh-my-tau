@@ -770,6 +770,33 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	it(
+		"takes no window's size for a view of a program that is not there any more, from one that holds it",
+		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-x", "120", "-y", "40", "--", "cat"]);
+			const [window] = await lab.windows();
+			const pane = window!.panes[0]!;
+			const holds = lab.openPane(pane, { columns: 70, rows: 20 });
+			await until(() => holds.events().includes("open"), "the view that holds it");
+			expect(await windowState(lab, "=work:")).toBe("70x20 marked manual");
+			// Another view of the same pane, named with a process that is not there: it does not open, nor size.
+			for (const op of ["open", "view"] as const) {
+				const stale = lab.openPane({ ...pane, pid: pane.pid + 1 }, { columns: 80, rows: 25 }, op);
+				await Bun.sleep(1500);
+				// A view of one pane shows the window as it is; the service tells its client that pane is another.
+				if (op === "open") expect(stale.events()).not.toContain("open");
+				expect(await windowState(lab, "=work:")).toBe("70x20 marked manual");
+				stale.child.kill("SIGUSR2");
+				await stale.child.exited;
+			}
+			holds.child.kill("SIGUSR2");
+			await holds.child.exited;
+			expect(await windowState(lab, "=work:")).toBe("120x40 unmarked own");
+		},
+		TEST_MS,
+	);
+
+	it(
 		"does not open a window that sends what is typed to all its panes, and says why",
 		async () => {
 			await using lab = new Lab();

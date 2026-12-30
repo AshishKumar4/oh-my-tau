@@ -233,4 +233,36 @@ describe("the stream of what one client does", () => {
 		await expect(place.ticket.ran).rejects.toThrow("No command");
 		await stream.idle();
 	});
+
+	it("withdraws what of an origin still waits, typed too, each told, and goes on with what is on its way", async () => {
+		const running = Promise.withResolvers<Answer>();
+		const delivered: string[] = [];
+		const port: WindowPort = {
+			async deliver(_pane, typed) {
+				delivered.push(typed.map(each => (each.kind === "text" ? each.text : "")).join(""));
+				return true;
+			},
+			run: () => running.promise,
+		};
+		const dropped: string[] = [];
+		const stream = new InputStream<string>(
+			() => port,
+			origin => dropped.push(origin),
+		);
+		const ran = stream.command("run-shell 'sleep 30'", { pane: B }, "b");
+		stream.input(text("x"), { pane: A }, "a");
+		const command = stream.command("send-keys y", { pane: A }, "a");
+		stream.input(text("z"), { pane: B }, "b");
+		await Bun.sleep(1);
+		const waiting = stream.waiting;
+		stream.withdraw("a");
+		await stream.idle("a");
+		expect(dropped).toEqual(["a"]);
+		await expect(command.ran).rejects.toThrow("Given up");
+		expect(stream.waiting).toBe(waiting - "x".length - "send-keys y".length);
+		running.resolve({ terminal: "default.1@1", pane: B, zoomed: false });
+		await ran.ran;
+		await stream.idle();
+		expect(delivered).toEqual(["z"]);
+	});
 });

@@ -95,6 +95,8 @@ export class WindowScreen {
 	/** Where the part of a window larger than the room begins, as the last view showed it. */
 	#offset = { left: 0, top: 0 };
 	#isClosed = false;
+	/** A command of the user's led away from it: what they did here and that waits goes on where it leads. */
+	#isLed = false;
 
 	constructor(window: OpenWindow, stream: HomeStream, selections: Selections) {
 		this.window = window;
@@ -275,9 +277,13 @@ export class WindowScreen {
 		return this.#seen.places.find(place => isInside(place, row, col))?.ref;
 	}
 
-	/** Makes `pane` the active one, as a click there does: what is typed after it goes there. */
-	select(pane: PaneRef): Ticket | undefined {
-		if (isSamePane(pane, this.#seen.active)) return undefined;
+	/**
+	 * Makes `pane` the active one, as a click there does: what is typed after it goes there. Nothing when the frame the
+	 * user saw shows it active, unless a command of theirs is `pending`, such as a click on another, which this one
+	 * takes the place of.
+	 */
+	select(pane: PaneRef, pending: boolean): Ticket | undefined {
+		if (!pending && isSamePane(pane, this.#seen.active)) return undefined;
 		return this.#stream.act(target => this.window.select(target), { pane }, this);
 	}
 
@@ -307,10 +313,10 @@ export class WindowScreen {
 	/**
 	 * A mouse event at `row`, `col` of the window as the user saw it, as Home takes it: the pane's under it in that
 	 * frame, or the one a press goes on in, with the program it ran then; a pane another program took over since gets
-	 * none of it. A press on another pane makes it the active one, whose ticket it gives; one on the edge between two
-	 * drags it.
+	 * none of it. A press on another pane makes it the active one, whose ticket it gives, as {@link select} does with a
+	 * command `pending`; one on the edge between two drags it.
 	 */
-	mouse(event: MouseEvent, row: number, col: number): Ticket | undefined {
+	mouse(event: MouseEvent, row: number, col: number, pending: boolean): Ticket | undefined {
 		const places = this.#seen.places;
 		const holding = this.isHolding ? this.#pressed : undefined;
 		if (!holding && this.#edge) return void this.#dragEdge(event, row, col);
@@ -322,7 +328,7 @@ export class WindowScreen {
 		const screen = this.screenOf(place.ref);
 		if (!screen) return undefined;
 		const isPress = !holding && event.action === "press" && !event.button.startsWith("wheel");
-		const selected = isPress ? this.select(place.ref) : undefined;
+		const selected = isPress ? this.select(place.ref, pending) : undefined;
 		if (isPress) this.#pressed = place;
 		screen.mouse(event, row - place.top, col - place.left);
 		return selected;
@@ -355,16 +361,21 @@ export class WindowScreen {
 		return this.window.sizing();
 	}
 
+	/** A command of the user's led them to another window: what they did here after it goes on there. */
+	led(): void {
+		this.#isLed = true;
+	}
+
 	/**
-	 * The user leaves the window: a command of theirs that runs on is given up, and the window closes once all else the
-	 * user did there went out.
+	 * The window closes once all else the user did there went out. As the user leaves it, a command of theirs that runs
+	 * on is given up, and those that wait run no more; as a command of theirs led away from it, they go on.
 	 */
 	close(): void {
 		if (this.#isClosed) return;
 		this.#isClosed = true;
 		for (const screen of this.#screens.values()) screen.close();
 		this.#screens.clear();
-		this.#stream.leave(this);
+		if (!this.#isLed) this.#stream.leave(this);
 		if (this.#stream.isIdle) this.window.close();
 		else void this.#stream.idle().then(() => this.window.close());
 	}

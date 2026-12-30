@@ -10,6 +10,7 @@ import { commands, type Reply, type TmuxControl } from "./tmux-control";
 import { all, guardedLine } from "./tmux-input";
 import { layoutText, panePlaces, parseLayout, scaleLayout, smallest, tmuxResize } from "./tmux-layout";
 import { commandText, FIELD, type Target, tmux } from "./tmux-server";
+import type { PaneRef } from "./workspace";
 
 /**
  * The size mark of a window, `<pid> <size before> <its size>`, as every Home writes it, an older one too; and which
@@ -186,6 +187,7 @@ export class WindowSize {
 	readonly #window: string;
 	readonly #target: Target;
 	readonly #holding: Signal<boolean>;
+	readonly #shows: () => PaneRef | undefined;
 	#room: { columns: number; rows: number } = { columns: 0, rows: 0 };
 	/** What this sizer wrote last into the window's mark, and its layouts. */
 	#mark: string | undefined;
@@ -194,12 +196,22 @@ export class WindowSize {
 	#unsure = false;
 	#work: Promise<void> = Promise.resolve();
 
-	/** Sizes `window`, tmux's `@3`, of `target`'s server, through `control`; `holding` tells whether it holds it. */
-	constructor(control: TmuxControl, window: string, target: Target, holding: Signal<boolean>) {
+	/**
+	 * Sizes `window`, tmux's `@3`, of `target`'s server, through `control`; `holding` tells whether it holds it. For a
+	 * view of one pane, `shows` names it with its process, which the window is sized only while it runs.
+	 */
+	constructor(
+		control: TmuxControl,
+		window: string,
+		target: Target,
+		holding: Signal<boolean>,
+		shows: () => PaneRef | undefined,
+	) {
 		this.#control = control;
 		this.#window = window;
 		this.#target = target;
 		this.#holding = holding;
+		this.#shows = shows;
 	}
 
 	/** The window at the size of `room`, taken from whoever held it, after what was asked before. */
@@ -404,8 +416,15 @@ export class WindowSize {
 			? [["select-layout", "-t", window, shares], ...(found.zoomed ? [["resize-pane", "-Z", "-t", window]] : [])]
 			: [];
 		const sameAsFound = shares ? [inOrder(found.order), `#{==:#{window_zoomed_flag},${found.zoomed ? 1 : 0}}`] : [];
-		const ours = all(`#{==:#{pid},${this.#target.pid}}`, condition, ...sameAsFound);
-		const line = guardedLine(window, ours, [
+		// For a view of one pane, checked on that pane: the window is its, and the program the view shows runs there.
+		const shows = this.#shows();
+		const pane = shows && /%\d+$/.exec(shows.id)?.[0];
+		const ofPane =
+			shows && pane
+				? [`#{==:#{window_id},${window}}`, `#{==:#{pane_id},${pane}}`, `#{==:#{pane_pid},${shows.pid}}`]
+				: [];
+		const ours = all(`#{==:#{pid},${this.#target.pid}}`, condition, ...sameAsFound, ...ofPane);
+		const line = guardedLine(pane ? `${window}.${pane}` : window, ours, [
 			["set-option", "-w", "-F", "-t", window, SIZED_LAYOUT, `${this.owner} ${layoutBefore}`],
 			["set-option", "-w", "-F", "-t", window, SIZED_BY, `${process.pid} ${before} ${columns}x${rows}`],
 			["set-option", "-w", "-t", window, SIZER, this.owner],

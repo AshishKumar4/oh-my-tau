@@ -620,10 +620,10 @@ export class TmuxWindow {
 	}
 
 	/** A sizer of the window for a view, on this window's client once it is there. */
-	sizer(holding: Signal<boolean>): Promise<WindowSize | undefined> {
+	sizer(holding: Signal<boolean>, shows: () => PaneRef | undefined): Promise<WindowSize | undefined> {
 		return this.#clientReady.promise.then(() => {
 			const control = this.#control;
-			return control && new WindowSize(control, this.target.window, this.target, holding);
+			return control && new WindowSize(control, this.target.window, this.target, holding, shows);
 		});
 	}
 
@@ -829,10 +829,17 @@ export class TmuxWindow {
 		const window = fieldsOf(WINDOW, facts?.lines[0] ?? "");
 		if (!facts?.ok || !listed?.ok || window.pid !== this.target.pid || window.window_id !== this.target.window)
 			return;
-		this.#layoutFrom(
-			window,
-			listed.lines.map(line => fieldsOf(PANES, line)),
-		);
+		const panes = listed.lines.map(line => fieldsOf(PANES, line));
+		this.#layoutFrom(window, panes);
+		// A pane another process took over, as a respawn of the same size does: a picture of it, of the new one.
+		for (const pane of panes) if (this.#isAnew(pane.pane_id, Number(pane.pane_pid))) this.#again.add(pane.pane_id);
+		if (this.#again.size > 0) void this.#picture().catch(() => undefined);
+	}
+
+	/** Whether the screen of pane `id` Home holds is of another process than `pid`, which took the pane over since. */
+	#isAnew(id: string, pid: number): boolean {
+		const state = this.#shown.peek().get(id);
+		return state !== undefined && state.pid !== pid;
 	}
 
 	/** The replies of a picture, at once as the parser reads the last of them. */
@@ -1050,8 +1057,8 @@ export class TmuxWindow {
 		const ref = { id: this.paneIdOf(id), pid: Number(pid) };
 		const layout = this.#layout.peek();
 		const known = layout.panes.find(pane => pane.id === ref.id);
-		// Another process in it, or one tmux keeps dead: the next picture shows it as it is.
-		if (known && (known.pid !== ref.pid || dead === "1")) {
+		// Another process in it than its screen is of, or one tmux keeps dead: the next picture shows it as it is.
+		if (this.#isAnew(id, ref.pid) || (known && dead === "1")) {
 			this.#again.add(id);
 			void this.#picture().catch(() => undefined);
 		}
@@ -1079,6 +1086,8 @@ export class WindowView implements OpenWindow {
 	readonly #closing = Promise.withResolvers<void>();
 	#room: { columns: number; rows: number };
 	#isClosed = false;
+	/** The pane a view of one pane shows, with its process, which its sizer sizes the window only for. */
+	#shows: PaneRef | undefined;
 
 	constructor(
 		window: TmuxWindow,
@@ -1088,13 +1097,16 @@ export class WindowView implements OpenWindow {
 	) {
 		this.#window = window;
 		this.#room = room;
+		this.#shows = shows;
 		const viewer: Viewer = { shows: undefined, copy, size: undefined, taking: undefined };
 		if (shows) viewer.shows = /%\d+$/.exec(shows.id)?.[0];
 		this.#viewer = viewer;
-		this.#size = window.sizer(this.#holding).then(size => {
-			viewer.size = size;
-			return size;
-		});
+		this.#size = window
+			.sizer(this.#holding, () => this.#shows)
+			.then(size => {
+				viewer.size = size;
+				return size;
+			});
 		this.panes = window.panesOf(viewer);
 		window.attach(viewer);
 		// The window's end gives back the size of each view before it settles; a view's own close does so itself.
@@ -1116,6 +1128,7 @@ export class WindowView implements OpenWindow {
 
 	/** The pane a view of one pane shows from now on, as tmux made it the active one after its pane ended. */
 	show(pane: PaneRef): void {
+		this.#shows = pane;
 		this.#viewer.shows = /%\d+$/.exec(pane.id)?.[0];
 		this.#window.reshow();
 	}

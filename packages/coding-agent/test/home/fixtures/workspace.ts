@@ -4,10 +4,11 @@
  *   workspace.ts windows | picture <id> | start <cwd> [command…] | rename <id> <name> | close <id> [panes JSON] | terminals <pid>…
  *     | session <cwd> [session id] | tidy
  *     prints `{"value": result}` as one line of JSON, or `{"error": message}`; `session` is the phone's start
- *   workspace.ts open <pane> <events> [columns rows]
+ *   workspace.ts open|view <pane> <events> [columns rows]
  *     opens the pane, as JSON of the list, in a room of `columns` x `rows` (100 x 30), appends `open` to the file <events> once it shows,
  *     `copied <JSON text>` for what its program puts on the clipboard, and `closed` or `error <message>` when it ends;
- *     SIGUSR2 closes it, as the back key would
+ *     SIGUSR2 closes it, as the back key would. `view` opens it as the phone's view of one pane does, which goes on in
+ *     its window
  */
 import * as fs from "node:fs";
 import { tmuxWorkspace } from "../../../src/home/tmux";
@@ -16,11 +17,23 @@ import { processTerminals } from "../../../src/utils/process-terminals";
 const [op, ...args] = process.argv.slice(2);
 const workspace = tmuxWorkspace(Bun.env.OMOI_SERVERS ? { servers: Bun.env.OMOI_SERVERS.split(",") } : {});
 
-if (op === "open") {
+if (op === "open" || op === "view") {
 	const [listed, events, columns = "100", rows = "30"] = args;
-	const pane = workspace.open(JSON.parse(listed!), { columns: Number(columns), rows: Number(rows) }, text =>
-		fs.appendFileSync(events!, `copied ${JSON.stringify(text)}\n`),
-	);
+	const ref = JSON.parse(listed!);
+	const room = { columns: Number(columns), rows: Number(rows) };
+	const copy = (text: string) => fs.appendFileSync(events!, `copied ${JSON.stringify(text)}\n`);
+	const pane =
+		op === "open"
+			? workspace.open(ref, room, copy)
+			: (() => {
+					const view = workspace.view(ref, room, copy);
+					return {
+						takeRoom: () => view.takeRoom(),
+						close: () => view.close(),
+						version: () => view.panes().get(ref.id)?.version() ?? 0,
+						closed: view.closed,
+					};
+				})();
 	// As the user goes in: a window of the pane alone takes the room's size.
 	pane.takeRoom();
 	process.on("SIGUSR2", () => pane.close());
