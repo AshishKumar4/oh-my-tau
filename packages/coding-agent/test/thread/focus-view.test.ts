@@ -280,6 +280,34 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(shipped).toEqual(["second question", "ok"]);
 	});
 
+	it("shows on the mirror a compaction size changed in memory after its commit", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		await probe.prompt("W1", "first question");
+		await probe.prompt("W1", "second question");
+		await probe.compact("W1", 100);
+		const remote = mirrorOf("W1");
+		const view = focusHarness();
+		await view.controller.focusAgent("W1");
+		const mirroredSize = () =>
+			remote.sessionManager.getEntries().findLast(entry => entry.type === "compaction")?.tokensAfter;
+		await waitFor(() => mirroredSize() === 100);
+
+		await probe.resizeCompaction("W1", 250);
+		await probe.prompt("W1", "third question");
+
+		await waitFor(() =>
+			remote.sessionManager
+				.getEntries()
+				.some(entry => entry.type === "message" && textOf(entry.message) === "third question"),
+		);
+		expect(mirroredSize()).toBe(250);
+		const divider = remote
+			.buildTranscriptSessionContext()
+			.messages.find(message => message.role === "compactionSummary");
+		expect(divider?.role === "compactionSummary" ? divider.tokensAfter : undefined).toBe(250);
+	});
+
 	it("cycles the thinking level on both sides and redraws the status line from the mirror", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});

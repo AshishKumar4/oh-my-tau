@@ -230,9 +230,12 @@ export type SessionMessagesDelta =
 /** Run-state transition reported by `subscribeRunState`. */
 export type SessionRunState = "running" | "idle";
 
-/** Change to a mirrored session entry list. */
+/**
+ * Change to a mirrored session entry list: entries appended (with those changed in memory since, which replace the
+ * ones of the same id), or the whole list.
+ */
 export type SessionEntriesDelta =
-	| { readonly kind: "append"; readonly entries: SessionEntry[] }
+	| { readonly kind: "append"; readonly entries: SessionEntry[]; readonly changed: SessionEntry[] }
 	| { readonly kind: "replace"; readonly entries: SessionEntry[] };
 
 /**
