@@ -16,6 +16,7 @@ import { bufferOwner, inputFolder, SIZED_BY, SIZER, TmuxPane, unsizing } from ".
 import {
 	ChangedError,
 	commandLine,
+	FolderError,
 	idOf,
 	ownServer,
 	quote,
@@ -225,14 +226,17 @@ async function socketMade(socket: string): Promise<string | undefined> {
 	return made && `${made.ino} ${made.ctimeMs}`;
 }
 
-/** Whether a server takes a call at `socket`: one that crashed or was killed left it, and nobody does. */
-function isServed(socket: string): Promise<boolean> {
+/**
+ * Whether a call at `socket` is refused, as at one that a server which crashed or was killed left: no server is
+ * there. A call that fails otherwise, as on a full backlog, tells nothing of the server.
+ */
+function isRefused(socket: string): Promise<boolean> {
 	return Bun.connect({ unix: socket, socket: { data() {} } }).then(
 		client => {
 			client.end();
-			return true;
+			return false;
 		},
-		() => false,
+		(error: unknown) => error instanceof Error && "code" in error && error.code === "ECONNREFUSED",
 	);
 }
 
@@ -302,7 +306,7 @@ export class TmuxWorkspace implements Workspace {
 		try {
 			listed = await tmux(server, ["list-panes", "-a", "-F", PANE_FORMAT]);
 		} catch (error) {
-			if (!(await isServed(server.socket))) {
+			if (!(error instanceof FolderError) && (await isRefused(server.socket))) {
 				this.#unserved.set(server.socket, made);
 				this.#listed.delete(server.socket);
 				return [];

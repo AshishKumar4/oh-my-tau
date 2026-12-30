@@ -14,6 +14,7 @@ import { commands, type Reply, TmuxControl } from "./tmux-control";
 import { commandWords } from "./tmux-keys";
 import {
 	ChangedError,
+	checkFolder,
 	checkVersion,
 	commandLine,
 	commandText,
@@ -1029,6 +1030,8 @@ export class TmuxPane implements OpenPane {
 		// tmux before 3.6 has no option for it, and bounds a string at 1 MiB.
 		this.#limit = Number(known["input-buffer-size"] || INPUT_LIMIT_BEFORE_OPTION);
 		this.#prefixes = [known.prefix, known.prefix2].filter(key => key && key !== "None");
+		// The folder of its socket, as tmux checks it by label, before Home attaches by the socket.
+		await checkFolder(target.server);
 		const control = new TmuxControl(
 			[
 				binary,
