@@ -41,7 +41,7 @@ import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensib
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
-import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { CompactionQueuedMessage, InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -303,9 +303,18 @@ function containsNode(root: UiNode, node: UiNode): boolean {
 	return false;
 }
 
-/** What a session call that sends `text` passes as `PromptOptions.typed`: what the user typed, when a hook or command rewrote it. */
-function rewrittenFrom(typed: string, text: string): { typed?: string } {
-	return text === typed ? {} : { typed };
+/**
+ * A submission an input hook rewrote counts as the user's words only where a plain prompt, steer or follow-up carries
+ * what they typed into the session, which redacts it (`PromptOptions.typed`); `rewrite` is that text, `""` once the
+ * submission went through a command, undefined when no hook rewrote it.
+ */
+function promptTyped(rewrite: string | undefined): { typed?: string } {
+	return rewrite === undefined ? {} : { typed: rewrite };
+}
+
+/** On any other path (a skill, a mode command, `/queue`, the compaction queue) nothing of a rewritten submission is theirs. */
+function notTheirs(rewrite: string | undefined): { rewritten?: boolean } {
+	return rewrite === undefined ? {} : { rewritten: true };
 }
 
 export class InputController {
@@ -1580,7 +1589,6 @@ export class InputController {
 
 			const runner = this.ctx.session.extensionRunner;
 			let hasInputImages = Boolean(inputImages?.length);
-			// What the user typed, before input hooks and commands rewrite it: their words.
 			const typed = text;
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
@@ -1607,6 +1615,8 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
+			// Decided here, where the hooks' result comes in ({@link promptTyped}).
+			let rewrite = text === typed ? undefined : typed;
 			const submittedMode = parseSlashCommand(text)?.name;
 			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
@@ -1620,7 +1630,7 @@ export class InputController {
 					richText: stripDraftPrefix(richText, 2),
 					images: inputImages,
 					imageLinks: inputImageLinks,
-					...rewrittenFrom(typed, text),
+					...notTheirs(rewrite),
 				});
 				return;
 			}
@@ -1639,7 +1649,7 @@ export class InputController {
 			// Handle built-in slash commands
 			if (text) {
 				this.#recordSlashCommandUsage(text);
-				const input = { richText, images: inputImages, imageLinks: inputImageLinks, ...rewrittenFrom(typed, text) };
+				const input = { richText, images: inputImages, imageLinks: inputImageLinks, ...notTheirs(rewrite) };
 				let slashResult: string | boolean;
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
@@ -1662,6 +1672,8 @@ export class InputController {
 						? stripDraftPrefix(richText, text.length - remaining.length)
 						: undefined;
 					text = remaining;
+					// A command wrote what goes on: nothing of a hook's rewrite is the user's.
+					if (rewrite !== undefined) rewrite = "";
 				}
 			}
 
@@ -1717,13 +1729,13 @@ export class InputController {
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-					this.ctx.queueCompactionMessage(text, "steer", images, { richText, ...rewrittenFrom(typed, text) });
+					this.ctx.queueCompactionMessage(text, "steer", images, { richText, ...notTheirs(rewrite) });
 					return;
 				}
 				if (
 					await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, {
 						richText,
-						...rewrittenFrom(typed, text),
+						...notTheirs(rewrite),
 					})
 				) {
 					// The dispatch above ran the turn inline without resolving the input
@@ -1801,7 +1813,7 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images, { richText, ...rewrittenFrom(typed, text) });
+				this.ctx.queueCompactionMessage(text, "steer", images, { richText, ...notTheirs(rewrite) });
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -1844,7 +1856,7 @@ export class InputController {
 						if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
 					},
 					undefined,
-					rewrittenFrom(typed, text),
+					promptTyped(rewrite),
 				);
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -1878,7 +1890,7 @@ export class InputController {
 						images,
 						imageLinks: inputImageLinks,
 						streamingBehavior: "steer",
-						...rewrittenFrom(typed, text),
+						...promptTyped(rewrite),
 					},
 					{ clearEditor: false },
 				);
@@ -1904,7 +1916,7 @@ export class InputController {
 						if (!forwarded) parkLoop();
 					},
 					parkLoop,
-					rewrittenFrom(typed, text),
+					promptTyped(rewrite),
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
@@ -2421,7 +2433,7 @@ export class InputController {
 		streamingBehavior: "steer" | "followUp",
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
-		options?: { richText?: readonly RichTextPart[]; preserveDraft?: boolean; typed?: string },
+		options?: { richText?: readonly RichTextPart[]; preserveDraft?: boolean; rewritten?: boolean },
 	): Promise<boolean> {
 		const richText = options?.richText;
 		const preserveDraft = options?.preserveDraft;
@@ -2445,7 +2457,7 @@ export class InputController {
 				richText,
 				optimistic: true,
 				propagateErrors: true,
-				typed: options?.typed,
+				rewritten: options?.rewritten,
 			});
 			if (!dispatched) restoreDraft();
 			return dispatched;
@@ -2481,7 +2493,7 @@ export class InputController {
 	async handleQueueCommand(
 		text: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-		typed?: string,
+		rewritten?: boolean,
 	): Promise<void> {
 		const composer = this.ctx.composer;
 		const original = detached?.richText ?? (detached ? undefined : composer.richText());
@@ -2494,7 +2506,7 @@ export class InputController {
 			images: source.images?.length ? source.images : undefined,
 			imageLinks: source.imageLinks?.length ? source.imageLinks : undefined,
 			original: detached ? { text: detached.text, richText: original } : undefined,
-			typed,
+			rewritten,
 		});
 	}
 
@@ -2506,8 +2518,8 @@ export class InputController {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			original?: { text: string; richText?: readonly RichTextPart[] };
-			/** What the user typed when an input hook wrote the list: the first message carries it, the others none. */
-			typed?: string;
+			/** An input hook wrote the list: nothing of it is the user's. */
+			rewritten?: boolean;
 		},
 	): Promise<void> {
 		const composer = this.ctx.composer;
@@ -2518,8 +2530,7 @@ export class InputController {
 			return;
 		}
 
-		const messages: { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[]; typed?: string }[] =
-			[];
+		const messages: Omit<CompactionQueuedMessage, "mode">[] = [];
 		const hasAtoms = options.richText?.some(part => typeof part !== "string");
 		if (hasAtoms && options.richText) {
 			for (const rich of splitQueuedRichText(options.richText)) {
@@ -2543,9 +2554,7 @@ export class InputController {
 			this.ctx.showWarning("Usage: /queue <message> (or start a prompt with -> / =>)");
 			return;
 		}
-		if (options.typed !== undefined) {
-			for (const [index, message] of messages.entries()) message.typed = index === 0 ? options.typed : "";
-		}
+		if (options.rewritten) for (const message of messages) message.rewritten = true;
 		if (options.historyText !== undefined && !shouldSkipHistory(options.historyText)) {
 			composer.addToHistory(options.historyText, original.richText);
 		}
@@ -2570,8 +2579,8 @@ export class InputController {
 				const [first, ...rest] = messages;
 				const followUps: PromptFollowUp[] | undefined = rest.length
 					? rest.map(item =>
-							item.richText || item.typed !== undefined
-								? { text: item.text, richText: item.richText, images: item.images, typed: item.typed }
+							item.richText || item.rewritten
+								? { text: item.text, richText: item.richText, images: item.images, rewritten: item.rewritten }
 								: item.text,
 						)
 					: undefined;
@@ -2586,6 +2595,7 @@ export class InputController {
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
+							...(first!.rewritten && { typed: "" }),
 						}),
 					);
 				} else {
@@ -2598,7 +2608,7 @@ export class InputController {
 									richText: first!.richText,
 									streamingBehavior: "followUp",
 									followUps,
-									...(first!.typed !== undefined && { typed: first!.typed }),
+									...(first!.rewritten && { typed: "" }),
 								}),
 							{ imageCount: first!.images?.length ?? 0, richText: first!.richText },
 						);
@@ -2618,7 +2628,7 @@ export class InputController {
 					() =>
 						this.ctx.session.followUp(item.text, item.images, {
 							richText: item.richText,
-							...(item.typed !== undefined && { typed: item.typed }),
+							...(item.rewritten && { typed: "" }),
 						}),
 					{
 						imageCount: item.images?.length ?? 0,
@@ -2670,7 +2680,6 @@ export class InputController {
 		// Detach before the first await: another Ctrl+Enter cannot submit the
 		// same draft, and later typing belongs to the next submission.
 		this.#clearDraft();
-		// What the user typed, before input hooks and commands rewrite it: their words.
 		const typed = text;
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
 		const origin = conversationPosition(this.ctx.sessionManager);
@@ -2705,7 +2714,9 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, typed);
+			// Decided here, where the hooks' result comes in ({@link promptTyped}).
+			const rewrite = text === typed ? undefined : typed;
+			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, rewrite);
 		} finally {
 			admitted();
 		}
@@ -2719,7 +2730,7 @@ export class InputController {
 		imageLinks: (string | undefined)[] | undefined,
 		origin: ConversationPosition,
 		admitted: () => void,
-		typed: string,
+		rewrite: string | undefined,
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
 		// has no editor state left to release; a render failure hands it back.
@@ -2752,14 +2763,14 @@ export class InputController {
 			this.ctx.queueCompactionMessage(text, "followUp", images, {
 				preserveDraft: true,
 				richText,
-				...rewrittenFrom(typed, text),
+				...notTheirs(rewrite),
 			});
 			return;
 		}
 
 		if (text) {
 			try {
-				const input = { richText, images, imageLinks, ...rewrittenFrom(typed, text) };
+				const input = { richText, images, imageLinks, ...notTheirs(rewrite) };
 				const slashResult = await executeBuiltinSlashCommand(text, {
 					ctx: this.ctx,
 					input,
@@ -2773,6 +2784,8 @@ export class InputController {
 						? stripDraftPrefix(richText, text.length - remaining.length)
 						: undefined;
 					text = remaining;
+					// A command wrote what goes on: nothing of a hook's rewrite is the user's.
+					if (rewrite !== undefined) rewrite = "";
 				}
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
@@ -2790,7 +2803,7 @@ export class InputController {
 			await this.#invokeSkillCommand(text, "followUp", images, imageLinks, {
 				richText,
 				preserveDraft: true,
-				...rewrittenFrom(typed, text),
+				...notTheirs(rewrite),
 			})
 		) {
 			return;
@@ -2814,7 +2827,7 @@ export class InputController {
 							streamingBehavior: "followUp",
 							images,
 							richText,
-							...rewrittenFrom(typed, text),
+							...promptTyped(rewrite),
 						});
 						admitted();
 						return pending;
@@ -2834,7 +2847,7 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images, richText, ...rewrittenFrom(typed, text) });
+					const pending = this.ctx.session.prompt(text, { images, richText, ...promptTyped(rewrite) });
 					admitted();
 					return pending;
 				},

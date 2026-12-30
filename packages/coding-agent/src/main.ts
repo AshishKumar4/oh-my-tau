@@ -443,7 +443,8 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
-				...(input.typed !== undefined && { typed: input.typed }),
+				// A hook wrote it, or a command did after one: nothing of a skill it became is the user's.
+				...(input.typed !== undefined && { rewritten: true }),
 			});
 		} else {
 			let forwarded = false;

@@ -737,7 +737,10 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
-type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typed">;
+type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks"> & {
+	/** An input hook wrote the command: nothing of its prompt is the user's. */
+	rewritten?: boolean;
+};
 
 function recoveredPrompt(
 	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
@@ -5344,6 +5347,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				images: input?.images,
 				richText: input?.richText,
 				propagateErrors: true,
+				rewritten: input?.rewritten,
 			});
 			return true;
 		}
@@ -5359,7 +5363,12 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#submitViaWaiter(text: string, input: ModePromptInput | undefined): boolean {
 		if (!this.onInputCallback) return false;
-		this.onInputCallback(this.startPendingSubmission({ text, ...input }, { preserveDraft: true }));
+		this.onInputCallback(
+			this.startPendingSubmission(
+				{ text, ...input, ...(input?.rewritten && { typed: "" }) },
+				{ preserveDraft: true },
+			),
+		);
 		return true;
 	}
 
@@ -5372,7 +5381,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
 					...(input?.richText ? { richText: input.richText } : {}),
-					...(input?.typed !== undefined ? { typed: input.typed } : {}),
+					...(input?.rewritten && { typed: "" }),
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
 		);
@@ -5410,6 +5419,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						images: input?.images,
 						richText: input?.richText,
 						propagateErrors: true,
+						rewritten: input?.rewritten,
 					});
 				} finally {
 					this.#vibeSkillInFlight--;
@@ -6979,7 +6989,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typed?: string },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; rewritten?: boolean },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -7576,9 +7586,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-		typed?: string,
+		rewritten?: boolean,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached, typed);
+		return this.#inputController.handleQueueCommand(message, detached, rewritten);
 	}
 
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {

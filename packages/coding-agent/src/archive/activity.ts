@@ -333,7 +333,6 @@ export async function archiveConversation(
 		...options.window,
 		kinds: options.kinds,
 		limit: options.limit,
-		notices: true,
 		signal: options.signal,
 	});
 	const records = found.map((record): ArchiveConversationMessage => ({

@@ -238,7 +238,7 @@ export class ConversationSorter {
 export interface ConversationRead extends TimeWindow {
 	/** Only what came after this entry: the conversation from where a reader left it. */
 	after?: string;
-	/** Answers to notices too, not only those to the user. */
+	/** Answers to notices too (the default), or only those to the user (`false`). */
 	notices?: boolean;
 	/** Only these kinds; both when omitted. */
 	kinds?: readonly ConversationKind[];
@@ -258,7 +258,7 @@ export async function readConversation(file: string, read: ConversationRead = {}
 	/** Whom an answer answered is known only once the user's words before it are read; the rest is known at once. */
 	const kept = (record: ConversationRecord): boolean =>
 		inWindow(record.at, read) && (read.kinds?.includes(record.kind) ?? true);
-	const answersAsked = (record: ConversationRecord): boolean => read.notices === true || record.to !== "notice";
+	const answersAsked = (record: ConversationRecord): boolean => read.notices !== false || record.to !== "notice";
 	const sorter = new ConversationSorter();
 	/** Newest first: only what the window and the kinds select. */
 	const records: ConversationRecord[] = [];

@@ -165,6 +165,27 @@ function keepChars(shown: Shown, chars: number): Shown {
 	return keepEnds(shown, head, chars - head);
 }
 
+/**
+ * `price(chars)` at the most characters, up to `length`, whose tokens fit `share`; at none when even that does not.
+ * The price grows with the characters kept.
+ */
+function mostWithin<T extends { tokens: number }>(length: number, price: (chars: number) => T, share: number): T {
+	let fits = price(0);
+	let low = 0;
+	let high = length;
+	while (high - low > 1) {
+		const chars = Math.floor((low + high) / 2);
+		const candidate = price(chars);
+		if (candidate.tokens <= share) {
+			low = chars;
+			fits = candidate;
+		} else {
+			high = chars;
+		}
+	}
+	return fits;
+}
+
 /** The words of `shown` with a marker where each cut stands, and how many characters it leaves out. */
 function shownWords(shown: Shown): Pick<KeptWords, "text" | "cut"> {
 	let text = "";
@@ -295,35 +316,27 @@ export class UserWordsCollector {
 	 * is still long cut around its middle, and at most a share of the block's tokens.
 	 */
 	#shown(entry: string, words: UserWords & { at: number }): { kept: KeptWords; tokens: number } {
-		const shown = keepEnds(quotesCut(words.text), HEAD_CHARS, TAIL_CHARS);
-		const priced = (part: Shown) => {
+		const answer = keepEnds(quotesCut(words.text), HEAD_CHARS, TAIL_CHARS);
+		const question: Shown = { text: words.question ?? "", cuts: [] };
+		const priced = (answerPart: Shown, questionPart: Shown) => {
 			const kept: KeptWords = {
 				entry,
 				at: words.at,
 				when: localMinute(words.at),
-				...shownWords(part),
-				question: words.question,
+				...shownWords(answerPart),
+				question: questionPart.text ? shownWords(questionPart).text : undefined,
 			};
 			return { kept, tokens: this.#options.count(this.#frame([kept])) - this.#empty };
 		};
 		const share = this.#options.tokens / MESSAGE_SHARE;
-		const whole = priced(shown);
+		const whole = priced(answer, question);
 		if (whole.tokens <= share) return whole;
-		// The most characters whose price fits the share; none when not even the cut's marker does.
-		let fits = priced(keepChars(shown, 0));
-		let low = 0;
-		let high = shown.text.length;
-		while (high - low > 1) {
-			const chars = Math.floor((low + high) / 2);
-			const candidate = priced(keepChars(shown, chars));
-			if (candidate.tokens <= share) {
-				low = chars;
-				fits = candidate;
-			} else {
-				high = chars;
-			}
+		// The question the user answered shares the message's room with their answer and is cut first; then the answer.
+		const noQuestion: Shown = { text: "", cuts: [] };
+		if (question.text && priced(answer, noQuestion).tokens <= share) {
+			return mostWithin(question.text.length, chars => priced(answer, keepChars(question, chars)), share);
 		}
-		return fits;
+		return mostWithin(answer.text.length, chars => priced(keepChars(answer, chars), noQuestion), share);
 	}
 
 	/** The block holding only `messages`, to price what each adds to it. */

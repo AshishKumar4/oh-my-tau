@@ -10,7 +10,7 @@
  *   and `?turns=-5|1,3`.
  * - `session://<id>/conversation` — the user's own words and the answers to them, whole, oldest first
  *   (`session/conversation.ts`): `?since=` and `?until=` bound it in time, `?after=<entry>` follows it on from an
- *   entry, `?notices=1` adds the answers to what else started a turn, `?entry=<entry>` reads one message.
+ *   entry, `?notices=0` leaves out the answers to what else started a turn, `?entry=<entry>` reads one message.
  */
 import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -225,7 +225,7 @@ async function conversationText(
 	for (const key of options.keys()) {
 		if (!CONVERSATION_OPTIONS.includes(key) || options.getAll(key).length > 1) {
 			throw new Error(
-				`session://<id>/conversation takes ?since=, ?until=, ?after=, ?notices=1 or ?entry= once each; got "${key}"`,
+				`session://<id>/conversation takes ?since=, ?until=, ?after=, ?notices=0 or ?entry= once each; got "${key}"`,
 			);
 		}
 	}
@@ -241,13 +241,13 @@ async function conversationText(
 			until: options.get("until") ?? undefined,
 		});
 		const notices = options.get("notices");
-		if (notices !== null && notices !== "1") {
-			throw new Error(`session://<id>/conversation?notices= takes 1; got "${notices}"`);
+		if (notices !== null && notices !== "0" && notices !== "1") {
+			throw new Error(`session://<id>/conversation?notices= takes 0 or 1; got "${notices}"`);
 		}
 		records = await readConversation(session.path, {
 			...window,
 			after: options.get("after") ?? undefined,
-			notices: notices === "1",
+			notices: notices !== "0",
 			signal,
 		});
 	}
@@ -265,7 +265,7 @@ async function conversationText(
 		})),
 		users: records.filter(record => record.kind === "user").length,
 		answers: records.filter(record => record.kind === "answer").length,
-		notices: options.get("notices") === "1",
+		notices: options.get("notices") !== "0",
 		last: records.at(-1)?.entry,
 	});
 }

@@ -160,6 +160,37 @@ describe("the user's own words a compaction keeps", () => {
 		expect(block).toContain(`conversation?entry=${ids.quoted}`);
 	});
 
+	it("keeps the user's answer to a long question, cutting the question first", async () => {
+		const question = `QUESTION-HEAD ${"which of the listed options should the migration take, given the constraints above? ".repeat(80)}QUESTION-TAIL`;
+		const session = sessionWith(OPUS, { "compaction.userWordsTokens": 1_000 }, manager => {
+			say(manager, OPUS, "RULE-ONE: run the tests before each commit");
+			manager.appendMessage({
+				...assistant(OPUS, "Asking."),
+				content: [{ type: "toolCall", id: "ask-1", name: "ask", arguments: { questions: [{ question }] } }],
+				stopReason: "toolUse",
+			});
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "ask-1",
+				toolName: "ask",
+				content: [{ type: "text", text: "ANSWER-TEXT: take the second option" }],
+				details: { answers: [{ question, answer: "ANSWER-TEXT: take the second option" }] },
+				isError: false,
+				timestamp: Date.now(),
+			});
+			say(manager, OPUS, "FILLER");
+		});
+		stubSummary();
+
+		await session.compact();
+
+		const block = compactions(session).at(-1)?.userWords ?? "";
+		expect(block).toContain("ANSWER-TEXT: take the second option");
+		expect(block).toContain("QUESTION-HEAD");
+		expect(block).not.toContain(question);
+		expect(block).toContain("RULE-ONE");
+	});
+
 	it.each([1_000, 20_000])(
 		"keeps the rules around a pasted file whose fences leave most of it outside them, at a budget of %d",
 		async budget => {

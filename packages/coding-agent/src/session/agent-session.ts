@@ -12024,8 +12024,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
-			// A hook or template wrote the content; the user typed the line that asked for it.
-			const typed = typeof draft === "string" ? text : (draft.typed ?? text);
+			// A template wrote the content: the user typed the line that asked for it; a hook: nothing of it is theirs.
+			const typed = typeof draft !== "string" && draft.rewritten ? "" : text;
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
 			const input = await this.#prepareUserInput(templated, source, true, { deferModels: true });
 			const normalized = await this.#normalizeImagesForModel(images);

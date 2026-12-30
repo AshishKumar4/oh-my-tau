@@ -186,7 +186,8 @@ describe("conversation layer of a session file", () => {
 		using dir = TempDir.createSync("@omp-conversation-");
 		const { file, ids } = await writeSession(dir);
 
-		const records = await readConversation(file, { notices: true });
+		// The answers to notices are in by default: what the agent told the user when a job or another agent's turn ended.
+		const records = await readConversation(file);
 
 		expect(
 			records.map(({ kind, entry, text, question, ending, to }) => ({ kind, entry, text, question, ending, to })),
@@ -254,7 +255,7 @@ describe("conversation layer of a session file", () => {
 			{ kind: "user", entry: ids.last, text: "ship it", question: undefined, ending: undefined, to: undefined },
 		]);
 		// Without notices, the answers to the user alone.
-		expect((await readConversation(file)).map(record => record.entry)).toEqual(
+		expect((await readConversation(file, { notices: false })).map(record => record.entry)).toEqual(
 			records.filter(record => record.to !== "notice").map(record => record.entry),
 		);
 	});
@@ -279,7 +280,7 @@ describe("conversation layer of a session file", () => {
 	});
 
 	it("reads what the user typed in place of what a hook wrote, and nothing of a message none of which is theirs", () => {
-		const skill = (authored?: string) => ({
+		const skill = (authored?: "") => ({
 			role: "custom" as const,
 			customType: SKILL_PROMPT_MESSAGE_TYPE,
 			content: "SKILL BODY",
@@ -291,7 +292,6 @@ describe("conversation layer of a session file", () => {
 		const user = (authored?: string): UserMessage => ({ role: "user", content: "GENERATED", authored, timestamp: 1 });
 
 		expect(userWordsOf(skill())?.text).toBe("/skill:review GENERATED");
-		expect(userWordsOf(skill("review it"))?.text).toBe("review it");
 		expect(userWordsOf(skill(""))).toBeUndefined();
 		expect(userWordsOf(user("queue these"))?.text).toBe("queue these");
 		expect(userWordsOf(user(""))).toBeUndefined();
@@ -319,7 +319,7 @@ describe("conversation layer of a session file", () => {
 				{ session: tool, toolCallId: "archive-test" },
 			);
 			const messages = archived.details as ArchiveConversationMessage[];
-			const withNotices = await readConversation(file, { notices: true });
+			const withNotices = records;
 			expect(messages.map(({ kind, entry, text, question, to }) => ({ kind, entry, text, question, to }))).toEqual(
 				withNotices.map(({ kind, entry, text, question, to }) => ({
 					kind,
@@ -344,16 +344,17 @@ describe("conversation layer of a session file", () => {
 			const view = await InternalUrlRouter.instance().resolve(`session://${id}/conversation`, { cwd: dir.path() });
 			let at = 0;
 			for (const record of records) {
-				const found = view.content.indexOf(`· ${record.kind} · ${record.entry}\n`, at);
+				const label = record.to === "notice" ? "answer to a notice" : record.kind;
+				const found = view.content.indexOf(`· ${label} · ${record.entry}\n`, at);
 				expect(found).toBeGreaterThan(at);
 				expect(view.content.slice(found)).toContain(record.text);
 				at = found;
 			}
-			expect(view.content).not.toContain(ids.interim);
-			const withNoticesView = await InternalUrlRouter.instance().resolve(`session://${id}/conversation?notices=1`, {
+			expect(view.content).toContain(`· answer to a notice · ${ids.interim}\n`);
+			const withoutNotices = await InternalUrlRouter.instance().resolve(`session://${id}/conversation?notices=0`, {
 				cwd: dir.path(),
 			});
-			expect(withNoticesView.content).toContain(`· answer to a notice · ${ids.interim}\n`);
+			expect(withoutNotices.content).not.toContain(ids.interim);
 		} finally {
 			setAgentDir(agentDir);
 		}

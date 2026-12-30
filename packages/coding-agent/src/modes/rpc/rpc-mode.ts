@@ -222,10 +222,10 @@ export async function runRpcSkillCommand(
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
-	typed?: string,
+	rewritten?: boolean,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images, typed), {
+	return session.promptCustomMessage(createSkillPromptMessage(built, images, rewritten), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
@@ -254,8 +254,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 	images?: ImageContent[];
 	isCurrent?: () => boolean | Promise<boolean>;
-	/** What the client sent when an input hook wrote `message` (`PromptOptions.typed`). */
-	typed?: string;
+	/** An input hook wrote `message`: nothing of the skill it invokes is the user's. */
+	rewritten?: boolean;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
@@ -279,7 +279,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				built,
 				onPromptAdmitted,
 				input.images,
-				input.typed,
+				input.rewritten,
 			),
 		results: input.results,
 		onError: input.onError,
@@ -1973,8 +1973,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
-			// What the client sent, when input hooks or a command rewrote it: the user's words.
-			const typed = () => (text === command.message ? {} : { typed: command.message });
+			// A hook's rewrite counts as the user's words only where a plain prompt, steer or follow-up carries what the
+			// client sent into the session, which redacts it; anything else (a skill, a command) records none of it.
+			let rewrite = text === command.message ? undefined : command.message;
+			const typed = () => (rewrite === undefined ? {} : { typed: rewrite });
 			if (command.type === "steer") {
 				await session.steer(text, images, typed());
 				return "admitted";
@@ -1995,7 +1997,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					extensionUserMessageTracker,
 					images,
 					isCurrent,
-					...typed(),
+					rewritten: rewrite !== undefined,
 				});
 				if (skillResult === "cancelled") return "cancelled";
 				if (skillResult) return "admitted";
@@ -2058,6 +2060,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return "local";
 					}
 					text = builtinResult.prompt;
+					if (rewrite !== undefined) rewrite = "";
 				}
 			}
 			if (!(await isCurrent()) || !ticket) return "cancelled";

@@ -105,8 +105,8 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
-	/** What the user typed, before input hooks rewrote it (`PromptOptions.typed`). */
-	typed?: string;
+	/** An input hook wrote it: nothing of it is the user's (`PromptOptions.typed` `""`). */
+	rewritten?: boolean;
 };
 
 /**
@@ -127,7 +127,10 @@ export type YieldCompaction = ConversationPosition & {
 export type SubmittedUserInput = {
 	text: string;
 	richText?: readonly RichTextPart[];
-	/** What the user typed, before input hooks and commands rewrote it (`PromptOptions.typed`). */
+	/**
+	 * What the user typed, when an input hook rewrote this plain prompt (`PromptOptions.typed`); `""` when nothing of it
+	 * is theirs (it went through a command).
+	 */
 	typed?: string;
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
@@ -890,7 +893,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typed?: string },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; rewritten?: boolean },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -1150,13 +1153,13 @@ export interface InteractiveModeContext {
 	/**
 	 * Queue a message for delivery only after the active agent turn would stop.
 	 * `detached` is a submission whose draft already left the editor: its attachments
-	 * are queued and its text is restored if queueing fails. `typed` is what the user typed when an input hook
-	 * wrote the command (`PromptOptions.typed`).
+	 * are queued and its text is restored if queueing fails. `rewritten` when an input hook wrote the command: nothing
+	 * of what it queues is the user's.
 	 */
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
-		typed?: string,
+		rewritten?: boolean,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;

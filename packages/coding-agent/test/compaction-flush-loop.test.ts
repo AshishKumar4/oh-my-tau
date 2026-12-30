@@ -168,3 +168,33 @@ describe("flushCompactionQueue after a queued compaction", () => {
 		expect(ctx.compactionQueueOrigin).toBeUndefined();
 	});
 });
+
+describe("flushCompactionQueue of what an input hook wrote", () => {
+	test("sends each of its messages as nobody's words, the first prompt and a builtin's inline prompt included", async () => {
+		const { ctx, prompt, flush } = makeCtx(
+			[
+				{ text: "GENERATED FIRST", mode: "steer", rewritten: true },
+				{ text: "GENERATED LATER", mode: "followUp", rewritten: true },
+			],
+			undefined,
+			"forward",
+		);
+		const followUp = mock(async (_text: string, _images?: unknown, _options?: { typed?: string }) => {});
+		Object.assign(ctx.session, { followUp });
+
+		await flush();
+		await tick();
+
+		expect(prompt.mock.calls.map(call => call.slice(0, 2))).toEqual([
+			["GENERATED FIRST", expect.objectContaining({ typed: "" })],
+		]);
+		expect(followUp.mock.calls.map(([text, , options]) => [text, options?.typed])).toEqual([["GENERATED LATER", ""]]);
+
+		const builtin = makeBuiltinCtx([
+			{ text: "/new", mode: "followUp" },
+			{ text: "go on", mode: "steer", rewritten: true },
+		]);
+		await builtin.helpers.flushCompactionQueue({ willRetry: false });
+		expect(builtin.ctx.session.prompt).toHaveBeenCalledWith("go on", expect.objectContaining({ typed: "" }));
+	});
+});

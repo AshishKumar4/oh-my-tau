@@ -565,8 +565,9 @@ export interface PromptOptions {
 	 */
 	followUps?: readonly PromptFollowUp[];
 	/**
-	 * What the user typed or sent, when an input hook or a command rewrote it before the session took it: the message
-	 * records it as their words (`UserMessage.authored`) when it differs from what the agent reads.
+	 * What the user typed or sent, when an input hook rewrote it before the session took it: the message records it,
+	 * redacted, as their words (`UserMessage.authored`) when it differs from what the agent reads; `""` when nothing of
+	 * the message is theirs (a hook's rewrite that went through a command).
 	 */
 	typed?: string;
 }
@@ -590,12 +591,12 @@ export interface DroppedPrompt {
 }
 
 /**
- * One queued list item: plain SDK input or a structured composer draft, with what the user typed when an input hook
- * wrote the list ({@link PromptOptions.typed}; `""` when nothing of the item is theirs).
+ * One queued list item: plain SDK input or a structured composer draft; `rewritten` when an input hook wrote the list,
+ * so nothing of the item is the user's words.
  */
 export type PromptFollowUp =
 	| string
-	| { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[]; typed?: string };
+	| { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[]; rewritten?: boolean };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {

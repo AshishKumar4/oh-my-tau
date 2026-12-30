@@ -141,7 +141,7 @@ describe("interactive native input ingress", () => {
 		]);
 	});
 
-	it("hands what the user typed to a skill or a queued list a hook made of it", async () => {
+	it("records nothing of a hook's rewrite as the user's where it becomes a skill or a queued list", async () => {
 		using temp = TempDir.createSync("@omp-native-input-typed-");
 		let rewrite = "";
 		const h = await createHarness(pi => pi.on("input", () => ({ text: rewrite })));
@@ -157,23 +157,24 @@ describe("interactive native input ingress", () => {
 
 		for (const key of [ENTER, FOLLOW_UP]) {
 			rewrite = "/skill:review GENERATED CONTEXT";
-			h.editor.setRichText(draftParts(h.editor, "review it"));
+			h.editor.setRichText(draftParts(h.editor, "review it SECRET"));
 			await h.pressSubmit(key);
 		}
 		rewrite = "/queue 1. FIRST GENERATED\n2. SECOND GENERATED";
 		h.editor.setRichText(draftParts(h.editor, "queue these"));
 		await h.pressSubmit(ENTER);
 
+		// No copy of what was typed goes along: the skill and every queued message are nobody's words.
 		const skills = h.session.promptCustomMessage.mock.calls.map(([message]) => message);
 		expect(skills).toHaveLength(2);
-		for (const message of skills) expect(message).toMatchObject({ details: { authored: "review it" } });
-		// The list's first message carries what the user typed; nothing of the others is theirs.
+		for (const message of skills) expect(message).toMatchObject({ details: { authored: "" } });
+		expect(JSON.stringify(skills)).not.toContain("review it");
 		const queued = [
 			...h.prompt.mock.calls.map(([text, options]) => [text, options?.typed]),
 			...h.session.followUp.mock.calls.map(([text, , options]) => [text, options?.typed]),
 		];
 		expect(queued).toEqual([
-			["FIRST GENERATED", "queue these"],
+			["FIRST GENERATED", ""],
 			["SECOND GENERATED", ""],
 		]);
 	});
@@ -263,7 +264,7 @@ describe("interactive native input ingress", () => {
 		h.editor.setText("original");
 		await h.submitDuring(FOLLOW_UP, g, () => h.editor.setText("new draft"));
 		expect(h.ctx.compactionQueuedMessages).toEqual([
-			{ text: "queued after compaction", mode: "followUp", images: undefined, typed: "original" },
+			{ text: "queued after compaction", mode: "followUp", images: undefined, rewritten: true },
 		]);
 		expect(h.editor.expandedText()).toBe("new draft");
 	});
@@ -416,6 +417,22 @@ describe("interactive native input ingress", () => {
 		expect(h.editor.pendingImageLinks).toEqual(["local://original.png", link]);
 		expect(h.ctx.showError).toHaveBeenCalledWith("new session rejected");
 		expect(h.prompt).not.toHaveBeenCalled();
+	});
+
+	it("tells a mode command a hook wrote that nothing it sends is the user's", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ text: "/plan /skill:review GENERATED" })));
+		const handlePlanModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => true);
+		h.ctx.handlePlanModeCommand = handlePlanModeCommand;
+
+		for (const key of [ENTER, FOLLOW_UP]) {
+			h.editor.setRichText(draftParts(h.editor, "plan it"));
+			await h.pressSubmit(key);
+		}
+
+		expect(handlePlanModeCommand.mock.calls).toEqual([
+			["/skill:review GENERATED", expect.objectContaining({ rewritten: true })],
+			["/skill:review GENERATED", expect.objectContaining({ rewritten: true })],
+		]);
 	});
 
 	it("Ctrl+Enter restores an unsubmitted mode command beside a newer draft typed during its hook", async () => {
@@ -697,7 +714,7 @@ describe("interactive native input ingress", () => {
 				richText: ["/skill:review changed ", { type: "image", n: 1 }],
 				mode: "followUp",
 				images: [transformedImage],
-				typed: 'original <IMG id="1" path="local://original.png"/>',
+				rewritten: true,
 			},
 		]);
 		expect(seen).toHaveLength(1);

@@ -55,8 +55,8 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
-	/** What the user typed when an input hook wrote this invocation (`PromptOptions.typed`). */
-	typed?: string;
+	/** An input hook wrote this invocation: nothing of it is the user's (`SkillPromptDetails.authored`). */
+	rewritten?: boolean;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -66,15 +66,15 @@ export interface BuiltSkillCommandPrompt {
 }
 
 /**
- * Keep attachment atoms in the draft even when images arrived through an out-of-band input. `typed` is what the user
- * typed when an input hook wrote the invocation: the message's user words are that, not its args.
+ * Keep attachment atoms in the draft even when images arrived through an out-of-band input. `rewritten` when an input
+ * hook wrote the invocation: nothing of it is the user's words.
  */
 export function createSkillPromptMessage(
 	built: BuiltSkillPromptMessage,
 	images?: ImageContent[],
-	typed?: string,
+	rewritten?: boolean,
 ): SkillPromptMessage {
-	let details = typed === undefined ? built.details : { ...built.details, authored: typed };
+	let details: SkillPromptDetails = rewritten ? { ...built.details, authored: "" } : built.details;
 	if (images?.length && details.richText) {
 		const slots = new Set<number>();
 		const collect = (parts: readonly RichTextPart[]): void => {
@@ -121,7 +121,7 @@ export async function buildSkillCommandPrompt(
 	images?: ImageContent[],
 	context?: string,
 	richText?: readonly RichTextPart[],
-	typed?: string,
+	rewritten?: boolean,
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text, richText ?? [text]);
 	if (!parsed) return undefined;
@@ -139,7 +139,7 @@ export async function buildSkillCommandPrompt(
 			}
 		: parsed;
 	const built = await ctx.session.buildUserSkillPrompt(skill, input);
-	const message = createSkillPromptMessage(built, images, typed);
+	const message = createSkillPromptMessage(built, images, rewritten);
 	return {
 		message,
 		options: {
@@ -190,7 +190,7 @@ export async function invokeSkillCommandFromText(
 			options?.images,
 			undefined,
 			options?.richText,
-			options?.typed,
+			options?.rewritten,
 		);
 		if (!built) {
 			restoreUndeliveredList(ctx, text, options);
