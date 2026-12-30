@@ -95,7 +95,8 @@ describe("host notices on a client-owned wire", () => {
 		await session.prompt("next question");
 
 		expect(contexts).toHaveLength(1);
-		const wire = JSON.stringify(contexts[0].messages);
+		// What agy holds reaches it too, read where it needs it.
+		const wire = JSON.stringify([...(contexts[0].held ?? []), ...contexts[0].messages]);
 		expect(wire).not.toContain("xd:// device inventory changed");
 		expect(wire).not.toContain(ROSTER_NOTICE);
 		expect(wire).not.toContain(MOUNT_NOTICE);

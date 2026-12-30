@@ -2885,7 +2885,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
-			syncAfterModelChange: previousEditMode => this.#tools.syncAfterModelChange(previousEditMode),
+			syncAfterModelChange: async previousEditMode => {
+				this.#syncReaderHeldHistory();
+				await this.#tools.syncAfterModelChange(previousEditMode);
+			},
 			setModelWithProviderSessionReset: async (model, selection = "explicit") => {
 				// An explicit selection, including same-model reselection, takes ownership when it publishes. The reset
 				// publishes before its first await, so releasing first lets an in-flight prewalk switch see the newer
@@ -2957,8 +2960,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
 			setModelWithProviderSessionReset: model => this.#setModelWithProviderSessionReset(model),
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
-			syncAfterModelChange: (previousEditMode, options) =>
-				this.#tools.syncAfterModelChange(previousEditMode, options),
+			syncAfterModelChange: (previousEditMode, options) => {
+				this.#syncReaderHeldHistory();
+				return this.#tools.syncAfterModelChange(previousEditMode, options);
+			},
 			resetCurrentResponsesProviderSession: reason => this.#resetCurrentResponsesProviderSession(reason),
 			maybeAutoRedeemReset: activeBlockUnblockAtMs => this.#maybeAutoRedeemReset(activeBlockUnblockAtMs),
 			runAutoCompaction: (reason, willRetry, options) =>
@@ -3825,8 +3830,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
 		this.#recordSessionOpen();
+		this.#syncReaderHeldHistory();
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
+	}
+
+	/**
+	 * An agent client (Antigravity CLI) keeps its own conversation: once it has answered, it holds the branch up to
+	 * its latest reply, so those payloads may stay on disk like history behind a compaction, a long single turn's
+	 * included. Its latest reply and what follows stay in memory. What is held decides only what stays on disk: the
+	 * client still gets all of it, read where it needs it (`HeldHistory`). Any other reader needs the whole branch.
+	 * Nothing is written to the session file.
+	 */
+	#syncReaderHeldHistory(): void {
+		const model = this.model;
+		if (!model || !isAgentClient(model)) {
+			this.sessionManager.setReaderHeldThrough(undefined);
+			return;
+		}
+		// Its own reply since the latest `/clear`: another model's turns since then are news to it.
+		const branch = this.sessionManager.getBranchView();
+		const cleared = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		const reply = branch.findLastIndex(
+			(entry, index) =>
+				index > cleared &&
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				entry.message.provider === model.provider,
+		);
+		this.sessionManager.setReaderHeldThrough(reply > 0 ? branch[reply - 1]!.id : undefined);
 	}
 
 	/** Registers teardown to run when this session is disposed (e.g. handle listeners bound to it). */
@@ -5793,7 +5825,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		if (event.type === "turn_end") this.#ttsr.onTurnEnd();
+		if (event.type === "turn_end") {
+			this.#ttsr.onTurnEnd();
+			// Each answer moves what an agent client holds, so a long single turn cools as it runs.
+			this.#syncReaderHeldHistory();
+		}
 		// Finalize the tool-choice queue's in-flight yield after tools have executed.
 		// This must happen at turn_end (not message_end) because onInvoked handlers
 		// run during tool execution, which happens between message_end and turn_end.
@@ -8367,6 +8403,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
 		this.sessionManager.appendResetBoundary();
+		this.#syncReaderHeldHistory();
 
 		resetCapabilities();
 		this.#transcriptEpoch++;

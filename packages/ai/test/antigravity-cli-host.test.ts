@@ -50,6 +50,7 @@ import type {
 	ToolCallUpdate,
 } from "@oh-my-pi/pi-utils/acp";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { setMessageOrigin } from "@oh-my-pi/pi-ai/utils/message-version";
 
 const model = buildModel({
 	api: "antigravity-acp",
@@ -2939,5 +2940,148 @@ describe("steering a running agy turn", () => {
 			[],
 		);
 		expect(fake.promptHistory).toHaveLength(2);
+	});
+});
+
+describe("what agy holds of the transcript", () => {
+	const asked = (text: string, timestamp: number): Message => ({ role: "user", content: text, timestamp });
+
+	/**
+	 * `messages` as a session passes what agy holds (`Context.held`): the same message, each read counted. The
+	 * session's views also convert and redact on read; here a read is all that matters.
+	 */
+	function holding(messages: readonly Message[]) {
+		const reads: string[] = [];
+		const views = messages.map(message => {
+			const view = new Proxy(message, {
+				get(target, key) {
+					if (key === "content" || key === "providerPayload") reads.push(`${target.role}:${target.timestamp}`);
+					return Reflect.get(target, key);
+				},
+			});
+			setMessageOrigin(view, message);
+			return view;
+		});
+		return { views, reads };
+	}
+
+	/** Two answered questions in one conversation; the transcript and agy's conversation id. */
+	async function twoTurns() {
+		const state = await fixture();
+		const first = asked("first question", 1);
+		const second = asked("second question", 2);
+		const run1 = step(state.host, [first]);
+		const fake = await state.started.next();
+		const prompt1 = await fake.prompts.next();
+		fake.text("First answer.");
+		prompt1.response.resolve({ stopReason: "end_turn" });
+		await run1.done;
+		const reply1 = run1.writer.output;
+		const run2 = step(state.host, [first, reply1, second]);
+		const prompt2 = await fake.prompts.next();
+		fake.text("Second answer.");
+		prompt2.response.resolve({ stopReason: "end_turn" });
+		await run2.done;
+		const reply2 = run2.writer.output;
+		return { state, fake, before: [first, reply1, second], reply2, conversationId: fake.currentId };
+	}
+
+	it("continues its conversation without reading what it holds", async () => {
+		const { state, fake, before, reply2 } = await twoTurns();
+		const { views, reads } = holding(before);
+		const run = step(state.host, [reply2, asked("third question", 3)], { held: views });
+		const prompt = await fake.prompts.next();
+		expect(textOf(prompt.request.prompt)).toBe("third question");
+		expect(fake.created).toHaveLength(1);
+		fake.text("Third answer.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(reads).toEqual([]);
+	});
+
+	it("resumes a saved conversation later, as a resumed subagent does, without reading what it holds", async () => {
+		const { before, reply2, conversationId } = await twoTurns();
+		const { views, reads } = holding(before);
+		const later = await restartWith([["first question"], ["second question"]]);
+		const run = step(later.host, [reply2, asked("third question", 3)], { held: views });
+		const agy = await later.started.next();
+		const prompt = await agy.prompts.next();
+		expect(agy.loads).toEqual([conversationId]);
+		expect(agy.created).toEqual([]);
+		expect(textOf(prompt.request.prompt)).toBe("third question");
+		agy.text("Third answer.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+		expect(reads).toEqual([]);
+	});
+
+	it("briefs a new conversation from what it holds when its own is lost", async () => {
+		const { before, reply2 } = await twoTurns();
+		const { views } = holding(before);
+		const lost = await restartWith([]);
+		const run = step(lost.host, [reply2, asked("third question", 3)], { held: views });
+		const agy = await lost.started.next();
+		const prompt = await agy.prompts.next();
+		expect(agy.created).toHaveLength(1);
+		const text = textOf(prompt.request.prompt);
+		expect(text).toContain("first question");
+		expect(text).toContain("second question");
+		expect(text).toContain("third question");
+		agy.text("Third answer.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+	});
+
+	it("briefs a fork from what it holds when the other fork moved the saved conversation on", async () => {
+		const { before, reply2, conversationId } = await twoTurns();
+		const { views } = holding(before);
+		const fork = await restartWith([["first question"], ["second question"], ["the other fork's question"]]);
+		const run = step(fork.host, [reply2, asked("this fork's question", 3)], { held: views });
+		const agy = await fork.started.next();
+		const prompt = await agy.prompts.next();
+		expect(agy.loads).toEqual([conversationId]);
+		expect(agy.created).toHaveLength(1);
+		const text = textOf(prompt.request.prompt);
+		expect(text).toContain("first question");
+		expect(text).toContain("second question");
+		agy.text("Answered.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run.done;
+	});
+
+	it("continues after a cancelled answer on the input it holds before that answer", async () => {
+		const state = await fixture();
+		const controller = new AbortController();
+		const first = asked("first question", 1);
+		const run1 = step(state.host, [first], {}, controller.signal);
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		fake.text("A partial answer");
+		controller.abort();
+		await expect(run1.done).rejects.toThrow("Request was aborted");
+		await fake.cancellations.next();
+		const aborted: AssistantMessage = { ...run1.writer.output, stopReason: "aborted" };
+		// The session holds what precedes agy's latest reply, the cancelled one.
+		const { views } = holding([first]);
+		const run2 = step(state.host, [aborted, asked("second question", 2)], { held: views });
+		const prompt = await fake.prompts.next();
+		expect(textOf(prompt.request.prompt)).toBe("second question");
+		expect(fake.created).toHaveLength(1);
+		expect(fake.loads).toEqual([]);
+		fake.text("Second answer.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await run2.done;
+	});
+
+	it("refuses to start over when the request must continue the conversation", async () => {
+		const { before, reply2 } = await twoTurns();
+		const { views } = holding(before);
+		const lost = await restartWith([]);
+		const run = step(lost.host, [reply2, asked("write the handoff", 3)], { held: views }, undefined, {
+			continueConversation: true,
+		});
+		await expect(run.done).rejects.toThrow("cannot continue its conversation");
+		const agy = await lost.started.next();
+		expect(agy.created).toEqual([]);
 	});
 });

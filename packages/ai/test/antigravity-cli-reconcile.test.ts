@@ -61,11 +61,14 @@ describe("antigravity-cli planTurn", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages) };
 		const resumed: TurnPlan = { kind: "resume", toolResult: undefined, foreign: [], input: [user("next")] };
-		// agy keeps its own copy of what it received: a rewritten earlier result does not matter.
+		// agy keeps its own copy of what it received: an earlier result OMP rewrote in place does not matter.
 		const rewritten = turn();
-		rewritten[2] = toolResultMessage("agy_1", "different output", { timestamp: 2 });
-		expect(planTurn([...rewritten, user("next")], ledger)).toEqual(resumed);
-		expect(ledgerDrift([...rewritten, user("next")], ledger)).toEqual({ rewritten: 1, moved: 0, lastMessage: [] });
+		const sameTurn = { entries: ledgerEntries(rewritten) };
+		const result = rewritten[2]!;
+		if (result.role === "toolResult") result.content = [{ type: "text", text: "different output" }];
+		bumpMessageVersion(result);
+		expect(planTurn([...rewritten, user("next")], sameTurn)).toEqual(resumed);
+		expect(ledgerDrift([...rewritten, user("next")], sameTurn)).toEqual({ rewritten: 1, moved: 0, lastMessage: [] });
 
 		// Nor does a rewrite of its last reply, which the drift names block by block.
 		const edited = turn();

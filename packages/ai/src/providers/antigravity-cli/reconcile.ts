@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import type { DeveloperMessage, ImageContent, Message, TextContent, ToolResultMessage, UserMessage } from "../../types";
-import { messageVersion } from "../../utils/message-version";
+import { messageOrigin, messageVersion } from "../../utils/message-version";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import updateTemplate from "./update.md" with { type: "text" };
@@ -12,13 +12,20 @@ import handoffTemplate from "./handoff.md" with { type: "text" };
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
-	digest: string;
+	/**
+	 * Fingerprint of the content agy received, when it was read: the step's own reply, and messages measured
+	 * before. An earlier message is recognized by {@link origin} instead, without reading it.
+	 */
+	digest?: string;
 	/** Set for tool results: omp may prune them later while agy keeps the original. */
 	toolCallId: string | undefined;
 	/** Which message this is, whatever OMP later does to its content. */
 	identity: string;
 	/** When the message was made: a compaction after it replaces it with a summary agy still lacks. */
 	timestamp: number;
+	/** The message agy received ({@link messageOrigin}) and its version then; holding both, it is unchanged. */
+	origin?: object;
+	version?: number;
 	/** Fingerprints of the last message's content blocks, naming what a later rewrite of it changed. */
 	blocks?: readonly string[];
 }
@@ -179,7 +186,10 @@ function unansweredResult(messages: readonly Message[], toolCallId: string): Too
 
 /** How the transcript up to the last message agy holds drifted from what agy received; see {@link ledgerDrift}. */
 export interface LedgerDrift {
-	/** Earlier messages that no longer read as agy received them. Counted only while none moved. */
+	/**
+	 * Earlier messages OMP rewrote in place since agy received them, counted while none moved and without reading
+	 * any: a message that is no longer the one agy received counts only when both were measured.
+	 */
 	rewritten: number;
 	/** Messages OMP added (positive) or dropped (negative) before the last one agy holds. */
 	moved: number;
@@ -201,7 +211,8 @@ export function ledgerDrift(messages: readonly Message[], ledger: Ledger): Ledge
 	const moved = anchor - (ledger.entries.length - 1);
 	let rewritten = 0;
 	if (moved === 0) {
-		for (let index = 0; index < anchor; index++) if (!holds(ledger.entries[index]!, messages[index]!)) rewritten++;
+		for (let index = 0; index < anchor; index++)
+			if (heldUnread(ledger.entries[index]!, messages[index]!) === false) rewritten++;
 	}
 	const message = messages[anchor]!;
 	const lastMessage = holds(last, message) ? [] : blockChanges(last.blocks ?? [], blockFingerprints(message));
@@ -264,59 +275,79 @@ function blockChanges(before: readonly string[], after: readonly string[]): stri
 }
 
 /**
- * Ledger entries of transcript messages, by message and its version. A step records the whole transcript, so
- * without them every tool call and steer of a long lane hashed all of it again. Context messages do not change in
- * place unless their owner bumps the version (`invalidateMessageCache`), and a message rebuilt from a changed source
- * is a new object.
+ * Digests of transcript messages, by message and its version. A step records the whole transcript, so without them
+ * every steer of a long lane hashed it again. Context messages do not change in place unless their owner bumps the
+ * version (`invalidateMessageCache`), and a message rebuilt from a changed source is a new object.
  */
-const recorded = new WeakMap<Message, { version: number; entry: LedgerEntry }>();
+const digests = new WeakMap<Message, { version: number; digest: string }>();
 
-function measure(message: Message): LedgerEntry {
-	return {
-		digest: createHash("sha256")
-			.update(stableStringifyJson(messageContent(message)))
-			.update("\n")
-			.digest("hex"),
-		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
-		identity: messageIdentity(message),
-		timestamp: message.timestamp,
-	};
-}
-
-function ledgerEntry(message: Message): LedgerEntry {
-	const version = messageVersion(message);
-	const known = recorded.get(message);
-	if (known?.version === version) return known.entry;
-	const entry = measure(message);
-	recorded.set(message, { version, entry });
-	return entry;
+function knownDigest(message: Message): string | undefined {
+	const known = digests.get(message);
+	return known?.version === messageVersion(message) ? known.digest : undefined;
 }
 
 /** Fingerprint of a message's model-visible content, excluding timestamps, usage and presentation metadata. */
 export function messageDigest(message: Message): string {
-	return ledgerEntry(message).digest;
+	const known = knownDigest(message);
+	if (known !== undefined) return known;
+	const digest = createHash("sha256")
+		.update(stableStringifyJson(messageContent(message)))
+		.update("\n")
+		.digest("hex");
+	digests.set(message, { version: messageVersion(message), digest });
+	return digest;
+}
+
+/** A ledger entry that names `message` without reading its content; `digest` only when it is already known. */
+function ledgerEntry(message: Message, digest = knownDigest(message)): LedgerEntry {
+	const origin = messageOrigin(message);
+	return {
+		digest,
+		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
+		identity: messageIdentity(message),
+		timestamp: message.timestamp,
+		origin,
+		version: messageVersion(origin),
+	};
 }
 
 /**
- * Record `messages` as the transcript the live conversation now holds. The last message is measured anew with its
- * blocks: it is the step's own reply, which its writer may still change after the step.
+ * Record `messages` as the transcript the live conversation now holds, reading only the last message: it is the
+ * step's own reply, which its writer may still change after the step. The earlier ones are recognized by origin and
+ * version, so a lane whose history stays on disk keeps it there.
  */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
 	return messages.map((message, index) =>
 		index === messages.length - 1
-			? { ...measure(message), blocks: blockFingerprints(message) }
+			? { ...ledgerEntry(message, messageDigest(message)), blocks: blockFingerprints(message) }
 			: ledgerEntry(message),
 	);
 }
 
 /**
- * Whether the live conversation still represents `message`. Pruning only elides tool-result content
- * agy already received, so a pruned result still matches the original result of the same call.
+ * Whether the live conversation still represents `message`, without reading either when it can tell: the same
+ * message at the same version holds, and pruning only elides tool-result content agy already received, so a pruned
+ * result still matches the original result of the same call. `undefined` when only reading `message` could tell.
  */
-function holds(entry: LedgerEntry, message: Message): boolean {
+function heldUnread(entry: LedgerEntry, message: Message): boolean | undefined {
 	if (message.role === "toolResult" && message.prunedAt !== undefined && message.toolCallId === entry.toolCallId)
 		return true;
-	return entry.digest === messageDigest(message);
+	const origin = messageOrigin(message);
+	if (entry.origin === origin) {
+		if (entry.version === messageVersion(origin)) return true;
+		// Rewritten in place: only a measured entry can tell whether its content still reads the same.
+		if (entry.digest === undefined) return false;
+	} else if (entry.digest === undefined) {
+		// Another object, and agy's never measured: nothing to compare without reading what is gone.
+		return undefined;
+	}
+	const known = knownDigest(message);
+	return known === undefined ? undefined : known === entry.digest;
+}
+
+/** {@link heldUnread}, reading `message` when only that can tell; a message agy's entry never measured is not it. */
+function holds(entry: LedgerEntry, message: Message): boolean {
+	return heldUnread(entry, message) ?? (entry.digest !== undefined && entry.digest === messageDigest(message));
 }
 
 /**
@@ -373,13 +404,7 @@ export function handoffPrompt(messages: readonly Message[]): {
 		message => message.role === "user" && message.historyRewriteAt !== undefined,
 	);
 	const summaryText = summaryAt >= 0 ? handoffText(earlier[summaryAt]!) : "";
-	const history = earlier.slice(0, earlier.length - inProgress.length).flatMap((message, index) => {
-		const text = index === summaryAt ? "" : handoffText(message);
-		return text ? [{ role: message.role, text }] : [];
-	});
-	if (history.length === 0 && inProgress.length === 0 && !summaryText) {
-		return { blocks: input, omitted: 0, truncated: 0 };
-	}
+	const historyEnd = earlier.length - inProgress.length;
 	const budget = Math.max(0, Math.min(HANDOFF_BUDGET_BYTES, PROMPT_BUDGET_BYTES - inputBytes) - HANDOFF_FRAME_BYTES);
 	let truncated = 0;
 	let summary = "";
@@ -394,20 +419,31 @@ export function handoffPrompt(messages: readonly Message[]): {
 	const share = Math.min(HANDOFF_MESSAGE_BYTES, Math.floor(left / 2 / Math.max(1, inProgress.length)));
 	const current = inProgress.flatMap(message => inProgressBlocks(message, share));
 	truncated += inProgress.filter(message => inProgressBytes(message) > share).length;
+	// Newest first, reading each message only when it is next: a long lane's history stays where it is past what
+	// fits. What is left out is counted by role, unread.
 	const kept: string[] = [];
 	let used = textBytes(current) + Buffer.byteLength(summary);
-	for (let index = history.length - 1; index >= 0; index--) {
-		const { role, text } = history[index]!;
+	let omitted = 0;
+	for (let index = historyEnd - 1; index >= 0; index--) {
+		const message = earlier[index]!;
+		if (index === summaryAt || !carriesText(message)) continue;
+		const text = handoffText(message);
+		if (!text) continue;
 		const capped = capText([{ type: "text", text }], HANDOFF_MESSAGE_BYTES)[0];
 		const body = capped?.type === "text" ? capped.text : text;
-		const entry = `<${role}>\n${body}\n</${role}>`;
+		const entry = `<${message.role}>\n${body}\n</${message.role}>`;
 		const size = Buffer.byteLength(entry);
-		if (used + size > budget) break;
+		if (used + size > budget) {
+			omitted = earlier.slice(0, index + 1).filter((older, at) => at !== summaryAt && carriesText(older)).length;
+			break;
+		}
 		kept.unshift(entry);
 		if (Buffer.byteLength(text) > HANDOFF_MESSAGE_BYTES) truncated++;
 		used += size;
 	}
-	const omitted = history.length - kept.length;
+	if (kept.length === 0 && omitted === 0 && inProgress.length === 0 && !summaryText) {
+		return { blocks: input, omitted: 0, truncated: 0 };
+	}
 	const messagesText = (summary ? [summary, ...kept] : kept).join("\n");
 	const brief = prompt.render(handoffTemplate, { omitted, messages: messagesText }).trimEnd();
 	const blocks: ContentBlock[] = [{ type: "text", text: `${brief}\n` }];
@@ -519,14 +555,26 @@ function inProgressBytes(message: Message): number {
  * still counts as kept: compacting cannot shorten it.
  */
 export function antigravityCliHandoffKeepsHistory(messages: readonly Message[]): boolean {
-	if (messages.some(message => message.role === "assistant" && message.providerPayload?.type === "antigravityCli")) {
-		return true;
+	// From the newest: agy's latest reply is the one still in memory, and only its replies are read.
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (
+			message.role === "assistant" &&
+			message.provider === AGY_PROVIDER &&
+			message.providerPayload?.type === "antigravityCli"
+		)
+			return true;
 	}
 	try {
 		return handoffPrompt(messages).omitted === 0;
 	} catch {
 		return false;
 	}
+}
+
+/** Whether a handoff may carry text of `message`, told by its role alone: tool results carry none. */
+function carriesText(message: Message): boolean {
+	return message.role !== "toolResult";
 }
 
 /** The visible text a handoff carries for one earlier message; none for tool results. */

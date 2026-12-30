@@ -121,6 +121,8 @@ interface ColdRef extends LineRef {
 }
 
 const coldRefs = new WeakMap<object, ColdRef>();
+/** The line a read warmed a holder from: the bytes behind its file never move, so it may go cold there again. */
+const warmedLines = new WeakMap<object, LineRef>();
 
 /** The entry as its line holds it, with blob refs resolved the way a load resolves them. */
 function readEntry(ref: ColdRef): SessionEntry {
@@ -171,6 +173,7 @@ function hydrate(holder: object): void {
 	const parsed = readEntry(ref);
 	const source = parsed.type === "message" ? parsed.message : parsed;
 	coldRefs.delete(holder);
+	warmedLines.set(holder, { file: ref.file, offset: ref.offset, length: ref.length });
 	for (const key of ref.keys) {
 		const value = Reflect.get(source, key);
 		Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true });
@@ -208,6 +211,16 @@ export function coldMessageBytes(message: object): number {
 export function isColdEntry(entry: SessionEntry): boolean {
 	const fields = coldFieldsOf(entry);
 	return fields !== undefined && coldRefs.has(fields.holder);
+}
+
+/**
+ * Bytes of the line that holds `entry` on disk while its payload stays there, or stayed there until a read warmed
+ * it; 0 for an entry that was never cold.
+ */
+export function coldLineBytes(entry: SessionEntry): number {
+	const fields = coldFieldsOf(entry);
+	if (!fields) return 0;
+	return coldRefs.get(fields.holder)?.length ?? warmedLines.get(fields.holder)?.length ?? 0;
 }
 
 /** Copy `from`'s warm fields onto `to`, the parsed form of the same object, leaving its cold keys as read. */
@@ -339,7 +352,11 @@ export class ColdHistory {
 	 * buffered, or never written) stay warm, and so does everything while the file holds a record split over lines
 	 * (see {@link SourceFile.wholeRecords}). `isHot` only ever sees warm entries, so it may read any field.
 	 */
-	cool(entries: readonly SessionEntry[], isHot: (entry: SessionEntry) => boolean): void {
+	cool(
+		entries: readonly SessionEntry[],
+		isHot: (entry: SessionEntry) => boolean,
+		onCooled?: (entry: SessionEntry) => void,
+	): void {
 		this.#pairing.advance(entries);
 		if (!this.#pairing.file.wholeRecords) return;
 		for (const entry of entries) {
@@ -348,9 +365,11 @@ export class ColdHistory {
 			const { holder } = fields;
 			const current = coldRefs.get(holder);
 			if (!current && isHot(entry)) continue;
-			const position = this.#pairing.position(entry);
+			const warmed = warmedLines.get(holder);
+			const position = this.#pairing.position(entry) ?? (warmed?.file === this.#pairing.file ? warmed : undefined);
 			if (!position) continue;
 			this.#pairing.forget(entry);
+			warmedLines.delete(holder);
 			if (current) {
 				// The new line was written from the entry as it is now.
 				Object.assign(current, position, { warm: warmFingerprint(entry, holder, current.keys) });
@@ -362,6 +381,7 @@ export class ColdHistory {
 			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs, warm });
 			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
 			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
+			onCooled?.(entry);
 		}
 	}
 }

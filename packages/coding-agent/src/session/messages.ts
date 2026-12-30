@@ -64,6 +64,7 @@ import {
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { setMessageOrigin } from "@oh-my-pi/pi-ai/utils/message-version";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
 import {
 	copyPerCallContextMessage,
@@ -1521,6 +1522,11 @@ export function convertMessagesForContextView(messages: AgentMessage[], model?: 
 	return result;
 }
 
+/** Drop `message`'s cached conversion: its payload went to disk, and the copy would keep it in memory. */
+export function forgetConversion(message: AgentMessage): void {
+	convertCache.delete(message);
+}
+
 /** Cached per-message conversion. Reuses the stored fragment while identity and
  *  `interruptedNext` neighbor state hold; recomputes on a neighbor flip. A context
  *  hook call's copy of a history message converts as its source, whatever its position. */
@@ -1546,6 +1552,9 @@ function convertOneCached(
 		fragment = cached.fragment;
 	} else {
 		fragment = convertOne(source, interruptedNext, obfuscator);
+		// A reader that recorded this copy recognizes the message once it reaches it as held history (`HeldHistory`).
+		const [copy] = fragment;
+		if (fragment.length === 1 && copy !== undefined && copy !== source) setMessageOrigin(copy, source);
 		convertCache.set(source, { interruptedNext, projection: key, fragment });
 	}
 	return isPerCallContextMessage(m) || getContextHistoryPosition(m) !== undefined

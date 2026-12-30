@@ -1004,9 +1004,20 @@ export class SessionMaintenance {
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 	}
 
+	/**
+	 * Where pruning starts: an agent client is never sent what it holds again, so that stays as it is, on disk;
+	 * otherwise what the latest compaction summarized is out of every request.
+	 */
+	#pruneBoundaryId(branch: readonly SessionEntry[]): string | undefined {
+		const heldThrough = this.#host.sessionManager.readerHeldThrough;
+		const unheld =
+			heldThrough === undefined ? undefined : branch[branch.findLastIndex(entry => entry.id === heldThrough) + 1];
+		return unheld?.id ?? getLatestCompactionEntry(branch)?.firstKeptEntryId;
+	}
+
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#pruneBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -1049,7 +1060,7 @@ export class SessionMaintenance {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#pruneBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -1682,8 +1693,12 @@ export class SessionMaintenance {
 			// A manual pass always compacts: soft summarization runs on any model, so it ends a configured
 			// order that omits it. `/compact <mode>` keeps its pinned chain.
 			methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
-			// One handoff request by the active model, not a summary of all the history behind its native compaction.
-			const handoffForReader = !compactMode && !!readerModel && this.readsBehindNativeCompaction(readerModel);
+			// One handoff request by the active model, not a summary of all the history behind its native compaction,
+			// or of what the agent client it is leaving holds.
+			const handoffForReader =
+				!compactMode &&
+				!!readerModel &&
+				(this.readsBehindNativeCompaction(readerModel) || this.#leavesHeldHistory(readerModel) === true);
 			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const runsManually = (method: CompactionMethod): boolean => {
@@ -4320,7 +4335,9 @@ export class SessionMaintenance {
 		// messages and let the live stored estimate (the floor applied below) drive
 		// the decision instead.
 		const assistantUsageContextTokens = this.#reportedContextTokens(assistantMessage);
-		const storedContextTokens = this.#estimateStoredContextTokens();
+		// Counted only when a decision needs it: an agent client's needs only its report.
+		let storedContextTokens: number | undefined;
+		const storedEstimate = () => (storedContextTokens ??= this.#estimateStoredContextTokens());
 		// Pruning frees bytes for the NEXT prompt; it does not change the size of
 		// the prompt the LLM just billed for. Earlier revisions subtracted the
 		// per-turn supersede/prune `tokensSaved` from the threshold input, which
@@ -4332,10 +4349,10 @@ export class SessionMaintenance {
 		// last turn's billed context tokens, floored by the post-prune
 		// stored-conversation estimate so a payload-compression hook still can't
 		// deflate the trigger.
-		const contextTokens = this.#decisionContextTokens(assistantUsageContextTokens, () => storedContextTokens);
+		const contextTokens = this.#decisionContextTokens(assistantUsageContextTokens, storedEstimate);
 		const postMaintenanceContextTokens = this.#decisionContextTokens(
 			Math.max(0, assistantUsageContextTokens - maintenanceTokensFreed),
-			() => storedContextTokens,
+			storedEstimate,
 		);
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
@@ -5547,6 +5564,24 @@ export class SessionMaintenance {
 	 * Whether `reader` cannot replay the native compaction that the active model reads. A compaction
 	 * before the latest `/clear` boundary is not in any context, so it puts no history behind it.
 	 */
+	/**
+	 * How a switch to `reader` sees the history the agent client it leaves holds ({@link
+	 * SessionManager.setReaderHeldThrough}): undefined when it leaves none, else whether `reader` cannot hold it.
+	 * Read back, that history would all come into memory, so it is sized from the lines that hold it, never read:
+	 * a JSON line overstates its text, which errs towards summarizing first. Every route that changes the model
+	 * (a selection, a preset, a fallback) judges it so.
+	 */
+	#leavesHeldHistory(reader: Model): boolean | undefined {
+		const active = this.#model;
+		const sessionManager = this.#host.sessionManager;
+		if (!active || !isAgentClient(active) || isAgentClient(reader) || sessionManager.readerHeldThrough === undefined)
+			return undefined;
+		const contextWindow = reader.contextWindow ?? 0;
+		if (contextWindow <= 0) return false;
+		const budget = promptBudgetTokens(contextWindow, resolveModelCompactionSettings(this.#host.settings, reader));
+		return Math.ceil(sessionManager.heldContextBytes() / 4) > budget;
+	}
+
 	readsBehindNativeCompaction(reader: Model): boolean {
 		if (!this.#model) return false;
 		const branch = this.#host.sessionManager.getBranch();
@@ -5582,6 +5617,8 @@ export class SessionMaintenance {
 		// A registry row may carry another scope's extended-window opt-in; judge the
 		// window this session would run it with, the one a switch adopts.
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
+		const leaves = this.#leavesHeldHistory(model);
+		if (leaves !== undefined) return !leaves;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		return (
@@ -5605,6 +5642,7 @@ export class SessionMaintenance {
 	 */
 	switchCompaction(candidate: Model): SwitchCompaction | undefined {
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
+		if (this.#leavesHeldHistory(model) === true) return "required";
 		const byWindow = this.#switchCompactionByWindow(model);
 		if (byWindow === undefined && !this.#handoffKeepsHistory(model)) return "preferred";
 		return byWindow;

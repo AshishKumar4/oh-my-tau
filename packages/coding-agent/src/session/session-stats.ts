@@ -7,6 +7,7 @@ import {
 	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
+import { isAgentClient } from "@oh-my-pi/pi-catalog/compat/harness";
 import { type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
@@ -300,11 +301,16 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/** Resolves active context token count against provider anchors, pending snapshots, and live tail. */
+	/**
+	 * Resolves active context token count against provider anchors, pending snapshots, and live tail. An agent
+	 * client (`reader`, the active model unless given) keeps its own conversation: only a figure it reported counts,
+	 * and nothing is counted locally before its first report, which would read the history it holds back into memory.
+	 */
 	#computeUsedTokens(
 		tokenizer: Tokenizer,
 		current: Required<NonMessageSnapshot>,
 		pendingMessages?: AgentMessage[],
+		reader: Model | undefined = this.#host.model(),
 	): { usedTokens: number; anchored: boolean } {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
@@ -388,7 +394,10 @@ export class SessionStatsTracker {
 			}
 		}
 		if (!anchored) {
-			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
+			usedTokens =
+				reader !== undefined && isAgentClient(reader)
+					? 0
+					: current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
 		return { usedTokens, anchored };
 	}
@@ -425,7 +434,12 @@ export class SessionStatsTracker {
 			nonMessageTokens: computeNonMessageTokens(source, tokenizer, revision),
 			toolSchemaTokens: toolsTokens,
 		};
-		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
+		const { usedTokens, anchored } = this.#computeUsedTokens(
+			tokenizer,
+			current,
+			options?.pendingMessages,
+			reader?.model ?? this.#host.model(),
+		);
 		this.#noteOutsizedFigure(usedTokens, contextWindow, anchored, tokenizer);
 		return {
 			contextWindow,

@@ -6,6 +6,7 @@ import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definit
 import {
 	Agent,
 	type AgentEvent,
+	type HeldHistory as AgentHeldHistory,
 	type AgentMessage,
 	type AgentOptions,
 	type AgentTelemetryConfig,
@@ -284,6 +285,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
+import { HeldHistory } from "./session/held-history";
 import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
@@ -5289,6 +5291,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
+		const redactForProvider = (messages: Message[]): Message[] => {
+			const obfuscator = secrets.obfuscator;
+			return obfuscator?.hasSecrets() ? obfuscateMessages(obfuscator, messages) : messages;
+		};
+		const heldViews = new HeldHistory(
+			messages => convertToLlm(messages, undefined, secrets.obfuscator),
+			redactForProvider,
+		);
+		// An agent client keeps its conversation: what precedes its latest reply reaches it as it is, read only where
+		// its reconciliation needs it (`HeldHistory`).
+		const heldHistory = (messages: AgentMessage[], reader: Model): AgentHeldHistory | undefined => {
+			if (!isAgentClient(reader)) return undefined;
+			const first = sessionManager.firstUnheldMessage();
+			const count = first ? messages.indexOf(first) : -1;
+			if (count <= 0) return undefined;
+			const held = messages.slice(0, count).filter(message => !isHostImplementationNotice(message));
+			return { count, messages: heldViews.messages(held) };
+		};
 		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
 			const activeModel = agent?.state.model ?? model;
 			// A client that owns its prompt and tools never reads omp's host notices: drop them, saved
@@ -5306,9 +5326,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settings,
 				shouldDescribeImagesForTextModel(activeModel, settings) ? undefined : activeModel,
 			);
-			const obfuscator = secrets.obfuscator;
-			if (!obfuscator?.hasSecrets()) return converted;
-			return obfuscateMessages(obfuscator, converted);
+			return redactForProvider(converted);
 		};
 
 		const transformContext = async (messages: AgentMessage[], signal?: AbortSignal) => {
@@ -5611,6 +5629,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// per turn from the SessionManager.
 			cwdResolver: () => sessionManager.getCwd(),
 			convertToLlm: convertToLlmFinal,
+			heldHistory,
 			onPayload,
 			onResponse,
 			sessionId: providerSessionId,

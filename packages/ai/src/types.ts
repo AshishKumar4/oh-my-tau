@@ -749,6 +749,12 @@ export interface StreamOptions {
 	 */
 	minimizeEffort?: boolean;
 	/**
+	 * For a reader that keeps its own conversation (an agent client): continue that conversation or fail. A reader that
+	 * would start over from a brief throws instead, so the caller can do without it (a handoff written from a brief
+	 * would stand in for history the reader no longer has).
+	 */
+	continueConversation?: boolean;
+	/**
 	 * Source of user steering a provider may deliver into the response it is
 	 * streaming (OpenAI Responses `response.steer` over the Codex WebSocket).
 	 * Providers without mid-response input ignore it; unclaimed steering stays
@@ -2064,6 +2070,12 @@ export interface Context {
 	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
 	 */
 	inactiveTools?: Tool[];
+	/**
+	 * Messages before `messages` that the reader keeps in its own conversation (an agent client): the same objects on
+	 * every request, each read only when the reader reads it. Set only for a reader that reconciles its conversation
+	 * with the transcript; together with `messages` they are the whole transcript.
+	 */
+	held?: Message[];
 }
 
 export type AssistantMessageEvent =

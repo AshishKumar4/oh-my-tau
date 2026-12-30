@@ -87,6 +87,7 @@ const OPTION_TIERS = {
 	parentSessionId: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
+	continueConversation: "client",
 	elicit: "server",
 	rotateApiKey: "server",
 	maxInFlightRequests: "server",

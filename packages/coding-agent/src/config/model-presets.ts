@@ -255,7 +255,7 @@ export type ModelPresetSwitchResult =
 
 export type ModelPresetSession = Pick<
 	AgentSession,
-	| "setModel"
+	| "selectModel"
 	| "setThinkingLevel"
 	| "getAvailableModels"
 	| "scopedModels"
@@ -395,8 +395,10 @@ async function applyModelPresetLocked(
 	if (session.scopedModelsFromSettings) await session.refreshScopedModels();
 	const shadowed = shadowedRoles(settings, preset);
 	const thinkingShadow = shadowedThinking(settings, preset);
+	// A selection like any other: what the session holds decides whether it is summarized first.
 	try {
-		await session.setModel(live.model, "default", { persist: false });
+		const selected = await session.selectModel({ kind: "model", model: live.model, role: "default", persist: false });
+		if (!selected.switched) return { kind: "failed", reason: `kept the current model: ${selected.reason}`, shadowed };
 	} catch (error) {
 		return { kind: "failed", reason: errorMessage(error), shadowed };
 	}

@@ -46,6 +46,7 @@ import {
 	responsesCallComponent,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { repairResponsesHistoryCallIds } from "@oh-my-pi/pi-ai/utils";
+import { messageVersion } from "@oh-my-pi/pi-ai/utils/message-version";
 import {
 	type CursorExecResolvedCarrier,
 	copyCursorExecResolved,
@@ -2214,6 +2215,8 @@ async function prepareProviderCall(
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
 	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
 	let messages = context.messages;
+	const held = config.heldHistory?.(messages, model);
+	if (held) messages = messages.slice(held.count);
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
@@ -2258,6 +2261,7 @@ async function prepareProviderCall(
 	if (config.transformProviderContext) {
 		llmContext = await config.transformProviderContext(llmContext, model, signal);
 	}
+	if (held) llmContext = { ...llmContext, held: held.messages };
 
 	let promptToolWireTools: Context["tools"];
 	if (ownedDialect && llmContext.tools && llmContext.tools.length > 0) {
@@ -3283,12 +3287,28 @@ function callIdentity(id: string, api: Api): string {
 	return isResponsesFamilyApi(api) ? responsesCallComponent(id) : id;
 }
 
+/**
+ * Each assistant message's tool-call identities, read once per version: a session may keep its payload on disk
+ * between runs, and every run registers the whole history's calls again.
+ */
+const callIdentitiesByMessage = new WeakMap<AssistantMessage, { version: number; identities: readonly string[] }>();
+
+function callIdentitiesOf(message: AssistantMessage): readonly string[] {
+	const version = messageVersion(message);
+	const known = callIdentitiesByMessage.get(message);
+	if (known?.version === version) return known.identities;
+	const identities: string[] = [];
+	for (const block of message.content)
+		if (block.type === "toolCall" && block.id.trim()) identities.push(callIdentity(block.id, message.api));
+	callIdentitiesByMessage.set(message, { version, identities });
+	return identities;
+}
+
 function initializeToolCallIds(context: AgentContext, resumeTail?: AssistantMessage): void {
 	const ids = new Set<string>();
 	for (const message of context.messages) {
 		if (message.role !== "assistant" || message === resumeTail) continue;
-		for (const block of message.content)
-			if (block.type === "toolCall" && block.id.trim()) ids.add(callIdentity(block.id, message.api));
+		for (const identity of callIdentitiesOf(message)) ids.add(identity);
 	}
 	dispatchedIdsByContext.set(context, ids);
 }
@@ -3329,6 +3349,7 @@ function ensureUniqueToolCallIds(message: RepairedCallsMessage, context: AgentCo
 	}
 	repairResponsesHistoryCallIds(message, repairs);
 	for (const repair of repairs) repair.call.id = repair.id;
+	callIdentitiesByMessage.delete(message);
 	for (const id of claimed) used.add(id);
 	message[kToolCallIdsRepaired] = true;
 }

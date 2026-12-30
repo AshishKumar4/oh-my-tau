@@ -273,6 +273,14 @@ export interface AgentToolCallingOptions {
 /**
  * Configuration for the agent loop.
  */
+/** The leading messages of a context its reader holds ({@link AgentLoopConfig.heldHistory}). */
+export interface HeldHistory {
+	/** How many leading context messages the reader holds. */
+	count: number;
+	/** Those messages as the reader may read them. */
+	messages: Message[];
+}
+
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
@@ -362,6 +370,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * and provider send.
 	 */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+
+	/**
+	 * For a reader that keeps its own conversation (an agent client): how many leading messages of the context it
+	 * holds, with those messages as it may read them ({@link Context.held}). They skip `transformContext`,
+	 * `convertToLlm` and `transformProviderContext`, which would read all of them on every request; the reader's
+	 * reconciliation reads what it needs.
+	 */
+	heldHistory?: (messages: AgentMessage[], model: Model) => HeldHistory | undefined;
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
