@@ -1,10 +1,9 @@
 //! Activity scans over session transcripts (JSONL), exported via N-API.
 //!
 //! Tool calls with their results and the reasoning before them, regex matches
-//! over message text, thinking, call arguments, and results, call counts, and
-//! one transcript's records back `archive.calls`, `grep`, `stats`, and
-//! `messages`. The caller picks the transcripts (project, time window,
-//! subagents); this module reads them in parallel.
+//! over message text, thinking, call arguments, and results, and call counts
+//! back `archive.calls`, `grep`, and `stats`. The caller picks the transcripts
+//! (project, time window, subagents); this module reads them in parallel.
 //!
 //! A line is classified from its head before any parse: entries other than
 //! `session` and `message`, and message roles a scan does not need, are never
@@ -243,50 +242,6 @@ pub struct TranscriptStatsResult {
 	pub headers: Vec<TranscriptHeader>,
 }
 
-/// Kind of a transcript record.
-#[napi(string_enum)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TranscriptRecordKind {
-	#[napi(value = "user")]
-	User,
-	#[napi(value = "assistant")]
-	Assistant,
-	#[napi(value = "thinking")]
-	Thinking,
-	#[napi(value = "call")]
-	Call,
-	#[napi(value = "result")]
-	Result,
-}
-
-/// Options for [`transcript_messages`].
-#[napi(object, object_to_js = false)]
-pub struct TranscriptMessagesOptions<'env> {
-	pub path:   String,
-	/// Kinds kept; all when omitted.
-	pub kinds:  Option<Vec<TranscriptRecordKind>>,
-	pub since:  Option<f64>,
-	pub until:  Option<f64>,
-	/// Newest records returned at most.
-	pub limit:  u32,
-	pub signal: Option<Unknown<'env>>,
-}
-
-/// One transcript record, whole.
-#[napi(object)]
-pub struct TranscriptRecord {
-	pub entry:    Option<String>,
-	pub at:       f64,
-	pub kind:     TranscriptRecordKind,
-	/// Message or result text; `null` for calls.
-	pub text:     Option<String>,
-	pub tool:     Option<String>,
-	pub call_id:  Option<String>,
-	/// Arguments of a call as a JSON object.
-	pub args:     Option<String>,
-	pub is_error: Option<bool>,
-}
-
 /// The newest `limit` tool calls of `files` matching the filter, with their
 /// results and reasoning.
 ///
@@ -497,42 +452,6 @@ pub fn transcript_stats<'env>(
 		.await?;
 		Ok(TranscriptStatsResult { stats, headers })
 	})
-}
-
-/// The newest `limit` records of `kinds` in one transcript, whole, oldest
-/// first.
-///
-/// # Errors
-/// Rejects when the file cannot be read or the scan is cancelled.
-#[napi]
-pub fn transcript_messages(
-	options: TranscriptMessagesOptions<'_>,
-) -> Result<task::Promise<Vec<TranscriptRecord>>> {
-	let TranscriptMessagesOptions { path, kinds, since, until, limit, signal } = options;
-	let window = Window::new(since, until);
-	let ct = task::CancelToken::new(None, signal);
-	Ok(task::blocking("transcript_messages", ct, move |ct| {
-		let wants = |kind| kinds.as_ref().is_none_or(|kinds| kinds.contains(&kind));
-		let roles = Roles {
-			user:      wants(TranscriptRecordKind::User),
-			assistant: wants(TranscriptRecordKind::Assistant)
-				|| wants(TranscriptRecordKind::Thinking)
-				|| wants(TranscriptRecordKind::Call),
-			results:   wants(TranscriptRecordKind::Result),
-		};
-		let buf = fs::read(&path).map_err(|err| Error::from_reason(format!("{path}: {err}")))?;
-		ct.heartbeat()?;
-		let transcript = read_transcript(&buf, roles);
-		let mut kept: Vec<TranscriptRecord> = transcript
-			.records
-			.iter()
-			.map(record_output)
-			.filter(|record| wants(record.kind) && window.contains(record.at as i64))
-			.collect();
-		let excess = kept.len().saturating_sub(limit as usize);
-		kept.drain(..excess);
-		Ok(kept)
-	}))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1055,49 +974,6 @@ fn call_output(file: u32, row: &CallRow<'_>, texts: &[Utterance<'_>]) -> Transcr
 			.map(|anchor| tail(&reasoning_text(texts, anchor), REASONING_CHARS).into_owned()),
 		model: row.call.model.as_deref().map(str::to_owned),
 		version: row.call.version.as_deref().map(str::to_owned),
-	}
-}
-
-fn record_output(record: &Record<'_>) -> TranscriptRecord {
-	match record {
-		Record::Text(text) => TranscriptRecord {
-			entry:    text.entry.as_deref().map(str::to_owned),
-			at:       text.at as f64,
-			kind:     match text.role {
-				TextRole::User => TranscriptRecordKind::User,
-				TextRole::Assistant => TranscriptRecordKind::Assistant,
-				TextRole::Thinking => TranscriptRecordKind::Thinking,
-			},
-			text:     Some(text.text.to_string()),
-			tool:     None,
-			call_id:  None,
-			args:     None,
-			is_error: None,
-		},
-		Record::Call(call) => TranscriptRecord {
-			entry:    call.entry.as_deref().map(str::to_owned),
-			at:       call.at as f64,
-			kind:     TranscriptRecordKind::Call,
-			text:     None,
-			tool:     Some(call.tool.to_string()),
-			call_id:  Some(call.call_id.to_string()),
-			args:     Some(
-				call
-					.args
-					.map_or_else(|| "{}".to_owned(), |raw| raw.get().to_owned()),
-			),
-			is_error: None,
-		},
-		Record::Outcome(outcome) => TranscriptRecord {
-			entry:    None,
-			at:       outcome.at as f64,
-			kind:     TranscriptRecordKind::Result,
-			text:     Some(outcome.text.to_string()),
-			tool:     outcome.tool.as_deref().map(str::to_owned),
-			call_id:  Some(outcome.call_id.to_string()),
-			args:     None,
-			is_error: Some(outcome.is_error),
-		},
 	}
 }
 

@@ -1519,6 +1519,8 @@ export interface CompactionPreparation {
 	previousSummaryTimestamp?: string;
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
 	previousPreserveData?: Record<string, unknown>;
+	/** The user's words the previous compaction kept in context ({@link CompactionEntry.userWords}). */
+	previousUserWords?: string;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: snapcompact.FileOperations;
 	/** Compaction settions from settings.jsonl	*/
@@ -1772,6 +1774,7 @@ function prepareCompactionUnlabeled(
 		previousSummary: previousCompaction?.summary,
 		previousSummaryTimestamp: previousCompaction?.timestamp,
 		previousPreserveData: previousCompaction?.preserveData,
+		previousUserWords: previousCompaction?.userWords,
 		fileOps,
 		settings,
 	};
@@ -2359,14 +2362,19 @@ export async function compact(
 						...(previousNative.exactTail ? { exactTail: true as const } : {}),
 					}
 				: undefined;
+		// The user's words the live requests sent after the previous summary go out at the same place, so the
+		// prefix this request summarizes is the one the kept tail's thinking was signed against.
+		const retainedPrompts = preparation.previousUserWords
+			? [{ type: "text" as const, text: preparation.previousUserWords }]
+			: undefined;
 		const previousSummaryMessage: CompactionSummaryMessage | undefined = previousSummaryAsRead
-			? { ...previousSummaryAsRead, historyRewriteAt, providerPayload }
+			? { ...previousSummaryAsRead, historyRewriteAt, providerPayload, retainedPrompts }
 			: previousSummaryForCompaction
 				? createCompactionSummaryMessage(
 						previousSummaryForCompaction,
 						tokensBefore,
 						preparation.previousSummaryTimestamp ?? new Date().toISOString(),
-						{ historyRewriteAt, providerPayload },
+						{ historyRewriteAt, providerPayload, retainedPrompts },
 					)
 				: undefined;
 		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];

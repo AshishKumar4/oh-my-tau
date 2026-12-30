@@ -12,7 +12,7 @@ import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { isHistoryEntry } from "../modes/rpc/rpc-messages";
 import { lastSelfSelectedLeafId, type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { compactEntry } from "./compact";
-import { keyOf, LineIndex, type LineKeys, readKeys } from "./line-index";
+import { keyOf, LineIndex, type LineKeys, readKeys } from "../session/line-index";
 
 const CHUNK_BYTES = 1 << 20;
 /** A long way back is read in pieces growing to this size: few reads, and no more than this in memory at once. */

@@ -57,18 +57,22 @@ const toolCall = (id: string, name: string, args: Record<string, unknown>) => ({
 const toolResult = (time: string, callId: string, tool: string, text: string, isError = false) =>
 	entry(time, { role: "toolResult", toolCallId: callId, toolName: tool, content: [{ type: "text", text }], isError });
 
-/** Writes a transcript at `file`; its header carries `start` and its mtime is `mtime` (default: last entry's time). */
+/**
+ * Writes a transcript at `file`, each entry following the one before as a session writes them; its header carries
+ * `start` and its mtime is `mtime` (default: last entry's time).
+ */
 function writeTranscript(
 	file: string,
 	id: string,
 	cwd: string,
-	entries: { timestamp: string }[],
+	entries: { id: string; timestamp: string }[],
 	start = entries[0]?.timestamp ?? at(0),
 	mtime = entries.at(-1)?.timestamp ?? start,
 ): string {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const header = { type: "session", version: 3, id, timestamp: start, cwd };
-	fs.writeFileSync(file, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+	const chained = entries.map((entry, index) => ({ ...entry, parentId: entries[index - 1]?.id ?? null }));
+	fs.writeFileSync(file, `${[header, ...chained].map(line => JSON.stringify(line)).join("\n")}\n`);
 	fs.utimesSync(file, new Date(mtime), new Date(mtime));
 	return file;
 }
@@ -477,7 +481,7 @@ describe("archive activity", () => {
 
 		beforeEach(() => {
 			id = `long-${crypto.randomUUID()}`;
-			const entries: { timestamp: string }[] = [];
+			const entries: { id: string; timestamp: string }[] = [];
 			for (let turn = 1; turn <= 12; turn++) {
 				entries.push(
 					user(at(turn * 3), `task ${turn}: ${"please ".repeat(30)}`),

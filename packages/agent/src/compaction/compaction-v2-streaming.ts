@@ -203,10 +203,13 @@ export function remoteCompactionPolicyModel(model: Model): CatalogPolicyInputs {
 // Request Building
 // ============================================================================
 
-/** Clamp the retained-message budget to Codex's known-safe 64K ceiling. */
+/**
+ * Clamp the retained-message budget to Codex's known-safe 64K ceiling. Zero keeps no user message: a host that keeps
+ * the user's words in context itself sends only the compaction item.
+ */
 export function resolveCompactionV2RetainedMessageBudget(value: number | undefined): number {
 	if (value === undefined || !Number.isFinite(value)) return V2_RETAINED_MESSAGE_TOKEN_BUDGET;
-	return Math.min(V2_RETAINED_MESSAGE_TOKEN_BUDGET, Math.max(1, Math.floor(value)));
+	return Math.min(V2_RETAINED_MESSAGE_TOKEN_BUDGET, Math.max(0, Math.floor(value)));
 }
 
 /** Build a V2 streaming compaction request from Responses-native history. */

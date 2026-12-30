@@ -496,7 +496,8 @@ describe("experimental context management", () => {
 		const { session } = setup({ messages: seed });
 		await session.compact();
 		const messages = session.agent.state.messages;
-		const serialized = JSON.stringify(messages);
+		// The older request comes back only among the user's words the boundary keeps, not as a request to answer.
+		const replayed = JSON.stringify(messages.filter(message => message.role !== "compactionSummary"));
 		expect(
 			messages.filter(
 				message =>
@@ -504,8 +505,9 @@ describe("experimental context management", () => {
 					(message as { customType?: string }).customType === SKILL_PROMPT_MESSAGE_TYPE,
 			),
 		).toHaveLength(1);
-		expect(serialized).toContain("Run the deployment audit skill and report findings.");
-		expect(serialized).not.toContain("plain earlier request");
+		expect(replayed).toContain("Run the deployment audit skill and report findings.");
+		expect(replayed).not.toContain("plain earlier request");
+		expect(JSON.stringify(messages)).toContain("plain earlier request");
 	});
 
 	it("counts the injected notebook and retained request in the persisted rollover tokensAfter", async () => {

@@ -2144,6 +2144,7 @@ export async function runRootCommand(
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
 				autoTitle: isInteractive,
+				judgeUserWords: isInteractive || isRpcMode(mode),
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,

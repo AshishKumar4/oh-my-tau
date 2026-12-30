@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `CompactionEntry.userWords`: the user's own words a compaction keeps, sent after its summary; Anthropic native compaction sends them after the kept tail and replays them unchanged in the next compaction request, and OpenAI replacement history gets them as one user item
+
 ### Fixed
 
 - Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing

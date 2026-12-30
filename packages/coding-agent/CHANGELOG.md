@@ -5,6 +5,8 @@
 ### Changed
 
 - This fork is now called Omoi, at github.com/AshishKumar4/omoi. The installer adds the command `omoi`; `omp` and `~/.omp` keep their names
+- `archive.messages`, `archive.transcript`, `history://` and `session://` transcripts read the whole branch of a session file, including the part before earlier compactions, and time records by when they were written. A turn an agent asked for is labeled `agent:`; messages from agents, notices and results no longer count as the user's
+- Removed `compaction.v2RetainedMessageBudget`; its value moves to `compaction.userWordsTokens`. OpenAI V2 compaction keeps no user messages of its own: the user's words follow its history as for every method
 
 ### Added
 
@@ -24,6 +26,8 @@
 - RPC `follow` streams the thinking of a reply and the end of a tool call while it is written, and its compact entries keep thinking, durations, exit codes, changed files, todos, subagents, sources, answers and the output of background jobs
 - RPC `set_form_dialog` sends forms as parsed fields (`form_fields`) for hosts that draw native controls
 - RPC `prompt` takes a `sessionId` and is refused in any other session, for clients whose view can be older than the last session change
+- Every compaction keeps the user's own words: what they typed, sent from the phone, passed to a `/skill:`, or answered to a question, word for word and dated, newest first within `compaction.userWordsTokens` (20,000 tokens, at most 2% of the window). The block is chosen anew at each compaction, never grows, and points to the older words. A small model (the `smol` role) leaves out messages that hold nothing to keep, such as a status request ([docs](../../docs/compaction.md#the-users-own-words))
+- `session://<id>/conversation` reads what the user wrote and the answers to it, compacted part included: `?since=`/`?until=` for a time window, `?after=<entry>` to follow on from a message, `?entry=<entry>` for one message whole. `archive.messages` returns the same records with `kinds: ["user", "answer"]`
 
 ### Fixed
 

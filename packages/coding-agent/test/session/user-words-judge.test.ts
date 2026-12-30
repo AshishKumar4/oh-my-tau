@@ -1,0 +1,166 @@
+import { describe, expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { Judge, JudgmentRequest, JudgmentResult, Questions } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	isUserWordsVerdict,
+	USER_WORDS_VERDICT_TYPE,
+	UserWordsCollector,
+	type UserWordsVerdict,
+} from "@oh-my-pi/pi-coding-agent/session/user-words";
+import { UserWordsJudge } from "@oh-my-pi/pi-coding-agent/session/user-words-judge";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { assistant, pinnedModel, useSnapcompactSessions } from "../helpers/t-agent-session-6";
+
+const MODEL = pinnedModel("anthropic", "claude-opus-5-5", 1_000_000);
+const harness = useSnapcompactSessions();
+
+/** A judge answering "keeps something" for every message but those `drop` names; it fails for `failing` leads. */
+function fakeJudge(lead: string, failing: readonly string[], asked: string[]): Judge {
+	return {
+		label: `fake ${lead}`,
+		async judge<Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> {
+			const message = JSON.stringify(request.state);
+			asked.push(`${lead} ${message}`);
+			if (failing.includes(lead)) throw new Error(`${lead} is unavailable`);
+			const keep = message.includes("STATUS") ? 0 : 1;
+			return { answers: { keep: { type: "noul", noul: keep } } } as unknown as JudgmentResult<Q>;
+		},
+	};
+}
+
+function verdicts(manager: SessionManager): UserWordsVerdict[] {
+	return manager
+		.getBranch()
+		.flatMap((entry: SessionEntry) =>
+			entry.type === "custom" && entry.customType === USER_WORDS_VERDICT_TYPE && isUserWordsVerdict(entry.data)
+				? [entry.data]
+				: [],
+		);
+}
+
+function judgeOver(manager: SessionManager, failing: readonly string[] = []) {
+	const asked: string[] = [];
+	let sessionId = manager.getSessionId();
+	const judge = new UserWordsJudge({
+		sessionId: () => sessionId,
+		branch: () => manager.getBranch(),
+		tokens: () => 10_000,
+		judge: lead => fakeJudge(lead, failing, asked),
+		redact: text => text.replaceAll("SECRET", "[redacted]"),
+		redacting: run => run(),
+		record: verdict => {
+			manager.appendCustomEntry(USER_WORDS_VERDICT_TYPE, verdict);
+		},
+	});
+	return { judge, asked, switchSession: () => (sessionId = "another-session") };
+}
+
+describe("verdicts on the user's messages", () => {
+	it("judges each message the block could hold once, through the small model, and the block leaves out a no", async () => {
+		const manager = SessionManager.inMemory();
+		const keep = manager.appendMessage({ role: "user", content: "use postgres 17 SECRET", timestamp: 1 });
+		const status = manager.appendMessage({ role: "user", content: "STATUS?", timestamp: 2 });
+		manager.appendMessage({ role: "user", content: `paste ${"p".repeat(3000)}`, timestamp: 3 });
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "ask",
+			content: [{ type: "text", text: "db: yes" }],
+			details: { answers: [{ name: "db", question: "Ship it?", answer: "yes" }] },
+			isError: false,
+			timestamp: 4,
+		});
+		const { judge, asked } = judgeOver(manager);
+
+		await judge.judgeUnjudged();
+		await judge.judgeUnjudged();
+
+		// A long paste and an answer to a question are not judged; each other message once, redacted.
+		expect(asked).toEqual(['@smol {"message":"STATUS?"}', '@smol {"message":"use postgres 17 [redacted]"}']);
+		expect(verdicts(manager)).toEqual([
+			{ entry: status, keep: false },
+			{ entry: keep, keep: true },
+		]);
+		const collector = new UserWordsCollector({ tokens: 10_000, sessionId: "s" });
+		const branch = manager.getBranch();
+		for (let index = branch.length - 1; index >= 0 && collector.add(branch[index], false); index--);
+		const block = collector.render() ?? "";
+		expect(block).toContain("use postgres 17");
+		expect(block).not.toContain("STATUS?");
+	});
+
+	it("asks the next role when one fails, and records nothing while none answers", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "keep the logs", timestamp: 1 });
+		const fallback = judgeOver(manager, ["@smol"]);
+		await fallback.judge.judgeUnjudged();
+		expect(fallback.asked.map(line => line.split(" ")[0])).toEqual(["@smol", "@tiny"]);
+		expect(verdicts(manager)).toHaveLength(1);
+
+		const other = SessionManager.inMemory();
+		other.appendMessage({ role: "user", content: "keep the logs", timestamp: 1 });
+		const none = judgeOver(other, ["@smol", "@tiny"]);
+		await none.judge.judgeUnjudged();
+		expect(verdicts(other)).toHaveLength(0);
+		await none.judge.judgeUnjudged();
+		expect(none.asked).toHaveLength(4);
+	});
+
+	it("records no verdict into a session the host switched to meanwhile", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "keep the logs", timestamp: 1 });
+		const { judge, switchSession } = judgeOver(manager);
+		const pass = judge.judgeUnjudged();
+		switchSession();
+		await pass;
+		expect(verdicts(manager)).toHaveLength(0);
+	});
+
+	it("judges after a turn of a session that keeps a file, never of one that keeps none or has no user at it", async () => {
+		using dir = TempDir.createSync("@omp-user-words-judge-");
+		const leads: (string | undefined)[] = [];
+		vi.spyOn(judgment, "resolveJudge").mockImplementation(deps => {
+			leads.push(deps.leadModel);
+			// The session's own model never stands in for the small one.
+			expect(deps.sessionModel).toBeUndefined();
+			return fakeJudge(deps.leadModel ?? "", [], []) as judgment.ChainJudge;
+		});
+		const run = async (manager: SessionManager, judgeUserWords = true) => {
+			manager.appendMessage({ role: "user", content: "keep the logs", timestamp: Date.now() });
+			const recorded = Promise.withResolvers<void>();
+			const append = manager.appendCustomEntry.bind(manager);
+			vi.spyOn(manager, "appendCustomEntry").mockImplementation((customType, data) => {
+				const id = append(customType, data);
+				if (customType === USER_WORDS_VERDICT_TYPE) recorded.resolve();
+				return id;
+			});
+			const session = new AgentSession({
+				agent: new Agent({ initialState: { model: MODEL, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: manager,
+				settings: Settings.isolated(),
+				modelRegistry: harness.modelRegistry,
+				judgeUserWords,
+			});
+			const reply = assistant(MODEL, "done");
+			session.agent.emitExternalEvent({ type: "message_end", message: reply });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [reply] });
+			await session.waitForIdle();
+			// The pass starts with the turn's end; a session that keeps a file records its verdict.
+			if (leads.length > 0) await recorded.promise;
+			const recordedVerdicts = verdicts(manager);
+			await session.dispose();
+			return recordedVerdicts;
+		};
+
+		expect(await run(SessionManager.inMemory())).toEqual([]);
+		expect(await run(SessionManager.create(dir.path(), dir.join("sessions")), false)).toEqual([]);
+		expect(leads).toEqual([]);
+		expect(await run(SessionManager.create(dir.path(), dir.join("sessions")))).toHaveLength(1);
+		expect(leads).toEqual(["@smol"]);
+	});
+});

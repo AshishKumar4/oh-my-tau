@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Removed `transcriptMessages`; transcripts are read in TypeScript from the selected branch
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

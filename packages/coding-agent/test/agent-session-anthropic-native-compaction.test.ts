@@ -229,6 +229,11 @@ describe("AgentSession Anthropic native compaction", () => {
 			},
 		);
 		const [live, compaction, next] = [requests[4]!, requests[5]!, requests.at(-1)!];
+		// The user's words the first compaction kept ride after its kept tail, and the next compaction request sends
+		// them where the live turn did: the prefix the kept tail's thinking was signed against.
+		const words = JSON.stringify(live.messages).match(/<user-words>[^"]*question 1/)?.[0];
+		expect(words).toBeDefined();
+		expect(JSON.stringify(compaction.messages)).toContain(words!);
 		expectPrefix(compaction, live);
 		// The next live turn still sends every earlier message unchanged.
 		expect(withoutCacheControl(next.messages.slice(0, live.messages.length))).toEqual(

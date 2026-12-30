@@ -61,8 +61,9 @@ export interface CompactionSummaryMessage {
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
 	blocks?: (TextContent | ImageContent)[];
-	/** User-written prompts of the summarized span, shown before `blocks` (see `retained-prompts.md`). Kept apart
-	 *  from `blocks` so a copy of the message still carries them and a text-only reader can swap the archive. */
+	/** The user's own words the compaction keeps (`CompactionEntry.userWords`), after the summary and before
+	 *  `blocks`. Kept apart from `blocks` so a copy of the message still carries them and a text-only reader can swap
+	 *  the archive, and apart from `summary` so a native payload that replaces the summary still sends them. */
 	retainedPrompts?: TextContent[];
 	/** Snapcompact image blocks, kept for display counts / legacy consumers. */
 	images?: ImageContent[];
@@ -258,16 +259,13 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					historyRewriteAt: message.timestamp,
 					timestamp: message.timestamp,
 				};
-			case "compactionSummary":
+			case "compactionSummary": {
+				const words = message.retainedPrompts ?? [];
 				return {
 					role: "user",
 					content:
-						message.blocks !== undefined || message.retainedPrompts !== undefined
-							? [
-									{ type: "text" as const, text: message.summary },
-									...(message.retainedPrompts ?? []),
-									...(message.blocks ?? []),
-								]
+						message.blocks !== undefined
+							? [{ type: "text" as const, text: message.summary }, ...words, ...message.blocks]
 							: [
 									{
 										type: "text" as const,
@@ -276,19 +274,21 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 												? renderHandoffSummaryContext(message.summary)
 												: renderCompactionSummaryContext(message.summary),
 									},
+									...words,
 									...(message.images ?? []),
 								],
 					attribution: "agent",
 					historyRewriteAt: message.historyRewriteAt ?? message.timestamp,
-					providerPayload: message.providerPayload,
+					providerPayload: payloadWithWords(message.providerPayload, words),
 					timestamp: message.timestamp,
 				};
+			}
 		}
 	}
 
 	switch (message.role) {
 		case "user": {
-			const { richText: _richText, ...user } = message;
+			const { richText: _richText, sentBy: _sentBy, ...user } = message;
 			return { ...user, attribution: user.attribution ?? "user" };
 		}
 		case "developer":
@@ -303,6 +303,30 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 			};
 		default:
 			return undefined;
+	}
+}
+
+/**
+ * A native payload that replaces a summary's text, with the user's words the summary keeps riding along: Anthropic
+ * replays them after the kept tail with its file lists, OpenAI right after its replacement items. Other payloads
+ * leave the text to the message content.
+ */
+function payloadWithWords(
+	payload: ProviderPayload | undefined,
+	words: readonly TextContent[],
+): ProviderPayload | undefined {
+	if (!payload || words.length === 0) return payload;
+	const text = words.map(block => block.text).join("\n\n");
+	switch (payload.type) {
+		case "anthropicCompaction":
+			return { ...payload, filesText: payload.filesText ? `${payload.filesText}\n\n${text}` : text };
+		case "openaiResponsesHistory":
+			return {
+				...payload,
+				items: [...payload.items, { type: "message", role: "user", content: [{ type: "input_text", text }] }],
+			};
+		default:
+			return payload;
 	}
 }
 

@@ -6,7 +6,7 @@
  */
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { loadSessionMessagesReadOnly } from "./session-loader";
+import { readBranchMessages } from "./branch-file";
 import { renderTranscriptMessages, type TranscriptViewOptions } from "./transcript-view";
 
 export type TranscriptRenderWorkerInbound =
@@ -27,7 +27,11 @@ function send(message: TranscriptRenderWorkerOutbound): void {
 }
 
 async function render(file: string, options: TranscriptViewOptions): Promise<string> {
-	return renderTranscriptMessages(await loadSessionMessagesReadOnly(file), options).text;
+	const messages = await readBranchMessages(file);
+	return renderTranscriptMessages(
+		messages.map(read => read.message),
+		options,
+	).text;
 }
 
 function handle(data: unknown): void {

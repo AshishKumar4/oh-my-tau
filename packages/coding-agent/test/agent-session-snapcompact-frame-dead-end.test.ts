@@ -277,11 +277,12 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
 			{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
 			// The pass's own (hook-written) archive leaves the session under the band as read (46.1k of 48k), but not
-			// with the ~14.6k-token prompt; the post-commit headroom check and its rescue count it too.
+			// with the ~14.6k-token prompt; the post-commit headroom check and its rescue count it too. The user's words
+			// the rebuild keeps (2.5% of the 60k trigger) take part of the band, so the first cut-back still overshoots.
 			{
 				name: "after a pre-prompt pass commits its own archive",
 				prompt: promptOf(1_500),
-				renders: 1,
+				renders: 2,
 				hook: true,
 				hookLines: 2_500,
 			},

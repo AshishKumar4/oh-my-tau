@@ -706,12 +706,14 @@ import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
+	cfgCompactionEnabled,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
-	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
+import { USER_WORDS_VERDICT_TYPE, userWordsTokens } from "./user-words";
+import { UserWordsJudge } from "./user-words-judge";
 import {
 	cfgTitleGenerator,
 	cfgTitleIcons,
@@ -1437,6 +1439,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  see {@link setPromptDropped}. */
 	#promptDropped: ((prompt: DroppedPrompt) => void) | undefined;
 	#titleGenerationAbortController = new AbortController();
+	/** Judge the user's messages (see {@link AgentSessionConfig.judgeUserWords}). */
+	readonly #judgeUserWords: boolean;
+	/** Verdicts on the user's messages for the block a compaction keeps. */
+	readonly #userWordsJudge = new UserWordsJudge({
+		sessionId: () => this.sessionManager.getSessionId(),
+		branch: () => this.sessionManager.getBranch(),
+		tokens: () => userWordsTokens(this.settings, this.model),
+		// No session model: a message goes to the small model's provider, never to the session's own model.
+		judge: leadModel =>
+			resolveJudge({
+				settings: this.settings,
+				registry: this.#modelRegistry,
+				sessionId: this.sessionId,
+				metadataResolver: provider => this.agent.metadataForProvider(provider),
+				purpose: "user-words",
+				onUsage: journalJudgmentUsage(this.sessionManager),
+				telemetry: this.agent.telemetry,
+				cache: sharedJudgmentCache(),
+				costGate: this.#costGate,
+				leadModel,
+			}),
+		redact: text => this.#providerBoundary.obfuscateText(text) ?? text,
+		redacting: run => withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), run),
+		record: verdict => {
+			this.sessionManager.appendCustomEntry(USER_WORDS_VERDICT_TYPE, verdict);
+		},
+	});
 	#toolChoiceQueue = new ToolChoiceQueue();
 
 	readonly #bash: BashRunner;
@@ -2941,6 +2970,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.serviceTierResolver = model => this.#models.effectiveServiceTier(model);
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
+		this.#judgeUserWords = config.judgeUserWords === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Side requests over this history (native compaction, handoff) send it as
@@ -3468,6 +3498,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
+			agentKind: () => this.#agentKind,
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			isStreaming: () => this.isStreaming,
@@ -5893,6 +5924,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
+			// Verdicts serve automatic compactions; a session without a file keeps its messages to itself.
+			if (this.#judgeUserWords && this.sessionManager.getSessionFile() && cfgCompactionEnabled.get(this.settings))
+				void this.#userWordsJudge.judgeUnjudged();
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
 			const successfulYieldMessage = yieldOnThisMessage
@@ -7679,6 +7713,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
+		this.#userWordsJudge.dispose();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
 		this.yieldQueue.clear();
@@ -17044,7 +17079,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const stateContext = this.sessionManager.buildSessionContext({
 			maxFrameDataBytes: frameDataBytesBudget(this.model),
 			model: this.model,
-			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
 		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
@@ -17079,7 +17113,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const rawContext = this.sessionManager.buildSessionContext({
 				maxFrameDataBytes: frameDataBytesBudget(this.model),
 				model: this.model,
-				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 			});
 			return {
 				editorText,

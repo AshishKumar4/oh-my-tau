@@ -103,6 +103,7 @@ export interface SessionSpec {
 	messages?: AgentMessage[];
 	streamFn?: StreamFn;
 	extensionRunner?: ExtensionRunner;
+	agentKind?: "main" | "sub";
 }
 
 /** A registry shared by the file, plus sessions disposed (and mocks restored) after each test. */
@@ -136,6 +137,7 @@ export function useSnapcompactSessions() {
 				settings: Settings.isolated(settings),
 				modelRegistry,
 				extensionRunner: spec.extensionRunner,
+				agentKind: spec.agentKind,
 			});
 			sessions.push(session);
 			return session;

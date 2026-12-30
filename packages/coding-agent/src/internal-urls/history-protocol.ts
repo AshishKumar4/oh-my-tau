@@ -25,16 +25,10 @@ import { sessionToolRefs } from "../harness/effective-profile";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
+import { isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster, resolveRootSessionFile, sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import {
-	renderTranscriptMessages,
-	TRANSCRIPT_KINDS,
-	TRANSCRIPT_LEVELS,
-	type TranscriptDetailRequest,
-	type TranscriptDetails,
-	type TranscriptViewOptions,
-} from "../session/transcript-view";
+import { renderTranscriptMessages, transcriptUrlView, type TranscriptViewOptions } from "../session/transcript-view";
 import {
 	bashExecutionToText,
 	pythonExecutionToText,
@@ -76,74 +70,21 @@ function diskIdsForCompletion(): Promise<string[]> {
 	return ids;
 }
 
-/**
- * Detail of a bare `history://<id>`: user and assistant text whole, calls one
- * line each, thinking and results left out.
- */
-const COMPLETE_DETAIL: TranscriptDetails = {
-	user: "full",
-	assistant: "full",
-	thinking: "omit",
-	call: "normal",
-	result: "omit",
-};
-/** Smallest `?budget=`, as for `archive.transcript`. */
-const MIN_BUDGET = 500;
+/** The query options of `history://<id>`, which `history://current` takes too. */
+const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
 
 /**
- * Transcript view options of a `history://<id>` URL. Bare, the view is
- * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
- * every turn. `?detail=` (`brief`, or `user:full,call:brief`), `?budget=`
- * (characters; kinds left to `auto` compact until it fits), and `?turns=`
- * (`-1`, `3,5`) work as in `archive.transcript`.
+ * The transcript view a `history://` URL asks for ({@link transcriptUrlView}).
  *
- * @throws {Error} when a parameter is malformed.
+ * @throws {Error} on an unknown, repeated or malformed query option.
  */
 function historyViewOptions(url: InternalUrl, title: string): TranscriptViewOptions {
-	const detail = url.searchParams.get("detail");
-	const budget = url.searchParams.get("budget");
-	const turns = url.searchParams.get("turns");
-	return {
-		budget: budget === null ? Number.POSITIVE_INFINITY : parseBudget(budget),
-		detail: detail !== null ? parseDetail(detail) : budget !== null ? "auto" : COMPLETE_DETAIL,
-		turns: turns === null ? undefined : parseTurns(turns),
-		window: undefined,
-		title,
-	};
-}
-
-/** `brief`, or per-kind `user:full,call:brief`. */
-function parseDetail(text: string): TranscriptDetailRequest {
-	const all = TRANSCRIPT_LEVELS.find(level => level === text);
-	if (all) return all;
-	const request: Partial<TranscriptDetails> = {};
-	for (const pair of text.split(",")) {
-		const [name, value] = pair.split(":");
-		const kind = TRANSCRIPT_KINDS.find(candidate => candidate === name);
-		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
-		if (!kind || !level) {
-			throw new Error(
-				`history:// detail takes ${TRANSCRIPT_LEVELS.join(", ")}, or kind:level pairs like user:full,call:brief; got "${text}"`,
-			);
+	for (const key of url.searchParams.keys()) {
+		if (!HISTORY_QUERY_OPTIONS.includes(key) || url.searchParams.getAll(key).length > 1) {
+			throw new Error(`history:// takes ?detail=, ?budget= and ?turns= once each; got "${key}"`);
 		}
-		if (level !== "auto") request[kind] = level;
 	}
-	return request;
-}
-
-function parseBudget(text: string): number {
-	const budget = /^\d+$/.test(text) ? Number(text) : Number.NaN;
-	if (!(budget >= MIN_BUDGET)) {
-		throw new Error(`history:// budget must be a whole number of characters, at least ${MIN_BUDGET}; got "${text}"`);
-	}
-	return budget;
-}
-
-/** `3` (one turn), `3,5` (inclusive); negatives count back from the last turn. */
-function parseTurns(text: string): number | [number, number] {
-	const match = /^(-?\d+)(?:,(-?\d+))?$/.exec(text);
-	if (!match) throw new Error(`history:// turns takes a turn or a range like 3,5 or -3,-1; got "${text}"`);
-	return match[2] === undefined ? Number(match[1]) : [Number(match[1]), Number(match[2])];
+	return transcriptUrlView(url, title);
 }
 
 /** Registry lookup for a `history://<id>` URL, bound to the caller's root. */
@@ -158,14 +99,20 @@ interface RefLookup {
 /**
  * `full` for `history://current/full`, `bare` for `history://current` (which
  * means the same unless an agent is named `current`), undefined for any other
- * id; throws for any other `current/<path>`.
+ * id; throws for any other `current/<path>` and a query option `history://<id>` does not take.
  */
 function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
-	if (url.pathname !== "/full" || url.search || url.hash) {
-		throw new Error("Invalid history://current route; use exactly history://current/full (selectors may follow it)");
+	if (
+		url.pathname !== "/full" ||
+		url.hash ||
+		[...url.searchParams.keys()].some(key => !HISTORY_QUERY_OPTIONS.includes(key))
+	) {
+		throw new Error(
+			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns= (selectors may follow it)",
+		);
 	}
 	return "full";
 }
@@ -487,7 +434,21 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		return { ref, visible, preferredArtifactDir };
 	}
 
-	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
+	async #resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): Promise<InternalResource> {
+		// A view option reads the caller's own file as `history://<id>` reads one, compacted turns included.
+		if (url.search) {
+			const file = context?.sessionFile;
+			if (!file) throw new Error("history://current with a view option requires a persisted session");
+			const content = await renderTranscriptFile(file, historyViewOptions(url, "# Current branch"));
+			return {
+				url: url.href,
+				content,
+				contentType: "text/markdown",
+				size: Buffer.byteLength(content, "utf-8"),
+				sourcePath: file,
+				notes: ["Source: caller's session file (transcript view)"],
+			};
+		}
 		if (!context?.experimentalContextManagement) {
 			throw new Error(
 				"history://current/full is available only when compaction.experimentalContextManagement is enabled; " +
@@ -549,7 +510,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 
 		const title = `# ${ref.id} (${ref.status})`;
-		if (!ref.session && ref.sessionFile) {
+		// The file holds the whole branch, compacted turns included; a live session's messages start at its latest
+		// compaction, and reading its cold history back would keep it all in memory.
+		if (ref.sessionFile) {
 			const content = await renderTranscriptFile(ref.sessionFile, historyViewOptions(url, title));
 			return {
 				url: url.href,
@@ -563,7 +526,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const notes: string[] = [];
 		let messages: readonly AgentMessage[];
 		if (ref.session) {
-			messages = ref.session.messages;
+			// Without a file the session holds its whole history in memory; a handle homed on another thread shows
+			// only its model context, which starts at the latest compaction.
+			messages = isAgentViewSession(ref.session)
+				? ref.session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages
+				: ref.session.messages;
 			notes.push("Source: live session");
 		} else {
 			// No live session and no retained sessionFile — try the disk scan before

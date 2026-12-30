@@ -133,8 +133,6 @@ import {
 	getLatestCompactionEntry,
 	getReadableCompactionEntry,
 	isTranscriptEntry,
-	pendingRetainedPromptsBlock,
-	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
@@ -152,12 +150,12 @@ import {
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionMethodOrder,
-	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { ContextReader } from "./session-stats";
+import { UserWordsCollector, userWordsTokens } from "./user-words";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 import { MODEL_SWITCH_SUPERSEDED } from "./model-switch";
 import { replaysInContext } from "./session-context";
@@ -408,6 +406,24 @@ type CompactionProjectionArgs = {
 	providerReplayThroughEntryId?: string;
 };
 
+/** The compaction entry `args` describes, as if appended after `leaf`: what projections rebuild a context from. */
+function pendingCompaction(leaf: SessionEntry, args: CompactionProjectionArgs): CompactionEntry {
+	return {
+		type: "compaction",
+		id: `${leaf.id}:compaction-tokens-projection`,
+		parentId: leaf.id,
+		timestamp: new Date().toISOString(),
+		summary: args.summary,
+		shortSummary: args.shortSummary,
+		firstKeptEntryId: args.firstKeptEntryId,
+		tokensBefore: args.tokensBefore,
+		method: args.method,
+		details: args.details,
+		preserveData: args.preserveData,
+		providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+	};
+}
+
 /** One background speculative-compaction run and (once resolved) its armed result. */
 interface SpeculationRun {
 	method: ArmedSpeculation["method"];
@@ -462,30 +478,12 @@ function findCompactionSnapshot(branch: readonly SessionEntry[], leafId: string)
 	return index;
 }
 
-/**
- * `preserveData` without the snapcompact archive and the retained-prompt budget
- * sized for it, or `undefined` when nothing else remains.
- */
-function stripSnapcompactState(preserveData: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-	return withoutRetainedPromptBudget(snapcompact.stripPreservedArchive(preserveData));
-}
-
-/** `preserveData` without a saved retained-prompt budget, or `undefined` when nothing else remains. */
-function withoutRetainedPromptBudget(
-	preserveData: Record<string, unknown> | undefined,
-): Record<string, unknown> | undefined {
-	if (!preserveData || !(RETAINED_PROMPT_BUDGET_KEY in preserveData)) return preserveData;
-	const { [RETAINED_PROMPT_BUDGET_KEY]: _budget, ...rest } = preserveData;
-	for (const _key in rest) return rest;
-	return undefined;
-}
-
 function mergeLlmCompactionPreserveData(
 	hookPreserveData: Record<string, unknown> | undefined,
 	resultPreserveData: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
 	const preserveData = { ...hookPreserveData, ...resultPreserveData };
-	return stripSnapcompactState(Object.keys(preserveData).length > 0 ? preserveData : undefined);
+	return snapcompact.stripPreservedArchive(Object.keys(preserveData).length > 0 ? preserveData : undefined);
 }
 
 /**
@@ -528,6 +526,8 @@ export interface SessionMaintenanceHost {
 	model(): Model | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	isDisposed(): boolean;
+	/** A subagent's compactions keep no block of the user's words: its requests come from its parent. */
+	agentKind(): "main" | "sub";
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
 	modelFallbackDisabled?(): boolean;
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
@@ -846,7 +846,6 @@ export class SessionMaintenance {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
-			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		};
 	}
 
@@ -2047,7 +2046,7 @@ export class SessionMaintenance {
 				firstKeptEntryId,
 				tokensBefore,
 				details,
-				preserveData: stripSnapcompactState(preserveData),
+				preserveData: snapcompact.stripPreservedArchive(preserveData),
 				...(providerReplayThroughEntryId ? { providerReplayThroughEntryId } : {}),
 			};
 			options?.onComplete?.(compactionResult);
@@ -2296,7 +2295,7 @@ export class SessionMaintenance {
 		this.#experimentalNotesReminderBoundaryId = undefined;
 		return {
 			...result,
-			preserveData: stripSnapcompactState(result.preserveData),
+			preserveData: snapcompact.stripPreservedArchive(result.preserveData),
 		};
 	}
 	/**
@@ -2470,7 +2469,7 @@ export class SessionMaintenance {
 
 			const compactionResult: CompactionResult = {
 				...result,
-				preserveData: stripSnapcompactState(result.preserveData),
+				preserveData: snapcompact.stripPreservedArchive(result.preserveData),
 			};
 			const safeToContinue = willRetry
 				? this.#compactionCreatedRetryFit()
@@ -3228,6 +3227,7 @@ export class SessionMaintenance {
 				preserveData: args.preserveData,
 				method: args.method,
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+				userWords: this.#userWordsAtLeaf(args),
 				tokensAfter:
 					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
 						? this.#projectExperimentalContextRolloverTokens(args)
@@ -4883,22 +4883,6 @@ export class SessionMaintenance {
 			result = await snapcompact.compact(preparation, { ...options, maxFrames });
 			framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
 		}
-		// The rebuild puts the summarized span's user prompts beside the archive; they
-		// get the room the frames leave under the target. An unknown window leaves the
-		// configured budget.
-		if (Number.isFinite(targetTokens)) {
-			const projected =
-				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
-				pendingTokens;
-			result = this.#withRetainedPromptBudget(
-				result,
-				this.#host.sessionManager.getBranch(),
-				targetTokens - projected,
-			);
-		} else {
-			// A budget carried from the previous archive was sized for another trigger.
-			result = { ...result, preserveData: withoutRetainedPromptBudget(result.preserveData) };
-		}
 		const finalFrameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
 		if (framePayloadBytes > finalFrameByteBudget) {
 			logger.warn("Snapcompact exceeded the per-request frame payload budget", {
@@ -4984,6 +4968,12 @@ export class SessionMaintenance {
 		const blocks = archive
 			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(model) })
 			: undefined;
+		const words = this.#userWordsAtLeaf({
+			summary: result.summary,
+			tokensBefore: result.tokensBefore,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			preserveData: result.preserveData,
+		});
 		const summaryMessage = createCompactionSummaryMessage(
 			view?.summary ?? result.summary,
 			result.tokensBefore,
@@ -4991,6 +4981,7 @@ export class SessionMaintenance {
 			{
 				shortSummary: result.shortSummary,
 				blocks,
+				retainedPrompts: words === undefined ? undefined : [{ type: "text", text: words }],
 			},
 		);
 		let tokens =
@@ -5010,6 +5001,30 @@ export class SessionMaintenance {
 	 */
 	#projectCompactedContextTokens(args: CompactionProjectionArgs): number {
 		return this.#projectCompactionContextTokens(args);
+	}
+
+	/**
+	 * The user's own words the compaction ending `path` keeps ({@link UserWordsCollector}): what the model no longer
+	 * reads after it, within {@link userWordsTokens}.
+	 */
+	#userWords(path: readonly SessionEntry[]): string | undefined {
+		if (this.#host.agentKind() === "sub") return undefined;
+		const inContext = replaysInContext(path);
+		// The block takes what the window leaves after the rest of the compacted context, up to its budget.
+		const room = this.#contextTokenBudget(this.#compactionSettings) - this.#contextTokens(path);
+		const collector = new UserWordsCollector({
+			tokens: Math.min(userWordsTokens(this.#host.settings, this.#model), Math.max(0, room)),
+			sessionId: this.#host.sessionId(),
+		});
+		for (let index = path.length - 2; index >= 0 && collector.add(path[index], inContext(index)); index--);
+		return collector.render();
+	}
+
+	/** {@link #userWords} of a compaction `args` describes, appended at the branch's leaf. */
+	#userWordsAtLeaf(args: CompactionProjectionArgs): string | undefined {
+		const branch = this.#host.sessionManager.getBranch();
+		const leaf = branch.at(-1);
+		return leaf && this.#userWords([...branch, pendingCompaction(leaf, args)]);
 	}
 
 	#projectCompactionContextTokens(args: CompactionProjectionArgs): number {
@@ -5037,23 +5052,19 @@ export class SessionMaintenance {
 			);
 			return nonMessageTokens + this.#countProjectedMessages([summaryMessage]);
 		}
-		const pending: CompactionEntry = {
-			type: "compaction",
-			id: `${leaf.id}:compaction-tokens-projection`,
-			parentId: leaf.id,
-			timestamp: new Date().toISOString(),
-			summary: args.summary,
-			shortSummary: args.shortSummary,
-			firstKeptEntryId: args.firstKeptEntryId,
-			tokensBefore: args.tokensBefore,
-			method: args.method,
-			details: args.details,
-			preserveData: args.preserveData,
-			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-		};
+		const pending = pendingCompaction(leaf, args);
 		const projected = [...branch, pending];
-		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
-		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
+		pending.userWords = this.#userWords(projected);
+		return this.#contextTokens(projected);
+	}
+
+	/** Context tokens of `path` rebuilt as the session sends it: its messages and the fixed overhead. */
+	#contextTokens(path: readonly SessionEntry[]): number {
+		const rebuilt = buildSessionContext([...path], undefined, undefined, this.#contextBuildOptions);
+		return (
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) +
+			this.#countProjectedMessages(rebuilt.messages, path)
+		);
 	}
 
 	/**
@@ -5078,8 +5089,7 @@ export class SessionMaintenance {
 				continue;
 			}
 			const hasFrames =
-				message.role === "compactionSummary" &&
-				(message.blocks !== undefined || message.retainedPrompts !== undefined || message.images !== undefined);
+				message.role === "compactionSummary" && (message.blocks !== undefined || message.images !== undefined);
 			(hasFrames ? archives : rest).push(message);
 		}
 		return (
@@ -5582,40 +5592,6 @@ export class SessionMaintenance {
 		return false;
 	}
 
-	/**
-	 * Save on `result` the retained-prompt budget its rebuild may spend: the largest
-	 * budget, at most `compaction.v2RetainedMessageBudget`, whose block (as
-	 * {@link buildSessionContext} renders it beside the archive) fits `roomTokens`.
-	 * The frames are sized first; the prompts get what they leave under the target.
-	 */
-	#withRetainedPromptBudget(
-		result: snapcompact.CompactionResult,
-		path: readonly SessionEntry[],
-		roomTokens: number,
-	): snapcompact.CompactionResult {
-		const room = Math.floor(roomTokens);
-		const configured = cfgCompactionV2RetainedMessageBudget.get(this.#host.settings);
-		const fits = (budget: number): boolean => {
-			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
-			return !block || this.#tokenizer.countTokens(block.text) <= room;
-		};
-		// The configured budget fits: nothing to save, and no budget carried from the previous archive either.
-		if (room >= 0 && fits(configured)) {
-			return { ...result, preserveData: withoutRetainedPromptBudget(result.preserveData) };
-		}
-		let budget = Math.max(0, Math.min(configured, room));
-		// The block's real token count drifts from its ~4 chars/token budget and adds
-		// the retained-prompts template; shrink by the overshoot until it fits.
-		for (let attempt = 0; budget > 0; attempt++) {
-			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
-			if (!block) break;
-			const overshoot = this.#tokenizer.countTokens(block.text) - room;
-			if (overshoot <= 0) break;
-			budget = attempt < 3 ? Math.max(0, budget - overshoot) : 0;
-		}
-		return { ...result, preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: budget } };
-	}
-
 	/** Notice fragment for a dead-end elide tier: what was freed and where it went. */
 	#describeElideRescue(elided: number, tokensFreed: number, sink: string): string {
 		return `elided ${elided} heavy block${elided === 1 ? "" : "s"} (~${tokensFreed.toLocaleString()} tokens) to ${sink}`;
@@ -5750,17 +5726,6 @@ export class SessionMaintenance {
 			if (signal.aborted) return undefined;
 			rebuilt = snapcompact.getPreservedArchive(result.preserveData);
 			if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
-			if (band !== undefined) {
-				// The retained prompts get what the rebuilt archive leaves under the recovery band.
-				const withoutPrompts = this.#projectCompactedContextTokens({
-					summary: result.summary,
-					shortSummary: result.shortSummary,
-					tokensBefore: result.tokensBefore,
-					firstKeptEntryId: result.firstKeptEntryId,
-					preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 },
-				});
-				result = this.#withRetainedPromptBudget(result, branchEntries, Math.floor(band) - withoutPrompts);
-			}
 			tokensAfter = this.#projectCompactedContextTokens({
 				summary: result.summary,
 				shortSummary: result.shortSummary,
@@ -5794,6 +5759,7 @@ export class SessionMaintenance {
 				preserveData: result.preserveData,
 				method: "snapcompact",
 				tokensAfter,
+				userWords: this.#userWordsAtLeaf({ ...result, method: "snapcompact" }),
 			},
 		);
 		this.#host.persistEvalStateContext();
@@ -6779,7 +6745,7 @@ export class SessionMaintenance {
 							action,
 							result: frameRescueResult && {
 								...frameRescueResult,
-								preserveData: stripSnapcompactState(frameRescueResult.preserveData),
+								preserveData: snapcompact.stripPreservedArchive(frameRescueResult.preserveData),
 							},
 							aborted: false,
 							willRetry: false,
@@ -7619,7 +7585,7 @@ export class SessionMaintenance {
 			firstKeptEntryId: args.firstKeptEntryId,
 			tokensBefore: args.tokensBefore,
 			details: args.details,
-			preserveData: stripSnapcompactState(args.preserveData),
+			preserveData: snapcompact.stripPreservedArchive(args.preserveData),
 			...(args.providerReplayThroughEntryId
 				? { providerReplayThroughEntryId: args.providerReplayThroughEntryId }
 				: {}),

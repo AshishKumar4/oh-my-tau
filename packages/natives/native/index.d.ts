@@ -5409,50 +5409,6 @@ export interface TranscriptHeader {
 }
 
 /**
- * The newest `limit` records of `kinds` in one transcript, whole, oldest
- * first.
- *
- * # Errors
- * Rejects when the file cannot be read or the scan is cancelled.
- */
-export declare function transcriptMessages(options: TranscriptMessagesOptions): Promise<Array<TranscriptRecord>>
-
-/** Options for [`transcript_messages`]. */
-export interface TranscriptMessagesOptions {
-  path: string
-  /** Kinds kept; all when omitted. */
-  kinds?: Array<TranscriptRecordKind>
-  since?: number
-  until?: number
-  /** Newest records returned at most. */
-  limit: number
-  signal?: unknown
-}
-
-/** One transcript record, whole. */
-export interface TranscriptRecord {
-  entry?: string
-  at: number
-  kind: TranscriptRecordKind
-  /** Message or result text; `null` for calls. */
-  text?: string
-  tool?: string
-  callId?: string
-  /** Arguments of a call as a JSON object. */
-  args?: string
-  isError?: boolean
-}
-
-/** Kind of a transcript record. */
-export declare enum TranscriptRecordKind {
-  User = 'user',
-  Assistant = 'assistant',
-  Thinking = 'thinking',
-  Call = 'call',
-  Result = 'result',
-}
-
-/**
  * Regex dialect of a scan: the grep tool's (Rust `regex`, PCRE2 for
  * look-around and back-references).
  */

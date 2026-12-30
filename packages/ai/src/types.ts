@@ -1503,6 +1503,11 @@ export interface UserMessage {
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/**
+	 * Id of the session that wrote this message in the user's voice (a supervisor). The model never sees it; readers
+	 * of the user's own words leave such a message out.
+	 */
+	sentBy?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds

@@ -1193,6 +1193,11 @@ export interface CreateAgentSessionOptions {
 	 */
 	autoTitle?: boolean;
 	/**
+	 * Have a small model judge the user's messages for the block of their words a compaction keeps
+	 * (`src/session/user-words-judge.ts`). The interactive TUI and RPC set this; ignored for subagents. Default: false.
+	 */
+	judgeUserWords?: boolean;
+	/**
 	 * Hold background routing-hint compression (MCP namespace hints) until
 	 * {@link AgentSession.startHintCompression}: resolving its model composes the
 	 * whole model catalog. The interactive TUI sets this and starts it after the first frame.
@@ -6240,6 +6245,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorMcpResources: cursorMcpResources,
 			titleSystemPrompt: options.titleSystemPrompt,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
+			judgeUserWords: options.judgeUserWords === true && !isSubagentSession,
 		});
 		hasSession = true;
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.

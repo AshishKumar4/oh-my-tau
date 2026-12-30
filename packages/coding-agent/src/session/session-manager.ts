@@ -4350,6 +4350,7 @@ export class SessionManager {
 			method?: CompactionMethod;
 			providerReplayThroughEntryId?: string;
 			tokensAfter?: number;
+			userWords?: string;
 		} = {},
 	): string {
 		const entry: CompactionEntry<T> = {
@@ -4365,6 +4366,7 @@ export class SessionManager {
 			details: options.details,
 			fromExtension: options.fromExtension,
 			preserveData: options.preserveData,
+			userWords: options.userWords,
 		};
 		this.#recordEntry(entry);
 		this.#coolHistory();

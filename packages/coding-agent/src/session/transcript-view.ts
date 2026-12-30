@@ -1,13 +1,15 @@
 /**
  * Budgeted transcript views: one transcript rendered as text within a
- * character budget, at a detail chosen per kind of record. `archive.transcript`
- * renders the native scanner's records of a session file
- * ({@link renderTranscriptRecords}); `history://<id>` renders a session's
- * message array, live or loaded ({@link renderTranscriptMessages}), where
- * events outside the user–assistant exchange show as one-line notes.
+ * character budget, at a detail chosen per kind of record. `archive.transcript`,
+ * `session://<id>` and `history://<id>` render a session's messages, live or
+ * read from its file ({@link renderTranscriptMessages}), where events outside
+ * the user–assistant exchange show as one-line notes.
  *
- * Records group into turns, each opened by a user message; records before the
- * first one form turn 0. Every kind (user, assistant, thinking, call, result)
+ * Records group into turns, each opened by a request: a user message, or a
+ * `/skill:` or collab prompt. A request the user did not write themselves (one
+ * from a parent agent, an automatic continue, one another session sent in the
+ * user's voice) opens its turn as `agent:`; `user:` is the user's own words
+ * ({@link userWordsOf}). Records before the first request form turn 0. Every kind (user, assistant, thinking, call, result)
  * renders at a {@link TranscriptDetail}; back-to-back lookups (`read`, `glob`,
  * `grep`, `find`) group per tool, their paths merged into one tree of shared
  * prefixes. Kinds left to `auto` walk
@@ -17,11 +19,12 @@
  * each dropped run leaves a marker counting what it held.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
 import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import { cleanTinyMessage, stripAnsi, truncateTinyMessage } from "../tiny/message-preproc";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { previewLine } from "../utils/render-utils";
+import { userWordsOf } from "./conversation";
+import { isUserRequestMessage } from "./transcript/transcript-entry";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
 
@@ -126,6 +129,8 @@ interface TextItem {
 	kind: "user" | "assistant" | "thinking";
 	at: number;
 	text: string;
+	/** A request that is not the user's own words. */
+	byAgent?: true;
 	/** {@link text} with code and tags replaced, once a rung needs it. */
 	cleaned?: string;
 }
@@ -183,35 +188,6 @@ type ShownDetail = Exclude<TranscriptDetail, "omit">;
 /** ` · HH:MM` (with the month and day when the rendering spans days) of a record time; nothing when undated. */
 type Clock = (at: number) => string;
 
-/** One transcript's records from the native scanner, oldest first, rendered per `options`. */
-export function renderTranscriptRecords(
-	records: readonly TranscriptRecord[],
-	options: TranscriptViewOptions,
-): TranscriptView {
-	const builder = new TurnBuilder();
-	for (const record of records) {
-		const text = record.text ?? "";
-		switch (record.kind) {
-			case TranscriptRecordKind.User:
-				builder.prompt(record.at, text);
-				break;
-			case TranscriptRecordKind.Assistant:
-				builder.text("assistant", record.at, text);
-				break;
-			case TranscriptRecordKind.Thinking:
-				builder.text("thinking", record.at, text);
-				break;
-			case TranscriptRecordKind.Call:
-				builder.call(record.at, record.tool ?? "tool", record.callId, record.args ?? "{}");
-				break;
-			case TranscriptRecordKind.Result:
-				builder.result(record.at, record.tool, record.callId, text, record.isError === true);
-				break;
-		}
-	}
-	return renderTurns(builder.turns, options);
-}
-
 /**
  * A session's message array, live or loaded read-only, rendered per
  * `options`: user and assistant messages as with the scanner's records, other
@@ -224,12 +200,13 @@ export function renderTranscriptMessages(
 	const builder = new TurnBuilder();
 	for (const message of messages) {
 		const at = message.timestamp;
+		if (isUserRequestMessage(message)) {
+			const words = userWordsOf(message);
+			const text = words?.text ?? (message.role === "user" ? contentToText(message.content).trim() : "");
+			if (text) builder.prompt(at, text, words === undefined);
+			continue;
+		}
 		switch (message.role) {
-			case "user": {
-				const text = contentToText(message.content).trim();
-				if (text) builder.prompt(at, text);
-				break;
-			}
 			case "developer": {
 				const text = contentToText(message.content).trim();
 				if (text) builder.note(at, `[developer] ${text}`);
@@ -280,10 +257,10 @@ class TurnBuilder {
 	#calls = new Map<string, CallItem>();
 	#prompts = 0;
 
-	/** A user message, opening the next turn. */
-	prompt(at: number, text: string): void {
+	/** A request, opening the next turn. */
+	prompt(at: number, text: string, byAgent: boolean): void {
 		this.turns.push({ number: ++this.#prompts, items: [] });
-		this.#add({ kind: "user", at, text });
+		this.#add(byAgent ? { kind: "user", at, text, byAgent } : { kind: "user", at, text });
 	}
 
 	text(kind: "assistant" | "thinking", at: number, text: string): void {
@@ -434,7 +411,7 @@ function* blocksOf(turns: readonly Turn[], detail: TranscriptDetails, clock: Clo
 function promptBlock(turn: Turn, item: TextItem, level: TranscriptDetail, clock: Clock): Block {
 	const head = `#${turn.number}${clock(item.at)}`;
 	return {
-		text: level === "omit" ? head : `${head} · user: ${textBody(item, level)}`,
+		text: level === "omit" ? head : `${head} · ${item.byAgent ? "agent" : "user"}: ${textBody(item, level)}`,
 		records: 1,
 		prompt: turn.number,
 	};
@@ -728,4 +705,86 @@ function recordsOf(calls: readonly CallItem[]): number {
 	let records = 0;
 	for (const call of calls) records += itemRecords(call);
 	return records;
+}
+
+/**
+ * Detail of a transcript URL without `?detail=` or `?budget=`: user and assistant text whole, calls one line each,
+ * thinking and results left out.
+ */
+const URL_DETAIL: TranscriptDetails = {
+	user: "full",
+	assistant: "full",
+	thinking: "omit",
+	call: "normal",
+	result: "omit",
+};
+/** Smallest `?budget=`, as for `archive.transcript`. */
+const MIN_URL_BUDGET = 500;
+
+/**
+ * The view a `history://<id>` or `session://<id>` URL asks for. Bare, it is {@link URL_DETAIL} without a budget, so
+ * `grep` and line selectors see every turn. `?detail=` takes one level (`brief`), `kind:level` pairs
+ * (`user:full,call:brief`), or both (`brief,user:full`); a level does not bring thinking back, only a `thinking:`
+ * pair does. `?budget=` caps the characters (kinds left to `auto` compact until it fits); `?turns=` picks one turn
+ * or an inclusive range (`-1`, `3,5`).
+ *
+ * @throws {Error} when a parameter is malformed.
+ */
+export function transcriptUrlView(url: URL, title: string): TranscriptViewOptions {
+	const scheme = url.protocol.replace(/:$/, "");
+	const detail = url.searchParams.get("detail");
+	const budget = url.searchParams.get("budget");
+	const turns = url.searchParams.get("turns");
+	let budgetChars = Number.POSITIVE_INFINITY;
+	if (budget !== null) {
+		budgetChars = /^\d+$/.test(budget) ? Number(budget) : Number.NaN;
+		if (!(budgetChars >= MIN_URL_BUDGET)) {
+			throw new Error(
+				`${scheme}:// budget must be a whole number of characters, at least ${MIN_URL_BUDGET}; got "${budget}"`,
+			);
+		}
+	}
+	let turnRange: number | [number, number] | undefined;
+	if (turns !== null) {
+		const match = /^(-?\d+)(?:,(-?\d+))?$/.exec(turns.trim());
+		if (!match) throw new Error(`${scheme}:// turns takes a turn or a range like 3,5 or -3,-1; got "${turns}"`);
+		turnRange = match[2] === undefined ? Number(match[1]) : [Number(match[1]), Number(match[2])];
+	}
+	return {
+		budget: budgetChars,
+		detail: detail !== null ? parseUrlDetail(detail, scheme) : budget !== null ? "auto" : URL_DETAIL,
+		turns: turnRange,
+		window: undefined,
+		title,
+	};
+}
+
+function parseUrlDetail(text: string, scheme: string): TranscriptDetailRequest {
+	const invalid = () =>
+		new Error(
+			`${scheme}:// detail takes one level (${TRANSCRIPT_LEVELS.join(", ")}), kind:level pairs with kinds ${TRANSCRIPT_KINDS.join(", ")}, or both, like brief,user:full; got "${text}"`,
+		);
+	let global: TranscriptDetail | "auto" | undefined;
+	const pinned: Partial<Record<TranscriptKind, TranscriptDetail | "auto">> = {};
+	for (const part of text.split(",")) {
+		const [name, value] = part.split(":");
+		if (value === undefined) {
+			const level = TRANSCRIPT_LEVELS.find(candidate => candidate === name);
+			if (!level || global) throw invalid();
+			global = level;
+			continue;
+		}
+		const kind = TRANSCRIPT_KINDS.find(candidate => candidate === name);
+		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
+		if (!kind || !level) throw invalid();
+		pinned[kind] = level;
+	}
+	if (global && Object.keys(pinned).length === 0) return global;
+	const request: Partial<Record<TranscriptKind, TranscriptDetail | "auto">> = {};
+	for (const kind of TRANSCRIPT_KINDS) {
+		// A level does not bring thinking back; only a `thinking:` pair does.
+		const level = pinned[kind] ?? (kind === "thinking" ? undefined : global);
+		if (level && level !== "auto") request[kind] = level;
+	}
+	return request;
 }

@@ -485,6 +485,12 @@ export interface AgentSessionConfig {
 	 * RPC, ACP, SDK and subagent sessions stay unnamed. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * After each turn, have a small model judge the user's messages for the block of their words a compaction keeps,
+	 * while automatic compaction is on and the session keeps a file. The interactive TUI and RPC set this. Default:
+	 * false.
+	 */
+	judgeUserWords?: boolean;
 }
 
 /** Options for AgentSession.prompt(). */

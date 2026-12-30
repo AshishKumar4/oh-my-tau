@@ -425,6 +425,41 @@ describe("history:// protocol", () => {
 		expect(resource.notes?.join("\n")).toContain("read-only");
 	});
 
+	it("history://<id> numbers every turn of the branch, compacted ones included, and names who asked", async () => {
+		using tmp = TempDir.createSync("@history-protocol-");
+		const sessionFile = path.join(tmp.path(), "compacted.jsonl");
+		await Bun.write(
+			sessionFile,
+			sessionJsonl("compacted-session", [
+				{ type: "message", id: "u1", message: userMessage("first request before compaction") },
+				{ type: "message", id: "a1", message: assistant([{ type: "text", text: "first answer" }]) },
+				{ type: "compaction", id: "c1", summary: "summary", firstKeptEntryId: "a1", tokensBefore: 10 },
+				{
+					type: "message",
+					id: "u2",
+					message: { ...userMessage("parent agent task", 3), attribution: "agent" },
+				},
+				{ type: "message", id: "a2", message: assistant([{ type: "text", text: "second answer" }]) },
+			]),
+		);
+		AgentRegistry.global().register({
+			id: "Compacted",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile,
+			status: "parked",
+		});
+
+		const whole = await InternalUrlRouter.instance().resolve("history://Compacted");
+		expect(whole.content).toContain("2 turns");
+		expect(whole.content).toMatch(/#1 · [^\n]*user: first request before compaction/);
+		expect(whole.content).toMatch(/#2 · [^\n]*agent: parent agent task/);
+		const first = await InternalUrlRouter.instance().resolve("history://Compacted?turns=1");
+		expect(first.content).toContain("first answer");
+		expect(first.content).not.toContain("second answer");
+	});
+
 	it("rejects an unknown id with the list of known agents", async () => {
 		registerLive();
 
