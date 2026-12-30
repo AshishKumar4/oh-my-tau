@@ -616,7 +616,7 @@ import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost, type ContextReader } from "./session-stats";
 import type { AiuTotals } from "./aiu-billing";
-import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import { SubagentTreeSpend, sessionTreeAiu } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
@@ -1392,6 +1392,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#advisorCostRestore: Promise<void> = Promise.resolve();
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSubagentTreeSpend}. */
 	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
+	/** The tree roll-up, weighing an agent again only when it changes; see {@link getSubagentTreeSpend}. */
+	readonly #subagentTreeSpend = new SubagentTreeSpend();
 	/** The current root's persisted-subagent registration; see {@link hydratePersistedSubagents}. */
 	#subagentHydration: { root: string; promise: Promise<void> } | undefined;
 	/** Live subagent observers of the host; see {@link attachSubagentObservers}. */
@@ -7812,6 +7814,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#userWordsJudge.dispose();
+		this.#subagentTreeSpend.dispose();
 		this.#stopJudgingOnNavigation();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
@@ -17586,8 +17589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	getSubagentTreeSpend(): AgentTreeSpend {
 		const tools = this.#evalToolSession;
 		const isMain = (tools?.taskDepth ?? 0) === 0 && tools?.getRootSessionId?.() === undefined;
-		return sumSubagentTreeCost({
-			refs: AgentRegistry.global().list(),
+		return this.#subagentTreeSpend.read(AgentRegistry.global(), {
 			observers: this.#subagentObservers,
 			rootSessionFile: this.sessionFile,
 			rootSessionId: isMain ? this.sessionManager.getSessionId() : undefined,

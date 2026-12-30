@@ -4022,8 +4022,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#getActiveSubagentDescriptions(): string[] {
-		return this.#observerRegistry.getSessions().flatMap(session => {
-			if (session.kind !== "subagent" || session.status !== "active") return [];
+		return this.#observerRegistry.getActiveSubagents().flatMap(session => {
 			const candidate =
 				session.description?.trim() || session.progress?.description?.trim() || session.label?.trim();
 			return candidate ? [candidate] : [];
@@ -4175,7 +4174,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const entries =
 			mode === "off"
 				? []
-				: subagentEntries(this.#observerRegistry.getSessions(), cfgTaskShowResolvedModelBadge.get(settings));
+				: subagentEntries(this.#observerRegistry.getActiveSubagents(), cfgTaskShowResolvedModelBadge.get(settings));
 		batch(() => {
 			hud.entries.set(entries);
 			hud.expanded.set(this.#pinnedHudOverride ?? mode === "full");

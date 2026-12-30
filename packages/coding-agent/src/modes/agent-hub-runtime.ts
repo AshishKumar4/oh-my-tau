@@ -1,6 +1,11 @@
 import * as fs from "node:fs";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
-import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
+import {
+	type AgentCostSnapshot,
+	type AgentTreeSpend,
+	aggregateCost,
+	settledCost,
+} from "./view-model/overlays/agent-hub-projection";
 import type { AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
 import { AgentActivityIndex } from "../activity";
@@ -9,6 +14,7 @@ import type { Settings } from "../config/settings";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { RegistryProjection } from "../registry/registry-projection";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { UsageStatistics } from "../session/session-entries";
@@ -80,6 +86,76 @@ export function createAgentHubRuntime(
 	};
 }
 
+/** What a subagent tree's spend is summed over, and how; see {@link sumSubagentTreeCost}. */
+export interface SubagentTreeScope {
+	observers?: SessionObserverRegistry;
+	rootSessionFile: string | undefined;
+	/** Id of the main session whose tree is summed; undefined for a subagent's own tree. */
+	rootSessionId?: string;
+	sessionCosts: WeakMap<object, AgentCostSnapshot>;
+}
+
+/**
+ * What one ref adds to a tree's spend: a settled amount, which changes only with the ref (see {@link settledCost}),
+ * or a ref read each time: one with a session, one whose cost observer progress may still set, and one only an
+ * observer ties to the tree.
+ */
+type TreeShare = { kind: "settled"; spend: AgentTreeSpend } | { kind: "live"; ref: AgentRef; whileObserved: boolean };
+
+/**
+ * Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under its own id, not `MAIN_AGENT_ID`. A root
+ * and its advisors are billed apart from the tree, and a root's transcript always belongs to itself. A `main` session
+ * that names this tree's root (a security scan) is a member, not a root.
+ */
+function treeRootIds(refs: readonly AgentRef[], rootSessionId: string | undefined): Set<string> {
+	const mainIds = new Set([MAIN_AGENT_ID]);
+	for (const ref of refs) {
+		if (ref.kind === "main" && (rootSessionId === undefined || ref.history?.rootSessionId !== rootSessionId)) {
+			mainIds.add(ref.id);
+		}
+	}
+	return mainIds;
+}
+
+/** What `ref` adds to the tree of `scope`, undefined when it is no member; see {@link sumSubagentTreeCost}. */
+function treeShare(ref: AgentRef, scope: SubagentTreeScope, mainIds: ReadonlySet<string>): TreeShare | undefined {
+	if (mainIds.has(ref.id)) return undefined;
+	if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) return undefined;
+	const { rootSessionFile, rootSessionId } = scope;
+	const refRootSessionId = ref.history?.rootSessionId;
+	if (rootSessionId === undefined || refRootSessionId === undefined) {
+		// A file-less ref belongs while this session's observer tracks it: that is read each time.
+		if (!ref.sessionFile) return { kind: "live", ref, whileObserved: true };
+		if (!rootSessionFile || !isSessionTreeRef(ref, rootSessionFile)) return undefined;
+	} else if (refRootSessionId !== rootSessionId) {
+		return undefined;
+	}
+	const spend = settledCost(ref, scope.sessionCosts);
+	return spend ? { kind: "settled", spend } : { kind: "live", ref, whileObserved: false };
+}
+
+/** The spend of the live shares, read now: one that belongs only while observed counts while the observer tracks it. */
+function liveSpend(shares: Iterable<Extract<TreeShare, { kind: "live" }>>, scope: SubagentTreeScope): AgentTreeSpend {
+	const rows: AgentRef[] = [];
+	const observedById = new Map<string, ObservableSession>();
+	for (const { ref, whileObserved } of shares) {
+		const observed = scope.observers?.getSession(ref.id);
+		if (observed) observedById.set(ref.id, observed);
+		if (observed || !whileObserved) rows.push(ref);
+	}
+	return aggregateCost({ rows, observedById, sessionCosts: scope.sessionCosts });
+}
+
+function addSpend(total: AgentTreeSpend, spend: AgentTreeSpend, sign: 1 | -1 = 1): void {
+	total.cost += sign * spend.cost;
+	total.aiu.nano += sign * spend.aiu.nano;
+	total.aiu.unknownCalls += sign * spend.aiu.unknownCalls;
+}
+
+function noSpend(): AgentTreeSpend {
+	return { cost: 0, aiu: { nano: 0, unknownCalls: 0 } };
+}
+
 /**
  * Agent Hub spend (dollars and AI credits) for the main session's subagent tree
  * (descendants included). Excludes the main session's own advisors, which the
@@ -92,43 +168,92 @@ export function createAgentHubRuntime(
  * file-less one counts only while this session's observer tracks it, so
  * without `observers` only transcript-backed refs count.
  */
-export function sumSubagentTreeCost(args: {
-	refs: readonly AgentRef[];
-	observers?: SessionObserverRegistry;
-	rootSessionFile: string | undefined;
-	/** Id of the main session whose tree is summed; undefined for a subagent's own tree. */
-	rootSessionId?: string;
-	sessionCosts: WeakMap<object, AgentCostSnapshot>;
-}): AgentTreeSpend {
-	const { observers, rootSessionFile, rootSessionId, sessionCosts } = args;
-	const rows: AgentRef[] = [];
-	const observedById = new Map<string, ObservableSession>();
-	// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
-	// its own id, not `MAIN_AGENT_ID`. A root and its advisors are billed apart
-	// from the tree, and a root's transcript always belongs to itself. A `main`
-	// session that names this tree's root (a security scan) is a member, not a root.
-	const mainIds = new Set([MAIN_AGENT_ID]);
+export function sumSubagentTreeCost(args: SubagentTreeScope & { refs: readonly AgentRef[] }): AgentTreeSpend {
+	const mainIds = treeRootIds(args.refs, args.rootSessionId);
+	const total = noSpend();
+	const live: Extract<TreeShare, { kind: "live" }>[] = [];
 	for (const ref of args.refs) {
-		if (ref.kind === "main" && (rootSessionId === undefined || ref.history?.rootSessionId !== rootSessionId)) {
-			mainIds.add(ref.id);
+		const share = treeShare(ref, args, mainIds);
+		if (share?.kind === "settled") addSpend(total, share.spend);
+		else if (share) live.push(share);
+	}
+	addSpend(total, liveSpend(live, args));
+	return total;
+}
+
+/**
+ * {@link sumSubagentTreeCost} kept as the registry reports changes: a long session's registry holds every agent it
+ * ever had (thousands), and the status line reads the sum at every event. A ref is weighed again only when it
+ * changes; the refs with a live session are read each time.
+ */
+export class SubagentTreeSpend {
+	#projection: RegistryProjection<TreeShare> | undefined;
+	#unsubscribeRoots: (() => void) | undefined;
+	#scope: SubagentTreeScope | undefined;
+	#mainIds: ReadonlySet<string> = new Set();
+	#rootsChanged = true;
+	#settled = noSpend();
+	readonly #live = new Map<AgentRef, Extract<TreeShare, { kind: "live" }>>();
+	#disposed = false;
+
+	/** The tree's spend in `registry` under `scope`; once disposed, summed anew without keeping anything. */
+	read(registry: AgentRegistryApi, scope: SubagentTreeScope): AgentTreeSpend {
+		if (this.#disposed) return sumSubagentTreeCost({ refs: registry.list(), ...scope });
+		let projection = this.#projection;
+		if (projection?.registry !== registry) {
+			this.#detach();
+			projection = new RegistryProjection<TreeShare>(
+				registry,
+				ref => (this.#scope ? treeShare(ref, this.#scope, this.#mainIds) : undefined),
+				(before, after) => this.#changed(before, after),
+			);
+			this.#projection = projection;
+			// Another root's registration changes who is a root, for every ref.
+			this.#unsubscribeRoots = registry.onChange(event => {
+				if (event.ref.kind === "main") this.#rootsChanged = true;
+			});
 		}
+		const previous = this.#scope;
+		if (
+			this.#rootsChanged ||
+			previous === undefined ||
+			previous.rootSessionFile !== scope.rootSessionFile ||
+			previous.rootSessionId !== scope.rootSessionId ||
+			previous.sessionCosts !== scope.sessionCosts
+		) {
+			this.#rootsChanged = false;
+			this.#mainIds = treeRootIds(registry.list(), scope.rootSessionId);
+			projection.reset();
+		}
+		this.#scope = scope;
+		projection.refresh();
+		const total = noSpend();
+		addSpend(total, this.#settled);
+		addSpend(total, liveSpend(this.#live.values(), scope));
+		return total;
 	}
-	for (const ref of args.refs) {
-		if (mainIds.has(ref.id)) continue;
-		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
-		const observed = observers?.getSession(ref.id);
-		const refRootSessionId = ref.history?.rootSessionId;
-		const inTree =
-			rootSessionId !== undefined && refRootSessionId !== undefined
-				? refRootSessionId === rootSessionId
-				: ref.sessionFile
-					? Boolean(rootSessionFile) && isSessionTreeRef(ref, rootSessionFile)
-					: observed !== undefined;
-		if (!inTree) continue;
-		rows.push(ref);
-		if (observed) observedById.set(ref.id, observed);
+
+	dispose(): void {
+		this.#disposed = true;
+		this.#detach();
 	}
-	return aggregateCost({ rows, observedById, sessionCosts });
+
+	#detach(): void {
+		this.#projection?.dispose();
+		this.#projection = undefined;
+		this.#unsubscribeRoots?.();
+		this.#unsubscribeRoots = undefined;
+		this.#rootsChanged = true;
+		this.#settled = noSpend();
+		this.#live.clear();
+	}
+
+	#changed(before: TreeShare | undefined, after: TreeShare | undefined): void {
+		if (before?.kind === "settled") addSpend(this.#settled, before.spend, -1);
+		else if (before) this.#live.delete(before.ref);
+		if (after?.kind === "settled") addSpend(this.#settled, after.spend);
+		else if (after) this.#live.set(after.ref, after);
+	}
 }
 
 /**
