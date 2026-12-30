@@ -631,12 +631,16 @@ impl Conversation {
 		self.outbox.iter().any(|message| message.problem.is_none() && !message.taken)
 	}
 
-	/// Nothing is on its way out, and nothing waits to go.
 	/// Nothing is on its way out, nothing waits to go, and no request of the app waits for its answer: a change of a
-	/// waiting message, a take back, a whole entry or a page above. The app may close the session when it is not shown;
-	/// one closed before an answer would never hear it.
+	/// waiting message, from its save on, a take back, or a page above it asked for. The app may close the session when
+	/// it is not shown; one closed before an answer would never tell the app.
 	pub fn is_settled(&self) -> bool {
-		self.delivery == Delivery::Idle && !self.is_sending() && self.edits_saving.is_empty() && self.purposes.values().all(|purpose| *purpose == Purpose::Follow)
+		let asked = |purpose: &Purpose| match purpose {
+			Purpose::Edit { .. } | Purpose::Remove { .. } => true,
+			Purpose::History { requests, .. } => !requests.is_empty(),
+			Purpose::Follow | Purpose::Prompt | Purpose::Whole { .. } => false,
+		};
+		self.delivery == Delivery::Idle && !self.is_sending() && self.edits_saving.is_empty() && !self.purposes.values().any(asked)
 	}
 
 	/// The pictures of a message sent from here, while the app has them: the computer's copy leaves them out.

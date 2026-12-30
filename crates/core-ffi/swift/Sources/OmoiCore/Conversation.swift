@@ -265,8 +265,10 @@ public final class Conversation {
 		guard let platform else { return }
 		switch effect {
 		case .save(let conversation, let save, let bytes):
+			// Heard in order with what the connection told meanwhile: a session closed before the save was written is
+			// closed by then, and a change saved with it does not go.
 			platform.save(bytes, of: conversation) { [weak self] why in
-				self?.act { core in why.map { core.notSaved(save: save, why: $0) } ?? core.saved(save: save) }
+				self?.inOrder { core in why.map { core.notSaved(save: save, why: $0) } ?? core.saved(save: save) }
 			}
 		case .note(let pid, let bytes): platform.note(bytes, of: pid)
 		case .forgetNote(let pid): platform.forgetNote(of: pid)

@@ -81,8 +81,9 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 }
 
 /// What the user does acts on the conversation they see: a frame read but not shown yet changes nothing of it. A
-/// message sent while the terminal's next conversation is on its way goes to the one it was written in (review, P0).
-@Test @MainActor func aMessageGoesToTheConversationItWasWrittenIn() async throws {
+/// message sent while the terminal's next conversation is on its way is kept with the one it was written in, and never
+/// goes to the next (review, P0).
+@Test @MainActor func aMessageStaysWithTheConversationItWasWrittenIn() async throws {
 	let memory = Memory()
 	let conversation = Conversation(pid: 1, sessionId: "a", found: .nothing, platform: memory)
 	conversation.setTakesMessages(true)
@@ -90,11 +91,11 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	await conversation.caughtUp()
 	conversation.read(carried(#"{"type":"status","status":{"sessionId":"b"}}"#))
 	conversation.send("for a")
-	let prompt = try #require(memory.commands.last)
-	#expect(prompt.contains(#""message":"for a""#) && prompt.contains(#""sessionId":"a""#))
 	#expect(memory.files["a"].map { String(decoding: $0, as: UTF8.self).contains("for a") } == true)
 	await conversation.caughtUp()
 	#expect(conversation.sessionId == "b")
+	#expect(memory.commands.allSatisfy { !$0.contains("for a") || $0.contains(#""sessionId":"a""#) })
+	#expect(memory.files["a"].map { String(decoding: $0, as: UTF8.self).contains("for a") } == true)
 }
 
 /// A tool's output shows while it runs, and goes once its result is an entry, or a new page leaves it behind (review,
