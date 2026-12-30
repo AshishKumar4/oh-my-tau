@@ -164,22 +164,34 @@ export class SessionObserverRegistry {
 	}
 
 	getSessions(): ObservableSession[] {
-		const sessions = [...this.#sessions.values()];
-		sessions.sort((a, b) => {
-			if (a.kind === "main" && b.kind !== "main") return -1;
-			if (b.kind === "main" && a.kind !== "main") return 1;
-			if (a.kind === "main" || b.kind === "main") return 0;
+		return [...this.#sessions.values()].sort((a, b) => this.#compare(a, b));
+	}
 
-			const groupDiff = this.#getGroupOrder(a) - this.#getGroupOrder(b);
-			if (groupDiff !== 0) return groupDiff;
+	/**
+	 * The subagents running now, in the order {@link getSessions} shows them: a long session tracks every subagent it
+	 * ever had, and the HUD redraws at every event.
+	 */
+	getActiveSubagents(): ObservableSession[] {
+		const active: ObservableSession[] = [];
+		for (const session of this.#sessions.values()) {
+			if (session.kind === "subagent" && session.status === "active") active.push(session);
+		}
+		return active.sort((a, b) => this.#compare(a, b));
+	}
 
-			const aIndex = a.index ?? Number.MAX_SAFE_INTEGER;
-			const bIndex = b.index ?? Number.MAX_SAFE_INTEGER;
-			if (aIndex !== bIndex) return aIndex - bIndex;
+	#compare(a: ObservableSession, b: ObservableSession): number {
+		if (a.kind === "main" && b.kind !== "main") return -1;
+		if (b.kind === "main" && a.kind !== "main") return 1;
+		if (a.kind === "main" || b.kind === "main") return 0;
 
-			return this.#getStableOrder(a) - this.#getStableOrder(b);
-		});
-		return sessions;
+		const groupDiff = this.#getGroupOrder(a) - this.#getGroupOrder(b);
+		if (groupDiff !== 0) return groupDiff;
+
+		const aIndex = a.index ?? Number.MAX_SAFE_INTEGER;
+		const bIndex = b.index ?? Number.MAX_SAFE_INTEGER;
+		if (aIndex !== bIndex) return aIndex - bIndex;
+
+		return this.#getStableOrder(a) - this.#getStableOrder(b);
 	}
 
 	getActiveSubagentCount(): number {

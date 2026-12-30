@@ -376,6 +376,18 @@ describe("useless results", () => {
 		if (pruned) expect(result.tokensSaved).toBeGreaterThan(0);
 	});
 
+	test("waits while the cache is warm until what it frees reaches minimumSavings, and goes at the idle flush", () => {
+		const pass = (minimumSavings: number, now: number) => {
+			const pair = uselessPair(NO_MATCH_TEXT, T0);
+			const { prunedCount } = stalePass(pair, { pruneUseless: true, minimumSavings, now });
+			return { prunedCount, text: resultText(pair[1]) };
+		};
+		const saved = stalePass(uselessPair(NO_MATCH_TEXT, T0), { pruneUseless: true, now: T0 + 1_000 }).tokensSaved;
+		expect(pass(saved + 1, T0 + 1_000)).toEqual({ prunedCount: 0, text: NO_MATCH_TEXT });
+		expect(pass(saved, T0 + 1_000)).toEqual({ prunedCount: 1, text: USELESS_NOTICE });
+		expect(pass(saved + 1, T0 + 31 * MIN)).toEqual({ prunedCount: 1, text: USELESS_NOTICE });
+	});
+
 	test("(g) a result both superseded and useless gets the supersede notice", () => {
 		const { entries, results } = reads("src/foo.ts", "src/foo.ts");
 		resultMessage(results[0]!).useless = true;

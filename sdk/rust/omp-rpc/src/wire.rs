@@ -845,6 +845,8 @@ pub struct UserMessage {
 	pub live_steered: Option<bool>,
 	pub history_rewrite_at: Option<f64>,
 	pub attribution: Option<Attribution>,
+	/// The client's id of the message it sent as this one (`prompt`'s `submission`).
+	pub submission: Option<String>,
 	pub provider_payload: Option<Map<String, Value>>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
@@ -877,6 +879,9 @@ impl Serialize for UserMessage {
 		if let Some(value) = &self.attribution {
 			map.serialize_entry("attribution", value)?;
 		}
+		if let Some(value) = &self.submission {
+			map.serialize_entry("submission", value)?;
+		}
 		if let Some(value) = &self.provider_payload {
 			map.serialize_entry("providerPayload", value)?;
 		}
@@ -890,6 +895,7 @@ impl Serialize for UserMessage {
 				"liveSteered" if self.live_steered.is_some() => continue,
 				"historyRewriteAt" if self.history_rewrite_at.is_some() => continue,
 				"attribution" if self.attribution.is_some() => continue,
+				"submission" if self.submission.is_some() => continue,
 				"providerPayload" if self.provider_payload.is_some() => continue,
 				_ => {}
 			}
@@ -911,6 +917,7 @@ impl<'de> Deserialize<'de> for UserMessage {
 			live_steered: take(&mut extra, "liveSteered"),
 			history_rewrite_at: take(&mut extra, "historyRewriteAt"),
 			attribution: take(&mut extra, "attribution"),
+			submission: take(&mut extra, "submission"),
 			provider_payload: take(&mut extra, "providerPayload"),
 			extra,
 		})
@@ -3028,7 +3035,7 @@ pub struct GoalModeState {
 }
 
 /// Outcome of every `goal` op; both fields are null when the session has no goal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GoalResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub goal: Option<Goal>,
@@ -3143,6 +3150,9 @@ pub struct SessionState {
 	pub session_file: Option<String>,
 	#[serde(rename = "sessionName", default, skip_serializing_if = "Option::is_none")]
 	pub session_name: Option<String>,
+	/// Where the session works now; older sessions leave it out.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cwd: Option<String>,
 	#[serde(rename = "autoCompactionEnabled", default = "default_session_state_auto_compaction_enabled")]
 	pub auto_compaction_enabled: bool,
 	#[serde(rename = "fastModeEnabled", default = "default_session_state_fast_mode_enabled")]
@@ -3524,7 +3534,7 @@ pub struct MessagesPage {
 	pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SlashCommandInput {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub hint: Option<String>,
@@ -3613,13 +3623,35 @@ pub struct FollowGoal {
 	pub status: GoalStatus,
 }
 
-/// What a phone shows of a session around its transcript; a field without a value is absent.
+/// A message the session took and that is not in the conversation yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowTaken {
+	pub submission: String,
+	/// A label for it: the first line the client sent, of 200 characters at most; empty for images alone. The number is what counts.
+	pub text: String,
+}
+
+/// A message waiting for the agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowWaiting {
+	/// A label, as `taken` has: its first line, of 200 characters at most.
+	pub text: String,
+	pub kind: FollowWaitingKind,
+	/// The client's number of it; absent for one typed in the terminal or sent without one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
+}
+
+/// What a phone shows of a session around its transcript; a field without a value is absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FollowStatus {
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub title: Option<String>,
+	/// Where it works now: a `/move` changes it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cwd: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<FollowModel>,
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
@@ -3637,6 +3669,9 @@ pub struct FollowStatus {
 	/// Rounded, so that it changes seldom.
 	#[serde(rename = "contextPercent", default, skip_serializing_if = "Option::is_none")]
 	pub context_percent: Option<i64>,
+	/// Prompt tokens read from the cache over the session, in percent to two places: the status line's `cache_hit`. Absent until one was read.
+	#[serde(rename = "cacheHitPercent", default, skip_serializing_if = "Option::is_none")]
+	pub cache_hit_percent: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub steering: Option<Vec<String>>,
 	#[serde(rename = "followUp", default, skip_serializing_if = "Option::is_none")]
@@ -3645,9 +3680,12 @@ pub struct FollowStatus {
 	pub todos: Option<Vec<TodoPhase>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal: Option<FollowGoal>,
-	/// Every running agent and the last ones that ended.
+	/// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agents: Option<Vec<FollowAgent>>,
+	/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
+	#[serde(rename = "agentsGone", default, skip_serializing_if = "Option::is_none")]
+	pub agents_gone: Option<Vec<String>>,
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
 	/// US dollars, to the cent.
@@ -3655,6 +3693,15 @@ pub struct FollowStatus {
 	pub cost: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub retry: Option<FollowRetry>,
+	/// Every message waiting for the agent, once, in the order it takes them (steering first, then follow-ups, those held aside included), with its number where it has one: one list for what `steering`, `followUp` and `taken` tell apart. Absent when nothing waits.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting: Option<Vec<FollowWaiting>>,
+	/// What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub taken: Option<Vec<FollowTaken>>,
+	/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub asking: Option<bool>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -3674,6 +3721,9 @@ pub struct FollowSnapshot {
 	/// The reply being written: the frames that told of it so far, or of its end.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reply: Option<Vec<LiveFrame>>,
+	/// From `omp remote`, for an `early` follow: from here on a status frame's `agents` holds only the agents that changed or came, by `id`, and `agentsGone` the ids that left; this snapshot holds them whole.
+	#[serde(rename = "agentChanges", default, skip_serializing_if = "Option::is_none")]
+	pub agent_changes: Option<bool>,
 }
 
 /// Another conversation is on screen now, or this one was rewound.
@@ -3936,17 +3986,20 @@ pub struct LogoutAccountLink {
 	pub url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffResult {
 	#[serde(rename = "savedPath", default, skip_serializing_if = "Option::is_none")]
 	pub saved_path: Option<String>,
 }
 
 /// `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PromptAck {
 	#[serde(rename = "agentInvoked", default, skip_serializing_if = "Option::is_none")]
 	pub agent_invoked: Option<bool>,
+	/// A numbered message (`submission`) that an interrupt or a session change sent after it reached first: the session did not take it, and never will.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cancelled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -4084,7 +4137,7 @@ impl NotifyType {
 	}
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AgentStartEvent {
 	/// Calls of an unpaired assistant tail a continued run executes before its first model request.
 	#[serde(rename = "resumedToolCallIds", default, skip_serializing_if = "Option::is_none")]
@@ -4113,7 +4166,7 @@ pub struct AgentEndEvent {
 	pub coverage: Option<Map<String, Value>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TurnStartEvent {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4217,7 +4270,7 @@ pub struct AutoCompactionEndEvent {
 }
 
 /// A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ManualCompactionStartEvent {
 	/// The `/compact <mode>` subcommand, when one was given.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4306,16 +4359,16 @@ pub struct RetryFallbackSucceededEvent {
 	pub role: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ModelChangedEvent {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ConfigWarningsChangedEvent {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AdvisorCostChangedEvent {}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AdvisorYieldedEvent {}
 
 /// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
@@ -4332,7 +4385,7 @@ pub struct TodoReminderEvent {
 	pub max_attempts: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TodoAutoClearEvent {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4349,7 +4402,7 @@ pub struct NoticeEvent {
 }
 
 /// The effective thinking level changed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ThinkingLevelChangedEvent {
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<ThinkingLevel>,
@@ -4362,7 +4415,7 @@ pub struct ThinkingLevelChangedEvent {
 }
 
 /// Goal mode changed, by a host `goal` command or the agent's `goal` tool.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GoalUpdatedEvent {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub goal: Option<Goal>,
@@ -4519,7 +4572,7 @@ impl<'de> Deserialize<'de> for RpcAgentEvent {
 }
 
 /// First frame after startup; transport fields are absent on servers without protocol v2.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ReadyEvent {
 	#[serde(rename = "protocolVersion", default, skip_serializing_if = "Option::is_none")]
 	pub protocol_version: Option<i64>,
@@ -4532,6 +4585,15 @@ pub struct ReadyEvent {
 	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
 	pub supports_bash_exclude_from_context: Option<bool>,
+	/// `supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.
+	#[serde(rename = "supportsSupervision", default, skip_serializing_if = "Option::is_none")]
+	pub supports_supervision: Option<bool>,
+	/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
+	#[serde(rename = "supportsRemoveWaitingMessage", default, skip_serializing_if = "Option::is_none")]
+	pub supports_remove_waiting_message: Option<bool>,
+	/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
+	#[serde(rename = "supportsEditQueuedMessage", default, skip_serializing_if = "Option::is_none")]
+	pub supports_edit_queued_message: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -4588,7 +4650,7 @@ pub struct PromptResultEvent {
 }
 
 /// The session went quiet: the last run yielded and no background work can wake it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionSettledEvent {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4761,7 +4823,7 @@ pub struct LiveTranscriptEvent {
 }
 
 /// Sent exactly once when a live session ends; `error` carries the failure cause.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveEndEvent {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub error: Option<String>,
@@ -4826,7 +4888,7 @@ pub struct SessionInfoUpdateEvent {
 }
 
 /// A builtin slash command changed the model configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ConfigUpdateEvent {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<ModelInfo>,
@@ -5914,6 +5976,9 @@ pub struct PromptParams {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5922,6 +5987,9 @@ pub struct SteerParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5930,12 +5998,70 @@ pub struct FollowUpParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignParams {
+	pub supervisor: String,
+	pub conversation: String,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignResult {
+	pub token: String,
+	pub since: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseReleaseParams {
+	pub supervisor: String,
+	pub conversation: String,
+	pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayParams {
+	pub supervisor: String,
+	pub token: String,
+	pub conversation: String,
+	pub message: String,
+	pub submission: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub read: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageParams {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageResult {
+	pub edited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveQueuedMessageParams {
 	pub message: String,
 	pub queue: QueuedMessageQueue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoveWaitingMessageParams {
+	/// The number the client sent the message with.
+	pub submission: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5956,7 +6082,7 @@ pub struct AbortAndDeliverQueueResult {
 	pub aborted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct NewSessionParams {
 	#[serde(rename = "parentSession", default, skip_serializing_if = "Option::is_none")]
 	pub parent_session: Option<String>,
@@ -5970,7 +6096,7 @@ pub struct ClearContextResult {
 	pub dropped_count: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OpenSessionParams {
 	#[serde(rename = "sessionDir", default, skip_serializing_if = "Option::is_none")]
 	pub session_dir: Option<String>,
@@ -6031,13 +6157,13 @@ pub struct GetAvailableCommandsResult {
 	pub commands: Vec<AvailableSlashCommand>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetEntriesParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub since: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetHistoryPageParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub before: Option<String>,
@@ -6054,12 +6180,15 @@ pub struct GetEntryParams {
 	pub entry_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FollowParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
+	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub early: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6104,7 +6233,7 @@ pub struct SetSubagentSubscriptionResult {
 	pub level: SubagentSubscriptionLevel,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SetEventFilterParams {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub events: Option<Vec<String>>,
@@ -6112,7 +6241,7 @@ pub struct SetEventFilterParams {
 	pub message_updates: Option<MessageUpdates>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SetEventFilterResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub events: Option<Vec<String>>,
@@ -6125,7 +6254,7 @@ pub struct GetSubagentsResult {
 	pub subagents: Vec<SubagentSnapshot>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetSubagentMessagesParams {
 	#[serde(rename = "subagentId", default, skip_serializing_if = "Option::is_none")]
 	pub subagent_id: Option<String>,
@@ -6156,7 +6285,7 @@ pub struct SteerSubagentParams {
 	pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveStartParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub voice: Option<String>,
@@ -6186,7 +6315,7 @@ pub struct LiveConnectResult {
 	pub sdp_answer: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveMuteParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub muted: Option<bool>,
@@ -6226,7 +6355,7 @@ pub struct GetAvailableModelsResult {
 	pub models: Vec<ModelInfo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetModelPickerParams {
 	/// Search text; blank browses every model, `provider/` limits matches to a provider.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6262,7 +6391,7 @@ pub struct SetInterruptModeParams {
 	pub mode: InterruptMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CompactParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
@@ -6307,7 +6436,7 @@ pub struct GetSessionLeaseResult {
 	pub unknown: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ExportHtmlParams {
 	#[serde(rename = "outputPath", default, skip_serializing_if = "Option::is_none")]
 	pub output_path: Option<String>,
@@ -6318,7 +6447,7 @@ pub struct ExportHtmlResult {
 	pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SwitchSessionParams {
 	#[serde(rename = "sessionPath", default, skip_serializing_if = "Option::is_none")]
 	pub session_path: Option<String>,
@@ -6336,7 +6465,7 @@ pub struct BranchParams {
 	pub entry_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ForkParams {
 	#[serde(rename = "entryId", default, skip_serializing_if = "Option::is_none")]
 	pub entry_id: Option<String>,
@@ -6367,7 +6496,7 @@ pub struct GetBranchMessagesResult {
 	pub messages: Vec<BranchMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetLastAssistantTextResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub text: Option<String>,
@@ -6378,7 +6507,7 @@ pub struct SetSessionNameParams {
 	pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct HandoffParams {
 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
 	pub custom_instructions: Option<String>,
@@ -6389,7 +6518,7 @@ pub struct GetMessagesResult {
 	pub messages: Vec<AgentMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetMessagesPageParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cursor: Option<String>,
@@ -6433,7 +6562,7 @@ pub struct LogoutParams {
 	pub credential_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LogoutResult {
 	#[serde(rename = "remainingSource", default, skip_serializing_if = "Option::is_none")]
 	pub remaining_source: Option<String>,
@@ -6447,7 +6576,7 @@ pub struct PredictWordParams {
 	pub cursor: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PredictWordResult {
 	#[serde(deserialize_with = "Deserialize::deserialize")]
 	pub suffix: Option<String>,
@@ -6476,7 +6605,7 @@ pub struct BtwResult {
 	pub record: BtwHistoryRecord,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct BtwCancelParams {
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
@@ -6713,6 +6842,24 @@ impl<'de> Deserialize<'de> for LitCompleted {
 			Ok(Self)
 		} else {
 			Err(D::Error::custom(format!("expected \"completed\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FollowWaitingKind {
+	#[serde(rename = "steering")]
+	Steering,
+	#[serde(rename = "followUp")]
+	FollowUp,
+}
+
+impl FollowWaitingKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Steering => "steering",
+			Self::FollowUp => "followUp",
 		}
 	}
 }
@@ -7049,6 +7196,9 @@ pub struct PromptCommand {
 	pub streaming_behavior: Option<StreamingBehavior>,
 	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for PromptCommand {
@@ -7068,16 +7218,18 @@ pub struct SteerCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for SteerCommand {
 	const NAME: &'static str = "steer";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = ();
+	type Output = PromptAck;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		let _ = data;
-		Ok(())
+		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 
@@ -7088,16 +7240,102 @@ pub struct FollowUpCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with "/" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submission: Option<String>,
 }
 
 impl Command for FollowUpCommand {
 	const NAME: &'static str = "follow_up";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = PromptAck;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<PromptAck>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseAssignCommand {
+	pub supervisor: String,
+	pub conversation: String,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prior: Option<String>,
+}
+
+impl Command for SuperviseAssignCommand {
+	const NAME: &'static str = "supervise_assign";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = SuperviseAssignResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SuperviseAssignResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuperviseReleaseCommand {
+	pub supervisor: String,
+	pub conversation: String,
+	pub token: String,
+}
+
+impl Command for SuperviseReleaseCommand {
+	const NAME: &'static str = "supervise_release";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = ();
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		let _ = data;
 		Ok(())
+	}
+}
+
+/// A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SupervisorSayCommand {
+	pub supervisor: String,
+	pub token: String,
+	pub conversation: String,
+	pub message: String,
+	pub submission: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub read: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item: Option<String>,
+}
+
+impl Command for SupervisorSayCommand {
+	const NAME: &'static str = "supervisor_say";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditQueuedMessageCommand {
+	/// The number the client sent the message with.
+	pub submission: String,
+	pub message: String,
+	/// Its pictures from now on: absent keeps those it has, `[]` removes them.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
+impl Command for EditQueuedMessageCommand {
+	const NAME: &'static str = "edit_queued_message";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = EditQueuedMessageResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<EditQueuedMessageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 
@@ -7110,6 +7348,23 @@ pub struct RemoveQueuedMessageCommand {
 
 impl Command for RemoveQueuedMessageCommand {
 	const NAME: &'static str = "remove_queued_message";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = RemoveQueuedMessageResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<RemoveQueuedMessageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoveWaitingMessageCommand {
+	/// The number the client sent the message with.
+	pub submission: String,
+}
+
+impl Command for RemoveWaitingMessageCommand {
+	const NAME: &'static str = "remove_waiting_message";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = RemoveQueuedMessageResult;
 
@@ -7460,6 +7715,9 @@ pub struct FollowCommand {
 	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<i64>,
+	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub early: Option<bool>,
 }
 
 impl Command for FollowCommand {

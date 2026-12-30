@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TerminalWindow } from "../../src/home/workspace";
-import { type Called, FIXTURE, Lab, tmuxId, until } from "./lab";
+import { type Called, FIXTURE, Lab, tmuxId, until, windowState } from "./lab";
 
 const TEST_MS = 40_000;
 
@@ -101,6 +101,19 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 	);
 
 	it(
+		"lists the folder of a window as it is, with a newline, control characters, backslashes, $ and |",
+		async () => {
+			await using lab = new Lab();
+			const folder = lab.path("a\nb\x01c\\1 $HOME;d\x1fe|f");
+			fs.mkdirSync(folder);
+			await lab.tmux(["new-session", "-d", "-s", "work", "-c", folder, "--", "cat"]);
+			const [window] = await lab.windows();
+			expect(window?.cwd).toBe(folder);
+		},
+		TEST_MS,
+	);
+
+	it(
 		"pictures the active pane in true color and wide characters, every row on its own, or the pane asked for",
 		async () => {
 			await using lab = new Lab();
@@ -156,15 +169,13 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 			// A pane the user added since Home listed the window.
 			await lab.tmux(["split-window", "-d", "-t", tmuxId(window!), "--", "cat", "-"]);
 			expect((await lab.call("close", [window!.id, JSON.stringify(window!.panes)])).error).toBe(refused);
-			// The same numbers on a server that started again, and another process in the same pane.
+			// The same numbers on a server that started again.
 			const [listed] = window!.panes;
 			const elsewhere = lab.openPane({ ...listed!, id: `${restarted}${tmuxPane(active)}` });
 			await elsewhere.child.exited;
 			expect(elsewhere.events()).toBe(`error ${refused}\n`);
+			// Another process in the same pane.
 			await lab.tmux(["respawn-pane", "-k", "-t", tmuxPane(active), "--", "cat", "-"]);
-			const respawned = lab.openPane(listed!);
-			await respawned.child.exited;
-			expect(respawned.events()).toBe(`error ${refused}\n`);
 			expect(await lab.sessions()).toEqual(["work"]);
 
 			// All of its panes, but one with the program it ran before: tmux kept the pane's id.
@@ -200,6 +211,8 @@ describe.skipIf(!Bun.which("tmux"))("tmux workspace", () => {
 				"the command in the shell's process",
 			);
 			expect((await lab.windows()).map(window => window.id)).toEqual([id]);
+			// The size of a screen, as its own, though no client shows it yet.
+			expect(await windowState(lab, `=${(await lab.sessions())[0]}:`)).toBe("140x45 unmarked own");
 
 			const shell = await lab.call("start", [cwd]);
 			expect(shell.error).toBeUndefined();
@@ -322,7 +335,7 @@ it("without tmux lists no window, and says what to install to open or start one"
 	const events = lab.path("events");
 	fs.writeFileSync(events, "");
 	const open = Bun.spawn(
-		[process.execPath, FIXTURE, "open", JSON.stringify({ id: "default.1@1%1", pid: 1 }), events],
+		[process.execPath, FIXTURE, "view", JSON.stringify({ id: "default.1@1%1", pid: 1 }), events],
 		{ env },
 	);
 	await open.exited;

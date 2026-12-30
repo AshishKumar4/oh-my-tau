@@ -105,6 +105,8 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** An input hook wrote it: nothing of it is the user's (`PromptOptions.typed` `""`). */
+	rewritten?: boolean;
 };
 
 /**
@@ -125,6 +127,11 @@ export type YieldCompaction = ConversationPosition & {
 export type SubmittedUserInput = {
 	text: string;
 	richText?: readonly RichTextPart[];
+	/**
+	 * What the user typed, when an input hook rewrote this plain prompt (`PromptOptions.typed`); `""` when nothing of it
+	 * is theirs (it went through a command).
+	 */
+	typed?: string;
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
 	images?: ImageContent[];
@@ -141,6 +148,10 @@ export type SubmittedUserInput = {
 	streamingBehavior?: "steer" | "followUp";
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: PromptFollowUp[];
+	/** The id a remote client gave this message (CONTRACT 3c): the session holds it as taken while it waits here. */
+	submission?: string;
+	/** The supervisor that wrote it in the user's voice (`UserMessage.sentBy`). */
+	sentBy?: string;
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -884,7 +895,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; rewritten?: boolean },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -929,6 +940,9 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			typed?: string;
+			submission?: string;
+			sentBy?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -1142,11 +1156,13 @@ export interface InteractiveModeContext {
 	/**
 	 * Queue a message for delivery only after the active agent turn would stop.
 	 * `detached` is a submission whose draft already left the editor: its attachments
-	 * are queued and its text is restored if queueing fails.
+	 * are queued and its text is restored if queueing fails. `rewritten` when an input hook wrote the command: nothing
+	 * of what it queues is the user's.
 	 */
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		rewritten?: boolean,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
@@ -1229,7 +1245,8 @@ export interface InteractiveModeContext {
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
-	setLoopPrompt(prompt: string): void;
+	/** `typed` is what the prompt's submission carried when an input hook wrote it; each repetition carries it too. */
+	setLoopPrompt(prompt: string, typed?: string): void;
 	armLoopAutoSubmit(): void;
 	disableLoopMode(message?: string): void;
 	cancelGoalContinuation(): void;

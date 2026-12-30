@@ -176,6 +176,8 @@ export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
 /** `details` shape of `custom_message` entries with `customType === "collab-prompt"`. */
 export interface CollabPromptDetails {
 	from?: string;
+	/** `""` when an input hook wrote the prompt: nothing of it is the user's words. */
+	authored?: "";
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -367,8 +369,11 @@ export type GuestFrame =
 			 */
 			writeToken?: string;
 	  }
-	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
-	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
+	/**
+	 * `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). `rewritten`: an
+	 * input hook wrote the prompt, so nothing of it is the user's words.
+	 */
+	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true; rewritten?: true }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
 	| { t: "abort" }
 	/** The `.`/`c` continue shortcut: resume the agent, interrupting a running turn first. */

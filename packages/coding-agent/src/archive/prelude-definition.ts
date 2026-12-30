@@ -3,12 +3,20 @@ import { shortenPath } from "../utils/render-utils";
 import { ToolError } from "../tools/tool-errors";
 import type { HostEvalPreludeDefinition } from "../eval/preludes";
 import archiveDocumentation from "../prompts/tools/archive.md" with { type: "text" };
-import type { TimeWindow } from "../session/time-window";
+import { parseTimeWindow } from "../session/time-window";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
 import { cfgArchiveEnabled } from "../tools/settings";
 import type { TranscriptRegexFlags } from "@oh-my-pi/pi-natives";
-import { type ActivityScope, archiveCalls, archiveGrep, archiveMessages, archiveStats } from "./activity";
+import {
+	type ActivityScope,
+	archiveCalls,
+	archiveConversation,
+	archiveGrep,
+	archiveMessages,
+	archiveStats,
+	isConversationRead,
+} from "./activity";
 import {
 	type ArchiveView,
 	archiveProjects,
@@ -28,8 +36,6 @@ import archiveDeclarations from "./code-mode-declarations.txt" with { type: "tex
 const DEFAULT_LIMIT = 20;
 /** Characters of a transcript rendering when a call omits `budget`: about a thousand tokens. */
 const DEFAULT_TRANSCRIPT_BUDGET = 4000;
-/** Milliseconds per unit of a relative `since`/`until` age. */
-const AGE_UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 
 const limit = "1 <= number.integer <= 500";
 /** Records an activity view may return: they are built for analysis, so far more than a listing shows. */
@@ -77,7 +83,11 @@ const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed }
 	.or({
 		action: "'messages'",
 		id: "string > 0",
-		"kinds?": type("'user' | 'assistant' | 'thinking' | 'call' | 'result'").array().atLeastLength(1),
+		// The conversation's kinds come from another reader than the transcript's records.
+		"kinds?": type("'user' | 'assistant' | 'thinking' | 'call' | 'result'")
+			.array()
+			.atLeastLength(1)
+			.or(type("'user' | 'answer'").array().atLeastLength(1)),
 		"limit?": recordLimit,
 		...windowed,
 	})
@@ -98,44 +108,6 @@ const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed }
 	});
 
 type ArchiveParams = typeof paramsSchema.infer;
-
-/**
- * Unix milliseconds of a `since`/`until` argument: an age before now (`90m`, `36h`, `8d`, `2w`), an ISO date (local
- * midnight), or an ISO date-time (local unless it names a zone).
- *
- * @throws {ToolError} when the value is none of these.
- */
-function parseInstant(value: string, name: "since" | "until", now: number): number {
-	const text = value.trim();
-	const age = /^(\d+(?:\.\d+)?)\s*([mhdw])$/i.exec(text);
-	if (age) return now - Number(age[1]) * AGE_UNIT_MS[age[2].toLowerCase()];
-	const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
-	// Date.parse reads a bare date as UTC midnight; a user means their own.
-	if (day) return new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])).getTime();
-	const at = Date.parse(text);
-	if (Number.isNaN(at)) {
-		throw new ToolError(`archive ${name} must be an age like "8d", an ISO date, or an ISO date-time; got "${value}"`);
-	}
-	return at;
-}
-
-/**
- * The window of `since`/`until` arguments; `undefined` when neither is given.
- *
- * @throws {ToolError} when a bound is unreadable or `since` is not before `until`.
- */
-function resolveWindow(params: { since?: string; until?: string }): TimeWindow | undefined {
-	if (params.since === undefined && params.until === undefined) return undefined;
-	const now = Date.now();
-	const span: TimeWindow = {
-		since: params.since === undefined ? undefined : parseInstant(params.since, "since", now),
-		until: params.until === undefined ? undefined : parseInstant(params.until, "until", now),
-	};
-	if (span.since !== undefined && span.until !== undefined && span.since >= span.until) {
-		throw new ToolError("archive since must be before until");
-	}
-	return span;
-}
 
 /**
  * Regex flags of the grep tool's dialect: `i` ignores case, `s` lets `.` and matches cross newlines; `m` is always on.
@@ -162,24 +134,23 @@ async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSig
 			budget,
 			detail: params.detail ?? "auto",
 			turns: params.turns,
-			window: resolveWindow(params),
+			window: parseTimeWindow(params),
 			signal,
 		});
 	}
 	const count = params.limit ?? DEFAULT_LIMIT;
-	if (params.action === "projects") return archiveProjects(count, resolveWindow(params));
+	if (params.action === "projects") return archiveProjects(count, parseTimeWindow(params));
 	if (params.action === "session") return archiveSession(ref(params.id), count);
-	if (params.action === "messages")
-		return archiveMessages(ref(params.id), {
-			kinds: params.kinds,
-			window: resolveWindow(params),
-			limit: count,
-			signal,
-		});
+	if (params.action === "messages") {
+		const read = { window: parseTimeWindow(params), limit: count, signal };
+		return isConversationRead(params.kinds)
+			? archiveConversation(ref(params.id), { kinds: params.kinds, ...read })
+			: archiveMessages(ref(params.id), { kinds: params.kinds, ...read });
+	}
 	// Omitted `project` means the session's own working directory, `"*"` every project, anything else a path.
 	const scope = (): ActivityScope => ({
 		cwd: params.project === "*" ? undefined : params.project === undefined ? cwd : resolveToCwd(params.project, cwd),
-		window: resolveWindow(params),
+		window: parseTimeWindow(params),
 		limit: count,
 		subagents: "subagents" in params && params.subagents === true,
 	});

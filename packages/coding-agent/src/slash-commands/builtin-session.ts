@@ -35,6 +35,7 @@ import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { openLocalFileInEditor } from "../modes/local-file-editor";
 import { sessionModeRows } from "./helpers/session-modes";
 import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
+import { buildReground, parseRegroundRequest } from "../session/reground";
 import {
 	describeRedeemOutcome,
 	formatResetUsageAccountLine,
@@ -46,6 +47,7 @@ import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
+import { handleSuperviseTui } from "../supervisor/supervise-command";
 import { buildUsageReportText } from "./helpers/usage-report";
 import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -377,6 +379,64 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
+		name: "reground",
+		icon: "compass",
+		description: "Reread the user's words and your answers to them, and check the work against them",
+		allowArgs: true,
+		inlineHint: "[2d | since monday | what to look at]",
+		handle: async (command, runtime) => {
+			const { session } = runtime;
+			const obfuscator = session.obfuscator;
+			// The live leaf at the call: read before anything awaits, so no change of branch or session comes between.
+			const reground = buildReground(
+				{
+					branch: session.sessionManager.getBranch(),
+					sessionId: session.sessionManager.getSessionId(),
+					model: session.model,
+					count: text => session.agent.tokenizer.countTokens(text),
+					redact: text => (obfuscator?.obfuscates() ? obfuscator.obfuscate(text) : text),
+				},
+				parseRegroundRequest(command.args),
+			);
+			if (reground.kind === "empty") {
+				return usage("Nothing to reground on: no words of the user's in this conversation yet.", runtime);
+			}
+			if (reground.kind === "focus") {
+				return usage(
+					`What to look at is too long for /reground: ${reground.tokens.toLocaleString("en-US")} of at most ${reground.most.toLocaleString("en-US")} tokens.`,
+					runtime,
+				);
+			}
+			// Idle, it starts a turn; working, it steers the running one. The command returns once the turn took the
+			// message, so the editor and the host's prompt are free while it runs; a prompt that settles first did not.
+			const started = Promise.withResolvers<boolean>();
+			session
+				.promptCustomMessage(reground.message, {
+					streamingBehavior: "steer",
+					// The command, never the focus: the chip goes out to collaborators as it is.
+					queueChipText: "/reground",
+					// The quoted history is never expanded (file mentions, hooks, the thinking level): the command is.
+					promptText: "/reground",
+					onPromptLive: () => started.resolve(true),
+					onPromptQueued: () => started.resolve(true),
+				})
+				.then(() => started.resolve(false), started.reject);
+			let taken: boolean;
+			try {
+				taken = await started.promise;
+			} catch (error) {
+				return usage(`/reground did not start: ${errorMessage(error)}`, runtime);
+			}
+			if (!taken) return usage("/reground did not start: the session declined the turn; nothing was sent.", runtime);
+			const { messages, tokens } = reground.details;
+			await runtime.output(
+				`Regrounding on ${messages} message${messages === 1 ? "" : "s"} (${tokens.toLocaleString("en-US")} tokens)`,
+			);
+			await runtime.keepTurnOpenUntilIdle?.();
+			return commandConsumed({ agentInvoked: true });
+		},
+	},
+	{
 		name: "secrets",
 		icon: "lock",
 		description: "Manage saved and session secrets (list, add, rm)",
@@ -388,6 +448,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommandOptional: true,
 		allowArgs: true,
 		handleTui: handleSecretsTui,
+	},
+	{
+		name: "supervise",
+		icon: "session",
+		description: "Own running sessions as their supervisor: list them, or name those to own",
+		inlineHint: "[names or numbers, comma-separated | off]",
+		allowArgs: true,
+		handleTui: handleSuperviseTui,
 	},
 	{
 		name: "schedule",

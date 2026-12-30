@@ -3,8 +3,11 @@ import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./tr
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
 	canReplayRemoteCompaction,
+	createUserWordsMessage,
 	getAnthropicCompactionPayload,
+	getMessageFromEntry,
 	isTurnStartEntry,
+	userWordsFollow,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
@@ -219,18 +222,20 @@ export interface BuildSessionContextOptions {
 	 */
 	model?: Model;
 	/**
-	 * Token budget for user-written prompts kept as plain text beside a snapcompact
-	 * archive (`compaction.v2RetainedMessageBudget`). Unset: {@link V2_RETAINED_MESSAGE_TOKEN_BUDGET}.
-	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
+	 * Token budget for user-written prompts kept as plain text beside a snapcompact archive written before
+	 * `CompactionEntry.userWords` (`compaction.v2RetainedMessageBudget`). Unset:
+	 * {@link V2_RETAINED_MESSAGE_TOKEN_BUDGET}. A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at
+	 * most that many.
 	 */
 	retainedMessageTokenBudget?: number;
 }
 
 /**
  * Compaction `preserveData` key holding the retained-prompt token budget a snapcompact
- * pass left room for under the compaction trigger, after sizing its frames.
+ * pass left room for under the compaction trigger, after sizing its frames. Written by
+ * compactions before `CompactionEntry.userWords`; read for those alone.
  */
-export const RETAINED_PROMPT_BUDGET_KEY = "snapcompactRetainedPromptBudget";
+const RETAINED_PROMPT_BUDGET_KEY = "snapcompactRetainedPromptBudget";
 
 /** The retained-prompt budget a compaction saved, if any. */
 function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undefined): number | undefined {
@@ -274,7 +279,8 @@ function snapcompactHistoryBlocksForContext(
 
 /**
  * User-written text from the summarized span `[start, end)`, kept as plain text
- * beside a snapcompact archive. The archive's frames can drop chronological middle
+ * beside the snapcompact archive of a compaction written before `CompactionEntry.userWords`,
+ * so its requests keep the bytes they had. The archive's frames can drop chronological middle
  * content, so these messages are read back from the session path, newest first,
  * under the V2 retained-message token budget (~4 characters per token). A prompt
  * that the archive's text edges also show verbatim can appear twice: matching it
@@ -319,27 +325,6 @@ function retainedUserTextBlock(
 	}
 	if (kept.length === 0) return undefined;
 	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
-}
-
-/**
- * The retained-prompt block {@link buildSessionContext} will put beside a snapcompact
- * archive appended at the end of `path` that keeps entries from `firstKeptEntryId`:
- * the user prompts after the latest reset boundary and before the kept region.
- * Frame planners charge it against the room under the compaction trigger.
- */
-export function pendingRetainedPromptsBlock(
-	path: readonly SessionEntry[],
-	firstKeptEntryId: string,
-	maxTokens?: number,
-): TextContent | undefined {
-	let start = 0;
-	let end = path.length;
-	for (let i = 0; i < path.length; i++) {
-		const entry = path[i];
-		if (entry.type === "reset_boundary") start = i + 1;
-		else if (entry.id === firstKeptEntryId) end = i;
-	}
-	return retainedUserTextBlock(path, start, Math.max(start, end), maxTokens);
 }
 
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
@@ -825,10 +810,11 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
+		// An entry written before `userWords` keeps the prompts it was sent with, under the budget that applied.
 		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
 		const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
 		const retainedPrompts =
-			snapcompactArchive && snapcompactBlocks
+			compaction.userWords === undefined && snapcompactArchive && snapcompactBlocks
 				? retainedUserTextBlock(
 						path,
 						resetBoundaryIdx + 1,
@@ -887,6 +873,14 @@ export function buildSessionContext(
 			}
 		}
 
+		// The user's words the compaction keeps stand where it was committed (`USER_WORDS_MESSAGE_TYPE`): after
+		// every turn before its entry and the results right after it that answer their calls, before everything else
+		// appended later. Requests that summarize this window send them there too.
+		let words =
+			compaction.userWords && !options?.transcript
+				? createUserWordsMessage(compaction.userWords, compaction.timestamp)
+				: undefined;
+
 		// The remote replacement payload (OpenAI remote compaction) carries the
 		// kept turns for the LLM context only; it is not rendered as visible
 		// messages. The collapsed display transcript must still emit the kept
@@ -924,7 +918,9 @@ export function buildSessionContext(
 				}
 			}
 		} else {
-			for (let i = retainedStart; i < compactionIdx; i++) appendMessage(path[i]);
+			for (let i = retainedStart; i < compactionIdx; i++) {
+				appendMessage(path[i]);
+			}
 		}
 
 		// Display transcript: emit the summary at the chronological compaction
@@ -937,11 +933,15 @@ export function buildSessionContext(
 			pushMessage(compactionSummaryMsg);
 		}
 
-		// Emit messages after compaction
 		for (let i = compactionIdx + 1; i < path.length; i++) {
-			const entry = path[i];
-			appendMessage(entry);
+			const message = words && getMessageFromEntry(path[i]);
+			if (words && message && !userWordsFollow(message)) {
+				pushMessage(words);
+				words = undefined;
+			}
+			appendMessage(path[i]);
 		}
+		if (words) pushMessage(words);
 	} else {
 		// No compaction - emit all messages, handle branch summaries and custom messages
 		for (const entry of path) {

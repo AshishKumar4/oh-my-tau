@@ -917,7 +917,7 @@ export class CollabHost implements GuestDialogHost {
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
-				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, fromPeer);
+				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, frame.rewritten === true, fromPeer);
 				break;
 			case "abort":
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
@@ -1219,7 +1219,13 @@ export class CollabHost implements GuestDialogHost {
 		}
 	}
 
-	#handlePrompt(text: string, images: ImageContent[] | undefined, followUp: boolean, fromPeer: number): void {
+	#handlePrompt(
+		text: string,
+		images: ImageContent[] | undefined,
+		followUp: boolean,
+		rewritten: boolean,
+		fromPeer: number,
+	): void {
 		const peer = this.#peers.get(fromPeer);
 		if (!peer?.canWrite) {
 			this.#rejectReadOnly("prompting", fromPeer);
@@ -1228,7 +1234,8 @@ export class CollabHost implements GuestDialogHost {
 		const name = peer.name;
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
-		const details: CollabPromptDetails = { from: name };
+		// An input hook on the guest wrote it: nothing of it is the user's words.
+		const details: CollabPromptDetails = { from: name, ...(rewritten && { authored: "" }) };
 		if (this.#ctx.session.isStreaming) {
 			this.#ctx.updatePendingMessagesDisplay();
 			this.#scheduleStateBroadcast();

@@ -28,8 +28,53 @@ export class EndedError extends Error {
 
 /** Opening a pane needs control mode as tmux 3.2 has it: pausing output, subscriptions. */
 const OPENS_FROM = [3, 2] as const;
-/** Separates the fields tmux lists: a path may hold a newline, and nothing holds this. */
-export const FIELD = "\x1f";
+/**
+ * A format that prints `variables` as one record: each quoted as tmux quotes a word for a shell (`#{q:…}`), between
+ * spaces, and `|` after the last, as tmux takes a `;` at the end of a word for the end of a command. Whatever a name,
+ * a path or a title holds, a newline too, stays within its word, which {@link recordsOf} reads back.
+ */
+export function recordFormat(variables: readonly string[]): string {
+	return `${variables.map(variable => `#{q:${variable}}`).join(" ")}|`;
+}
+
+/**
+ * The records tmux printed of a {@link recordFormat}, each the words of its variables as they are. Undone are tmux's
+ * quoting and the escapes with which tmux 3.4 to 3.5a print what a command says: of a control character, as octal or
+ * in C's way, and of a `$` before a name. Neither is ever another's: the quoting puts a backslash before no digit and
+ * no letter, and the escapes leave a backslash as it is.
+ */
+export function recordsOf(text: string): string[][] {
+	const records: string[][] = [];
+	let record: string[] = [];
+	let word = "";
+	for (let at = 0; at < text.length; at++) {
+		const char = text[at]!;
+		if (char === "\\") {
+			word += text.slice(at, at + 2);
+			at++;
+		} else if (char === " " || char === "|") {
+			record.push(unescaped(word));
+			word = "";
+			if (char === " ") continue;
+			records.push(record);
+			record = [];
+			// The line tmux ends each with.
+			if (text[at + 1] === "\n") at++;
+		} else word += char;
+	}
+	return records;
+}
+
+/** Control characters as tmux 3.4 to 3.5a escape them in C's way. */
+const C_STYLE: Readonly<Record<string, string>> = { a: "\x07", b: "\b", f: "\f", r: "\r", v: "\v" };
+
+function unescaped(word: string): string {
+	return word.replace(
+		/\\(?:([0-7]{3})|([abfrv])|\\\$(?=[A-Za-z_{])|([^]))/g,
+		(_, octal?: string, control?: string, quoted?: string) =>
+			octal ? String.fromCharCode(Number.parseInt(octal, 8)) : control ? C_STYLE[control]! : (quoted ?? "$"),
+	);
+}
 
 export interface Server {
 	/** How ids name it: the label of `tmux -L`, or the path of its socket. */

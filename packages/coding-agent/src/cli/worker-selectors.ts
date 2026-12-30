@@ -17,3 +17,5 @@ export const STATS_ACTIVITY_WORKER_ARG = "__omp_worker_stats_activity";
 export const TRANSCRIPT_INDEX_WORKER_ARG = "__omp_worker_transcript_index";
 /** Transcript-render worker selector shared by the CLI dispatcher and `transcript-render-client.ts`. */
 export const TRANSCRIPT_RENDER_WORKER_ARG = "__omp_worker_transcript_render";
+/** SQLite-read worker selector shared by the CLI dispatcher and `sqlite-read-client.ts`. */
+export const SQLITE_READ_WORKER_ARG = "__omp_worker_sqlite_read";

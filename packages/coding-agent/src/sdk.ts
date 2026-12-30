@@ -461,7 +461,7 @@ import {
 	cfgToolsCommandInline,
 	cfgSessionToolGates,
 } from "./tools/settings";
-import { cfgToolsFormat } from "./session/context-settings";
+import { cfgCompactionV2RetainedMessageBudget, cfgToolsFormat } from "./session/context-settings";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
@@ -1192,6 +1192,11 @@ export interface CreateAgentSessionOptions {
 	 * (see `title.generator`). Only the interactive TUI sets this; ignored for subagents. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * Have a small model judge the user's messages for the block of their words a compaction keeps
+	 * (`src/session/user-words-judge.ts`). The interactive TUI and RPC set this; ignored for subagents. Default: false.
+	 */
+	judgeUserWords?: boolean;
 	/**
 	 * Hold background routing-hint compression (MCP namespace hints) until
 	 * {@link AgentSession.startHintCompression}: resolving its model composes the
@@ -2372,6 +2377,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		(await logger.time("sessionManager", async () =>
 			SessionManager.create(cwd, await SessionManager.getDefaultSessionDirAsync(cwd, agentDir)),
 		));
+	// Before the first rebuild below: an older compaction's prompts are sent under the budget they were sent with.
+	sessionManager.readRetainedPromptBudget(() => cfgCompactionV2RetainedMessageBudget.get(settings));
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);
@@ -6240,6 +6247,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorMcpResources: cursorMcpResources,
 			titleSystemPrompt: options.titleSystemPrompt,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
+			judgeUserWords: options.judgeUserWords === true && !isSubagentSession,
 		});
 		hasSession = true;
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.

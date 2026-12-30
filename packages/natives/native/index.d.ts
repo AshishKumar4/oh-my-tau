@@ -2633,18 +2633,12 @@ export declare enum Encoding {
 
 /**
  * Move this process into the transient systemd user scope `name` (ending in
- * `.scope`), described as `description`.
- *
- * Resolves true once the process is in that scope (also when it already
- * was: a re-executed image keeps its cgroup), false where no systemd user
- * manager answers within a few seconds: off Linux, without a session bus,
- * with no systemd on it, or with a bus that stalls. The process then stays
- * where it is.
+ * `.scope`), described as `description`, whatever unit it runs in now.
  *
  * # Errors
  * When the manager is there but refuses the scope.
  */
-export declare function enterUserScope(name: string, description: string): Promise<boolean>
+export declare function enterUserScope(name: string, description: string): Promise<ScopeEntry>
 
 /**
  * execve in place: clears CLOEXEC on keepFds, replaces the image, same PID.
@@ -3343,6 +3337,16 @@ export interface KillProcessFamilyOptions {
    */
   spareHangupIgnoring?: boolean
 }
+
+/**
+ * Move this process into the transient systemd user scope `name` (ending in
+ * `.scope`), described as `description`, when the scope it runs in stops
+ * once the kernel OOM-kills one of its processes (`OOMPolicy=stop`).
+ *
+ * # Errors
+ * When the manager is there but cannot be read or refuses the scope.
+ */
+export declare function leaveOomStoppingScope(name: string, description: string): Promise<ScopeEntry>
 
 /**
  * Matches of one [`LineMatcher::match_lines`] call, column-wise.
@@ -4368,6 +4372,26 @@ export declare function restoreConsoleInputMode(mode: number): boolean
  * their defaults for the run and restored after it.
  */
 export declare function runShellMain(argv: Array<string>): number
+
+/** How a request to run in a scope of its own ended. */
+export declare enum ScopeEntry {
+  /**
+   * The process runs in the requested scope: moved now, or already there
+   * (a re-executed image keeps its cgroup).
+   */
+  Entered = 'entered',
+  /**
+   * It stays: the unit it runs in is not a scope that stops when the kernel
+   * OOM-kills one of its processes.
+   */
+  Unneeded = 'unneeded',
+  /**
+   * It stays: no systemd user manager answers within a few seconds, or it
+   * does not manage this process (off Linux, without a session bus, with no
+   * systemd on it, a bus that stalls, a login session's scope).
+   */
+  Unavailable = 'unavailable',
+}
 
 /**
  * Search content for a pattern (one-shot, compiles pattern each time).

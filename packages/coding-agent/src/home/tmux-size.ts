@@ -9,7 +9,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { commands, type Reply, type TmuxControl } from "./tmux-control";
 import { all, guardedLine } from "./tmux-input";
 import { laidOutAsBefore, layoutText, panePlaces, parseLayout, scaleLayout, smallest, tmuxResize } from "./tmux-layout";
-import { commandText, FIELD, type Target, tmux } from "./tmux-server";
+import { commandText, recordFormat, recordsOf, type Target, tmux } from "./tmux-server";
 import type { PaneRef } from "./workspace";
 
 /**
@@ -333,14 +333,14 @@ export class WindowSize {
 	 * sizer's name is this process's and this sizer's alone.
 	 */
 	async #marksOfOwn(): Promise<{ mark: string; layouts: string; layout: string } | undefined> {
-		const format = `#{pid}${FIELD}#{${SIZER}}${FIELD}#{${SIZED_BY}}${FIELD}#{${SIZED_LAYOUT}}${FIELD}#{window_layout}`;
+		const format = recordFormat(["pid", SIZER, SIZED_BY, SIZED_LAYOUT, "window_layout"]);
 		const shown = await tmux(this.#target.server, ["display-message", "-p", "-t", this.#window, format]).catch(
 			error => {
 				logger.debug("Could not read the marks of a tmux window", { error: String(error) });
 				return "";
 			},
 		);
-		const [pid, sizer, mark = "", layouts = "", layout = ""] = shown.trimEnd().split(FIELD);
+		const [pid, sizer, mark = "", layouts = "", layout = ""] = recordsOf(shown)[0] ?? [];
 		return pid === this.#target.pid && sizer === this.owner ? { mark, layouts, layout } : undefined;
 	}
 
@@ -389,13 +389,7 @@ export class WindowSize {
 
 	/** How the window is now, as the sizer reads it before it sizes it. */
 	async #find(): Promise<Found> {
-		const format = [
-			"#{window_layout}",
-			"#{window_zoomed_flag}",
-			`#{${SIZED_BY}}`,
-			`#{${SIZER}}`,
-			`#{${SIZED_LAYOUT}}`,
-		].join(FIELD);
+		const format = recordFormat(["window_layout", "window_zoomed_flag", SIZED_BY, SIZER, SIZED_LAYOUT]);
 		const [reply, panes] = await this.#control.send(
 			commandText(
 				["display-message", "-p", "-t", this.#window, format],
@@ -403,7 +397,8 @@ export class WindowSize {
 			),
 			commands(2),
 		);
-		const [layout = "", zoomed = "", mark = "", sizer = "", layouts = ""] = (reply?.lines[0] ?? "").split(FIELD);
+		const [layout = "", zoomed = "", mark = "", sizer = "", layouts = ""] =
+			recordsOf(reply?.lines.join("\n") ?? "")[0] ?? [];
 		return { layout, zoomed: zoomed === "1", order: panes?.lines ?? [], mark, sizer, layouts };
 	}
 

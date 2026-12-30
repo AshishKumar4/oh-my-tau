@@ -552,6 +552,52 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(session.withdrawQueuedMessage(followUp)).toBe(false);
 	});
 
+	it("removes a numbered follow-up parked behind an IRC wake turn, so it is not put back", async () => {
+		const parked = await startParked({ content: ["replying to peer"] });
+		const { session } = parked;
+		await session.prompt("then add the test", { streamingBehavior: "followUp", submission: "s1" });
+		await ircPing(session, "m5");
+		const removals: Promise<unknown>[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start" && removals.length === 0 && session.agent.peekFollowUpQueue().length === 0) {
+				expect(session.heldQueuedMessages.size).toBeGreaterThan(0);
+				removals.push(session.removeWaitingMessage("s1"));
+			}
+		});
+		await userInterrupt(parked);
+		unsubscribe();
+
+		expect(await Promise.all(removals)).toEqual([expect.objectContaining({ text: "then add the test" })]);
+		expect(userTexts(session.agent.peekFollowUpQueue())).toEqual([]);
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
+		expect(await session.removeWaitingMessage("s1")).toBeUndefined();
+	});
+
+	it("changes a numbered follow-up parked behind an IRC wake turn where it waits, once", async () => {
+		const parked = await startParked({ content: ["replying to peer"] });
+		const { session } = parked;
+		await session.prompt("then add the test", { streamingBehavior: "followUp", submission: "s1" });
+		await ircPing(session, "m4");
+		// The wake turn starts with the blocked follow-up parked aside; a client changes it then.
+		const edits: Promise<boolean>[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start" && edits.length === 0 && session.agent.peekFollowUpQueue().length === 0) {
+				expect(session.heldQueuedMessages.size).toBeGreaterThan(0);
+				// Held aside, it is still in line for anyone who follows the session.
+				expect(session.getWaitingMessages().map(({ kind }) => kind)).toEqual(["followUp"]);
+				edits.push(session.editQueuedMessage("s1", "then add two tests"));
+			}
+		});
+		await userInterrupt(parked);
+		unsubscribe();
+
+		expect(await Promise.all(edits)).toEqual([true]);
+		// Put back where it waited, changed, and nothing of it left aside.
+		expect(userTexts(session.agent.peekFollowUpQueue())).toEqual(["then add two tests"]);
+		expect(session.heldQueuedMessages.size).toBe(0);
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
+	});
+
 	it("folds a background completion into context after a user interrupt instead of restarting the run", async () => {
 		const parked = await startParked({ content: ["must not auto-resume"] });
 		const { session, sessionManager, mock } = parked;

@@ -30,7 +30,7 @@ import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/per
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
-import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
+import { formatPeerAddress, type MeshPeer, type PeerAddress, subagentTranscriptPath } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
 import {
@@ -539,19 +539,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (target.segments.length > 0) throw new Error(`agent://${pid} is a main agent; it has no JSON output.`);
 			return this.#resolveProgress(url, { id: String(pid), status: peer.status, session: null, sessionFile }, false);
 		}
-		const dir = sessionFile.slice(0, -".jsonl".length);
 		const agent = peer.agents.find(agent => agent.id === id);
-		const transcript =
-			agent && sessionFileBelongsToRoot(agent.sessionFile, sessionFile)
-				? agent.sessionFile
-				: path.join(dir, `${id}.jsonl`);
+		const transcript = subagentTranscriptPath(sessionFile, id);
 		return this.#resolveOutput(url, {
 			outputId: id,
 			segments: target.segments,
-			dirs: [dir],
+			// An agent publishes its output beside its transcript.
+			dirs: [transcript ? path.dirname(transcript) : sessionFile.slice(0, -".jsonl".length)],
 			remoteStatus: agent?.status,
 			remoteProgress: async () => {
-				const exists = await Bun.file(transcript).exists();
+				const exists = transcript !== undefined && (await Bun.file(transcript).exists());
 				if (!exists && !agent) return undefined;
 				return {
 					id: formatPeerAddress(target.address),

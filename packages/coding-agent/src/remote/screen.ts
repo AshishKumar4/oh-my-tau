@@ -1,6 +1,6 @@
 /**
  * A screen over the wire: what changed of a pane's screen since the client last had it, as the steps of
- * `docs/remote-protocol.md` carry it, never the program's bytes. It reads the terminal `TmuxPane` keeps of the pane
+ * `docs/remote-protocol.md` carry it, never the program's bytes. It reads the terminal Home's view keeps of the pane
  * (`@oh-my-pi/pi-utils/vterm`, equal to tmux cell by cell), and remembers what the client has: rows, styles, cursor,
  * modes, line numbers and bells.
  */

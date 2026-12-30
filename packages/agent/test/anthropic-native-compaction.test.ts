@@ -4,6 +4,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	type CompactionPreparation,
 	compact,
+	createUserWordsMessage,
 	DEFAULT_COMPACTION_SETTINGS,
 	findAnthropicCompactionCut,
 	getAnthropicCompactionPayload,
@@ -411,6 +412,34 @@ describe("compact() Anthropic native lane", () => {
 		);
 		expect(none.firstKeptEntryId).toBe("");
 		expect(sent()).toEqual(["long history", "no safe boundary"]);
+	});
+
+	test("moves the cut past the previous block of the user's words, keeping nothing when nothing follows it", async () => {
+		const model = makeModel();
+		const { calls, run } = signedLane(model);
+		const sent = () => JSON.stringify(calls.at(-1)?.ctx.messages);
+		const words = createUserWordsMessage("WORDS-OF-THE-USER", new Date(3).toISOString());
+		const kept = {
+			recentMessages: [
+				user("kept question", 2),
+				assistantMessage(model, { content: [{ type: "text", text: "kept answer" }], timestamp: 3 }),
+				user("later question", 4),
+				assistantMessage(model, { content: [{ type: "text", text: "later answer" }], timestamp: 5 }),
+			],
+			recentEntryIds: ["kept-1", "kept-2", "kept-3", "kept-4"],
+		};
+
+		// The block stands in the kept tail, after "kept answer": a tail kept behind it would replay thinking signed
+		// with it, which the next context no longer holds.
+		const moved = await run(makePreparation({ ...kept, previousUserWords: { message: words, index: 3 } }));
+		expect(["kept-3", "kept-4"]).toContain(moved.firstKeptEntryId);
+		expect(sent()).toContain("WORDS-OF-THE-USER");
+		expect(sent()).toContain("kept answer");
+		expect(sent()).not.toContain("later answer");
+
+		const none = await run(makePreparation({ ...kept, previousUserWords: { message: words, index: 5 } }));
+		expect(none.firstKeptEntryId).toBe("");
+		expect(sent()).toContain("later answer");
 	});
 
 	test("leads a follow-up compaction with a legacy replay block and replaces it with a signature", async () => {

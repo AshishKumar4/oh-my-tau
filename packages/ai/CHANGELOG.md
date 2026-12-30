@@ -6,6 +6,8 @@
 
 - Added several Antigravity CLI accounts: `/login antigravity-cli` can sign in more Google accounts through agy's own login, each in a home of its own that shares the user's conversations, rules and settings. When one runs out of quota, the session continues the same conversation, and the reply it was writing, on the next one
 - Added `StreamOptions.rotateApiKey`: a provider that can continue a reply it has begun on another credential asks for the next one
+- `AntigravityCliPayload.compacted`: agy compacted the conversation by itself during the step (a `CHECKPOINT` record in its call log), so it holds its summary from there, not the conversation; the mock provider can return a `providerPayload`
+- `UserMessage.sentBy`: the id of the session that wrote a message in the user's voice, and `UserMessage.authored`: what the user typed or sent when an input hook, command or template wrote the message; neither is sent to providers
 
 ### Fixed
 

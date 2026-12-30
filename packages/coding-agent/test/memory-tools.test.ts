@@ -185,6 +185,8 @@ interface HostSessionOptions {
 	settings?: Settings;
 	cwd?: string;
 	entries?: () => unknown[];
+	/** Its header: when it began, and the conversation it was forked or moved from. */
+	header?: { timestamp: string; parentSession?: string };
 	listeners?: Set<AgentSessionEventListener>;
 }
 
@@ -198,6 +200,7 @@ function hostSession(options: HostSessionOptions = {}): never {
 		sessionManager: {
 			getEntries: entries,
 			getBranch: entries,
+			getHeader: () => options.header ?? null,
 			appendCustomEntry: () => "",
 			getCwd: () => options.cwd ?? "/tmp",
 		},
@@ -645,7 +648,10 @@ describe("Mnemopi backend lifecycle", () => {
 		});
 		state.attachSessionListeners();
 		const retained = Promise.withResolvers<void>();
-		const retainSpy = vi.spyOn(state, "retainMessages").mockImplementation(async () => retained.resolve());
+		const retainSpy = vi.spyOn(state, "retainMessages").mockImplementation(async () => {
+			retained.resolve();
+			return true;
+		});
 
 		emit(listeners, { type: "agent_pause", messages: [], yielded: false, awaiting: false });
 		expect(retainSpy).not.toHaveBeenCalled();
@@ -763,6 +769,125 @@ describe("Mnemopi backend lifecycle", () => {
 			["turn 5", "turn 6"],
 		]);
 		expect(rows.map(row => row.retainedThroughUserTurn)).toEqual([2, 4, 6]);
+	});
+
+	/** User turns `from`..`to` as a transcript holds them, written at minute `from`.. of a day. */
+	const turnsAt = (from: number, to: number) =>
+		Array.from({ length: to - from + 1 }, (_, index) => ({
+			...userEntry(`turn ${from + index}`),
+			id: `entry-${from + index}`,
+			timestamp: new Date(Date.UTC(2026, 0, 1, 0, from + index)).toISOString(),
+		}));
+	/** When the conversations below began: before turn `turn`. */
+	const beganBefore = (turn: number) => new Date(Date.UTC(2026, 0, 1, 0, turn - 1, 30)).toISOString();
+	/** Session `sessionId` of the shared bank, retaining every four turns. */
+	const conversation = (sessionId: string, options: HostSessionOptions) =>
+		new MnemopiSessionState({
+			sessionId,
+			config: makeMnemopiConfig({ retainEveryNTurns: 4 }),
+			session: hostSession({ sessionId, cwd: ALPHA, ...options }),
+		});
+	const retainedTurns = (state: MnemopiSessionState, sessionId: string) =>
+		state.memory.beam.db
+			.prepare<{ content: string }, [string]>(
+				"SELECT content FROM working_memory WHERE source = 'coding-agent-transcript' AND json_extract(metadata_json, '$.session_id') = ? ORDER BY rowid",
+			)
+			.all(sessionId)
+			.map(row => row.content.match(/turn \d+/g));
+
+	it("a fork retains the turns its conversation left unretained, with its own", async () => {
+		// The conversation retained turns 1-4 and took 5-6; then it was forked, and the fork took 7-8.
+		const history = turnsAt(1, 6);
+		let visible = 4;
+		const parent = conversation("parent", { entries: () => history.slice(0, visible) });
+		await parent.maybeRetainOnAgentEnd([] as never);
+		visible = 6;
+		await parent.maybeRetainOnAgentEnd([] as never);
+		await parent.dispose({ consolidate: false });
+
+		const fork = conversation("fork", {
+			entries: () => [...history, ...turnsAt(7, 8)],
+			header: { timestamp: beganBefore(7), parentSession: "parent" },
+		});
+		await fork.maybeRetainOnAgentEnd([] as never);
+
+		// 5-6 are not lost; 1-4 are stored once more, inside the bounded window.
+		expect(retainedTurns(fork, "fork")).toEqual([
+			["turn 1", "turn 2", "turn 3", "turn 4", "turn 5", "turn 6", "turn 7", "turn 8"],
+		]);
+		await fork.dispose({ consolidate: false });
+	});
+
+	it("a fork of a long conversation retains its last 64 turns, never the whole history", async () => {
+		const fork = conversation("fork", {
+			entries: () => turnsAt(1, 102),
+			header: { timestamp: beganBefore(101), parentSession: "parent" },
+		});
+		await fork.maybeRetainOnAgentEnd([] as never);
+
+		const rows = retainedTurns(fork, "fork");
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toHaveLength(64);
+		expect(rows[0]?.[0]).toBe("turn 39");
+		expect(rows[0]?.at(-1)).toBe("turn 102");
+		expect(fork.lastRetainedTurn).toBe(102);
+		await fork.dispose({ consolidate: false });
+	});
+
+	it("a retain reads only the messages after the cursor, not the transcript before them", async () => {
+		const entries: unknown[] = turnsAt(1, 4);
+		const state = conversation("session", { entries: () => entries });
+		await state.maybeRetainOnAgentEnd([] as never);
+		// A reply among the retained turns that may not be read again.
+		const unread = { type: "message", message: { role: "assistant", stopReason: "stop" } };
+		Object.defineProperty(unread.message, "content", {
+			get: () => {
+				throw new Error("a retained reply was read again");
+			},
+		});
+		entries.splice(2, 0, unread);
+		entries.push(...turnsAt(5, 8));
+		await state.maybeRetainOnAgentEnd([] as never);
+
+		expect(retainedTurns(state, "session")).toEqual([
+			["turn 1", "turn 2", "turn 3", "turn 4"],
+			["turn 5", "turn 6", "turn 7", "turn 8"],
+		]);
+		await state.dispose({ consolidate: false });
+	});
+
+	it("restores the cursor at the next retain when reading it failed, instead of starting from the beginning", async () => {
+		const state = conversation("session", { entries: () => turnsAt(1, 8) });
+		await state.retainMessages(
+			turnsAt(1, 4).map(entry => ({ role: "user", content: entry.message.content })),
+			"session-1",
+			{ retainedThroughUserTurn: 4 },
+		);
+		const prepare = vi.spyOn(state.memory.beam.db, "prepare").mockImplementationOnce(() => {
+			throw new Error("database is locked");
+		});
+		await expect(state.maybeRetainOnAgentEnd([] as never)).rejects.toThrow("database is locked");
+		prepare.mockRestore();
+
+		await state.maybeRetainOnAgentEnd([] as never);
+		expect(retainedTurns(state, "session")).toEqual([
+			["turn 1", "turn 2", "turn 3", "turn 4"],
+			["turn 5", "turn 6", "turn 7", "turn 8"],
+		]);
+		await state.dispose({ consolidate: false });
+	});
+
+	it("keeps the cursor where it was when the store fails, and stores the turns at the next retain", async () => {
+		const state = conversation("session", { entries: () => turnsAt(1, 4) });
+		const store = vi.spyOn(state, "rememberInScope").mockReturnValueOnce(undefined);
+		await state.maybeRetainOnAgentEnd([] as never);
+		expect(state.lastRetainedTurn).toBe(0);
+		store.mockRestore();
+
+		await state.maybeRetainOnAgentEnd([] as never);
+		expect(retainedTurns(state, "session")).toEqual([["turn 1", "turn 2", "turn 3", "turn 4"]]);
+		expect(state.lastRetainedTurn).toBe(4);
+		await state.dispose({ consolidate: false });
 	});
 
 	it("does not over-count legacy cumulative resumed rows when restoring the cursor", async () => {

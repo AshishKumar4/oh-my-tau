@@ -4,6 +4,7 @@
  * Extends the base AgentMessage type with coding-agent specific message types,
  * and provides a transformer to convert them to LLM-compatible messages.
  */
+import { SUPERVISION_DATA_TYPE } from "../supervisor/data";
 import { type AgentMessage, toProviderReplayMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	isUserInterruptAbort,
@@ -17,6 +18,7 @@ import {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
+	REGROUND_MESSAGE_TYPE,
 	type SkillPromptDetails,
 } from "./transcript/messages";
 export {
@@ -1271,9 +1273,31 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			// What `/reground` brings is quoted history at the user's level, never a developer's authority.
+			if (m.customType === REGROUND_MESSAGE_TYPE) {
+				return [
+					{
+						role: "user",
+						content: customMessageContentToLlmContent(m.content),
+						attribution: "user",
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];
+			}
+			// What a supervisor is shown of its sessions: a user turn written by an agent, as another agent's message.
+			if (m.customType === SUPERVISION_DATA_TYPE) {
+				return [
+					{
+						role: "user",
+						content: customMessageContentToLlmContent(m.content),
+						attribution: "agent",
+						timestamp: m.timestamp,
+					},
+				];
 			}
 			// A user-invoked skill is the user's own turn. An agent message is a user turn
 			// authored by that agent: never tool output, never developer or system authority.

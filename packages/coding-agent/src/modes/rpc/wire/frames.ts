@@ -19,6 +19,18 @@ export const frameDefs = {
 				"boolean",
 				"`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.",
 			),
+			"supportsSupervision?": doc(
+				"boolean",
+				"`supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true.",
+			),
+			"supportsRemoveWaitingMessage?": doc(
+				"boolean",
+				"`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.",
+			),
+			"supportsEditQueuedMessage?": doc(
+				"boolean",
+				"`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.",
+			),
 		},
 		"First frame after startup; transport fields are absent on servers without protocol v2.",
 	),

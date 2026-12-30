@@ -222,9 +222,10 @@ export async function runRpcSkillCommand(
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
+	rewritten?: boolean,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
+	return session.promptCustomMessage(createSkillPromptMessage(built, images, rewritten), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
@@ -253,6 +254,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 	images?: ImageContent[];
 	isCurrent?: () => boolean | Promise<boolean>;
+	/** An input hook wrote `message`: nothing of the skill it invokes is the user's. */
+	rewritten?: boolean;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
@@ -276,6 +279,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				built,
 				onPromptAdmitted,
 				input.images,
+				input.rewritten,
 			),
 		results: input.results,
 		onError: input.onError,
@@ -382,7 +386,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
  * connected or recording, so they are backgrounded and their stop commands can cancel them.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
- * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
+ * `resume`, `abort_and_deliver_queue`, `edit_queued_message` and `remove_waiting_message` wait behind earlier user
+ * input, so they run in the background like `prompt`.
  * Response correlation is preserved via each command's `id`; ordering across
  * concurrent commands is not guaranteed and clients MUST match on `id`.
  *
@@ -417,6 +422,8 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "steer" ||
 		command.type === "resume" ||
 		command.type === "abort_and_deliver_queue" ||
+		command.type === "edit_queued_message" ||
+		command.type === "remove_waiting_message" ||
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
 		command.type === "steer_subagent" ||
@@ -438,6 +445,9 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		deps.output(await deps.handleCommand(command));
 	})();
 }
+
+/** Numbered messages are taken by a terminal session's own socket (`remote/session-client.ts`), not here. */
+const NUMBERED_MESSAGES_REFUSAL = "This session does not take numbered messages: send it without `submission`";
 
 const USER_INPUT_TYPES: Record<string, true> = {
 	prompt: true,
@@ -1949,6 +1959,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
 			assertPromptSession(command, sessionId);
+			// Numbered messages are taken by a terminal session's own socket (`remote/session-client.ts`), not here.
+			if ("submission" in command && command.submission !== undefined) throw new Error(NUMBERED_MESSAGES_REFUSAL);
 			const isCurrent = async () =>
 				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
 			if (!(await isCurrent())) return "cancelled";
@@ -1966,12 +1978,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
+			// A hook's rewrite counts as the user's words only where a plain prompt, steer or follow-up carries what the
+			// client sent into the session, which redacts it; anything else (a skill, a command) records none of it.
+			let rewrite = text === command.message ? undefined : command.message;
+			const typed = () => (rewrite === undefined ? {} : { typed: rewrite });
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, typed());
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, typed());
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -1986,6 +2002,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					extensionUserMessageTracker,
 					images,
 					isCurrent,
+					rewritten: rewrite !== undefined,
 				});
 				if (skillResult === "cancelled") return "cancelled";
 				if (skillResult) return "admitted";
@@ -2048,6 +2065,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return "local";
 					}
 					text = builtinResult.prompt;
+					if (rewrite !== undefined) rewrite = "";
 				}
 			}
 			if (!(await isCurrent()) || !ticket) return "cancelled";
@@ -2058,6 +2076,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
+						...typed(),
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
@@ -2146,6 +2165,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				});
 				return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxIntactFrameBytes);
 			}
+
+			case "edit_queued_message":
+			case "remove_waiting_message":
+				return rpcError(id, command.type, NUMBERED_MESSAGES_REFUSAL);
 
 			case "abort_and_deliver_queue": {
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just

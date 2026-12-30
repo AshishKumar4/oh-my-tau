@@ -33,6 +33,7 @@ export type ModelRole =
 	| "memory"
 	| "task"
 	| "advisor"
+	| "supervisor"
 	| "widget"
 	| "image"
 	| "web"
@@ -51,6 +52,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"memory",
 	"task",
 	"advisor",
+	"supervisor",
 	"widget",
 	"image",
 	"web",
@@ -70,6 +72,7 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"memory",
 	"task",
 	"advisor",
+	"supervisor",
 	"widget",
 ];
 

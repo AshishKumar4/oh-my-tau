@@ -301,6 +301,23 @@ export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 	return total;
 }
 
+/**
+ * What `ref` adds to {@link aggregateCost} when no live input can change it, undefined when one can: it has no
+ * session, and its cost and metrics come from its record or the snapshot retained from its last live read, which
+ * observer progress never overrides (see {@link projectRowMetrics}). Then only a change of the ref itself changes it.
+ */
+export function settledCost<TRecord extends AgentRecordLike>(
+	ref: TRecord,
+	sessionCosts: WeakMap<object, AgentCostSnapshot>,
+): AgentTreeSpend | undefined {
+	if (ref.session) return undefined;
+	const retained = sessionCosts.get(ref);
+	const cost = ref.history?.directCost ?? retained?.cost;
+	const metrics = ref.history?.metrics ?? retained;
+	if (cost === undefined || metrics === undefined) return undefined;
+	return aggregateCost({ rows: [ref], observedById: new Map(), sessionCosts });
+}
+
 export function aggregateMetrics<TRecord extends AgentRecordLike>(args: {
 	rows: readonly TRecord[];
 	observedById: ReadonlyMap<string, ObservableSession>;

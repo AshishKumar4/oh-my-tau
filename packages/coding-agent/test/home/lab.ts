@@ -7,6 +7,8 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
 import type { TerminalPane, TerminalWindow } from "../../src/home/workspace";
+import { sizedSession } from "./sized-session";
+import { ServerWatch } from "./server-watch";
 
 export const FIXTURE = path.join(import.meta.dir, "fixtures", "workspace.ts");
 const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
@@ -32,6 +34,7 @@ export class Lab implements AsyncDisposable {
 	readonly #dir = TempDir.createSync("@omoi-tmux-");
 	readonly #labels = new Set(["default"]);
 	readonly env: Record<string, string>;
+	readonly #watch: ServerWatch;
 	#events = 0;
 
 	constructor() {
@@ -45,6 +48,7 @@ export class Lab implements AsyncDisposable {
 			LANG: "C.UTF-8",
 			SHELL: "/bin/sh",
 		};
+		this.#watch = new ServerWatch(label => ["tmux", "-L", label], this.env);
 		fs.writeFileSync(this.path("tmux.conf"), "");
 	}
 
@@ -55,7 +59,7 @@ export class Lab implements AsyncDisposable {
 	/** tmux on the server `label` of this test, which starts with only the configuration of the test. */
 	async tmux(args: string[], label = "default"): Promise<string> {
 		this.#labels.add(label);
-		const child = Bun.spawn(["tmux", "-f", this.path("tmux.conf"), "-L", label, ...args], {
+		const child = Bun.spawn(["tmux", "-f", this.path("tmux.conf"), "-L", label, ...sizedSession(args)], {
 			env: this.env,
 			stdout: "pipe",
 			stderr: "pipe",
@@ -65,6 +69,7 @@ export class Lab implements AsyncDisposable {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
+		await this.#watch.watch(label);
 		if (code !== 0) throw new Error(`tmux ${args.join(" ")}: ${stderr.trim()}`);
 		return stdout;
 	}
@@ -75,9 +80,12 @@ export class Lab implements AsyncDisposable {
 	}
 
 	/** One call of the workspace in a process of its own, as Home makes it. */
+	/** A call of the workspace; the servers it may have started are watched from then on. */
 	async call(op: string, args: string[] = [], env: Record<string, string> = this.env): Promise<Called> {
 		const child = Bun.spawn([process.execPath, FIXTURE, op, ...args], { env, stdout: "pipe", stderr: "inherit" });
-		return JSON.parse((await new Response(child.stdout).text()).trim());
+		const called = JSON.parse((await new Response(child.stdout).text()).trim());
+		for (const label of this.#labels) await this.#watch.watch(label);
+		return called;
 	}
 
 	async windows(): Promise<TerminalWindow[]> {
@@ -87,13 +95,13 @@ export class Lab implements AsyncDisposable {
 	}
 
 	/**
-	 * The workspace opening the pane `listed` in a process of its own, which tells how it went in `events`; as the phone's
-	 * view of one pane does with `op` `view`.
+	 * The workspace opening the pane `listed` in a process of its own, as the phone's view of one pane does, which tells
+	 * how it went in `events`.
 	 */
-	openPane(listed: TerminalPane, size = { columns: 100, rows: 30 }, op: "open" | "view" = "open") {
+	openPane(listed: TerminalPane, size = { columns: 100, rows: 30 }) {
 		const file = this.path(`events-${this.#events++}`);
 		fs.writeFileSync(file, "");
-		const open = [op, JSON.stringify(listed), file, String(size.columns), String(size.rows)];
+		const open = ["view", JSON.stringify(listed), file, String(size.columns), String(size.rows)];
 		const child = Bun.spawn([process.execPath, FIXTURE, ...open], {
 			env: this.env,
 			stdout: "ignore",
@@ -107,9 +115,15 @@ export class Lab implements AsyncDisposable {
 		return Bun.spawn(["tmux", "-L", label, "attach", "-t", session], { env: this.env, terminal: pty.terminal });
 	}
 
+	/** Ends the servers of the test, which must not have crashed meanwhile. */
 	async [Symbol.asyncDispose](): Promise<void> {
+		for (const label of this.#labels) await this.#watch.watch(label);
 		for (const label of this.#labels) await this.tmux(["kill-server"], label).catch(() => "");
-		await this.#dir.remove();
+		try {
+			await this.#watch.check();
+		} finally {
+			await this.#dir.remove();
+		}
 	}
 }
 

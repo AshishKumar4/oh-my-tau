@@ -29,3 +29,25 @@ export function matchesWordForm(left: string, right: string): boolean {
 	if (shorter.endsWith("y")) return FINAL_Y_ENDINGS.includes(ending);
 	return false;
 }
+
+/**
+ * Every word {@link matchesWordForm} pairs with `word`, as the shorter of the two or the longer: matching a word
+ * against many is then a lookup of these, not a comparison with each.
+ */
+export function wordForms(word: string): string[] {
+	const forms: string[] = [];
+	if (word.length >= 4) {
+		for (const ending of WORD_FORM_ENDINGS) forms.push(word + ending);
+		const stem = word.slice(0, -1);
+		if (word.endsWith("e")) for (const ending of SILENT_E_ENDINGS) forms.push(stem + ending);
+		else if (word.endsWith("y")) for (const ending of FINAL_Y_ENDINGS) forms.push(stem + ending);
+	}
+	const shorter = (ending: string, replacement: string) => {
+		const base = word.length - ending.length;
+		if (word.endsWith(ending) && base + replacement.length >= 4) forms.push(word.slice(0, base) + replacement);
+	};
+	for (const ending of WORD_FORM_ENDINGS) shorter(ending, "");
+	for (const ending of SILENT_E_ENDINGS) shorter(ending, "e");
+	for (const ending of FINAL_Y_ENDINGS) shorter(ending, "y");
+	return forms;
+}

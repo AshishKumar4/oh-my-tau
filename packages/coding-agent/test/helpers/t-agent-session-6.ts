@@ -1,11 +1,13 @@
 import { afterAll, afterEach, beforeAll, vi } from "bun:test";
-import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
@@ -102,7 +104,12 @@ export interface SessionSpec {
 	sessionManager?: SessionManager;
 	messages?: AgentMessage[];
 	streamFn?: StreamFn;
+	/** The session's own converter, as the SDK sets it: the requests carry custom messages. */
+	convertToLlm?: AgentOptions["convertToLlm"];
+	obfuscator?: SecretObfuscator;
 	extensionRunner?: ExtensionRunner;
+	agentKind?: "main" | "sub";
+	promptTemplates?: PromptTemplate[];
 }
 
 /** A registry shared by the file, plus sessions disposed (and mocks restored) after each test. */
@@ -131,11 +138,15 @@ export function useSnapcompactSessions() {
 				agent: new Agent({
 					initialState: { model, systemPrompt: ["Test"], tools: [], messages: spec.messages ?? [] },
 					streamFn: spec.streamFn,
+					convertToLlm: spec.convertToLlm,
 				}),
 				sessionManager: spec.sessionManager ?? SessionManager.inMemory(),
 				settings: Settings.isolated(settings),
 				modelRegistry,
 				extensionRunner: spec.extensionRunner,
+				agentKind: spec.agentKind,
+				promptTemplates: spec.promptTemplates,
+				obfuscator: spec.obfuscator,
 			});
 			sessions.push(session);
 			return session;

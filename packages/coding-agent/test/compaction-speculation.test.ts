@@ -1,5 +1,7 @@
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
@@ -15,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 import {
 	cfgCompaction,
@@ -56,6 +59,15 @@ function assistantMessage(text: string, model: Model): AssistantMessage {
 	};
 }
 
+/** The roles of a context's turns; the user's words a compaction keeps stand beside them. */
+function conversationRoles(messages: readonly AgentMessage[]): string[] {
+	return messages
+		.filter(
+			message => !(message.role === "custom" && message.customType === compactionModule.USER_WORDS_MESSAGE_TYPE),
+		)
+		.map(message => message.role);
+}
+
 describe("async speculative compaction", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
@@ -88,6 +100,7 @@ describe("async speculative compaction", () => {
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
 			| "extensionRunner"
+			| "nonMessageTokenSource"
 		>
 	>;
 
@@ -237,6 +250,36 @@ describe("async speculative compaction", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	it("writes a compaction's size once, at its append, when what it leaves grows after the commit", async () => {
+		await using dir = await TempDir.create("@pi-compaction-size-");
+		sessionManager = SessionManager.create(dir.path(), path.join(dir.path(), "sessions"));
+		appendSummarizableConversation();
+		await sessionManager.flush();
+		const file = sessionManager.getSessionFile()!;
+		const journal = fs.statSync(file).ino;
+		// The prompt the session sends after the commit is longer than the one the append measured.
+		const rebuilt = "rebuilt after the commit ".repeat(400);
+		maintenance = createMaintenance({
+			nonMessageTokenSource: () => ({ systemPrompt: [compactions().length > 0 ? rebuilt : "Test"] }),
+		});
+		stubCompact();
+
+		await runThreshold();
+		await sessionManager.flush();
+
+		const entry = lastCompaction();
+		if (entry?.type !== "compaction") throw new Error("expected a compaction");
+		const written = fs
+			.readFileSync(file, "utf8")
+			.split("\n")
+			.filter(line => line.startsWith('{"type":"compaction"'))
+			.map(line => JSON.parse(line).tokensAfter);
+		// Memory and the screen show the size after the commit; the journal keeps the append's, and was only appended to.
+		expect(written).toHaveLength(1);
+		expect(entry.tokensAfter).toBeGreaterThan(written[0]);
+		expect(fs.statSync(file).ino).toBe(journal);
 	});
 
 	afterAll(() => {
@@ -401,7 +444,7 @@ describe("async speculative compaction", () => {
 		await waitForState("armed");
 
 		await runThreshold();
-		expect(agent.state.messages.map(message => message.role)).toEqual([
+		expect(conversationRoles(agent.state.messages)).toEqual([
 			"compactionSummary",
 			"user",
 			"assistant",
@@ -409,6 +452,9 @@ describe("async speculative compaction", () => {
 			"user",
 		]);
 		expect(agent.state.messages[1]).toMatchObject({ content: [{ type: "text", text: "post-snapshot request" }] });
+		// The user's words the compaction keeps stand where it was committed: after the turns that came while it ran,
+		// whose thinking was signed without them.
+		expect(agent.state.messages.at(-1)).toMatchObject({ customType: compactionModule.USER_WORDS_MESSAGE_TYPE });
 
 		const prepare = () => {
 			const preparation = compactionModule.prepareCompaction(
@@ -425,11 +471,12 @@ describe("async speculative compaction", () => {
 			];
 			return { preparation, all };
 		};
-		const replayedInterval = agent.state.messages.slice(1);
+		const replayedInterval = agent.state.messages.slice(1, -1);
 		// The journal still ends at the compaction record, but the payload does
 		// not cover the user/tool exchange appended after its snapshot.
 		const next = prepare();
 		expect(next.all).toEqual(replayedInterval);
+		expect(next.preparation.previousUserWords?.index).toBe(replayedInterval.length);
 		expect(next.preparation.recentMessages.map(message => message.role)).toEqual(["user"]);
 
 		const afterCommit = userMessage("request after native commit");
@@ -633,7 +680,7 @@ describe("async speculative compaction", () => {
 		});
 
 		expect(compactions()).toHaveLength(1);
-		const roles = sessionManager.buildSessionContext().messages.map(message => message.role);
+		const roles = conversationRoles(sessionManager.buildSessionContext().messages);
 		expect(roles[0]).toBe("compactionSummary");
 		expect(roles.slice(-2)).toEqual(["assistant", "toolResult"]);
 	});

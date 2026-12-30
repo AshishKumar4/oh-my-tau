@@ -3,6 +3,8 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	type BranchSummaryEntry,
+	type CompactionEntry,
+	type CustomEntry,
 	type CustomMessageEntry,
 	DEFAULT_COMPACTION_SETTINGS,
 	findCutPoint,
@@ -93,6 +95,38 @@ describe("findCutPoint backward scan boundaries", () => {
 		expect(preparation?.messagesToSummarize).toEqual([oldAssistant.message]);
 		expect(preparation?.turnPrefixMessages).toEqual([]);
 		expect(preparation?.recentMessages).toHaveLength(2);
+	});
+
+	test("cuts into the previous compaction's kept tail when only metadata follows its block of the user's words", () => {
+		const kept = [
+			userEntry("first kept question"),
+			assistantEntry("x".repeat(40_000)),
+			userEntry("second kept question"),
+			assistantEntry("y".repeat(40_000)),
+		];
+		const compaction: CompactionEntry = {
+			...base("compaction"),
+			type: "compaction",
+			summary: "earlier work",
+			firstKeptEntryId: kept[0]!.id,
+			tokensBefore: 100_000,
+			userWords: "<user-words>\nkeep the logs\n</user-words>",
+		};
+		const verdict: CustomEntry = {
+			...base("custom"),
+			type: "custom",
+			customType: "user-words-verdict",
+			data: { entry: kept[2]!.id, keep: true },
+		};
+
+		const preparation = prepareCompaction([...kept, compaction, verdict], {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 20_000,
+		});
+
+		expect(preparation?.firstKeptEntryId).toBe(kept[2]!.id);
+		// The block stands behind the whole kept tail, where its compaction was committed.
+		expect(preparation?.previousUserWords?.index).toBe(kept.length);
 	});
 
 	test("ignores excluded bash executions for both cut points and turn boundaries", () => {

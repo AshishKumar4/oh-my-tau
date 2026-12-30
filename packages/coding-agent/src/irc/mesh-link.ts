@@ -12,8 +12,10 @@ import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { supervisedOf } from "../supervisor/supervised";
+import { RegistryProjection } from "../registry/registry-projection";
 import { IrcBus } from "./bus";
 import {
 	AGENT_MESH_KIND,
@@ -23,9 +25,11 @@ import {
 	lineReader,
 	type MeshDown,
 	type MeshPeer,
+	MESH_ENDED_AGENTS,
 	type MeshSubagent,
 	type MeshUp,
 	type PeerAddress,
+	RejoinBackoff,
 } from "./mesh-protocol";
 
 /** Wakes one remote instance may cause here per {@link WAKE_WINDOW_MS}; beyond it, sends are refused. */
@@ -72,8 +76,36 @@ export class WakeBudget {
 	}
 }
 
+/** What `ref` is to the mesh as a subagent of the root at `sessionFile`; undefined when it is none. */
+function meshSubagent(ref: AgentRef, sessionFile: string): MeshSubagent | undefined {
+	if (ref.kind !== "sub" || !ref.sessionFile || !sessionFileBelongsToRoot(ref.sessionFile, sessionFile))
+		return undefined;
+	return { id: ref.id, status: ref.status, sessionFile: ref.sessionFile };
+}
+
+/**
+ * Of a root's subagents, in registry order, those this instance advertises: the live ones (running or idle) and the
+ * last {@link MESH_ENDED_AGENTS} that ended. A long session ends thousands, and every peer receives the state at each
+ * status change.
+ */
+function advertised(subagents: Iterable<MeshSubagent>): MeshSubagent[] {
+	const agents: MeshSubagent[] = [];
+	let ended = 0;
+	for (const agent of [...subagents].reverse()) {
+		const isLive = agent.status === "running" || agent.status === "idle";
+		if (!isLive && ended === MESH_ENDED_AGENTS) continue;
+		if (!isLive) ended++;
+		agents.push(agent);
+	}
+	return agents.reverse();
+}
+
+/** The subagents of the root at `sessionFile` in `refs` this instance advertises; see {@link advertised}. */
+export function advertisedSubagents(refs: readonly AgentRef[], sessionFile: string): MeshSubagent[] {
+	return advertised(refs.flatMap(ref => meshSubagent(ref, sessionFile) ?? []));
+}
+
 const RECEIPT_TIMEOUT_MS = 40_000;
-const REJOIN_DELAY_MS = 1_000;
 
 /** The mesh link of this process. */
 export class AgentMesh {
@@ -90,9 +122,15 @@ export class AgentMesh {
 	#lease: string | undefined;
 	#joining: Promise<void> | undefined;
 	#peers = new Map<number, MeshPeer>();
+	readonly #rejoinBackoff = new RejoinBackoff();
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
 	#publishQueued = false;
+	/**
+	 * The root's subagents, kept as the registry reports changes: a long session's registry holds every agent it ever
+	 * had, and the state goes out at each status change.
+	 */
+	#subagents: { root: string; projection: RegistryProjection<MeshSubagent> } | undefined;
 
 	constructor(projectDir: string, session: AgentSession) {
 		this.#projectDir = projectDir;
@@ -171,6 +209,11 @@ export class AgentMesh {
 		return promise;
 	}
 
+	/** Tells the room this instance's state anew: who supervises it changed. */
+	republish(): void {
+		this.#schedulePublish();
+	}
+
 	/** A person submitted input to this instance; see {@link WakeBudget.attended}. */
 	noteUserInput(): void {
 		this.#wakes.attended();
@@ -182,6 +225,8 @@ export class AgentMesh {
 		for (const unsubscribe of this.#unsubscribeSession) unsubscribe();
 		this.#unsubscribeReconnect?.();
 		this.#unsubscribeRegistry?.();
+		this.#subagents?.projection.dispose();
+		this.#subagents = undefined;
 		this.#tunnel?.close();
 		this.#clearConnection();
 	}
@@ -204,6 +249,7 @@ export class AgentMesh {
 		this.#joining = this.#connect()
 			.catch(error => {
 				logger.debug("agent mesh unavailable", { error: toError(error).message });
+				this.#rejoinLater();
 			})
 			.finally(() => {
 				this.#joining = undefined;
@@ -258,7 +304,7 @@ export class AgentMesh {
 			() => {
 				if (this.#tunnel !== tunnel) return;
 				this.#clearConnection();
-				if (!signal.aborted) setTimeout(() => this.#rejoin(), REJOIN_DELAY_MS).unref();
+				this.#rejoinLater();
 			},
 		);
 		this.#publishState();
@@ -282,14 +328,6 @@ export class AgentMesh {
 		const sessionManager = this.#session.sessionManager;
 		// The live session, not the registry ref: `/resume`, `/new` and `/move` repoint it without re-registering.
 		const sessionFile = sessionManager.getSessionFile() ?? null;
-		const agents: MeshSubagent[] = [];
-		if (sessionFile) {
-			for (const ref of registry.list()) {
-				if (ref.kind === "sub" && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) {
-					agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
-				}
-			}
-		}
 		this.#emit({
 			t: "state",
 			state: {
@@ -299,19 +337,45 @@ export class AgentMesh {
 				cwd: sessionManager.getCwd(),
 				status: main?.status ?? "unknown",
 				lastActivity: main?.lastActivity,
-				agents,
+				agents: sessionFile ? this.#advertisedSubagents(sessionFile) : [],
 				title: sessionManager.getSessionName(),
+				supervisedBy: supervisedOf(this.#session)?.held,
 			},
 		});
+	}
+
+	/** The subagents of the root at `sessionFile` the state advertises; see {@link advertised}. */
+	#advertisedSubagents(sessionFile: string): MeshSubagent[] {
+		const registry = AgentRegistry.global();
+		let subagents = this.#subagents;
+		if (subagents?.root !== sessionFile || subagents.projection.registry !== registry) {
+			subagents?.projection.dispose();
+			subagents = {
+				root: sessionFile,
+				projection: new RegistryProjection(
+					registry,
+					ref => meshSubagent(ref, sessionFile),
+					() => {},
+				),
+			};
+			this.#subagents = subagents;
+		}
+		subagents.projection.refresh();
+		return advertised(subagents.projection.values());
 	}
 
 	#emit(message: MeshUp): void {
 		this.#tunnel?.send(`${JSON.stringify(message)}\n`);
 	}
 
+	#rejoinLater(): void {
+		if (!this.#lifetime.signal.aborted) setTimeout(() => this.#rejoin(), this.#rejoinBackoff.next()).unref();
+	}
+
 	#onMessage(message: MeshDown): void {
 		switch (message.t) {
 			case "roster":
+				this.#rejoinBackoff.reset();
 				this.#peers = new Map(message.peers.map(peer => [peer.pid, peer]));
 				return;
 			case "peer":

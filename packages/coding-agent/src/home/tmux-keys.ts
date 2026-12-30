@@ -2,7 +2,16 @@
  * The user's own tmux keys, as their server has them: the prefix and the second prefix, how long a key bound with `-r`
  * repeats, and what each key of the prefix table runs. Read anew whenever asked: the user may bind keys at any time.
  */
-import { ChangedError, commandLine, FIELD, quote, type Target, tmux, tmuxTarget } from "./tmux-server";
+import {
+	ChangedError,
+	commandLine,
+	quote,
+	recordFormat,
+	recordsOf,
+	type Target,
+	tmux,
+	tmuxTarget,
+} from "./tmux-server";
 
 /** What a key of the prefix table does: its command as `list-keys` prints it, and whether it repeats. */
 export interface Binding {
@@ -46,18 +55,12 @@ export async function readBindings(target: Target): Promise<Bindings> {
 	const listed = await tmux(
 		target.server,
 		commandLine(
-			[
-				"display-message",
-				"-p",
-				"-t",
-				tmuxTarget(target),
-				`#{pid}${FIELD}#{prefix}${FIELD}#{prefix2}${FIELD}#{repeat-time}`,
-			],
+			["display-message", "-p", "-t", tmuxTarget(target), recordFormat(["pid", "prefix", "prefix2", "repeat-time"])],
 			["list-keys", "-T", "prefix"],
 		),
 	);
 	const [facts = "", ...lines] = listed.split("\n");
-	const [running, prefix = NONE, prefix2 = NONE, repeatTime = ""] = facts.split(FIELD);
+	const [running, prefix = NONE, prefix2 = NONE, repeatTime = ""] = recordsOf(facts)[0] ?? [];
 	// The keys of a server that started again since are another's.
 	if (running !== target.pid) throw new ChangedError();
 	return { ...keyFactsOf(prefix, prefix2, repeatTime), keys: keyTableOf(lines) };

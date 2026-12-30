@@ -4,7 +4,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { cellSgr, Terminal, tmuxWidth, VS16 } from "@oh-my-pi/pi-utils/vterm";
-import { FIELD, quote } from "./tmux-server";
+import { quote, recordFormat, recordsOf } from "./tmux-server";
 
 const RESET = "\x1b[0m";
 /** Shift out to the line drawing of G1, and in again. */
@@ -48,14 +48,27 @@ export const PICTURE = [
 
 export type Picture = Record<(typeof PICTURE)[number], string>;
 
-export function fieldsOf<const K extends readonly string[]>(keys: K, line: string): Record<K[number], string> {
-	const values = line.split(FIELD);
+/** `keys` as the first record tmux printed in `text` of a {@link formatOf} of them; none it did not print, empty. */
+export function fieldsOf<const K extends readonly string[]>(keys: K, text: string): Record<K[number], string> {
+	return namedOf(keys, recordsOf(text)[0] ?? []);
+}
+
+/** `keys` as each record tmux printed in `text` of a {@link formatOf} of them, a pane each. */
+export function allFieldsOf<const K extends readonly string[]>(keys: K, text: string): Record<K[number], string>[] {
+	return recordsOf(text).map(values => namedOf(keys, values));
+}
+
+/** The words of a record of `keys`, by their keys. */
+export function namedOf<const K extends readonly string[]>(
+	keys: K,
+	values: readonly string[],
+): Record<K[number], string> {
 	return Object.fromEntries(keys.map((key, at) => [key, values[at] ?? ""])) as Record<K[number], string>;
 }
 
-/** The format that prints `keys` as one line. */
+/** The format that prints `keys` as one record, which {@link fieldsOf} reads. */
 export function formatOf(keys: readonly string[]): string {
-	return keys.map(key => `#{${key}}`).join(FIELD);
+	return recordFormat(keys);
 }
 
 function moveTo(row: number, column: number): string {

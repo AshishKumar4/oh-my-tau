@@ -106,6 +106,8 @@ export class Transcript {
 		if (this.#listener) return;
 		this.#listener = changed;
 		watchFile(this.file, { persistent: false, interval: WATCH_MS }, changed);
+		// The watch compares with its own first look: what was written between the last read and that one is no change to it.
+		setTimeout(() => this.#listener === changed && changed(), WATCH_MS).unref();
 	}
 
 	/** The newest page of the branch the conversation is on, down to line `after`. */
@@ -248,22 +250,21 @@ export class Transcript {
 	}
 
 	/**
-	 * The newest page of the branch of entry `leaf` (of none for null), as the session selected it, down to line
-	 * `after`; none when the file does not have that entry. The reader stays on that branch: what the file gains goes
-	 * on from it. A line after the entry that is no part of the conversation, as what a reply cost, keeps its place: the
-	 * session shows that branch the same. One operation: a file replaced under its name between choosing the branch and
-	 * reading it would forget the choice.
+	 * The conversation is on the branch of entry `entry` (of none for null), as the session selected it: its newest
+	 * page, down to line `after`. One reading: what the file gains meanwhile is not on it, as the session tells of that
+	 * itself. None when the file does not have that entry. A line after it that is no part of the conversation, as
+	 * what a reply cost, keeps its place: the session shows that branch the same.
 	 */
-	pageOn(leaf: string | null, options: { after?: string } = {}): Promise<TranscriptPage | undefined> {
+	pageOn(entry: string | null, options: { after?: string } = {}): Promise<TranscriptPage | undefined> {
 		return this.#operation(async () => {
-			if (leaf === null) {
-				this.#leaf = NONE;
-			} else {
-				const slot = await this.#lookup(leaf);
+			if (entry === null) this.#leaf = NONE;
+			else {
+				const slot = await this.#lookup(entry);
 				if (slot === NONE) return undefined;
 				if ((await this.#historyFrom(this.#leaf)) !== slot) this.#leaf = slot;
 			}
-			return this.#pageFrom(this.#leaf, undefined, options.after === undefined ? undefined : keyOf(options.after));
+			const after = options.after === undefined ? undefined : keyOf(options.after);
+			return this.#pageFrom(this.#leaf, undefined, after);
 		});
 	}
 

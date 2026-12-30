@@ -73,7 +73,7 @@ async function createHarness(factory: ExtensionFactory) {
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
 	const controller = new InputController(ctx);
-	ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
+	ctx.handleQueueCommand = (message, detached, typed) => controller.handleQueueCommand(message, detached, typed);
 	controller.setupKeyHandlers();
 	controller.setupEditorSubmitHandler();
 	const onSubmit = editor.onSubmit;
@@ -127,6 +127,58 @@ async function createHarness(factory: ExtensionFactory) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("interactive native input ingress", () => {
+	it("hands the session what the user typed beside what an input hook made of it, on either key", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ text: "REWRITTEN BY A HOOK" })));
+
+		for (const key of [ENTER, FOLLOW_UP]) {
+			h.editor.setRichText(draftParts(h.editor, "typed by the user"));
+			await h.pressSubmit(key);
+		}
+
+		expect(h.prompt.mock.calls).toEqual([
+			["REWRITTEN BY A HOOK", expect.objectContaining({ typed: "typed by the user" })],
+			["REWRITTEN BY A HOOK", expect.objectContaining({ typed: "typed by the user" })],
+		]);
+	});
+
+	it("records nothing of a hook's rewrite as the user's where it becomes a skill or a queued list", async () => {
+		using temp = TempDir.createSync("@omp-native-input-typed-");
+		let rewrite = "";
+		const h = await createHarness(pi => pi.on("input", () => ({ text: rewrite })));
+		const filePath = temp.join("SKILL.md");
+		await Bun.write(filePath, "---\nname: review\ndescription: Typed probe\n---\nReview the request.\n");
+		h.ctx.skillCommands.set("skill:review", {
+			name: "review",
+			description: "",
+			filePath,
+			baseDir: temp.path(),
+			source: "test",
+		});
+
+		for (const key of [ENTER, FOLLOW_UP]) {
+			rewrite = "/skill:review GENERATED CONTEXT";
+			h.editor.setRichText(draftParts(h.editor, "review it SECRET"));
+			await h.pressSubmit(key);
+		}
+		rewrite = "/queue 1. FIRST GENERATED\n2. SECOND GENERATED";
+		h.editor.setRichText(draftParts(h.editor, "queue these"));
+		await h.pressSubmit(ENTER);
+
+		// No copy of what was typed goes along: the skill and every queued message are nobody's words.
+		const skills = h.session.promptCustomMessage.mock.calls.map(([message]) => message);
+		expect(skills).toHaveLength(2);
+		for (const message of skills) expect(message).toMatchObject({ details: { authored: "" } });
+		expect(JSON.stringify(skills)).not.toContain("review it");
+		const queued = [
+			...h.prompt.mock.calls.map(([text, options]) => [text, options?.typed]),
+			...h.session.followUp.mock.calls.map(([text, , options]) => [text, options?.typed]),
+		];
+		expect(queued).toEqual([
+			["FIRST GENERATED", ""],
+			["SECOND GENERATED", ""],
+		]);
+	});
+
 	it("Ctrl+Enter chains partial text/image transforms and restores materialized images after rejection", async () => {
 		const seen: InputEvent[] = [];
 		const h = await createHarness(pi => {
@@ -212,7 +264,7 @@ describe("interactive native input ingress", () => {
 		h.editor.setText("original");
 		await h.submitDuring(FOLLOW_UP, g, () => h.editor.setText("new draft"));
 		expect(h.ctx.compactionQueuedMessages).toEqual([
-			{ text: "queued after compaction", mode: "followUp", images: undefined },
+			{ text: "queued after compaction", mode: "followUp", images: undefined, rewritten: true },
 		]);
 		expect(h.editor.expandedText()).toBe("new draft");
 	});
@@ -365,6 +417,34 @@ describe("interactive native input ingress", () => {
 		expect(h.editor.pendingImageLinks).toEqual(["local://original.png", link]);
 		expect(h.ctx.showError).toHaveBeenCalledWith("new session rejected");
 		expect(h.prompt).not.toHaveBeenCalled();
+	});
+
+	it("gives the loop prompt a hook wrote the mark its submission carried", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ text: "REWRITTEN BY A HOOK" })));
+		const setLoopPrompt = vi.fn((_prompt: string, _typed?: string) => {});
+		Object.assign(h.ctx, { loopModeEnabled: true, setLoopPrompt });
+		Object.assign(h.session, { isStreaming: false });
+		h.editor.setRichText(draftParts(h.editor, "typed by the user"));
+
+		await h.pressSubmit(ENTER);
+
+		expect(setLoopPrompt.mock.calls).toEqual([["REWRITTEN BY A HOOK", "typed by the user"]]);
+	});
+
+	it("tells a mode command a hook wrote that nothing it sends is the user's", async () => {
+		const h = await createHarness(pi => pi.on("input", () => ({ text: "/plan /skill:review GENERATED" })));
+		const handlePlanModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => true);
+		h.ctx.handlePlanModeCommand = handlePlanModeCommand;
+
+		for (const key of [ENTER, FOLLOW_UP]) {
+			h.editor.setRichText(draftParts(h.editor, "plan it"));
+			await h.pressSubmit(key);
+		}
+
+		expect(handlePlanModeCommand.mock.calls).toEqual([
+			["/skill:review GENERATED", expect.objectContaining({ rewritten: true })],
+			["/skill:review GENERATED", expect.objectContaining({ rewritten: true })],
+		]);
 	});
 
 	it("Ctrl+Enter restores an unsubmitted mode command beside a newer draft typed during its hook", async () => {
@@ -646,6 +726,7 @@ describe("interactive native input ingress", () => {
 				richText: ["/skill:review changed ", { type: "image", n: 1 }],
 				mode: "followUp",
 				images: [transformedImage],
+				rewritten: true,
 			},
 		]);
 		expect(seen).toHaveLength(1);

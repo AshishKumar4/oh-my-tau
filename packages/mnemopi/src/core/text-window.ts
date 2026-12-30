@@ -4,6 +4,20 @@ export const DEFAULT_INPUT_CHARS = 8192;
 const ELISION_MARKER = "\n\n[...]\n\n";
 
 /**
+ * The most of one row recall reads to score its words, center its preview and tell near duplicates apart.
+ * Retention keeps whole transcripts in one row (tens of megabytes); reading all of one on every recall froze the
+ * host for seconds. A longer row is read at its start and its end: a transcript's opening ask and its latest work.
+ */
+export const RECALL_ANALYZED_CHARS = 256_000;
+
+/** The text recall reads of `text`: all of it, or its start and end within {@link RECALL_ANALYZED_CHARS}. */
+export function analyzedText(text: string): string {
+	if (text.length <= RECALL_ANALYZED_CHARS) return text;
+	const half = RECALL_ANALYZED_CHARS / 2;
+	return `${text.slice(0, half)}\n${text.slice(text.length - half)}`;
+}
+
+/**
  * Preserve the opening context and newest turns of an oversized chronological input.
  *
  * Cut points never split a surrogate pair: a lone surrogate serializes as `\ud83d`

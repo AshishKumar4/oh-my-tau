@@ -566,11 +566,15 @@ class RustEmitter {
 	def(def: WireDef): string {
 		if (def.kind === "object") {
 			if (def.open) return this.#openStruct(def);
+			const plans = this.#planFields(def, def.fields);
+			// As for commands: an object of optional fields alone has a value with none of them, so a new field breaks no
+			// code that makes one.
+			const defaultable = plans.every(plan => plan.type.startsWith("Option<"));
 			return this.#closedStruct(
 				def.name,
 				def.doc,
-				this.#planFields(def, def.fields),
-				"Debug, Clone, PartialEq, Serialize, Deserialize",
+				plans,
+				`Debug, Clone, PartialEq, Serialize, Deserialize${defaultable ? ", Default" : ""}`,
 			);
 		}
 		const members = unionMembers(def);

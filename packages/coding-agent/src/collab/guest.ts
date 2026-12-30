@@ -458,9 +458,15 @@ export class CollabGuestLink {
 		await this.#restoreLocalSession();
 	}
 
-	sendPrompt(text: string, images?: ImageContent[]): void {
+	/** `rewritten` when an input hook wrote `text`: the host records nothing of it as the user's words. */
+	sendPrompt(text: string, images?: ImageContent[], rewritten?: boolean): void {
 		if (this.#rejectReadOnly()) return;
-		this.#socket?.send({ t: "prompt", text, images: images && images.length > 0 ? images : undefined });
+		this.#socket?.send({
+			t: "prompt",
+			text,
+			images: images && images.length > 0 ? images : undefined,
+			...(rewritten && { rewritten: true }),
+		});
 	}
 
 	sendAbort(): void {

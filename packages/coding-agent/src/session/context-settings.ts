@@ -324,10 +324,21 @@ export const cfgCompactionRemoteEndpoint = register({
 	default: undefined,
 });
 
+/**
+ * Token budget of the user prompts kept beside a snapcompact archive written before `CompactionEntry.userWords`: those
+ * entries are rebuilt with the budget they were sent with. New compactions keep {@link cfgCompactionUserWordsTokens}.
+ */
 export const cfgCompactionV2RetainedMessageBudget = register({
 	id: "compaction.v2RetainedMessageBudget",
 	type: "number",
 	default: 64000,
+});
+
+/** Most tokens of the user's own words a compaction keeps in context; at most 2% of the model's window. */
+export const cfgCompactionUserWordsTokens = register({
+	id: "compaction.userWordsTokens",
+	type: "number",
+	default: 20000,
 });
 
 // Idle compaction
@@ -412,30 +423,35 @@ export const cfgCompactionDropUseless = register({
 	},
 });
 
-/** Every `compaction.*` setting as one memoized snapshot (the configured compaction policy). */
-export const cfgCompaction = combine({
-	enabled: cfgCompactionEnabled,
-	experimentalContextManagement: cfgCompactionExperimentalContextManagement,
-	methodOrder: cfgCompactionMethodOrder,
-	thresholdPercent: cfgCompactionThresholdPercent,
-	thresholdTokens: cfgCompactionThresholdTokens,
-	reserveTokens: cfgCompactionReserveTokens,
-	summaryMaxTokens: cfgCompactionSummaryMaxTokens,
-	keepRecentTokens: cfgCompactionKeepRecentTokens,
-	midTurnEnabled: cfgCompactionMidTurnEnabled,
-	asyncEnabled: cfgCompactionAsyncEnabled,
-	handoffSaveToDisk: cfgCompactionHandoffSaveToDisk,
-	handoffTimeoutSeconds: cfgCompactionHandoffTimeoutSeconds,
-	autoContinue: cfgCompactionAutoContinue,
-	remoteEndpoint: cfgCompactionRemoteEndpoint,
-	remoteStreamingV2Enabled: cfgCompactionRemoteStreamingV2Enabled,
-	v2RetainedMessageBudget: cfgCompactionV2RetainedMessageBudget,
-	idleEnabled: cfgCompactionIdleEnabled,
-	idleThresholdTokens: cfgCompactionIdleThresholdTokens,
-	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
-	supersedeReads: cfgCompactionSupersedeReads,
-	dropUseless: cfgCompactionDropUseless,
-});
+/**
+ * Every `compaction.*` setting as one memoized snapshot (the configured compaction policy). OpenAI's streamed
+ * compaction keeps no user message of its own: every compaction keeps the user's words itself (`userWords`).
+ */
+export const cfgCompaction = combine(
+	{
+		enabled: cfgCompactionEnabled,
+		experimentalContextManagement: cfgCompactionExperimentalContextManagement,
+		methodOrder: cfgCompactionMethodOrder,
+		thresholdPercent: cfgCompactionThresholdPercent,
+		thresholdTokens: cfgCompactionThresholdTokens,
+		reserveTokens: cfgCompactionReserveTokens,
+		summaryMaxTokens: cfgCompactionSummaryMaxTokens,
+		keepRecentTokens: cfgCompactionKeepRecentTokens,
+		midTurnEnabled: cfgCompactionMidTurnEnabled,
+		asyncEnabled: cfgCompactionAsyncEnabled,
+		handoffSaveToDisk: cfgCompactionHandoffSaveToDisk,
+		handoffTimeoutSeconds: cfgCompactionHandoffTimeoutSeconds,
+		autoContinue: cfgCompactionAutoContinue,
+		remoteEndpoint: cfgCompactionRemoteEndpoint,
+		remoteStreamingV2Enabled: cfgCompactionRemoteStreamingV2Enabled,
+		idleEnabled: cfgCompactionIdleEnabled,
+		idleThresholdTokens: cfgCompactionIdleThresholdTokens,
+		idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
+		supersedeReads: cfgCompactionSupersedeReads,
+		dropUseless: cfgCompactionDropUseless,
+	},
+	values => ({ ...values, v2RetainedMessageBudget: 0 }),
+);
 
 /**
  * Configured compaction policy ({@link cfgCompaction}). `baseWindowTokens` is

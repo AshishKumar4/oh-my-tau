@@ -30,6 +30,10 @@ export interface RpcCommandSpec {
 }
 
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
+const SUBMISSION = doc(
+	"string",
+	"The client's own id of this message, made once and sent with every try: one the session took already, in the conversation or on its way there, is answered as success and not taken again. The entry it becomes has it as `message.submission`. Only messages have numbers: what begins with \"/\" (a command, a template, a skill) goes without one. Taken by a terminal session's socket; `omp --mode rpc` refuses a numbered message.",
+);
 
 export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
@@ -46,16 +50,67 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"images?": IMAGES,
 			"streamingBehavior?": "StreamingBehavior",
 			"sessionId?": "string",
+			"submission?": SUBMISSION,
 		},
 		result: "PromptAck",
 		completion: "prompt_result",
 	},
-	{ name: "steer", doc: "Queue a steering message.", params: { message: "string", "images?": IMAGES } },
-	{ name: "follow_up", doc: "Queue a follow-up message.", params: { message: "string", "images?": IMAGES } },
+	{
+		name: "steer",
+		doc: "Queue a steering message.",
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		result: "PromptAck",
+	},
+	{
+		name: "follow_up",
+		doc: "Queue a follow-up message.",
+		params: { message: "string", "images?": IMAGES, "submission?": SUBMISSION },
+		result: "PromptAck",
+	},
+	{
+		name: "supervise_assign",
+		doc: "Make the conversation `supervisor` the supervisor of this session's conversation `conversation`, in place of `prior` (null: none). Refused when another conversation is open, when another supervisor holds it than `prior`, when this session supervises others, and for itself: no chains. Its `token` lets the supervisor's messages in (`supervisor_say`); `since` (Unix ms) is when it holds from, as the room's `supervisedBy` shows it. A terminal session's socket only.",
+		params: { supervisor: "string", conversation: "string", prior: "string | null" },
+		result: { token: "string", since: "number" },
+	},
+	{
+		name: "supervise_release",
+		doc: "End the supervision of `conversation` by `supervisor`, whose `token` it is; nothing when another supervisor holds it now.",
+		params: { supervisor: "string", conversation: "string", token: "string" },
+	},
+	{
+		name: "supervisor_say",
+		doc: "A supervisor's message, let in only now and as plain words, never a command: refused unless `supervisor` and `token` are those of the session's record, `conversation` is the one open, the owner is not writing, nothing of theirs waits, they wrote nothing in the last 5 minutes, `read` names their newest words there, no question waits for them, and the last message about `item` had its answer. A `submission` the session knows already is answered as success and taken once. Its entry keeps `message.sentBy`, the supervisor's conversation, which the model never sees; readers of the owner's words leave it out.",
+		params: {
+			supervisor: "string",
+			token: "string",
+			conversation: "string",
+			"read?": "string",
+			"item?": "string",
+			message: "string",
+			submission: "string",
+		},
+	},
+	{
+		name: "edit_queued_message",
+		doc: "Change a numbered message while it waits for the agent, where it stands in the line, with its number: `edited` is false once the agent has it. The text follows the rules of a numbered one. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+		params: {
+			submission: doc("string", "The number the client sent the message with."),
+			message: "string",
+			"images?": doc("ImageContent[]", "Its pictures from now on: absent keeps those it has, `[]` removes them."),
+		},
+		result: { edited: "boolean" },
+	},
 	{
 		name: "remove_queued_message",
 		doc: "Remove one pending queued message by its queue-chip text.",
 		params: { message: "string", queue: "QueuedMessageQueue" },
+		result: "RemoveQueuedMessageResult",
+	},
+	{
+		name: "remove_waiting_message",
+		doc: "Remove a numbered message while it waits for the agent, wherever it waits: `removed` is false once the agent has it. Taken by a terminal session's socket; `omp --mode rpc` refuses it.",
+		params: { submission: doc("string", "The number the client sent the message with.") },
 		result: "RemoveQueuedMessageResult",
 	},
 	{
@@ -174,7 +229,14 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "follow",
 		doc: "Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.",
-		params: { "after?": "string", "limit?": "number.integer" },
+		params: {
+			"after?": "string",
+			"limit?": "number.integer",
+			"early?": doc(
+				"boolean",
+				"Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.",
+			),
+		},
 		result: "FollowSnapshot",
 	},
 	{ name: "get_tree", doc: "Read the raw session tree.", result: "SessionTree" },

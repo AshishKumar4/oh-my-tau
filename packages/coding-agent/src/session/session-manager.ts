@@ -40,7 +40,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { ColdHistory, materializeEntry } from "./cold-history";
+import { ColdHistory, materializeEntry, persistedLine } from "./cold-history";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
@@ -1199,11 +1199,19 @@ export class SessionManager {
 	#branchNavigationRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/**
+	 * The revision of each entry's last change in memory only, by id; see {@link noteMemoryOnlyChange}. Holds ids,
+	 * not entries: released or replaced history must not stay alive through it.
+	 */
+	readonly #memoryOnlyChanges = new Map<string, number>();
+	#memoryOnlyRevision = 0;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
+	/** The configured budget of the prompts a compaction from before `CompactionEntry.userWords` was sent with. */
+	#retainedPromptBudget: (() => number) | undefined;
 	#index = new SessionEntryIndex();
 
 	/** File reflects all current entries; appends can go incrementally. */
@@ -1231,6 +1239,7 @@ export class SessionManager {
 	#draftOnlySessionCleanupArmed = false;
 
 	readonly #entryListeners = new Set<(entry: SessionEntry) => void>();
+	readonly #navigationListeners = new Set<() => void>();
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -1857,7 +1866,13 @@ export class SessionManager {
 		return this.#writer;
 	}
 
+	/** The line `entry` is written as: its line in the file while that still is it (see {@link persistedLine}). */
 	#lineFor(entry: FileEntry): string {
+		const persisted = entry.type === "session" ? undefined : persistedLine(entry);
+		return persisted?.text ?? this.#serializedLine(entry);
+	}
+
+	#serializedLine(entry: FileEntry): string {
 		// A full rewrite reads cold payloads into a copy, so serializing history never warms it.
 		const persisted = entry.type === "session" ? entry : materializeEntry(entry);
 		return `${stringifyJson(prepareEntryForPersistence(persisted, this.#blobs)) ?? "null"}\n`;
@@ -1963,8 +1978,10 @@ export class SessionManager {
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		withLoopPhase("session.rewrite", () => {
 			for (const entry of entries) {
-				const line = this.#lineFor(entry);
-				bytes += Buffer.byteLength(line, "utf8");
+				// A copied line's size is known; measuring a long one again costs as much as copying it.
+				const persisted = persistedLine(entry);
+				const line = persisted?.text ?? this.#serializedLine(entry);
+				bytes += persisted?.bytes ?? Buffer.byteLength(line, "utf8");
 				lines.push(line);
 			}
 		});
@@ -2290,7 +2307,12 @@ export class SessionManager {
 
 		// Lazy gate: a brand-new session is not written until it has an assistant
 		// message (or someone forced creation), so sessions that never produce
-		// output never create a file.
+		// output never create a file. A message a remote client numbered crosses it:
+		// the client lets go of its own copy once it hears of the entry, which must
+		// be on disk by then (CONTRACT 3c).
+		if (entry.type === "message" && entry.message.role === "user" && entry.message.submission !== undefined) {
+			this.#forceFileCreation = true;
+		}
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;
@@ -2546,6 +2568,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#memoryOnlyChanges.clear();
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#loadedMalformedRecords = 0;
@@ -2582,6 +2605,7 @@ export class SessionManager {
 		const repairedUsage = normalizeLoadedUsage(entries);
 		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
 		this.#index.rebuild(entries);
+		this.#memoryOnlyChanges.clear();
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -2941,7 +2965,8 @@ export class SessionManager {
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+		// A file that does not end at a line's end is saved whole before anything is appended to it.
+		this.#rewriteRequired = migrated || loaded.malformedRecords > 0 || loaded.unterminated;
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
@@ -3636,6 +3661,7 @@ export class SessionManager {
 		this.seal();
 		this.#entries = [];
 		this.#index.clear();
+		this.#memoryOnlyChanges.clear();
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
 		this.#cold = undefined;
@@ -3980,6 +4006,29 @@ export class SessionManager {
 	/** Bumped when entries are rewritten in place (`rewriteEntries`, replay sanitizing); appends do not bump it. */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
+	}
+
+	/**
+	 * Record that `entry` changed in memory while the journal keeps what it wrote: a number not worth a rewrite of
+	 * the whole file. Watchers of this session take it from {@link memoryOnlyChangesSince}.
+	 */
+	noteMemoryOnlyChange(entry: SessionEntry): void {
+		this.#memoryOnlyChanges.set(entry.id, ++this.#memoryOnlyRevision);
+	}
+
+	/** Bumped by each {@link noteMemoryOnlyChange}. */
+	get memoryOnlyRevision(): number {
+		return this.#memoryOnlyRevision;
+	}
+
+	/** The entries {@link noteMemoryOnlyChange} recorded after `revision`, as they are now. */
+	memoryOnlyChangesSince(revision: number): SessionEntry[] {
+		const changed: SessionEntry[] = [];
+		for (const [id, at] of this.#memoryOnlyChanges) {
+			const entry = at > revision ? this.#index.get(id) : undefined;
+			if (entry) changed.push(entry);
+		}
+		return changed;
 	}
 
 	/** Tracks user rename requests; background title updates do not invalidate them. */
@@ -4350,6 +4399,7 @@ export class SessionManager {
 			method?: CompactionMethod;
 			providerReplayThroughEntryId?: string;
 			tokensAfter?: number;
+			userWords?: string;
 		} = {},
 	): string {
 		const entry: CompactionEntry<T> = {
@@ -4365,6 +4415,7 @@ export class SessionManager {
 			details: options.details,
 			fromExtension: options.fromExtension,
 			preserveData: options.preserveData,
+			userWords: options.userWords,
 		};
 		this.#recordEntry(entry);
 		this.#coolHistory();
@@ -4604,14 +4655,36 @@ export class SessionManager {
 	}
 
 	/**
+	 * Reads the configured budget of the user prompts kept beside a snapcompact archive written before
+	 * `CompactionEntry.userWords`: every rebuild of this session's context sends those entries as they were sent.
+	 */
+	readRetainedPromptBudget(read: () => number): void {
+		this.#retainedPromptBudget = read;
+	}
+
+	/**
+	 * Options of a rebuild of this session's context, `options` over the journal's own: its frame blobs and the
+	 * budget of the prompts an older compaction was sent with ({@link readRetainedPromptBudget}).
+	 */
+	contextOptions(options?: BuildSessionContextOptions): BuildSessionContextOptions {
+		return {
+			resolveFrameData: data => this.resolveFrameData(data),
+			retainedMessageTokenBudget: this.#retainedPromptBudget?.(),
+			...options,
+		};
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
-			resolveFrameData: data => this.resolveFrameData(data),
-			...options,
-		});
+		return buildSessionContext(
+			this.#entries,
+			this.#index.leafId(),
+			this.#index.entriesById(),
+			this.contextOptions(options),
+		);
 	}
 
 	/**
@@ -4712,6 +4785,7 @@ export class SessionManager {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
 		this.#coolHistory();
+		this.#notifyNavigation();
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
@@ -4719,6 +4793,17 @@ export class SessionManager {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(null);
 		this.#coolHistory();
+		this.#notifyNavigation();
+	}
+
+	/** Hear of every move of the leaf to another branch ({@link branchNavigationRevision}). Returns the unsubscribe function. */
+	onBranchNavigation(listener: () => void): () => void {
+		this.#navigationListeners.add(listener);
+		return () => this.#navigationListeners.delete(listener);
+	}
+
+	#notifyNavigation(): void {
+		for (const listener of this.#navigationListeners) listener();
 	}
 
 	/**

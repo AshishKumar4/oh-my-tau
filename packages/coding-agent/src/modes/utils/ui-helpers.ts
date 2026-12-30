@@ -1309,7 +1309,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; rewritten?: boolean },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1318,6 +1318,7 @@ export class UiHelpers {
 			mode,
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
+			...(options?.rewritten && { rewritten: true }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
@@ -1344,16 +1345,22 @@ export class UiHelpers {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
-			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+			input:
+				message.images || message.richText || message.rewritten
+					? { images: message.images, richText: message.richText, rewritten: message.rewritten }
+					: undefined,
 			draftDetached: true,
 		});
 		if (builtin === true) {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
 		}
+		// An input hook wrote it: nothing of it is the user's, whichever way it goes on.
+		const notTheirs = message.rewritten ? { typed: "" } : {};
 		if (typeof builtin === "string") {
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
+				...notTheirs,
 				images: message.images,
 				richText: text.endsWith(builtin)
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
@@ -1370,17 +1377,22 @@ export class UiHelpers {
 				images: message.images,
 				richText: message.richText,
 				onPromptQueued: onQueued,
+				rewritten: message.rewritten,
 			})
 		) {
 			return;
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				...notTheirs,
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, ...notTheirs };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
@@ -1591,6 +1603,7 @@ export class UiHelpers {
 					first.images,
 					undefined,
 					first.richText,
+					first.rewritten,
 				);
 				if (built) {
 					this.ctx.session
@@ -1616,6 +1629,7 @@ export class UiHelpers {
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
+						...(first.rewritten && { typed: "" }),
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();

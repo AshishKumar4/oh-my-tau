@@ -101,6 +101,7 @@ describe("async speculative compaction", () => {
 			model: () => model,
 			thinkingLevel: () => undefined,
 			isDisposed: () => false,
+			agentKind: () => "main",
 			isStreaming: () => false,
 			isGeneratingHandoff: () => false,
 			promptGeneration: () => 0,

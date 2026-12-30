@@ -1377,6 +1377,7 @@ function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
  */
 const ROLE_PRIORITY_ALIAS: Partial<Record<ModelRole, string>> = {
 	advisor: "slow",
+	supervisor: "slow",
 	memory: "smol",
 	tiny: "smol",
 	widget: "smol",
@@ -1390,6 +1391,8 @@ interface ConfiguredRoleFallback {
 
 const ROLE_CONFIGURED_FALLBACK: Partial<Record<ModelRole, ConfiguredRoleFallback>> = {
 	advisor: { role: "slow", configuredOnly: true },
+	// A supervisor reads whatever its sessions work on: the primary model may refuse that, so it runs on `slow`.
+	supervisor: { role: "slow", configuredOnly: false },
 	memory: { role: "tiny", configuredOnly: false },
 	tiny: { role: "smol", configuredOnly: false },
 	widget: { role: "smol", configuredOnly: false },

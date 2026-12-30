@@ -168,6 +168,12 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * by the flush. Default 30 min — callers on long retention override it.
 	 */
 	idleFlushMs?: number;
+	/**
+	 * While the cache is warm, prune only when the candidates in reach free at least this many tokens together:
+	 * blanking them makes the provider write their suffix anew and the history be written again, which a few hundred
+	 * tokens do not repay. Below it they wait for the idle flush or a compaction. Default 0.
+	 */
+	minimumSavings?: number;
 	/** Clock override for tests. */
 	now?: number;
 	/**
@@ -529,6 +535,7 @@ export function pruneSupersededToolResults(
 
 	let tokensSaved = 0;
 	for (const candidate of toPrune) tokensSaved += estimatePrunedSavings(candidate.tokens, candidate.notice);
+	if (!idle && tokensSaved < (config.minimumSavings ?? 0)) return NOTHING_PRUNED;
 
 	const prunedAt = Date.now();
 	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));

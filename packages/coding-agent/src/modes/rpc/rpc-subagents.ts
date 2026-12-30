@@ -7,14 +7,14 @@ import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
 import { type AgentProgress } from "../../task/task-details";
+// The channels' own modules: the task tool's index loads the whole SDK, and every terminal session loads this.
 import {
-	type SubagentEventPayload,
 	type SubagentLifecyclePayload,
 	type SubagentProgressPayload,
-	TASK_SUBAGENT_EVENT_CHANNEL,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
-} from "../../task";
+} from "../../task/session-observer-registry";
+import { type SubagentEventPayload, TASK_SUBAGENT_EVENT_CHANNEL } from "../../task/types";
 import type { EventBus } from "../../utils/event-bus";
 import type {
 	RpcSubagentEventFrame,

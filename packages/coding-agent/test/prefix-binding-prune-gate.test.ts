@@ -11,7 +11,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 
 import { createPrefixBindingModel, createUnboundModel } from "./helpers/Ucodingagen19";
 
-const OLD_RESULT = "old file contents\n".repeat(100);
+// Large enough that pruning it is worth rewriting the history while the cache is warm.
+const OLD_RESULT = "old file contents\n".repeat(8000);
 const NEW_RESULT = "new file contents\n".repeat(100);
 
 function createGpt62Model(): Model<"openai-codex-responses"> {

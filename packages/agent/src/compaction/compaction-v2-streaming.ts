@@ -203,10 +203,13 @@ export function remoteCompactionPolicyModel(model: Model): CatalogPolicyInputs {
 // Request Building
 // ============================================================================
 
-/** Clamp the retained-message budget to Codex's known-safe 64K ceiling. */
+/**
+ * Clamp the retained-message budget to Codex's known-safe 64K ceiling. Zero keeps no user message: a host that keeps
+ * the user's words in context itself sends only the compaction item.
+ */
 export function resolveCompactionV2RetainedMessageBudget(value: number | undefined): number {
 	if (value === undefined || !Number.isFinite(value)) return V2_RETAINED_MESSAGE_TOKEN_BUDGET;
-	return Math.min(V2_RETAINED_MESSAGE_TOKEN_BUDGET, Math.max(1, Math.floor(value)));
+	return Math.min(V2_RETAINED_MESSAGE_TOKEN_BUDGET, Math.max(0, Math.floor(value)));
 }
 
 /** Build a V2 streaming compaction request from Responses-native history. */
@@ -870,11 +873,14 @@ function approxTokenCount(text: string): number {
 // Preserve Data
 // ============================================================================
 
+/** The `version` V2 writes into the OpenAI remote-compaction preserve slot; a V1 `/responses/compact` result has none. */
+const COMPACTION_V2_VERSION = "v2";
+
 /** Store V2 replacement history in the OpenAI remote-compaction preserve slot. */
 export function storeCompactionV2PreserveData(response: CompactionV2Response, model: Model): Record<string, unknown> {
 	return {
 		[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY]: {
-			version: "v2",
+			version: COMPACTION_V2_VERSION,
 			provider: model.provider,
 			replacementHistory: response.replacementHistory,
 			usedTokens: response.usedTokens,
@@ -882,6 +888,12 @@ export function storeCompactionV2PreserveData(response: CompactionV2Response, mo
 			retainedImageCount: response.retainedImageCount,
 		},
 	};
+}
+
+/** Whether `preserveData` holds a V2 streamed compaction's replacement history, not a V1 `/responses/compact` one. */
+export function isCompactionV2PreserveData(preserveData: Record<string, unknown> | undefined): boolean {
+	const candidate = preserveData?.[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+	return isRecord(candidate) && candidate.version === COMPACTION_V2_VERSION;
 }
 
 /** Retrieve preserved OpenAI replacement history that V2 can extend. */

@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { SQLITE_READ_WORKER_ARG } from "@oh-my-pi/pi-coding-agent/cli/worker-selectors";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -371,6 +372,55 @@ describe("SQLite tool support", () => {
 			read(`${sqlitePath}?q=INSERT+INTO+users+(name,email,status,created)+VALUES+('X','x@example.com','active',7)`),
 		).rejects.toThrow(/readonly/i);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"runs a slow query apart from the host, and an abort stops its work at once",
+		async () => {
+			// A scan of many seconds: counting a recursive sequence of a billion rows.
+			const sql =
+				"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000000) SELECT count(*) FROM n";
+			const controller = new AbortController();
+			const reading = readTool.execute(
+				"sqlite-read",
+				{ path: `${sqlitePath}?q=${encodeURIComponent(sql)}` },
+				controller.signal,
+			);
+			let settled: string | undefined;
+			const done = reading.then(
+				() => {
+					settled = "read";
+				},
+				() => {
+					settled = "rejected";
+				},
+			);
+			// The host's timers keep running while the query scans.
+			let ticks = 0;
+			const ticker = setInterval(() => ticks++, 20);
+			await Bun.sleep(1_000);
+			clearInterval(ticker);
+			expect(settled).toBeUndefined();
+			expect(ticks).toBeGreaterThan(20);
+			const aborted = performance.now();
+			controller.abort();
+			await done;
+			expect(settled).toBe("rejected");
+			expect(performance.now() - aborted).toBeLessThan(1_000);
+			// Nothing of the query runs on: neither in this process nor in a child of it.
+			await Bun.sleep(200);
+			const before = process.cpuUsage();
+			await Bun.sleep(500);
+			const spent = process.cpuUsage(before);
+			expect((spent.user + spent.system) / 1_000).toBeLessThan(150);
+			const processes = Bun.spawnSync(["ps", "-A", "-o", "ppid=,args="]).stdout.toString();
+			const readers = processes
+				.split("\n")
+				.map(line => line.trim().split(/\s+/))
+				.filter(([ppid, ...args]) => Number(ppid) === process.pid && args.includes(SQLITE_READ_WORKER_ARG));
+			expect(readers).toEqual([]);
+		},
+		30_000,
+	);
 
 	it("caps raw ?q= queries at the row limit and surfaces a LIMIT hint", async () => {
 		const capDbPath = path.join(tmpDir, "rawcap.sqlite");

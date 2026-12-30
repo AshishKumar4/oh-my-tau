@@ -311,6 +311,8 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 			pty.type("\r");
 			await until(() => pty.copies.length > 0, "the copy");
 			expect(pty.copies).toEqual(["from the program"]);
+			// A tmux before 3.3 has no such option, and passes on every passthrough, as Home does there.
+			if (!(await lab.tmux(["show-options", "-g", "allow-passthrough"]).catch(() => ""))) return;
 			// Turned off while the pane is open, tmux passes nothing on from then, and Home neither once tmux told it.
 			await lab.tmux(["set-option", "-g", "allow-passthrough", "off"]);
 			await Bun.sleep(2_500);
@@ -337,10 +339,10 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		// A new picture comes; the frame of it has not gone out when the user presses.
 		window.replace("second picture");
 		screen.view(40, 5, theme, edge);
-		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0, false);
+		screen.mouse({ ...left, action: "press", row: 0, col: 0 }, 0, 0);
 		expect(screen.isHolding).toBe(true);
-		screen.mouse({ ...left, action: "drag", row: 0, col: 4 }, 0, 4, false);
-		screen.mouse({ ...left, action: "release", row: 0, col: 4 }, 0, 4, false);
+		screen.mouse({ ...left, action: "drag", row: 0, col: 4 }, 0, 4);
+		screen.mouse({ ...left, action: "release", row: 0, col: 4 }, 0, 4);
 		expect(copies).toEqual(["first"]);
 		expect(screen.isHolding).toBe(false);
 	});
@@ -365,17 +367,16 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		screen.view(40, 5, theme, edge);
 		screen.commit();
 		const pane = screen.activeSeen()!;
-		const script = screen.run('run-shell "sleep 600"', { to: { pane } });
-		screen.key({ id: "a", text: "a", kind: "press" }, { to: { behind: script } });
-		screen.key({ id: "b", text: "b", kind: "press" }, { to: { pane } });
+		const script = screen.run('run-shell "sleep 600"', pane);
+		screen.key({ id: "b", text: "b", kind: "press" }, pane);
 		// The script runs now, and goes on.
 		await Bun.sleep(1);
 		screen.close();
 		await screen.closed;
 		await expect(script.ran).rejects.toBeInstanceOf(LeftError);
 		expect(given).toHaveLength(1);
-		// Behind the script, it went nowhere; typed for the pane, it went there before the window closed.
-		expect(dropped).toEqual(["dropped"]);
+		// Typed for the pane, it went there before the window closed.
+		expect(dropped).toEqual([]);
 		expect(window.got).toEqual(["text b", "closed"]);
 	});
 
@@ -390,17 +391,17 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		// Another program takes the pane over; a frame of it is drawn, and has not gone to the terminal yet.
 		window.respawn(`new program${mouse}`);
 		screen.view(40, 5, theme, edge);
-		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1, false);
-		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1, false);
+		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1);
+		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1);
 		// Home takes it for the pane the frame the user saw showed active.
-		screen.key({ id: "a", text: "a", kind: "press" }, { to: { pane: screen.activeSeen()! } });
+		screen.key({ id: "a", text: "a", kind: "press" }, screen.activeSeen()!);
 		await Bun.sleep(1);
 		// The click on a program that is gone goes nowhere; what is typed is for it, which tmux refuses then.
 		expect(window.got).toEqual(["text a"]);
 		expect(window.pids).toEqual([1]);
 		screen.commit();
-		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1, false);
-		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1, false);
+		screen.mouse({ ...left, action: "press", row: 0, col: 1 }, 0, 1);
+		screen.mouse({ ...left, action: "release", row: 0, col: 1 }, 0, 1);
 		await Bun.sleep(1);
 		expect(window.got).toEqual(["text a", "press", "release"]);
 		expect(window.pids).toEqual([1, 2, 2]);

@@ -242,7 +242,8 @@ export async function deliver(
 ): Promise<Delivery> {
 	const loads: string[][] = [];
 	const sends: string[][] = [];
-	const buffers: string[] = [];
+	/** Each buffer as tmux reads it in, and the name it is written to the pane by. */
+	const buffers: { readonly loaded: string; readonly sent: string }[] = [];
 	const files: string[] = [];
 	try {
 		for (const piece of pieces) {
@@ -260,23 +261,23 @@ export async function deliver(
 			} finally {
 				fs.closeSync(opened);
 			}
-			const buffer = `${BUFFER}${name}`;
+			const buffer = { loaded: `${BUFFER}${name}`, sent: `${BUFFER}${nameOf()}` };
 			buffers.push(buffer);
-			loads.push(["load-buffer", "-b", buffer, file]);
+			loads.push(["load-buffer", "-b", buffer.loaded, file]);
 			// A paste in marks, if the program asked for them, and its line ends as carriage returns; else as it is.
-			sends.push(["paste-buffer", piece.kind === "paste" ? "-p" : "-r", "-d", "-b", buffer, "-t", target]);
+			sends.push(["paste-buffer", piece.kind === "paste" ? "-p" : "-r", "-d", "-b", buffer.sent, "-t", target]);
 		}
-		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it to its
-		// own name finds out, stopping the rest.
-		const there = buffers.map(buffer => ["set-buffer", "-b", buffer, "-n", buffer]);
+		// load-buffer says it ran before it reads; a buffer tmux could not fill is not there, which renaming it finds out,
+		// stopping the rest. To another name: tmux before 3.6 refuses a buffer its own name, or ends as it takes it.
+		const there = buffers.map(({ loaded, sent }) => ["set-buffer", "-b", loaded, "-n", sent]);
 		const then = [...there, ["copy-mode", "-q", "-t", target], ...sends];
 		const line = guardedLine(target, typingGuard(pid), then, loads);
 		const replies = await control.send(line.line, line.expecting).catch(() => undefined);
 		if (!replies) return "ended";
 		if (line.ran(replies)) return "delivered";
 		// Each on its own: one that is not there would end a line of them.
-		for (const buffer of buffers)
-			void control.send(commandText(["delete-buffer", "-b", buffer]), commands(1)).catch(() => undefined);
+		for (const name of buffers.flatMap(({ loaded, sent }) => [loaded, sent]))
+			void control.send(commandText(["delete-buffer", "-b", name]), commands(1)).catch(() => undefined);
 		const missing = replies.findIndex(reply => !reply.ok) - loads.length - 1;
 		if (!line.refused(replies) && missing >= 0 && missing < buffers.length)
 			throw new Error(`tmux could not read ${files[missing]}`);

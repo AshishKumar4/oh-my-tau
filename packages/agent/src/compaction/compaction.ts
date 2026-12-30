@@ -75,9 +75,13 @@ import { NativeCompactionError } from "./errors";
 import {
 	type CompactionSummaryMessage,
 	type ConvertToLlm,
+	type CustomMessage,
 	createCompactionSummaryMessage,
+	createUserWordsMessage,
 	defaultConvertToLlm,
 	getMessageFromEntry,
+	isUserWordsMessage,
+	userWordsFollow,
 } from "./messages";
 import {
 	assertRemoteCompactionInputFits,
@@ -1523,6 +1527,13 @@ export interface CompactionPreparation {
 	previousSummaryTimestamp?: string;
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
 	previousPreserveData?: Record<string, unknown>;
+	/**
+	 * The message of the user's words the previous compaction kept ({@link CompactionEntry.userWords}), and its place:
+	 * the number of messages of `messagesToSummarize`, `turnPrefixMessages` and `recentMessages`, in that order,
+	 * before it. A request that must match the live one byte for byte sends it there. It retires with this compaction:
+	 * the next context holds the next block in its place, and a native Anthropic cut moves past it.
+	 */
+	previousUserWords?: { message: CustomMessage; index: number };
 	/** File operations extracted from messagesToSummarize */
 	fileOps: snapcompact.FileOperations;
 	/** Compaction settions from settings.jsonl	*/
@@ -1700,13 +1711,22 @@ function prepareCompactionUnlabeled(
 	// and all three output regions share one sequence without journal metadata.
 	const compactionEntries: SessionEntry[] = [];
 	const compactionMessages: AgentMessage[] = [];
+	// The previous block stands where its compaction was committed ({@link USER_WORDS_MESSAGE_TYPE}).
+	const wordsStart = prevCompactionIndex + 1;
+	let wordsAt = 0;
+	let wordsPlaced = false;
 	for (let i = boundaryStart; i < pathEntries.length; i++) {
 		const entry = pathEntries[i];
 		const message = getMessageFromEntry(entry);
 		if (!message) continue;
+		if (i < wordsStart || (!wordsPlaced && userWordsFollow(message))) wordsAt = compactionEntries.length + 1;
+		else wordsPlaced = true;
 		compactionEntries.push(entry);
 		compactionMessages.push(message);
 	}
+	const previousUserWords = previousCompaction?.userWords
+		? { message: createUserWordsMessage(previousCompaction.userWords, previousCompaction.timestamp), index: wordsAt }
+		: undefined;
 
 	const postCompactionStart = Math.max(prevCompactionIndex, resetBoundaryIndex) + 1;
 	const lastUsage = getLastAssistantUsage(
@@ -1776,6 +1796,7 @@ function prepareCompactionUnlabeled(
 		previousSummary: previousCompaction?.summary,
 		previousSummaryTimestamp: previousCompaction?.timestamp,
 		previousPreserveData: previousCompaction?.preserveData,
+		previousUserWords,
 		fileOps,
 		settings,
 	};
@@ -2016,13 +2037,18 @@ export async function compact(
 		withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined),
 		undefined,
 	);
-	const remotePrefixMessages: AgentMessage[] = [
+	const migrationMessages: AgentMessage[] = [
 		...(previousSummaryMigrationMessage ? [previousSummaryMigrationMessage] : []),
 		...(snapcompactArchiveMigrationMessage ? [snapcompactArchiveMigrationMessage] : []),
-		...messagesToSummarize,
-		...turnPrefixMessages,
 	];
-	const remoteMessages: AgentMessage[] = [...remotePrefixMessages, ...recentMessages];
+	const remotePrefixMessages: AgentMessage[] = [
+		...migrationMessages,
+		...withPreviousUserWords(preparation, [...messagesToSummarize, ...turnPrefixMessages]),
+	];
+	const remoteMessages: AgentMessage[] = [
+		...migrationMessages,
+		...withPreviousUserWords(preparation, [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages]),
+	];
 	let usedRemoteCompaction = false;
 	let remoteReplayThroughEntryId: string | undefined;
 	let nativeCompactionError: unknown;
@@ -2293,8 +2319,9 @@ export async function compact(
 			reportRemoteUsage(usage, startedAt);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 		};
+		// The server keeps the user's messages in a V1 history itself: no block goes into its request.
 		const whole = buildOpenAiNativeHistory(
-			convertToLlm(remoteMessages),
+			convertToLlm(remoteMessages.filter(message => !isUserWordsMessage(message))),
 			model,
 			previousReplacementHistory,
 			supportsOriginalDetail,
@@ -2305,7 +2332,7 @@ export async function compact(
 					() => sendV1(whole, !canCompactBeforeTail),
 					async () => {
 						const prefix = buildOpenAiNativeHistory(
-							convertToLlm(remotePrefixMessages),
+							convertToLlm(remotePrefixMessages.filter(message => !isUserWordsMessage(message))),
 							model,
 							previousReplacementHistory,
 							supportsOriginalDetail,
@@ -2373,22 +2400,31 @@ export async function compact(
 						{ historyRewriteAt, providerPayload },
 					)
 				: undefined;
-		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
-		const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
+		const allMessages = withPreviousUserWords(preparation, [
+			...messagesToSummarize,
+			...turnPrefixMessages,
+			...recentMessages,
+		]);
+		const summarized = messagesToSummarize.length + turnPrefixMessages.length;
+		const wordsAt = preparation.previousUserWords?.index;
+		// The prepared cut in `allMessages`, where the previous block stands at `wordsAt`.
+		const preparedCut = wordsAt !== undefined && wordsAt <= summarized ? summarized + 1 : summarized;
+		// The previous block retires with this compaction: a kept tail after it would replay thinking signed after it
+		// with the block gone, so the cut moves past it (keeping nothing when nothing follows it).
+		const originalCut = wordsAt !== undefined && wordsAt >= preparedCut ? wordsAt + 1 : preparedCut;
+		/** The entry of the kept message at `index` of `allMessages`. */
+		const keptEntryAt = (index: number): string | undefined =>
+			index === preparedCut
+				? firstKeptEntryId
+				: recentEntryIds?.[
+						index - preparedCut - (wordsAt !== undefined && wordsAt >= preparedCut && index > wordsAt ? 1 : 0)
+					];
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);
 		// Hand-built preparations lacking entry IDs cannot move their persisted
 		// boundary into the tail. Summarizing all is still safe.
-		const safeCut =
-			nativeCut > originalCut && nativeCut < allMessages.length && !recentEntryIds?.[nativeCut - originalCut]
-				? allMessages.length
-				: nativeCut;
-		nativeFirstKeptEntryId =
-			safeCut === allMessages.length
-				? ""
-				: safeCut === originalCut
-					? firstKeptEntryId
-					: (recentEntryIds?.[safeCut - originalCut] ?? "");
-		for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps);
+		const safeCut = nativeCut < allMessages.length && !keptEntryAt(nativeCut) ? allMessages.length : nativeCut;
+		nativeFirstKeptEntryId = safeCut === allMessages.length ? "" : (keptEntryAt(safeCut) ?? "");
+		for (let i = preparedCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps);
 		const summarizedMessages = [
 			...(previousSummaryMessage ? [previousSummaryMessage] : []),
 			...allMessages.slice(0, safeCut),
@@ -2601,6 +2637,18 @@ export async function compact(
 		preserveData: finalPreserveData,
 		...(remoteReplayThroughEntryId ? { providerReplayThroughEntryId: remoteReplayThroughEntryId } : {}),
 	};
+}
+
+/**
+ * `messages` of the summarized span (and what follows it) with the previous compaction's words at their place, as the
+ * live requests sent them. Requests that read the live prefix send it; summaries written here never read it, since the
+ * next block holds those words again.
+ */
+function withPreviousUserWords(preparation: CompactionPreparation, messages: AgentMessage[]): AgentMessage[] {
+	const words = preparation.previousUserWords;
+	return words && words.index <= messages.length
+		? [...messages.slice(0, words.index), words.message, ...messages.slice(words.index)]
+		: messages;
 }
 
 /**
