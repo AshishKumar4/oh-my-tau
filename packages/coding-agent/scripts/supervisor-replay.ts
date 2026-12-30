@@ -33,6 +33,7 @@ import type { OwnedSource, Seen } from "../src/supervisor/owned-watch";
 import { admission, type ReceiverFacts } from "../src/supervisor/supervised";
 import { Supervisor } from "../src/supervisor/supervisor";
 import { Refused } from "../src/supervisor/session-link";
+import { ToolError } from "../src/tools/tool-errors";
 
 const STEP_MS = 5 * 60_000;
 const BEAT_MS = 30 * 60_000;
@@ -340,9 +341,13 @@ class ReplaySource implements OwnedSource {
 	}
 
 	async read(read: ConversationRead): Promise<ConversationRecord[]> {
-		const selected = this.#past().filter(
-			record => inWindow(record.at, read) && (read.kinds?.includes(record.kind) ?? true),
-		);
+		let past = this.#past();
+		if (read.after !== undefined) {
+			const index = past.findIndex(record => record.entry === read.after);
+			if (index < 0) throw new ToolError(`No entry ${read.after} in the replayed session.`);
+			past = past.slice(index + 1);
+		}
+		const selected = past.filter(record => inWindow(record.at, read) && (read.kinds?.includes(record.kind) ?? true));
 		return read.limit === undefined ? selected : selected.slice(-read.limit);
 	}
 

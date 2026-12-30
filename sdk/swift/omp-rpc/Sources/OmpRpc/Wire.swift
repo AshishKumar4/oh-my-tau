@@ -1733,8 +1733,8 @@ extension Wire {
 			try object.encode(reasoning, forKey: "reasoning")
 			try object.encode(input, forKey: "input")
 			try object.encode(cost, forKey: "cost")
-			try object.encodeIfPresent(contextWindow, forKey: "contextWindow")
-			try object.encodeIfPresent(maxTokens, forKey: "maxTokens")
+			try object.encode(contextWindow, forKey: "contextWindow")
+			try object.encode(maxTokens, forKey: "maxTokens")
 			try object.encodeIfPresent(headers, forKey: "headers")
 			try object.encodeIfPresent(premiumMultiplier, forKey: "premiumMultiplier")
 			try object.encodeIfPresent(preferWebsockets, forKey: "preferWebsockets")
@@ -2136,8 +2136,8 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(goal, forKey: "goal")
-			try object.encodeIfPresent(state, forKey: "state")
+			try object.encode(goal, forKey: "goal")
+			try object.encode(state, forKey: "state")
 		}
 	}
 }
@@ -3978,7 +3978,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(entries, forKey: "entries")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 			try object.encode(hasMore, forKey: "hasMore")
 		}
 	}
@@ -4004,7 +4004,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(entries, forKey: "entries")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 		}
 	}
 }
@@ -4029,7 +4029,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(tree, forKey: "tree")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 		}
 	}
 }
@@ -4251,7 +4251,7 @@ extension Wire {
 			try object.encode(createdAt, forKey: "createdAt")
 			try object.encode(updatedAt, forKey: "updatedAt")
 			try object.encode(id, forKey: "id")
-			try object.encodeIfPresent(leafId, forKey: "leafId")
+			try object.encode(leafId, forKey: "leafId")
 			try object.encodeIfPresent(images, forKey: "images")
 			try object.encodeIfPresent(error, forKey: "error")
 			try object.encodeIfPresent(followUps, forKey: "followUps")
@@ -5401,7 +5401,7 @@ extension Wire {
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode("goal_updated", forKey: "type")
-			try object.encodeIfPresent(goal, forKey: "goal")
+			try object.encode(goal, forKey: "goal")
 			try object.encodeIfPresent(state, forKey: "state")
 		}
 	}
@@ -8172,7 +8172,7 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(events, forKey: "events")
+			try object.encode(events, forKey: "events")
 			try object.encodeIfPresent(messageUpdates, forKey: "messageUpdates")
 		}
 	}
@@ -8441,7 +8441,7 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(text, forKey: "text")
+			try object.encode(text, forKey: "text")
 		}
 	}
 }
@@ -8565,7 +8565,7 @@ extension Wire {
 
 		public func encode(to encoder: any Encoder) throws {
 			var object = encoder.container(keyedBy: WireKey.self)
-			try object.encodeIfPresent(suffix, forKey: "suffix")
+			try object.encode(suffix, forKey: "suffix")
 		}
 	}
 }
@@ -8750,7 +8750,7 @@ extension Wire {
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(supervisor, forKey: "supervisor")
 				try object.encode(conversation, forKey: "conversation")
-				try object.encodeIfPresent(prior, forKey: "prior")
+				try object.encode(prior, forKey: "prior")
 			}
 		}
 
@@ -9329,7 +9329,7 @@ extension Wire {
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
-				try object.encodeIfPresent(events, forKey: "events")
+				try object.encode(events, forKey: "events")
 				try object.encodeIfPresent(messageUpdates, forKey: "messageUpdates")
 			}
 		}

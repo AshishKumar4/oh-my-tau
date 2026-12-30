@@ -244,19 +244,6 @@ export class Supervised {
 		await manager.flush();
 	}
 
-	/** Whether a supervisor's message numbered `submission` was let in here already. */
-	knows(submission: string): boolean {
-		return this.#session.sessionManager
-			.getEntriesView()
-			.some(
-				entry =>
-					entry.type === "custom" &&
-					entry.customType === SUPERVISOR_MESSAGE_TYPE &&
-					isSupervisorMessage(entry.data) &&
-					entry.data.submission === submission,
-			);
-	}
-
 	/**
 	 * Lets a supervisor's message in, in one step with nothing between the check and its entry: the id of the
 	 * supervisor the token belongs to, or why not. The message has to go in at once after this.

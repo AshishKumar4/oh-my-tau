@@ -58,8 +58,14 @@ export async function handleSuperviseTui(command: ParsedSlashCommand, runtime: T
 		if (!(await ctx.showHookConfirm("Take over?", `${which}: another supervisor holds it. Take it over?`))) return;
 	}
 	try {
+		// Each with the holder the owner saw here, and confirmed taking it over from.
 		await supervisor.own(
-			chosen.map(peer => ({ sessionId: peer.sessionId!, title: peer.title, file: peer.sessionFile ?? undefined })),
+			chosen.map(peer => ({
+				sessionId: peer.sessionId!,
+				title: peer.title,
+				file: peer.sessionFile ?? undefined,
+				prior: peer.supervisedBy?.supervisor ?? null,
+			})),
 		);
 	} catch (error) {
 		return ctx.showWarning(errorMessage(error));

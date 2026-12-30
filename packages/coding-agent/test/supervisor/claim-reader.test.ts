@@ -21,7 +21,10 @@ describe("the flags of the small model", () => {
 		const text =
 			'```json\n{"flags": [{"item": "tabs", "kind": "done", "quote": "Tabs are finished."}, {"item": "tabs", "kind": "figure", "quote": "85%"}, {"item": "tabs", "kind": "guess", "quote": "x"}]}\n```';
 		expect(parseFlags(text)).toEqual([{ item: "tabs", kind: "done", quote: "Tabs are finished." }]);
-		expect(parseFlags("No JSON here")).toEqual([]);
+		// No answer of flags is no read: it is not taken for an empty one.
+		expect(() => parseFlags("No JSON here")).toThrow();
+		expect(() => parseFlags('{"verdict": "fine"}')).toThrow("no list of flags");
+		expect(parseFlags('{"flags": []}')).toEqual([]);
 	});
 
 	it("keeps a flag only where an answer holds its words, of a ledger item, with a figure its quote holds", () => {
@@ -71,5 +74,10 @@ describe("the flags of the small model", () => {
 			{ kind: "request", quote: "Make trains cheaper", name: "train-cost" },
 			{ kind: "request", quote: "Make trains cheaper", item: "tabs" },
 		]);
+		// A claim of an item a request among them brings is kept with it.
+		const claim = parseFlags(
+			JSON.stringify({ flags: [{ kind: "done", item: "train-cost", quote: "Tabs are finished." }] }),
+		);
+		expect(keptFlags([...flags, ...claim], ledger, said)).toContainEqual(claim[0]);
 	});
 });

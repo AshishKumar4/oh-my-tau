@@ -30,6 +30,7 @@ import { Supervised, SUPERVISED_BY_TYPE } from "@oh-my-pi/pi-coding-agent/superv
 import { Supervisor } from "@oh-my-pi/pi-coding-agent/supervisor/supervisor";
 import { SUPERVISION_TYPE } from "@oh-my-pi/pi-coding-agent/supervisor/supervision";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { until } from "../home/lab";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { getTestModel } from "../helpers/model-fixtures";
@@ -611,9 +612,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 					return fresh.length > 0 ? { records: fresh, compacted: false } : undefined;
 				},
 				async read(read) {
-					const selected = records.filter(
-						record => inWindow(record.at, read) && (read.kinds?.includes(record.kind) ?? true),
-					);
+					const after = read.after === undefined ? -1 : records.findIndex(record => record.entry === read.after);
+					if (read.after !== undefined && after < 0) throw new ToolError(`No entry ${read.after}`);
+					const selected = records
+						.slice(after + 1)
+						.filter(record => inWindow(record.at, read) && (read.kinds?.includes(record.kind) ?? true));
 					return read.limit === undefined ? selected : selected.slice(-read.limit);
 				},
 				async find(kind, matches) {
@@ -622,9 +625,13 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			};
 			const said: SayRequest[] = [];
 			const released: string[] = [];
+			const assigned: { conversation: string; prior: string | null }[] = [];
 			let lost = 0;
+			let duringAssign = () => {};
 			const courier: Courier = {
-				async assign() {
+				async assign(_peer, request) {
+					assigned.push({ conversation: request.conversation, prior: request.prior });
+					duringAssign();
 					return { token: "token", since: 1 };
 				},
 				async release(_peer, request) {
@@ -653,6 +660,11 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				courier,
 				said,
 				released,
+				assigned,
+				/** What happens while a session takes the assignment. */
+				whileAssigning: (what: () => void) => {
+					duringAssign = what;
+				},
 				loseNext: () => lost++,
 				setRunning: (running: boolean) => {
 					isRunning = running;
@@ -784,6 +796,8 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 					[session.said[0]!.submission, "Status?"],
 					[session.said[0]!.submission, "Status?"],
 				]);
+				// Each try carries the owner's words it was written against, not newer ones.
+				expect(session.said[1]!.read).toBe(session.said[0]!.read);
 				expect(await supervisor.say("Child", "continue", "Go on.")).toContain("Sent");
 				expect(session.said.at(-1)?.submission).not.toBe(session.said[0]!.submission);
 			} finally {
@@ -834,6 +848,159 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 				expect(quiet).toContain("by name: docs");
 				await owner("u5", "The docs, please.");
 				expect(supervisor.status()).toContain("- docs: asked 2 times");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("reads every owner request from its own cursor: past a restart, past forty answers, a long one to its end", async () => {
+			const start = Date.now() - 60 * 60_000;
+			const records: ConversationRecord[] = [words("u1", "Indent with tabs.", start)];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const seen: string[] = [];
+			const readClaims: ReadClaims = async (_ledger, read) =>
+				read.flatMap((record): Flag[] => {
+					seen.push(record.text);
+					const quote = record.text.match(/(?:Indent with tabs|Write the docs|Add the tail)\./)?.[0];
+					return record.kind === "user" && quote
+						? [{ kind: "request", name: quote.split(" ")[0]!.toLowerCase(), quote }]
+						: [];
+				});
+			const options = {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			};
+			const first = new Supervisor(agent, options);
+			await first.own([{ sessionId: "child", title: "Child" }]);
+			await first.look();
+			expect(first.status()).toContain("- indent:");
+			first.close();
+			// While it was down: a request, then forty-five answers, then a request whose words end a long message.
+			records.push(words("u2", "Write the docs.", start + 1_000));
+			for (let index = 0; index < 45; index++)
+				records.push(answer(`a${index}`, `Step ${index}.`, start + 2_000 + index));
+			records.push(words("u3", `${"Background. ".repeat(6_000)}\nAdd the tail.`, start + 3_000));
+			const second = new Supervisor(agent, options);
+			try {
+				await second.start();
+				await second.look();
+				const status = second.status();
+				expect(status).toContain("- write:");
+				expect(status).toContain("- add:");
+				// Nothing read twice: the first request once.
+				expect(seen.filter(text => text === "Indent with tabs.")).toHaveLength(1);
+			} finally {
+				second.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("keeps what it could not read, says so once, and reads it when its time comes", async () => {
+			let clock = Date.now();
+			const records: ConversationRecord[] = [];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const notices: string[] = [];
+			agent.subscribe(event => {
+				if (event.type === "notice" && event.source === "supervisor") notices.push(event.message);
+			});
+			let isDown = true;
+			const readClaims: ReadClaims = async (_ledger, read) => {
+				if (isDown) throw new Error("the model is down");
+				return read.flatMap((record): Flag[] => [{ kind: "request", name: "tabs", quote: record.text }]);
+			};
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+				now: () => clock,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				records.push(words("u1", "Indent with tabs.", clock));
+				await supervisor.look();
+				await supervisor.look();
+				expect(notices).toHaveLength(1);
+				expect(supervisor.status()).not.toContain("- tabs:");
+				isDown = false;
+				clock += 11 * 60_000;
+				await supervisor.look();
+				expect(supervisor.status()).toContain("- tabs:");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("takes a claim in the same read as the request it is of", async () => {
+			const records: ConversationRecord[] = [];
+			const session = scripted(records);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const readClaims: ReadClaims = async () => [
+				{ kind: "done", item: "tabs", quote: "All tabs." },
+				{ kind: "request", name: "tabs", quote: "Indent with tabs." },
+			];
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims,
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child" }]);
+				records.push(words("u1", "Indent with tabs.", Date.now()), answer("a1", "All tabs.", Date.now()));
+				await supervisor.look();
+				expect(supervisor.status()).toContain("claims");
+			} finally {
+				supervisor.close();
+				await agent.dispose();
+				authStorage.close();
+			}
+		});
+
+		it("assigns from the holder the owner confirmed, and lets go again of what it assigned once it is supervised meanwhile", async () => {
+			const session = scripted([words("u1", "Indent with tabs.", Date.now() - 60_000)]);
+			const { session: agent, authStorage } = supervisorSession(home);
+			const supervisor = new Supervisor(agent, {
+				model: () => undefined,
+				readClaims: async () => [],
+				room: session.room,
+				source: async () => session.source,
+				courier: session.courier,
+				timers: false,
+			});
+			try {
+				await supervisor.own([{ sessionId: "child", title: "Child", prior: "the-one-confirmed" }]);
+				expect(session.assigned.at(-1)).toEqual({ conversation: "child", prior: "the-one-confirmed" });
+				await supervisor.own([]);
+				// Another supervisor takes this one while it asks the session.
+				session.whileAssigning(() =>
+					agent.sessionManager.appendCustomEntry(SUPERVISED_BY_TYPE, {
+						supervised: agent.sessionManager.getSessionId(),
+						supervisor: "boss",
+						since: Date.now(),
+					}),
+				);
+				const released = session.released.length;
+				await expect(supervisor.own([{ sessionId: "child", title: "Child" }])).rejects.toThrow(
+					"supervised itself now",
+				);
+				expect(session.released.slice(released)).toEqual(["child"]);
+				expect(supervisor.owned).toHaveLength(0);
 			} finally {
 				supervisor.close();
 				await agent.dispose();

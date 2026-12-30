@@ -4,17 +4,18 @@
  * remembering to note it. In the session's answers it finds what should wake the supervisor: a request claimed done,
  * a figure, a thing announced with its time, a comparison with another baseline than the owner's, a risky step. Its
  * flags are hints: code keeps only those whose words were said, and the supervisor looks itself before it says
- * anything. A failed or missing model flags nothing; the beat catches the rest.
+ * anything. A read that did not happen (no model, a failed call, an answer that is no flags) is an error, never an
+ * empty read: what it was to read stays unread.
  */
 import { completeSimple, type Model } from "@oh-my-pi/pi-ai";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { auxiliaryModels } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import readerPrompt from "../prompts/system/supervisor-claims.md" with { type: "text" };
 import { type ConversationRecord, ownWords } from "../session/conversation";
-import { CONTEXT_CHARS, cut, QUOTE_CHARS, RECORD_CHARS } from "./budget";
+import { CONTEXT_CHARS, cut, QUOTE_CHARS } from "./budget";
 import { byPriority, type LedgerItem } from "./ledger";
 
 /**
@@ -34,7 +35,10 @@ export type Flag =
 	/** The session begins to delete, publish or spend something no request of the owner's covers. */
 	| { kind: "risky"; quote: string };
 
-/** Reads `records` (the session's answers and the owner's words to it) against `ledger`; `now` is when. */
+/**
+ * Reads `records` (the session's answers and the owner's words to it) against `ledger`; `now` is when. Throws when
+ * the read did not happen.
+ */
 export type ReadClaims = (
 	ledger: readonly LedgerItem[],
 	records: readonly ConversationRecord[],
@@ -45,10 +49,7 @@ export type ReadClaims = (
 const READ_TIMEOUT_MS = 60_000;
 const MAX_TOKENS = 2_000;
 
-/**
- * The reader on the `smol` role's model, within the auxiliary-model policy of the session whose model is `active`
- * (`models.offline`); none flags anything when that role resolves to no model.
- */
+/** The reader on the `smol` role's model, within the auxiliary-model policy of the session (`models.offline`). */
 export function smallModelReader(
 	settings: Settings,
 	registry: ModelRegistry,
@@ -57,14 +58,9 @@ export function smallModelReader(
 	return async (ledger, records, now, signal) => {
 		const pool = auxiliaryModels(settings, registry.getAvailable(), session.activeProvider());
 		const model = resolveRoleSelection(["smol"], settings, pool)?.model;
-		if (!model) return [];
-		try {
-			const text = await complete(model, registry, session.id(), request(ledger, records, now), signal);
-			return keptFlags(parseFlags(text), ledger, records);
-		} catch (error) {
-			logger.debug("supervisor: the small model read no claims", { error: String(error) });
-			return [];
-		}
+		if (!model) throw new Error("no model of the smol role is available to it");
+		const text = await complete(model, registry, session.id(), request(ledger, records, now), signal);
+		return keptFlags(parseFlags(text), ledger, records);
 	};
 }
 
@@ -92,7 +88,8 @@ async function complete(
 
 /**
  * What the model reads, bounded: the ledger in half the budget, open items first by what the owner asked for last and
- * most often, quotes cut, closed ones by name; and what was said in order, by whom, each message cut as it is shown.
+ * most often, quotes cut, closed ones by name; and what was said in order, by whom, whole: the caller gives it a part
+ * that fits.
  */
 function request(ledger: readonly LedgerItem[], records: readonly ConversationRecord[], now: number): string {
 	const items: object[] = [];
@@ -118,21 +115,20 @@ function request(ledger: readonly LedgerItem[], records: readonly ConversationRe
 		said: records.map(record => ({
 			at: new Date(record.at).toISOString(),
 			by: record.kind === "user" ? "owner" : "agent",
-			text: cut(record.text, RECORD_CHARS),
+			text: record.text,
 		})),
 	});
 }
 
-/** The flags of the model's answer: one JSON object `{flags: [...]}`, alone or in a fence. */
+/**
+ * The flags of the model's answer: one JSON object `{flags: [...]}`, alone or in a fence; a flag of no known kind, or
+ * without what its kind needs, is left out.
+ *
+ * @throws when the answer holds no such object.
+ */
 export function parseFlags(text: string): Flag[] {
-	const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(json);
-	} catch {
-		return [];
-	}
-	if (!isRecord(parsed) || !Array.isArray(parsed.flags)) return [];
+	const parsed: unknown = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+	if (!isRecord(parsed) || !Array.isArray(parsed.flags)) throw new Error("The answer holds no list of flags");
 	return parsed.flags.flatMap((flag): Flag[] => {
 		if (!isRecord(flag) || typeof flag.quote !== "string") return [];
 		const { item, quote, kind, value } = flag;
@@ -152,8 +148,8 @@ export function parseFlags(text: string): Flag[] {
 
 /**
  * Flags whose quote stands word for word in what `records` hold: the owner's own words for `request` and `withdrawn`,
- * the session's for the rest; of a ledger item but for `risky` and a new request; a figure its quote holds, a time
- * that is one.
+ * the session's for the rest; of a ledger item, or one a request among them brings, but for `risky` and a new
+ * request; a figure its quote holds, a time that is one.
  */
 export function keptFlags(
 	flags: readonly Flag[],
@@ -163,12 +159,13 @@ export function keptFlags(
 	// The owner's quotes only from what they wrote themselves, never a question or an option they answered.
 	const owner = records.filter(record => record.kind === "user").flatMap(record => ownWords(record).map(plain));
 	const session = records.filter(record => record.kind === "answer").map(record => plain(record.text));
+	const named = new Set(flags.flatMap(flag => (flag.kind === "request" && flag.name ? [flag.name] : [])));
 	return flags.filter(flag => {
 		const quote = plain(flag.quote);
 		const isOwners = flag.kind === "request" || flag.kind === "withdrawn";
 		if (!quote || !(isOwners ? owner : session).some(text => text.includes(quote))) return false;
 		if (flag.kind === "risky" || (flag.kind === "request" && flag.item === undefined)) return true;
-		if (!ledger.some(item => item.name === flag.item)) return false;
+		if (!ledger.some(item => item.name === flag.item) && !named.has(flag.item ?? "")) return false;
 		if (flag.kind === "figure") return quote.includes(plain(flag.value));
 		if (flag.kind === "announce") return !Number.isNaN(Date.parse(flag.value));
 		return true;

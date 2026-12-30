@@ -304,8 +304,9 @@ export class SessionClient {
 			const { id, type, message, submission } = command;
 			if (!message.trim()) return rpcError(id, type, "An empty message has nothing to say");
 			const supervised = this.#supervised(command);
-			// One the session took already, on its way or let in: the same answer, and nothing more (CONTRACT 3c).
-			if (this.#ctx.session.taken.knows(submission) || supervised.knows(submission)) return rpcSuccess(id, type);
+			// One the session took, on its way or written: the same answer, and nothing more (CONTRACT 3c). One let in
+			// whose delivery failed is neither, and is let in anew.
+			if (this.#ctx.session.taken.knows(submission)) return rpcSuccess(id, type);
 			const admitted = supervised.admit(command, this.#terminal);
 			if ("refused" in admitted) return rpcError(id, type, admitted.refused);
 			// Taken as a numbered message is (CONTRACT 3c): on its way until its entry is written, or it is dropped.
