@@ -18,7 +18,7 @@ import { IrcBus } from "../irc/bus";
 import stepTemplate from "../prompts/system/subagent-step.md" with { type: "text" };
 import stepReportTemplate from "../prompts/system/subagent-step-report.md" with { type: "text" };
 import stepsBriefTemplate from "../prompts/system/subagent-steps-brief.md" with { type: "text" };
-import type { FileEntry } from "../session/session-entries";
+import { type FileEntry, sinceLastReset } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 
 /** Most prompts one stepped spawn sends; more steps share prompts, earlier prompts taking the extra. */
@@ -121,7 +121,8 @@ export function recordStepsSent(sessionManager: SessionManager, sent: number, pr
 export function readStepProgress(entries: readonly FileEntry[]): StepProgress | undefined {
 	let prompts: string[] | undefined;
 	let sent = 0;
-	for (const entry of entries) {
+	// Clearing the session cancels its remaining steps.
+	for (const entry of sinceLastReset(entries)) {
 		if (entry.type !== "custom" || entry.customType !== TASK_STEPS_ENTRY || !isRecord(entry.data)) continue;
 		const data = entry.data;
 		if (Array.isArray(data.prompts) && data.prompts.every(text => typeof text === "string")) prompts = data.prompts;

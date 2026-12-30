@@ -597,6 +597,7 @@ import {
 	type SamplingParameter,
 	type SessionEntry,
 	type SessionForkTrigger,
+	sinceLastReset,
 } from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
@@ -9539,7 +9540,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let completed: CompletedRewindState | undefined;
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
-		for (const entry of this.sessionManager.getBranch()) {
+		// /clear cancels checkpoints as well as clearing messages, including on resume.
+		for (const entry of sinceLastReset(this.sessionManager.getBranchView())) {
 			if (entry.type === "message") messageCount++;
 			// Cold history holds no checkpoint state (see holdsCheckpointState); reading it would only warm it.
 			if (isColdEntry(entry)) continue;
