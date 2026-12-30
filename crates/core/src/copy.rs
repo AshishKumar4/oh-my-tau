@@ -71,6 +71,20 @@ pub struct NotTaken {
 	/// The message it was a change of.
 	pub submission: String,
 	pub edit: Edit,
+	/// Kept before the reason was: those were all changes that came too late.
+	#[serde(default)]
+	pub why: Why,
+}
+
+/// Why words come back, which the message field tells.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Why {
+	/// A change came too late: the agent had the message, the computer said no, or it was written in its old words.
+	#[default]
+	Late,
+	/// The user took the message back before the agent had it.
+	TakenBack,
 }
 
 /// Why a message waits here, and goes by itself once that is over. Only true while the app runs.
@@ -282,13 +296,14 @@ mod tests {
 	fn the_swift_apps_copies_read() {
 		let swift = br#"{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"hasMore":true,"leaf":"e1","gap":"e0",
 			"outbox":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","text":"look","images":["/9j/AA=="],"sent":true,"isNumbered":true,"isTaken":true,"isListed":true,"isTakenBack":false,"isInDoubt":false,"editing":{"text":"look here"},"isBeforeGap":true}],
-			"editsNotTaken":[{"submission":"A","edit":{"text":"other words","images":[]}}]}"#;
+			"editsNotTaken":[{"submission":"A","edit":{"text":"other words","images":[]}},{"submission":"B","edit":{"text":"mine"},"why":"takenBack"}]}"#;
 		let kept = Kept::read(swift).expect("the Swift app's copy");
 		let message = &kept.outbox[0];
 		assert_eq!(message.images, [Image { data: vec![0xFF, 0xD8, 0xFF, 0].into(), mime_type: "image/jpeg".into() }]);
 		assert!(message.sent && message.numbered && message.taken && message.listed && message.before_gap && !message.asks());
 		assert_eq!(message.editing, Some(Edit { text: "look here".into(), images: None }));
 		assert_eq!((kept.gap.as_deref(), kept.edits_not_taken[0].edit.images.as_deref()), (Some("e0"), Some(&[][..])));
+		assert_eq!(kept.edits_not_taken.iter().map(|words| words.why).collect::<Vec<_>>(), [Why::Late, Why::TakenBack]);
 		let first = br#"{"entries":[],"hasMore":false,"outbox":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","text":"old","images":[],"sent":true}]}"#;
 		let old = Kept::read(first).expect("the first app's copy");
 		assert!(old.outbox[0].sent && !old.outbox[0].numbered && !old.outbox[0].taken);
