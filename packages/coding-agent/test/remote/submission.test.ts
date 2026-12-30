@@ -236,7 +236,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		// Sent again, as after a lost answer: the same answer, and nothing more is taken.
 		const again = await client.call({ type: "steer", message: "Hello", submission: "s1" });
 		expect(again.answer).toMatchObject({ success: true });
-		expect(client.frames.slice(again.at).some(tells("s1"))).toBe(false);
+		expect(client.frames.slice(again.at).filter(tells("s1"))).toEqual([]);
 
 		// A long one is told by its first line, cut short: the number is what counts.
 		const long = `${"x".repeat(300)}\nThe second line`;
@@ -287,7 +287,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 			const refused = await client.call({ type: "prompt", message, submission: "slash" });
 			expect(refused.answer).toMatchObject({ success: false });
 		}
-		expect(client.frames.some(tells("slash"))).toBe(false);
+		expect(client.frames.filter(tells("slash"))).toEqual([]);
 		// Without a number it works as it always did.
 		const before = client.frames.length;
 		await client.call({ type: "prompt", message: "/greet Bob" });
@@ -362,8 +362,8 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		expect(answer).toMatchObject({ success: true, data: { cancelled: true } });
 		await client.next(frame => frame.type === "response" && frame.id === "stop");
 		await Bun.sleep(300);
-		expect(client.frames.some(tells("x"))).toBe(false);
-		expect(client.frames.some(entryOf("x"))).toBe(false);
+		expect(client.frames.filter(tells("x"))).toEqual([]);
+		expect(client.frames.filter(entryOf("x"))).toEqual([]);
 
 		// Never taken, so it can go again, and is taken then.
 		await client.call({ type: "prompt", message: "Too late", submission: "x" });
@@ -435,7 +435,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		expect(client.frames.indexOf(gone)).toBeGreaterThan(at);
 		await until(() => mode.composer.text().includes("Not after all"), "the message in the terminal's editor");
 		await Bun.sleep(300);
-		expect(client.frames.some(entryOf("c2"))).toBe(false);
+		expect(client.frames.filter(entryOf("c2"))).toEqual([]);
 		expect(JSON.stringify(mock.calls.slice(calls).map(call => call.context.messages))).not.toContain("Not after all");
 		client.close();
 	}, 30_000);
@@ -491,7 +491,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		await until(() => mock.calls.length > calls, "the turn for the other agent");
 		await until(() => !session.isStreaming, "the end of the turn for the other agent");
 		await Bun.sleep(200);
-		expect(client.frames.slice(at).some(dropped("h1"))).toBe(false);
+		expect(client.frames.slice(at).filter(dropped("h1"))).toEqual([]);
 		expect(session.taken.list().map(item => item.submission)).toEqual(["h1"]);
 
 		// The next message lets it go on: written once, and only then out of the list.
@@ -519,7 +519,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		const fresh = await client.next(frame => frame.type === "snapshot", renewed);
 		expect(fresh).toMatchObject({ snapshot: { status: { taken: [] } } });
 		await Bun.sleep(200);
-		expect(client.frames.slice(renewed).some(tells("n1"))).toBe(false);
+		expect(client.frames.slice(renewed).filter(tells("n1"))).toEqual([]);
 
 		// The same as the user goes back to the first conversation.
 		script.gate();
@@ -534,7 +534,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		const back = await client.next(frame => frame.type === "snapshot", resumed);
 		expect(back).toMatchObject({ snapshot: { status: { taken: [] } } });
 		await Bun.sleep(200);
-		expect(client.frames.slice(resumed).some(tells("r1"))).toBe(false);
+		expect(client.frames.slice(resumed).filter(tells("r1"))).toEqual([]);
 		expect(session.taken.list()).toEqual([]);
 		client.close();
 	}, 30_000);
@@ -556,7 +556,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		expect(client.frames.indexOf(gone)).toBeGreaterThan(at);
 		await until(() => mode.composer.text().includes("Never mind"), "the message in the terminal's editor");
 		await until(() => !session.isStreaming, "the end of the turn");
-		expect(client.frames.some(entryOf("e"))).toBe(false);
+		expect(client.frames.filter(entryOf("e"))).toEqual([]);
 
 		// Sent again with the same number, it is taken again: nothing has it.
 		mode.composer.setText("");
@@ -585,7 +585,7 @@ describe.skipIf(process.platform === "win32")("numbered messages of a live termi
 		const resend = await back.client.call({ type: "prompt", message: "Written", submission: "r" });
 		expect(resend.answer).toMatchObject({ success: true });
 		await Bun.sleep(300);
-		expect(back.client.frames.some(tells("r"))).toBe(false);
+		expect(back.client.frames.filter(tells("r"))).toEqual([]);
 		const users = restarted.session.sessionManager
 			.getEntries()
 			.filter(each => each.type === "message" && each.message.role === "user");
