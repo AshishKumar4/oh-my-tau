@@ -49,7 +49,7 @@ omp --model anthropic/claude-opus-5
 
 ### The apps
 
-On a Mac with macOS 27 and Apple silicon, and on a Linux desktop with GTK 4.22 and libadwaita 1.9 (Ubuntu 26.04, Fedora 44), the installer offers the Omoi app: one window with every session and terminal of your computers, live, to read, answer and steer them. On a Mac it goes to `~/Applications/Omoi.app`; on Linux it is in your applications and `omoi-desktop` starts it. `--app` installs it without asking, `--no-app` leaves it out. The Linux app's source is in [apps/linux](apps/linux), the Mac's in [omoi-ios](https://github.com/AshishKumar4/omoi-ios).
+On a Mac with Apple silicon and macOS 26 or newer, and on a Linux desktop with GTK 4.22 and libadwaita 1.9 (Ubuntu 26.04, Fedora 44), the installer offers the Omoi app: one window with every session and terminal of your computers, live, to read, answer and steer them. On a Mac it goes to `~/Applications/Omoi.app`; on Linux it is in your applications and `omoi-desktop` starts it. `--app` installs it without asking, `--no-app` leaves it out. The Linux app's source is in [apps/linux](apps/linux), the Mac's in [omoi-ios](https://github.com/AshishKumar4/omoi-ios).
 
 ### Updates
 

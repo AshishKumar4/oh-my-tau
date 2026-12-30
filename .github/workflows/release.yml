@@ -67,15 +67,15 @@ jobs:
          runner: ${{ matrix.runner }}
          version: ${{ needs.version.outputs.version }}
 
-   # Apple silicon Macs are few and shared with the apps' own runs: the arm64 build holds one at a time. macOS 27, the
-   # one the Mac app needs, so that the installer's test puts an app into ~/Applications too.
+   # Apple silicon Macs are few and shared with the apps' own runs: the arm64 build holds one at a time. macOS 26, the
+   # Mac app's own floor, so that the installer's test puts an app into ~/Applications too.
    mac-arm64:
       name: macOS arm64
       needs: version
       uses: ./.github/workflows/build-omoi.yml
       with:
          target: darwin-arm64
-         runner: xcode-27
+         runner: macos-26
          version: ${{ needs.version.outputs.version }}
 
    # Intel Macs have a pool of their own, slower; its native addon is kept between runs.
