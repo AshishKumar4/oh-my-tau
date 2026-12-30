@@ -404,10 +404,6 @@ pub struct Conversation {
 	changes: Vec<Change>,
 }
 
-fn empty_status() -> FollowStatus {
-	serde_json::from_value(Value::Object(Map::new())).expect("every field of a status is optional")
-}
-
 /// The copy as the app found it, and whether one is there that cannot be read now. Bytes that hold no conversation
 /// are as none: what is kept from now on takes their place.
 fn read(found: Found) -> (Option<Kept>, bool) {
@@ -430,7 +426,7 @@ impl Conversation {
 			turns: OnceCell::new(),
 			entries: kept.entries,
 			has_more: kept.has_more,
-			status: empty_status(),
+			status: FollowStatus::default(),
 			reply: None,
 			tools: HashMap::new(),
 			notices: Vec::new(),

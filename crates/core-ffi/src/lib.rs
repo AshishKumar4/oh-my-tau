@@ -258,6 +258,7 @@ pub enum EditError {
 pub struct FollowStatus {
 	pub session_id: Option<String>,
 	pub title: Option<String>,
+	pub cwd: Option<String>,
 	pub model: Option<FollowModel>,
 	pub thinking_level: Option<ConfiguredThinkingLevel>,
 	pub thinking_levels: Option<Vec<ConfiguredThinkingLevel>>,
@@ -647,7 +648,7 @@ pub struct Draft {
 
 // MARK: The conversation
 
-/// The core of one open session; `Conversation`, in Swift, is the layer over it that SwiftUI reads. Calls from any
+/// The core of one open session; `Conversation`, in Swift, is the layer over it that `SwiftUI` reads. Calls from any
 /// thread take their turn.
 #[derive(uniffi::Object)]
 pub struct Core(Mutex<conversation::Conversation>);
