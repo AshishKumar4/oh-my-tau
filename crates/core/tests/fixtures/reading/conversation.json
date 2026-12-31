@@ -1,0 +1,1129 @@
+[
+ {
+  "type": "message",
+  "message": {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Fix the retry bug, please."
+    },
+    {
+     "type": "image",
+     "data": "",
+     "mimeType": "image/png"
+    },
+    {
+     "type": "image",
+     "data": "",
+     "mimeType": "image/png"
+    }
+   ],
+   "timestamp": 0
+  },
+  "id": "e001",
+  "parentId": null,
+  "timestamp": "2026-12-30T10:00:01.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "thinking",
+     "thinking": "Look at the client first."
+    },
+    {
+     "type": "toolCall",
+     "id": "c1",
+     "name": "bash",
+     "arguments": {
+      "command": "git status",
+      "intent": "See what changed"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e002",
+  "parentId": "e001",
+  "timestamp": "2026-12-30T10:00:02.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "c1",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "On branch main\r\nnothing to commit\r\n\r\n[exit code 0]\r\n"
+    }
+   ],
+   "isError": false,
+   "details": {
+    "ms": 120,
+    "exitCode": 0
+   }
+  },
+  "id": "e003",
+  "parentId": "e002",
+  "timestamp": "2026-12-30T10:00:03.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c2",
+     "name": "read",
+     "arguments": {
+      "path": "src/client.ts"
+     }
+    },
+    {
+     "type": "toolCall",
+     "id": "c3",
+     "name": "grep",
+     "arguments": {
+      "pattern": "retry",
+      "path": "src"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e004",
+  "parentId": "e003",
+  "timestamp": "2026-12-30T10:00:04.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "c2",
+   "toolName": "read",
+   "content": [
+    {
+     "type": "text",
+     "text": "export function retry() {}\n"
+    }
+   ],
+   "isError": false,
+   "details": {
+    "language": "typescript",
+    "totalLines": 1
+   }
+  },
+  "id": "e005",
+  "parentId": "e004",
+  "timestamp": "2026-12-30T10:00:05.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "c3",
+   "toolName": "grep",
+   "content": [
+    {
+     "type": "text",
+     "text": "src/client.ts:1:retry\n"
+    }
+   ],
+   "isError": false,
+   "details": {
+    "matchCount": 1
+   }
+  },
+  "id": "e006",
+  "parentId": "e005",
+  "timestamp": "2026-12-30T10:00:06.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "The client retries without a key."
+    },
+    {
+     "type": "toolCall",
+     "id": "c4",
+     "name": "edit",
+     "arguments": {
+      "path": "src/client.ts",
+      "oldText": "a",
+      "newText": "b"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e007",
+  "parentId": "e006",
+  "timestamp": "2026-12-30T10:00:07.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "c4",
+   "toolName": "edit",
+   "content": [
+    {
+     "type": "text",
+     "text": "Edited."
+    }
+   ],
+   "isError": false,
+   "details": {
+    "diff": "-a\n+b",
+    "added": 1,
+    "removed": 1
+   }
+  },
+  "id": "e008",
+  "parentId": "e007",
+  "timestamp": "2026-12-30T10:00:08.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "c5",
+     "name": "bash",
+     "arguments": {
+      "command": "bun test"
+     }
+    },
+    {
+     "type": "toolCall",
+     "id": "c6",
+     "name": "web_search",
+     "arguments": {
+      "query": "idempotency keys"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e009",
+  "parentId": "e008",
+  "timestamp": "2026-12-30T10:00:09.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "c5",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "1 fail\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+     "tail": "the end of it\n[took 4s]\n",
+     "elided": 120
+    }
+   ],
+   "isError": true,
+   "details": {
+    "exitCode": 1
+   }
+  },
+  "id": "e010",
+  "parentId": "e009",
+  "timestamp": "2026-12-30T10:00:10.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "c6",
+   "toolName": "web_search",
+   "content": [
+    {
+     "type": "text",
+     "text": "found it"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e011",
+  "parentId": "e010",
+  "timestamp": "2026-12-30T10:00:11.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "# A heading\n\nSome **bold** and `code` words, a [link](https://example.com).\n\n## Smaller\n\n- one\n  - nested two\n- three\n\n1. first\n2. second\n\n> A quote\n> over two lines\n\n```swift\nlet pool = try await sharedPool() // once\n```\n\n```e.\nweird label\n```\n\n```bash\ncd /tmp && ls -la --color\n```\n\n| file | before | after |\n|---|---:|---:|\n| a.ts | 12 s | 0.4 s |\n\n---\n\nThe end."
+    }
+   ],
+   "model": "m",
+   "stopReason": "stop",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e012",
+  "parentId": "e011",
+  "timestamp": "2026-12-30T10:00:12.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Now make every test pass."
+    }
+   ],
+   "timestamp": 0
+  },
+  "id": "e013",
+  "parentId": "e012",
+  "timestamp": "2026-12-30T10:00:13.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Step 0: a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next."
+    },
+    {
+     "type": "toolCall",
+     "id": "w0",
+     "name": "bash",
+     "arguments": {
+      "command": "echo 0"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e014",
+  "parentId": "e013",
+  "timestamp": "2026-12-30T10:00:14.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "w0",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "0\n"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e015",
+  "parentId": "e014",
+  "timestamp": "2026-12-30T10:00:15.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Step 1: a reasonable explanation of what happens next. a reasonable explanation of what happens next."
+    },
+    {
+     "type": "toolCall",
+     "id": "w1",
+     "name": "bash",
+     "arguments": {
+      "command": "echo 1"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e016",
+  "parentId": "e015",
+  "timestamp": "2026-12-30T10:00:16.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "w1",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "1\n"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e017",
+  "parentId": "e016",
+  "timestamp": "2026-12-30T10:00:17.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Step 2: a reasonable explanation of what happens next. a reasonable explanation of what happens next."
+    },
+    {
+     "type": "toolCall",
+     "id": "w2",
+     "name": "bash",
+     "arguments": {
+      "command": "echo 2"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e018",
+  "parentId": "e017",
+  "timestamp": "2026-12-30T10:00:18.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "w2",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "2\n"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e019",
+  "parentId": "e018",
+  "timestamp": "2026-12-30T10:00:19.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Step 3: a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next."
+    },
+    {
+     "type": "toolCall",
+     "id": "w3",
+     "name": "bash",
+     "arguments": {
+      "command": "echo 3"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e020",
+  "parentId": "e019",
+  "timestamp": "2026-12-30T10:00:20.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "w3",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "3\n"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e021",
+  "parentId": "e020",
+  "timestamp": "2026-12-30T10:00:21.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Step 4: a reasonable explanation of what happens next. a reasonable explanation of what happens next."
+    },
+    {
+     "type": "toolCall",
+     "id": "w4",
+     "name": "bash",
+     "arguments": {
+      "command": "echo 4"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e022",
+  "parentId": "e021",
+  "timestamp": "2026-12-30T10:00:22.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "w4",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "4\n"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e023",
+  "parentId": "e022",
+  "timestamp": "2026-12-30T10:00:23.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Step 5: a reasonable explanation of what happens next. a reasonable explanation of what happens next."
+    },
+    {
+     "type": "toolCall",
+     "id": "w5",
+     "name": "bash",
+     "arguments": {
+      "command": "echo 5"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e024",
+  "parentId": "e023",
+  "timestamp": "2026-12-30T10:00:24.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "w5",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "5\n"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e025",
+  "parentId": "e024",
+  "timestamp": "2026-12-30T10:00:25.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Step 6: a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next."
+    },
+    {
+     "type": "toolCall",
+     "id": "w6",
+     "name": "bash",
+     "arguments": {
+      "command": "echo 6"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e026",
+  "parentId": "e025",
+  "timestamp": "2026-12-30T10:00:26.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "w6",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "6\n"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e027",
+  "parentId": "e026",
+  "timestamp": "2026-12-30T10:00:27.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "j1",
+     "name": "job",
+     "arguments": {
+      "poll": [
+       "bg_1"
+      ]
+     }
+    },
+    {
+     "type": "toolCall",
+     "id": "j2",
+     "name": "wait",
+     "arguments": {
+      "seconds": 5
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e028",
+  "parentId": "e027",
+  "timestamp": "2026-12-30T10:00:28.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "j1",
+   "toolName": "job",
+   "content": [
+    {
+     "type": "text",
+     "text": "done"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e029",
+  "parentId": "e028",
+  "timestamp": "2026-12-30T10:00:29.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "j2",
+   "toolName": "wait",
+   "content": [
+    {
+     "type": "text",
+     "text": "timed out"
+    }
+   ],
+   "isError": true
+  },
+  "id": "e030",
+  "parentId": "e029",
+  "timestamp": "2026-12-30T10:00:30.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "q1",
+     "name": "ask_question",
+     "arguments": {
+      "question": "Which one?"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e031",
+  "parentId": "e030",
+  "timestamp": "2026-12-30T10:00:31.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "q1",
+   "toolName": "ask_question",
+   "content": [
+    {
+     "type": "text",
+     "text": "the first"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e032",
+  "parentId": "e031",
+  "timestamp": "2026-12-30T10:00:32.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "a1",
+     "name": "task",
+     "arguments": {
+      "agent": "explore",
+      "tasks": [
+       {
+        "id": "A"
+       },
+       {
+        "id": "B"
+       }
+      ]
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e033",
+  "parentId": "e032",
+  "timestamp": "2026-12-30T10:00:33.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "a1",
+   "toolName": "task",
+   "content": [
+    {
+     "type": "text",
+     "text": "two agents ran"
+    }
+   ],
+   "isError": false,
+   "details": {
+    "agents": [
+     {
+      "id": "A"
+     },
+     {
+      "id": "B"
+     }
+    ]
+   }
+  },
+  "id": "e034",
+  "parentId": "e033",
+  "timestamp": "2026-12-30T10:00:34.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "m1",
+     "name": "irc",
+     "arguments": {
+      "to": "peer",
+      "message": "hello"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e035",
+  "parentId": "e034",
+  "timestamp": "2026-12-30T10:00:35.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "m1",
+   "toolName": "irc",
+   "content": [
+    {
+     "type": "text",
+     "text": "sent"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e036",
+  "parentId": "e035",
+  "timestamp": "2026-12-30T10:00:36.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "t1",
+     "name": "todo_write",
+     "arguments": {
+      "ops": []
+     }
+    },
+    {
+     "type": "toolCall",
+     "id": "r1",
+     "name": "recall",
+     "arguments": {
+      "query": "x"
+     }
+    },
+    {
+     "type": "toolCall",
+     "id": "o1",
+     "name": "unknown_tool",
+     "arguments": {}
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e037",
+  "parentId": "e036",
+  "timestamp": "2026-12-30T10:00:37.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "t1",
+   "toolName": "todo_write",
+   "content": [
+    {
+     "type": "text",
+     "text": "ok"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e038",
+  "parentId": "e037",
+  "timestamp": "2026-12-30T10:00:38.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "r1",
+   "toolName": "recall",
+   "content": [
+    {
+     "type": "text",
+     "text": "nothing"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e039",
+  "parentId": "e038",
+  "timestamp": "2026-12-30T10:00:39.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "o1",
+   "toolName": "unknown_tool",
+   "content": [
+    {
+     "type": "text",
+     "text": "?"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e040",
+  "parentId": "e039",
+  "timestamp": "2026-12-30T10:00:40.000Z"
+ },
+ {
+  "type": "custom_message",
+  "customType": "notice",
+  "notice": {
+   "jobs": [
+    {
+     "id": "bg_1",
+     "type": "bash",
+     "status": "completed",
+     "label": "build"
+    },
+    {
+     "id": "t_1",
+     "type": "task",
+     "status": "completed",
+     "label": "explore"
+    }
+   ]
+  },
+  "id": "e041",
+  "parentId": "e040",
+  "timestamp": "2026-12-30T10:00:41.000Z"
+ },
+ {
+  "type": "custom_message",
+  "customType": "notice",
+  "notice": {
+   "from": "peer",
+   "message": "Thanks."
+  },
+  "id": "e042",
+  "parentId": "e041",
+  "timestamp": "2026-12-30T10:00:42.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "All tests pass now."
+    }
+   ],
+   "model": "m",
+   "stopReason": "stop",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e043",
+  "parentId": "e042",
+  "timestamp": "2026-12-30T10:00:43.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Once more."
+    }
+   ],
+   "timestamp": 0
+  },
+  "id": "e044",
+  "parentId": "e043",
+  "timestamp": "2026-12-30T10:00:44.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": ""
+    }
+   ],
+   "model": "m",
+   "stopReason": "error",
+   "timestamp": 0,
+   "tokens": 10,
+   "errorMessage": "overloaded"
+  },
+  "id": "e045",
+  "parentId": "e044",
+  "timestamp": "2026-12-30T10:00:45.000Z"
+ },
+ {
+  "type": "custom_message",
+  "customType": "notice",
+  "notice": {
+   "from": "peer",
+   "message": "still there?"
+  },
+  "id": "e046",
+  "parentId": "e045",
+  "timestamp": "2026-12-30T10:00:46.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": ""
+    }
+   ],
+   "model": "m",
+   "stopReason": "error",
+   "timestamp": 0,
+   "tokens": 10,
+   "errorMessage": "overloaded"
+  },
+  "id": "e047",
+  "parentId": "e046",
+  "timestamp": "2026-12-30T10:00:47.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Half"
+    }
+   ],
+   "model": "m",
+   "stopReason": "aborted",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e048",
+  "parentId": "e047",
+  "timestamp": "2026-12-30T10:00:48.000Z"
+ },
+ {
+  "type": "compaction",
+  "summary": "What happened so far.",
+  "id": "e049",
+  "parentId": "e048",
+  "timestamp": "2026-12-30T10:00:49.000Z"
+ },
+ {
+  "type": "model_change",
+  "model": "m2",
+  "id": "e050",
+  "parentId": "e049",
+  "timestamp": "2026-12-30T10:00:50.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "thinking",
+     "thinking": "Thinking while it runs."
+    },
+    {
+     "type": "toolCall",
+     "id": "z1",
+     "name": "bash",
+     "arguments": {
+      "command": "sleep 1"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e051",
+  "parentId": "e050",
+  "timestamp": "2026-12-30T10:00:51.000Z"
+ }
+]
