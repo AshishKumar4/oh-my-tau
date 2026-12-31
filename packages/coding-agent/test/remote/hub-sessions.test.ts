@@ -32,7 +32,7 @@ interface ServedSession {
 	write(message: Record<string, unknown>, at: number, late?: number): void;
 	readonly leaf: string;
 	/** Goes on from an earlier entry, as `/tree` does: its file says so only with the next entry. */
-	stepBack(leaf: string): void;
+	stepBack(leaf?: string): void;
 	readonly sessionId: string;
 }
 
@@ -287,6 +287,8 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 		// Answered before any hub kept marks: that is no news.
 		asks("An old question", start - 60_000);
 		says("An old answer", "stop", start - 50_000);
+		// Asked before, and answered after: that is.
+		asks("A question from before", start - 40_000);
 
 		const phone = startHub();
 		const mac = startHub();
@@ -301,8 +303,10 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 		);
 		await Bun.sleep(300);
 		expect(replies()).toEqual([undefined, undefined]);
-		// Steps, and a turn that broke off, are no answers.
 		const at = (seconds: number) => start + 60_000 + seconds * 1000;
+		says("Its answer.", "stop", at(0));
+		await both("Its answer.")();
+		// Steps, and a turn that broke off, are no answers.
 		asks("What is left?", at(1));
 		says("I look at the list first.", "toolUse", at(2));
 		says("Half a", "aborted", at(3));
@@ -368,6 +372,10 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 		// Its file lags behind what it tells, as a new session's does until its first reply.
 		says("The right one.", "stop", at(14), { late: 1_000 });
 		await both("The right one.")();
+
+		// Back to before the first message: a branch of nothing has no answer, though the file still has one.
+		session.stepBack();
+		await both(undefined)();
 
 		// Another conversation of the same process has none of it.
 		session.show("session-other");

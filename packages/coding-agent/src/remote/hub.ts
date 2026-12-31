@@ -844,12 +844,13 @@ export class SessionWatch implements SessionLink {
 	#findAnswer(sessionId: string | undefined, sessionFile: string | undefined): void {
 		this.#lookUp?.abort();
 		this.#lookUp = undefined;
-		if (this.#answerOf !== sessionId) [this.#answerOf, this.#isOwed, this.#answered] = [sessionId, false, undefined];
-		if (!sessionId || !sessionFile) return;
+		// A transcript tells a long message in parts, `id#n`; a branch without entries holds no answer.
+		const leaf = (this.#transcript ? this.#leaf : this.#branch.leaf)?.split("#", 1)[0];
+		if (this.#answerOf !== sessionId || leaf === undefined)
+			[this.#answerOf, this.#isOwed, this.#answered] = [sessionId, false, undefined];
+		if (!sessionId || !sessionFile || leaf === undefined) return;
 		const lookUp = new AbortController();
 		this.#lookUp = lookUp;
-		// A transcript tells a long message in parts, `id#n`.
-		const leaf = (this.#transcript ? this.#leaf : this.#branch.leaf)?.split("#", 1)[0];
 		const look = async (): Promise<void> => {
 			const since = await this.#readUpTo(sessionId);
 			for (let tries = 0; ; tries++) {
@@ -867,7 +868,8 @@ export class SessionWatch implements SessionLink {
 					if (lookUp.signal.aborted) return;
 					continue;
 				}
-				this.#isOwed = found.state === "waits";
+				// Nothing since then: words from before can still wait for their answer, so the end of a turn looks once more.
+				this.#isOwed = found.state !== "answered";
 				this.#answered =
 					found.state === "answered"
 						? { at: found.answer.at, text: cut(found.answer.text, REPLY_CHARS).text }
