@@ -1609,6 +1609,27 @@ fn a_message_written_down_as_its_session_is_let_go_did_not_go() {
 	assert!(matches!(command, Command::Prompt(prompt) if prompt.message == "one"));
 }
 
+/// The app lets go of a session while the answer to its follow is on its way to the core: nobody hears the session any
+/// more, so the answer does not make it current. Opened again, it is followed.
+#[test]
+fn an_answer_that_comes_after_the_session_was_let_go_makes_it_not_current() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	conversation.follow();
+	app.run(&mut conversation);
+	let (late, _) = app.calls.pop_front().expect("a follow");
+	conversation.lost_connection();
+	conversation.goes_on(1);
+	conversation.follow();
+	app.run(&mut conversation);
+	let page = |text: &str| json!({"entries": [said(text)], "reset": true, "hasMore": false, "status": {"sessionId": "a"}});
+	conversation.answered(late, Ok(Some(page("old"))));
+	app.run(&mut conversation);
+	assert!(!conversation.is_current() && conversation.is_following());
+	app.answer(&mut conversation, Ok(page("new")));
+	assert!(conversation.is_current() && conversation.entries().last().is_some_and(|entry| entry.id == "new"));
+}
+
 /// A follow is asked of a session only when it is not current: the app asks whenever its list or its connection may
 /// have changed that, also before the loss of a connection reached the core, which decides in its turn (review, P1).
 #[test]

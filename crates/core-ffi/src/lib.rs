@@ -889,11 +889,14 @@ impl Core {
 		self.update(|core| core.folder = folder)
 	}
 
-	/// A note of this process and folder from before a restart, as `Effect::Note` kept it; false for bytes that hold none.
-	pub fn restore(&self, note: Vec<u8>) -> bool {
-		let Some(note) = copy::Note::read(&note) else { return false };
-		self.core().restore(note);
-		true
+	/// A note of this process and folder from before a restart, as `Effect::Note` kept it; bytes that hold none change
+	/// nothing.
+	pub fn restore(&self, note: Vec<u8>) -> Update {
+		self.update(|core| {
+			if let Some(note) = copy::Note::read(&note) {
+				core.restore(note);
+			}
+		})
 	}
 
 	pub fn take_draft(&self) -> Option<Draft> {

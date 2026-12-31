@@ -200,8 +200,8 @@ public final class Conversation {
 
 	// MARK: What was written before a restart
 
-	/// A note the platform kept for this process and folder before a restart; false for bytes that hold none.
-	public func restore(_ note: Data) -> Bool { core.restore(note: note) }
+	/// A note the platform kept for this process and folder before a restart; bytes that hold none change nothing.
+	public func restore(_ note: Data) { act { $0.restore(note: note) } }
 	/// The draft of before a restart, for the composer, once.
 	public func takeDraft() -> Draft? { core.takeDraft() }
 	/// The draft of before a restart was let go: the user emptied it.
