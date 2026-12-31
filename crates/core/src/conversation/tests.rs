@@ -1918,7 +1918,7 @@ fn steps_kept_back_read_as_the_steps_do_and_open_to_them() {
 	app.run(&mut conversation);
 	assert_eq!(app.calls.len(), 1);
 	conversation.changes();
-	app.answer(&mut conversation, Ok(json!({"entries": json_of(&entries[entries.len() - 20..]), "leafId": null, "hasMore": false})));
+	app.answer(&mut conversation, Ok(json!({"entries": json_of(&entries[1..]), "leafId": null, "hasMore": false})));
 	let told = conversation.changes();
 	assert!(["one", "two"].iter().all(|request| told.contains(&Change::Answered { request: (*request).into(), outcome: Outcome::Done(false) })), "{told:?}");
 	assert_eq!(conversation.entries(), page);
@@ -1932,8 +1932,9 @@ fn steps_kept_back_read_as_the_steps_do_and_open_to_them() {
 	live.extend(steps(0..6));
 	live.push(call(6, "bash", json!({})));
 	live.extend(steps(7..12));
-	live.extend((0..3).map(thought));
+	live.extend((0..2).map(thought));
+	live.extend([call(50, "wait", json!({})), json!({"type": "message", "id": "r50", "message": {"role": "toolResult", "toolCallId": "k50", "toolName": "wait", "content": []}}), thought(2)]);
 	let live: Vec<Entry> = live.into_iter().map(|entry| serde_json::from_value(entry).expect("an entry")).collect();
 	let ids: Vec<String> = folded(&live).into_iter().map(|entry| entry.to.map_or(entry.id.clone(), |to| format!("{}-{to}", entry.id))).collect();
-	assert_eq!(ids, ["w", "r1", "c0-c5", "c6", "c7-c11", "h0", "h1", "h2"]);
+	assert_eq!(ids, ["w", "r1", "c0-c5", "c6", "c7-c11", "h0", "h1", "c50", "r50", "h2"]);
 }

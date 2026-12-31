@@ -1386,7 +1386,8 @@ impl Conversation {
 	fn unfolded(&mut self, from: &str, to: &str, steps: &HistoryPage) -> bool {
 		let Some(at) = self.entries.iter().position(|entry| entry.id == from && entry.to.as_deref() == Some(to)) else { return false };
 		let steps: Vec<Entry> = steps.entries.iter().filter_map(Entry::from_json).collect();
-		if steps.first().is_none_or(|entry| entry.id != from) || !steps.iter().any(|entry| entry.id == to) {
+		let last = steps.iter().rev().find(|entry| entry.role() != Some("toolResult"));
+		if steps.first().is_none_or(|entry| entry.id != from) || last.is_none_or(|entry| entry.to.as_deref().unwrap_or(&entry.id) != to) {
 			return false;
 		}
 		let mut entries = std::mem::take(&mut self.entries);

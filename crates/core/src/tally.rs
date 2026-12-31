@@ -91,9 +91,9 @@ fn answered(entry: &Entry) -> Option<&str> {
 }
 
 fn stretch(entries: &[Entry], range: Range<usize>) -> Option<Folded> {
-	// The thoughts after its last step can be what it thinks now.
-	let thinks = |entry: &&Entry| entry.role() == Some("assistant") && calls(entry).next().is_none();
-	let thoughts = entries[range.clone()].iter().rev().take_while(thinks).count();
+	// At the end, the thoughts after its last step can be what it thinks now; a wait between them shows nothing.
+	let is_end = range.end == entries.len();
+	let thoughts = entries[range.clone()].iter().rev().take_while(|entry| is_end && thinks(entry)).count();
 	let kept = &entries[range.start..range.end - thoughts];
 	if kept.len() < SHORTEST {
 		return None;
@@ -102,6 +102,16 @@ fn stretch(entries: &[Entry], range: Range<usize>) -> Option<Folded> {
 	let to = kept.iter().rev().find(|entry| answered(entry).is_none())?;
 	let entry = Entry { to: Some(to.id.clone()), tally: Some(Tally::of_entries(kept)?), ..Entry::new("steps", &kept[0].id, kept[0].timestamp.clone()) };
 	Some(Folded { first: range.start, count: kept.len(), entry })
+}
+
+/// The model thinks or waits in it, and does nothing.
+fn thinks(entry: &Entry) -> bool {
+	let waits = |tool: Option<&str>| tool.is_some_and(|tool| Kind::of(tool) == Kind::Wait);
+	match entry.role() {
+		Some("assistant") => entry.blocks().iter().filter(|block| block.kind == "toolCall").all(|block| waits(block.name.as_deref())),
+		Some("toolResult") => waits(entry.message.as_ref().and_then(|message| message.tool_name.as_deref())),
+		_ => false,
+	}
 }
 
 /// Steps, thoughts and news alone.
