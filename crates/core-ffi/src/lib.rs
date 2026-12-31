@@ -1048,6 +1048,27 @@ pub struct Listed {
 	pub quiet: String,
 }
 
+/// A folder to start in at once, named as the sidebar names its sessions (crates/core recent.rs).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct QuickStart {
+	pub cwd: String,
+	pub icon: Option<String>,
+	pub name: String,
+	/// Its last conversation, to go on with; none from an older service.
+	pub session_id: Option<String>,
+	pub title: Option<String>,
+}
+
+/// The `most` folders used most of the hub's answer to `recent`, the most used first.
+#[uniffi::export]
+pub fn quick_starts(recent: Vec<u8>, most: u32) -> Result<Vec<QuickStart>, FrameError> {
+	let work: omoi_core::hub::RecentWork = serde_json::from_slice(&recent).map_err(FrameError::of)?;
+	Ok(omoi_core::recent::starts(&work, most as usize)
+		.into_iter()
+		.map(|start| QuickStart { cwd: start.cwd, icon: start.icon, name: start.name, session_id: start.session_id, title: start.title })
+		.collect())
+}
+
 /// The list of every computer given, in the one order of every client (crates/core list.rs); bytes that hold no list
 /// say why.
 #[uniffi::export]

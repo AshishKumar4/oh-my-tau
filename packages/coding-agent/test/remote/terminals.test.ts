@@ -82,6 +82,10 @@ describe("terminals over the wire", () => {
 		const renamed = wire.ask("terminal", { do: "rename", terminal: theirs!.id, name: "logs" });
 		expect(changedOf(await wire.next(about(theirs!.id)), theirs!.id).name).toBe("logs");
 		expect((await renamed).data).toEqual({});
+		// An empty name gives it back to tmux, which names it after what runs in it: no name of its own.
+		const unnamed = wire.ask("terminal", { do: "rename", terminal: theirs!.id, name: "" });
+		expect(changedOf(await wire.next(about(theirs!.id)), theirs!.id).name ?? null).toBeNull();
+		expect((await unnamed).data).toEqual({});
 
 		// Closing names the panes the client saw, with their processes: one more came meanwhile, and nothing is closed.
 		const seen = split.panes.map(({ id, pid }) => ({ id, pid }));

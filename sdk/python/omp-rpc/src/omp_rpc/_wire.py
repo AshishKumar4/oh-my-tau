@@ -1585,6 +1585,8 @@ class ReadyEvent:
     """`supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true."""
     supports_remove_waiting_message: bool | None = None
     """`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."""
+    supports_naming: bool | None = None
+    """`name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true."""
     supports_edit_queued_message: bool | None = None
     """`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."""
 
@@ -3507,6 +3509,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
         supports_supervision=optional(payload, "supportsSupervision", decode_bool, path),
         supports_remove_waiting_message=optional(payload, "supportsRemoveWaitingMessage", decode_bool, path),
+        supports_naming=optional(payload, "supportsNaming", decode_bool, path),
         supports_edit_queued_message=optional(payload, "supportsEditQueuedMessage", decode_bool, path),
     )
 
@@ -4884,6 +4887,12 @@ class WireClient:
         params: dict[str, object] = {}
         params["name"] = name
         self._command("set_session_name", params)
+
+    def name_session(self, name: str) -> None:
+        """Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename."""
+        params: dict[str, object] = {}
+        params["name"] = name
+        self._command("name_session", params)
 
     def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
         """Hand the conversation off to a fresh session; null when no handoff was produced."""

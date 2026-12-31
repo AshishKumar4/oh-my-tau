@@ -93,6 +93,7 @@ const RPC_SESSION_COMMANDS = [
 	"get_branch_messages",
 	"get_last_assistant_text",
 	"set_session_name",
+	"name_session",
 	"handoff",
 	"get_messages",
 	"get_messages_page",
@@ -760,6 +761,11 @@ export class RpcSessionCommands {
 					return rpcError(id, "set_session_name", "Session name cannot be empty");
 				}
 				return rpcSuccess(id, "set_session_name");
+			}
+
+			case "name_session": {
+				const failure = await session.nameByHand(command.name);
+				return failure ? rpcError(id, "name_session", failure) : rpcSuccess(id, "name_session");
 			}
 
 			case "handoff": {

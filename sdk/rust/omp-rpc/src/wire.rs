@@ -4597,6 +4597,9 @@ pub struct ReadyEvent {
 	/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 	#[serde(rename = "supportsRemoveWaitingMessage", default, skip_serializing_if = "Option::is_none")]
 	pub supports_remove_waiting_message: Option<bool>,
+	/// `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true.
+	#[serde(rename = "supportsNaming", default, skip_serializing_if = "Option::is_none")]
+	pub supports_naming: Option<bool>,
 	/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 	#[serde(rename = "supportsEditQueuedMessage", default, skip_serializing_if = "Option::is_none")]
 	pub supports_edit_queued_message: Option<bool>,
@@ -6548,6 +6551,11 @@ pub struct GetLastAssistantTextResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetSessionNameParams {
+	pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NameSessionParams {
 	pub name: String,
 }
 
@@ -8589,6 +8597,23 @@ pub struct SetSessionNameCommand {
 
 impl Command for SetSessionNameCommand {
 	const NAME: &'static str = "set_session_name";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NameSessionCommand {
+	pub name: String,
+}
+
+impl Command for NameSessionCommand {
+	const NAME: &'static str = "name_session";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = ();
 

@@ -859,6 +859,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "name_session",
+				"doc": "Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.",
+				"params": "NameSessionParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "handoff",
 				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
 				"params": "HandoffParams",
@@ -5505,6 +5516,10 @@
 					"type": "boolean",
 					"description": "`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."
 				},
+				"supportsNaming": {
+					"type": "boolean",
+					"description": "`name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true."
+				},
 				"supportsEditQueuedMessage": {
 					"type": "boolean",
 					"description": "`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."
@@ -8844,6 +8859,17 @@
 			]
 		},
 		"SetSessionNameParams": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"name"
+			]
+		},
+		"NameSessionParams": {
 			"type": "object",
 			"properties": {
 				"name": {

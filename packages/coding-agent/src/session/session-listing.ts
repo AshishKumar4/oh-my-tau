@@ -28,6 +28,7 @@ import {
 	type SessionOrigin,
 	resolveSessionLeafId,
 } from "./session-entries";
+import { decayFrecency } from "./agent-storage";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
@@ -1950,6 +1951,8 @@ export interface ProjectSummary {
 	cwd: string;
 	/** Session files in the project's directory, 0-turn empties included. */
 	sessionCount: number;
+	/** The same as uses, each counting half as much per week since its file was last written ({@link decayFrecency}). */
+	uses: number;
 	/** Newest non-empty session; its `modified` is the project's last activity. */
 	latest: SessionInfo;
 }
@@ -1986,6 +1989,7 @@ export async function listRecentProjects(
 	}
 	const projects: ProjectSummary[] = [];
 	const listed = new Set<string>();
+	const nowSec = Date.now() / 1000;
 	for (const files of byDir.values()) {
 		if (projects.length >= limit) break;
 		for (const { file, stat } of files) {
@@ -1993,7 +1997,8 @@ export async function listRecentProjects(
 			if (!info || isEmptySession(info) || !sessionInWindow(info, window)) continue;
 			if (info.cwd && !listed.has(info.cwd)) {
 				listed.add(info.cwd);
-				projects.push({ cwd: info.cwd, sessionCount: files.length, latest: info });
+				const uses = files.reduce((sum, { stat }) => sum + decayFrecency(1, stat.mtimeMs / 1000, nowSec), 0);
+				projects.push({ cwd: info.cwd, sessionCount: files.length, uses, latest: info });
 			}
 			break;
 		}

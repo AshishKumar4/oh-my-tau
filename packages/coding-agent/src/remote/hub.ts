@@ -153,6 +153,8 @@ export interface HubSession {
 	runningAgents: number;
 	/** Background commands it started and waits on; absent for none, and from a session of an older build. */
 	runningJobs?: number;
+	/** It takes a name live (`name_session`); a session of an older build takes its window's name when it starts again. */
+	canName?: boolean;
 	/** Why its last turn failed. */
 	problem?: string;
 	/** The question it asks in its terminal only. */
@@ -764,6 +766,7 @@ export class SessionWatch implements SessionLink {
 			todo: tasks.find(task => task.status === "in_progress")?.content,
 			agents: agents?.flatMap(({ id, name, status }) => (status === "running" ? [{ id, name }] : [])),
 			runningJobs: jobs,
+			canName: this.#greeting?.supportsNaming === true || undefined,
 			problem: isWorking ? undefined : this.#problem,
 			asks: isWorking ? this.#asks : undefined,
 		};

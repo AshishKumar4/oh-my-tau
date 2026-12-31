@@ -73,6 +73,9 @@ pub struct HubSession {
 	/// an older omp, which does not tell.
 	#[serde(default)]
 	pub running_jobs: i64,
+	/// It takes a name live (`name_session`); one of an older omp takes its window's name when it starts again.
+	#[serde(default)]
+	pub can_name: bool,
 	/// Why its last turn failed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub problem: Option<String>,
@@ -390,9 +393,18 @@ pub struct RecentWork {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecentProject {
 	pub cwd: String,
 	pub at: f64,
+	/// Its sessions, each counting half as much per week since, as the PC weighs uses; 0 from an older service.
+	#[serde(default)]
+	pub uses: f64,
+	/// Its last conversation; none from an older service.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

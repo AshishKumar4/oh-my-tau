@@ -14265,6 +14265,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await sessionManager.setSessionName(named, sessionManager.titleSource);
 	}
 
+	/**
+	 * Names the session by hand, as the owner names its tmux window: its title's card takes `name` for its code, and an
+	 * empty name gives it back a code of the title model's, as an automatic title gets, its icon kept. A plain title
+	 * gets a card first. The title's source stays, so later titles keep the card. The reason it could not, or undefined.
+	 */
+	async nameByHand(name: string): Promise<string | undefined> {
+		const { sessionManager } = this;
+		const sessionId = sessionManager.getSessionId();
+		const title = this.sessionName;
+		if (!title) return "It has no title yet to carry a name";
+		const isStale = () => sessionManager.getSessionId() !== sessionId || this.sessionName !== title;
+		const card = splitCardTitle(title);
+		let named: string | undefined;
+		if (name.trim()) {
+			const carded = card ? title : await this.#cardTitle(title);
+			named = splitCardTitle(carded) && nameCard(carded, name);
+		} else if (card) {
+			const automatic = splitCardTitle(await this.#cardTitle(card.title));
+			named = automatic && formatCardTitle({ icon: card.icon, code: automatic.code }, card.title);
+		} else return undefined;
+		if (!named) return "Its title has no card to carry a name: titles have no icons here";
+		if (isStale()) return "Its title changed meanwhile";
+		if (named !== title) await sessionManager.setSessionName(named, sessionManager.titleSource);
+		return undefined;
+	}
+
 	/** A fresh title-model title for `context` that keeps the current title's card; null when generation fails. */
 	async #retitle(context: string, signal?: AbortSignal): Promise<string | null> {
 		const title = await this.generateTitle(context, undefined, signal);

@@ -303,6 +303,24 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		back.close();
 	}, 20_000);
 
+	it("is named by hand live: its title's card takes the name, and every follower is told", async () => {
+		await session.sessionManager.setSessionName("🧭 FLAKY: Fix the flaky test", "auto");
+		const client = new Client();
+		expect(await client.next(frame => frame.type === "ready")).toMatchObject({ supportsNaming: true });
+		await client.call({ type: "follow" });
+		expect(await client.call({ type: "name_session", name: "harbor: work" })).toMatchObject({ success: true });
+		// The colon ends a name.
+		expect(session.sessionName).toBe("🧭 harbor work: Fix the flaky test");
+		expect(session.sessionManager.titleSource).toBe("auto");
+		await client.next(
+			frame =>
+				frame.type === "status" &&
+				isRecord(frame.status) &&
+				frame.status.title === "🧭 harbor work: Fix the flaky test",
+		);
+		client.close();
+	});
+
 	it("tells how many background commands run, apart from the jobs that run its agents", async () => {
 		const client = new Client();
 		const opened = await client.call({ type: "follow" });

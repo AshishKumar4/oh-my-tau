@@ -251,6 +251,28 @@ impl Computer {
 		stopped
 	}
 
+	/// Names a row by hand. Its tmux window takes the name, an empty one gives it back to tmux's own naming, and every
+	/// list follows the window; a session that takes a name live puts it on its own title at once, one of an older omp
+	/// when it starts again. Outside tmux only one that takes it live can be named.
+	pub async fn name_row(&self, row: &omoi_core::list::ListRow, name: &str) -> Result<(), Failure> {
+		let name = name.trim().to_owned();
+		let session = row.session.as_ref();
+		let live = session.filter(|session| session.can_name).map(|session| session.pid);
+		if row.terminal.is_none() && live.is_none() {
+			return Err(Failure::Refused("It runs outside tmux, in an older omp: update omp and start it again to rename it.".into()));
+		}
+		if let Some(window) = &row.terminal {
+			self.ask::<Value>(&Request::Terminal(TerminalAct::Rename { terminal: window.id.clone(), name: name.clone() })).await?;
+		}
+		let Some(pid) = live else { return Ok(()) };
+		let is_open = |computer: &Computer| computer.chats.borrow().contains_key(&pid);
+		let named = self.call(pid, &omp_rpc::NameSessionCommand { name }, !is_open(self)).await;
+		if !is_open(self) {
+			self.send(wire::close(pid));
+		}
+		named
+	}
+
 	pub fn session_info(&self, pid: i64) -> Option<HubSession> {
 		self.sessions.borrow().get(&self.current(pid)).cloned()
 	}

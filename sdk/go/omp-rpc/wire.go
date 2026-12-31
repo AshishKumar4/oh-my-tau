@@ -5574,6 +5574,8 @@ type ReadyEvent struct {
 	SupportsSupervision *bool `json:"supportsSupervision,omitempty"`
 	// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 	SupportsRemoveWaitingMessage *bool `json:"supportsRemoveWaitingMessage,omitempty"`
+	// `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true.
+	SupportsNaming *bool `json:"supportsNaming,omitempty"`
 	// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 	SupportsEditQueuedMessage *bool `json:"supportsEditQueuedMessage,omitempty"`
 }
@@ -5593,6 +5595,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
 	d.optional("supportsSupervision", &out.SupportsSupervision)
 	d.optional("supportsRemoveWaitingMessage", &out.SupportsRemoveWaitingMessage)
+	d.optional("supportsNaming", &out.SupportsNaming)
 	d.optional("supportsEditQueuedMessage", &out.SupportsEditQueuedMessage)
 	if d.err != nil {
 		return d.err
@@ -10346,6 +10349,16 @@ type SetSessionNameCommand struct {
 // SetSessionName sends "set_session_name": Rename the session.
 func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) error {
 	return c.call(ctx, "set_session_name", p, 0, nil)
+}
+
+// NameSessionCommand holds the parameters of "name_session".
+type NameSessionCommand struct {
+	Name string `json:"name"`
+}
+
+// NameSession sends "name_session": Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.
+func (c Commands) NameSession(ctx context.Context, p NameSessionCommand) error {
+	return c.call(ctx, "name_session", p, 0, nil)
 }
 
 // HandoffCommand holds the parameters of "handoff".

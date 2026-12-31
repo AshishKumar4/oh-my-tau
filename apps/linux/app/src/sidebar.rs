@@ -36,6 +36,10 @@ pub enum Act {
 	Close,
 }
 
+/// What the user does with a row, and what they named one anew.
+pub type OnAct = Rc<dyn Fn(&Entry, Act)>;
+pub type OnName = Rc<dyn Fn(&Entry, String)>;
+
 /// What a row opens.
 #[derive(Clone)]
 pub struct Entry {
@@ -86,6 +90,9 @@ struct RowWidgets {
 	row: gtk::ListBoxRow,
 	tile: gtk::Label,
 	name: gtk::Label,
+	/// Its name, or the field it is named anew in.
+	names: gtk::Stack,
+	naming: gtk::Entry,
 	sign: gtk::Stack,
 	age: gtk::Label,
 	/// The computer, on rows of every computer but the first.
@@ -117,14 +124,16 @@ pub struct Sidebar {
 	entries: RefCell<Vec<Entry>>,
 	/// The entry shown in the part that has the focus.
 	open: RefCell<Option<String>>,
-	on_act: Rc<dyn Fn(&Entry, Act)>,
+	on_act: OnAct,
+	/// A row named anew, with the name typed.
+	on_name: OnName,
 	selecting: Cell<bool>,
 	/// Closed, and not ended yet: left out while they can be undone.
 	hidden: RefCell<HashSet<String>>,
 }
 
 impl Sidebar {
-	pub fn new(on_act: Rc<dyn Fn(&Entry, Act)>, on_new: Rc<dyn Fn()>, on_usage: Rc<dyn Fn()>, show_full: Rc<dyn Fn()>) -> Rc<Sidebar> {
+	pub fn new(on_act: OnAct, on_name: OnName, on_new: Rc<dyn Fn()>, on_usage: Rc<dyn Fn()>, show_full: Rc<dyn Fn()>) -> Rc<Sidebar> {
 		let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["sidebar-pane"]).width_request(260).build();
 		let header = adw::HeaderBar::builder().show_title(false).build();
 		let brand = gtk::Label::builder().use_markup(true).css_classes(["brand"]).build();
@@ -188,6 +197,7 @@ impl Sidebar {
 			entries: RefCell::new(Vec::new()),
 			open: RefCell::new(None),
 			on_act,
+			on_name,
 			selecting: Cell::new(false),
 			hidden: RefCell::default(),
 		});
@@ -255,6 +265,17 @@ impl Sidebar {
 		keys.connect_key_released(move |_, _, _, _| released.set(false));
 		keys.connect_key_pressed(move |_, key, _, modifiers| {
 			let Some(sidebar) = weak.upgrade() else { return glib::Propagation::Proceed };
+			// F2 names the row with the keys anew, in place.
+			if key == gdk::Key::F2 && modifiers.is_empty() {
+				let focused = sidebar.widgets.borrow().values().find(|widgets| widgets.row.has_focus()).cloned();
+				return match focused {
+					Some(widgets) => {
+						widgets.begin_naming();
+						glib::Propagation::Stop
+					}
+					None => glib::Propagation::Proceed,
+				};
+			}
 			if !matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace) || !modifiers.is_empty() {
 				return glib::Propagation::Proceed;
 			}
@@ -395,7 +416,7 @@ impl Sidebar {
 			let row = match known {
 				Some(row) => row,
 				None => {
-					let row = row_widgets(entry, &self.on_act);
+					let row = row_widgets(entry, &self.on_act, &self.on_name);
 					row.row.set_widget_name(&order.to_string());
 					self.widgets.borrow_mut().insert(key.clone(), row.clone());
 					self.list.append(&row.row);
@@ -532,11 +553,29 @@ fn tile_label(entry: &Entry) -> gtk::Label {
 	tile
 }
 
-fn row_widgets(entry: &Entry, on_act: &Rc<dyn Fn(&Entry, Act)>) -> Rc<RowWidgets> {
+impl RowWidgets {
+	/// Its name in a field, all of it chosen: Enter names it, an empty name gives it back its own, Esc leaves it.
+	fn begin_naming(&self) {
+		self.naming.set_text(&self.entry.borrow().row.name);
+		self.names.set_visible_child_name("naming");
+		self.naming.grab_focus();
+		self.naming.select_region(0, -1);
+	}
+
+	fn end_naming(&self) {
+		self.names.set_visible_child_name("name");
+	}
+}
+
+fn row_widgets(entry: &Entry, on_act: &OnAct, on_name: &OnName) -> Rc<RowWidgets> {
 	let row = gtk::ListBoxRow::new();
 	let grid = gtk::Grid::builder().column_spacing(9).row_spacing(1).build();
 	let tile = tile_label(entry);
 	let name = line_label("", &["entry-name"]);
+	let naming = gtk::Entry::builder().css_classes(["entry-name"]).placeholder_text("Its own name").tooltip_text("Enter names it; an empty name gives it back its own. Esc leaves it.").build();
+	let names = gtk::Stack::builder().hhomogeneous(false).vhomogeneous(false).build();
+	names.add_named(&name, Some("name"));
+	names.add_named(&naming, Some("naming"));
 	let sign = gtk::Stack::new();
 	sign.add_named(&gtk::Label::new(None), Some("nothing"));
 	sign.add_named(&gtk::Label::builder().label("?").css_classes(["sign-asks"]).build(), Some("asks"));
@@ -557,7 +596,7 @@ fn row_widgets(entry: &Entry, on_act: &Rc<dyn Fn(&Entry, Act)>) -> Rc<RowWidgets
 	end.add_named(&age_label, Some("age"));
 	end.add_named(&close, Some("close"));
 	let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-	top.append(&name);
+	top.append(&names);
 	top.append(&sign);
 	if entry.row.session.is_some() {
 		let spacer = gtk::Box::builder().hexpand(true).build();
@@ -583,7 +622,36 @@ fn row_widgets(entry: &Entry, on_act: &Rc<dyn Fn(&Entry, Act)>) -> Rc<RowWidgets
 		grid.attach(&top, 1, 0, 1, 1);
 	}
 	row.set_child(Some(&grid));
-	let widgets = Rc::new(RowWidgets { row, tile, name, sign, age: age_label, tag, line, place, entry: RefCell::new(entry.clone()) });
+	let widgets = Rc::new(RowWidgets { row, tile, name, names, naming, sign, age: age_label, tag, line, place, entry: RefCell::new(entry.clone()) });
+	let (weak, on_name) = (Rc::downgrade(&widgets), on_name.clone());
+	widgets.naming.connect_activate(move |naming| {
+		let Some(widgets) = weak.upgrade() else { return };
+		let (entry, typed) = (widgets.entry.borrow().clone(), naming.text().to_string());
+		widgets.end_naming();
+		if typed != entry.row.name {
+			on_name(&entry, typed);
+		}
+	});
+	// Esc, or the keys gone elsewhere, leave it as it was.
+	let keys = gtk::EventControllerKey::new();
+	let weak = Rc::downgrade(&widgets);
+	keys.connect_key_pressed(move |_, key, _, _| match (key, weak.upgrade()) {
+		(gdk::Key::Escape, Some(widgets)) => {
+			widgets.end_naming();
+			widgets.row.grab_focus();
+			glib::Propagation::Stop
+		}
+		_ => glib::Propagation::Proceed,
+	});
+	widgets.naming.add_controller(keys);
+	let left = gtk::EventControllerFocus::new();
+	let weak = Rc::downgrade(&widgets);
+	left.connect_leave(move |_| {
+		if let Some(widgets) = weak.upgrade() {
+			widgets.end_naming();
+		}
+	});
+	widgets.naming.add_controller(left);
 	let act = |act: Act| {
 		let (weak, on_act) = (Rc::downgrade(&widgets), on_act.clone());
 		move || {
@@ -608,6 +676,14 @@ fn row_widgets(entry: &Entry, on_act: &Rc<dyn Fn(&Entry, Act)>) -> Rc<RowWidgets
 		action.connect_activate(move |_, _| run());
 		actions.add_action(&action);
 	}
+	let rename = gio::SimpleAction::new("rename", None);
+	let weak = Rc::downgrade(&widgets);
+	rename.connect_activate(move |_, _| {
+		if let Some(widgets) = weak.upgrade() {
+			widgets.begin_naming();
+		}
+	});
+	actions.add_action(&rename);
 	widgets.row.insert_action_group("entry", Some(&actions));
 	let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
 	let weak = Rc::downgrade(&widgets);
@@ -649,6 +725,9 @@ fn menu(entry: &Entry) -> gio::Menu {
 		opens.append(Some("Show Its Terminal"), Some("entry.terminal"));
 	}
 	menu.append_section(None, &opens);
+	let names = gio::Menu::new();
+	names.append(Some("Rename…"), Some("entry.rename"));
+	menu.append_section(None, &names);
 	let ends = gio::Menu::new();
 	if session.is_some_and(|session| session.status == Status::Working && session.controllable) {
 		ends.append(Some("Stop"), Some("entry.stop"));

@@ -5596,10 +5596,12 @@ extension Wire {
 		public var supportsSupervision: Bool?
 		/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 		public var supportsRemoveWaitingMessage: Bool?
+		/// `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true.
+		public var supportsNaming: Bool?
 		/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 		public var supportsEditQueuedMessage: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsNaming: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
@@ -5607,6 +5609,7 @@ extension Wire {
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
 			self.supportsSupervision = supportsSupervision
 			self.supportsRemoveWaitingMessage = supportsRemoveWaitingMessage
+			self.supportsNaming = supportsNaming
 			self.supportsEditQueuedMessage = supportsEditQueuedMessage
 		}
 
@@ -5619,6 +5622,7 @@ extension Wire {
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
 			self.supportsSupervision = try object.decodeIfPresent(Bool.self, forKey: "supportsSupervision")
 			self.supportsRemoveWaitingMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsRemoveWaitingMessage")
+			self.supportsNaming = try object.decodeIfPresent(Bool.self, forKey: "supportsNaming")
 			self.supportsEditQueuedMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsEditQueuedMessage")
 		}
 
@@ -5632,6 +5636,7 @@ extension Wire {
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
 			try object.encodeIfPresent(supportsSupervision, forKey: "supportsSupervision")
 			try object.encodeIfPresent(supportsRemoveWaitingMessage, forKey: "supportsRemoveWaitingMessage")
+			try object.encodeIfPresent(supportsNaming, forKey: "supportsNaming")
 			try object.encodeIfPresent(supportsEditQueuedMessage, forKey: "supportsEditQueuedMessage")
 		}
 	}
@@ -10145,6 +10150,23 @@ extension Wire {
 		public struct SetSessionName: WireCommand {
 			public typealias Response = NoData
 			public static let name = "set_session_name"
+			public var name: String
+
+			public init(name: String) {
+				self.name = name
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(name, forKey: "name")
+			}
+		}
+
+		/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.
+		public struct NameSession: WireCommand {
+			public typealias Response = NoData
+			public static let name = "name_session"
 			public var name: String
 
 			public init(name: String) {

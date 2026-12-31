@@ -1358,6 +1358,8 @@ export interface ReadyEvent {
 	supportsSupervision?: boolean;
 	/** `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it. */
 	supportsRemoveWaitingMessage?: boolean;
+	/** `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true. */
+	supportsNaming?: boolean;
 	/** `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit. */
 	supportsEditQueuedMessage?: boolean;
 }
@@ -2411,6 +2413,10 @@ export interface SetSessionNameParams {
 	name: string;
 }
 
+export interface NameSessionParams {
+	name: string;
+}
+
 export interface HandoffParams {
 	customInstructions?: string;
 }
@@ -2572,6 +2578,7 @@ export interface RpcWireCommands {
 	get_branch_messages: { params: undefined; result: GetBranchMessagesResult };
 	get_last_assistant_text: { params: undefined; result: GetLastAssistantTextResult };
 	set_session_name: { params: SetSessionNameParams; result: undefined };
+	name_session: { params: NameSessionParams; result: undefined };
 	handoff: { params: HandoffParams; result: HandoffResult | null };
 	get_messages: { params: undefined; result: GetMessagesResult };
 	get_messages_page: { params: GetMessagesPageParams; result: MessagesPage };

@@ -1046,7 +1046,7 @@ export class HomeModel {
 		const window = this.#subject?.window;
 		const name = this.input.peek().trim();
 		this.#leaveQuestion();
-		if (!window || !name) return;
+		if (!window) return;
 		await this.#do(async () => {
 			await this.#options.workspace.rename(window.id, name);
 			await this.#readWindows();

@@ -27,6 +27,10 @@ export const frameDefs = {
 				"boolean",
 				"`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.",
 			),
+			"supportsNaming?": doc(
+				"boolean",
+				"`name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true.",
+			),
 			"supportsEditQueuedMessage?": doc(
 				"boolean",
 				"`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.",

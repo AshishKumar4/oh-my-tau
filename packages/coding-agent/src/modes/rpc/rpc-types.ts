@@ -229,6 +229,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_branch_messages" }
 	| { id?: string; type: "get_last_assistant_text" }
 	| { id?: string; type: "set_session_name"; name: string }
+	| { id?: string; type: "name_session"; name: string }
 	| { id?: string; type: "handoff"; customInstructions?: string }
 
 	// Messages
@@ -635,6 +636,8 @@ export interface RpcReadyFrame {
 	 * the command is refused (`omp --mode rpc`) or unknown. Require exactly `true`.
 	 */
 	supportsRemoveWaitingMessage?: boolean;
+	/** `name_session` names it live: a terminal session's own socket says so. Require exactly `true`. */
+	supportsNaming?: boolean;
 }
 
 export interface RpcChunkFrame {
@@ -919,6 +922,7 @@ export type RpcResponse =
 			data: { text: string | null };
 	  }
 	| { id?: string; type: "response"; command: "set_session_name"; success: true }
+	| { id?: string; type: "response"; command: "name_session"; success: true }
 	// Live voice
 	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice: string } }
 	| {
