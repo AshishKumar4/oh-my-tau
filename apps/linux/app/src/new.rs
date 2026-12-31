@@ -60,8 +60,9 @@ struct Panel {
 	chosen: Cell<usize>,
 	kind: Cell<Kind>,
 	path: adw::EntryRow,
-	/// The folders used most.
+	/// The folders used most, three to a line, two where it is narrow.
 	quick: adw::PreferencesGroup,
+	tiles: gtk::FlowBox,
 	starts: RefCell<Vec<recent::Start>>,
 	/// The user changed the folder: the computer's folders for it show, not the recent ones.
 	is_typed: Cell<bool>,
@@ -78,7 +79,9 @@ struct Panel {
 pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Start) + 'static) {
 	let Asked { computers, first, kind, folder } = asked;
 	let page = adw::PreferencesPage::new();
-	let quick = adw::PreferencesGroup::builder().title("Start in").description("Ctrl+1 to Ctrl+9 start a session; with Alt it goes on with the last conversation there").visible(false).build();
+	let quick = adw::PreferencesGroup::builder().title("Start in").description("Ctrl+1 to Ctrl+9 start a session; with Alt, or a right click, it goes on with the last conversation there").visible(false).build();
+	let tiles = gtk::FlowBox::builder().min_children_per_line(2).max_children_per_line(3).homogeneous(true).selection_mode(gtk::SelectionMode::None).column_spacing(8).row_spacing(8).build();
+	quick.add(&tiles);
 	page.add(&quick);
 	let place = adw::PreferencesGroup::new();
 	let chooser = adw::ComboRow::builder().title("Computer").build();
@@ -116,6 +119,7 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 		kind: Cell::new(kind),
 		path: path.clone(),
 		quick,
+		tiles,
 		starts: RefCell::default(),
 		is_typed: Cell::new(false),
 		folders,
@@ -315,32 +319,36 @@ impl Panel {
 	/// The folders used most, as their sessions are named; a session starts there, or goes on with its last
 	/// conversation. A terminal has none.
 	fn show_quick(self: &Rc<Self>) {
-		self.clear(&self.quick);
+		self.tiles.remove_all();
 		let starts = if self.kind.get() == Kind::Session { self.starts.borrow().clone() } else { Vec::new() };
 		self.quick.set_visible(!starts.is_empty());
 		for (index, start) in starts.into_iter().enumerate() {
-			let row = adw::ActionRow::builder().title(escape(&start.name)).subtitle(escape(&self.short(&start.cwd))).activatable(true).build();
-			let sign = gtk::Label::builder().label(start.icon.clone().unwrap_or_else(|| start.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default())).css_classes(["tile", &crate::look::hue_class(&start.name)]).valign(gtk::Align::Center).build();
-			row.add_prefix(&sign);
-			row.add_suffix(&gtk::Label::builder().label(format!("Ctrl+{}", index + 1)).css_classes(["dim-label"]).build());
-			if start.session_id.is_some() {
-				let goes_on = gtk::Button::builder().icon_name("document-open-recent-symbolic").tooltip_text(format!("Continue {} (Ctrl+Alt+{})", start.name, index + 1)).css_classes(["flat"]).valign(gtk::Align::Center).build();
-				let (weak, chosen) = (Rc::downgrade(self), start.clone());
-				goes_on.connect_clicked(move |_| {
-					if let Some(panel) = weak.upgrade() {
-						panel.go_quick(chosen.clone(), true);
-					}
-				});
-				row.add_suffix(&goes_on);
-			}
-			let weak = Rc::downgrade(self);
-			row.connect_activated(move |_| {
+			let sign = gtk::Label::builder().label(start.icon.clone().unwrap_or_else(|| start.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default())).css_classes(["tile", &crate::look::hue_class(&start.name)]).build();
+			let name = gtk::Label::builder().label(&start.name).ellipsize(gtk::pango::EllipsizeMode::End).hexpand(true).xalign(0.0).build();
+			let key = gtk::Label::builder().label(format!("Ctrl+{}", index + 1)).css_classes(["dim-label", "caption"]).build();
+			let inside = gtk::Box::builder().spacing(8).build();
+			inside.append(&sign);
+			inside.append(&name);
+			inside.append(&key);
+			let goes_on = start.title.as_ref().filter(|_| start.session_id.is_some()).map(|title| format!("; with Alt, or a right click, it goes on with {title}")).unwrap_or_default();
+			let tile = gtk::Button::builder().child(&inside).css_classes(["card"]).tooltip_text(format!("A session in {}{goes_on}", self.short(&start.cwd))).build();
+			// Alt goes on with the last conversation there, as a right click does.
+			let (weak, chosen) = (Rc::downgrade(self), start.clone());
+			tile.connect_clicked(move |tile| {
+				let continues = tile.display().default_seat().and_then(|seat| seat.keyboard()).is_some_and(|keyboard| keyboard.modifier_state().contains(gdk::ModifierType::ALT_MASK));
 				if let Some(panel) = weak.upgrade() {
-					panel.go_quick(start.clone(), false);
+					panel.go_quick(chosen.clone(), continues);
 				}
 			});
-			self.quick.add(&row);
-			self.rows.borrow_mut().push((self.quick.clone(), row));
+			let right = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+			let weak = Rc::downgrade(self);
+			right.connect_pressed(move |_, _, _, _| {
+				if let Some(panel) = weak.upgrade() {
+					panel.go_quick(start.clone(), true);
+				}
+			});
+			tile.add_controller(right);
+			self.tiles.append(&tile);
 		}
 	}
 
