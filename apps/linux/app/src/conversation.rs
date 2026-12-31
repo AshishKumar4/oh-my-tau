@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::glib::{self, BoxedAnyObject, ControlFlow};
@@ -32,6 +33,8 @@ enum Item {
 	Tail,
 }
 
+/// How long an Enter can still be meant for a field that went away.
+const HELD: Duration = Duration::from_millis(1500);
 /// Wide enough to read, never wider.
 const READING_WIDTH: i32 = 860;
 /// From here up the reading width grows more slowly than the window, the same for the list and the composer.
@@ -51,6 +54,8 @@ pub struct ConversationView {
 	selecting: Cell<bool>,
 	/// The waiting message whose words are being changed.
 	changing: RefCell<Option<Changing>>,
+	/// When words last came into the message field while the user wrote them elsewhere.
+	given_back: Cell<Option<Instant>>,
 	held_rows: Cell<bool>,
 	held_live: Cell<bool>,
 	rows: RefCell<Vec<Row>>,
@@ -151,6 +156,7 @@ impl ConversationView {
 			tail_keys: RefCell::new(Vec::new()),
 			selecting: Cell::new(false),
 			changing: RefCell::new(None),
+			given_back: Cell::new(None),
 			held_rows: Cell::new(false),
 			held_live: Cell::new(false),
 			rows: RefCell::new(Vec::new()),
@@ -704,16 +710,19 @@ impl ConversationView {
 		});
 		field.add_controller(keys);
 		*self.changing.borrow_mut() = Some(Changing { id: id.to_owned(), before: text.to_owned(), field: field.clone(), root, is_sent: Cell::new(false) });
+		// Nothing in the list takes the keys but this field, once it is there.
+		self.list.set_can_focus(true);
+		field.connect_map(|field| {
+			field.grab_focus();
+		});
 		self.update_live();
-		field.grab_focus();
 	}
 
 	/// The field is closed, and the message stands as the conversation has it.
 	fn leave_change(self: &Rc<Self>) {
 		if self.changing.borrow().as_ref().is_some_and(|change| !change.is_sent.get()) {
 			self.changing.take();
-			self.update_live();
-			self.focus();
+			self.close_change();
 		}
 	}
 
@@ -766,6 +775,13 @@ impl ConversationView {
 			self.chat.put_in_field(&text, Vec::new());
 			(self.toast)("Too late: your change is in the message field.".into());
 		}
+		self.given_back.set(Some(Instant::now()));
+		self.close_change();
+	}
+
+	/// The keys go back to the message field.
+	fn close_change(self: &Rc<Self>) {
+		self.list.set_can_focus(false);
 		self.update_live();
 		self.focus();
 	}
@@ -835,7 +851,10 @@ impl ConversationView {
 			let Some(view) = weak.upgrade() else { return glib::Propagation::Proceed };
 			let is_enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
 			if is_enter && !modifiers.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::ALT_MASK) {
-				view.submit();
+				// An Enter meant to save the change that just came back does not send it as a message of its own.
+				if view.given_back.take().is_none_or(|at| at.elapsed() > HELD) {
+					view.submit();
+				}
 				return glib::Propagation::Stop;
 			}
 			glib::Propagation::Proceed
