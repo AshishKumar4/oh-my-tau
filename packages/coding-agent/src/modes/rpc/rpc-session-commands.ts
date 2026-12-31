@@ -764,7 +764,7 @@ export class RpcSessionCommands {
 			}
 
 			case "name_session": {
-				const failure = await session.nameByHand(command.name);
+				const failure = await session.nameByHand(command.name, command.sessionId);
 				return failure ? rpcError(id, "name_session", failure) : rpcSuccess(id, "name_session");
 			}
 

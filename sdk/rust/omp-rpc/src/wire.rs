@@ -6557,6 +6557,8 @@ pub struct SetSessionNameParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NameSessionParams {
 	pub name: String,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -8606,10 +8608,12 @@ impl Command for SetSessionNameCommand {
 	}
 }
 
-/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.
+/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename. With `sessionId`, only while it shows that conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NameSessionCommand {
 	pub name: String,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 impl Command for NameSessionCommand {

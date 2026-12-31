@@ -4888,10 +4888,12 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def name_session(self, name: str) -> None:
-        """Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename."""
+    def name_session(self, name: str, *, session_id: str | None = None) -> None:
+        """Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename. With `sessionId`, only while it shows that conversation."""
         params: dict[str, object] = {}
         params["name"] = name
+        if session_id is not None:
+            params["sessionId"] = session_id
         self._command("name_session", params)
 
     def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:

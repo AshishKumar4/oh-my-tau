@@ -229,7 +229,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 				"boolean",
 				"Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.",
 			),
-			"from?": doc("string", "With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many."),
+			"from?": doc(
+				"string",
+				"With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.",
+			),
 			"to?": "string",
 		},
 		result: "HistoryPage",
@@ -498,8 +501,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{ name: "set_session_name", doc: "Rename the session.", params: { name: "string" } },
 	{
 		name: "name_session",
-		doc: "Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.",
-		params: { name: "string" },
+		doc: "Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename. With `sessionId`, only while it shows that conversation.",
+		params: { name: "string", "sessionId?": "string" },
 	},
 	{
 		name: "handoff",

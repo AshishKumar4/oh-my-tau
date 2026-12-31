@@ -10163,20 +10163,23 @@ extension Wire {
 			}
 		}
 
-		/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.
+		/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename. With `sessionId`, only while it shows that conversation.
 		public struct NameSession: WireCommand {
 			public typealias Response = NoData
 			public static let name = "name_session"
 			public var name: String
+			public var sessionId: String?
 
-			public init(name: String) {
+			public init(name: String, sessionId: String? = nil) {
 				self.name = name
+				self.sessionId = sessionId
 			}
 
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(name, forKey: "name")
+				try object.encodeIfPresent(sessionId, forKey: "sessionId")
 			}
 		}
 

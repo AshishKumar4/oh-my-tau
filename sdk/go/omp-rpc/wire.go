@@ -10353,10 +10353,11 @@ func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) e
 
 // NameSessionCommand holds the parameters of "name_session".
 type NameSessionCommand struct {
-	Name string `json:"name"`
+	Name      string  `json:"name"`
+	SessionID *string `json:"sessionId,omitempty"`
 }
 
-// NameSession sends "name_session": Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename.
+// NameSession sends "name_session": Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename. With `sessionId`, only while it shows that conversation.
 func (c Commands) NameSession(ctx context.Context, p NameSessionCommand) error {
 	return c.call(ctx, "name_session", p, 0, nil)
 }

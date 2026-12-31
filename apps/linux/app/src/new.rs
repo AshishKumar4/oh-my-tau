@@ -141,8 +141,13 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 	chooser.connect_selected_notify(move |chooser| {
 		let Some(panel) = weak.upgrade() else { return };
 		panel.chosen.set(chooser.selected() as usize);
+		// Nothing of the computer chosen before stays to start on this one, also when this one does not answer.
 		panel.recent.take();
+		panel.starts.take();
 		panel.show_folder(None);
+		panel.show_quick();
+		panel.show_recent();
+		panel.show_saved();
 		panel.ask_recent();
 	});
 	let weak = Rc::downgrade(&panel);
@@ -341,7 +346,11 @@ impl Panel {
 
 	/// A session in a folder used most, or its last conversation there.
 	fn go_quick(&self, start: recent::Start, continues: bool) {
-		self.start(start.cwd, start.session_id.filter(|_| continues));
+		match (continues, start.session_id) {
+			(true, None) => self.quick.set_description(Some(&escape(&format!("{} has no conversation to go on with here", start.name)))),
+			(true, session_id) => self.start(start.cwd, session_id),
+			(false, _) => self.start(start.cwd, None),
+		}
 	}
 
 	/// Conversations a session can go on with; a terminal has none.

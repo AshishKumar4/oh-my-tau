@@ -229,7 +229,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_branch_messages" }
 	| { id?: string; type: "get_last_assistant_text" }
 	| { id?: string; type: "set_session_name"; name: string }
-	| { id?: string; type: "name_session"; name: string }
+	| { id?: string; type: "name_session"; name: string; sessionId?: string }
 	| { id?: string; type: "handoff"; customInstructions?: string }
 
 	// Messages

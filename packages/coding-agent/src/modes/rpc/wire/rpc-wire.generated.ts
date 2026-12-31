@@ -2415,6 +2415,7 @@ export interface SetSessionNameParams {
 
 export interface NameSessionParams {
 	name: string;
+	sessionId?: string;
 }
 
 export interface HandoffParams {

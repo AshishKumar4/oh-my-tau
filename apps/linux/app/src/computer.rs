@@ -243,12 +243,19 @@ impl Computer {
 
 	/// Stops what a session does, also one that nothing shows: a command goes only to an open session.
 	pub async fn interrupt(&self, pid: i64) -> Result<(), Failure> {
+		self.run(pid, &omp_rpc::AbortCommand {}).await
+	}
+
+	/// Runs a command in a session, on screen or not: one that nothing shows is opened for it, and closed after unless it
+	/// was opened meanwhile, whose new follow that would end.
+	async fn run<C: Command<Output = ()>>(&self, pid: i64, command: &C) -> Result<(), Failure> {
 		let is_open = |computer: &Computer| computer.chats.borrow().contains_key(&pid);
-		let stopped = self.call(pid, &omp_rpc::AbortCommand {}, !is_open(self)).await;
-		if !is_open(self) {
+		let opens = !is_open(self);
+		let done = self.call(pid, command, opens).await;
+		if opens && !is_open(self) {
 			self.send(wire::close(pid));
 		}
-		stopped
+		done
 	}
 
 	/// Names a row by hand. Its tmux window takes the name, an empty one gives it back to tmux's own naming, and every
@@ -265,12 +272,7 @@ impl Computer {
 			self.ask::<Value>(&Request::Terminal(TerminalAct::Rename { terminal: window.id.clone(), name: name.clone() })).await?;
 		}
 		let Some(pid) = live else { return Ok(()) };
-		let is_open = |computer: &Computer| computer.chats.borrow().contains_key(&pid);
-		let named = self.call(pid, &omp_rpc::NameSessionCommand { name }, !is_open(self)).await;
-		if !is_open(self) {
-			self.send(wire::close(pid));
-		}
-		named
+		self.run(pid, &omp_rpc::NameSessionCommand { name, session_id: session.and_then(|session| session.session_id.clone()) }).await
 	}
 
 	pub fn session_info(&self, pid: i64) -> Option<HubSession> {

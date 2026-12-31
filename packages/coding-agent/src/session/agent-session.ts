@@ -14268,11 +14268,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Names the session by hand, as the owner names its tmux window: its title's card takes `name` for its code, and an
 	 * empty name gives it back a code of the title model's, as an automatic title gets, its icon kept. A plain title
-	 * gets a card first. The title's source stays, so later titles keep the card. The reason it could not, or undefined.
+	 * gets a card first. The title's source stays, so later titles keep the card. Only while it shows `expected`, the
+	 * conversation a client asked about, when given. The reason it could not, or undefined.
 	 */
-	async nameByHand(name: string): Promise<string | undefined> {
+	async nameByHand(name: string, expected?: string): Promise<string | undefined> {
 		const { sessionManager } = this;
 		const sessionId = sessionManager.getSessionId();
+		if (expected !== undefined && expected !== sessionId) return "It shows another conversation now";
 		const title = this.sessionName;
 		if (!title) return "It has no title yet to carry a name";
 		const isStale = () => sessionManager.getSessionId() !== sessionId || this.sessionName !== title;

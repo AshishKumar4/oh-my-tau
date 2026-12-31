@@ -308,7 +308,17 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		const client = new Client();
 		expect(await client.next(frame => frame.type === "ready")).toMatchObject({ supportsNaming: true });
 		await client.call({ type: "follow" });
-		expect(await client.call({ type: "name_session", name: "harbor: work" })).toMatchObject({ success: true });
+		// Asked about another conversation than the one it shows, it changes nothing.
+		expect(
+			await client.call({ type: "name_session", name: "other", sessionId: "another conversation" }),
+		).toMatchObject({ success: false, error: "It shows another conversation now" });
+		expect(
+			await client.call({
+				type: "name_session",
+				name: "harbor: work",
+				sessionId: session.sessionManager.getSessionId(),
+			}),
+		).toMatchObject({ success: true });
 		// The colon ends a name.
 		expect(session.sessionName).toBe("🧭 harbor work: Fix the flaky test");
 		expect(session.sessionManager.titleSource).toBe("auto");
