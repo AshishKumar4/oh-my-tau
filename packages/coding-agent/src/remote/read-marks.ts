@@ -56,7 +56,8 @@ export class ReadMarks {
 		// The newest stands last, so that the oldest go first.
 		this.#read.delete(sessionId);
 		this.#read.set(sessionId, at);
-		for (const oldest of [...this.#read.keys()].slice(0, Math.max(0, this.#read.size - KEPT))) this.#read.delete(oldest);
+		for (const oldest of [...this.#read.keys()].slice(0, Math.max(0, this.#read.size - KEPT)))
+			this.#read.delete(oldest);
 	}
 
 	async #write(from: number): Promise<void> {

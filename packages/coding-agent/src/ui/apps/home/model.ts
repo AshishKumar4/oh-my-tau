@@ -9,7 +9,7 @@ import { type Accessor, batch, computed, createRoot, effect, signal, untrack } f
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { KeyEvent } from "@oh-my-pi/pi-tui/events";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
-import { toError } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { foldersAt } from "../../../home/folders";
 import type { HubLink } from "../../../home/hub-link";
 import { type Question, questionOf } from "../../../home/question";
@@ -46,8 +46,8 @@ const FILL_MS = 3_000;
 /** What comes this soon after a key typed for a pane that has ended was typed for it as well. */
 const TYPING_MS = 500;
 
-export type Section = "asks" | "working" | "ready" | "terminals";
-export const SECTIONS: readonly Section[] = ["asks", "working", "ready", "terminals"];
+export type Section = "asks" | "replied" | "working" | "ready" | "terminals";
+export const SECTIONS: readonly Section[] = ["asks", "replied", "working", "ready", "terminals"];
 
 /** A line of the list: a session, the window it runs in, or both. */
 export interface HomeRow {
@@ -229,7 +229,7 @@ const REPEATS = /^(up|down|pageUp|pageDown|j|k|backspace|ctrl\+[npw]|alt\+backsp
 
 /**
  * The rows of the list as the core every omoi client shares names and orders them (crates/core list.rs): questions by how
- * long they waited, then failures; what works and what is ready, newest first (Home keeps no record of what was seen);
+ * long they waited, then failures; what answered and is not read yet, what works and what is ready, newest first;
  * terminals as tmux orders them. What supervises each is Home's to add.
  */
 function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow[]): HomeRow[] {
@@ -492,8 +492,9 @@ export class HomeModel {
 	/** It finished since the user last looked at it, and is not before their eyes now. */
 	isNew(row: HomeRow): boolean {
 		const { session } = row;
-		if (session?.status !== "idle" || this.#shown()?.row.session?.pid === session.pid) return false;
-		return session.since > (this.#visits().get(session.pid) ?? this.#begun);
+		if (!session || this.#shown()?.row.session?.pid === session.pid) return false;
+		if (session.reply) return true;
+		return session.status === "idle" && session.since > (this.#visits().get(session.pid) ?? this.#begun);
 	}
 
 	/** The painter tells what it drew; it is on the screen once a frame of it goes to the terminal. */
@@ -689,6 +690,18 @@ export class HomeModel {
 		this.#replace(next);
 	}
 
+	/**
+	 * The user read the answer of the session in `shown`, here and on every device: they typed beside it, or go on from
+	 * it. One that only stands there may have nobody before it.
+	 */
+	#read({ row }: Shown): void {
+		const session = untrack(() => this.latest(row))?.session;
+		if (!session?.reply) return;
+		this.#options.hub
+			.ask("seen", { sessionId: session.sessionId, at: session.reply.at })
+			.catch((error: unknown) => logger.warn("Could not mark an answer as read", { error: String(error) }));
+	}
+
 	/** `next` is the window shown; the one before closes, seen up to now. */
 	#replace(next: Shown | undefined): void {
 		const before = this.#shown.peek();
@@ -696,6 +709,7 @@ export class HomeModel {
 		// What Home waits for is of the window shown, or of the one it leads to: another in its place fails it.
 		const busy = this.#busy;
 		if (busy && (busy.to ?? busy.from.key) !== next?.key) this.#fail();
+		if (before) this.#read(before);
 		this.#shown.set(next);
 		if (before) this.#retire(before.screen);
 		const visits = new Map(this.#visits.peek());
@@ -1248,6 +1262,7 @@ export class HomeModel {
 			return this.#toSidebar();
 		}
 		this.#typedAt = performance.now();
+		this.#read(shown);
 		// Its turn came as the frame showed it: there is an active pane the user saw.
 		const pane = screen.activeSeen()!;
 		// All of the keys go with the next key, which does what it does; Escape and q only put them away.

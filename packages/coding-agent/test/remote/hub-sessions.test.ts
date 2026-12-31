@@ -269,7 +269,11 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 		await Bun.sleep(300);
 		expect(replies()).toEqual([undefined, undefined]);
 		says("Two things are left.", "stop", at(4));
-		await waitFor(() => (replies().every(text => text === "Two things are left.") ? true : undefined), "the answer", 5_000);
+		await waitFor(
+			() => (replies().every(text => text === "Two things are left.") ? true : undefined),
+			"the answer",
+			5_000,
+		);
 		session.write({ role: "user", attribution: "agent", content: words("A lane is done") }, at(5));
 		says("Noted.", "stop", at(6));
 		await Bun.sleep(300);

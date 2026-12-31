@@ -837,7 +837,8 @@ export class SessionWatch implements SessionLink {
 			[this.#tool, this.#asks] = [undefined, undefined];
 		if (message?.role === "user") this.#problem = undefined;
 		// An agent's or a job's words, sent as a user's, ask nothing for the user.
-		if (message?.role === "user" && message.attribution !== "agent") [this.#isOwed, this.#answered] = [true, undefined];
+		if (message?.role === "user" && message.attribution !== "agent")
+			[this.#isOwed, this.#answered] = [true, undefined];
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
 		if (typeof message.model === "string") this.#model = message.model.split("/").at(-1);
 		const { stopReason, errorMessage } = message;

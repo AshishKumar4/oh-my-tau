@@ -50,6 +50,7 @@ const BRAND: readonly (readonly [string, string])[] = [
 
 const SECTION_NAMES: Record<Section, string> = {
 	asks: "Needs you",
+	replied: "Replied",
 	working: "Working",
 	ready: "Ready",
 	terminals: "Terminals",
@@ -112,6 +113,7 @@ function sign(row: HomeRow, model: HomeModel, cx: PaintContext, palette: Palette
 function below(row: HomeRow, model: HomeModel): string | undefined {
 	const { session } = row;
 	if (row.section === "asks") return session?.problem ?? model.questionOf(row)?.title ?? session?.asks;
+	if (row.section === "replied") return session?.reply?.text;
 	if (row.section === "working") return session?.line ?? session?.todo ?? row.topic;
 	return row.topic;
 }
