@@ -3647,6 +3647,8 @@ extension Wire {
 		public var agents: [Wire.FollowAgent]?
 		/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
 		public var agentsGone: [String]?
+		/// How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it.
+		public var jobs: Double?
 		public var usageLimit: Wire.UsageLimitState?
 		/// US dollars, to the cent.
 		public var cost: Double?
@@ -3658,7 +3660,7 @@ extension Wire {
 		/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 		public var asking: Bool?
 
-		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, jobs: Double? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.cwd = cwd
@@ -3677,6 +3679,7 @@ extension Wire {
 			self.goal = goal
 			self.agents = agents
 			self.agentsGone = agentsGone
+			self.jobs = jobs
 			self.usageLimit = usageLimit
 			self.cost = cost
 			self.retry = retry
@@ -3705,6 +3708,7 @@ extension Wire {
 			self.goal = try object.decodeIfPresent(Wire.FollowGoal.self, forKey: "goal")
 			self.agents = try object.decodeIfPresent([Wire.FollowAgent].self, forKey: "agents")
 			self.agentsGone = try object.decodeIfPresent([String].self, forKey: "agentsGone")
+			self.jobs = try object.decodeIfPresent(Double.self, forKey: "jobs")
 			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
 			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
 			self.retry = try object.decodeIfPresent(Wire.FollowRetry.self, forKey: "retry")
@@ -3733,6 +3737,7 @@ extension Wire {
 			try object.encodeIfPresent(goal, forKey: "goal")
 			try object.encodeIfPresent(agents, forKey: "agents")
 			try object.encodeIfPresent(agentsGone, forKey: "agentsGone")
+			try object.encodeIfPresent(jobs, forKey: "jobs")
 			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
 			try object.encodeIfPresent(cost, forKey: "cost")
 			try object.encodeIfPresent(retry, forKey: "retry")

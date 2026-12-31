@@ -114,7 +114,7 @@ function below(row: HomeRow, model: HomeModel): string | undefined {
 	const { session } = row;
 	if (row.section === "asks") return session?.problem ?? model.questionOf(row)?.title ?? session?.asks;
 	if (row.section === "replied") return session?.reply?.text;
-	if (row.section === "working") return session?.line ?? session?.todo ?? row.topic;
+	if (row.section === "working") return row.quiet || row.topic;
 	return row.topic;
 }
 

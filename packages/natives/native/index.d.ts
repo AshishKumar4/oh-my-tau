@@ -3217,6 +3217,8 @@ export interface HomeListed {
   place: string
   /** Epoch ms since when it is as it is. */
   since: number
+  /** The quiet line under a session: what it asks, what it does now, or what it is about. */
+  quiet: string
   /** The window it runs in, or is. */
   window?: string
   /** The pane Home shows and opens of it: the session's, or the one that was active in the window. */

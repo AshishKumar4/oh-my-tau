@@ -451,6 +451,10 @@ export const stateDefs = {
 				"string[]",
 				"For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.",
 			),
+			"jobs?": doc(
+				"number",
+				"How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it.",
+			),
 			"usageLimit?": "UsageLimitState",
 			"cost?": doc("number", "US dollars, to the cent."),
 			"retry?": "FollowRetry",

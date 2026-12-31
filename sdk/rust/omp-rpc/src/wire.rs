@@ -3689,6 +3689,9 @@ pub struct FollowStatus {
 	/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
 	#[serde(rename = "agentsGone", default, skip_serializing_if = "Option::is_none")]
 	pub agents_gone: Option<Vec<String>>,
+	/// How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub jobs: Option<f64>,
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
 	/// US dollars, to the cent.

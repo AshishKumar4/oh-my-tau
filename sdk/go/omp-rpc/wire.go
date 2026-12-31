@@ -3645,7 +3645,9 @@ type FollowStatus struct {
 	// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
 	Agents []FollowAgent `json:"agents,omitzero"`
 	// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
-	AgentsGone []string         `json:"agentsGone,omitzero"`
+	AgentsGone []string `json:"agentsGone,omitzero"`
+	// How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it.
+	Jobs       *float64         `json:"jobs,omitempty"`
 	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
 	// US dollars, to the cent.
 	Cost  *float64     `json:"cost,omitempty"`
@@ -3683,6 +3685,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("goal", &out.Goal)
 	d.optional("agents", &out.Agents)
 	d.optional("agentsGone", &out.AgentsGone)
+	d.optional("jobs", &out.Jobs)
 	d.optional("usageLimit", &out.UsageLimit)
 	d.optional("cost", &out.Cost)
 	d.optional("retry", &out.Retry)

@@ -882,6 +882,8 @@ export interface FollowStatus {
 	agents?: FollowAgent[];
 	/** For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list. */
 	agentsGone?: string[];
+	/** How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it. */
+	jobs?: number;
 	usageLimit?: UsageLimitState;
 	/** US dollars, to the cent. */
 	cost?: number;
