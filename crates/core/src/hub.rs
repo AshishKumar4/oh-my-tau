@@ -69,6 +69,10 @@ pub struct HubSession {
 	pub since: f64,
 	#[serde(default)]
 	pub running_agents: i64,
+	/// Background commands it started and waits on; named services, which never end, are none. Zero from a session of
+	/// an older omp, which does not tell.
+	#[serde(default)]
+	pub running_jobs: i64,
 	/// Why its last turn failed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub problem: Option<String>,

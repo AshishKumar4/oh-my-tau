@@ -291,6 +291,7 @@ pub struct FollowStatus {
 	pub goal: Option<FollowGoal>,
 	pub agents: Option<Vec<FollowAgent>>,
 	pub agents_gone: Option<Vec<String>>,
+	pub jobs: Option<f64>,
 	pub usage_limit: Option<UsageLimitState>,
 	pub cost: Option<f64>,
 	pub retry: Option<FollowRetry>,

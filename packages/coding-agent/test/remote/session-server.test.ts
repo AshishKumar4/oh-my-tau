@@ -11,6 +11,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { MeshPeer } from "@oh-my-pi/pi-coding-agent/irc/mesh-protocol";
@@ -133,6 +134,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 	let authStorage: AuthStorage;
 	let terminal: ModeTerminal;
 	let session: AgentSession;
+	let jobs: AsyncJobManager;
 	let mode: InteractiveMode;
 
 	beforeEach(async () => {
@@ -160,6 +162,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			sessionManager: SessionManager.create(cwd, cwd),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage),
+			asyncJobManager: (jobs = new AsyncJobManager({})),
 		});
 		terminal = createModeTerminal();
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
@@ -299,6 +302,26 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(await back.next(isFrame("snapshot"))).toMatchObject({ snapshot: { reset: true, entries: [] } });
 		back.close();
 	}, 20_000);
+
+	it("tells how many background commands run, apart from the jobs that run its agents", async () => {
+		const client = new Client();
+		const opened = await client.call({ type: "follow" });
+		expect((opened.data as { status: Frame }).status).not.toHaveProperty("jobs");
+		const ends = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const run = (end: PromiseWithResolvers<void>) => async () => {
+			await end.promise;
+			return "done";
+		};
+		jobs.register("bash", "bun test", run(ends[0]!));
+		jobs.register("task", "scout", run(ends[1]!));
+		const told = (jobs: unknown) => (frame: Frame) =>
+			frame.type === "status" && isRecord(frame.status) && frame.status.jobs === jobs;
+		await client.next(told(1));
+		ends[0]!.resolve();
+		await client.next(told(null));
+		ends[1]!.resolve();
+		client.close();
+	});
 
 	it("is opened from the hub before its socket is up, and goes live once it is", async () => {
 		// A session joins the room before it listens: opened in between, it is read from what the room says.
