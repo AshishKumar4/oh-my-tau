@@ -298,7 +298,7 @@ impl Window {
 	pub fn read_and_tell(self: &Rc<Self>) {
 		let is_in_front = self.window.is_active();
 		if is_in_front {
-			let shown: Vec<String> = self.deck.parts().iter().filter_map(|part| part.key()).collect();
+			let shown: Vec<String> = self.deck.shown().iter().filter_map(|part| part.key()).collect();
 			for entry in self.sidebar.entries().iter().filter(|entry| shown.contains(&entry.key())) {
 				if let Some(session) = &entry.row.session {
 					entry.computer.look_at(session.pid);
@@ -314,7 +314,11 @@ impl Window {
 			}
 			is_unread
 		});
-		for entry in replied.iter().filter(|entry| entry.row.since > entry.computer.told_up_to()) {
+		for entry in &replied {
+			let Some(session_id) = entry.row.session.as_ref().and_then(|session| session.session_id.as_deref()) else { continue };
+			if !entry.computer.tells(session_id, entry.row.since) {
+				continue;
+			}
 			if is_in_front {
 				self.tell_here(entry);
 			} else if let Some(app) = &app {
@@ -324,9 +328,6 @@ impl Window {
 				app.send_notification(Some(&entry.key()), &notification);
 				self.standing.borrow_mut().insert(entry.key(), entry.row.since);
 			}
-		}
-		for entry in &replied {
-			entry.computer.told(entry.row.since);
 		}
 	}
 

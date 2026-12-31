@@ -541,6 +541,11 @@ impl Deck {
 		parts
 	}
 
+	/// The parts on the screen: one alone hides the others.
+	pub fn shown(&self) -> Vec<Rc<Part>> {
+		if self.zoomed.get() { vec![self.focused()] } else { self.parts() }
+	}
+
 	pub fn focused(&self) -> Rc<Part> {
 		self.focused.borrow().clone().expect("a deck always has a part")
 	}
