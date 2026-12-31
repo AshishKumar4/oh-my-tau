@@ -33,25 +33,19 @@ interface PageSize {
 	steps: number;
 	/**
 	 * Of so many messages the steps come; a long stretch of them before those is one entry that tells what they add up
-	 * to, and no part of `messages` or `chars`. All of them come to a client that does not know such entries.
+	 * to, and no part of `messages` or `chars`.
 	 */
-	whole?: number;
+	whole: number;
 	/** However few words it met, a page goes back no further than this many messages: that takes the PC longer than the trip it saves. */
 	farthest?: number;
 }
 
-/** The newest page fills a screen. */
-const NEWEST: PageSize = { messages: 48, words: 12, chars: 240_000, steps: 48 };
+/** The newest page fills a screen, in one trip however long the agent worked without a word. */
+const NEWEST: PageSize = { messages: 12, words: 12, chars: 160_000, steps: 12, whole: 12, farthest: 3_000 };
 /** Read ahead of a reader on their way up. */
-const OLDER: PageSize = { messages: 96, words: 24, chars: 300_000, steps: 0 };
+const OLDER: PageSize = { messages: 24, words: 24, chars: 160_000, steps: 0, whole: 0, farthest: 3_000 };
 /** What came since a client looked last: what does not fit takes the place of all it has, and of where they read. */
-const SINCE: PageSize = { messages: 200, words: 0, chars: 400_000, steps: 200 };
-/** The same for a client that opens a stretch of steps with another question: a screen of words in one trip. */
-const TALLIED = {
-	newest: { messages: 12, words: 12, chars: 160_000, steps: 12, whole: 12, farthest: 3_000 },
-	older: { messages: 24, words: 24, chars: 160_000, steps: 0, whole: 0, farthest: 3_000 },
-	since: { messages: 200, words: 0, chars: 240_000, steps: 12, whole: 12, farthest: 6_000 },
-} satisfies Record<string, PageSize>;
+const SINCE: PageSize = { messages: 200, words: 0, chars: 240_000, steps: 12, whole: 12, farthest: 6_000 };
 /** The steps of a stretch, as their lines: the last of them where there are many, the rest again a stretch. */
 const STEPS: PageSize = {
 	messages: Number.POSITIVE_INFINITY,
@@ -163,9 +157,9 @@ export class Transcript {
 			const [id, parts] = partOf(before);
 			const slot = await this.#lookup(id);
 			if (slot === NONE) return undefined;
-			const size = options.tallies ? TALLIED.older : OLDER;
-			if (parts === undefined) return this.#pageFrom(await this.#parentOf(slot), size);
-			return this.#pageFrom(slot, size, { parts, results: await this.#resultsAfter(slot) });
+			const { tallies } = options;
+			if (parts === undefined) return this.#pageFrom(await this.#parentOf(slot), OLDER, { tallies });
+			return this.#pageFrom(slot, OLDER, { tallies, parts, results: await this.#resultsAfter(slot) });
 		});
 	}
 
@@ -177,17 +171,16 @@ export class Transcript {
 			if (slot === NONE) return undefined;
 			const results = await this.#resultsAfter(slot);
 			const parts = part === undefined ? undefined : part + 1;
-			const page = await this.#pageFrom(slot, STEPS, { parts, results, first: from });
+			const page = await this.#pageFrom(slot, STEPS, { tallies: true, parts, results, first: from });
 			// Else `from` is on another branch, or nowhere.
 			return page.entries[0]?.id === from ? page : undefined;
 		});
 	}
 
 	#newest({ after, tallies }: { after?: string; tallies?: boolean }): Promise<TranscriptPage> {
-		const { newest, since } = tallies ? TALLIED : { newest: NEWEST, since: SINCE };
 		return after === undefined
-			? this.#pageFrom(this.#leaf, newest)
-			: this.#pageFrom(this.#leaf, since, { after: keyOf(after) });
+			? this.#pageFrom(this.#leaf, NEWEST, { tallies })
+			: this.#pageFrom(this.#leaf, SINCE, { tallies, after: keyOf(after) });
 	}
 
 	/**
@@ -198,11 +191,17 @@ export class Transcript {
 	async #pageFrom(
 		from: number,
 		size: PageSize,
-		options: { parts?: number; results?: Map<string, Json>; after?: Buffer; first?: string } = {},
+		options: {
+			tallies?: boolean;
+			parts?: number;
+			results?: Map<string, Json>;
+			after?: Buffer;
+			first?: string;
+		} = {},
 	): Promise<TranscriptPage> {
 		const { after, first } = options;
 		const leaf = this.leaf;
-		const page = new Page(size);
+		const page = new Page(size, options.tallies === true);
 		/** Results met on the way back, until the message that called for them. */
 		let { results = new Map<string, Json>(), parts } = options;
 		const walk = this.#index.walk();
@@ -597,6 +596,8 @@ function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<st
 /** Collects a page from its newest entry back. */
 class Page {
 	readonly #size: PageSize;
+	/** The client opens a stretch with another question; to an older one it is a line, whose steps it cannot open. */
+	readonly #tallies: boolean;
 	readonly #entries: Json[] = [];
 	/** How many messages it went back. */
 	#walked = 0;
@@ -607,13 +608,14 @@ class Page {
 	#chars = 0;
 	#answers: readonly Json[] = [];
 
-	constructor(size: PageSize) {
+	constructor(size: PageSize, tallies: boolean) {
 		this.#size = size;
+		this.#tallies = tallies;
 	}
 
 	/** Adds a message and the results of its calls; true once the page is full. */
 	add(message: Json, results: readonly Json[]): boolean {
-		const { messages, words, chars, steps, whole = Number.POSITIVE_INFINITY, farthest } = this.#size;
+		const { messages, words, chars, steps, whole, farthest } = this.#size;
 		const isWhole = this.#walked < whole;
 		const isCounted = isWhole || isRead(message);
 		for (const entry of [...results.toReversed(), message]) {
@@ -637,11 +639,18 @@ class Page {
 
 	entries(): Json[] {
 		const entries = this.#entries.toReversed();
-		if (this.#size.whole !== undefined) {
-			const far = entries.slice(0, entries.length - this.#whole);
-			// From the last one, so that the places of those before stay as they are.
-			for (const { first, count, entry } of stepStretches(JSON.stringify(far)).toReversed())
-				entries.splice(first, count, JSON.parse(entry));
+		const far = entries.slice(0, entries.length - this.#whole);
+		// From the last one, so that the places of those before stay as they are.
+		for (const { first, count, entry, line } of stepStretches(JSON.stringify(far)).toReversed()) {
+			const { id, timestamp } = far[first]!;
+			const note = {
+				type: "custom_message",
+				customType: "steps",
+				id,
+				timestamp,
+				content: [{ type: "text", text: line }],
+			};
+			entries.splice(first, count, this.#tallies ? JSON.parse(entry) : note);
 		}
 		return [...this.#answers, ...entries];
 	}

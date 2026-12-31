@@ -1011,6 +1011,17 @@ class DaemonConnection implements DaemonClient {
 let shared: Promise<DaemonConnection> | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
+/** Whether this process asks an older daemon to change over to its build. */
+let upgradesDaemon = true;
+
+/**
+ * For a process that only serves sessions to others, as the phone service: the daemon runs those sessions' services, and
+ * changes over with a session of the newer build, never because the phone service was updated.
+ */
+export function leaveDaemonAsIs(): void {
+	upgradesDaemon = false;
+}
+
 /**
  * Process-shared daemon client; spawns the daemon if absent and upgrades an older one.
  * `startup-only` returns a temporary connection that the caller must close.
@@ -1018,7 +1029,7 @@ let cancelExitCleanup: (() => void) | undefined;
 export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 	const startupOnly = mode === "startup-only";
 	if (!startupOnly && shared) return shared;
-	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly });
+	const client = new DaemonConnection({ spawn: true, upgrade: upgradesDaemon, reconnect: !startupOnly });
 	const pending = client.connect().then(() => client);
 	if (startupOnly) {
 		pending.catch(() => client.close());

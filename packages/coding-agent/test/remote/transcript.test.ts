@@ -26,6 +26,17 @@ const words = (entries: Entry[]) =>
 			: message.content.map((block: Entry) => block.id ?? block.text ?? block.thinking).join("+"),
 	);
 
+/** Entries with each stretch opened, again and again: all there is. */
+async function opened(transcript: Transcript, entries: Entry[]): Promise<Entry[]> {
+	const all = [...entries];
+	for (let at: number; (at = all.findLastIndex(entry => entry.type === "steps")) >= 0;) {
+		const steps = (await transcript.steps(all[at]!.id, all[at]!.to))!.entries as Entry[];
+		expect(steps.filter(entry => entry.type !== "steps").length).toBeGreaterThan(7);
+		all.splice(at, 1, ...steps);
+	}
+	return all;
+}
+
 it("reads back from the end, with long messages in parts and each result after its call", async () => {
 	using dir = TempDir.createSync("@pi-remote-transcript-");
 	const file = dir.join("session.jsonl");
@@ -53,15 +64,13 @@ it("reads back from the end, with long messages in parts and each result after i
 	await fs.writeFile(file, [...lines, done].map(({ json }) => json).join(""));
 
 	await grew.promise;
-	expect(words((await fresh.page()).entries).at(-1)).toBe("Done");
+	expect(words((await fresh.page()).entries.slice(-1))).toEqual(["Done"]);
 	fresh.close();
 
 	const transcript = new Transcript(file);
-	const pages = [await transcript.page()];
-	while (pages[0]!.hasMore) pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id)))!);
-	expect(pages.length).toBeGreaterThan(1);
-	for (const { entries } of pages) expect(words(entries)[0]).not.toStartWith("=");
-	const whole = pages.flatMap(page => page.entries);
+	const page = await transcript.page({ tallies: true });
+	expect(page.hasMore).toBe(false);
+	const whole = await opened(transcript, page.entries);
 	expect(new Set(whole.map(entry => entry.id)).size).toBe(whole.length);
 	const order = words(whole).flatMap(word => (word.startsWith("=") ? [word] : word.split("+")));
 	expect(order.filter(word => word.startsWith("="))).toEqual(calls.map(id => `=${id}`));
@@ -77,7 +86,7 @@ it("reads back from the end, with long messages in parts and each result after i
 	expect(((await transcript.whole(big.id)) as Entry).message.content[0].text.length).toBe(200_000);
 
 	// More is written, half a line first.
-	const { leaf } = pages.at(-1)!;
+	const { leaf } = page;
 	const more = user(done.id, "Again");
 	await fs.appendFile(file, more.json.slice(0, 20));
 	expect(await transcript.since(leaf)).toEqual([]);
@@ -116,9 +125,12 @@ it("fills a screen in one page however long the agent worked between two texts, 
 	}
 	await write(file, lines);
 	const transcript = new Transcript(file);
-	const { entries } = await transcript.page();
-	const shown = words(entries);
+	const page = (await transcript.page({ tallies: true })).entries;
+	const shown = words(page.filter(entry => entry.type !== "steps"));
 	expect(said.every(text => shown.includes(text))).toBe(true);
+	// The newest steps come as they are shown, those of a stretch with their line, once it is opened.
+	const first = page.find(entry => entry.type === "steps") as { id: string; to: string };
+	const entries = [...(await transcript.steps(first.id, first.to))!.entries, ...page];
 	const step = (id: string) => entries.find(entry => entry.id === id) as Entry | undefined;
 	expect(step(steps.at(-1)!)!.message.content[0]).toMatchObject({ tail: expect.stringContaining("output") });
 	const far = steps.find(id => step(id))!;
@@ -190,8 +202,8 @@ it("shows each call with the result of the branch walked, also when a page start
 	for (const id of calls) lines.push(result(lines.at(-1)!.id, id));
 	await write(file, [...lines, reply(lines.at(-1)!.id, text("Done"))]);
 	const cold = new Transcript(file);
-	const before = await cold.older(`${long.id}#2`);
-	expect(words(before!.entries)).toEqual([
+	const before = await cold.older(`${long.id}#2`, { tallies: true });
+	expect(words(await opened(cold, before!.entries))).toEqual([
 		"Go",
 		"about p0+p0+about p1+p1+about p2+p2+about p3+p3",
 		"=p0",
@@ -241,7 +253,6 @@ it("sends hours of steps between two words as what they add up to, and the steps
 			pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id), options))!);
 		return { pages: pages.length, entries: pages.flatMap(page => page.entries) };
 	};
-	const whole = await all({});
 	const { pages, entries } = await all({ tallies: true });
 	expect(pages).toBe(1);
 	expect(JSON.stringify(entries).length).toBeLessThan(20_000);
@@ -258,16 +269,25 @@ it("sends hours of steps between two words as what they add up to, and the steps
 		"=w1402",
 		"=w1403",
 	]);
-	expect(words(entries.slice(-1))).toEqual(words(whole.entries.slice(-1)));
+	expect(words(entries.slice(-1))).toEqual([`=w${calls - 1}`]);
+	// An app that does not know stretches gets each as a line, in as few bytes.
+	const older = await all({});
+	expect([older.pages, older.entries.length]).toEqual([1, entries.length]);
+	expect(older.entries.map(entry => entry.id)).toEqual(entries.map(entry => entry.id));
+	expect(older.entries.filter(entry => entry.customType === "steps").map(entry => entry.content)).toEqual([
+		[{ type: "text", text: "Ran 1400 commands" }],
+		[{ type: "text", text: `Ran ${long.length + 2 * (300 - 12)} commands` }],
+	]);
 
-	// Opened again and again, each stretch brings its steps: every entry, in its order, once.
-	for (let at: number; (at = entries.findLastIndex(entry => entry.type === "steps")) >= 0;) {
-		const { id, to } = entries[at] as { id: string; to: string };
-		const steps = (await transcript.steps(id, to))!.entries;
-		expect(steps.filter(entry => entry.type !== "steps").length).toBeGreaterThan(20);
-		entries.splice(at, 1, ...steps);
-	}
-	expect(words(entries)).toEqual(words(whole.entries));
+	// Opened, each stretch brings its steps: every entry, in its order, once.
+	const every = await opened(transcript, entries);
+	const called = Array.from({ length: calls }, (_, index) => `w${index}`);
+	const expected = [...called.slice(0, 1404), ...long, ...called.slice(1404)];
+	const calling = every.flatMap(({ message }: Entry) =>
+		message.role === "assistant" ? message.content.flatMap((block: Entry) => block.id ?? []) : [],
+	);
+	const ended = every.flatMap(({ message }: Entry) => (message.role === "toolResult" ? [message.toolCallId] : []));
+	expect([calling, ended]).toEqual([expected, expected]);
 	expect(await transcript.steps("nowhere", "nowhere")).toBeUndefined();
 	expect(await transcript.steps("nowhere", last())).toBeUndefined();
 	transcript.close();
@@ -285,7 +305,7 @@ it.skipIf(process.platform !== "linux")(
 		expect(await transcript.whole(ids[0]!)).toMatchObject({ id: ids[0] });
 		const page = await transcript.older(ids[1_000]!);
 		const read = page?.entries.map(entry => entry.id) ?? [];
-		expect(read.length).toBeGreaterThan(40);
+		expect(read.length).toBeGreaterThan(20);
 		expect(read).toEqual(ids.slice(1_000 - read.length, 1_000));
 		expect(page?.hasMore).toBe(true);
 		expect(heldBytes() - held).toBeLessThan(INDEX_BYTES);

@@ -5327,6 +5327,8 @@ export interface StepStretch {
   count: number
   /** The entry in their place, JSON. */
   entry: string
+  /** What its line says, for a client that does not know such entries: "Ran 4 commands, edited 2 files, 1 failed". */
+  line: string
 }
 
 /** The stretches of steps in `entries`, a JSON array of compact entries, that a page can keep back. */

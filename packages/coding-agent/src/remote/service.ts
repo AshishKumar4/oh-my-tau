@@ -9,6 +9,7 @@
 import * as path from "node:path";
 import { type IpcConnection, IpcConnection as Ipc, ipcEndpoint, IpcServer } from "@oh-my-pi/pi-natives";
 import { getBaseConfigRoot, isRecord, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { leaveDaemonAsIs } from "../daemon/client";
 import { Gateway, type PairingOffer } from "./gateway";
 import { Hub } from "./hub";
 import { DeviceStore, loadIdentity, type RemoteDevice } from "./identity";
@@ -40,6 +41,7 @@ export function pairLink(host: string, offer: PairOffer): string {
  * and the windows their views sized get their size back, before it ends.
  */
 export async function serveRemote(port = REMOTE_PORT): Promise<void> {
+	leaveDaemonAsIs();
 	const identity = await loadIdentity();
 	const devices = new DeviceStore();
 	const hub = new Hub();

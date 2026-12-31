@@ -13,6 +13,8 @@ pub struct StepStretch {
 	pub count: u32,
 	/// The entry in their place, JSON.
 	pub entry: String,
+	/// What its line says, for a client that does not know such entries: "Ran 4 commands, edited 2 files, 1 failed".
+	pub line:  String,
 }
 
 /// The stretches of steps in `entries`, a JSON array of compact entries, that a page can keep back.
@@ -24,7 +26,9 @@ pub fn step_stretches(entries: String) -> Result<Vec<StepStretch>> {
 		.map(|stretch| {
 			let small = |count: usize| u32::try_from(count).map_err(|_| Error::from_reason("a page of too many entries"));
 			let entry = serde_json::to_string(&stretch.entry).map_err(|error| Error::from_reason(error.to_string()))?;
-			Ok(StepStretch { first: small(stretch.first)?, count: small(stretch.count)?, entry })
+			let tally = stretch.entry.tally.unwrap_or_default();
+			let failed = (tally.failed > 0).then(|| format!(", {} failed", tally.failed)).unwrap_or_default();
+			Ok(StepStretch { first: small(stretch.first)?, count: small(stretch.count)?, entry, line: tally.words() + &failed })
 		})
 		.collect()
 }
