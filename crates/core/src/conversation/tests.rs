@@ -1737,3 +1737,21 @@ fn the_rows_are_told_from_the_first_that_changed() {
 	check(&mut conversation, false);
 	assert_eq!(conversation.entries().len(), all.len(), "the page above came");
 }
+
+/// Opened from its kept copy, a conversation has the turns and rows of what it kept at once, and tells them anew only
+/// from where they change.
+#[test]
+fn a_kept_copy_opens_with_its_rows() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![user("u1", "hello", None), said("e1"), said("e2")], true, false, json!({"sessionId": "a"})));
+	app.run(&mut conversation);
+	let mut again = app.open(1, Some("a"));
+	assert_eq!(again.entries().len(), 3, "kept");
+	assert_eq!(again.rows(), Row::phases(&Turn::turns(again.entries()), false).as_slice());
+	assert_eq!(again.turns().len(), 1);
+	assert!(again.changes().iter().all(|change| !matches!(change, Change::Rows { .. } | Change::Turns { .. })), "read at once, not told");
+	app.receive(&mut again, entry(said("e3")));
+	let told: Vec<usize> = again.changes().into_iter().filter_map(|change| if let Change::Rows { from, .. } = change { Some(from) } else { None }).collect();
+	assert_eq!(told, [3], "only the new row");
+}

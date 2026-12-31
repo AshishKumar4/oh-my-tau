@@ -474,7 +474,7 @@ impl Conversation {
 		let (kept, is_copy_closed) = read(found);
 		let is_kept = kept.is_some();
 		let kept = kept.unwrap_or_default();
-		Conversation {
+		let mut conversation = Conversation {
 			pid,
 			folder: None,
 			turns: Vec::new(),
@@ -529,7 +529,12 @@ impl Conversation {
 			opening: None,
 			held_input: VecDeque::new(),
 			changes: Vec::new(),
-		}
+		};
+		// What it opens with is read at once (`turns`, `rows`), not told as changes.
+		conversation.turns = conversation.turn_bounds.bounds().iter().map(|bounds| Turn::at(bounds, &conversation.entries)).collect();
+		conversation.relist(0);
+		conversation.changes.clear();
+		conversation
 	}
 
 	// MARK: What it is
