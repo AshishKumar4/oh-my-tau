@@ -461,6 +461,8 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await home.listing("unread");
 			await home.open();
 			await lab.tmux(["send-keys", "-t", "=work:", "half"]);
+			// Home has what tmux sent of it, and waits for nothing of tmux's when it stops.
+			await until(() => pty.sees("half"), "the half line in Home");
 			process.kill(server, "SIGSTOP");
 			try {
 				pty.type("of it");
