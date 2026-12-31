@@ -1,0 +1,1201 @@
+[
+	{
+		"name": "the presets as given",
+		"html": "<form>\n  <p>Which target?</p>\n  <label><input type=\"radio\" name=\"target\" value=\"prod\" checked> Production</label>\n  <label><input type=\"radio\" name=\"target\" value=\"canary\"> Canary</label>\n  <label><input type=\"radio\" name=\"target\" value=\"legacy\" disabled> Legacy</label>\n  <p>Which checks?</p>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"lint\"> Lint</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"smoke\"> Smoke</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"e2e\" disabled checked> End-to-end</label>\n  <label>Replicas <input type=\"number\" name=\"replicas\" value=\"2\" min=\"1\"></label>\n  <label>Owner <input type=\"text\" name=\"owner\"></label>\n  <label>Notes <textarea name=\"notes\"></textarea></label>\n</form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [
+					{
+						"title": [],
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which target?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "target",
+									"multi": false,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "prod",
+											"label": [
+												{
+													"text": "Production"
+												}
+											],
+											"checked": true,
+											"disabled": false
+										},
+										{
+											"value": "canary",
+											"label": [
+												{
+													"text": "Canary"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "legacy",
+											"label": [
+												{
+													"text": "Legacy"
+												}
+											],
+											"checked": false,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which checks?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "checks",
+									"multi": true,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "lint",
+											"label": [
+												{
+													"text": "Lint"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "smoke",
+											"label": [
+												{
+													"text": "Smoke"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "e2e",
+											"label": [
+												{
+													"text": "End-to-end"
+												}
+											],
+											"checked": true,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "replicas",
+									"type": "number",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Replicas"
+										}
+									],
+									"value": "2",
+									"placeholder": "",
+									"required": false,
+									"min": 1,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "owner",
+									"type": "text",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Owner"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "notes",
+									"type": "textarea",
+									"multiline": true,
+									"label": [
+										{
+											"text": "Notes"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 4
+								}
+							}
+						],
+						"fieldset": false
+					}
+				],
+				"cards": []
+			}
+		},
+		"choices": {
+			"target": [
+				"prod"
+			],
+			"checks": [
+				"e2e"
+			]
+		},
+		"texts": {
+			"replicas": "2"
+		},
+		"data": {
+			"target": "prod",
+			"replicas": "2",
+			"owner": "",
+			"notes": ""
+		}
+	},
+	{
+		"name": "a radio, two checkboxes, a number, a line and lines",
+		"html": "<form>\n  <p>Which target?</p>\n  <label><input type=\"radio\" name=\"target\" value=\"prod\" checked> Production</label>\n  <label><input type=\"radio\" name=\"target\" value=\"canary\"> Canary</label>\n  <label><input type=\"radio\" name=\"target\" value=\"legacy\" disabled> Legacy</label>\n  <p>Which checks?</p>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"lint\"> Lint</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"smoke\"> Smoke</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"e2e\" disabled checked> End-to-end</label>\n  <label>Replicas <input type=\"number\" name=\"replicas\" value=\"2\" min=\"1\"></label>\n  <label>Owner <input type=\"text\" name=\"owner\"></label>\n  <label>Notes <textarea name=\"notes\"></textarea></label>\n</form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [
+					{
+						"title": [],
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which target?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "target",
+									"multi": false,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "prod",
+											"label": [
+												{
+													"text": "Production"
+												}
+											],
+											"checked": true,
+											"disabled": false
+										},
+										{
+											"value": "canary",
+											"label": [
+												{
+													"text": "Canary"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "legacy",
+											"label": [
+												{
+													"text": "Legacy"
+												}
+											],
+											"checked": false,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which checks?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "checks",
+									"multi": true,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "lint",
+											"label": [
+												{
+													"text": "Lint"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "smoke",
+											"label": [
+												{
+													"text": "Smoke"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "e2e",
+											"label": [
+												{
+													"text": "End-to-end"
+												}
+											],
+											"checked": true,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "replicas",
+									"type": "number",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Replicas"
+										}
+									],
+									"value": "2",
+									"placeholder": "",
+									"required": false,
+									"min": 1,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "owner",
+									"type": "text",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Owner"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "notes",
+									"type": "textarea",
+									"multiline": true,
+									"label": [
+										{
+											"text": "Notes"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 4
+								}
+							}
+						],
+						"fieldset": false
+					}
+				],
+				"cards": []
+			}
+		},
+		"choices": {
+			"target": [
+				"canary"
+			],
+			"checks": [
+				"smoke",
+				"lint"
+			]
+		},
+		"texts": {
+			"replicas": " 3 ",
+			"owner": " ops ",
+			"notes": "one\ntwo"
+		},
+		"data": {
+			"target": "canary",
+			"checks": [
+				"lint",
+				"smoke"
+			],
+			"replicas": "3",
+			"owner": "ops",
+			"notes": "one\ntwo"
+		}
+	},
+	{
+		"name": "an own answer in place of the radio, and beside the checkboxes",
+		"html": "<form>\n  <p>Which target?</p>\n  <label><input type=\"radio\" name=\"target\" value=\"prod\" checked> Production</label>\n  <label><input type=\"radio\" name=\"target\" value=\"canary\"> Canary</label>\n  <label><input type=\"radio\" name=\"target\" value=\"legacy\" disabled> Legacy</label>\n  <p>Which checks?</p>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"lint\"> Lint</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"smoke\"> Smoke</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"e2e\" disabled checked> End-to-end</label>\n  <label>Replicas <input type=\"number\" name=\"replicas\" value=\"2\" min=\"1\"></label>\n  <label>Owner <input type=\"text\" name=\"owner\"></label>\n  <label>Notes <textarea name=\"notes\"></textarea></label>\n</form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [
+					{
+						"title": [],
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which target?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "target",
+									"multi": false,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "prod",
+											"label": [
+												{
+													"text": "Production"
+												}
+											],
+											"checked": true,
+											"disabled": false
+										},
+										{
+											"value": "canary",
+											"label": [
+												{
+													"text": "Canary"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "legacy",
+											"label": [
+												{
+													"text": "Legacy"
+												}
+											],
+											"checked": false,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which checks?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "checks",
+									"multi": true,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "lint",
+											"label": [
+												{
+													"text": "Lint"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "smoke",
+											"label": [
+												{
+													"text": "Smoke"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "e2e",
+											"label": [
+												{
+													"text": "End-to-end"
+												}
+											],
+											"checked": true,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "replicas",
+									"type": "number",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Replicas"
+										}
+									],
+									"value": "2",
+									"placeholder": "",
+									"required": false,
+									"min": 1,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "owner",
+									"type": "text",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Owner"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "notes",
+									"type": "textarea",
+									"multiline": true,
+									"label": [
+										{
+											"text": "Notes"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 4
+								}
+							}
+						],
+						"fieldset": false
+					}
+				],
+				"cards": []
+			}
+		},
+		"choices": {
+			"target": [
+				"prod",
+				"\u0000other"
+			],
+			"checks": [
+				"lint",
+				"\u0000other"
+			]
+		},
+		"texts": {
+			"target": " staging ",
+			"checks": "Bake"
+		},
+		"data": {
+			"target": "staging",
+			"checks": [
+				"lint",
+				"Bake"
+			],
+			"replicas": "",
+			"owner": "",
+			"notes": ""
+		}
+	},
+	{
+		"name": "never a disabled option",
+		"html": "<form>\n  <p>Which target?</p>\n  <label><input type=\"radio\" name=\"target\" value=\"prod\" checked> Production</label>\n  <label><input type=\"radio\" name=\"target\" value=\"canary\"> Canary</label>\n  <label><input type=\"radio\" name=\"target\" value=\"legacy\" disabled> Legacy</label>\n  <p>Which checks?</p>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"lint\"> Lint</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"smoke\"> Smoke</label>\n  <label><input type=\"checkbox\" name=\"checks\" value=\"e2e\" disabled checked> End-to-end</label>\n  <label>Replicas <input type=\"number\" name=\"replicas\" value=\"2\" min=\"1\"></label>\n  <label>Owner <input type=\"text\" name=\"owner\"></label>\n  <label>Notes <textarea name=\"notes\"></textarea></label>\n</form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [
+					{
+						"title": [],
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which target?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "target",
+									"multi": false,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "prod",
+											"label": [
+												{
+													"text": "Production"
+												}
+											],
+											"checked": true,
+											"disabled": false
+										},
+										{
+											"value": "canary",
+											"label": [
+												{
+													"text": "Canary"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "legacy",
+											"label": [
+												{
+													"text": "Legacy"
+												}
+											],
+											"checked": false,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Which checks?"
+									}
+								],
+								"heading": false
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "checks",
+									"multi": true,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "lint",
+											"label": [
+												{
+													"text": "Lint"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "smoke",
+											"label": [
+												{
+													"text": "Smoke"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "e2e",
+											"label": [
+												{
+													"text": "End-to-end"
+												}
+											],
+											"checked": true,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "replicas",
+									"type": "number",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Replicas"
+										}
+									],
+									"value": "2",
+									"placeholder": "",
+									"required": false,
+									"min": 1,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "owner",
+									"type": "text",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Owner"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 1
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "notes",
+									"type": "textarea",
+									"multiline": true,
+									"label": [
+										{
+											"text": "Notes"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": false,
+									"rows": 4
+								}
+							}
+						],
+						"fieldset": false
+					}
+				],
+				"cards": []
+			}
+		},
+		"choices": {
+			"target": [
+				"legacy"
+			],
+			"checks": [
+				"e2e",
+				"lint"
+			]
+		},
+		"texts": {},
+		"data": {
+			"checks": [
+				"lint"
+			],
+			"replicas": "",
+			"owner": "",
+			"notes": ""
+		}
+	},
+	{
+		"name": "a lone checkbox as one value",
+		"html": "<form><label><input type=\"checkbox\" name=\"agree\" value=\"yes\"> I agree</label><label>Name <input type=\"text\" name=\"name\" required></label></form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [
+					{
+						"title": [],
+						"blocks": [
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "agree",
+									"multi": true,
+									"select": false,
+									"other": false,
+									"label": [],
+									"options": [
+										{
+											"value": "yes",
+											"label": [
+												{
+													"text": "I agree"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "text",
+									"name": "name",
+									"type": "text",
+									"multiline": false,
+									"label": [
+										{
+											"text": "Name"
+										}
+									],
+									"value": "",
+									"placeholder": "",
+									"required": true,
+									"rows": 1
+								}
+							}
+						],
+						"fieldset": false
+					}
+				],
+				"cards": []
+			}
+		},
+		"choices": {
+			"agree": [
+				"yes"
+			]
+		},
+		"texts": {
+			"name": "Ana"
+		},
+		"data": {
+			"agree": "yes",
+			"name": "Ana"
+		}
+	},
+	{
+		"name": "a select as one value and a multiple select as a list",
+		"html": "<form><label>Tier <select name=\"tier\"><option value=\"basic\">Basic</option><option value=\"pro\">Pro</option><option value=\"max\" disabled>Max</option></select></label><label>Regions <select name=\"regions\" multiple><option value=\"eu\">EU</option><option value=\"us\" selected>US</option><option value=\"ap\">AP</option></select></label></form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [
+					{
+						"title": [],
+						"blocks": [
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "tier",
+									"multi": false,
+									"select": true,
+									"other": false,
+									"label": [
+										{
+											"text": "Tier"
+										}
+									],
+									"options": [
+										{
+											"value": "basic",
+											"label": [
+												{
+													"text": "Basic"
+												}
+											],
+											"checked": true,
+											"disabled": false
+										},
+										{
+											"value": "pro",
+											"label": [
+												{
+													"text": "Pro"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "max",
+											"label": [
+												{
+													"text": "Max"
+												}
+											],
+											"checked": false,
+											"disabled": true
+										}
+									],
+									"required": false
+								}
+							},
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "regions",
+									"multi": true,
+									"select": true,
+									"other": false,
+									"label": [
+										{
+											"text": "Regions"
+										}
+									],
+									"options": [
+										{
+											"value": "eu",
+											"label": [
+												{
+													"text": "EU"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "us",
+											"label": [
+												{
+													"text": "US"
+												}
+											],
+											"checked": true,
+											"disabled": false
+										},
+										{
+											"value": "ap",
+											"label": [
+												{
+													"text": "AP"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										}
+									],
+									"required": false
+								}
+							}
+						],
+						"fieldset": false
+					}
+				],
+				"cards": []
+			}
+		},
+		"choices": {
+			"tier": [
+				"max",
+				"pro"
+			],
+			"regions": [
+				"us",
+				"ap"
+			]
+		},
+		"texts": {},
+		"data": {
+			"tier": "pro",
+			"regions": [
+				"us",
+				"ap"
+			]
+		}
+	},
+	{
+		"name": "the enabled one of two options of a value",
+		"html": "<form><label><input type=\"radio\" name=\"tier\" value=\"basic\" disabled> Basic (sold out)</label><label><input type=\"radio\" name=\"tier\" value=\"basic\"> Basic</label><label><input type=\"radio\" name=\"tier\" value=\"pro\"> Pro</label></form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [
+					{
+						"title": [],
+						"blocks": [
+							{
+								"kind": "field",
+								"field": {
+									"kind": "choice",
+									"name": "tier",
+									"multi": false,
+									"select": false,
+									"other": true,
+									"label": [],
+									"options": [
+										{
+											"value": "basic",
+											"label": [
+												{
+													"text": "Basic (sold out)"
+												}
+											],
+											"checked": false,
+											"disabled": true
+										},
+										{
+											"value": "basic",
+											"label": [
+												{
+													"text": "Basic"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										},
+										{
+											"value": "pro",
+											"label": [
+												{
+													"text": "Pro"
+												}
+											],
+											"checked": false,
+											"disabled": false
+										}
+									],
+									"required": false
+								}
+							}
+						],
+						"fieldset": false
+					}
+				],
+				"cards": []
+			}
+		},
+		"choices": {
+			"tier": [
+				"basic"
+			]
+		},
+		"texts": {},
+		"data": {
+			"tier": "basic"
+		}
+	},
+	{
+		"name": "cards as true and false, a skipped one left out",
+		"html": "<form><booldeck><card name=\"fix\"><p>Fix it?</p></card><card name=\"ship\"><p>Ship it?</p></card></booldeck></form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [],
+				"cards": [
+					{
+						"name": "fix",
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Fix it?"
+									}
+								],
+								"heading": false
+							}
+						],
+						"yes": "Yes",
+						"no": "No"
+					},
+					{
+						"name": "ship",
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Ship it?"
+									}
+								],
+								"heading": false
+							}
+						],
+						"yes": "Yes",
+						"no": "No"
+					}
+				]
+			}
+		},
+		"choices": {
+			"fix": [
+				"true"
+			],
+			"ship": []
+		},
+		"texts": {},
+		"data": {
+			"fix": true
+		}
+	},
+	{
+		"name": "a card said no",
+		"html": "<form><booldeck><card name=\"fix\"><p>Fix it?</p></card><card name=\"ship\"><p>Ship it?</p></card></booldeck></form>",
+		"request": {
+			"type": "extension_ui_request",
+			"method": "form_fields",
+			"id": "f",
+			"form": {
+				"sections": [],
+				"cards": [
+					{
+						"name": "fix",
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Fix it?"
+									}
+								],
+								"heading": false
+							}
+						],
+						"yes": "Yes",
+						"no": "No"
+					},
+					{
+						"name": "ship",
+						"blocks": [
+							{
+								"kind": "text",
+								"spans": [
+									{
+										"text": "Ship it?"
+									}
+								],
+								"heading": false
+							}
+						],
+						"yes": "Yes",
+						"no": "No"
+					}
+				]
+			}
+		},
+		"choices": {
+			"ship": [
+				"false"
+			]
+		},
+		"texts": {},
+		"data": {
+			"ship": false
+		}
+	}
+]

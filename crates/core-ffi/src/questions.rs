@@ -43,7 +43,10 @@ pub struct QuestionChoice {
 	pub id: String,
 	pub label: String,
 	pub detail: Option<String>,
+	/// Never answered: not by key, tap, number or quick answer.
 	pub disabled: bool,
+	/// Of a checklist: whether the session has it ticked now, apart from what is picked to toggle; none for an action.
+	pub mark: Option<bool>,
 }
 
 /// One choice to make, of at most nine options, that one key answers: the part's, with the field's own question beside
@@ -60,7 +63,7 @@ fn read(dialog: &str) -> Option<Question> {
 }
 
 fn choice(choice: &question::Choice) -> QuestionChoice {
-	QuestionChoice { id: choice.id.clone(), label: choice.label.clone(), detail: choice.detail.clone(), disabled: choice.disabled }
+	QuestionChoice { id: choice.id.clone(), label: choice.label.clone(), detail: choice.detail.clone(), disabled: choice.disabled, mark: choice.mark }
 }
 
 /// The question a session's dialog asks, or none where it asks nothing the apps answer.
@@ -74,7 +77,7 @@ pub fn question_of(dialog: String) -> Option<SessionQuestion> {
 			id: part.id.clone(),
 			label: part.label.clone(),
 			control: match &part.control {
-				Control::Choice { options, many, other } => QuestionControl::Choice { options: options.iter().map(choice).collect(), many: *many, other: *other },
+				Control::Choice { options, many, other, .. } => QuestionControl::Choice { options: options.iter().map(choice).collect(), many: *many, other: *other },
 				Control::Text { placeholder, multiline } => QuestionControl::Text { placeholder: placeholder.clone(), multiline: *multiline },
 				Control::Card { yes, no } => QuestionControl::Card { yes: yes.clone(), no: no.clone() },
 			},

@@ -80,6 +80,13 @@ impl Account {
 	pub fn left(&self) -> Option<f64> {
 		self.tightest().and_then(|limit| limit.left)
 	}
+
+	/// Sessions may take it at `now` (epoch milliseconds), as the PC picks (ai auth select.ts): not set aside by hand
+	/// (`isHeld`), not disabled (a disabled account is no candidate at all), and not out of every model until later (a
+	/// live account-wide block, `isBlocked`). Which of several it takes is the PC's, by session; none of it is chosen here.
+	pub fn is_usable(&self, now: f64) -> bool {
+		self.hold.is_none() && self.problem.is_none() && !self.blocks.iter().any(|block| block.scope.is_empty() && block.until > now)
+	}
 }
 
 /// The accounts of one provider.
@@ -88,12 +95,14 @@ pub struct Section<'a> {
 	pub provider: &'a str,
 	/// The sign-ins, then the keys, each by name.
 	pub accounts: Vec<&'a Account>,
+	/// When the usage was told, epoch milliseconds: what is out until later is out then.
+	pub at: f64,
 }
 
 impl Section<'_> {
-	/// Sessions use this one: the others of its provider are set aside.
+	/// Sessions use this one: it is usable, and the others of its provider are not (set aside, disabled, or out).
 	pub fn is_used(&self, account: &Account) -> bool {
-		account.hold.is_none() && self.accounts.iter().all(|other| *other == account || other.hold.is_some())
+		account.is_usable(self.at) && self.accounts.iter().all(|other| std::ptr::eq(*other, account) || !other.is_usable(self.at))
 	}
 
 	/// What the owner calls it: the address of a sign-in, or `API key`, with its number where there are several.
@@ -116,7 +125,7 @@ impl Usage {
 		for account in &self.accounts {
 			match sections.iter_mut().find(|section| section.provider == account.provider) {
 				Some(section) => section.accounts.push(account),
-				None => sections.push(Section { provider: &account.provider, accounts: vec![account] }),
+				None => sections.push(Section { provider: &account.provider, accounts: vec![account], at: self.at }),
 			}
 		}
 		for section in &mut sections {
@@ -126,15 +135,16 @@ impl Usage {
 		sections
 	}
 
-	/// Each provider in use, with the limit that ends first of the account sessions take next: of those not set aside and
-	/// without a problem, the one with the most left. The number is how many such accounts there are.
+	/// Each provider in use, with the limit that ends first of the sign-in sessions can take with the most left. The number
+	/// is how many sign-ins sessions can take. One whose limits tell nothing is counted, but beats none that tells: a
+	/// provider shows where one of them tells.
 	pub fn in_use(&self) -> Vec<(&str, &Limit, usize)> {
 		self.sections()
 			.into_iter()
 			.filter_map(|section| {
-				let usable: Vec<&Account> = section.accounts.into_iter().filter(|account| account.hold.is_none() && account.problem.is_none() && !account.is_key && !account.limits.is_empty()).collect();
-				let best = usable.iter().max_by(|a, b| a.left().unwrap_or(100.0).total_cmp(&b.left().unwrap_or(100.0)))?;
-				Some((section.provider, best.tightest()?, usable.len()))
+				let usable: Vec<&Account> = section.accounts.into_iter().filter(|account| account.is_usable(self.at) && !account.is_key).collect();
+				let best = usable.iter().filter_map(|account| Some((account.tightest()?, account.left()?))).max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+				Some((section.provider, best.0, usable.len()))
 			})
 			.collect()
 	}
@@ -263,5 +273,28 @@ mod tests {
 		let claude = &sections[0];
 		assert_eq!(claude.accounts.iter().map(|account| (claude.name(account), claude.is_used(account))).collect::<Vec<_>>(), [("a".into(), false), ("b".into(), true), ("z".into(), false), ("API key".into(), false)]);
 		assert_eq!(usage.in_use().iter().map(|(provider, limit, accounts)| (*provider, limit.left, *accounts)).collect::<Vec<_>>(), [("anthropic", Some(30.0), 1), ("openai-codex", Some(46.0), 1)]);
+	}
+
+	/// What the PC can take, as it picks (ai auth select.ts): a disabled account and one out of every model until later
+	/// are no more in use than one set aside; one whose limits tell nothing neither beats one that tells nor hides it.
+	#[test]
+	fn in_use_is_what_the_pc_can_take() {
+		let usage: Usage = serde_json::from_value(serde_json::json!({"at": 1000, "accounts": [
+			// Disabled, not set aside: the other one is in use.
+			{"provider": "anthropic", "label": "a", "credentialId": 1, "problem": "The sign-in expired.", "limits": [{"label": "Week", "left": 99}]},
+			{"provider": "anthropic", "label": "b", "credentialId": 2, "limits": [{"label": "Week", "left": 10}]},
+			// Out of every model until later, and out of one family only: the second is in use.
+			{"provider": "openai-codex", "label": "c", "credentialId": 3, "blocks": [{"scope": "", "until": 5000}], "limits": [{"label": "5 hours", "left": 0}]},
+			{"provider": "openai-codex", "label": "d", "credentialId": 4, "blocks": [{"scope": "tier:fable", "until": 5000}, {"scope": "", "until": 500}], "limits": [{"label": "5 hours"}]},
+			// Limits that tell nothing beside one that tells.
+			{"provider": "antigravity-cli", "label": "e", "credentialId": 5, "limits": [{"label": "Gemini"}]},
+			{"provider": "antigravity-cli", "label": "f", "credentialId": 6, "limits": [{"label": "Gemini", "left": 40}]},
+			// Only limits that tell nothing: no line.
+			{"provider": "xai-oauth", "label": "g", "credentialId": 7, "limits": []}
+		]}))
+		.expect("usage");
+		let used: Vec<(&str, Vec<bool>)> = usage.sections().iter().map(|section| (section.provider, section.accounts.iter().map(|account| section.is_used(account)).collect())).collect();
+		assert_eq!(used, [("anthropic", vec![false, true]), ("antigravity-cli", vec![false, false]), ("openai-codex", vec![false, true]), ("xai-oauth", vec![true])]);
+		assert_eq!(usage.in_use().iter().map(|(provider, limit, accounts)| (*provider, limit.left, *accounts)).collect::<Vec<_>>(), [("anthropic", Some(10.0), 1), ("antigravity-cli", Some(40.0), 2)]);
 	}
 }
