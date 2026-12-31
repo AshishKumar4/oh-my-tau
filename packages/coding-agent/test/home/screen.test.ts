@@ -16,7 +16,7 @@ import type { PaneRef } from "../../src/home/workspace";
 import { typedOf } from "../../src/ui/apps/home/window-screen";
 import { labEnv } from "./lab-env";
 import { ServerWatch } from "./server-watch";
-import { windowsTest } from "./tmux-at";
+import { capturesWholeRows, windowsTest } from "./tmux-at";
 
 const COLUMNS = 100;
 const ROWS = 30;
@@ -186,10 +186,15 @@ interface Compared {
 
 /**
  * The rows `capture-pane` cannot write as tmux holds them: one with a tab tmux keeps as one cell, written as `\t`
- * without its width, and one with half a wide character left over, which it leaves out.
+ * without its width, one with half a wide character left over, which it leaves out, and, where it stops at the last
+ * cell written to ({@link capturesWholeRows}), one shorter than the pane.
  */
 function unwritable(rows: readonly string[], width: number): Set<number> {
-	return new Set(rows.flatMap((row, at) => (row.includes("\t") || (row && columnsOf(row) !== width) ? [at] : [])));
+	return new Set(
+		rows.flatMap((row, at) =>
+			row.includes("\t") || ((row || !capturesWholeRows) && columnsOf(row) !== width) ? [at] : [],
+		),
+	);
 }
 
 /** Home's screen of the pane against tmux's, cell by cell, and the cursor. */

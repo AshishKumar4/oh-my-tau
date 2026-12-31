@@ -50,3 +50,9 @@ export const windowsTest = testFrom(CONTROL_FROM);
 
 /** A test of the user's keys, or of a command run as they would run it: from tmux {@link KEYS_FROM} on. */
 export const keysTest = testFrom(KEYS_FROM);
+
+/**
+ * Whether `capture-pane` writes every cell of a row. tmux 3.3 stops at the last cell written to, and leaves out what an
+ * erase left after it, its background too; 3.4 writes it again (`-T` asks for 3.3's way).
+ */
+export const capturesWholeRows = !(tmuxAt?.[0] === 3 && tmuxAt[1] === 3);
