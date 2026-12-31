@@ -11,7 +11,7 @@ use std::thread;
 use std::time::SystemTime;
 
 use futures_channel::oneshot;
-use omoi_core::copy::{Found, Kept};
+use omoi_core::copy::{Found, Kept, Note};
 use omoi_core::hub::HubSession;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -180,6 +180,11 @@ impl LocalCopy {
 	/// Keeps what was written in session `pid` before it knew its conversation, in place of the note before.
 	pub fn save_note(&self, pid: i64, bytes: Vec<u8>) {
 		let _ = self.jobs.send(Job::Write { file: self.file(&format!("starting-{pid}")), data: bytes });
+	}
+
+	/// What was written in session `pid` before a restart, while it did not know its conversation.
+	pub fn note(&self, pid: i64) -> Option<Note> {
+		Note::read(&fs::read(self.file(&format!("starting-{pid}"))).ok()?)
 	}
 
 	pub fn remove_note(&self, pid: i64) {

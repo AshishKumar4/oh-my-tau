@@ -1,7 +1,7 @@
 //! The rows of a conversation as widgets: prompts, thoughts, text, and work folded as on the phone, each line opening
 //! to what is behind it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -23,8 +23,11 @@ use crate::markdown::{self, code_markup, copy_button, delta, escape, line_label,
 #[derive(Clone)]
 pub struct RowContext {
 	pub chat: Rc<Chat>,
-	/// Items and turns that were opened, by id: they stay open while the list is redrawn.
+	/// Items and turns that were opened, by id: they stay open while the list is redrawn. Of the phases, those that are not
+	/// as `shows_work` has them.
 	pub opened: Rc<RefCell<HashSet<String>>>,
+	/// Phases stand open, and thoughts whole, until the user closes them.
+	pub shows_work: Rc<Cell<bool>>,
 	/// Folds or unfolds an earlier turn.
 	pub toggle_turn: Rc<dyn Fn(&str)>,
 	/// The text of a reply or prompt that was selected, for a note, and what kind of text it is.
@@ -34,6 +37,16 @@ pub struct RowContext {
 impl RowContext {
 	fn is_open(&self, id: &str) -> bool {
 		self.opened.borrow().contains(id)
+	}
+
+	/// Whether a phase, or a long thought, stands open.
+	fn is_shown(&self, id: &str) -> bool {
+		self.shows_work.get() != self.is_open(id)
+	}
+
+	/// Opens or closes it, and tells which.
+	fn turn(&self, id: &str) -> bool {
+		self.shows_work.get() != self.toggle(id)
 	}
 
 	fn toggle(&self, id: &str) -> bool {
@@ -152,7 +165,7 @@ pub fn thoughts(id: &str, text: &str, is_newest: bool, context: &RowContext) -> 
 	label.set_margin_top(4);
 	label.set_margin_bottom(4);
 	let is_long = text.chars().count() > lines * 60 || text.matches('\n').count() >= lines;
-	if is_long && !context.is_open(id) {
+	if is_long && !context.is_shown(id) {
 		label.set_lines(lines as i32);
 		label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 	}
@@ -163,7 +176,7 @@ pub fn thoughts(id: &str, text: &str, is_newest: bool, context: &RowContext) -> 
 		let target = label.downgrade();
 		click.connect_released(move |_, _, _, _| {
 			let Some(label) = target.upgrade() else { return };
-			let open = context.toggle(&id);
+			let open = context.turn(&id);
 			label.set_lines(if open { -1 } else { lines as i32 });
 			label.set_ellipsize(if open { gtk::pango::EllipsizeMode::None } else { gtk::pango::EllipsizeMode::End });
 		});
@@ -267,7 +280,7 @@ fn work(id: &str, items: &[Work], context: &RowContext) -> gtk::Widget {
 	let running_step = steps.iter().rev().find(|step| step.is_running());
 	let (added, removed) = steps.iter().filter_map(|step| step.delta()).fold((0, 0), |(a, r), (added, removed)| (a + added, r + removed));
 	let failed = steps.iter().filter(|step| step.failed).count();
-	let is_open = context.is_open(id);
+	let is_open = context.is_shown(id);
 	let (button, line) = quiet_line(is_open);
 	let kind = running_step.or(steps.last()).map(|step| step.kind);
 	let (name, tint) = kind.map_or(("mail-send-symbolic", Tint::Magenta), kind_icon);
@@ -301,7 +314,7 @@ fn work(id: &str, items: &[Work], context: &RowContext) -> gtk::Widget {
 	let id = id.to_owned();
 	let items = items.to_vec();
 	button.connect_clicked(move |button| {
-		let open = context.toggle(&id);
+		let open = context.turn(&id);
 		if open && list.first_child().is_none() {
 			for item in &items {
 				list.append(&item_view(item, &context));

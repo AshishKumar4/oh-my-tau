@@ -2,15 +2,16 @@
 //! telling the views what changed.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-
 use std::time::Duration;
 
 use futures_channel::oneshot;
 use gtk::glib;
 use gtk::glib::ControlFlow;
-use omoi_core::conversation::{Change, Conversation, Effect, Failure};
-use omoi_core::copy::Image;
+use omoi_core::conversation::{Change, Conversation, Effect, Failure, Outcome};
+use omoi_core::copy::{Image, Note};
+use omoi_core::drafts;
 use omoi_core::entry::Entry;
 use omp_rpc::{AbortCommand, GetEntryCommand, RpcNotification};
 
@@ -27,6 +28,8 @@ pub enum ChatChange {
 	Live,
 	/// It moved to another process, ended, or is current or not any more.
 	State,
+	/// Words came back into its message field.
+	Draft,
 }
 
 pub struct Chat {
@@ -37,18 +40,19 @@ pub struct Chat {
 	changed: Observers<ChatChange>,
 	/// How many views show it.
 	on_screen: Cell<i32>,
-	/// A `follow` is on its way; another would only ask the same again.
 	/// Whether it worked when the views were last told: it decides which steps run and which turns fold.
 	working: Cell<bool>,
 	/// Who waits for the answer to the follow on its way.
 	follow_answered: RefCell<Vec<oneshot::Sender<()>>>,
+	/// Changes and take backs asked for here, by their request, until they are answered.
+	requests: RefCell<HashMap<String, oneshot::Sender<Outcome>>>,
 }
 
 impl Chat {
 	pub fn new(computer: Weak<Computer>, pid: i64, session_id: Option<String>, copy: LocalCopy) -> Rc<Chat> {
 		let found = session_id.as_deref().map_or(omoi_core::copy::Found::Nothing, |id| copy.conversation(id));
 		let conversation = RefCell::new(Conversation::new(pid, session_id, found));
-		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), working: Cell::new(false), follow_answered: RefCell::default() })
+		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), working: Cell::new(false), follow_answered: RefCell::default(), requests: RefCell::default() })
 	}
 
 	pub fn listen(&self, listener: impl Fn(&ChatChange) -> ControlFlow + 'static) {
@@ -156,8 +160,9 @@ impl Chat {
 	// MARK: Acting
 
 	/// Sends what was written for the conversation named `written_for`, unless this is another conversation by now.
-	pub fn send_for(self: &Rc<Self>, written_for: &str, text: String, images: Vec<Image>) -> Result<(), String> {
-		self.conversation.borrow_mut().send_for(written_for, glib::uuid_string_random().into(), text, images, false)?;
+	/// `composed`: it is what the message field holds.
+	pub fn send_for(self: &Rc<Self>, written_for: &str, text: String, images: Vec<Image>, composed: bool) -> Result<(), String> {
+		self.conversation.borrow_mut().send_for(written_for, glib::uuid_string_random().into(), text, images, composed)?;
 		self.deliver();
 		Ok(())
 	}
@@ -179,6 +184,62 @@ impl Chat {
 	pub fn retry(self: &Rc<Self>, message: &str) {
 		self.conversation.borrow_mut().retry(message);
 		self.deliver();
+	}
+
+	/// New words for a message that waits in the computer's line, where it stands: how that went.
+	pub async fn edit(self: &Rc<Self>, message: &str, text: String) -> Outcome {
+		self.request(|conversation, request| conversation.edit(request, message, text, None)).await
+	}
+
+	/// Takes a waiting message out of the computer's line; its words come back into the message field.
+	pub async fn take_back(self: &Rc<Self>, message: &str) -> Outcome {
+		self.request(|conversation, request| conversation.take_back(request, message)).await
+	}
+
+	async fn request(self: &Rc<Self>, ask: impl FnOnce(&mut Conversation, &str)) -> Outcome {
+		let request = glib::uuid_string_random().to_string();
+		let (done, answered) = oneshot::channel();
+		self.requests.borrow_mut().insert(request.clone(), done);
+		ask(&mut self.conversation.borrow_mut(), &request);
+		self.pump();
+		answered.await.unwrap_or_else(|_| Outcome::Failed("The conversation was closed.".into()))
+	}
+
+	/// What was written here before a restart is a draft again: into the message field where `shows` says so.
+	pub(crate) fn restore(self: &Rc<Self>, note: Note, shows: bool) {
+		let draft = {
+			let mut conversation = self.conversation.borrow_mut();
+			conversation.restore(note);
+			conversation.take_draft()
+		};
+		if let Some((text, images)) = draft.filter(|_| shows) {
+			self.put_in_field(&text, images);
+		}
+		self.pump();
+	}
+
+	/// The user emptied the message field: a draft of before a restart in it was let go.
+	pub fn emptied(self: &Rc<Self>) {
+		self.conversation.borrow_mut().settle_draft();
+		self.pump();
+	}
+
+	/// Words of changes that did not take, and of messages taken back, go into the message field, each once.
+	pub(crate) fn give_back(self: &Rc<Self>) {
+		loop {
+			let Some(change) = self.conversation.borrow().edits_not_taken().first().cloned() else { return };
+			self.put_in_field(&change.edit.text, change.edit.images.unwrap_or_default());
+			self.conversation.borrow_mut().gave_back(&change.submission);
+			self.pump();
+		}
+	}
+
+	/// Behind what the user is writing there.
+	pub fn put_in_field(&self, text: &str, images: Vec<Image>) {
+		let Some(computer) = self.computer() else { return };
+		let key = drafts::key(self.session_id().as_deref(), self.pid());
+		computer.drafts.borrow_mut().add(&key, text, images);
+		self.emit(ChatChange::Draft);
 	}
 
 	/// What waits goes out, one message after another, each written down before it goes; unless the session is only
@@ -260,13 +321,19 @@ impl Chat {
 	}
 
 	/// Tells the views what changed, as they take it: the rows, what lives around them, where it stands.
-	fn tell(&self) {
+	fn tell(self: &Rc<Self>) {
 		let changes = self.conversation.borrow_mut().changes();
-		let (mut rows, mut live, mut state) = (false, false, false);
-		for change in &changes {
+		let (mut rows, mut live, mut state, mut words) = (false, false, false, false);
+		for change in changes {
 			match change {
-				Change::Entries(_) | Change::Put(_) | Change::Older(_) => rows = true,
+				Change::Entries(_) | Change::Put(_) | Change::Older(_) | Change::Rows { .. } | Change::Items { .. } => rows = true,
 				Change::State(_) => state = true,
+				Change::NotTaken(changes) => words |= !changes.is_empty(),
+				Change::Answered { request, outcome } => {
+					if let Some(done) = self.requests.borrow_mut().remove(&request) {
+						let _ = done.send(outcome);
+					}
+				}
 				_ => live = true,
 			}
 		}
@@ -280,6 +347,9 @@ impl Chat {
 		}
 		if rows || live {
 			self.emit(ChatChange::Live);
+		}
+		if words {
+			self.give_back();
 		}
 	}
 

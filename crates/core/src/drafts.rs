@@ -59,6 +59,18 @@ impl Drafts {
 		self.prune(key);
 	}
 
+	/// Words and pictures that come back into the field, behind what is written there.
+	pub fn add(&mut self, key: &str, text: &str, images: Vec<Image>) {
+		let draft = self.by.entry(key.to_owned()).or_default();
+		draft.text = [draft.text.as_str(), text].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+		draft.typed_for = None;
+		for image in images {
+			self.pictures += 1;
+			draft.pictures.push(Picture { id: self.pictures, image: Some(image) });
+		}
+		self.prune(key);
+	}
+
 	/// A place for a picture that is being read, so that it goes with this draft and no later one.
 	pub fn reserve(&mut self, key: &str) -> u64 {
 		self.pictures += 1;

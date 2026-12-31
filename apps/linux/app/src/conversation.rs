@@ -8,13 +8,14 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib::{self, BoxedAnyObject, ControlFlow};
 use gtk::{gdk, gio};
-use omoi_core::conversation::BlockKind;
-use omoi_core::copy::Image;
+use omoi_core::conversation::{BlockKind, Conversation, Ours, Outcome};
+use omoi_core::copy::{Image, Pending};
 use omoi_core::drafts;
 use omoi_core::note::{Note, Passage, messages};
 use omoi_core::question::{Number, Question, number};
 use omoi_core::rows::Row;
 use omoi_core::step::Kind;
+use omp_rpc::FollowWaitingKind;
 
 use crate::chat::{Chat, ChatChange};
 use crate::computer::{Change, Computer, State};
@@ -48,6 +49,8 @@ pub struct ConversationView {
 	tail_keys: RefCell<Vec<String>>,
 	/// The user drags a selection: what comes meanwhile waits until they let go.
 	selecting: Cell<bool>,
+	/// The waiting message whose words are being changed.
+	changing: RefCell<Option<Changing>>,
 	held_rows: Cell<bool>,
 	held_live: Cell<bool>,
 	rows: RefCell<Vec<Row>>,
@@ -147,6 +150,7 @@ impl ConversationView {
 			tail,
 			tail_keys: RefCell::new(Vec::new()),
 			selecting: Cell::new(false),
+			changing: RefCell::new(None),
 			held_rows: Cell::new(false),
 			held_live: Cell::new(false),
 			rows: RefCell::new(Vec::new()),
@@ -208,7 +212,11 @@ impl ConversationView {
 	pub fn set_detail(self: &Rc<Self>, detail: Detail) {
 		self.detail.set(detail);
 		self.turned.borrow_mut().clear();
-		self.update_rows();
+		if let Some(context) = &*self.context.borrow() {
+			context.opened.borrow_mut().clear();
+			context.shows_work.set(detail == Detail::Everything);
+		}
+		self.redraw();
 	}
 
 	/// The look changed: everything is drawn again in its colors.
@@ -227,6 +235,7 @@ impl ConversationView {
 		RowContext {
 			chat: self.chat.clone(),
 			opened: Rc::new(RefCell::new(HashSet::new())),
+			shows_work: Rc::new(Cell::new(self.detail.get() == Detail::Everything)),
 			toggle_turn: Rc::new(move |id: &str| {
 				if let Some(view) = weak.upgrade() {
 					let mut turned = view.turned.borrow_mut();
@@ -381,6 +390,7 @@ impl ConversationView {
 				return ControlFlow::Break;
 			}
 			match change {
+				ChatChange::Draft => view.show_draft(),
 				ChatChange::Rows if view.selecting.get() => view.held_rows.set(true),
 				ChatChange::Rows => view.update_rows(),
 				ChatChange::Live | ChatChange::State if view.selecting.get() => view.held_live.set(true),
@@ -411,9 +421,11 @@ impl ConversationView {
 	fn update_rows(self: &Rc<Self>) {
 		let conversation = self.chat.conversation.borrow();
 		let detail = self.detail.get();
-		let turned = self.turned.borrow();
-		let next = Row::rows(conversation.turns(), conversation.is_working(), detail == Detail::Answers, |turn| (detail == Detail::Everything) != turned.contains(&turn.id));
-		drop(turned);
+		// The conversation's own rows, as on the Mac and the iPhone; for answers only, each turn folded down to its answer.
+		let next = match detail {
+			Detail::Answers => Row::rows(conversation.turns(), conversation.is_working(), true, |turn| self.turned.borrow().contains(&turn.id)),
+			Detail::Steps | Detail::Everything => conversation.rows().to_vec(),
+		};
 		drop(conversation);
 		// Only what differs is replaced: new rows at the end as a reply goes on, older pages at the start. The list
 		// keeps what the reader sees in place.
@@ -468,6 +480,7 @@ impl ConversationView {
 		self.update_fresh();
 		let conversation = self.chat.conversation.borrow();
 		let context = self.context.borrow().clone().expect("the rows' context");
+		let ours = conversation.ours();
 		type Build<'a> = Box<dyn FnOnce() -> gtk::Widget + 'a>;
 		let mut pieces: Vec<(String, Build)> = Vec::new();
 		if let Some(reply) = conversation.reply() {
@@ -556,33 +569,51 @@ impl ConversationView {
 			None if conversation.is_current() => "Sending".to_owned(),
 			None => "Waiting for the computer".to_owned(),
 		};
-		for message in conversation.outbox() {
-			// The computer took it: a session that compacts first, or is slow to begin, writes it down later.
-			let waits = if message.taken { "On your PC, waits for the agent".to_owned() } else { waits.clone() };
-			let key = format!("out {} {} {waits} {:?} {}", message.id, message.images.len(), message.problem, message.text);
+		let changing = self.changing.borrow().as_ref().map(|change| (change.id.clone(), change.root.clone()));
+		for ours in &ours {
+			let message = &ours.message;
+			// The field its words are changed in stays as it is while everything around it goes on.
+			if let Some((_, field)) = changing.as_ref().filter(|(id, _)| *id == message.id) {
+				let field = field.clone();
+				pieces.push((format!("changing {}", message.id), Box::new(move || field.upcast())));
+				continue;
+			}
+			let waits = place_in_line(&conversation, message).unwrap_or_else(|| waits.clone());
+			let key = format!("out {} {} {waits} {:?} {} {} {:?} {}", message.id, message.images.len(), message.problem, ours.editable, ours.can_take_back, message.editing.as_ref().map(|edit| &edit.text), message.text);
 			let context = &context;
-			pieces.push((key, Box::new(move || self.pending(message, &waits, context))));
+			pieces.push((key, Box::new(move || self.pending(ours, &waits, context))));
 		}
+		// What is the same at the start and at the end stays, with what is selected or written in it.
 		let mut keys = self.tail_keys.borrow_mut();
-		let same = keys.iter().zip(&pieces).take_while(|(old, (new, _))| *old == new).count();
-		let mut child = self.tail.first_child();
-		for _ in 0..same {
-			child = child.and_then(|kept| kept.next_sibling());
+		let start = keys.iter().zip(&pieces).take_while(|(old, (new, _))| *old == new).count();
+		let end = keys[start..].iter().rev().zip(pieces[start..].iter().rev()).take_while(|(old, (new, _))| *old == new).count();
+		let mut before: Option<gtk::Widget> = None;
+		for _ in 0..start {
+			before = before.map_or_else(|| self.tail.first_child(), |kept| kept.next_sibling());
 		}
-		while let Some(gone) = child {
-			child = gone.next_sibling();
-			self.tail.remove(&gone);
+		for _ in start..keys.len() - end {
+			if let Some(gone) = before.as_ref().map_or_else(|| self.tail.first_child(), |kept| kept.next_sibling()) {
+				self.tail.remove(&gone);
+			}
 		}
 		*keys = pieces.iter().map(|(key, _)| key.clone()).collect();
-		for (_, build) in pieces.into_iter().skip(same) {
-			self.tail.append(&build());
+		let made = pieces.len() - start - end;
+		for (_, build) in pieces.into_iter().skip(start).take(made) {
+			let widget = build();
+			self.tail.insert_child_after(&widget, before.as_ref());
+			before = Some(widget);
 		}
+		drop((keys, conversation));
+		self.settle_change(&ours);
 	}
 
 	/// A message that waits to be sent, or could not be.
-	fn pending(&self, message: &omoi_core::copy::Pending, waits: &str, context: &RowContext) -> gtk::Widget {
+	fn pending(self: &Rc<Self>, ours: &Ours, waits: &str, context: &RowContext) -> gtk::Widget {
+		let message = &ours.message;
 		let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
-		column.append(&rows::prompt_view(&message.text, message.images.len(), &message.images, true, context));
+		// A change on its way shows as it will be.
+		let text = message.editing.as_ref().map_or(&message.text, |edit| &edit.text);
+		column.append(&rows::prompt_view(text, message.images.len(), &message.images, true, context));
 		match &message.problem {
 			Some(problem) => {
 				column.append(&text_label(&escape(problem), &["pending-problem", "small"]));
@@ -600,12 +631,143 @@ impl ConversationView {
 				column.append(&actions);
 			}
 			None => {
-				let label = line_label(waits, &["faint", "small"]);
-				label.set_halign(gtk::Align::End);
-				column.append(&label);
+				let line = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).halign(gtk::Align::End).build();
+				line.append(&line_label(waits, &["faint", "small"]));
+				if ours.editable {
+					let change = gtk::Button::builder().label("Change").css_classes(["flat", "small"]).tooltip_text("New words, before the agent reads it").build();
+					let (view, id, text) = (Rc::downgrade(self), message.id.clone(), message.text.clone());
+					change.connect_clicked(move |_| {
+						if let Some(view) = view.upgrade() {
+							view.change(&id, &text);
+						}
+					});
+					line.append(&change);
+				}
+				if ours.can_take_back {
+					let back = gtk::Button::builder().label("Take back").css_classes(["flat", "small"]).tooltip_text("Into the message field, before the agent reads it").build();
+					let (view, id) = (Rc::downgrade(self), message.id.clone());
+					back.connect_clicked(move |_| {
+						let Some(view) = view.upgrade() else { return };
+						let (chat, id, toast) = (view.chat.clone(), id.clone(), view.toast.clone());
+						glib::spawn_future_local(async move {
+							match chat.take_back(&id).await {
+								Outcome::Done(true) => {}
+								Outcome::Done(false) => toast("The agent has it already.".into()),
+								Outcome::Failed(why) => toast(format!("Not taken back: {why}")),
+							}
+						});
+					});
+					line.append(&back);
+				}
+				column.append(&line);
 			}
 		}
 		column.upcast()
+	}
+
+	/// Opens a waiting message as a field, in its place: Enter keeps the new words, Escape the old ones.
+	fn change(self: &Rc<Self>, id: &str, text: &str) {
+		let field = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).accepts_tab(false).hexpand(true).build();
+		field.update_property(&[gtk::accessible::Property::Label("New words for the message")]);
+		field.buffer().set_text(text);
+		let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).css_classes(["prompt", "changing"]).build();
+		root.append(&field);
+		let actions = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).halign(gtk::Align::End).build();
+		let cancel = gtk::Button::builder().label("Cancel").css_classes(["flat"]).build();
+		let save = gtk::Button::builder().label("Save").css_classes(["flat", "accent"]).build();
+		actions.append(&cancel);
+		actions.append(&save);
+		root.append(&actions);
+		let weak = Rc::downgrade(self);
+		save.connect_clicked(move |_| {
+			if let Some(view) = weak.upgrade() {
+				view.save_change();
+			}
+		});
+		let weak = Rc::downgrade(self);
+		cancel.connect_clicked(move |_| {
+			if let Some(view) = weak.upgrade() {
+				view.leave_change();
+			}
+		});
+		let keys = gtk::EventControllerKey::new();
+		keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+		let weak = Rc::downgrade(self);
+		keys.connect_key_pressed(move |_, key, _, modifiers| {
+			let Some(view) = weak.upgrade() else { return glib::Propagation::Proceed };
+			match key {
+				gdk::Key::Return | gdk::Key::KP_Enter if !modifiers.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::ALT_MASK) => view.save_change(),
+				gdk::Key::Escape => view.leave_change(),
+				_ => return glib::Propagation::Proceed,
+			}
+			glib::Propagation::Stop
+		});
+		field.add_controller(keys);
+		*self.changing.borrow_mut() = Some(Changing { id: id.to_owned(), before: text.to_owned(), field: field.clone(), root, is_sent: Cell::new(false) });
+		self.update_live();
+		field.grab_focus();
+	}
+
+	/// The field is closed, and the message stands as the conversation has it.
+	fn leave_change(self: &Rc<Self>) {
+		if self.changing.borrow().as_ref().is_some_and(|change| !change.is_sent.get()) {
+			self.changing.take();
+			self.update_live();
+			self.focus();
+		}
+	}
+
+	fn save_change(self: &Rc<Self>) {
+		let Some((id, before, text)) = self.changing.borrow().as_ref().filter(|change| !change.is_sent.get()).map(|change| (change.id.clone(), change.before.clone(), change.text())) else { return };
+		if text.is_empty() || text == before.trim() {
+			return self.leave_change();
+		}
+		if let Some(change) = &*self.changing.borrow() {
+			change.is_sent.set(true);
+			change.field.set_sensitive(false);
+		}
+		let (chat, weak) = (self.chat.clone(), Rc::downgrade(self));
+		glib::spawn_future_local(async move {
+			let outcome = chat.edit(&id, text).await;
+			let Some(view) = weak.upgrade() else { return };
+			// The conversation holds a change that went, and gives back what did not take; one refused before it went is still
+			// only in the field.
+			let is_held = match &outcome {
+				Outcome::Done(_) => true,
+				Outcome::Failed(_) => {
+					let conversation = view.chat.conversation.borrow();
+					conversation.outbox().iter().any(|message| message.id == id && message.editing.is_some()) || !conversation.can_edit(&id)
+				}
+			};
+			if let Some(change) = &*view.changing.borrow() {
+				change.is_sent.set(false);
+				change.field.set_sensitive(true);
+			}
+			if is_held {
+				view.leave_change();
+			}
+			match outcome {
+				Outcome::Done(true) => {}
+				Outcome::Done(false) => (view.toast)("Too late: your change is in the message field.".into()),
+				Outcome::Failed(why) => (view.toast)(format!("Not changed: {why}")),
+			}
+		});
+	}
+
+	/// The agent took the message while its words were being changed: what was written goes into the message field.
+	fn settle_change(self: &Rc<Self>, ours: &[Ours]) {
+		let left = self.changing.borrow().as_ref().is_some_and(|change| !change.is_sent.get() && !ours.iter().any(|ours| ours.message.id == change.id && ours.editable));
+		if !left {
+			return;
+		}
+		let Some(change) = self.changing.take() else { return };
+		let text = change.text();
+		if !text.is_empty() && text != change.before.trim() {
+			self.chat.put_in_field(&text, Vec::new());
+			(self.toast)("Too late: your change is in the message field.".into());
+		}
+		self.update_live();
+		self.focus();
 	}
 
 	fn update_question(self: &Rc<Self>) {
@@ -659,7 +821,11 @@ impl ConversationView {
 				let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string();
 				let key = view.draft_key.borrow().clone();
 				let shown = view.shown_question.borrow().clone();
+				let is_empty = text.is_empty();
 				view.computer.drafts.borrow_mut().set_text(&key, text, shown);
+				if is_empty && view.chat.conversation.borrow().held_messages() > 0 {
+					view.chat.emptied();
+				}
 			}
 		});
 		let keys = gtk::EventControllerKey::new();
@@ -723,7 +889,7 @@ impl ConversationView {
 			}
 		}
 		let sent: Vec<u64> = draft.pictures.iter().map(|picture| picture.id).collect();
-		match self.chat.send_for(&key, text, images) {
+		match self.chat.send_for(&key, text, images, true) {
 			Ok(()) => {
 				buffer.set_text("");
 				self.computer.drafts.borrow_mut().sent_pictures(&key, &sent);
@@ -745,7 +911,12 @@ impl ConversationView {
 		if before.starts_with("pid ") {
 			self.computer.drafts.borrow_mut().named(&before, &now);
 		}
-		let text = self.computer.drafts.borrow().get(&now).text;
+		self.show_draft();
+	}
+
+	/// The message field as its draft has it.
+	fn show_draft(self: &Rc<Self>) {
+		let text = self.computer.drafts.borrow().get(&self.draft_key.borrow()).text;
 		let buffer = self.composer.buffer();
 		if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false) != text {
 			// Put back as it was, with the question its number was typed for.
@@ -885,7 +1056,7 @@ impl ConversationView {
 			let notes = view.computer.drafts.borrow().get(&key).notes;
 			// The comments on each passage go as one message; each goes from the tray once it is kept to be sent.
 			for (message, ids) in messages(&notes) {
-				match view.chat.send_for(&key, message, Vec::new()) {
+				match view.chat.send_for(&key, message, Vec::new(), false) {
 					Ok(()) => view.computer.drafts.borrow_mut().remove_notes(&key, &ids),
 					Err(why) => (view.toast)(why),
 				}
@@ -942,6 +1113,39 @@ impl ConversationView {
 		});
 		alert.present(Some(&self.root));
 		entry.grab_focus();
+	}
+}
+
+/// A waiting message whose words are being changed, in its place.
+struct Changing {
+	id: String,
+	/// What it said when the change began.
+	before: String,
+	field: gtk::TextView,
+	root: gtk::Box,
+	is_sent: Cell<bool>,
+}
+
+impl Changing {
+	fn text(&self) -> String {
+		let buffer = self.field.buffer();
+		buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().to_owned()
+	}
+}
+
+/// Where a message that the computer took stands now, in a few words; none for one that is still here.
+fn place_in_line(conversation: &Conversation, message: &Pending) -> Option<String> {
+	if message.editing.is_some() {
+		return Some("Changing…".to_owned());
+	}
+	let place = conversation.status().waiting.iter().flatten().find(|item| item.submission.as_deref() == Some(&message.id)).map(|item| item.kind);
+	let state = conversation.state();
+	match place {
+		Some(FollowWaitingKind::FollowUp) => Some("After this, waits for the agent".to_owned()),
+		Some(_) => Some("Next, waits for the agent".to_owned()),
+		// The computer tells its line by number, and it is not in it, though not written down yet: the agent has it.
+		None if message.taken && (state.can_edit_waiting || state.can_remove_waiting) => Some("The agent has it".to_owned()),
+		None => message.taken.then(|| "On your PC, waits for the agent".to_owned()),
 	}
 }
 
