@@ -32,12 +32,30 @@ pub struct CommandGroup {
 	group: Mutex<Option<Arc<Group>>>,
 }
 
-/// A group for a command the session runs outside its shell; `null` where
-/// commands get none (no systemd scope of the session's own, no cgroup v2,
-/// off Linux).
+/// A group for a process started outside the shell.
+///
+/// `eval`: a session's eval kernel; `unit`: a process the daemon runs for a
+/// unit. `null` where there are none (no systemd scope of this process's
+/// own, no cgroup v2, off Linux).
+///
+/// # Errors
+/// For any other kind.
+#[napi(ts_args_type = "kind: \"eval\" | \"unit\"")]
+pub fn command_group(kind: String) -> Result<Option<CommandGroup>> {
+	let kind = match kind.as_str() {
+		"eval" => "eval",
+		"unit" => "unit",
+		other => return Err(napi::Error::from_reason(format!("no command group kind {other}"))),
+	};
+	Ok(Group::new(kind).map(|group| CommandGroup { group: Mutex::new(Some(group)) }))
+}
+
+/// The group process `pid` runs in already, one an image of this process
+/// made before it re-executed (a daemon's unit it kept); `null` for one that
+/// runs elsewhere.
 #[napi]
-pub fn command_group() -> Option<CommandGroup> {
-	Group::new("eval").map(|group| CommandGroup { group: Mutex::new(Some(group)) })
+pub fn command_group_of(pid: u32) -> Option<CommandGroup> {
+	Group::of_process(pid).map(|group| CommandGroup { group: Mutex::new(Some(group)) })
 }
 
 #[napi]

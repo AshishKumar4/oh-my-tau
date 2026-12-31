@@ -6,7 +6,11 @@
 //! - The omp daemon outlives the session that started it and serves others;
 //!   whatever stops or kills that session's cgroup, such as systemd-oomd under
 //!   memory pressure or a scope a terminal closes, would take it down too.
-//!   [`enter_user_scope`] always moves it.
+//!   [`enter_daemon_scope`] always moves it, into a scope delegated to it that
+//!   it arranges as a session does its own: each process it starts for a unit
+//!   runs in a group of its own, so a service that runs away ends alone, not
+//!   with the daemon and every other service. A session it starts leaves that
+//!   scope, as any other that is not its own.
 //! - A session must not go with a command it runs. systemd-oomd ends a leaf
 //!   cgroup, the one with the most swap or memory pressure, and a session and
 //!   its commands in one cgroup would be one leaf; the kernel's OOM kill stops
@@ -49,17 +53,26 @@ pub enum ScopeEntry {
 	Unavailable,
 }
 
-/// Move this process into the transient systemd user scope `name` (ending in
-/// `.scope`), described as `description`, whatever unit it runs in now.
+/// Move this process, the omp daemon, into its own transient user scope.
+///
+/// The scope is `omp-daemon-<pid>.scope`, described as `description`,
+/// whatever unit it runs in now, and arranged for its units' groups. A
+/// re-executed image keeps the scope and arranges it again.
 ///
 /// # Errors
-/// When the manager is there but refuses the scope.
+/// When the manager is there but refuses the scope, or the scope cannot be
+/// arranged.
 #[napi]
-pub fn enter_user_scope(name: String, description: String) -> task::Promise<ScopeEntry> {
+pub fn enter_daemon_scope(description: String) -> task::Promise<ScopeEntry> {
 	task::blocking("user_scope.enter", (), move |_| {
+		let name = format!("{DAEMON_SCOPE}{}.scope", std::process::id());
 		platform::enter(&name, &description, Need::Always)
 	})
 }
+
+/// How the daemon's scope is named: this, its pid, `.scope`. A session it
+/// starts tells the daemon's scope by it.
+const DAEMON_SCOPE: &str = "omp-daemon-";
 
 /// Where a session runs after [`enter_session_scope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +144,7 @@ mod platform {
 
 	use futures::StreamExt;
 	use napi::{Error, Result};
+	use omp_shell::sys::cgroup::LEAF;
 	use zbus::{
 		Connection, MatchRule, MessageStream,
 		connection::Builder,
@@ -138,7 +152,7 @@ mod platform {
 		zvariant::{OwnedObjectPath, OwnedValue, Value},
 	};
 
-	use super::{Need, ScopeEntry, SessionScope};
+	use super::{DAEMON_SCOPE, Need, ScopeEntry, SessionScope};
 	use crate::dbus_rt::run;
 
 	const SYSTEMD: &str = "org.freedesktop.systemd1";
@@ -156,9 +170,6 @@ mod platform {
 	/// Bounds the whole move: connecting, authenticating, subscribing,
 	/// starting the unit and its job. A bus that stalls costs this, once.
 	const DEADLINE: Duration = Duration::from_secs(5);
-	/// The leaf of a session's scope its process runs in, beside its commands'
-	/// groups.
-	const LEAF: &str = "omp";
 	/// Where a scope has no limit (`infinity`).
 	const UNLIMITED: u64 = u64::MAX;
 	/// How long a process exiting in a scope's root may hold off its
@@ -294,7 +305,13 @@ mod platform {
 			return Ok(Placed::Stays);
 		}
 		let scope_cgroup = string_property(&connection, &unit, SCOPE, "ControlGroup").await?;
-		if bool_property(&connection, &unit, SCOPE, "Delegate").await? {
+		if id.starts_with(DAEMON_SCOPE) {
+			// The daemon's, which a session it started runs in a unit's group of:
+			// left as a scope of no one's, unless a limit keeps it.
+			if limits_memory(&connection, &unit).await? {
+				return Ok(Placed::Stays);
+			}
+		} else if bool_property(&connection, &unit, SCOPE, "Delegate").await? {
 			// Its root, or the leaf of it: the session's own scope (a relaunch in
 			// place starts in the leaf), or one made for it. Deeper, it is a
 			// command of another session's.
@@ -356,7 +373,10 @@ mod platform {
 		let Some(cgroup) = own_cgroup()? else {
 			return Ok(ScopeEntry::Unavailable);
 		};
-		if cgroup.rsplit('/').next() == Some(name) {
+		// A re-executed image keeps its cgroup: the scope's root, or its leaf.
+		let scope = cgroup.strip_suffix(&format!("/{LEAF}")).unwrap_or(&cgroup);
+		if scope.rsplit('/').next() == Some(name) {
+			arrange(scope)?;
 			return Ok(ScopeEntry::Entered);
 		}
 		let attempt = async {
@@ -368,7 +388,11 @@ mod platform {
 		let entry = run(attempt)
 			.map_err(|error| Error::from_reason(format!("StartTransientUnit {name}: {error}")))?;
 		if entry == ScopeEntry::Entered {
+			// Arranged before what it started follows, into its leaf.
+			let scope = own_cgroup()?.unwrap_or_else(|| cgroup.clone());
+			let arranged = arrange(&scope);
 			follow(&cgroup)?;
+			arranged?;
 		}
 		Ok(entry)
 	}
@@ -422,8 +446,8 @@ mod platform {
 	/// The scope's properties. The caller alone: a child named here that is
 	/// reaped before the manager attaches it would make the manager refuse the
 	/// whole scope. The children follow once the caller is in it (`follow`).
-	/// A session's scope (`slice`, the slice of the scope it leaves) is
-	/// delegated to it, for its commands' groups.
+	/// The scope is delegated to it, for the groups of what it runs; a
+	/// session's goes in `slice`, the slice of the scope it leaves.
 	fn properties<'a>(
 		description: &'a str,
 		slice: Option<&'a str>,
@@ -441,9 +465,9 @@ mod platform {
 			// The kernel's OOM choice costs the process it chose, not the scope.
 			properties.push(("OOMPolicy", Value::from("continue")));
 		}
+		properties.push(("Delegate", Value::from(true)));
 		if let Some(slice) = slice {
 			properties.push(("Slice", Value::from(slice)));
-			properties.push(("Delegate", Value::from(true)));
 		}
 		properties
 	}

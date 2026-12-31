@@ -10,6 +10,7 @@
  * Module code runs on the daemon's event loop: async I/O only. Blocking or
  * crash-prone work (ONNX, Python, user code) goes in a child process.
  */
+import type { MemoryEnder } from "../tools/details/bash";
 import type { ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "./protocol";
 
 /** The client a request came from. */
@@ -36,6 +37,8 @@ export interface ModuleTunnel {
 export interface ChildExit {
 	exitCode?: number;
 	signal?: number;
+	/** The system ended processes of its group for the memory they used, and who (its line: `formatEndedForMemory`). */
+	endedFor?: MemoryEnder;
 }
 
 /**

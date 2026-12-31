@@ -29,9 +29,9 @@ async function probe(command: string[], env: Record<string, string | undefined> 
 }
 
 /** Runs the probe in a scope of the user manager with `properties`, the way tmux runs a pane or `systemd-run` a command. */
-async function inScope(call: "enter" | "session" | "relaunch", properties: string[]) {
+async function inScope(call: "enter" | "session" | "relaunch", properties: string[], unit?: string) {
 	const id = `${process.pid}-${++runs}`;
-	const outer = `omp-test-pane-${id}.scope`;
+	const outer = unit ?? `omp-test-pane-${id}.scope`;
 	const name = `omp-test-${id}.scope`;
 	const report = await probe([
 		"systemd-run",
@@ -140,18 +140,35 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 	);
 
 	test.skipIf(!userManager)(
-		"the daemon always leaves, into a scope that keeps running after an OOM kill",
+		"the daemon always leaves, into a scope delegated to it that keeps running after an OOM kill, where its units get groups",
 		async () => {
-			const { outer, name, report } = await inScope("enter", scopesHavePolicy ? ["OOMPolicy=continue"] : []);
+			const { outer, report } = await inScope("enter", scopesHavePolicy ? ["OOMPolicy=continue"] : []);
 			expect(report).toMatchObject({
 				entry: "entered",
 				before: outer,
-				unit: name,
-				own: name,
-				child: name,
+				unit: `omp-daemon-${report.pid}.scope`,
+				own: "omp",
+				child: "omp",
 				strays: 0,
 				oomPolicy: continues,
+				delegate: "yes",
+				memory: true,
+				adopted: { group: "unit-N", removed: true },
+				commands: ["cmd-N", "cmd-N", "cmd-N", "pty-N"],
 			});
+		},
+		30_000,
+	);
+
+	test.skipIf(!userManager)(
+		"a session the daemon started leaves the daemon's scope for one of its own",
+		async () => {
+			const { name, report } = await inScope(
+				"session",
+				["Delegate=yes"],
+				`omp-daemon-test-${process.pid}-${runs}.scope`,
+			);
+			expect(report).toMatchObject({ entry: "groups", unit: name, own: "omp", child: "omp", strays: 0 });
 		},
 		30_000,
 	);

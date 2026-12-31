@@ -5,7 +5,7 @@ import { Settings } from "../config/settings";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
 import { cfgPtyNotify } from "../modes/settings";
 import type { MemoryEnder } from "./details/bash";
-import { noteGroupFailure, sessionScopePlaced } from "../subprocess/session-scope";
+import { noteGroupFailure, scopePlaced } from "../subprocess/process-scope";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "./streaming-output";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { holdBlockedStatus } from "../utils/run-status";
@@ -113,7 +113,7 @@ export async function runInteractiveBashPty(
 		onStart?: (pid: number) => void;
 	},
 ): Promise<BashInteractiveResult> {
-	const [settings] = await Promise.all([Settings.init(), sessionScopePlaced()]);
+	const [settings] = await Promise.all([Settings.init(), scopePlaced()]);
 	const graphics = new TerminalGraphicsDecoder();
 	const newlines = new StreamNewlineNormalizer();
 	const sink = new OutputSink({

@@ -21,6 +21,10 @@
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
+/// The leaf of a root the process that arranged it runs in, beside its
+/// commands' groups.
+pub const LEAF: &str = "omp";
+
 /// Who ended a command for the memory it used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -74,6 +78,10 @@ mod other {
 
 		pub fn adopt(&self, _pid: u32) -> std::io::Result<()> {
 			Ok(())
+		}
+
+		pub const fn of_process(_pid: u32) -> Option<std::sync::Arc<Self>> {
+			None
 		}
 
 		pub const fn ended_for(&self) -> Option<Ender> {
@@ -316,6 +324,28 @@ mod linux {
 			}
 		}
 
+		/// The group process `pid` runs in, one of the root's: made by an image
+		/// of this process before it re-executed, for a process it kept. None
+		/// for one that runs elsewhere, or without a root.
+		pub fn of_process(pid: u32) -> Option<Arc<Self>> {
+			let root = ROOT.get()?;
+			let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+			let own = membership
+				.lines()
+				.find_map(|line| line.strip_prefix("0::"))?;
+			let path = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+			if path.parent() != Some(root.as_path()) || path.file_name()? == super::LEAF {
+				return None;
+			}
+			let made = Made::open(path).ok()?;
+			// Made already: its kind names no other.
+			Some(Arc::new(Self {
+				kind:    "",
+				made:    Mutex::new(Some(Arc::new(made))),
+				failure: OnceLock::new(),
+			}))
+		}
+
 		/// Move process `pid` into the group, made now if it is not yet: for
 		/// a process that cannot be born there, before it runs anything of its
 		/// command's.
@@ -366,16 +396,20 @@ mod linux {
 				// The kernel ends the whole group of the process it chose; oomd
 				// takes the group as one, whatever it holds.
 				fs::write(path.join("memory.oom.group"), "1")?;
-				Ok(Self {
-					dir:   open(&path, libc::O_DIRECTORY)?,
-					procs: open(&path.join("cgroup.procs"), libc::O_WRONLY)?,
-					path:  path.clone(),
-				})
+				Self::open(path.clone())
 			})();
 			if made.is_err() {
 				let _ = fs::remove_dir(&path);
 			}
 			made
+		}
+
+		fn open(path: PathBuf) -> io::Result<Self> {
+			Ok(Self {
+				dir: open(&path, libc::O_DIRECTORY)?,
+				procs: open(&path.join("cgroup.procs"), libc::O_WRONLY)?,
+				path,
+			})
 		}
 
 		/// The group's directory, as `CLONE_INTO_CGROUP` takes it.

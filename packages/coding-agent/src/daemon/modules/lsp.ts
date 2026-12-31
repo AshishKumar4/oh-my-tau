@@ -11,6 +11,7 @@
  * replays diagnostics/registrations/progress, closes a session's documents
  * when it detaches, and forwards watched-file changes it observes itself.
  */
+import { formatEndedForMemory } from "../../tools/details/bash";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -325,7 +326,10 @@ class LspServerUnit implements ModuleUnit {
 				this.#serverExited(code);
 				return {
 					exitCode: exit.exitCode,
-					reason: this.#stopReason ?? (exit.signal !== undefined ? `signal ${exit.signal}` : undefined),
+					reason:
+						this.#stopReason ??
+						(exit.endedFor && formatEndedForMemory(exit.endedFor, "the language server")) ??
+						(exit.signal !== undefined ? `signal ${exit.signal}` : undefined),
 				};
 			},
 			error => {

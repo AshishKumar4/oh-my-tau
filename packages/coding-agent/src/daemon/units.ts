@@ -20,6 +20,9 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
+import { joinCommandGroupWhenPlaced, settleCommandGroup } from "../subprocess/command-group";
+import { noteGroupFailure, scopePlaced } from "../subprocess/process-scope";
+import { formatEndedForMemory, type MemoryEnder } from "../tools/details/bash";
 import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
@@ -71,6 +74,11 @@ const INHERITED_FDS_META = "inherited_fds";
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
+/** A unit's exit reason when the system ended its process's group for memory: who, in one line. */
+function endedForMemory(ender: MemoryEnder | undefined | null): string | undefined {
+	return ender ? formatEndedForMemory(ender, "this service") : undefined;
+}
+
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
 	platform: process.platform,
 	hostHasInheritableConsole: hostHasInheritableConsole(),
@@ -1893,12 +1901,18 @@ export class UnitTable {
 
 	#watchPtyRun(entry: UnitEntry, launch: number, run: Promise<PtyRunResult>): void {
 		void run.then(
-			result => this.#settleProc(entry, launch, result.exitCode, result.timedOut ? "timed out" : undefined),
+			result => {
+				noteGroupFailure(result.groupFailure);
+				const reason = result.timedOut ? "timed out" : endedForMemory(result.endedFor);
+				return this.#settleProc(entry, launch, result.exitCode, reason);
+			},
 			error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 		);
 	}
 
 	async #launchPty(entry: UnitEntry, launch: number): Promise<void> {
+		// Born in a group of its own once the daemon's scope is arranged.
+		await scopePlaced();
 		const runtime = entry.procRuntime!;
 		const proc = entry.proc!;
 		const session = new PtySession();
@@ -1949,7 +1963,7 @@ export class UnitTable {
 				const tail = stdoutDecoder.decode() + stderrDecoder.decode();
 				if (tail) this.#onOutput(entry, launch, tail);
 				const code = exit.exitCode ?? (exit.signal === undefined ? undefined : 128 + exit.signal);
-				return this.#settleProc(entry, launch, code);
+				return this.#settleProc(entry, launch, code, endedForMemory(exit.endedFor));
 			},
 			error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 		);
@@ -1979,13 +1993,14 @@ export class UnitTable {
 				...DAEMON_SPAWN_OPTIONS,
 			});
 			child.unref();
+			const group = joinCommandGroupWhenPlaced(child.pid);
 			const state = { exited: false };
 			runtime.detached = state;
 			this.#setPid(entry, child.pid);
 			void child.exited.then(
-				exitCode => {
+				async exitCode => {
 					state.exited = true;
-					return this.#settleProc(entry, launch, exitCode);
+					return this.#settleProc(entry, launch, exitCode, endedForMemory(settleCommandGroup(await group)));
 				},
 				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 			);
