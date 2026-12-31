@@ -108,6 +108,39 @@ result("o1", "unknown_tool", "?")
 notice(jobs=[{"id": "bg_1", "type": "bash", "status": "completed", "label": "build"}, {"id": "t_1", "type": "task", "status": "completed", "label": "explore"}])
 notice(**{"from": "peer", "message": "Thanks."})
 assistant(say("All tests pass now."), stop="stop")
+# Markdown while it is still being written, and lists, quotes and tables of every kind.
+assistant(say("""## Plan
+Two *steps*:
+- first
+  goes on
+  1. nested
+
+| a | b |
+|---|:-:|
+| 1 | 2 |
+
+```swift
+let x = 1"""), stop="stop")
+assistant(say("""1. One
+   ```sh
+   ls
+   ```
+   - deeper
+2. Two
+
+> [!NOTE]
+> Mind
+> this
+
+| Name | Count |
+| --- | ---: |
+| `a \\| b` | 12<br>13 |"""), stop="stop")
+# Some models number their calls from zero in each reply: each keeps its own result.
+assistant(call("call_0", "bash", command="one"))
+result("call_0", "bash", "first")
+assistant(call("call_0", "bash", command="stopped"))
+assistant(call("call_0", "bash", command="two"))
+result("call_0", "bash", "second")
 # 3. Failures again and again with news between, a stop, a compaction, a change of model.
 user("Once more.")
 assistant(say(""), stop="error", error="overloaded", cost=0)

@@ -11,6 +11,8 @@
 ["P|Step 5: a reasonable explanation of what happens next. a reasonable explanation of what happens next."]
 ["P|Step 6: a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next. a reasonable explanation of what happens next."]
 ["P|All tests pass now."]
+["H2|Plan","P|Two *steps*:","I|0|•|first\ngoes on","I|1|1.|nested","T|a¦b⏎1¦2|[]","C|swift|false|let x = 1"]
+["I|0|1.|One","C|sh|true|ls","I|1|•|deeper","I|0|2.|Two","Q|**Note**\nMind\nthis","T|Name¦Count⏎`a | b`¦12  13|[1]"]
 ["P|Once more."]
 ["P|Half"]
 ["P|Thinking while it runs."]

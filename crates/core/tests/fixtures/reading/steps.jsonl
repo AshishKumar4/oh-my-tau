@@ -21,4 +21,7 @@
 ["e037.2","unknown_tool",null,"code","script","",[],6000]
 ["e039.0","todo_write init",null,"code","script","init",["init"],1000]
 ["e039.1","Read guide",null,"code","script","guide",["guide"],2000]
-["e054.1","sleep 1","sleep 1","code","shell","",[],null]
+["e049.0","one","one","code","shell","",[],1000]
+["e051.0","stopped","stopped","code","shell","",[],null]
+["e052.0","two","two","code","shell","",[],1000]
+["e061.1","sleep 1","sleep 1","code","shell","",[],null]

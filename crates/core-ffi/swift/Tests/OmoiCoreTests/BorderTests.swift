@@ -67,13 +67,16 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	conversation.read(carried(#"{"type":"live","text":"!"}"#))
 	try await until("a word") { conversation.reply?.blocks.first?.text == "Hello!" }
 	#expect(conversation.entriesRevision == revision)
-	// An entry written again changes no turn's place, yet its turn has a new revision.
+	// An entry written again: its turn and its row are told again, and the rows above it are not.
 	conversation.read(carried(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"a"}]}}}"#))
 	try await until("an entry") { conversation.entries.count == 2 }
-	let (once, written) = (conversation.turns, conversation.entriesRevision)
+	let (rows, written) = (conversation.rowsRevision, conversation.entriesRevision)
+	#expect(conversation.rows.count == 2)
 	conversation.read(carried(#"{"type":"entry","entry":{"type":"message","id":"e2","message":{"role":"assistant","content":[{"type":"text","text":"ab"}]}}}"#))
 	try await until("the entry written again") { conversation.entriesRevision > written }
-	#expect(conversation.turns.map(\.bounds) == once.map(\.bounds) && conversation.turns.map(\.revision) != once.map(\.revision))
+	#expect(conversation.rowsRevision == rows + 1 && conversation.turns.count == 1)
+	guard case .text(let id, let text) = conversation.rows.last else { Issue.record("a text row: \(conversation.rows)"); return }
+	#expect(id == "e2.0" && text.blocks == [.paragraph(text: "ab")])
 
 	conversation.send("look")
 	try await until("it is taken") { conversation.outbox.first?.isTaken == true }

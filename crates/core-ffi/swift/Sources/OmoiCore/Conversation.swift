@@ -34,11 +34,14 @@ public final class Conversation {
 	public private(set) var entries: [Entry]
 	/// Grows with each change of `entries`, and with nothing else: what is drawn from the entries is drawn again then.
 	public private(set) var entriesRevision = 0
-	/// The turns, in order. The app builds a turn's work from its bounds (until slice 3 moves that), and again only when
-	/// its revision is new to the app: so a turn that changed while the app was not looking is built all the same.
-	public private(set) var turns: [TurnPlace]
+	/// The turns, in order, as the core reads them.
+	public private(set) var turns: [ReadTurn]
 	/// Grows with each change of `turns`, and with nothing else.
 	public private(set) var turnsRevision = 0
+	/// The rows of the list, ready to draw: changed from the first row that is not as it was, never above.
+	public private(set) var rows: [ReadRow]
+	/// Grows with each change of `rows`, and with nothing else.
+	public private(set) var rowsRevision = 0
 	public private(set) var reply: Reply?
 	public private(set) var status: FollowStatus
 	/// Every message of ours the conversation does not show yet, oldest first; those in the computer's line are named
@@ -82,7 +85,7 @@ public final class Conversation {
 		queue = DispatchQueue(label: "omoi.conversation.\(pid)")
 		let opened = core.atOpen()
 		(entries, reply, status, outbox, line, numbersHad) = (opened.entries, opened.reply, opened.status, opened.outbox, opened.line, opened.had)
-		turns = opened.turns.map { TurnPlace(bounds: $0, revision: 0) }
+		(turns, rows) = (opened.turns, opened.rows)
 		(tools, notices, editsNotTaken, state) = (opened.tools, opened.notices, opened.editsNotTaken, opened.state)
 	}
 
@@ -259,7 +262,10 @@ public final class Conversation {
 		case .notTaken(let changes): editsNotTaken = changes
 		case .turns(let from, let told):
 			turnsRevision += 1
-			turns.replaceSubrange(Int(from)..., with: told.map { TurnPlace(bounds: $0, revision: turnsRevision) })
+			turns.replaceSubrange(Int(from)..., with: told)
+		case .rows(let from, let told):
+			rowsRevision += 1
+			rows.replaceSubrange(Int(from)..., with: told)
 		case .answered(let request, let outcome): requests.removeValue(forKey: request)?.resume(returning: outcome)
 		}
 	}
@@ -292,8 +298,3 @@ public final class Conversation {
 	}
 }
 
-/// A turn as the core knows it: where it stands among the entries, and a number that changes whenever the turn does.
-public struct TurnPlace: Equatable, Sendable {
-	public let bounds: TurnBounds
-	public let revision: Int
-}

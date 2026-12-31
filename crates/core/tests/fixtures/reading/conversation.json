@@ -1071,14 +1071,18 @@
  {
   "type": "message",
   "message": {
-   "role": "user",
+   "role": "assistant",
    "content": [
     {
      "type": "text",
-     "text": "Once more."
+     "text": "## Plan\nTwo *steps*:\n- first\n  goes on\n  1. nested\n\n| a | b |\n|---|:-:|\n| 1 | 2 |\n\n```swift\nlet x = 1"
     }
    ],
-   "timestamp": 0
+   "model": "m",
+   "stopReason": "stop",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
   },
   "id": "e047",
   "parentId": "e046",
@@ -1091,29 +1095,142 @@
    "content": [
     {
      "type": "text",
-     "text": ""
+     "text": "1. One\n   ```sh\n   ls\n   ```\n   - deeper\n2. Two\n\n> [!NOTE]\n> Mind\n> this\n\n| Name | Count |\n| --- | ---: |\n| `a \\| b` | 12<br>13 |"
     }
    ],
    "model": "m",
-   "stopReason": "error",
+   "stopReason": "stop",
    "timestamp": 0,
    "tokens": 10,
-   "errorMessage": "overloaded"
+   "cost": 0.0123
   },
   "id": "e048",
   "parentId": "e047",
   "timestamp": "2026-12-30T10:00:48.000Z"
  },
  {
-  "type": "custom_message",
-  "customType": "notice",
-  "notice": {
-   "from": "peer",
-   "message": "still there?"
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "call_0",
+     "name": "bash",
+     "arguments": {
+      "command": "one"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
   },
   "id": "e049",
   "parentId": "e048",
   "timestamp": "2026-12-30T10:00:49.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "call_0",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "first"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e050",
+  "parentId": "e049",
+  "timestamp": "2026-12-30T10:00:50.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "call_0",
+     "name": "bash",
+     "arguments": {
+      "command": "stopped"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e051",
+  "parentId": "e050",
+  "timestamp": "2026-12-30T10:00:51.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "call_0",
+     "name": "bash",
+     "arguments": {
+      "command": "two"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e052",
+  "parentId": "e051",
+  "timestamp": "2026-12-30T10:00:52.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "call_0",
+   "toolName": "bash",
+   "content": [
+    {
+     "type": "text",
+     "text": "second"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e053",
+  "parentId": "e052",
+  "timestamp": "2026-12-30T10:00:53.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Once more."
+    }
+   ],
+   "timestamp": 0
+  },
+  "id": "e054",
+  "parentId": "e053",
+  "timestamp": "2026-12-30T10:00:54.000Z"
  },
  {
   "type": "message",
@@ -1131,9 +1248,40 @@
    "tokens": 10,
    "errorMessage": "overloaded"
   },
-  "id": "e050",
-  "parentId": "e049",
-  "timestamp": "2026-12-30T10:00:50.000Z"
+  "id": "e055",
+  "parentId": "e054",
+  "timestamp": "2026-12-30T10:00:55.000Z"
+ },
+ {
+  "type": "custom_message",
+  "customType": "notice",
+  "notice": {
+   "from": "peer",
+   "message": "still there?"
+  },
+  "id": "e056",
+  "parentId": "e055",
+  "timestamp": "2026-12-30T10:00:56.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": ""
+    }
+   ],
+   "model": "m",
+   "stopReason": "error",
+   "timestamp": 0,
+   "tokens": 10,
+   "errorMessage": "overloaded"
+  },
+  "id": "e057",
+  "parentId": "e056",
+  "timestamp": "2026-12-30T10:00:57.000Z"
  },
  {
   "type": "message",
@@ -1151,23 +1299,23 @@
    "tokens": 10,
    "cost": 0.0123
   },
-  "id": "e051",
-  "parentId": "e050",
-  "timestamp": "2026-12-30T10:00:51.000Z"
+  "id": "e058",
+  "parentId": "e057",
+  "timestamp": "2026-12-30T10:00:58.000Z"
  },
  {
   "type": "compaction",
   "summary": "What happened so far.",
-  "id": "e052",
-  "parentId": "e051",
-  "timestamp": "2026-12-30T10:00:52.000Z"
+  "id": "e059",
+  "parentId": "e058",
+  "timestamp": "2026-12-30T10:00:59.000Z"
  },
  {
   "type": "model_change",
   "model": "m2",
-  "id": "e053",
-  "parentId": "e052",
-  "timestamp": "2026-12-30T10:00:53.000Z"
+  "id": "e060",
+  "parentId": "e059",
+  "timestamp": "2026-12-30T10:01:00.000Z"
  },
  {
   "type": "message",
@@ -1193,8 +1341,8 @@
    "tokens": 10,
    "cost": 0.0123
   },
-  "id": "e054",
-  "parentId": "e053",
-  "timestamp": "2026-12-30T10:00:54.000Z"
+  "id": "e061",
+  "parentId": "e060",
+  "timestamp": "2026-12-30T10:01:01.000Z"
  }
 ]
