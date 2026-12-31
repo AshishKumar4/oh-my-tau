@@ -236,6 +236,12 @@ export class TmuxWindow {
 	readonly target: Target;
 	/** Settles once the window, its session or tmux ended, or its last view closed; rejects when it could not open. */
 	readonly closed: Promise<void>;
+	/**
+	 * Rejects as the window fails once open, as when tmux does not answer: before {@link closed}, which waits for the
+	 * sizes to go back, and each of those can wait as long for a tmux that does not answer.
+	 */
+	readonly failed: Promise<never>;
+	readonly #failed = Promise.withResolvers<never>();
 	readonly #gone: () => void;
 	readonly #leave = settledOnce();
 	/** As tmux lists it: one listed again the same is no change, which a frame on the screen shows already. */
@@ -297,6 +303,8 @@ export class TmuxWindow {
 		this.#gone = gone;
 		// Settled by whichever comes first: the last view, the window's end, a failure; awaited only while open.
 		this.#leave.promise.catch(() => undefined);
+		this.failed = this.#failed.promise;
+		this.failed.catch(() => undefined);
 		this.closed = this.#run().finally(() => this.#finish());
 		this.closed.catch(() => undefined);
 	}
@@ -749,6 +757,9 @@ export class TmuxWindow {
 			if (await step(Promise.all([...this.#viewers].map(viewer => viewer.taking)).then(() => undefined))) return;
 			if (await step(this.#picture())) return;
 			await Promise.race([left, ended]);
+		} catch (error) {
+			this.#failed.reject(error);
+			throw error;
 		} finally {
 			this.#control = undefined;
 			// A command of the user's that runs on is given up with the window.
@@ -1137,8 +1148,9 @@ export class WindowView implements OpenWindow {
 			});
 		this.panes = window.panesOf(viewer);
 		window.attach(viewer);
-		// The window's end gives back the size of each view before it settles; a view's own close does so itself.
-		this.closed = Promise.race([window.closed, this.#closing.promise]);
+		// The window's end gives back the size of each view before it settles; a view's own close does so itself. Its
+		// failure is told at once.
+		this.closed = Promise.race([window.closed, window.failed, this.#closing.promise]);
 		this.closed.catch(() => undefined);
 	}
 

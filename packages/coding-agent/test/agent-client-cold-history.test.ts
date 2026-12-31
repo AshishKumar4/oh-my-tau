@@ -251,11 +251,12 @@ describe("an agent client's held history", () => {
 		});
 
 		await session.prompt("read the files");
-		// JavaScriptCore scans stacks conservatively: what the frames that ran last still point to is collected once they
-		// have unwound, in a later turn.
-		Bun.gc(true);
-		await Bun.sleep(0);
-		Bun.gc(true);
+		// JavaScriptCore scans stacks conservatively: what a stale slot of a frame that ran still points to is collected
+		// once a later turn wrote over it, which one turn does not always do. What the session holds stays at any turn.
+		for (let turn = 0; turn < 5 && outputs.some(output => output.deref() !== undefined); turn++) {
+			await Bun.sleep(1);
+			Bun.gc(true);
+		}
 
 		expect(outputs).toHaveLength(TOOL_ROUNDS);
 		const branch = entries();

@@ -9,8 +9,8 @@ import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
 import { keysTest, windowsTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
-/** A program that says each line it reads. */
-const LINES = ["sh", "-c", 'while read line; do echo "got:$line"; done'];
+/** A program that says it is ready, then each line it reads. */
+const LINES = ["sh", "-c", 'echo ready; while read line; do echo "got:$line"; done'];
 
 /** The tmux processes `pid` started; an attached client names itself `tmux: client`. */
 function tmuxChildren(pid: number): number[] {
@@ -386,10 +386,13 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using home = new Home(lab, pty);
 			await home.listing("lines");
 			await home.open();
+			// What is typed waits for the window's first frame, and the back key lets go of what waits.
+			await until(() => pty.sees("ready"), "the window's first frame");
 			pty.type(`the line\r${BACK}`);
 			await until(() => home.inSidebar(), "Home's sidebar");
 			await until(() => showing(lab, "=work:", "got:the line"), "the line, run");
 			await home.open();
+			await until(() => pty.sees("got:the line"), "the window's frame again");
 			// Text, the back key and Enter in one read: the text reaches the pane, and the user is in it again.
 			pty.type(`half${BACK}\r`);
 			await until(() => !home.inSidebar(), "the window again");
