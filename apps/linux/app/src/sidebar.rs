@@ -1,22 +1,40 @@
-//! The sidebar, always there: the computers when there is more than one, then Needs you, Working, Ready and Terminals.
+//! The sidebar, always there: the computers when there is more than one, then the sections of the list.
 //! A row is a tile with the letter in its color, the name, a sign, the age, and one quiet line below. The slim form
 //! shows the tiles only.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::glib::{self, ControlFlow};
-use omoi_core::hub::{HubSession, Limit, Usage};
+use gtk::{gdk, gio};
+use omoi_core::accounts::{Usage, provider_name};
+use omoi_core::hub::{HubSession, Status};
 use omoi_core::list::{ListRow, Section, Sign, merged, rows};
 use omoi_core::text::age;
 
+use crate::accounts::{bar, resets};
 use crate::computer::{Change, Computer, State};
 use crate::look::hue_class;
 use crate::place::Place;
 use crate::markdown::{escape, line_label, text_label};
 use crate::rows::now;
+
+/// What the user does with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+	Open,
+	/// In a new part at the right of the one with the keys, or below it.
+	Beside,
+	Below,
+	/// The terminal a session runs in.
+	Terminal,
+	/// Stops what a session works on.
+	Stop,
+	/// Ends a session, or closes a terminal, with Undo.
+	Close,
+}
 
 /// What a row opens.
 #[derive(Clone)]
@@ -47,6 +65,23 @@ pub fn brand_markup() -> String {
 	letters.iter().map(|(text, color)| format!("<span foreground=\"{color}\">{text}</span>")).collect()
 }
 
+/// Everything the app can do that is not in sight, with its keys.
+fn main_menu() -> gtk::MenuButton {
+	let menu = gio::Menu::new();
+	for items in [
+		&[("New Session…", "win.new-session"), ("New Terminal", "win.new-terminal"), ("Find…", "win.find"), ("Next That Needs You", "win.next-attention")][..],
+		&[("Split Right", "win.split-right"), ("Split Down", "win.split-down"), ("Only This Part", "win.only"), ("Conversation or Terminal", "win.switch"), ("Close Part", "win.close-part")],
+		&[("Usage and Accounts", "win.usage"), ("Preferences", "app.preferences"), ("Keyboard Shortcuts", "app.shortcuts"), ("Quit", "app.quit")],
+	] {
+		let section = gio::Menu::new();
+		for (label, action) in items {
+			section.append(Some(label), Some(action));
+		}
+		menu.append_section(None, &section);
+	}
+	gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).primary(true).tooltip_text("Menu").css_classes(["flat"]).build()
+}
+
 struct RowWidgets {
 	row: gtk::ListBoxRow,
 	tile: gtk::Label,
@@ -67,7 +102,7 @@ const TERMINAL_NAME: i32 = 9;
 
 pub struct Sidebar {
 	pub root: gtk::Box,
-	usage: gtk::Box,
+	usage: gtk::Grid,
 	pub slim: gtk::Box,
 	slim_tiles: gtk::Box,
 	list: gtk::ListBox,
@@ -82,24 +117,27 @@ pub struct Sidebar {
 	entries: RefCell<Vec<Entry>>,
 	/// The entry shown in the part that has the focus.
 	open: RefCell<Option<String>>,
-	on_open: Rc<dyn Fn(&Entry)>,
+	on_act: Rc<dyn Fn(&Entry, Act)>,
 	selecting: Cell<bool>,
+	/// Closed, and not ended yet: left out while they can be undone.
+	hidden: RefCell<HashSet<String>>,
 }
 
 impl Sidebar {
-	pub fn new(on_open: Rc<dyn Fn(&Entry)>, on_new: Rc<dyn Fn()>, show_full: Rc<dyn Fn()>) -> Rc<Sidebar> {
+	pub fn new(on_act: Rc<dyn Fn(&Entry, Act)>, on_new: Rc<dyn Fn()>, on_usage: Rc<dyn Fn()>, show_full: Rc<dyn Fn()>) -> Rc<Sidebar> {
 		let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["sidebar-pane"]).width_request(260).build();
 		let header = adw::HeaderBar::builder().show_title(false).build();
 		let brand = gtk::Label::builder().use_markup(true).css_classes(["brand"]).build();
 		brand.set_markup(&brand_markup());
 		header.pack_start(&brand);
+		header.pack_end(&main_menu());
 		let computer_name = line_label("", &["computer-name"]);
 		header.pack_end(&computer_name);
 		root.append(&header);
 
 		let new_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 		new_row.append(&gtk::Label::builder().label("+").css_classes(["plus"]).build());
-		let title = line_label("New session", &[]);
+		let title = line_label("New", &[]);
 		title.set_hexpand(true);
 		new_row.append(&title);
 		new_row.append(&line_label("Ctrl+Shift+N", &["keyhint"]));
@@ -119,8 +157,10 @@ impl Sidebar {
 		let edge = gtk::Button::builder().css_classes(["edge-note", "flat"]).halign(gtk::Align::Center).valign(gtk::Align::Start).visible(false).build();
 		overlay.add_overlay(&edge);
 		root.append(&overlay);
-		let usage = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).css_classes(["usage"]).visible(false).build();
-		root.append(&usage);
+		let usage = gtk::Grid::builder().column_spacing(8).row_spacing(5).build();
+		let usage_button = gtk::Button::builder().child(&usage).css_classes(["flat", "usage"]).tooltip_text("Usage and accounts").visible(false).build();
+		usage_button.connect_clicked(move |_| on_usage());
+		root.append(&usage_button);
 
 		let slim_tiles = gtk::Box::new(gtk::Orientation::Vertical, 2);
 		let slim = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["slim"]).width_request(56).build();
@@ -147,8 +187,9 @@ impl Sidebar {
 			widgets: RefCell::new(HashMap::new()),
 			entries: RefCell::new(Vec::new()),
 			open: RefCell::new(None),
-			on_open,
+			on_act,
 			selecting: Cell::new(false),
+			hidden: RefCell::default(),
 		});
 		sidebar.connect_list(&scroller);
 		sidebar.tick();
@@ -203,9 +244,27 @@ impl Sidebar {
 			let Some(sidebar) = weak.upgrade() else { return };
 			let entry = sidebar.widgets.borrow().values().find(|widgets| &widgets.row == row).map(|widgets| widgets.entry.borrow().clone());
 			if let Some(entry) = entry {
-				(sidebar.on_open)(&entry);
+				(sidebar.on_act)(&entry, Act::Open);
 			}
 		});
+		// Delete closes the row with the keys, once a press: held, it does not close one after another.
+		let keys = gtk::EventControllerKey::new();
+		let weak = Rc::downgrade(self);
+		let held = Rc::new(Cell::new(false));
+		let released = held.clone();
+		keys.connect_key_released(move |_, _, _, _| released.set(false));
+		keys.connect_key_pressed(move |_, key, _, modifiers| {
+			let Some(sidebar) = weak.upgrade() else { return glib::Propagation::Proceed };
+			if !matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace) || !modifiers.is_empty() {
+				return glib::Propagation::Proceed;
+			}
+			let entry = sidebar.widgets.borrow().values().find(|widgets| widgets.row.has_focus()).map(|widgets| widgets.entry.borrow().clone());
+			if let (Some(entry), false) = (entry, held.replace(true)) {
+				(sidebar.on_act)(&entry, Act::Close);
+			}
+			glib::Propagation::Stop
+		});
+		self.list.add_controller(keys);
 		// What needs the user is never hidden: out of view, the edge of the list says so.
 		let weak = Rc::downgrade(self);
 		scroller.vadjustment().connect_value_changed(move |_| {
@@ -236,32 +295,40 @@ impl Sidebar {
 		});
 	}
 
-	/// What is left of the first account with limits, at the foot of the list.
+	/// Leaves an entry out of the list, or takes it in again.
+	pub fn hide(&self, key: &str, is_hidden: bool) {
+		if is_hidden {
+			self.hidden.borrow_mut().insert(key.to_owned());
+		} else {
+			self.hidden.borrow_mut().remove(key);
+		}
+		self.refresh();
+	}
+
+	/// Each provider in use, at the foot of the list: what is left for the sessions, and when it is full again.
 	pub fn show_usage(&self, usage: &Usage) {
 		while let Some(child) = self.usage.first_child() {
 			self.usage.remove(&child);
 		}
-		let limits: Vec<&Limit> = usage.accounts.iter().find(|account| account.limits.iter().any(|limit| limit.left.is_some())).map_or_else(Vec::new, |account| {
-			account.limits.iter().filter(|limit| limit.left.is_some() && limit.family.is_none()).take(2).collect()
-		});
-		self.usage.set_visible(!limits.is_empty());
-		for limit in limits {
+		let lines = usage.in_use();
+		if let Some(button) = self.usage.parent() {
+			button.set_visible(!lines.is_empty());
+		}
+		for (at, (provider, limit, accounts)) in lines.into_iter().enumerate() {
 			let left = limit.left.unwrap_or(0.0);
-			let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-			let label = line_label(&limit.label, &["label"]);
-			label.set_width_chars(5);
-			row.append(&label);
-			let bar = gtk::LevelBar::builder().min_value(0.0).max_value(100.0).value(left).hexpand(true).valign(gtk::Align::Center).build();
-			bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_LOW));
-			bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_HIGH));
-			bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_FULL));
-			if left < 20.0 {
-				bar.add_css_class("low");
-			}
-			bar.set_tooltip_text(Some(&format!("{left:.0}% left")));
-			row.append(&bar);
-			row.append(&line_label(&limit.resets_at.map(resets).unwrap_or_default(), &["left"]));
-			self.usage.append(&row);
+			let name = provider_name(provider);
+			let label = line_label(&name, &["label"]);
+			label.set_width_chars(7);
+			self.usage.attach(&label, 0, at as i32, 1, 1);
+			self.usage.attach(&bar(left), 1, at as i32, 1, 1);
+			let percent = line_label(&format!("{left:.0}%"), &["left"]);
+			percent.set_xalign(1.0);
+			self.usage.attach(&percent, 2, at as i32, 1, 1);
+			let until = line_label(&limit.resets_at.map(resets).unwrap_or_default(), &["left"]);
+			until.set_xalign(1.0);
+			self.usage.attach(&until, 3, at as i32, 1, 1);
+			let best = if accounts > 1 { format!(", the best of {accounts} accounts") } else { String::new() };
+			label.set_tooltip_text(Some(&format!("{name}: {left:.0}% left of {}{best}", limit.label)));
 		}
 	}
 
@@ -294,7 +361,11 @@ impl Sidebar {
 	pub fn refresh(&self) {
 		let computers = self.computers.borrow().clone();
 		let per_computer = computers.iter().map(|computer| rows(&computer.sessions(), &computer.terminals(), computer.home().as_deref(), Some(&computer.seen()))).collect();
-		let entries: Vec<Entry> = merged(per_computer).into_iter().map(|(at, row)| Entry { computer: computers[at].clone(), row }).collect();
+		let entries: Vec<Entry> = merged(per_computer)
+			.into_iter()
+			.map(|(at, row)| Entry { computer: computers[at].clone(), row })
+			.filter(|entry| !self.hidden.borrow().contains(&entry.key()))
+			.collect();
 		self.update_computers(&computers);
 		self.update_updates(&computers);
 		let name = match computers.as_slice() {
@@ -324,7 +395,7 @@ impl Sidebar {
 			let row = match known {
 				Some(row) => row,
 				None => {
-					let row = Rc::new(row_widgets(entry));
+					let row = row_widgets(entry, &self.on_act);
 					row.row.set_widget_name(&order.to_string());
 					self.widgets.borrow_mut().insert(key.clone(), row.clone());
 					self.list.append(&row.row);
@@ -409,21 +480,12 @@ impl Sidebar {
 			if open.as_deref() == Some(entry.key().as_str()) {
 				button.add_css_class("open");
 			}
-			let on_open = self.on_open.clone();
+			let on_act = self.on_act.clone();
 			let entry = entry.clone();
-			button.connect_clicked(move |_| on_open(&entry));
+			button.connect_clicked(move |_| on_act(&entry, Act::Open));
 			self.slim_tiles.append(&button);
 		}
 	}
-}
-
-/// When a limit is full again: in a span within a day, else the day.
-fn resets(at: f64) -> String {
-	let seconds = at / 1000.0 - now();
-	if seconds < 86_400.0 {
-		return omoi_core::text::span(seconds.max(0.0) as i64);
-	}
-	glib::DateTime::from_unix_local(at as i64 / 1000).and_then(|time| time.format("%a")).map(|day| day.to_string()).unwrap_or_default()
 }
 
 /// A computer as the sidebar lists it when there are several: how it is reached, and why not when it is away, with a
@@ -470,7 +532,7 @@ fn tile_label(entry: &Entry) -> gtk::Label {
 	tile
 }
 
-fn row_widgets(entry: &Entry) -> RowWidgets {
+fn row_widgets(entry: &Entry, on_act: &Rc<dyn Fn(&Entry, Act)>) -> Rc<RowWidgets> {
 	let row = gtk::ListBoxRow::new();
 	let grid = gtk::Grid::builder().column_spacing(9).row_spacing(1).build();
 	let tile = tile_label(entry);
@@ -488,13 +550,19 @@ fn row_widgets(entry: &Entry) -> RowWidgets {
 	let line = line_label("", &["entry-line"]);
 	let place = Place::new(&["entry-line", "place"]);
 	place.set_hexpand(true);
+	// The age gives way to the × while the pointer is on the row.
+	let close = gtk::Button::builder().icon_name("window-close-symbolic").css_classes(["flat", "circular", "close-entry"]).valign(gtk::Align::Center).build();
+	close.set_tooltip_text(Some(if entry.row.session.is_some() { "End this session (Delete); it can be resumed. Undo for a few seconds." } else { "Close this terminal (Delete). Undo for a few seconds." }));
+	let end = gtk::Stack::builder().hhomogeneous(false).halign(gtk::Align::End).build();
+	end.add_named(&age_label, Some("age"));
+	end.add_named(&close, Some("close"));
 	let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 	top.append(&name);
 	top.append(&sign);
 	if entry.row.session.is_some() {
 		let spacer = gtk::Box::builder().hexpand(true).build();
 		top.append(&spacer);
-		top.append(&age_label);
+		top.append(&end);
 		let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 		bottom.append(&tag);
 		bottom.append(&line);
@@ -508,14 +576,86 @@ fn row_widgets(entry: &Entry) -> RowWidgets {
 		name.set_width_chars(TERMINAL_NAME);
 		name.set_max_width_chars(TERMINAL_NAME);
 		sign.set_visible(false);
-		for part in [tag.upcast_ref::<gtk::Widget>(), line.upcast_ref(), place.upcast_ref(), age_label.upcast_ref()] {
+		for part in [tag.upcast_ref::<gtk::Widget>(), line.upcast_ref(), place.upcast_ref(), end.upcast_ref()] {
 			top.append(part);
 		}
 		grid.attach(&mark, 0, 0, 1, 1);
 		grid.attach(&top, 1, 0, 1, 1);
 	}
 	row.set_child(Some(&grid));
-	RowWidgets { row, tile, name, sign, age: age_label, tag, line, place, entry: RefCell::new(entry.clone()) }
+	let widgets = Rc::new(RowWidgets { row, tile, name, sign, age: age_label, tag, line, place, entry: RefCell::new(entry.clone()) });
+	let act = |act: Act| {
+		let (weak, on_act) = (Rc::downgrade(&widgets), on_act.clone());
+		move || {
+			if let Some(widgets) = weak.upgrade() {
+				let entry = widgets.entry.borrow().clone();
+				on_act(&entry, act);
+			}
+		}
+	};
+	let run = act(Act::Close);
+	close.connect_clicked(move |_| run());
+	let pointer = gtk::EventControllerMotion::new();
+	let (enters, leaves) = (end.clone(), end);
+	pointer.connect_enter(move |_, _, _| enters.set_visible_child_name("close"));
+	pointer.connect_leave(move |_| leaves.set_visible_child_name("age"));
+	widgets.row.add_controller(pointer);
+	// What else can be done with it, under the right button.
+	let actions = gio::SimpleActionGroup::new();
+	for (name, what) in [("open", Act::Open), ("beside", Act::Beside), ("below", Act::Below), ("terminal", Act::Terminal), ("stop", Act::Stop), ("close", Act::Close)] {
+		let action = gio::SimpleAction::new(name, None);
+		let run = act(what);
+		action.connect_activate(move |_, _| run());
+		actions.add_action(&action);
+	}
+	widgets.row.insert_action_group("entry", Some(&actions));
+	let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+	let weak = Rc::downgrade(&widgets);
+	click.connect_pressed(move |_, _, x, y| {
+		let Some(widgets) = weak.upgrade() else { return };
+		let popover = gtk::PopoverMenu::from_model(Some(&menu(&widgets.entry.borrow())));
+		popover.set_parent(&widgets.row);
+		popover.set_has_arrow(false);
+		popover.set_halign(gtk::Align::Start);
+		popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+		// It goes with the row's parent only once its choice ran.
+		popover.connect_closed(|popover| {
+			let popover = popover.clone();
+			glib::idle_add_local_once(move || popover.unparent());
+		});
+		popover.popup();
+	});
+	widgets.row.add_controller(click);
+	// Dropped on a part's edge, it opens beside it there; in its middle, in its place.
+	let drag = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
+	let weak = Rc::downgrade(&widgets);
+	drag.connect_prepare(move |drag, x, y| {
+		let widgets = weak.upgrade()?;
+		drag.set_icon(Some(&gtk::WidgetPaintable::new(Some(&widgets.row))), x as i32, y as i32);
+		Some(gdk::ContentProvider::for_value(&crate::deck::Dragged(widgets.entry.borrow().key()).to_value()))
+	});
+	widgets.row.add_controller(drag);
+	widgets
+}
+
+fn menu(entry: &Entry) -> gio::Menu {
+	let menu = gio::Menu::new();
+	let opens = gio::Menu::new();
+	opens.append(Some("Open"), Some("entry.open"));
+	opens.append(Some("Open Beside"), Some("entry.beside"));
+	opens.append(Some("Open Below"), Some("entry.below"));
+	let session = entry.row.session.as_ref();
+	if session.is_some() && entry.row.terminal.is_some() {
+		opens.append(Some("Show Its Terminal"), Some("entry.terminal"));
+	}
+	menu.append_section(None, &opens);
+	let ends = gio::Menu::new();
+	if session.is_some_and(|session| session.status == Status::Working && session.controllable) {
+		ends.append(Some("Stop"), Some("entry.stop"));
+	}
+	ends.append(Some(if session.is_some() { "End Session" } else { "Close Terminal" }), Some("entry.close"));
+	menu.append_section(None, &ends);
+	menu
 }
 
 /// `tag` names the computer on rows of every computer but the first.

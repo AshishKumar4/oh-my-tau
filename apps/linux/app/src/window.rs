@@ -14,14 +14,17 @@ use crate::computer::{Change, Computer};
 use crate::deck::{Deck, Part};
 use crate::look;
 use crate::settings::Settings;
-use crate::sidebar::{Entry, Sidebar};
-use crate::{new_session, palette, prefs};
+use crate::closing::Closing;
+use crate::new::Kind;
+use crate::sidebar::{Act, Entry, Sidebar};
+use crate::{accounts, new, palette, prefs};
 
 pub struct Window {
 	pub window: adw::ApplicationWindow,
 	split: adw::OverlaySplitView,
 	sidebar: Rc<Sidebar>,
 	deck: Rc<Deck>,
+	closing: Rc<Closing>,
 	toasts: adw::ToastOverlay,
 	/// The computers, in the order the owner gave them; the owner can change them while the app runs.
 	computers: RefCell<Vec<Rc<Computer>>>,
@@ -70,11 +73,19 @@ impl Window {
 		let window = adw::ApplicationWindow::builder().application(app).title("Omoi").default_width(1320).default_height(860).build();
 		window.add_css_class("omoi");
 		let window_holder: Rc<RefCell<Option<std::rc::Weak<Window>>>> = Rc::default();
-		let on_open: Rc<dyn Fn(&Entry)> = {
+		let on_act: Rc<dyn Fn(&Entry, Act)> = {
 			let holder = window_holder.clone();
-			Rc::new(move |entry: &Entry| {
+			Rc::new(move |entry: &Entry, act: Act| {
 				if let Some(window) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-					window.open(entry);
+					window.act(entry, act);
+				}
+			})
+		};
+		let on_usage: Rc<dyn Fn()> = {
+			let holder = window_holder.clone();
+			Rc::new(move || {
+				if let Some(window) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+					window.show_usage();
 				}
 			})
 		};
@@ -82,7 +93,7 @@ impl Window {
 			let holder = window_holder.clone();
 			Rc::new(move || {
 				if let Some(window) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-					window.new_session();
+					window.show_new(Kind::Session);
 				}
 			})
 		};
@@ -90,7 +101,8 @@ impl Window {
 			let split = split.clone();
 			Rc::new(move || split.set_show_sidebar(true))
 		};
-		let sidebar = Sidebar::new(on_open, on_new, show_full);
+		let sidebar = Sidebar::new(on_act, on_new, on_usage, show_full);
+		let closing = Closing::new(&toasts, &sidebar);
 		let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
 		content.append(&sidebar.slim);
 		content.append(&deck.root);
@@ -103,7 +115,7 @@ impl Window {
 		narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
 		window.add_breakpoint(narrow);
 
-		let this = Rc::new(Window { window, split, sidebar, deck, toasts, computers: RefCell::new(computers.clone()), settings, usage_at: std::cell::Cell::new(None), leaving: std::cell::Cell::new(false), starts: std::cell::Cell::new(0), standing: RefCell::default() });
+		let this = Rc::new(Window { window, split, sidebar, deck, closing, toasts, computers: RefCell::new(computers.clone()), settings, usage_at: std::cell::Cell::new(None), leaving: std::cell::Cell::new(false), starts: std::cell::Cell::new(0), standing: RefCell::default() });
 		*window_holder.borrow_mut() = Some(Rc::downgrade(&this));
 		this.sidebar.set_computers(&computers);
 		for computer in &computers {
@@ -111,6 +123,7 @@ impl Window {
 		}
 		let sidebar = Rc::downgrade(&this.sidebar);
 		let shows = Rc::downgrade(&this);
+		let listed = Rc::downgrade(&this.sidebar);
 		let opens = Rc::downgrade(&this);
 		this.deck.set_window(crate::deck::Window {
 			focused: Rc::new(move |key| {
@@ -127,6 +140,7 @@ impl Window {
 					window.sidebar.focus();
 				}
 			}),
+			entry: Rc::new(move |key| listed.upgrade()?.entries().into_iter().find(|entry| entry.key() == key)),
 		});
 		this.split.set_show_sidebar(!this.settings.borrow().slim);
 		this.connect_slim();
@@ -145,6 +159,7 @@ impl Window {
 			if this.leaving.get() {
 				return glib::Propagation::Proceed;
 			}
+			this.closing.undo_all();
 			// The window waits, without holding up the app, until everything written is on disk. It takes nothing new
 			// meanwhile, so that what it waits for is all there is; staying gives the keys back where they were.
 			let focused = gtk::prelude::GtkWindowExt::focus(window);
@@ -354,7 +369,7 @@ impl Window {
 	fn ask_usage(self: &Rc<Self>) {
 		self.usage_at.set(Some(std::time::Instant::now()));
 		let Some(first) = self.computers.borrow().first().cloned() else { return };
-		let call = first.ask::<omoi_core::hub::Usage>(&omoi_core::hub::Request::Usage);
+		let call = first.ask::<omoi_core::accounts::Usage>(&omoi_core::hub::Request::Usage);
 		let weak = Rc::downgrade(self);
 		glib::spawn_future_local(async move {
 			let (Ok(usage), Some(window)) = (call.await, weak.upgrade()) else { return };
@@ -397,6 +412,43 @@ impl Window {
 		}
 	}
 
+	fn act(self: &Rc<Self>, entry: &Entry, act: Act) {
+		match act {
+			Act::Open => self.open(entry),
+			Act::Beside | Act::Below => {
+				let part = self.deck.split(if act == Act::Beside { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical });
+				self.deck.open_in(&part, entry);
+			}
+			Act::Terminal => {
+				self.open(entry);
+				if !self.deck.focused().is_terminal() {
+					self.deck.switch();
+				}
+			}
+			Act::Stop => {
+				let Some(session) = &entry.row.session else { return };
+				let (weak, computer, pid) = (Rc::downgrade(self), entry.computer.clone(), session.pid);
+				glib::spawn_future_local(async move {
+					if let (Err(failure), Some(window)) = (computer.call(pid, &omp_rpc::AbortCommand {}, false).await, weak.upgrade()) {
+						window.toast(&failure.to_string());
+					}
+				});
+			}
+			Act::Close => self.closing.close(entry),
+		}
+	}
+
+	/// What is left of every account of the computer with the keys, and the ways to change which one sessions use.
+	fn show_usage(self: &Rc<Self>) {
+		let Some(computer) = self.computers.borrow().get(self.focused_computer()).cloned() else { return };
+		let (weak, shown) = (Rc::downgrade(self), computer.clone());
+		accounts::present(&self.window, &computer, Rc::new(move |usage| {
+			if let Some(window) = weak.upgrade().filter(|window| window.is_first(&shown)) {
+				window.sidebar.show_usage(usage);
+			}
+		}));
+	}
+
 	fn toggle_sidebar(&self) {
 		let show = !self.split.shows_sidebar();
 		self.split.set_show_sidebar(show);
@@ -411,18 +463,34 @@ impl Window {
 		focused.and_then(|computer| self.computers.borrow().iter().position(|other| Rc::ptr_eq(other, &computer))).unwrap_or(0)
 	}
 
-	pub fn new_session(self: &Rc<Self>) {
-		// The part it opens in is the one that had the keys when it was asked for, while it shows what it showed then.
-		let part = Rc::downgrade(&self.deck.focused());
-		let showed = self.deck.focused().key();
-		let weak = Rc::downgrade(self);
-		let started: Rc<dyn Fn(Rc<Computer>, i64)> = Rc::new(move |computer, pid| {
-			if let (Some(window), Some(part)) = (weak.upgrade(), part.upgrade()) {
-				window.open_started(computer, pid, &part, showed.clone());
+	/// The panel of what is new; it opens in the part that had the keys when it was asked for.
+	fn show_new(self: &Rc<Self>, kind: Kind) {
+		let part = self.deck.focused();
+		let showed = part.key();
+		let first = self.focused_computer();
+		let folder = self.focused_folder().map(|(_, cwd)| cwd);
+		let (weak, part) = (Rc::downgrade(self), Rc::downgrade(&part));
+		new::present(&self.window, new::Asked { computers: self.computers(), first, kind, folder }, move |start| {
+			let (Some(window), Some(part)) = (weak.upgrade(), part.upgrade()) else { return };
+			match start.kind {
+				Kind::Terminal => window.start_terminal(&part, start.computer, start.cwd),
+				Kind::Session => window.start_session(&part, showed.clone(), start),
 			}
 		});
-		let toast = self.toaster();
-		new_session::present(&self.window, &self.computers(), self.focused_computer(), started, toast);
+	}
+
+	fn start_session(self: &Rc<Self>, part: &Rc<Part>, showed: Option<String>, start: new::Start) {
+		let new::Start { computer, cwd, session_id, .. } = start;
+		let call = computer.ask::<omoi_core::hub::Started>(&omoi_core::hub::Request::Start { cwd, session_id });
+		let (weak, part) = (Rc::downgrade(self), Rc::downgrade(part));
+		glib::spawn_future_local(async move {
+			let started = call.await;
+			let (Some(window), Some(part)) = (weak.upgrade(), part.upgrade()) else { return };
+			match started {
+				Ok(started) => window.open_started(computer, started.pid, &part, showed),
+				Err(failure) => window.toast(&failure.to_string()),
+			}
+		});
 	}
 
 	/// The folder of what the focused part shows, where a new terminal or session starts.
@@ -549,10 +617,10 @@ impl Window {
 		let weak = Rc::downgrade(self);
 		let new: Rc<dyn Fn()> = Rc::new(move || {
 			if let Some(window) = weak.upgrade() {
-				window.new_session();
+				window.show_new(Kind::Session);
 			}
 		});
-		palette::present(&self.window, self.sidebar.entries(), vec![("New session".to_owned(), new)], open);
+		palette::present(&self.window, self.sidebar.entries(), vec![("New session or terminal".to_owned(), new)], open);
 	}
 
 	/// The entry `by` places after the one open, or the first.
@@ -583,7 +651,8 @@ impl Window {
 
 	fn install_actions(self: &Rc<Self>) {
 		let actions: Vec<(&str, Box<dyn Fn(&Rc<Window>)>)> = vec![
-			("new-session", Box::new(|window: &Rc<Window>| window.new_session())),
+			("new-session", Box::new(|window: &Rc<Window>| window.show_new(Kind::Session))),
+			("usage", Box::new(|window: &Rc<Window>| window.show_usage())),
 			("find", Box::new(|window: &Rc<Window>| window.find())),
 			("new-terminal", Box::new(|window: &Rc<Window>| window.new_terminal())),
 			("switch", Box::new(|window: &Rc<Window>| window.deck.switch())),
@@ -680,8 +749,9 @@ pub fn shortcuts_dialog() -> adw::ShortcutsDialog {
 		(
 			"Sessions and terminals",
 			&[
-				("New session", "<Control><Shift>n"),
-				("New terminal", "<Control><Shift>t"),
+				("New session or terminal", "<Control><Shift>n"),
+				("New terminal in this folder", "<Control><Shift>t"),
+				("Close the entry", "Delete"),
 				("Find and go to anything", "<Control>k"),
 				("Entry 1 to 9", "<Alt>1...<Alt>9"),
 				("Next entry", "<Control>Page_Down"),

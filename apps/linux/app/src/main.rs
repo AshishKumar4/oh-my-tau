@@ -1,6 +1,8 @@
 //! Omoi for Linux: every session and terminal of your computers in one window.
 
+mod accounts;
 mod chat;
+mod closing;
 mod computer;
 mod conversation;
 mod copy;
@@ -9,7 +11,7 @@ mod early;
 mod link;
 mod look;
 mod markdown;
-mod new_session;
+mod new;
 mod observers;
 mod palette;
 mod pane;

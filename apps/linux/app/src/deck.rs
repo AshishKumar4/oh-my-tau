@@ -23,6 +23,43 @@ use crate::settings::Detail;
 use crate::sidebar::Entry;
 use crate::terminal::{Around, TerminalView};
 
+/// What is dragged to a part: an entry by its key, from its row or from the part that shows it.
+#[derive(Debug, Clone, glib::Boxed)]
+#[boxed_type(name = "OmoiDragged")]
+pub struct Dragged(pub String);
+
+/// Where in a part something is dropped: at an edge it opens beside it, in the middle in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+	Left,
+	Right,
+	Up,
+	Down,
+	Middle,
+}
+
+impl Side {
+	/// The edge nearest to a point, in the outer third.
+	fn of(x: f64, y: f64, width: f64, height: f64) -> Side {
+		if width <= 0.0 || height <= 0.0 {
+			return Side::Middle;
+		}
+		let edges = [(Side::Left, x / width), (Side::Right, 1.0 - x / width), (Side::Up, y / height), (Side::Down, 1.0 - y / height)];
+		edges.into_iter().min_by(|(_, a), (_, b)| a.total_cmp(b)).filter(|(_, share)| *share < 0.3).map_or(Side::Middle, |(side, _)| side)
+	}
+
+	/// How it splits the part, and whether what is dropped comes first.
+	fn split(self) -> Option<(gtk::Orientation, bool)> {
+		match self {
+			Side::Left => Some((gtk::Orientation::Horizontal, true)),
+			Side::Right => Some((gtk::Orientation::Horizontal, false)),
+			Side::Up => Some((gtk::Orientation::Vertical, true)),
+			Side::Down => Some((gtk::Orientation::Vertical, false)),
+			Side::Middle => None,
+		}
+	}
+}
+
 pub enum Content {
 	Empty,
 	Conversation(Rc<ConversationView>),
@@ -143,7 +180,11 @@ impl Part {
 		let handle = gtk::WindowHandle::builder().child(&head).build();
 		let slot = adw::Bin::builder().vexpand(true).hexpand(true).build();
 		root.append(&handle);
-		root.append(&slot);
+		// Where what is dragged over it would open.
+		let hint = gtk::Box::builder().css_classes(["drop-hint"]).visible(false).can_target(false).build();
+		let over = gtk::Overlay::builder().child(&slot).vexpand(true).hexpand(true).build();
+		over.add_overlay(&hint);
+		root.append(&over);
 		let part = Rc::new(Part {
 			root,
 			head,
@@ -177,6 +218,48 @@ impl Part {
 			}
 		});
 		part.root.add_controller(click);
+		let drop = gtk::DropTarget::new(Dragged::static_type(), gdk::DragAction::COPY);
+		// Before what the part shows: a message field or a terminal takes other drops, not these.
+		drop.set_propagation_phase(gtk::PropagationPhase::Capture);
+		let (shown, room) = (hint.clone(), over.clone());
+		drop.connect_motion(move |_, x, y| {
+			let (width, height) = (f64::from(room.width()), f64::from(room.height()));
+			let (across, down) = (room.width() / 2, room.height() / 2);
+			let [start, end, top, bottom] = match Side::of(x, y, width, height) {
+				Side::Left => [0, across, 0, 0],
+				Side::Right => [across, 0, 0, 0],
+				Side::Up => [0, 0, 0, down],
+				Side::Down => [0, 0, down, 0],
+				Side::Middle => [0; 4],
+			};
+			shown.set_margin_start(start);
+			shown.set_margin_end(end);
+			shown.set_margin_top(top);
+			shown.set_margin_bottom(bottom);
+			shown.set_visible(true);
+			gdk::DragAction::COPY
+		});
+		let shown = hint.clone();
+		drop.connect_leave(move |_| shown.set_visible(false));
+		let (weak_deck, weak_part, room) = (Rc::downgrade(deck), Rc::downgrade(&part), over.clone());
+		drop.connect_drop(move |_, value, x, y| {
+			hint.set_visible(false);
+			let (Some(deck), Some(part), Ok(Dragged(key))) = (weak_deck.upgrade(), weak_part.upgrade(), value.get::<Dragged>()) else { return false };
+			let side = Side::of(x, y, f64::from(room.width()), f64::from(room.height()));
+			// Once the drop is over: the part it came from can go with it.
+			glib::idle_add_local_once(move || deck.drop(&part, side, &key));
+			true
+		});
+		over.add_controller(drop);
+		// By its tile a part goes to another place, as a row of the sidebar does.
+		let drag = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
+		let weak_part = Rc::downgrade(&part);
+		drag.connect_prepare(move |drag, x, y| {
+			let part = weak_part.upgrade()?;
+			drag.set_icon(Some(&gtk::WidgetPaintable::new(Some(&part.head))), x as i32, y as i32);
+			Some(gdk::ContentProvider::for_value(&Dragged(part.key()?).to_value()))
+		});
+		part.tile.add_controller(drag);
 		let (weak_deck, weak_part) = (Rc::downgrade(deck), Rc::downgrade(&part));
 		close.connect_clicked(move |_| {
 			if let (Some(deck), Some(part)) = (weak_deck.upgrade(), weak_part.upgrade()) {
@@ -350,16 +433,17 @@ impl Node {
 		}
 	}
 
-	/// Puts `new` beside `at`.
-	fn split(&mut self, at: &Rc<Part>, new: Rc<Part>, orientation: gtk::Orientation) -> bool {
+	/// Puts `new` beside `at`, before or after it.
+	fn split(&mut self, at: &Rc<Part>, new: &Rc<Part>, orientation: gtk::Orientation, before: bool) -> bool {
 		match self {
 			Node::Leaf(part) if Rc::ptr_eq(part, at) => {
-				let old = std::mem::replace(self, Node::Leaf(new.clone()));
-				*self = Node::Split(orientation, Box::new(old), Box::new(Node::Leaf(new)));
+				let old = Box::new(std::mem::replace(self, Node::Leaf(new.clone())));
+				let new = Box::new(Node::Leaf(new.clone()));
+				*self = if before { Node::Split(orientation, new, old) } else { Node::Split(orientation, old, new) };
 				true
 			}
 			Node::Leaf(_) => false,
-			Node::Split(_, a, b) => a.split(at, new.clone(), orientation) || b.split(at, new, orientation),
+			Node::Split(_, a, b) => a.split(at, new, orientation, before) || b.split(at, new, orientation, before),
 		}
 	}
 
@@ -424,6 +508,8 @@ pub struct Window {
 	/// The entry the focused part shows, for the sidebar.
 	pub focused: Rc<dyn Fn(Option<String>)>,
 	pub show_sidebar: Rc<dyn Fn()>,
+	/// The entry of the list under that key.
+	pub entry: Rc<dyn Fn(&str) -> Option<Entry>>,
 }
 
 pub struct Deck {
@@ -709,13 +795,43 @@ impl Deck {
 
 	/// A new part beside the focused one.
 	pub fn split(self: &Rc<Self>, orientation: gtk::Orientation) -> Rc<Part> {
+		self.split_at(&self.focused(), orientation, false)
+	}
+
+	/// What is dropped on a part: at an edge it opens beside it there, in the middle in its place. A part that showed it
+	/// already gives it up.
+	fn drop(self: &Rc<Self>, at: &Rc<Part>, side: Side, key: &str) {
+		let parts = self.parts();
+		let from = parts.iter().find(|part| part.key().as_deref() == Some(key)).cloned();
+		// On itself nothing moves; and the part it was dropped on may be gone by now.
+		if from.as_ref().is_some_and(|from| Rc::ptr_eq(from, at)) || !parts.iter().any(|part| Rc::ptr_eq(part, at)) {
+			return;
+		}
+		let find = self.window.borrow().as_ref().map(|window| window.entry.clone());
+		let Some(entry) = find.and_then(|find| find(key)) else { return };
+		let as_terminal = from.as_ref().is_some_and(|from| from.is_terminal());
+		let target = match side.split() {
+			Some((orientation, before)) => self.split_at(at, orientation, before),
+			None => at.clone(),
+		};
+		if let Some(from) = from {
+			self.focus(&from, false);
+			self.close_focused();
+		}
+		self.focus(&target, false);
+		target.show(&entry, as_terminal, Arrival::default(), self);
+		self.heads();
+		self.tell_focus();
+		target.focus_content();
+	}
+
+	fn split_at(self: &Rc<Self>, at: &Rc<Part>, orientation: gtk::Orientation, before: bool) -> Rc<Part> {
 		if self.zoomed.replace(false) {
 			self.rebuild();
 		}
 		let new = Part::new(self);
-		let at = self.focused();
 		if let Some(tree) = self.tree.borrow_mut().as_mut() {
-			tree.split(&at, new.clone(), orientation);
+			tree.split(at, &new, orientation, before);
 		}
 		*self.focused.borrow_mut() = Some(new.clone());
 		self.rebuild();

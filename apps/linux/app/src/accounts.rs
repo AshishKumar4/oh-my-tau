@@ -2,10 +2,10 @@
 //! menu. Adding one goes through its provider's own steps right here.
 
 use std::cell::{Cell, RefCell};
-use std::ops::ControlFlow;
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
+use gtk::glib::ControlFlow;
 use gtk::{gio, glib};
 use omoi_core::accounts::{Account, Adding, Limit, Provider, Section, SignInStep, StepKind, Usage, provider_name};
 use omoi_core::hub::{Request, Way};
@@ -65,7 +65,8 @@ pub fn present(parent: &impl IsA<gtk::Widget>, computer: &Rc<Computer>, changed:
 	view.add_top_bar(&adw::HeaderBar::new());
 	let navigation = adw::NavigationView::new();
 	navigation.add(&adw::NavigationPage::new(&view, &format!("Usage on {}", computer.name())));
-	let toasts = adw::ToastOverlay::builder().child(&navigation).build();
+	let toasts = adw::ToastOverlay::new();
+	toasts.set_child(Some(&navigation));
 	let dialog = adw::Dialog::builder().title("Usage").content_width(560).content_height(720).child(&toasts).build();
 	let sheet = Rc::new(Sheet { computer: computer.clone(), navigation, page, groups: RefCell::default(), toasts, usage: RefCell::default(), providers: RefCell::default(), changed });
 	sheet.render();
@@ -360,11 +361,11 @@ impl AddPage {
 		add.show_start(None);
 		let weak = Rc::downgrade(&add);
 		sheet.computer.listen(move |change| {
-			let Some(add) = weak.upgrade() else { return ControlFlow::Break(()) };
+			let Some(add) = weak.upgrade() else { return ControlFlow::Break };
 			if *change == Change::SignIn {
 				add.show_steps();
 			}
-			ControlFlow::Continue(())
+			ControlFlow::Continue
 		});
 		// The page keeps it; going back before it is over calls the sign-in off.
 		let kept = RefCell::new(Some(add));

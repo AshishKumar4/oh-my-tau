@@ -658,3 +658,45 @@ button.try-again {
 toastoverlay > toast {
   margin-bottom: 96px;
 }
+
+/* What is dragged over a part would open here. */
+.drop-hint {
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  border: 2px solid var(--accent);
+  border-radius: 8px;
+}
+.close-entry {
+  min-width: 18px;
+  min-height: 18px;
+  padding: 0;
+  color: var(--quiet);
+}
+
+/* An account: its name and standing, then what is left of it. */
+.account {
+  padding: 6px 8px 10px 8px;
+}
+.account .limits {
+  margin: 2px 12px 0 44px;
+}
+.account .label,
+.account .left {
+  color: var(--quiet);
+  font-size: 0.88em;
+}
+.account levelbar trough {
+  min-height: 4px;
+  background-color: var(--line);
+  border-radius: 2px;
+}
+.account levelbar block.filled {
+  background-color: var(--accent);
+  border-radius: 2px;
+  min-height: 4px;
+}
+.account levelbar.low block.filled {
+  background-color: var(--warning);
+}
+.failed {
+  color: var(--bad);
+}
