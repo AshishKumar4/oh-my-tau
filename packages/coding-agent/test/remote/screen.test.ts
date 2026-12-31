@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { type CellAttributes, type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-picture";
 import { ScreenEncoder, STYLES_AT_MOST } from "../../src/remote/screen";
-import { windowsTest } from "../home/tmux-at";
+import { capturesWholeRows, windowsTest } from "../home/tmux-at";
 import { type Cell, type Line, ScreenClient } from "./screen-client";
 import { CLI, type Frame, Frames, Home, Wire } from "./wire";
 
@@ -38,10 +38,15 @@ function described(chars: string, width: number, attrs: Readonly<CellAttributes>
 
 /**
  * The rows `capture-pane` cannot write as tmux holds them: one with a tab tmux keeps as one cell, written as `\t`
- * without its width, and one with half a wide character left over, which it leaves out.
+ * without its width, one with half a wide character left over, which it leaves out, and, where it stops at the last
+ * cell written to ({@link capturesWholeRows}), one shorter than the pane.
  */
 function unwritable(rows: readonly string[], width: number): Set<number> {
-	return new Set(rows.flatMap((row, at) => (row.includes("\t") || (row && columnsOf(row) !== width) ? [at] : [])));
+	return new Set(
+		rows.flatMap((row, at) =>
+			row.includes("\t") || ((row || !capturesWholeRows) && columnsOf(row) !== width) ? [at] : [],
+		),
+	);
 }
 
 interface Found {
