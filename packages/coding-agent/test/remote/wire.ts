@@ -119,8 +119,8 @@ export abstract class Frames {
 	readonly #takers: { take: (frame: Frame) => boolean; handle: (frame: Frame) => void }[] = [];
 	#wake = Promise.withResolvers<void>();
 	#ended = false;
-	/** Every frame each way, in order, when asked to keep them. */
-	readonly log: { from: "client" | "hub"; frame: Frame }[] = [];
+	/** Every frame each way, in order, and when it went or came (`performance.now()`), when asked to keep them. */
+	readonly log: { from: "client" | "hub"; frame: Frame; at: number }[] = [];
 	readonly #keep: boolean;
 
 	constructor(keep = false) {
@@ -133,11 +133,11 @@ export abstract class Frames {
 	protected abstract why(): Promise<string>;
 
 	protected sent(frame: Frame): void {
-		if (this.#keep) this.log.push({ from: "client", frame });
+		if (this.#keep) this.log.push({ from: "client", frame, at: performance.now() });
 	}
 
 	protected heard(frame: Frame): void {
-		if (this.#keep) this.log.push({ from: "hub", frame });
+		if (this.#keep) this.log.push({ from: "hub", frame, at: performance.now() });
 		const answer = frame.t === "result" ? this.#answers.get(String(frame.id)) : undefined;
 		const taker = this.#takers.find(({ take }) => take(frame));
 		if (answer) answer.resolve(frame);

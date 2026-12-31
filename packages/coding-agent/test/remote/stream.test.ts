@@ -4,6 +4,7 @@
  */
 import { describe, expect } from "bun:test";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { STEP_MS } from "../../src/remote/view";
 import { until } from "../home/lab";
 import { Phone, Service } from "./phone";
 import { ScreenClient } from "./screen-client";
@@ -20,6 +21,19 @@ const ranOf = (n: number) => (frame: Frame) => isRecord(frame.ran) && frame.ran.
 /** Where in what the hub sent the first frame that `match` takes stands, after the client's frame `after`. */
 function heardAt(wire: Wire, after: number, match: (frame: Frame) => boolean): number {
 	return wire.log.findIndex((entry, at) => at > after && entry.from === "hub" && match(entry.frame));
+}
+
+/**
+ * Command `n`, which the client sent as the frame at `sent` of the log, and what showed it, `shows`: its outcome comes,
+ * once. The hub holds the views' steps while a command runs, for a step at most (STEP_MS), so that the screen is never
+ * more than a step late: of one the client heard back from within a step of sending it, which answered within a step of
+ * starting, the outcome stands before any step that shows what it did.
+ */
+async function toldOnce(wire: Wire, sent: number, n: number, shows: (frame: Frame) => boolean): Promise<void> {
+	await until(() => heardAt(wire, sent, ranOf(n)) >= 0, `the outcome of command ${n}`);
+	const told = heardAt(wire, sent, ranOf(n));
+	if (wire.log[told]!.at - wire.log[sent]!.at < STEP_MS) expect(told).toBeLessThan(heardAt(wire, sent, shows));
+	expect(wire.log.filter(entry => entry.from === "hub" && ranOf(n)(entry.frame))).toHaveLength(1);
 }
 
 describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream of what a client does", () => {
@@ -109,7 +123,7 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 	);
 
 	keysTest(
-		"tells a command's outcome before any step that shows what it did",
+		"tells a command's outcome once, and before any step that shows what it did when it answered within a step",
 		async () => {
 			await using home = new Home();
 			const pane = await home.shell();
@@ -123,20 +137,14 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 			let sent = wire.log.length;
 			view.send([{ c: "send-keys -l shown-after", n: 1 }], 0);
 			await view.until(() => view.text().some(line => line.includes("shown-after")));
-			const told = heardAt(wire, sent, ranOf(1));
-			expect(told).toBeGreaterThan(-1);
-			expect(told).toBeLessThan(
-				heardAt(wire, sent, frame => frame.v === "a" && JSON.stringify(frame).includes("shown-after")),
-			);
+			await toldOnce(wire, sent, 1, frame => frame.v === "a" && JSON.stringify(frame).includes("shown-after"));
 
 			// What the window looks like after it: the pane is half as high.
 			await view.quiet();
 			sent = wire.log.length;
 			view.send([{ c: "split-window", n: 2 }], 1);
 			await view.until(() => view.rows < 30);
-			const toldSplit = heardAt(wire, sent, ranOf(2));
-			expect(toldSplit).toBeGreaterThan(-1);
-			expect(toldSplit).toBeLessThan(heardAt(wire, sent, frame => frame.v === "a" && Array.isArray(frame.size)));
+			await toldOnce(wire, sent, 2, frame => frame.v === "a" && Array.isArray(frame.size));
 		},
 		60_000,
 	);
