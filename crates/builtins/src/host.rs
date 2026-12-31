@@ -2033,6 +2033,10 @@ impl Read for Stdin {
 			_ => self.file.read(buf),
 		}
 	}
+
+	fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+		crate::memory::read_to_end(self, buf)
+	}
 }
 
 /// Stdin as a [`Source`], opened on first use and kept in `slot`.

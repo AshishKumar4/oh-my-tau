@@ -463,7 +463,8 @@ impl Source {
 	///
 	/// # Errors
 	///
-	/// [`io::ErrorKind::OutOfMemory`] past `limit`, else the read error.
+	/// [`io::ErrorKind::OutOfMemory`] past `limit` or what memory is left
+	/// ([`crate::memory::hold`]), else the read error.
 	pub async fn read_to_end(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
 		let hint = self
 			.metadata
@@ -479,6 +480,7 @@ impl Source {
 			if count == 0 {
 				return Ok(total);
 			}
+			crate::memory::hold(buf.len(), count)?;
 			let room = limit - total;
 			if count > room {
 				buf.extend_from_slice(&chunk[..room]);

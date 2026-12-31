@@ -286,13 +286,31 @@ impl File for MemBuf {
 }
 
 /// A write-only growing buffer: the stdout of a command substitution.
-#[derive(Clone, Default)]
-pub struct Capture(Arc<Mutex<Vec<u8>>>);
+#[derive(Clone)]
+pub struct Capture(Arc<Mutex<Captured>>);
+
+/// What was written to a [`Capture`], or why it takes no more: it held as much
+/// as memory was left ([`omp_builtins::memory::hold`]).
+type Captured = Result<Vec<u8>, String>;
+
+impl Default for Capture {
+	fn default() -> Self {
+		Self::holding(Vec::new())
+	}
+}
 
 impl Capture {
+	fn holding(data: Vec<u8>) -> Self {
+		Self(Arc::new(Mutex::new(Ok(data))))
+	}
+
 	/// Take everything written so far.
-	pub fn take(&self) -> Vec<u8> {
-		std::mem::take(&mut *self.0.lock())
+	///
+	/// # Errors
+	///
+	/// Why it holds nothing: more was written than memory was left for.
+	pub fn take(&self) -> Result<Vec<u8>, String> {
+		std::mem::replace(&mut *self.0.lock(), Ok(Vec::new()))
 	}
 
 	/// Identity of the shared buffer.
@@ -302,7 +320,7 @@ impl Capture {
 
 	/// Image of the shared buffer.
 	pub fn image(&self) -> MemImage {
-		MemImage::Capture { data: self.0.lock().clone() }
+		MemImage::Capture { data: self.0.lock().clone().unwrap_or_default() }
 	}
 }
 
@@ -497,7 +515,7 @@ impl MemObj {
 			MemImage::Buf { data, pos } => {
 				Self::Buf(MemBuf { data: data.into(), pos: Arc::new(Mutex::new(pos)) })
 			},
-			MemImage::Capture { data } => Self::Capture(Capture(Arc::new(Mutex::new(data)))),
+			MemImage::Capture { data } => Self::Capture(Capture::holding(data)),
 		}
 	}
 
@@ -535,7 +553,17 @@ impl File for Capture {
 	}
 
 	fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		self.0.lock().extend_from_slice(buf);
+		let mut captured = self.0.lock();
+		let full = || io::Error::from(io::ErrorKind::OutOfMemory);
+		let Ok(data) = &mut *captured else {
+			return Poll::Ready(Err(full()));
+		};
+		if let Err(error) = omp_builtins::memory::hold(data.len(), buf.len()) {
+			// What it held goes at once: a part of the output is no value.
+			*captured = Err(error.to_string());
+			return Poll::Ready(Err(full()));
+		}
+		data.extend_from_slice(buf);
 		Poll::Ready(Ok(buf.len()))
 	}
 

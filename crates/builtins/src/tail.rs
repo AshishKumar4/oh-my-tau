@@ -850,6 +850,12 @@ mod chunks {
 		}
 	}
 	
+	/// One chunk more beside `chunks` that are kept, while memory is left: a line
+	/// without an end is kept whole.
+	fn hold<Chunk>(chunks: usize) -> io::Result<()> {
+		crate::memory::hold(chunks * size_of::<Chunk>(), size_of::<Chunk>())
+	}
+
 	/// An abstraction layer on top of [`BytesChunk`] mainly to simplify filling
 	/// only the needed amount of chunks. See also [`Self::fill`].
 	pub struct BytesChunkBuffer {
@@ -928,6 +934,7 @@ mod chunks {
 					chunk = first;
 					self.bytes -= chunk.bytes as u64;
 				} else {
+					hold::<BytesChunk>(self.chunks.len())?;
 					*chunk = BytesChunk::new();
 				}
 			}
@@ -1203,6 +1210,7 @@ mod chunks {
 	
 					self.lines -= chunk.lines as u64;
 				} else {
+					hold::<LinesChunk>(self.chunks.len())?;
 					*chunk = LinesChunk::new(self.delimiter);
 				}
 			}
