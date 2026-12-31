@@ -1117,12 +1117,9 @@ impl Conversation {
 			put(&mut entries, entry.clone());
 		}
 		self.has_more = if early.reset { early.has_more } else { known.has_more };
-		// What was heard of a reply before the connection broke is whole in the page.
-		let has_answer = entries.iter().rev().take_while(|entry| known.entries.iter().all(|known| known.id != entry.id)).any(|entry| entry.role() == Some("assistant"));
 		self.known = Some(known);
-		if has_answer {
-			self.set_reply(None);
-		}
+		// What was heard of a reply before the connection broke: the page has it whole, or is of another turn.
+		self.set_reply(None);
 		self.changes.push(Change::Entries(entries.clone()));
 		self.set_entries(entries, 0);
 	}
@@ -1419,7 +1416,8 @@ impl Conversation {
 		});
 	}
 
-	/// Puts the steps in the place of their stretch, where it still stands; false when these are not its steps, as from a
+	/// Puts the steps in the place of their stretch, where it still stands (in what shows alone, while the computer asks
+	/// the session); false when these are not its steps, as from a
 	/// computer that does not know stretches.
 	fn unfolded(&mut self, from: &str, to: &str, steps: &HistoryPage) -> bool {
 		let Some(at) = self.entries.iter().position(|entry| entry.id == from && entry.to.as_deref() == Some(to)) else { return false };
@@ -1427,12 +1425,6 @@ impl Conversation {
 		let last = steps.iter().rev().find(|entry| entry.role() != Some("toolResult"));
 		if steps.first().is_none_or(|entry| entry.id != from) || last.is_none_or(|entry| entry.to.as_deref().unwrap_or(&entry.id) != to) {
 			return false;
-		}
-		// Where the file's page shows, they stay in their place once the session answered.
-		for entries in self.early.iter_mut().map(|early| &mut early.entries).chain(self.known.iter_mut().map(|known| &mut known.entries)) {
-			if let Some(at) = entries.iter().position(|entry| entry.id == from && entry.to.as_deref() == Some(to)) {
-				entries.splice(at..=at, steps.iter().cloned());
-			}
 		}
 		let mut entries = std::mem::take(&mut self.entries);
 		entries.splice(at..=at, steps);
@@ -1451,7 +1443,7 @@ impl Conversation {
 
 	/// The page above `first`.
 	fn older(&mut self, first: &str, page: HistoryPage) {
-		if self.entries.first().map(|entry| entry.id.as_str()) != Some(first) {
+		if self.known.is_some() || self.entries.first().map(|entry| entry.id.as_str()) != Some(first) {
 			return;
 		}
 		let older: Vec<Entry> = page.entries.iter().filter_map(Entry::from_json).collect();
