@@ -22,6 +22,7 @@ pub mod rows;
 pub mod screen;
 pub mod step;
 pub mod stream;
+pub mod tally;
 pub mod text;
 pub mod theme;
 pub mod turn;

@@ -9293,11 +9293,19 @@ extension Wire {
 			public var limit: Int?
 			/// Entries as a phone draws them; `get_entry` has the whole one.
 			public var compact: Bool?
+			/// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+			public var tallies: Bool?
+			/// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+			public var from: String?
+			public var to: String?
 
-			public init(before: String? = nil, limit: Int? = nil, compact: Bool? = nil) {
+			public init(before: String? = nil, limit: Int? = nil, compact: Bool? = nil, tallies: Bool? = nil, from: String? = nil, to: String? = nil) {
 				self.before = before
 				self.limit = limit
 				self.compact = compact
+				self.tallies = tallies
+				self.from = from
+				self.to = to
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -9306,6 +9314,9 @@ extension Wire {
 				try object.encodeIfPresent(before, forKey: "before")
 				try object.encodeIfPresent(limit, forKey: "limit")
 				try object.encodeIfPresent(compact, forKey: "compact")
+				try object.encodeIfPresent(tallies, forKey: "tallies")
+				try object.encodeIfPresent(from, forKey: "from")
+				try object.encodeIfPresent(to, forKey: "to")
 			}
 		}
 
@@ -9334,11 +9345,14 @@ extension Wire {
 			public var limit: Int?
 			/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 			public var early: Bool?
+			/// As of `get_history_page`, for the page and every later one of this follow.
+			public var tallies: Bool?
 
-			public init(after: String? = nil, limit: Int? = nil, early: Bool? = nil) {
+			public init(after: String? = nil, limit: Int? = nil, early: Bool? = nil, tallies: Bool? = nil) {
 				self.after = after
 				self.limit = limit
 				self.early = early
+				self.tallies = tallies
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -9347,6 +9361,7 @@ extension Wire {
 				try object.encodeIfPresent(after, forKey: "after")
 				try object.encodeIfPresent(limit, forKey: "limit")
 				try object.encodeIfPresent(early, forKey: "early")
+				try object.encodeIfPresent(tallies, forKey: "tallies")
 			}
 		}
 

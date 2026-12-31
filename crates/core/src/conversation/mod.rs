@@ -20,7 +20,8 @@ use serde_json::{Map, Value};
 pub use self::sending::{EditError, InLine, Ours};
 use crate::copy::{Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled, kept_from};
 use crate::entry::Entry;
-use crate::rows::{Row, summary};
+use crate::rows::Row;
+use crate::tally::Tally;
 use crate::turn::{Turn, TurnBounds, Turns, Work};
 
 /// Why a command did not run.
@@ -223,8 +224,8 @@ pub enum Change {
 	/// The rows of the list from `from` on, in place of those there were: from the first row that is not as it was.
 	Rows { from: usize, rows: Vec<Row> },
 	/// The phase at `row`, the same phase still, from its item `from` on: what a step or thought added to it, or changed
-	/// at its end, without the items before. `summary` is the phase's, whole.
-	Items { row: usize, from: usize, items: Vec<Work>, summary: String },
+	/// at its end, without the items before. `tally` is the phase's, whole.
+	Items { row: usize, from: usize, items: Vec<Work>, tally: Tally },
 	/// What the app asked for under `request` ended so: told once for each request.
 	Answered { request: String, outcome: Outcome },
 }
@@ -315,6 +316,8 @@ enum Purpose {
 	Remove { submission: String, request: String },
 	/// The page above `first`, for the app's requests that came while it was on its way.
 	History { first: String, requests: Vec<String> },
+	/// The steps of the stretch that begins with entry `from`, for the app's request.
+	Steps { from: String, request: String },
 	/// The whole entry of the change `change`, which its cut entry could not tell of.
 	Whole { change: String },
 }
@@ -656,7 +659,7 @@ impl Conversation {
 	/// it is not shown; one closed before an answer would never tell the app.
 	pub fn is_settled(&self) -> bool {
 		let asked = |purpose: &Purpose| match purpose {
-			Purpose::Edit { .. } | Purpose::Remove { .. } => true,
+			Purpose::Edit { .. } | Purpose::Remove { .. } | Purpose::Steps { .. } => true,
 			Purpose::History { requests, .. } => !requests.is_empty(),
 			Purpose::Follow | Purpose::Prompt | Purpose::Whole { .. } => false,
 		};
@@ -908,7 +911,7 @@ impl Conversation {
 		// The session tells these again right after the answer, from the process it runs in now.
 		(self.agents_by_change, self.edits_allowed, self.removes_allowed, self.early) = (false, false, false, None);
 		let after = if self.entries.is_empty() { None } else { self.leaf.clone() };
-		self.call(Purpose::Follow, Command::Follow(FollowCommand { after, limit: None, early: Some(true) }));
+		self.call(Purpose::Follow, Command::Follow(FollowCommand { after, limit: None, early: Some(true), tallies: self.gap.is_none().then_some(true) }));
 	}
 
 	/// The computer would not follow it, or closed it right after: the next follow waits twice as long as the one before,
@@ -983,6 +986,16 @@ impl Conversation {
 				for request in requests {
 					self.answer_request(request, outcome.clone());
 				}
+			}
+			Purpose::Steps { from, request } => {
+				let outcome = match result.and_then(decoded::<GetHistoryPageCommand>) {
+					Ok(steps) => {
+						self.unfolded(&from, &steps);
+						Outcome::Done(true)
+					}
+					Err(failure) => Outcome::Failed(failure.to_string()),
+				};
+				self.answer_request(request, outcome);
 			}
 			Purpose::Whole { change } => {
 				self.resolving.remove(&change);
@@ -1149,7 +1162,7 @@ impl Conversation {
 			&& was_id == id
 		{
 			let from = was.iter().zip(items).take_while(|(was, now)| was == now).count();
-			self.changes.push(Change::Items { row: first + same, from, items: items[from..].to_vec(), summary: summary(items) });
+			self.changes.push(Change::Items { row: first + same, from, items: items[from..].to_vec(), tally: Tally::of(items) });
 			kept += 1;
 		}
 		let told: Vec<Row> = rows.split_off(kept);
@@ -1347,9 +1360,33 @@ impl Conversation {
 			return true;
 		}
 		let Some(first) = self.entries.first().map(|entry| entry.id.clone()) else { return false };
-		let command = GetHistoryPageCommand { before: Some(first.clone()), limit: Some(30), compact: Some(true) };
+		// What waits to be found in a gap is found by its entry: nothing of it is kept back.
+		let command = GetHistoryPageCommand { before: Some(first.clone()), limit: Some(30), compact: Some(true), tallies: self.gap.is_none().then_some(true), from: None, to: None };
 		self.loading_older = Some(self.call(Purpose::History { first, requests: request.into_iter().collect() }, Command::History(command)));
 		true
+	}
+
+	/// Loads the steps of the stretch `from` that the computer kept back, once the reader opens it: the last of them where
+	/// there are many, the rest again as a stretch. `request` is answered once they are there, or at once when they are.
+	pub fn unfold(&mut self, from: &str, request: String) {
+		self.input(|this| {
+			let to = this.entries.iter().find(|entry| entry.id == from).and_then(|entry| entry.to.clone());
+			let Some(to) = to.filter(|_| this.is_current) else { return this.answer_request(request, Outcome::Done(false)) };
+			let command = GetHistoryPageCommand { before: None, limit: None, compact: Some(true), tallies: Some(true), from: Some(from.to_owned()), to: Some(to) };
+			this.call(Purpose::Steps { from: from.to_owned(), request }, Command::History(command));
+		});
+	}
+
+	fn unfolded(&mut self, from: &str, steps: &HistoryPage) {
+		let Some(at) = self.entries.iter().position(|entry| entry.id == from && entry.tally.is_some()) else { return };
+		let steps: Vec<Entry> = steps.entries.iter().filter_map(Entry::from_json).collect();
+		if steps.is_empty() {
+			return;
+		}
+		let mut entries = std::mem::take(&mut self.entries);
+		entries.splice(at..=at, steps);
+		self.changes.push(Change::Entries(entries.clone()));
+		self.set_entries(entries, at);
 	}
 
 	/// Reads the pages between the newest one and the entry the app knew last before the break, so that what is waited

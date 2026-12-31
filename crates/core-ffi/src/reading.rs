@@ -129,11 +129,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use omoi_core::entry::{Facts, Job, NoticeFile, NoticeNote};
 use omoi_core::highlight::Language;
-use omoi_core::rows::{Row, summary};
+use omoi_core::rows::Row;
 use omoi_core::step::{Kind, Step};
+use omoi_core::tally::{ChangedFile, Tally};
 use omoi_core::turn::{Event, EventKind, Prompt, Turn, Work};
-
-use crate::FileEdit;
 
 /// What a step does, by its tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -349,6 +348,35 @@ pub enum TurnWork {
 	/// Something the model said along the way.
 	Said { id: String, text: String },
 	Event { event: TurnEvent },
+	/// Work the computer keeps back until the reader opens it, and what it adds up to: `Core::unfold` with `from` brings
+	/// its steps.
+	Kept { from: String, tally: WorkTally },
+}
+
+/// What a stretch of work adds up to: its one closed line.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct WorkTally {
+	/// "Ran 4 commands, edited 2 files".
+	pub words: String,
+	pub failed: i64,
+	/// The files that changed, each once.
+	pub changes: Vec<ChangedFile>,
+	/// What its last step was.
+	pub last: Option<StepKind>,
+	/// How long it took, once that is worth telling.
+	pub seconds: Option<f64>,
+}
+
+impl From<&Tally> for WorkTally {
+	fn from(tally: &Tally) -> Self {
+		Self {
+			words: tally.words(),
+			failed: tally.failed,
+			changes: tally.changes.clone(),
+			last: tally.kind().map(StepKind::from),
+			seconds: tally.seconds(),
+		}
+	}
 }
 
 impl From<&Work> for TurnWork {
@@ -358,6 +386,7 @@ impl From<&Work> for TurnWork {
 			Work::Step(step) => Self::Step { step: step.into() },
 			Work::Said { id, text } => Self::Said { id: id.clone(), text: text.clone() },
 			Work::Event(event) => Self::Event { event: event.into() },
+			Work::Kept(stretch) => Self::Kept { from: stretch.from.clone(), tally: (&stretch.tally).into() },
 		}
 	}
 }
@@ -379,7 +408,7 @@ impl From<&Prompt> for TurnPrompt {
 pub struct ReadTurn {
 	pub id: String,
 	pub prompt: Option<TurnPrompt>,
-	/// What its steps changed in files, in order, counted. Its work, with each change whole, is in the rows that show it:
+	/// The files its steps changed, each once, counted. Its work, with each change whole, is in the rows that show it:
 	/// a turn crosses again with each step, and a busy one has changed many files.
 	pub changes: Vec<ChangedFile>,
 	/// Its last step has no result yet.
@@ -395,26 +424,12 @@ impl From<&Turn> for ReadTurn {
 		Self {
 			id: turn.id.clone(),
 			prompt: turn.prompt.as_ref().map(TurnPrompt::from),
-			changes: steps().flat_map(|step| step.facts.changes.iter().flatten()).map(ChangedFile::from).collect(),
+			changes: Tally::of(&turn.work).changes,
 			awaits_result: steps().next_back().is_some_and(|step| step.result.is_none()),
 			started_at: turn.started_at.map(time),
 			ended_at: turn.ended_at.map(time),
 			cost: turn.cost,
 		}
-	}
-}
-
-/// What a step changed in a file, counted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
-pub struct ChangedFile {
-	pub path: Option<String>,
-	pub added: i64,
-	pub removed: i64,
-}
-
-impl From<&FileEdit> for ChangedFile {
-	fn from(edit: &FileEdit) -> Self {
-		Self { path: edit.path.clone(), added: edit.added, removed: edit.removed }
 	}
 }
 
@@ -440,7 +455,7 @@ pub enum ReadRow {
 	/// What the model said, wherever in its turn: its Markdown is read where it shows (`text_blocks`).
 	Text { id: String, text: String },
 	/// A phase: everything done and thought between two pieces of text, in order, and what it adds up to.
-	Work { id: String, items: Vec<TurnWork>, summary: String },
+	Work { id: String, items: Vec<TurnWork>, tally: WorkTally },
 }
 
 impl From<&Row> for ReadRow {
@@ -449,7 +464,7 @@ impl From<&Row> for ReadRow {
 			Row::Prompt { id, prompt } => Self::Prompt { id: id.clone(), prompt: prompt.into() },
 			Row::Thoughts { id, texts, is_newest } => Self::Thoughts { id: id.clone(), texts: texts.clone(), is_newest: *is_newest },
 			Row::Text { id, text } => Self::Text { id: id.clone(), text: text.clone() },
-			Row::Work { id, items } => Self::Work { id: id.clone(), items: items.iter().map(TurnWork::from).collect(), summary: summary(items) },
+			Row::Work { id, items } => Self::Work { id: id.clone(), items: items.iter().map(TurnWork::from).collect(), tally: (&Tally::of(items)).into() },
 			Row::Past { .. } => unreachable!("the apps' rows fold no turn"),
 		}
 	}

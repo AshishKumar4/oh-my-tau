@@ -207,6 +207,71 @@ it("shows each call with the result of the branch walked, also when a page start
 	cold.close();
 });
 
+it("sends hours of steps between two words as what they add up to, and the steps when asked", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("session.jsonl");
+	const lines = [user(null, "Go")];
+	const add = (entry: { id: string; json: string }) => lines.push(entry);
+	const last = () => lines.at(-1)!.id;
+	let calls = 0;
+	/** Messages of two calls each, whose results come in the other order. */
+	const work = (messages: number) => {
+		for (let n = 0; n < messages; n++) {
+			const [one, two] = [`w${calls++}`, `w${calls++}`];
+			add(reply(last(), { type: "thinking", thinking: `about ${one}` }, call(one), call(two)));
+			add(result(last(), two));
+			add(result(last(), one));
+		}
+	};
+	work(700);
+	add(reply(last(), text("Found it")));
+	work(2);
+	add(reply(last(), text("Fixing it")));
+	// One message of hundreds of blocks, as some providers write an hour of work.
+	const long = Array.from({ length: 300 }, (_, index) => `l${index}`);
+	add(reply(last(), ...long.flatMap(id => [{ type: "thinking", thinking: `about ${id}` }, call(id)])));
+	for (const id of long) add(result(last(), id));
+	work(300);
+	await write(file, lines);
+
+	const transcript = new Transcript(file);
+	const all = async (options: { tallies?: boolean }) => {
+		const pages = [await transcript.page(options)];
+		while (pages[0]!.hasMore)
+			pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id), options))!);
+		return { pages: pages.length, entries: pages.flatMap(page => page.entries) };
+	};
+	const whole = await all({});
+	const { pages, entries } = await all({ tallies: true });
+	expect(pages).toBe(1);
+	expect(JSON.stringify(entries).length).toBeLessThan(20_000);
+	// The words, the steps between the first two, and the newest come as they are.
+	const stretches = entries.filter(entry => entry.type === "steps");
+	expect(stretches).toHaveLength(2);
+	expect(words(entries.filter(entry => entry.type !== "steps")).slice(0, 8)).toEqual([
+		"Go",
+		"Found it",
+		"about w1400+w1400+w1401",
+		"=w1400",
+		"=w1401",
+		"about w1402+w1402+w1403",
+		"=w1402",
+		"=w1403",
+	]);
+	expect(words(entries.slice(-1))).toEqual(words(whole.entries.slice(-1)));
+
+	// Opened again and again, each stretch brings its steps: every entry, in its order, once.
+	for (let at: number; (at = entries.findLastIndex(entry => entry.type === "steps")) >= 0;) {
+		const { id, to } = entries[at] as { id: string; to: string };
+		const steps = (await transcript.steps(id, to))!.entries;
+		expect(steps.filter(entry => entry.type !== "steps").length).toBeGreaterThan(20);
+		entries.splice(at, 1, ...steps);
+	}
+	expect(words(entries)).toEqual(words(whole.entries));
+	expect(await transcript.steps("nowhere", "nowhere")).toBeUndefined();
+	transcript.close();
+});
+
 it.skipIf(process.platform !== "linux")(
 	"finds any entry of a long file by its id after a restart, and keeps only where each line is",
 	async () => {

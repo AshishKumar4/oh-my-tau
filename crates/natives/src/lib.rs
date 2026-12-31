@@ -84,6 +84,7 @@ pub mod ps;
 pub mod pty;
 pub mod rawproc;
 pub mod shell;
+pub mod steps;
 pub mod summary;
 pub mod task;
 #[cfg(test)]

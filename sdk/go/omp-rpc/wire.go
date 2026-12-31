@@ -9834,6 +9834,11 @@ type GetHistoryPageCommand struct {
 	Limit  *int64  `json:"limit,omitempty"`
 	// Entries as a phone draws them; `get_entry` has the whole one.
 	Compact *bool `json:"compact,omitempty"`
+	// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+	Tallies *bool `json:"tallies,omitempty"`
+	// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+	From *string `json:"from,omitempty"`
+	To   *string `json:"to,omitempty"`
 }
 
 // GetHistoryPage sends "get_history_page": The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.
@@ -9861,6 +9866,8 @@ type FollowCommand struct {
 	Limit *int64  `json:"limit,omitempty"`
 	// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 	Early *bool `json:"early,omitempty"`
+	// As of `get_history_page`, for the page and every later one of this follow.
+	Tallies *bool `json:"tallies,omitempty"`
 }
 
 // Follow sends "follow": Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.

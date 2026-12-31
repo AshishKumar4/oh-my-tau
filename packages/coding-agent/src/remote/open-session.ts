@@ -59,6 +59,8 @@ const CONNECTION_CHOICES = new Set([
 const SHARED =
 	"The PC follows this session on one connection for all its clients, which carries what it carries for each";
 
+const pageAnswer = ({ entries, hasMore, leaf }: TranscriptPage) => ({ entries, hasMore, leafId: leaf });
+
 /** The ones of `entries` after entry `after`, or all of them, anew, when it is not among them. */
 function entriesAfter(entries: Json[], after: string | undefined): { entries: Json[]; metAfter: boolean } {
 	const at = after === undefined ? -1 : entries.findIndex(entry => entry.id === after);
@@ -122,6 +124,8 @@ export class OpenSession {
 	 * the agents that changed and the ids that are gone.
 	 */
 	#agentsShown: ReadonlyMap<string, string> | undefined;
+	/** The phone followed with `tallies`: long stretches of steps come as what they add up to. */
+	#tallies = false;
 	/** Frames leave in the order their causes came. */
 	#turn: Promise<void> = Promise.resolve();
 	#isClosed = false;
@@ -357,15 +361,23 @@ export class OpenSession {
 				await this.#follow(frame, typeof frame.after === "string" ? frame.after : undefined, told);
 				return true;
 			case "get_history_page": {
+				const tallies = frame.tallies === true;
+				if (typeof frame.from === "string" && typeof frame.to === "string") {
+					const { from, to } = frame;
+					const steps = await this.#read(this.#conversation, transcript => transcript.steps(from, to));
+					if (steps?.found) this.#respond(frame, pageAnswer(steps.found));
+					else this.#respond(frame, undefined, `No steps from ${from} to ${to} in this conversation`);
+					return true;
+				}
 				const before = typeof frame.before === "string" ? frame.before : undefined;
 				// Of the conversation the phone shows; else, or not written yet, the session answers itself.
 				const read = await this.#read(this.#conversation, transcript =>
-					before === undefined ? transcript.page() : transcript.older(before),
+					before === undefined ? transcript.page({ tallies }) : transcript.older(before, { tallies }),
 				);
 				if (!read) return false;
 				const page = read.found;
 				if (!page) this.#respond(frame, undefined, `No entry ${before} in this conversation`);
-				else this.#respond(frame, { entries: page.entries, hasMore: page.hasMore, leafId: page.leaf });
+				else this.#respond(frame, pageAnswer(page));
 				return true;
 			}
 			case "get_entry": {
@@ -403,6 +415,7 @@ export class OpenSession {
 	async #follow(frame: Json, after: string | undefined, told: Told | undefined): Promise<void> {
 		const isEarly = frame.early === true;
 		this.#agentsShown = isEarly ? new Map() : undefined;
+		this.#tallies = frame.tallies === true;
 		const link = this.#listen();
 		if (link?.isLive) return this.#followLink(frame, after, told ?? link.told());
 		if (link?.isConnected) {
@@ -414,7 +427,7 @@ export class OpenSession {
 		// No socket, or the session would not answer on it: its file tells the conversation, and the room the rest.
 		this.#isLive = false;
 		this.#heardTo = undefined;
-		const read = await this.#read(undefined, transcript => transcript.page({ after }));
+		const read = await this.#read(undefined, transcript => transcript.page({ after, tallies: this.#tallies }));
 		const page = read?.found;
 		const status = this.#peerStatus(read?.peer);
 		this.#conversation = status.sessionId;
@@ -476,7 +489,7 @@ export class OpenSession {
 	 * the phone reads the conversation, older pages too, and what it sends goes on to the session.
 	 */
 	async #followEarly(frame: Json, after: string | undefined, link: SessionLink): Promise<void> {
-		const read = await this.#read(undefined, transcript => transcript.page({ after }));
+		const read = await this.#read(undefined, transcript => transcript.page({ after, tallies: this.#tallies }));
 		const page = read?.found;
 		const status: RpcFollowStatus = { ...this.#peerStatus(read?.peer), asking: true };
 		this.#conversation = status.sessionId;
@@ -515,7 +528,7 @@ export class OpenSession {
 		this.#isAsking = false;
 		const status = this.#peerStatus();
 		const read = await this.#read(status.sessionId, transcript =>
-			transcript.page({ after: this.#leaf ?? undefined }),
+			transcript.page({ after: this.#leaf ?? undefined, tallies: this.#tallies }),
 		);
 		const page = read?.found;
 		const isOther = status.sessionId !== this.#conversation;
@@ -556,11 +569,12 @@ export class OpenSession {
 	 */
 	async #pageOfTold(told: Told, after: string | undefined): Promise<TranscriptPage | undefined> {
 		const read = await this.#read(told.status.sessionId, async transcript => {
-			const newest = await transcript.page({ after });
+			const options = { after, tallies: this.#tallies };
+			const newest = await transcript.page(options);
 			if (newest.leaf === told.leaf) return newest;
 			// Read with the newest page, or of the conversation it told whole, which its file had: on that branch.
 			if (told.leaf === null || !told.isAppended || (await transcript.knows(told.leaf)))
-				return transcript.pageOn(told.leaf, { after });
+				return transcript.pageOn(told.leaf, options);
 			return undefined;
 		}).catch(error => {
 			logger.debug("Could not read the transcript of an open session", { error: String(error) });
@@ -610,8 +624,9 @@ export class OpenSession {
 
 	/** The newest page of conversation `status.sessionId` from its transcript; on the branch `live` is on, if given. */
 	async #pageAll(status: RpcFollowStatus, live?: RpcFollowSnapshot): Promise<TranscriptPage | undefined> {
+		const tallies = this.#tallies;
 		const read = await this.#read(status.sessionId, transcript =>
-			live ? transcript.pageOn(leafOf(live)) : transcript.page(),
+			live ? transcript.pageOn(leafOf(live), { tallies }) : transcript.page({ tallies }),
 		);
 		return read?.found;
 	}

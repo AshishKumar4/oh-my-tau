@@ -124,6 +124,11 @@ public final class Conversation {
 	public func loadOlder() async -> Outcome {
 		await request { request in self.act { $0.loadOlder(request: request) } }
 	}
+	/// Loads the steps the computer keeps back from entry `from` on, the last of them where there are many: `done(true)`
+	/// once they are in their row.
+	public func unfold(_ from: String) async -> Outcome {
+		await request { request in self.act { $0.unfold(from: from, request: request) } }
+	}
 	/// The copy that could not be read while the phone was locked can be read now.
 	public func unlocked() { inOrder { $0.unlocked() } }
 	/// Whether the session takes messages: one that is only read would refuse them for good.
@@ -264,11 +269,11 @@ public final class Conversation {
 		case .rows(let from, let told):
 			rowsRevision += 1
 			rows.replaceSubrange(Int(from)..., with: told)
-		case .items(let row, let from, let told, let summary):
+		case .items(let row, let from, let told, let tally):
 			guard case .work(let id, var items, _) = rows[Int(row)] else { preconditionFailure("the core tells items of a phase only") }
 			rowsRevision += 1
 			items.replaceSubrange(Int(from)..., with: told)
-			rows[Int(row)] = .work(id: id, items: items, summary: summary)
+			rows[Int(row)] = .work(id: id, items: items, tally: tally)
 		case .answered(let request, let outcome): requests.removeValue(forKey: request)?.resume(returning: outcome)
 		}
 	}

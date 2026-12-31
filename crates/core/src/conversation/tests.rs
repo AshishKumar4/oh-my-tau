@@ -1717,11 +1717,11 @@ fn the_rows_are_told_from_the_first_that_changed() {
 				}
 				_ => {}
 			}
-			let summary = if let Change::Items { row, summary, .. } = &change { Some((*row, summary.clone())) } else { None };
+			let tally = if let Change::Items { row, tally, .. } = &change { Some((*row, tally.clone())) } else { None };
 			take_rows(&mut shown, vec![change]);
-			if let Some((row, summary)) = summary {
+			if let Some((row, tally)) = tally {
 				let Row::Work { items, .. } = &shown[row] else { panic!("items of a phase, at {row}") };
-				assert_eq!(summary, crate::rows::summary(items));
+				assert_eq!(tally, Tally::of(items));
 			}
 		}
 		let entries: Vec<Entry> = conversation.entries().to_vec();
@@ -1827,4 +1827,88 @@ fn a_kept_copy_opens_with_its_rows() {
 	app.receive(&mut again, entry(said("e3")));
 	let told: Vec<usize> = again.changes().into_iter().filter_map(|change| if let Change::Rows { from, .. } = change { Some(from) } else { None }).collect();
 	assert_eq!(told, [3], "only the new row");
+}
+
+/// Hours of steps between two words come as one entry each: the list shows them as it shows the steps themselves, and
+/// opening one puts the steps in its place, the last of them first where there are many.
+#[test]
+fn steps_kept_back_read_as_the_steps_do_and_open_to_them() {
+	let call = |n: usize, tool: &str, arguments: Value| {
+		json!({"type": "message", "id": format!("c{n}"), "timestamp": format!("2026-12-31T05:{:02}:{:02}.000Z", n / 60, n % 60), "message": {"role": "assistant", "cost": 0.25,
+			"content": [{"type": "thinking", "thinking": "Next"}, {"type": "toolCall", "id": format!("k{n}"), "name": tool, "arguments": arguments}]}})
+	};
+	let result = |n: usize, failed: bool, details: Value| {
+		json!({"type": "message", "id": format!("r{n}"), "timestamp": format!("2026-12-31T05:{:02}:{:02}.500Z", n / 60, n % 60),
+			"message": {"role": "toolResult", "toolCallId": format!("k{n}"), "toolName": "x", "isError": failed, "content": [], "details": details}})
+	};
+	let steps = |range: std::ops::Range<usize>| {
+		range.flat_map(|n| match n % 5 {
+			0 => [call(n, "edit", json!({"path": format!("/x/{}.rs", n % 3)})), result(n, false, json!({"changes": [{"path": format!("/x/{}.rs", n % 3), "diff": "+1|a", "added": 1, "removed": 2}]}))],
+			1 => [call(n, "wait", json!({})), result(n, false, json!({}))],
+			_ => [call(n, "bash", json!({"command": "ls"})), result(n, n % 7 == 0, json!({"ms": 400}))],
+		})
+	};
+	let prompt = |id: &str| json!({"type": "message", "id": id, "timestamp": "2026-12-31T05:00:00.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "Go on"}]}});
+	let text = |id: &str| json!({"type": "message", "id": id, "timestamp": "2026-12-31T05:59:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Here is what I found."}]}});
+	let question = [call(900, "ask", json!({"question": "Which?"})), result(900, false, json!({}))];
+	let stopped = json!({"type": "message", "id": "stopped", "message": {"role": "assistant", "content": [], "stopReason": "aborted"}});
+	let mut whole = vec![prompt("u1")];
+	whole.extend(steps(0..40));
+	whole.push(text("t1"));
+	whole.extend(steps(40..43));
+	whole.push(text("t2"));
+	whole.extend(steps(43..60));
+	whole.extend(question);
+	whole.extend(steps(60..80));
+	whole.push(stopped);
+	whole.push(prompt("u2"));
+	whole.extend(steps(80..95));
+	let entries: Vec<Entry> = whole.iter().map(|entry| serde_json::from_value(entry.clone()).expect("an entry")).collect();
+	let folded = |entries: &[Entry]| {
+		let mut page = entries.to_vec();
+		for stretch in crate::tally::stretches(entries).into_iter().rev() {
+			page.splice(stretch.first..stretch.first + stretch.count, [stretch.entry]);
+		}
+		page
+	};
+	let page = folded(&entries);
+	assert_eq!(page.iter().filter(|entry| entry.tally.is_some()).count(), 4, "each long stretch, and not the short one: {page:?}");
+	/// What a reader sees of the list while its phases are closed.
+	fn seen(rows: &[Row]) -> Vec<(String, Option<Tally>)> {
+		rows.iter().map(|row| (row.id(), if let Row::Work { items, .. } = row { Some(Tally { cost: 0.0, ..Tally::of(items) }) } else { None })).collect()
+	}
+	let turns = Turn::turns(&page);
+	assert_eq!(seen(&Row::phases(&turns, false)), seen(&Row::phases(&Turn::turns(&entries), false)));
+	assert_eq!(turns.iter().map(|turn| turn.cost).collect::<Vec<_>>(), Turn::turns(&entries).iter().map(|turn| turn.cost).collect::<Vec<_>>());
+
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let json_of = |entries: &[Entry]| entries.iter().map(|entry| serde_json::to_value(entry).expect("JSON")).collect::<Vec<_>>();
+	app.receive(&mut conversation, snapshot(json_of(&page), true, false, json!({"sessionId": "a"})));
+	assert_eq!(conversation.entries(), page, "it comes over the wire as it was made");
+	let mut opened = 0;
+	while let Some(kept) = conversation.entries().iter().rev().find(|entry| entry.tally.is_some()).cloned() {
+		let place = |id: &str| entries.iter().position(|entry| entry.id == id).expect("in the conversation");
+		conversation.unfold(&kept.id, "open".into());
+		app.run(&mut conversation);
+		let (_, Command::History(asked)) = app.calls.back().expect("a call") else { panic!("a page of steps") };
+		assert_eq!((asked.from.as_deref(), asked.to.as_ref()), (Some(kept.id.as_str()), kept.to.as_ref()));
+		// The results of its last message follow the entry it ends with.
+		let mut end = place(kept.to.as_deref().expect("where it ends")) + 1;
+		while entries.get(end).is_some_and(|entry| entry.role() == Some("toolResult")) {
+			end += 1;
+		}
+		let range = &entries[place(&kept.id)..end];
+		// As many as a page has: the rest stays a stretch.
+		let late = range.len().saturating_sub(20);
+		let answer: Vec<Entry> = folded(&range[..late]).into_iter().chain(range[late..].iter().cloned()).collect();
+		app.answer(&mut conversation, Ok(json!({"entries": json_of(&answer), "leafId": null, "hasMore": false})));
+		assert!(conversation.changes().contains(&Change::Answered { request: "open".into(), outcome: Outcome::Done(true) }));
+		assert_eq!(seen(conversation.rows()), seen(&Row::phases(&Turn::turns(&entries), false)));
+		opened += 1;
+	}
+	assert!(opened > 4);
+	assert_eq!(conversation.entries(), entries);
+	conversation.unfold("c1", "again".into());
+	assert!(conversation.changes().contains(&Change::Answered { request: "again".into(), outcome: Outcome::Done(false) }));
 }

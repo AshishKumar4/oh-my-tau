@@ -132,9 +132,18 @@ export type RpcCommand =
 	| { id?: string; type: "set_form_dialog"; format: RpcFormFormat }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "get_entries"; since?: string }
-	| { id?: string; type: "get_history_page"; before?: string; limit?: number; compact?: boolean }
+	| {
+			id?: string;
+			type: "get_history_page";
+			before?: string;
+			limit?: number;
+			compact?: boolean;
+			tallies?: boolean;
+			from?: string;
+			to?: string;
+	  }
 	| { id?: string; type: "get_entry"; entryId: string }
-	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean }
+	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean; tallies?: boolean }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }

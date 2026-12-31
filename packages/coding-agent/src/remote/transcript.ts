@@ -8,6 +8,7 @@
  */
 import { unwatchFile, watchFile } from "node:fs";
 import * as fs from "node:fs/promises";
+import { stepStretches } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { isHistoryEntry } from "../modes/rpc/rpc-messages";
 import { lastSelfSelectedLeafId, type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
@@ -30,6 +31,13 @@ interface PageSize {
 	chars: number;
 	/** Of so many messages the steps come as they are shown when opened, of those before with their line alone. */
 	steps: number;
+	/**
+	 * Of so many messages the steps come; a long stretch of them before those is one entry that tells what they add up
+	 * to, and no part of `messages` or `chars`. All of them come to a client that does not know such entries.
+	 */
+	whole?: number;
+	/** However few words it met, a page goes back no further than this many messages: that takes the PC longer than the trip it saves. */
+	farthest?: number;
 }
 
 /** The newest page fills a screen. */
@@ -38,6 +46,20 @@ const NEWEST: PageSize = { messages: 48, words: 12, chars: 240_000, steps: 48 };
 const OLDER: PageSize = { messages: 96, words: 24, chars: 300_000, steps: 0 };
 /** What came since a client looked last: what does not fit takes the place of all it has, and of where they read. */
 const SINCE: PageSize = { messages: 200, words: 0, chars: 400_000, steps: 200 };
+/** The same for a client that opens a stretch of steps with another question: a screen of words in one trip. */
+const TALLIED = {
+	newest: { messages: 12, words: 12, chars: 160_000, steps: 12, whole: 12, farthest: 3_000 },
+	older: { messages: 24, words: 24, chars: 160_000, steps: 0, whole: 0, farthest: 3_000 },
+	since: { messages: 200, words: 0, chars: 240_000, steps: 12, whole: 12, farthest: 6_000 },
+} satisfies Record<string, PageSize>;
+/** The steps of a stretch, as their lines: the last of them where there are many, the rest again a stretch. */
+const STEPS: PageSize = {
+	messages: Number.POSITIVE_INFINITY,
+	words: 0,
+	chars: Number.POSITIVE_INFINITY,
+	steps: 0,
+	whole: 150,
+};
 /** Some providers write hundreds of thoughts, words and calls as one message: it is shown in parts of this size. */
 const PART_BLOCKS = 8;
 const PART_CHARS = 6_000;
@@ -128,49 +150,63 @@ export class Transcript {
 	}
 
 	/** The newest page of the branch the conversation is on, down to line `after`. */
-	page(options: { after?: string } = {}): Promise<TranscriptPage> {
-		return this.#operation(async () => {
-			const after = options.after === undefined ? undefined : keyOf(options.after);
-			return this.#pageFrom(this.#leaf, undefined, after, after ? SINCE : NEWEST);
-		});
+	page(options: { after?: string; tallies?: boolean } = {}): Promise<TranscriptPage> {
+		return this.#operation(() => this.#newest(options));
 	}
 
 	/**
 	 * The page that ends just before entry `before`, or before part `n` of it for `entry#n`, wherever it is in the
 	 * file; none when the file does not have it.
 	 */
-	older(before: string): Promise<TranscriptPage | undefined> {
+	older(before: string, options: { tallies?: boolean } = {}): Promise<TranscriptPage | undefined> {
 		return this.#operation(async () => {
 			const [id, parts] = partOf(before);
 			const slot = await this.#lookup(id);
 			if (slot === NONE) return undefined;
-			if (parts === undefined) return this.#pageFrom(await this.#parentOf(slot), undefined, undefined, OLDER);
-			return this.#pageFrom(slot, parts, undefined, OLDER, await this.#resultsAfter(slot));
+			const size = options.tallies ? TALLIED.older : OLDER;
+			if (parts === undefined) return this.#pageFrom(await this.#parentOf(slot), size);
+			return this.#pageFrom(slot, size, { parts, results: await this.#resultsAfter(slot) });
 		});
 	}
 
+	/** The steps a page kept back as the stretch from entry `from` to `to`; none when the file does not have them. */
+	steps(from: string, to: string): Promise<TranscriptPage | undefined> {
+		return this.#operation(async () => {
+			const [id, part] = partOf(to);
+			const slot = await this.#lookup(id);
+			if (slot === NONE) return undefined;
+			const results = await this.#resultsAfter(slot);
+			return this.#pageFrom(slot, STEPS, { parts: part === undefined ? undefined : part + 1, results, first: from });
+		});
+	}
+
+	#newest({ after, tallies }: { after?: string; tallies?: boolean }): Promise<TranscriptPage> {
+		const { newest, since } = tallies ? TALLIED : { newest: NEWEST, since: SINCE };
+		return after === undefined
+			? this.#pageFrom(this.#leaf, newest)
+			: this.#pageFrom(this.#leaf, since, { after: keyOf(after) });
+	}
+
 	/**
-	 * A page from line `from`, of its first `fromParts` parts when given, back to line `after` or until it is full.
-	 * Results belong to the branch walked: they are met on the way back; `carried` are those of the parts after
-	 * `fromParts`.
+	 * A page from line `from` back until it is full, down to line `after`, or to entry `first` with it. Of line `from`
+	 * its first `parts` parts, when given. Results belong to the branch walked: they are met on the way back; `results`
+	 * are those written after `from`.
 	 */
 	async #pageFrom(
 		from: number,
-		fromParts: number | undefined,
-		after: Buffer | undefined,
 		size: PageSize,
-		carried = new Map<string, Json>(),
+		options: { parts?: number; results?: Map<string, Json>; after?: Buffer; first?: string } = {},
 	): Promise<TranscriptPage> {
+		const { after, first } = options;
 		const leaf = this.leaf;
 		const page = new Page(size);
 		/** Results met on the way back, until the message that called for them. */
-		let results = carried;
-		let parts = fromParts;
+		let { results = new Map<string, Json>(), parts } = options;
 		const walk = this.#index.walk();
 		for (let slot = from; slot !== NONE && this.#index.visit(slot, walk); slot = await this.#parentOf(slot)) {
 			if (after && this.#index.is(slot, after)) {
 				// The messages that called for these are on the phone already.
-				for (const result of results.values()) page.add(result, []);
+				page.end([...results.values()].toReversed());
 				return { entries: page.entries(), hasMore: false, metAfter: true, leaf };
 			}
 			const line = await this.#view(slot);
@@ -181,6 +217,8 @@ export class Transcript {
 			} else if (line.shown.length > 0) {
 				for (let part = (parts ?? line.shown.length) - 1; part >= 0; part--) {
 					const isFull = page.add(line.shown[part]!, resultsOf(line.calls?.[part], results));
+					if (line.shown[part]!.id === first)
+						return { entries: page.entries(), hasMore: false, metAfter: false, leaf };
 					if (isFull && (part > 0 || this.#index.parent(slot) !== NONE))
 						return { entries: page.entries(), hasMore: true, metAfter: false, leaf };
 				}
@@ -273,7 +311,10 @@ export class Transcript {
 	 * itself. None when the file does not have that entry. A line after it that is no part of the conversation, as
 	 * what a reply cost, keeps its place: the session shows that branch the same.
 	 */
-	pageOn(entry: string | null, options: { after?: string } = {}): Promise<TranscriptPage | undefined> {
+	pageOn(
+		entry: string | null,
+		options: { after?: string; tallies?: boolean } = {},
+	): Promise<TranscriptPage | undefined> {
 		return this.#operation(async () => {
 			if (entry === null) this.#leaf = NONE;
 			else {
@@ -281,8 +322,7 @@ export class Transcript {
 				if (slot === NONE) return undefined;
 				if ((await this.#historyFrom(this.#leaf)) !== slot) this.#leaf = slot;
 			}
-			const after = options.after === undefined ? undefined : keyOf(options.after);
-			return this.#pageFrom(this.#leaf, undefined, after, after ? SINCE : NEWEST);
+			return this.#newest(options);
 		});
 	}
 
@@ -538,6 +578,12 @@ function hasWords({ message }: Json): boolean {
 	);
 }
 
+/** A reader reads it by itself: words, a failure, or what begins a turn. */
+function isRead(entry: Json): boolean {
+	const message = isRecord(entry.message) ? entry.message : undefined;
+	return hasWords(entry) || message?.role === "user" || message?.errorMessage !== undefined;
+}
+
 function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<string, Json>): Json[] {
 	return (calls ?? []).flatMap(call => {
 		const result = results.get(call);
@@ -549,9 +595,14 @@ function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<st
 class Page {
 	readonly #size: PageSize;
 	readonly #entries: Json[] = [];
+	/** How many messages it went back. */
+	#walked = 0;
+	/** The newest entries, which come whole. */
+	#whole = 0;
 	#messages = 0;
 	#words = 0;
 	#chars = 0;
+	#answers: readonly Json[] = [];
 
 	constructor(size: PageSize) {
 		this.#size = size;
@@ -559,19 +610,37 @@ class Page {
 
 	/** Adds a message and the results of its calls; true once the page is full. */
 	add(message: Json, results: readonly Json[]): boolean {
-		const { messages, words, chars, steps } = this.#size;
+		const { messages, words, chars, steps, whole = Number.POSITIVE_INFINITY, farthest } = this.#size;
+		const isWhole = this.#walked < whole;
+		const isCounted = isWhole || isRead(message);
 		for (const entry of [...results.toReversed(), message]) {
-			const shown = this.#messages < steps ? entry : withStepLines(entry);
+			const shown = this.#walked < steps ? entry : withStepLines(entry);
 			this.#entries.push(shown);
-			this.#chars += JSON.stringify(shown).length;
+			if (isCounted) this.#chars += JSON.stringify(shown).length;
 		}
-		this.#messages++;
+		if (isWhole) this.#whole = this.#entries.length;
+		if (isCounted) this.#messages++;
 		if (hasWords(message)) this.#words++;
-		return (this.#messages >= messages && this.#words >= words) || this.#chars >= chars;
+		this.#walked++;
+		return (
+			(this.#messages >= messages && this.#words >= words) || this.#chars >= chars || this.#walked === farthest
+		);
+	}
+
+	/** The results that follow what the client has already. */
+	end(answers: readonly Json[]): void {
+		this.#answers = answers;
 	}
 
 	entries(): Json[] {
-		return this.#entries.toReversed();
+		const entries = this.#entries.toReversed();
+		if (this.#size.whole !== undefined) {
+			const far = entries.slice(0, entries.length - this.#whole);
+			// From the last one, so that the places of those before stay as they are.
+			for (const { first, count, entry } of stepStretches(JSON.stringify(far)).toReversed())
+				entries.splice(first, count, JSON.parse(entry));
+		}
+		return [...this.#answers, ...entries];
 	}
 }
 

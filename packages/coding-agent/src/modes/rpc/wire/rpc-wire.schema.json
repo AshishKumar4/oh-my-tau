@@ -8147,6 +8147,17 @@
 				"compact": {
 					"type": "boolean",
 					"description": "Entries as a phone draws them; `get_entry` has the whole one."
+				},
+				"tallies": {
+					"type": "boolean",
+					"description": "Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to."
+				},
+				"from": {
+					"type": "string",
+					"description": "With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many."
+				},
+				"to": {
+					"type": "string"
 				}
 			}
 		},
@@ -8173,6 +8184,10 @@
 				"early": {
 					"type": "boolean",
 					"description": "Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`."
+				},
+				"tallies": {
+					"type": "boolean",
+					"description": "As of `get_history_page`, for the page and every later one of this follow."
 				}
 			}
 		},

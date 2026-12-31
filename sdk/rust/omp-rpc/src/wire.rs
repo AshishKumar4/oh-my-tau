@@ -6202,6 +6202,14 @@ pub struct GetHistoryPageParams {
 	/// Entries as a phone draws them; `get_entry` has the whole one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub compact: Option<bool>,
+	/// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
+	/// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6219,6 +6227,9 @@ pub struct FollowParams {
 	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub early: Option<bool>,
+	/// As of `get_history_page`, for the page and every later one of this follow.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7747,6 +7758,14 @@ pub struct GetHistoryPageCommand {
 	/// Entries as a phone draws them; `get_entry` has the whole one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub compact: Option<bool>,
+	/// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
+	/// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub to: Option<String>,
 }
 
 impl Command for GetHistoryPageCommand {
@@ -7786,6 +7805,9 @@ pub struct FollowCommand {
 	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub early: Option<bool>,
+	/// As of `get_history_page`, for the page and every later one of this follow.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
 }
 
 impl Command for FollowCommand {

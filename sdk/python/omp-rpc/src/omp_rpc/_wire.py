@@ -4563,7 +4563,7 @@ class WireClient:
             params["since"] = since
         return parse_session_entries(self._command("get_entries", params), "get_entries")
 
-    def get_history_page(self, *, before: str | None = None, limit: int | None = None, compact: bool | None = None) -> HistoryPage:
+    def get_history_page(self, *, before: str | None = None, limit: int | None = None, compact: bool | None = None, tallies: bool | None = None, from_: str | None = None, to: str | None = None) -> HistoryPage:
         """The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs."""
         params: dict[str, object] = {}
         if before is not None:
@@ -4572,6 +4572,12 @@ class WireClient:
             params["limit"] = limit
         if compact is not None:
             params["compact"] = compact
+        if tallies is not None:
+            params["tallies"] = tallies
+        if from_ is not None:
+            params["from"] = from_
+        if to is not None:
+            params["to"] = to
         return parse_history_page(self._command("get_history_page", params), "get_history_page")
 
     def get_entry(self, entry_id: str) -> JsonObject:
@@ -4580,7 +4586,7 @@ class WireClient:
         params["entryId"] = entry_id
         return required(expect_object(self._command("get_entry", params), "get_entry"), "entry", decode_json_object, "get_entry")
 
-    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None) -> FollowSnapshot:
+    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None, tallies: bool | None = None) -> FollowSnapshot:
         """Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has."""
         params: dict[str, object] = {}
         if after is not None:
@@ -4589,6 +4595,8 @@ class WireClient:
             params["limit"] = limit
         if early is not None:
             params["early"] = early
+        if tallies is not None:
+            params["tallies"] = tallies
         return parse_follow_snapshot(self._command("follow", params), "follow")
 
     def get_tree(self) -> SessionTree:
