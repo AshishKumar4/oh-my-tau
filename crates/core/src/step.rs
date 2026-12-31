@@ -165,6 +165,12 @@ impl Step {
 		}
 	}
 
+	/// The questions it asks, if it asks any.
+	pub fn questions(&self) -> Vec<String> {
+		let asked = self.arguments.get("questions").and_then(Value::as_array).into_iter().flatten();
+		asked.filter_map(|question| Some(question.get("question")?.as_str()?.to_owned())).collect()
+	}
+
 	pub fn is_running(&self) -> bool {
 		self.result.is_none() && !self.is_over
 	}

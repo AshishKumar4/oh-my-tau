@@ -76,7 +76,7 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	try await until("the entry written again") { conversation.entriesRevision > written }
 	#expect(conversation.rowsRevision == rows + 1 && conversation.turns.count == 1)
 	guard case .text(let id, let text) = conversation.rows.last else { Issue.record("a text row: \(conversation.rows)"); return }
-	#expect(id == "e2.0" && text.blocks == [.paragraph(text: "ab")])
+	#expect(id == "e2.0" && text == "ab")
 
 	conversation.send("look")
 	try await until("it is taken") { conversation.outbox.first?.isTaken == true }

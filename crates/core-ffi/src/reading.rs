@@ -125,13 +125,15 @@ pub fn code_language(name: String) -> CodeLanguage {
 
 // MARK: Turns and rows, ready to draw
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use omoi_core::entry::{Facts, Job, NoticeFile, NoticeNote};
 use omoi_core::highlight::Language;
 use omoi_core::rows::{Row, summary};
 use omoi_core::step::{Kind, Step};
 use omoi_core::turn::{Event, EventKind, Prompt, Turn, Work};
 
-use crate::JsonObject;
+use crate::FileEdit;
 
 /// What a step does, by its tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -226,7 +228,8 @@ pub struct ReadStep {
 	/// The command, code or text it carries.
 	pub body: Option<String>,
 	pub body_lines: Option<i64>,
-	pub arguments: JsonObject,
+	/// The questions it asks, if it asks any.
+	pub questions: Vec<String>,
 	pub facts: Facts,
 	/// The start of its output, its end if that is apart, and how much is between them.
 	pub output: String,
@@ -237,9 +240,8 @@ pub struct ReadStep {
 	pub source: Option<String>,
 	pub result: Option<String>,
 	pub failed: bool,
-	/// Seconds since 1970.
-	pub started_at: Option<f64>,
-	pub ended_at: Option<f64>,
+	pub started_at: Option<SystemTime>,
+	pub ended_at: Option<SystemTime>,
 	/// Nothing works on it any more, with or without a result.
 	pub is_over: bool,
 	pub is_running: bool,
@@ -268,7 +270,7 @@ impl From<&Step> for ReadStep {
 			subject: step.subject.clone(),
 			body: step.body.clone(),
 			body_lines: step.body_lines,
-			arguments: step.arguments.clone(),
+			questions: step.questions(),
 			facts: step.facts.clone(),
 			output: step.output.clone(),
 			output_tail: step.output_tail.clone(),
@@ -277,8 +279,8 @@ impl From<&Step> for ReadStep {
 			source: step.source.clone(),
 			result: step.result.clone(),
 			failed: step.failed,
-			started_at: step.started_at,
-			ended_at: step.ended_at,
+			started_at: step.started_at.map(time),
+			ended_at: step.ended_at.map(time),
 			is_over: step.is_over,
 			is_running: step.is_running(),
 			title: step.title(),
@@ -377,43 +379,41 @@ impl From<&Prompt> for TurnPrompt {
 pub struct ReadTurn {
 	pub id: String,
 	pub prompt: Option<TurnPrompt>,
-	pub work: Vec<TurnWork>,
-	pub started_at: Option<f64>,
-	pub ended_at: Option<f64>,
+	/// What its steps changed in files, in order. Its work is in the rows, which show it.
+	pub changes: Vec<FileEdit>,
+	/// Its last step has no result yet.
+	pub awaits_result: bool,
+	pub started_at: Option<SystemTime>,
+	pub ended_at: Option<SystemTime>,
 	pub cost: f64,
 }
 
 impl From<&Turn> for ReadTurn {
 	fn from(turn: &Turn) -> Self {
-		Self { id: turn.id.clone(), prompt: turn.prompt.as_ref().map(TurnPrompt::from), work: turn.work.iter().map(TurnWork::from).collect(), started_at: turn.started_at, ended_at: turn.ended_at, cost: turn.cost }
+		let steps = || turn.work.iter().filter_map(|work| if let Work::Step(step) = work { Some(step) } else { None });
+		Self {
+			id: turn.id.clone(),
+			prompt: turn.prompt.as_ref().map(TurnPrompt::from),
+			changes: steps().flat_map(|step| step.facts.changes.iter().flatten().cloned()).collect(),
+			awaits_result: steps().next_back().is_some_and(|step| step.result.is_none()),
+			started_at: turn.started_at.map(time),
+			ended_at: turn.ended_at.map(time),
+			cost: turn.cost,
+		}
 	}
 }
 
-/// A text ready to draw: its Markdown blocks, and the colors of each of its code blocks, by the block's place.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct ReadText {
-	pub text: String,
-	pub blocks: Vec<TextBlock>,
-	pub colors: Vec<BlockColors>,
+/// When, from seconds since 1970.
+fn time(seconds: f64) -> SystemTime {
+	let since = Duration::from_secs_f64(seconds.abs());
+	if seconds < 0.0 { UNIX_EPOCH - since } else { UNIX_EPOCH + since }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct BlockColors {
-	pub block: u32,
-	pub spans: Vec<CodeSpan>,
-}
-
-fn read_text(text: &str) -> ReadText {
-	let made = markdown::blocks(text);
-	let colors = made
-		.iter()
-		.enumerate()
-		.filter_map(|(at, block)| match block {
-			MarkdownBlock::Code { language, code, .. } => Some(BlockColors { block: small(at), spans: code_spans(code.clone(), language.clone()) }),
-			_ => None,
-		})
-		.collect();
-	ReadText { text: text.to_owned(), blocks: made.into_iter().map(TextBlock::from).collect(), colors }
+fn seconds(time: SystemTime) -> f64 {
+	match time.duration_since(UNIX_EPOCH) {
+		Ok(since) => since.as_secs_f64(),
+		Err(before) => -before.duration().as_secs_f64(),
+	}
 }
 
 /// A piece of the conversation as the list shows it, ready to draw.
@@ -422,8 +422,8 @@ pub enum ReadRow {
 	Prompt { id: String, prompt: TurnPrompt },
 	/// Thoughts that no step came of, or not yet: the newest ones are what it works on now.
 	Thoughts { id: String, texts: Vec<String>, is_newest: bool },
-	/// What the model said, wherever in its turn.
-	Text { id: String, text: ReadText },
+	/// What the model said, wherever in its turn: its Markdown is read where it shows (`text_blocks`).
+	Text { id: String, text: String },
 	/// A phase: everything done and thought between two pieces of text, in order, and what it adds up to.
 	Work { id: String, items: Vec<TurnWork>, summary: String },
 }
@@ -433,72 +433,17 @@ impl From<&Row> for ReadRow {
 		match row {
 			Row::Prompt { id, prompt } => Self::Prompt { id: id.clone(), prompt: prompt.into() },
 			Row::Thoughts { id, texts, is_newest } => Self::Thoughts { id: id.clone(), texts: texts.clone(), is_newest: *is_newest },
-			Row::Text { id, text } => Self::Text { id: id.clone(), text: read_text(text) },
+			Row::Text { id, text } => Self::Text { id: id.clone(), text: text.clone() },
 			Row::Work { id, items } => Self::Work { id: id.clone(), items: items.iter().map(TurnWork::from).collect(), summary: summary(items) },
 			Row::Past { .. } => unreachable!("the apps' rows fold no turn"),
 		}
 	}
 }
 
-/// The turns and the rows of entries the app read itself, such as an agent's transcript; `is_working` while its last
-/// turn runs.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct Read {
-	pub turns: Vec<ReadTurn>,
-	pub rows: Vec<ReadRow>,
-}
-
+/// The rows of entries the app read itself, such as an agent's transcript; `is_working` while its last turn runs.
 #[uniffi::export]
-pub fn read_entries(entries: Vec<crate::Entry>, is_working: bool) -> Read {
-	let turns = Turn::turns(&entries);
-	Read { rows: Row::phases(&turns, is_working).iter().map(ReadRow::from).collect(), turns: turns.iter().map(ReadTurn::from).collect() }
-}
-
-impl From<StepKind> for Kind {
-	fn from(kind: StepKind) -> Self {
-		match kind {
-			StepKind::Run => Self::Run,
-			StepKind::Code => Self::Code,
-			StepKind::Read => Self::Read,
-			StepKind::Search => Self::Search,
-			StepKind::Edit => Self::Edit,
-			StepKind::Web => Self::Web,
-			StepKind::Agent => Self::Agent,
-			StepKind::Message => Self::Message,
-			StepKind::Todo => Self::Todo,
-			StepKind::Wait => Self::Wait,
-			StepKind::Ask => Self::Ask,
-			StepKind::Memory => Self::Memory,
-			StepKind::Other => Self::Other,
-		}
-	}
-}
-
-impl From<ReadStep> for Step {
-	fn from(step: ReadStep) -> Self {
-		Self {
-			id: step.id,
-			call: step.call,
-			tool: step.tool,
-			kind: step.kind.into(),
-			intent: step.intent,
-			subject: step.subject,
-			body: step.body,
-			body_lines: step.body_lines,
-			arguments: step.arguments,
-			facts: step.facts,
-			output: step.output,
-			output_tail: step.output_tail,
-			elided: step.elided,
-			images: step.images as usize,
-			source: step.source,
-			result: step.result,
-			failed: step.failed,
-			started_at: step.started_at,
-			ended_at: step.ended_at,
-			is_over: step.is_over,
-		}
-	}
+pub fn read_entries(entries: Vec<crate::Entry>, is_working: bool) -> Vec<ReadRow> {
+	Row::phases(&Turn::turns(&entries), is_working).iter().map(ReadRow::from).collect()
 }
 
 /// What a tool's name says the step does.
@@ -508,14 +453,11 @@ pub fn step_kind(tool: String) -> StepKind {
 }
 
 /// A step shown cut, whole: as its call is written in `called`, the entry it was called in, ended by `ended`, the
-/// entry with its whole result.
+/// entry with its whole result; none where `called` has no such call.
 #[uniffi::export]
-pub fn whole_step(shown: ReadStep, called: crate::Entry, ended: crate::Entry) -> ReadStep {
-	let call = called.blocks().iter().find(|block| block.id.as_deref() == Some(shown.call.as_str()));
-	let mut step = match call {
-		Some(call) => Step::new(call, shown.id.clone(), Some(called.id.clone()), shown.started_at),
-		None => shown.into(),
-	};
+pub fn whole_step(shown: ReadStep, called: crate::Entry, ended: crate::Entry) -> Option<ReadStep> {
+	let call = called.blocks().iter().find(|block| block.id.as_deref() == Some(shown.call.as_str()))?;
+	let mut step = Step::new(call, shown.id, Some(called.id.clone()), shown.started_at.map(seconds));
 	step.end(&ended);
-	(&step).into()
+	Some((&step).into())
 }
