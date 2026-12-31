@@ -141,11 +141,12 @@ describe("terminals over the wire", () => {
 		expect((await attached()).split("\n").filter(Boolean).sort()).toEqual(["kept 0", "leaving 1"]);
 		expect((await home.tmux(["list-clients", "-F", "#{client_pid}"])).trim()).toBe(String(user.pid));
 
-		await home.tmux(["detach-client", "-s", "leaving"]);
+		// The user closes their terminal. Not `detach-client -s` from another client: with destroy-unattached on, that
+		// crashes tmux 3.4 to 3.6 now and then (server_client_check_redraw reads the destroyed session's window).
+		terminal.close();
+		await user.exited;
 		expect((await wire.next(about(leaving.id))).gone).toEqual([leaving.id]);
 		expect(await attached()).toBe("kept 0\n");
-		await user.exited;
-		terminal.close();
 	}, 30_000);
 
 	it("gives the prefix and key table of the terminal's own tmux server", async () => {
