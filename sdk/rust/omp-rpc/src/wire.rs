@@ -3219,6 +3219,9 @@ pub struct BashResult {
 	/// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 	#[serde(rename = "outputIncomplete", default, skip_serializing_if = "Option::is_none")]
 	pub output_incomplete: Option<bool>,
+	/// The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.
+	#[serde(rename = "endedFor", default, skip_serializing_if = "Option::is_none")]
+	pub ended_for: Option<BashResultEndedFor>,
 	#[serde(rename = "artifactId", default, skip_serializing_if = "Option::is_none")]
 	pub artifact_id: Option<String>,
 	#[serde(rename = "artifactElidedBytes", default, skip_serializing_if = "Option::is_none")]
@@ -6869,6 +6872,24 @@ impl<'de> Deserialize<'de> for LitCompleted {
 			Ok(Self)
 		} else {
 			Err(D::Error::custom(format!("expected \"completed\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BashResultEndedFor {
+	#[serde(rename = "oomd")]
+	Oomd,
+	#[serde(rename = "kernel")]
+	Kernel,
+}
+
+impl BashResultEndedFor {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Oomd => "oomd",
+			Self::Kernel => "kernel",
 		}
 	}
 }

@@ -19,6 +19,7 @@ import {
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
+import { joinCommandGroup, settleCommandGroup } from "./command-group";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -301,6 +302,8 @@ export function createWorkerSubprocess<Outbound>(options: {
 	reportCleanExit?: boolean;
 	/** Whether an idle worker should stop keeping the parent event loop alive. */
 	unref?: boolean;
+	/** It runs the agent's code: in a cgroup of its own, so the memory killers end it alone (`joinCommandGroup`). */
+	ownGroup?: boolean;
 }): SpawnedSubprocess<Outbound> {
 	const inbound = new Set<(message: Outbound) => void>();
 	const errors = new Set<(error: Error) => void>();
@@ -337,13 +340,15 @@ export function createWorkerSubprocess<Outbound>(options: {
 		onExit(_proc, exitCode, signalCode) {
 			unregisterFault();
 			startStderrDrain();
+			const endedForMemory = settleCommandGroup(group, `the ${options.exitLabel}`);
 			if (exitCode === 0 && !options.reportCleanExit) return;
 			// Swallow only the expected SIGKILL from `terminate()`; every other
 			// signal exit (SIGSEGV from a native fault, OOM SIGKILL, operator
 			// `kill -9`) is a real worker death that must fault in-flight
 			// requests so callers don't await forever.
 			if (exitCode === null && intentionalExit.value) return;
-			const reason = exitCode !== null ? `code ${exitCode}` : `signal ${signalCode ?? "unknown"}`;
+			const exit = exitCode !== null ? `code ${exitCode}` : `signal ${signalCode ?? "unknown"}`;
+			const reason = endedForMemory ? `${exit}: ${endedForMemory}` : exit;
 			// The stderr target is drained only after exit so idle unref'd
 			// workers do not keep the parent alive; wait for that drain before
 			// surfacing the error so the tail is complete.
@@ -354,6 +359,8 @@ export function createWorkerSubprocess<Outbound>(options: {
 			});
 		},
 	});
+	// Before it runs anything of the agent's: its first message comes after this.
+	const group = options.ownGroup ? joinCommandGroup(proc.pid) : undefined;
 	// Bun raises a malformed advanced-serialization frame as a process-global
 	// uncaughtException with no channel attribution (oven-sh/bun#37287). Register
 	// a fault handler so that failure rejects this worker's in-flight requests and

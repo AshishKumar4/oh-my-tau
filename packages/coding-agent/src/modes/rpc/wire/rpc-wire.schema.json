@@ -3004,6 +3004,14 @@
 					"type": "boolean",
 					"description": "The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."
 				},
+				"endedFor": {
+					"enum": [
+						"oomd",
+						"kernel"
+					],
+					"type": "string",
+					"description": "The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer."
+				},
 				"artifactId": {
 					"type": "string"
 				},

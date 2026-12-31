@@ -1043,6 +1043,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 		detached: shouldDetachKernel(process.platform),
 		reportCleanExit: true,
 		unref: false,
+		ownGroup: true,
 	});
 	const pid = spawned.proc.pid;
 	const board = registerOnBoard({

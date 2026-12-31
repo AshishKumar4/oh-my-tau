@@ -25,6 +25,7 @@ import { stageRunnerScript } from "../runner-cache";
 import { indexPreludeSnippets, samePreludeSnippet } from "../prelude-sync";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
+import { joinCommandGroup } from "../../subprocess/command-group";
 import { touchHookEnv } from "../touch-hook/env";
 import { touchHookDir } from "../touch-hook/stage";
 import {
@@ -457,7 +458,8 @@ export class PythonKernel extends BaseKernel {
 			throw err;
 		}
 
-		kernel.setProcess(proc);
+		// Before it runs anything of the agent's: the init script comes after this.
+		kernel.setProcess(proc, joinCommandGroup(proc.pid));
 		const board = registerOnBoard({
 			kind: "external",
 			scope: { kind: "session", id: options.sessionId || `process-${process.pid}` },

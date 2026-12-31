@@ -728,6 +728,10 @@ pub struct ShellRunResult {
 	/// callback failed, and later output was discarded so the child could not
 	/// wedge. The exit status is still the command's own.
 	pub output_incomplete: bool,
+	/// Who ended processes of the command for the memory they used:
+	/// `oomd` (systemd-oomd) or `kernel`; none when nobody did.
+	#[napi(ts_type = "\"oomd\" | \"kernel\"")]
+	pub ended_for:         Option<String>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -742,6 +746,9 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			moved_cwd:         value.moved_cwd,
 			errexit:           value.errexit,
 			output_incomplete: false,
+			ended_for:         value
+				.ended_for
+				.map(|ender| crate::command_group::ender_name(ender).to_owned()),
 		}
 	}
 }
@@ -1295,6 +1302,7 @@ mod tests {
 			moved_cwd: false,
 			errexit: false,
 			output_incomplete: false,
+			ended_for: None,
 		}
 	}
 

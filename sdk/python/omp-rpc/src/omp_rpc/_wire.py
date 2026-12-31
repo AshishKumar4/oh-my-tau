@@ -716,6 +716,8 @@ class BashResult:
     timed_out: bool | None = None
     output_incomplete: bool | None = None
     """The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."""
+    ended_for: Literal["oomd", "kernel"] | None = None
+    """The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer."""
     artifact_id: str | None = None
     artifact_elided_bytes: int | None = None
     elided_bytes: int | None = None
@@ -2596,6 +2598,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
         output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
+        ended_for=optional(payload, "endedFor", cast('Decoder[Literal["oomd", "kernel"]]', literal(frozenset({"oomd", "kernel"}))), path),
         artifact_id=optional(payload, "artifactId", decode_str, path),
         artifact_elided_bytes=optional(payload, "artifactElidedBytes", decode_int, path),
         elided_bytes=optional(payload, "elidedBytes", decode_int, path),

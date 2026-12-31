@@ -109,6 +109,21 @@ export function formatOutputIncompleteNotice(exitCode: number | undefined): stri
 	return `output incomplete: the shell stopped delivering output before the command finished, later output was lost${status}`;
 }
 
+/** Who ended processes of a command for the memory they used, as the shell and the eval kernels tell it. */
+export type MemoryEnder = "oomd" | "kernel";
+
+/**
+ * The one line an agent reads when the system ended `what` (a command, a kernel) for its memory: systemd-oomd
+ * killed every process of its cgroup, or the kernel's OOM killer ended that cgroup. Not only "exit 137".
+ */
+export function formatEndedForMemory(ender: MemoryEnder, what = "this command"): string {
+	const how =
+		ender === "oomd"
+			? "systemd-oomd killed every process of its group"
+			: "the kernel's OOM killer ended every process of its group";
+	return `the system ended ${what} for the memory it used: ${how}`;
+}
+
 /** Formats the notice bash and eval add when the requested `timeout` was clamped. */
 export function formatTimeoutClampNotice(requestedSec: number, effectiveSec: number): string {
 	return `[timeout clamped: ${requestedSec}s → ${effectiveSec}s]`;

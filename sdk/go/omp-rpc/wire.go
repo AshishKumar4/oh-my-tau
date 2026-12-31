@@ -2644,9 +2644,11 @@ type BashResult struct {
 	ExitCode    *int64 `json:"exitCode,omitempty"`
 	TimedOut    *bool  `json:"timedOut,omitempty"`
 	// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
-	OutputIncomplete    *bool   `json:"outputIncomplete,omitempty"`
-	ArtifactID          *string `json:"artifactId,omitempty"`
-	ArtifactElidedBytes *int64  `json:"artifactElidedBytes,omitempty"`
+	OutputIncomplete *bool `json:"outputIncomplete,omitempty"`
+	// The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.
+	EndedFor            *BashResultEndedFor `json:"endedFor,omitempty"`
+	ArtifactID          *string             `json:"artifactId,omitempty"`
+	ArtifactElidedBytes *int64              `json:"artifactElidedBytes,omitempty"`
 	// Bytes dropped from the middle of `output`, which keeps the head and tail.
 	ElidedBytes *int64 `json:"elidedBytes,omitempty"`
 	// Lines dropped from the middle of `output`.
@@ -2692,6 +2694,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("timedOut", &out.TimedOut)
 	d.optional("outputIncomplete", &out.OutputIncomplete)
+	d.optional("endedFor", &out.EndedFor)
 	d.optional("artifactId", &out.ArtifactID)
 	d.optional("artifactElidedBytes", &out.ArtifactElidedBytes)
 	d.optional("elidedBytes", &out.ElidedBytes)
@@ -2714,6 +2717,26 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	}
 	*v = out
 	return nil
+}
+
+type BashResultEndedFor string
+
+const (
+	BashResultEndedForOomd   BashResultEndedFor = "oomd"
+	BashResultEndedForKernel BashResultEndedFor = "kernel"
+)
+
+func (v *BashResultEndedFor) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "BashResultEndedFor")
+	if err != nil {
+		return err
+	}
+	switch value := BashResultEndedFor(s); value {
+	case BashResultEndedForOomd, BashResultEndedForKernel:
+		*v = value
+		return nil
+	}
+	return unknownValue("BashResultEndedFor", s)
 }
 
 type ShellForkOutcome struct {

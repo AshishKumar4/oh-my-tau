@@ -110,6 +110,10 @@ pub struct PtyRunResult {
 	pub cancelled: bool,
 	/// Whether command timed out.
 	pub timed_out: bool,
+	/// Who ended processes of the command for the memory they used:
+	/// `oomd` (systemd-oomd) or `kernel`; none when nobody did.
+	#[napi(ts_type = "\"oomd\" | \"kernel\"")]
+	pub ended_for: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1117,6 +1121,11 @@ fn run_pty_sync(
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before openpty: {err}")))?;
 	let spawn_failed =
 		|err: std::io::Error| Error::from_reason(format!("Failed to spawn PTY command: {err}"));
+	// The command's own cgroup: what the memory killers end, they end alone.
+	#[cfg(unix)]
+	let group = omp_shell::sys::cgroup::Group::new("pty");
+	#[cfg(not(unix))]
+	let group: Option<std::sync::Arc<omp_shell::sys::cgroup::Group>> = None;
 
 	#[cfg(unix)]
 	let (master, mut child) = {
@@ -1125,7 +1134,18 @@ fn run_pty_sync(
 			.map_err(|err| Error::from_reason(format!("Failed to open PTY: {err}")))?;
 		ct.heartbeat()
 			.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
-		(master, unix::spawn(slave, &spawn).map_err(spawn_failed)?)
+		(
+			master,
+			unix::spawn(
+				slave,
+				&spawn,
+				group
+					.as_ref()
+					.and_then(|group| group.made())
+					.map(|made| made.procs()),
+			)
+			.map_err(spawn_failed)?,
+		)
 	};
 	#[cfg(unix)]
 	let child_process_id = child.id();
@@ -1211,7 +1231,8 @@ fn run_pty_sync(
 			}),
 		}
 	};
-	drive_pty(io, on_chunk, control_tx, control_rx, ct, handles)
+	let result = drive_pty(io, on_chunk, control_tx, control_rx, ct, handles)?;
+	Ok(PtyRunResult { ended_for: crate::command_group::ended_for(group.as_deref()), ..result })
 }
 
 /// Stream output, apply control messages, and tear down once the child exits
@@ -1495,7 +1516,7 @@ fn drive_pty(
 		|| abort_pump.abort(),
 	);
 	drop(pump_task);
-	Ok(PtyRunResult { exit_code, cancelled, timed_out })
+	Ok(PtyRunResult { exit_code, cancelled, timed_out, ended_for: None })
 }
 
 /// Wait for the JS pump after the child has exited and the master is dropped.

@@ -21,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
-import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
+import { formatOutputIncompleteNotice, formatTimeoutNotice, type MemoryEnder } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
@@ -193,6 +193,8 @@ export interface BashResult extends OutputSummary {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/** The system ended processes of the command for the memory they used, and who. */
+	endedFor?: MemoryEnder;
 	/**
 	 * The shell stopped delivering output before the command's output ended (the output
 	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
@@ -1209,6 +1211,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
 			...(winner.result.exited ? { exited: true } : {}),
+			...(winner.result.endedFor ? { endedFor: winner.result.endedFor } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
 			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),

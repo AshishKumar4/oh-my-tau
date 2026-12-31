@@ -1,10 +1,19 @@
-import { enterUserScope, leaveOomStoppingScope } from "../../native/index.js";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { commandGroup, enterSessionScope, enterUserScope, Shell } from "../../native/index.js";
 
 const [call, name] = process.argv.slice(2);
-if (!name || (call !== "enter" && call !== "leave")) throw new Error("usage: user-scope-probe <enter|leave> <name>");
+if (!name || (call !== "enter" && call !== "session" && call !== "relaunch"))
+	throw new Error("usage: user-scope-probe <enter|session|relaunch> <name>");
 
-async function scopeOf(pid: number): Promise<string | undefined> {
-	return (await Bun.file(`/proc/${pid}/cgroup`).text()).trim().split("/").at(-1);
+async function cgroupOf(pid: number): Promise<string> {
+	return (await Bun.file(`/proc/${pid}/cgroup`).text()).trim().replace(/^0::/, "");
+}
+
+/** The last part of the cgroup of `pid`. */
+async function lastOf(pid: number): Promise<string | undefined> {
+	return (await cgroupOf(pid)).split("/").at(-1);
 }
 
 /** Every live process below `pid`. */
@@ -25,11 +34,14 @@ const child = Bun.spawn(["sleep", "60"]);
 // Starts children all the time, the move's included: they have to follow.
 const spawner = Bun.spawn(["sh", "-c", "while :; do sleep 5 & sleep 0.02; done"]);
 try {
-	const before = await scopeOf(process.pid);
-	const move = call === "enter" ? enterUserScope : leaveOomStoppingScope;
-	const entry = await move(name, "omp user scope test");
+	const before = await lastOf(process.pid);
+	const entry =
+		call === "enter"
+			? await enterUserScope(name, "omp user scope test")
+			: await enterSessionScope(name, "omp session test");
 	// Read at once: the move is done when the call resolves.
-	const own = await scopeOf(process.pid);
+	const cgroup = await cgroupOf(process.pid);
+	const own = cgroup.split("/").at(-1);
 	spawner.kill("SIGSTOP");
 	const descendants = await descendantsOf(process.pid);
 	// An exited child its parent has not reaped yet (a zombie) still names the scope it exited in.
@@ -42,17 +54,84 @@ try {
 		}),
 	);
 	const strays = (
-		await Promise.all(living.flatMap(pid => (pid === undefined ? [] : [scopeOf(pid).catch(() => undefined)])))
-	).filter(scope => scope !== undefined && scope !== own);
-	const show = Bun.spawnSync(["systemctl", "--user", "show", own ?? "", "--property=OOMPolicy", "--value"]);
+		await Promise.all(living.flatMap(pid => (pid === undefined ? [] : [lastOf(pid).catch(() => undefined)])))
+	).filter(part => part !== undefined && part !== own);
+	// The scope this runs in: its cgroup, or the one its leaf is in.
+	const unit = cgroup.split("/").findLast(part => part.endsWith(".scope"));
+	const show = Bun.spawnSync(["systemctl", "--user", "show", unit ?? "", "--property=OOMPolicy,Delegate"]);
+	const properties = Object.fromEntries(
+		show.stdout
+			.toString()
+			.trim()
+			.split("\n")
+			.map(line => line.split("=", 2) as [string, string]),
+	);
+	const scopeDir = `/sys/fs/cgroup${cgroup.slice(0, cgroup.lastIndexOf(unit ?? "") + (unit?.length ?? 0))}`;
+	const memory = fs.existsSync(`${scopeDir}/cgroup.subtree_control`)
+		? fs.readFileSync(`${scopeDir}/cgroup.subtree_control`, "utf8").split(/\s+/).includes("memory")
+		: false;
+	// A process the session starts outside its shell, as an eval kernel: it moves to a group of its own, which goes
+	// once it is let go and empty.
+	let adopted: { group?: string; removed?: boolean } | undefined;
+	if (entry === "groups") {
+		const group = commandGroup();
+		const kernel = Bun.spawn(["sleep", "60"]);
+		group?.adopt(kernel.pid);
+		const own = await cgroupOf(kernel.pid);
+		kernel.kill("SIGKILL");
+		await kernel.exited;
+		group?.release();
+		const dir = `/sys/fs/cgroup${own}`;
+		for (let tries = 0; tries < 100 && fs.existsSync(dir); tries++) await Bun.sleep(20);
+		adopted = { group: own.split("/").at(-1)?.replace(/\d+$/, "N"), removed: !fs.existsSync(dir) };
+	}
+	// The shell's commands, each born in a group of its own, whichever way it starts them: `posix_spawn`, a clone for a
+	// umask `posix_spawn` cannot set, a bare one for a redirection only the child may open (a FIFO's).
+	let commands: string[] | undefined;
+	if (entry === "groups") {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-groups-"));
+		const print = `python3 -c "print(open('/proc/self/cgroup').read().strip().split('/')[-1])"`;
+		commands = [];
+		try {
+			for (const command of [print, `umask 077; ${print}`, `mkfifo ${dir}/p; ${print} > ${dir}/p & cat ${dir}/p`]) {
+				let out = "";
+				await new Shell().run({ command }, (_error, chunk) => {
+					out += chunk;
+				});
+				commands.push(out.trim().replace(/\d+$/, "N"));
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	}
+	// A new process of the session, started in its leaf, as `omoi` restarting itself: it finds its scope arranged.
+	const relaunched =
+		call === "relaunch"
+			? JSON.parse(
+					Bun.spawnSync([
+						process.execPath,
+						import.meta.path,
+						"session",
+						`omp-test-relaunched-${process.pid}.scope`,
+					])
+						.stdout.toString()
+						.trim(),
+				)
+			: undefined;
 	console.log(
 		JSON.stringify({
 			entry,
 			before,
+			unit,
 			own,
-			child: await scopeOf(child.pid),
+			child: await lastOf(child.pid),
 			strays: strays.length,
-			oomPolicy: show.exitCode === 0 ? show.stdout.toString().trim() : undefined,
+			oomPolicy: show.exitCode === 0 ? properties.OOMPolicy : undefined,
+			delegate: properties.Delegate,
+			memory,
+			...(adopted ? { adopted } : {}),
+			...(commands ? { commands } : {}),
+			...(relaunched ? { relaunched } : {}),
 		}),
 	);
 } finally {

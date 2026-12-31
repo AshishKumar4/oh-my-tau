@@ -35,7 +35,7 @@ use crate::{
 	output_decode,
 	sys::{
 		End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnChanges, SpawnConfig,
-		StdFile,
+		StdFile, cgroup::Group,
 	},
 	tools::{SpawnLog, ToolConfig},
 };
@@ -338,6 +338,9 @@ struct Launcher {
 	/// Decodes what externals write into a text sink; `None` where output
 	/// needs none ([`output_decode::external_output_decoding`]).
 	decoding: Option<Arc<dyn OutputDecoding>>,
+	/// The cgroup externals are born in ([`crate::sys::cgroup`]); the host's
+	/// own without one.
+	group:    Option<Arc<Group>>,
 }
 
 /// A text sink a relay forwards into.
@@ -438,10 +441,11 @@ impl Launcher {
 			self.route_text(&mut spec, relays, self.decoding.is_none())?;
 		}
 		let lineage = spec.lineage;
+		let group = self.group.as_deref();
 		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured_tracked(spec, changes)?
+			self.spawner.spawn_measured_tracked(spec, changes, group)?
 		} else {
-			self.spawner.spawn_tracked(spec, changes)?
+			self.spawner.spawn_tracked(spec, changes, group)?
 		};
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
@@ -490,6 +494,7 @@ impl PiHost {
 				observer: None,
 				spawns:   SpawnLog::default(),
 				decoding: output_decode::external_output_decoding(),
+				group:    None,
 			},
 			tools: ToolConfig::default(),
 			runtime,
@@ -534,6 +539,12 @@ impl PiHost {
 	/// (`None`: none).
 	pub fn set_pipe_tap(&mut self, tap: Option<Arc<dyn crate::bash::PipeTap>>) {
 		self.pipe_tap = tap;
+	}
+
+	/// Spawn externals into `group` from now on (`None`: the host's own
+	/// cgroup).
+	pub fn set_group(&mut self, group: Option<Arc<Group>>) {
+		self.launcher.group = group;
 	}
 
 	/// Forward the events of the commands run from now on to `sink`

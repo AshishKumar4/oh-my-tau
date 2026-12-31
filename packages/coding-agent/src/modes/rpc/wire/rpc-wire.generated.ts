@@ -552,6 +552,8 @@ export interface BashResult {
 	timedOut?: boolean;
 	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
 	outputIncomplete?: boolean;
+	/** The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer. */
+	endedFor?: "oomd" | "kernel";
 	artifactId?: string;
 	artifactElidedBytes?: number;
 	/** Bytes dropped from the middle of `output`, which keeps the head and tail. */

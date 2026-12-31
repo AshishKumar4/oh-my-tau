@@ -165,6 +165,10 @@ export const stateDefs = {
 			"boolean",
 			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",
 		),
+		"endedFor?": doc(
+			"'oomd' | 'kernel'",
+			"The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",
