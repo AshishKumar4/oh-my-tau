@@ -19,6 +19,7 @@ export function linkTo(pid: number): SessionWatch {
 		pid,
 		() => {},
 		() => void setTimeout(() => link.retry(), 20).unref(),
+		async () => 0,
 	);
 	return link;
 }

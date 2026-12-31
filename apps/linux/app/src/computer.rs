@@ -106,8 +106,11 @@ pub struct Computer {
 	seen: RefCell<HashMap<String, f64>>,
 	/// The time of the answer read here last, by conversation: the computer lists it as unread until it heard so.
 	read: RefCell<HashMap<String, f64>>,
-	/// The answers up to then need no telling: those from before the app listed the computer, and those it told of.
-	told_up_to: Cell<f64>,
+	/// The answers this connection told the computer of as read, by conversation.
+	heard: RefCell<HashMap<String, f64>>,
+	/// By conversation, the answer this app told its owner of; those from before it started need no telling.
+	told: RefCell<HashMap<String, f64>>,
+	started: f64,
 	chats: RefCell<HashMap<i64, Rc<Chat>>>,
 	/// Where a session went on that was resumed in another process.
 	successors: RefCell<HashMap<i64, i64>>,
@@ -169,7 +172,9 @@ impl Computer {
 			terminals: RefCell::new(HashMap::new()),
 			seen: RefCell::new(seen),
 			read: RefCell::default(),
-			told_up_to: Cell::new(now_ms()),
+			heard: RefCell::default(),
+			told: RefCell::default(),
+			started: now_ms(),
 			chats: RefCell::new(HashMap::new()),
 			successors: RefCell::new(HashMap::new()),
 			warmed: RefCell::new(None),
@@ -640,6 +645,7 @@ impl Computer {
 				*self.home.borrow_mut() = ready.home;
 				*self.features.borrow_mut() = ready.features;
 				self.failures.set(0);
+				self.heard.borrow_mut().clear();
 				self.set_state(State::Live);
 				for chat in self.open_chats() {
 					self.follow(&chat, 0);
@@ -699,15 +705,11 @@ impl Computer {
 			return;
 		}
 		change.apply(&mut self.sessions.borrow_mut());
-		let read = self.leave_out_read();
 		if !self.is_current.get() {
 			self.is_current.set(true);
 			self.warm();
-			// What was read without a connection.
-			for (session_id, at) in read {
-				self.tell_read(session_id, at);
-			}
 		}
+		self.leave_out_read();
 		for chat in self.open_chats() {
 			self.claim_note(&chat);
 			self.follow_on(&chat);
@@ -1032,38 +1034,36 @@ impl Computer {
 		self.seen.borrow_mut().insert(id.clone(), now_ms().max(session.since));
 		self.copy.save_seen(&self.seen.borrow());
 		if let Some(reply) = session.reply {
-			self.read.borrow_mut().insert(id.clone(), reply.at);
+			self.read.borrow_mut().insert(id, reply.at);
 			self.leave_out_read();
-			self.tell_read(id, reply.at);
 		}
 		self.changed.emit(&Change::Sessions);
 	}
 
-	/// Takes the answers read here out of the list, and names them.
-	fn leave_out_read(&self) -> Vec<(String, f64)> {
-		let read = self.read.borrow();
-		let mut found = Vec::new();
-		for session in self.sessions.borrow_mut().values_mut() {
-			let known = session.session_id.as_ref().and_then(|id| read.get(id).map(|at| (id.clone(), *at)));
-			if let Some((id, at)) = known && session.reply.as_ref().is_some_and(|reply| reply.at <= at) {
-				session.reply = None;
-				found.push((id, at));
+	/// Takes the answers read here out of the list, and tells the computer of those it still lists: once a connection,
+	/// so what was read without one is told with the next.
+	fn leave_out_read(&self) {
+		let mut unheard = Vec::new();
+		{
+			let read = self.read.borrow();
+			for session in self.sessions.borrow_mut().values_mut() {
+				let known = session.session_id.as_ref().and_then(|id| read.get(id).map(|at| (id.clone(), *at)));
+				if let Some((id, at)) = known && session.reply.as_ref().is_some_and(|reply| reply.at <= at) {
+					session.reply = None;
+					unheard.push((id, at));
+				}
 			}
 		}
-		found
+		for (session_id, at) in unheard {
+			if self.heard.borrow_mut().insert(session_id.clone(), at) != Some(at) {
+				self.ask_in_order::<Value>(&Request::Seen { session_id, at }, |_| {});
+			}
+		}
 	}
 
-	fn tell_read(&self, session_id: String, at: f64) {
-		self.ask_in_order::<Value>(&Request::Seen { session_id, at }, |_| {});
-	}
-
-	/// The answers of its sessions up to that time were told.
-	pub fn told_up_to(&self) -> f64 {
-		self.told_up_to.get()
-	}
-
-	pub fn told(&self, up_to: f64) {
-		self.told_up_to.set(self.told_up_to.get().max(up_to));
+	/// Whether the owner still has to be told of the answer of that time; from then on they are.
+	pub fn tells(&self, session_id: &str, at: f64) -> bool {
+		at > self.started && self.told.borrow_mut().insert(session_id.to_owned(), at) != Some(at)
 	}
 
 	/// Calls `listener` with every change until it says it is done.

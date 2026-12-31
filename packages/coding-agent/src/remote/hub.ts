@@ -40,6 +40,8 @@ import { tmuxWorkspace } from "../home/tmux";
 import { InputStream, type Recipient, type Ticket } from "../home/input-stream";
 import { CHANGED, ChangedError } from "../home/tmux-server";
 import { type Answer, isSamePane, type PaneRef } from "../home/workspace";
+import { answerToUser } from "../session/conversation";
+import { USER_TURN_CUSTOM_TYPES } from "../session/transcript/messages";
 import { askToSupervise } from "../supervisor/session-link";
 import {
 	AGENT_MESH_KIND,
@@ -67,6 +69,7 @@ import type * as Pc from "./pc";
 import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
+import { cut } from "./compact";
 import { OpenSession, runningReply } from "./open-session";
 import { ReadMarks } from "./read-marks";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
@@ -103,6 +106,9 @@ const LINE_DELAY_MS = 1500;
 const LINE_CHARS = 140;
 /** How much of an answer an alert can show. */
 const REPLY_CHARS = 400;
+/** How often, and how many times, a file is looked at again for an entry its session told: 5 s in all. */
+const BEHIND_MS = 200;
+const BEHIND_TRIES = 25;
 const TERMINALS_MS = 15_000;
 const OUTPUT_LINES = 2;
 /** A session joins the room before its socket is up; one that never opens it is of an older build. */
@@ -473,9 +479,14 @@ export class SessionWatch implements SessionLink {
 	#askedAt: number | undefined;
 	#lastAt: number | undefined;
 	#problem: string | undefined;
-	/** The user's last message has no final answer yet; unknown while neither was read. */
-	#isOwed: boolean | undefined;
+	/** The user's last message has no final answer yet, as far as is known. */
+	#isOwed = false;
 	#answered: Reply | undefined;
+	/** The conversation both are of. */
+	#answerOf: string | undefined;
+	/** The look at its file for them that runs, or waits for the file. */
+	#lookUp: AbortController | undefined;
+	readonly #readUpTo: (sessionId: string) => Promise<number>;
 	#asks: string | undefined;
 	#model: string | undefined;
 	#transcript: Transcript | undefined;
@@ -501,8 +512,15 @@ export class SessionWatch implements SessionLink {
 	/** Settle once the socket of this attempt connected, and once its follow was answered; both, once it closed. */
 	#attempt = { connected: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>() };
 
-	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void) {
+	/** `readUpTo`: up to when the answers of a conversation are read. */
+	constructor(
+		pid: number,
+		changed: (delay?: number) => void,
+		closed: (wasReady: boolean) => void,
+		readUpTo: (sessionId: string) => Promise<number>,
+	) {
 		this.#pid = pid;
+		this.#readUpTo = readUpTo;
 		this.#changed = changed;
 		this.#closed = closed;
 		this.#socket = this.#connect();
@@ -690,8 +708,8 @@ export class SessionWatch implements SessionLink {
 		this.retry();
 	}
 
-	/** Reads the transcript in place of the socket. */
-	async read(file: string): Promise<void> {
+	/** Reads the transcript of the conversation in place of the socket. */
+	async read(sessionId: string, file: string): Promise<void> {
 		if (this.#isClosed || this.#transcript?.file === file) return;
 		this.#closeTranscript();
 		this.#forget();
@@ -702,8 +720,13 @@ export class SessionWatch implements SessionLink {
 			const entries = added ?? (await transcript.page()).entries;
 			// The socket opened meanwhile, or another file took its place.
 			if (this.#transcript !== transcript) return;
+			const isFirst = this.#leaf === null;
 			this.#leaf = transcript.leaf;
-			for (const entry of entries) this.#entry(entry);
+			for (const entry of entries) {
+				this.#entry(entry);
+				if (!isFirst) this.#listenForAnswer(entry, sessionId, file);
+			}
+			if (isFirst) this.#findAnswer(sessionId, file);
 			this.#changed(LINE_DELAY_MS);
 		};
 		transcript.watch(() => void show().catch(() => {}));
@@ -735,7 +758,6 @@ export class SessionWatch implements SessionLink {
 			agents: agents?.flatMap(({ id, name, status }) => (status === "running" ? [{ id, name }] : [])),
 			problem: isWorking ? undefined : this.#problem,
 			asks: isWorking ? this.#asks : undefined,
-			reply: this.#answered,
 		};
 	}
 
@@ -755,6 +777,7 @@ export class SessionWatch implements SessionLink {
 
 	close(): void {
 		this.#isClosed = true;
+		this.#lookUp?.abort();
 		this.#closeTranscript();
 		this.#socket.destroy();
 	}
@@ -783,8 +806,6 @@ export class SessionWatch implements SessionLink {
 		this.#tool = undefined;
 		this.#output = undefined;
 		this.#problem = undefined;
-		this.#isOwed = undefined;
-		this.#answered = undefined;
 		this.#asks = undefined;
 		this.#model = undefined;
 		this.#askedAt = undefined;
@@ -794,14 +815,9 @@ export class SessionWatch implements SessionLink {
 	}
 
 	#show(snapshot: RpcFollowSnapshot): void {
-		const isSame = snapshot.status.sessionId === this.#status.sessionId;
-		const [isOwed, answered] = isSame ? [this.#isOwed, this.#answered] : [];
 		this.#forget();
-		[this.#isOwed, this.#answered] = [isOwed, answered];
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
-		// A long turn, whose question is further up than the page: what ends it answers it.
-		this.#isOwed ??= snapshot.status.working || undefined;
 		this.#branch.hasMore ||= snapshot.hasMore;
 		this.#branch.isAppended = false;
 		const running = runningReply(snapshot);
@@ -821,6 +837,64 @@ export class SessionWatch implements SessionLink {
 		this.#said += text ?? "";
 	}
 
+	/**
+	 * Whether the user's last message has its final answer, as the session's own file tells it: there alone it is known
+	 * whose words a message holds, and which branch the session is on. `entry` is one just told, which the file must have.
+	 */
+	#findAnswer(sessionId: string | undefined, sessionFile: string | undefined, entry?: string): void {
+		this.#lookUp?.abort();
+		this.#lookUp = undefined;
+		if (this.#answerOf !== sessionId) [this.#answerOf, this.#isOwed, this.#answered] = [sessionId, false, undefined];
+		if (!sessionId || !sessionFile) return;
+		const lookUp = new AbortController();
+		this.#lookUp = lookUp;
+		const look = async (): Promise<void> => {
+			const since = await this.#readUpTo(sessionId);
+			for (let tries = 0; ; tries++) {
+				const found = await answerToUser(sessionFile, { since, entry, signal: lookUp.signal });
+				if (lookUp.signal.aborted) return;
+				// The session tells an entry as it writes it: in the file a moment later, or on a branch it left since.
+				if (found.state === "behind" && tries < BEHIND_TRIES) {
+					await Bun.sleep(BEHIND_MS);
+					if (lookUp.signal.aborted) return;
+					continue;
+				}
+				this.#isOwed = found.state === "waits";
+				this.#answered =
+					found.state === "answered"
+						? { at: found.answer.at, text: cut(found.answer.text, REPLY_CHARS).text }
+						: undefined;
+				this.#lookUp = undefined;
+				return this.#changed(0);
+			}
+		};
+		look().catch((error: unknown) => {
+			if (lookUp.signal.aborted) return;
+			this.#lookUp = undefined;
+			logger.warn("Could not look for an answer to the user", { pid: this.#pid, error: String(error) });
+		});
+	}
+
+	/** An entry told as it comes: words that may be the user's own, or the end of a turn that may answer them. */
+	#listenForAnswer(entry: object, sessionId: string | undefined, sessionFile: string | undefined): void {
+		if (!isRecord(entry)) return;
+		const message = isRecord(entry.message) ? entry.message : undefined;
+		const mayBeWords =
+			entry.type === "custom_message"
+				? USER_TURN_CUSTOM_TYPES.has(String(entry.customType))
+				: (message?.role === "user" && message.attribution !== "agent") ||
+					(message?.role === "toolResult" && message.toolName === "ask");
+		const endsTurn =
+			message?.role === "assistant" && !["toolUse", "error", "aborted"].includes(String(message.stopReason));
+		if (mayBeWords || (endsTurn && (this.#isOwed || this.#lookUp)))
+			this.#findAnswer(sessionId, sessionFile, typeof entry.id === "string" ? entry.id : undefined);
+	}
+
+	/** Its answer to the user's last message, while its socket or its transcript still tells of that conversation. */
+	replyIn(sessionId: string | undefined): Reply | undefined {
+		return sessionId !== undefined && sessionId === this.#answerOf ? this.#answered : undefined;
+	}
+
 	/** An assistant's entry has what it said and the tools it starts now; a result ends its tool. */
 	#entry(entry: object): void {
 		if (!isRecord(entry)) return;
@@ -836,9 +910,6 @@ export class SessionWatch implements SessionLink {
 		if (message?.role === "toolResult" && message.toolCallId === this.#tool?.id)
 			[this.#tool, this.#asks] = [undefined, undefined];
 		if (message?.role === "user") this.#problem = undefined;
-		// An agent's or a job's words, sent as a user's, ask nothing for the user.
-		if (message?.role === "user" && message.attribution !== "agent")
-			[this.#isOwed, this.#answered] = [true, undefined];
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
 		if (typeof message.model === "string") this.#model = message.model.split("/").at(-1);
 		const { stopReason, errorMessage } = message;
@@ -846,12 +917,6 @@ export class SessionWatch implements SessionLink {
 		const blocks = message.content.filter(isRecord);
 		const text = blocks.flatMap(block => (typeof block.text === "string" ? [block.text] : [])).join("\n");
 		if (text) this.#said = text;
-		// A step's words lead to the next one, and a turn that broke off answered nothing.
-		const isFinal = !["toolUse", "error", "aborted"].includes(String(stopReason));
-		if (this.#isOwed && isFinal && text.trim() && at) {
-			this.#isOwed = false;
-			this.#answered = { at, text: text.trim().slice(0, REPLY_CHARS) };
-		}
 		const call = blocks.findLast(block => block.type === "toolCall");
 		if (!call) return;
 		const args = isRecord(call.arguments) ? call.arguments : {};
@@ -898,6 +963,7 @@ export class SessionWatch implements SessionLink {
 				if (frame.command === "get_status") {
 					const { sessionId, sessionFile, cwd } = frame.data as unknown as RpcSessionStatus;
 					this.#where = { sessionId, sessionFile, cwd };
+					this.#findAnswer(sessionId, sessionFile);
 					break;
 				}
 				if (frame.command !== "follow") return;
@@ -913,9 +979,12 @@ export class SessionWatch implements SessionLink {
 				// Another conversation: another transcript, perhaps elsewhere.
 				this.#send({ type: "get_status" });
 				break;
-			case "entry":
-				this.#entry((frame as { entry: object }).entry);
+			case "entry": {
+				const { entry } = frame as { entry: object };
+				this.#entry(entry);
+				this.#listenForAnswer(entry, this.#where.sessionId, this.#where.sessionFile);
 				break;
+			}
 			case "status": {
 				// Null takes a field away.
 				const changes = Object.entries(frame.status as object).map(([key, value]) => [key, value ?? undefined]);
@@ -1037,6 +1106,7 @@ export class Hub {
 			const working = live ? live.streaming : (watch?.isBusy ?? false);
 			const dialog = live?.dialog;
 			const facts = watch?.facts(working);
+			const reply = watch?.replyIn(peer.sessionId);
 			const status = dialog || (!live && facts?.asks) ? "asking" : working ? "working" : "idle";
 			const session: HubSession = {
 				pid: peer.pid,
@@ -1050,10 +1120,7 @@ export class Hub {
 				dialog,
 				...facts,
 				asks: live ? undefined : facts?.asks,
-				reply:
-					facts?.reply && peer.sessionId && !this.#read.isRead(peer.sessionId, facts.reply.at)
-						? facts.reply
-						: undefined,
+				reply: reply && peer.sessionId && !this.#read.isRead(peer.sessionId, reply.at) ? reply : undefined,
 				since: (working && !dialog ? watch?.askedAt : watch?.lastAt) ?? peer.lastActivity ?? Date.now(),
 				runningAgents: this.#peers.has(pid)
 					? peer.agents.filter(agent => agent.status === "running").length
@@ -1244,6 +1311,7 @@ export class Hub {
 				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
 				setTimeout(() => watch.retry(), SOCKET_RETRY_MS).unref();
 			},
+			sessionId => this.#read.readUpTo(sessionId),
 		);
 		this.#watches.set(pid, watch);
 	}
@@ -1252,8 +1320,8 @@ export class Hub {
 	#readIfSilent(peer: MeshPeer | undefined): void {
 		const watch = peer && this.#watches.get(peer.pid);
 		if (!peer || !watch || watch.ready || watch.isConnecting) return;
-		if (!peer.sessionFile) return watch.forgetFile();
-		watch.read(peer.sessionFile).catch(error => {
+		if (!peer.sessionFile || !peer.sessionId) return watch.forgetFile();
+		watch.read(peer.sessionId, peer.sessionFile).catch(error => {
 			logger.debug("Could not read a transcript for the session list", { error: String(error) });
 		});
 	}

@@ -28,8 +28,9 @@ interface ServedSession {
 	stop(): void;
 	/** Shows `conversation` from now on; its `get_status` answers wait for `told`. */
 	show(conversation: string, told?: Promise<void>): void;
-	/** Writes an entry of the conversation, `at` epoch ms. */
+	/** Writes an entry of the conversation into its transcript, `at` epoch ms, and tells it. */
 	write(message: Record<string, unknown>, at: number): void;
+	readonly sessionId: string;
 }
 
 /** The transcript a served session keeps for `conversation`. */
@@ -37,7 +38,7 @@ const transcriptOf = (cwd: string, conversation: string) => path.join(cwd, `${co
 
 function serveSession(pid: number, title: string, cwd: string): ServedSession {
 	let conversation = `session-${pid}`;
-	const entries: object[] = [];
+	const entries: { id: string }[] = [];
 	let told = Promise.resolve();
 	const followers = new Set<Bun.Socket<{ pending: string }>>();
 	const server = Bun.listen<{ pending: string }>({
@@ -61,7 +62,12 @@ function serveSession(pid: number, title: string, cwd: string): ServedSession {
 						);
 					if (request.type === "follow") {
 						followers.add(socket);
-						answer({ entries, reset: true, hasMore: false, status: { sessionId: conversation, title } });
+						answer({
+							entries: entries.slice(-12),
+							reset: true,
+							hasMore: entries.length > 12,
+							status: { sessionId: conversation, title },
+						});
 					} else if (request.type === "get_status") {
 						const shown = conversation;
 						void told.then(() =>
@@ -80,10 +86,19 @@ function serveSession(pid: number, title: string, cwd: string): ServedSession {
 			for (const socket of followers)
 				socket.write(`${JSON.stringify({ type: "status", status: { sessionId: next } })}\n`);
 		},
+		get sessionId() {
+			return conversation;
+		},
 		write(message, at) {
-			const entry = { type: "message", id: `e${entries.length}`, timestamp: new Date(at).toISOString(), message };
+			const [timestamp, id] = [new Date(at).toISOString(), `e${entries.length}`];
+			const entry = { type: "message", id, parentId: entries.at(-1)?.id ?? null, timestamp, message };
 			entries.push(entry);
-			for (const socket of followers) socket.write(`${JSON.stringify({ type: "entry", entry })}\n`);
+			fs.mkdirSync(cwd, { recursive: true });
+			fs.appendFileSync(transcriptOf(cwd, conversation), `${JSON.stringify(entry)}\n`);
+			// What a client hears has less: not who wrote in the user's voice.
+			const { sentBy: _, ...told } = message;
+			for (const socket of followers)
+				socket.write(`${JSON.stringify({ type: "entry", entry: { ...entry, message: told } })}\n`);
 		},
 	};
 }
@@ -246,53 +261,91 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 		stops.push(() => session.stop());
 		const start = Date.now();
 		const words = (text: string) => [{ type: "text", text }];
+		const asks = (text: string, at: number, more: object = {}) =>
+			session.write({ role: "user", content: words(text), attribution: "user", ...more }, at);
 		const says = (text: string, stopReason: string, at: number) =>
 			session.write({ role: "assistant", content: words(text), stopReason }, at);
 		// Answered before any hub kept marks: that is no news.
-		session.write({ role: "user", content: words("An old question") }, start - 60_000);
+		asks("An old question", start - 60_000);
 		says("An old answer", "stop", start - 50_000);
 
 		const phone = startHub();
 		const mac = startHub();
 		const replies = () => [phone, mac].map(({ hub }) => hub.sessions()[0]?.reply?.text);
+		const both = (text: string | undefined) => async () => {
+			await waitFor(() => (replies().every(reply => reply === text) ? true : undefined), `${text} on both`, 5_000);
+		};
 		await waitFor(
 			() => ([phone, mac].every(({ hub }) => hub.sessions()[0]?.controllable) ? true : undefined),
 			"the session on both",
 			10_000,
 		);
+		await Bun.sleep(300);
 		expect(replies()).toEqual([undefined, undefined]);
-		// Steps, a turn that broke off, and what an agent's message brought are no answers to the user.
-		const at = (seconds: number) => start + seconds * 1000;
-		session.write({ role: "user", content: words("What is left?") }, at(1));
+		// Steps, and a turn that broke off, are no answers.
+		const at = (seconds: number) => start + 60_000 + seconds * 1000;
+		asks("What is left?", at(1));
 		says("I look at the list first.", "toolUse", at(2));
 		says("Half a", "aborted", at(3));
 		await Bun.sleep(300);
 		expect(replies()).toEqual([undefined, undefined]);
 		says("Two things are left.", "stop", at(4));
-		await waitFor(
-			() => (replies().every(text => text === "Two things are left.") ? true : undefined),
-			"the answer",
-			5_000,
-		);
-		session.write({ role: "user", attribution: "agent", content: words("A lane is done") }, at(5));
+		await both("Two things are left.")();
+		// What an agent, or a supervisor in the user's voice, wrote brings no answer to the user, and takes none away.
+		asks("A lane is done", at(5), { attribution: "agent" });
 		says("Noted.", "stop", at(6));
-		await Bun.sleep(300);
+		asks("Go on", at(6.2), { sentBy: "supervisor" });
+		says("I go on.", "stop", at(6.4));
+		// A client that comes now finds it, however far up the question is.
+		for (let step = 0; step < 40; step++) says(`Step ${step}`, "toolUse", at(6.5));
+		const late = startHub();
+		await waitFor(
+			() => (late.hub.sessions()[0]?.reply?.text === "Two things are left." ? true : undefined),
+			"the answer for one that comes later",
+			10_000,
+		);
 		expect(replies()).toEqual(["Two things are left.", "Two things are left."]);
 
-		// Read on the phone, it is read on the Mac, and for a client that comes later.
-		const sessionId = `session-${process.pid}`;
+		// Read on the phone, it is read on the Mac, and for a client that comes later still.
+		const { sessionId } = session;
 		expect(await phone.ask({ op: "seen", sessionId, at: at(4) })).toMatchObject({ data: {} });
-		await waitFor(() => (replies().every(text => text === undefined) ? true : undefined), "read on both", 5_000);
+		await both(undefined)();
 		const later = startHub();
 		await waitFor(() => (later.hub.sessions()[0]?.controllable ? true : undefined), "the session there", 10_000);
+		await Bun.sleep(300);
 		expect(later.hub.sessions()[0]?.reply).toBeUndefined();
 
 		// The next answer is news again, and goes once the user writes.
-		session.write({ role: "user", content: words("And then?") }, at(7));
+		asks("And then?", at(7));
 		says("Then it is done.", "stop", at(8));
-		await waitFor(() => (replies().every(text => text === "Then it is done.") ? true : undefined), "the next", 5_000);
-		session.write({ role: "user", content: words("Good") }, at(9));
-		await waitFor(() => (replies().every(text => text === undefined) ? true : undefined), "their words", 5_000);
+		await both("Then it is done.")();
+		asks("Good", at(9));
+		await both(undefined)();
+		// Two devices mark at once: neither mark is lost.
+		says("Thanks.", "stop", at(10));
+		await both("Thanks.")();
+		await Promise.all([
+			phone.ask({ op: "seen", sessionId, at: at(10) }),
+			mac.ask({ op: "seen", sessionId: "another", at: at(10) }),
+		]);
+		const kept = fs.readFileSync(path.join(home.path(), ".omp", "remote", "read.jsonl"), "utf8");
+		expect(
+			kept
+				.trim()
+				.split("\n")
+				.slice(-2)
+				.map(line => JSON.parse(line).sessionId)
+				.sort(),
+		).toEqual([sessionId, "another"].sort());
+
+		// Another conversation of the same process has none of it.
+		session.show("session-other");
+		await waitFor(
+			() => (phone.hub.sessions()[0]?.sessionId === "session-other" ? true : undefined),
+			"the switch",
+			5_000,
+		);
+		expect(phone.hub.sessions()[0]?.reply).toBeUndefined();
 	});
 
 	it("begins again with a session whose socket comes after its watch gave up waiting", async () => {

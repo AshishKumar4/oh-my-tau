@@ -219,6 +219,7 @@ pub fn merged(per_computer: Vec<Vec<ListRow>>) -> Vec<(usize, ListRow)> {
 			(true, true) => a.since.total_cmp(&b.since),
 			(true, false) => std::cmp::Ordering::Less,
 			(false, true) => std::cmp::Ordering::Greater,
+			(false, false) if a.section == Section::Replied => b.since.total_cmp(&a.since),
 			(false, false) => (a_computer, a_at).cmp(&(b_computer, b_at)),
 		})
 	});
@@ -298,13 +299,17 @@ mod tests {
 		assert_eq!((rows[1].section, rows[1].since, rows[1].sign(&HashMap::new()), rows[1].quiet_line().as_str()), (Section::Replied, 60.0, Sign::New, "Done."));
 	}
 
-	/// Two computers in one list: section by section, computer by computer, each in its own order; only the questions go
-	/// across computers, by how long they waited.
+	/// Two computers in one list: section by section, computer by computer, each in its own order; only the questions, by
+	/// how long they waited, and the answers, newest first, go across computers.
 	#[test]
 	fn computers_share_the_sections() {
 		let here = rows(&[session(5, None, Some("Here"), "idle"), session(1, Some("Which one?"), None, "asking"), failed(6), session(8, None, None, "idle")], &[], None, None);
 		let there = rows(&[session(3, Some("There"), None, "asking"), session(9, None, Some("Done there"), "idle"), failed(2)], &[], None, None);
 		let order: Vec<(usize, i64)> = merged(vec![here, there]).into_iter().map(|(computer, row)| (computer, row.session.map_or(0, |session| session.pid))).collect();
 		assert_eq!(order, [(0, 1), (1, 3), (0, 6), (1, 2), (0, 8), (0, 5), (1, 9)]);
+		// Answers too: the newest is the newest of all.
+		let answered = |pid: i64| HubSession { reply: Some(Reply { at: pid as f64, text: "Done.".into() }), ..session(pid, None, None, "idle") };
+		let order: Vec<i64> = merged(vec![rows(&[answered(1), answered(3)], &[], None, None), rows(&[answered(2), answered(4)], &[], None, None)]).into_iter().filter_map(|(_, row)| row.session).map(|session| session.pid).collect();
+		assert_eq!(order, [4, 3, 2, 1]);
 	}
 }
