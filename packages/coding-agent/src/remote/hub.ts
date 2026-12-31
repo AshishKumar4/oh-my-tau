@@ -30,6 +30,7 @@
 import { createConnection, type Socket } from "node:net";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import { scheduler } from "node:timers/promises";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as path from "node:path";
 import { getLogsDir, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
@@ -108,9 +109,9 @@ const LINE_DELAY_MS = 1500;
 const LINE_CHARS = 140;
 /** How much of an answer an alert can show. */
 const REPLY_CHARS = 400;
-/** How often, and how many times, a file is looked at again for an entry its session told: 5 s in all. */
+/** How soon a file is looked at again for an entry its session told, and how seldom at last. */
 const BEHIND_MS = 200;
-const BEHIND_TRIES = 25;
+const BEHIND_MOST_MS = 5_000;
 const TERMINALS_MS = 15_000;
 const OUTPUT_LINES = 2;
 /** A session joins the room before its socket is up; one that never opens it is of an older build. */
@@ -859,7 +860,7 @@ export class SessionWatch implements SessionLink {
 		this.#lookUp = lookUp;
 		const look = async (): Promise<void> => {
 			const since = await this.#readUpTo(sessionId);
-			for (let tries = 0, size = -1; ; tries++) {
+			for (let wait = BEHIND_MS, size = -1; ; wait = Math.min(wait * 1.5, BEHIND_MOST_MS)) {
 				// Looked at again only once it grew.
 				const { size: now } = await fs.stat(sessionFile).catch(() => ({ size: 0 }));
 				if (lookUp.signal.aborted) return;
@@ -869,16 +870,11 @@ export class SessionWatch implements SessionLink {
 					? ({ state: "behind" } as const)
 					: await answerToUser(sessionFile, { since, leaf, signal: lookUp.signal });
 				if (lookUp.signal.aborted) return;
-				// The session tells an entry as it writes it: in the file a moment later. A new session writes its file with
-				// its first reply: until then the answer is owed, and the end of the turn looks again.
+				// The session tells an entry as it writes it: in the file a moment later, or with its first reply when it is
+				// new. The next entry that counts starts another look instead of this one.
 				if (found.state === "behind") {
 					this.#isOwed = true;
-					if (tries === BEHIND_TRIES) {
-						this.#lookUp = undefined;
-						return;
-					}
-					await Bun.sleep(BEHIND_MS);
-					if (lookUp.signal.aborted) return;
+					await scheduler.wait(wait, { signal: lookUp.signal });
 					continue;
 				}
 				this.#isOwed = found.state === "waits";

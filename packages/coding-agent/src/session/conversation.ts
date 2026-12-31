@@ -426,8 +426,8 @@ export type AnswerToUser =
 
 /**
  * How the newest of the user's words stands on the branch of `file` that ends with `leaf`, the newest entry the reader
- * was told of, or else on the one the file selects. Reads back to those words, or to `since` when nothing ended a turn
- * after that; words from before it still wait then.
+ * was told of, or else on the one the file selects. Reads back to those words, and past `since` only until it is known
+ * whether they were answered before it: the answer is that older one then.
  */
 export async function answerToUser(
 	file: string,
@@ -444,8 +444,10 @@ export async function answerToUser(
 		if (message.timestamp < since && !answer) return { state: "waits" };
 		const record = sorter.add(line.id, message);
 		if (record?.kind === "user") return answer ? { state: "answered", answer } : { state: "waits" };
+		if (record?.ending !== "turn") continue;
 		// The first after the words is the one read last.
-		if (record?.ending === "turn") answer = record;
+		answer = record;
+		if (record.at <= since) return { state: "answered", answer };
 	}
 	return { state: isBehind ? "behind" : "nothing" };
 }
