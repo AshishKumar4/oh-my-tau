@@ -1693,19 +1693,33 @@ fn what_is_written_goes_only_where_it_was_written_for() {
 
 /// The rows the apps show are the Mac's rule over the turns, whatever came how: a snapshot, entries one by one, an entry
 /// written again, the work starting and stopping, a page above. Each change of them is told from the first row that is
-/// not as it was: the rows above it are those there were, and the app that puts the told rows in place has the rows.
+/// not as it was, a phase that is the same phase still from its first item that changed: the rows above it are those
+/// there were, and the app that puts the told rows and items in place has the rows.
 #[test]
 fn the_rows_are_told_from_the_first_that_changed() {
 	let all: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/reading/conversation.json")).expect("the fixture")).expect("entries");
 	let mut app = App::default();
 	let mut conversation = app.open(1, Some("a"));
 	let mut shown: Vec<Row> = Vec::new();
+	let mut items_told = 0;
 	let mut check = |conversation: &mut Conversation, working: bool| {
 		for change in conversation.changes() {
-			if let Change::Rows { from, rows } = change {
-				assert!(shown[..from.min(shown.len())] == conversation.rows()[..from.min(shown.len())], "a row above {from} changed");
-				shown.truncate(from);
-				shown.extend(rows);
+			match change {
+				Change::Rows { from, rows } => {
+					assert!(shown[..from.min(shown.len())] == conversation.rows()[..from.min(shown.len())], "a row above {from} changed");
+					shown.truncate(from);
+					shown.extend(rows);
+				}
+				Change::Items { row, from, items, summary } => {
+					assert!(shown[..row] == conversation.rows()[..row], "a row above {row} changed");
+					let Row::Work { items: all, .. } = &mut shown[row] else { panic!("items of a phase, at {row}") };
+					assert!(from > 0 || all.is_empty() || items.first() != all.first(), "told from the first item that changed");
+					all.truncate(from);
+					all.extend(items);
+					assert_eq!(summary, crate::rows::summary(all));
+					items_told += 1;
+				}
+				_ => {}
 			}
 		}
 		let entries: Vec<Entry> = conversation.entries().to_vec();
@@ -1736,6 +1750,7 @@ fn the_rows_are_told_from_the_first_that_changed() {
 	app.answer(&mut conversation, Ok(page));
 	check(&mut conversation, false);
 	assert_eq!(conversation.entries().len(), all.len(), "the page above came");
+	assert!(items_told > 0, "a phase that grew was told by its items");
 }
 
 /// Opened from its kept copy, a conversation has the turns and rows of what it kept at once, and tells them anew only

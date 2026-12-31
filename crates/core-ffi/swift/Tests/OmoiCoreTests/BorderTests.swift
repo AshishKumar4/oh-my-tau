@@ -77,6 +77,18 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	#expect(conversation.rowsRevision == rows + 1 && conversation.turns.count == 1)
 	guard case .text(let id, let text) = conversation.rows.last else { Issue.record("a text row: \(conversation.rows)"); return }
 	#expect(id == "e2.0" && text == "ab")
+	// A phase that grows is told by its new items: what the layer puts in place is the rows of all the entries.
+	for written in [
+		#"{"type":"message","id":"e3","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}]}}"#,
+		#"{"type":"message","id":"e4","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"a.txt"}]}}"#,
+		#"{"type":"message","id":"e5","message":{"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"read","arguments":{"path":"a.txt"}}]}}"#,
+	] {
+		let count = conversation.entryCount
+		conversation.read(carried(#"{"type":"entry","entry":\#(written)}"#))
+		try await until("the entry") { conversation.entryCount > count }
+	}
+	guard case .work(_, let items, _) = conversation.rows.last else { Issue.record("a phase: \(conversation.rows)"); return }
+	#expect(items.count == 2 && conversation.rows == readEntries(entries: conversation.entries, isWorking: false))
 
 	conversation.send("look")
 	try await until("it is taken") { conversation.outbox.first?.isTaken == true }

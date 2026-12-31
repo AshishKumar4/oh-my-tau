@@ -264,6 +264,11 @@ public final class Conversation {
 		case .rows(let from, let told):
 			rowsRevision += 1
 			rows.replaceSubrange(Int(from)..., with: told)
+		case .items(let row, let from, let told, let summary):
+			guard case .work(let id, var items, _) = rows[Int(row)] else { preconditionFailure("the core tells items of a phase only") }
+			rowsRevision += 1
+			items.replaceSubrange(Int(from)..., with: told)
+			rows[Int(row)] = .work(id: id, items: items, summary: summary)
 		case .answered(let request, let outcome): requests.removeValue(forKey: request)?.resume(returning: outcome)
 		}
 	}

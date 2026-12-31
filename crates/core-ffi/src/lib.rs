@@ -21,7 +21,7 @@ uniffi::setup_scaffolding!();
 mod reading;
 mod terminal;
 
-use reading::{ReadRow, ReadTurn};
+use reading::{ReadRow, ReadTurn, TurnWork};
 
 // MARK: What the core keeps, as it crosses
 
@@ -593,6 +593,8 @@ pub enum Change {
 	Turns { from: u64, turns: Vec<ReadTurn> },
 	/// The rows of the list from `from` on, in place of those there were: from the first that is not as it was.
 	Rows { from: u64, rows: Vec<ReadRow> },
+	/// The phase at `row`, the same phase still, from its item `from` on, and its summary: what a step added to it.
+	Items { row: u64, from: u64, items: Vec<TurnWork>, summary: String },
 	/// What the app asked for under `request` ended so: told once for each request.
 	Answered { request: String, outcome: Outcome },
 }
@@ -618,6 +620,7 @@ impl Change {
 			Core::NotTaken(changes) => Self::NotTaken { changes: changes.into_iter().map(NotTaken::from).collect() },
 			Core::Turns { from, .. } => Self::Turns { from: index(from), turns: core.turns()[from.min(core.turns().len())..].iter().map(ReadTurn::from).collect() },
 			Core::Rows { from, rows } => Self::Rows { from: index(from), rows: rows.iter().map(ReadRow::from).collect() },
+			Core::Items { row, from, items, summary } => Self::Items { row: index(row), from: index(from), items: items.iter().map(TurnWork::from).collect(), summary },
 			Core::Answered { request, outcome } => Self::Answered { request, outcome },
 		}
 	}

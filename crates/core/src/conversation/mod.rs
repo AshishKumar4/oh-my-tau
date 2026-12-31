@@ -20,8 +20,8 @@ use serde_json::{Map, Value};
 pub use self::sending::{EditError, InLine, Ours};
 use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled};
 use crate::entry::Entry;
-use crate::rows::Row;
-use crate::turn::{Turn, TurnBounds, Turns};
+use crate::rows::{Row, summary};
+use crate::turn::{Turn, TurnBounds, Turns, Work};
 
 /// Why a command did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +222,9 @@ pub enum Change {
 	Turns { from: usize, turns: Vec<TurnBounds> },
 	/// The rows of the list from `from` on, in place of those there were: from the first row that is not as it was.
 	Rows { from: usize, rows: Vec<Row> },
+	/// The phase at `row`, the same phase still, from its item `from` on: what a step or thought added to it, or changed
+	/// at its end, without the items before. `summary` is the phase's, whole.
+	Items { row: usize, from: usize, items: Vec<Work>, summary: String },
 	/// What the app asked for under `request` ended so: told once for each request.
 	Answered { request: String, outcome: Outcome },
 }
@@ -1124,10 +1127,24 @@ impl Conversation {
 		if same == rows.len() && first + same == self.rows.len() {
 			return;
 		}
-		let told: Vec<Row> = rows.split_off(same);
+		// The first row that changed, where it is the same phase still, is told by its items from the first that changed:
+		// a busy phase grows by one step at a time, and has hundreds.
+		let mut kept = same;
+		if let (Some(Row::Work { id: was_id, items: was }), Some(Row::Work { id, items })) = (self.rows.get(first + same), rows.get(same))
+			&& was_id == id
+		{
+			let from = was.iter().zip(items).take_while(|(was, now)| was == now).count();
+			self.changes.push(Change::Items { row: first + same, from, items: items[from..].to_vec(), summary: summary(items) });
+			kept += 1;
+		}
+		let told: Vec<Row> = rows.split_off(kept);
+		let is_told = self.rows.get(first + kept..) != Some(told.as_slice());
 		self.rows.truncate(first + same);
+		self.rows.extend(rows.drain(same..));
 		self.rows.extend(told.iter().cloned());
-		self.changes.push(Change::Rows { from: first + same, rows: told });
+		if is_told {
+			self.changes.push(Change::Rows { from: first + kept, rows: told });
+		}
 	}
 
 	pub fn turn_bounds(&self) -> &[TurnBounds] {
