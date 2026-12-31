@@ -47,6 +47,8 @@ pub enum Change {
 	Sessions,
 	Terminals,
 	Theme,
+	/// A step of an account being added.
+	SignIn,
 }
 
 fn misunderstood(error: serde_json::Error) -> Failure {
@@ -133,6 +135,8 @@ pub struct Computer {
 	/// The user's tmux keys there, by server, once read, and the servers whose keys are being read.
 	bindings: RefCell<HashMap<String, Bindings>>,
 	reading: RefCell<HashSet<String>>,
+	/// The steps of each account being added, by its sign-in.
+	sign_ins: RefCell<HashMap<String, Vec<SignInStep>>>,
 	/// What the user does in its terminals, as one stream; new for each connection.
 	stream: RefCell<Stream>,
 	changed: Observers<Change>,
@@ -183,6 +187,7 @@ impl Computer {
 			checking: Cell::new(false),
 			pinged_at: Cell::new(None),
 			bindings: RefCell::new(HashMap::new()),
+			sign_ins: RefCell::default(),
 			reading: RefCell::new(HashSet::new()),
 			stream: RefCell::new(Stream::default()),
 			changed: Observers::default(),
@@ -489,8 +494,17 @@ impl Computer {
 
 	// MARK: Terminals
 
-	fn has(&self, feature: &str) -> bool {
+	pub fn has(&self, feature: &str) -> bool {
 		self.features.borrow().iter().any(|known| known == feature)
+	}
+
+	/// The steps an account being added has come to.
+	pub fn sign_in(&self, id: &str) -> Vec<SignInStep> {
+		self.sign_ins.borrow().get(id).cloned().unwrap_or_default()
+	}
+
+	pub fn forget_sign_in(&self, id: &str) {
+		self.sign_ins.borrow_mut().remove(id);
 	}
 
 	/// Whether this computer shows its terminals, and takes what is typed in them as one stream.
@@ -655,6 +669,10 @@ impl Computer {
 				change.apply(&mut self.terminals.borrow_mut());
 				self.read_new_bindings();
 				self.changed.emit(&Change::Terminals);
+			}
+			Incoming::SignIn(frame) => {
+				self.sign_ins.borrow_mut().entry(frame.sign_in).or_default().push(frame.step);
+				self.changed.emit(&Change::SignIn);
 			}
 			Incoming::Ran { view, n, outcome } => {
 				let view = self.views.borrow().get(&view).and_then(Weak::upgrade);

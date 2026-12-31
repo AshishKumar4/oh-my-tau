@@ -4,6 +4,7 @@ use omp_rpc::{Command, RpcNotification, encode_command};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::accounts::SignInFrame;
 use crate::hub::{PaneRef, Request, SessionsChange, TerminalsChange};
 use crate::screen::Step;
 
@@ -36,6 +37,8 @@ pub enum Incoming {
 	Screen { view: String, step: Box<Step> },
 	/// How command `n` of the app's own went, sent through `view`: where tmux has the keys after it, or why it did not run.
 	Ran { view: String, n: u64, outcome: Result<Keys, String> },
+	/// A step of an account being added.
+	SignIn(SignInFrame),
 	/// The computer refuses this connection, in its own words.
 	Refused(String),
 }
@@ -78,6 +81,7 @@ pub fn parse(line: &str) -> Result<Option<Incoming>, serde_json::Error> {
 		Some("ready") => Incoming::Ready(serde_json::from_value(value)?),
 		Some("sessions") => Incoming::Sessions(serde_json::from_value(value)?),
 		Some("terminals") => Incoming::Terminals(serde_json::from_value(value)?),
+		Some("signIn") => Incoming::SignIn(serde_json::from_value(value)?),
 		Some("result") => {
 			let Some(id) = text(&value, "id") else { return Ok(None) };
 			let outcome = match text(&value, "error") {

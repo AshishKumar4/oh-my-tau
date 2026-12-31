@@ -276,7 +276,7 @@ pub enum TerminalAct {
 
 /// A request to the computer itself rather than to one session. The connection adds its `id`.
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
 	/// Answered at once, in order with what came before it: proof that the computer read everything sent until then.
 	Ping,
@@ -288,29 +288,91 @@ pub enum Request {
 	},
 	Start {
 		cwd: String,
-		#[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+		#[serde(skip_serializing_if = "Option::is_none")]
 		session_id: Option<String>,
 	},
 	/// Ends it only while it still shows that conversation.
 	End {
 		pid: i64,
-		#[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+		#[serde(skip_serializing_if = "Option::is_none")]
 		session_id: Option<String>,
 	},
 	/// The answer of that time was read.
 	Seen {
-		#[serde(rename = "sessionId")]
 		session_id: String,
 		at: f64,
 	},
 	Terminals,
 	Terminal(TerminalAct),
+	/// The computer's folders for what is typed: those that begin so, or, after a `/`, that folder and those in it.
+	Folders {
+		path: String,
+	},
+	/// Sets an account aside, for good or until then, or releases it.
+	Hold {
+		provider: String,
+		credential_id: i64,
+		held: bool,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		until: Option<f64>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		family: Option<String>,
+	},
+	/// Sessions use this account; the others of its provider are set aside.
+	Use {
+		provider: String,
+		credential_id: i64,
+	},
+	/// Forgets the rate limits omp waits out; holds stay.
+	Unblock {
+		provider: String,
+		credential_id: i64,
+	},
+	SignOut {
+		provider: String,
+		credential_id: i64,
+	},
+	/// The providers an account can be added of.
+	Providers,
+	/// Adds an account by its provider's sign-in, or a key; answers `Adding`, and the steps come as frames.
+	Add {
+		provider: String,
+		how: Way,
+		accepted: bool,
+		/// agy only: signs agy itself in again, rather than add one more Google account.
+		#[serde(skip_serializing_if = "std::ops::Not::not")]
+		own: bool,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		key: Option<String>,
+	},
+	/// What the user typed or pasted for step `n` of a sign-in, counted from 1.
+	SignInReply {
+		sign_in: String,
+		n: usize,
+		text: String,
+	},
+	SignInCancel {
+		sign_in: String,
+	},
 	/// History lines of a view, at most 500.
 	Lines {
 		v: String,
 		from: i64,
 		to: i64,
 	},
+}
+
+/// How an account is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Way {
+	SignIn,
+	Key,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Folders {
+	pub folders: Vec<String>,
 }
 
 /// Recent folders and saved sessions, newest first.
@@ -346,37 +408,6 @@ pub struct StartedTerminal {
 }
 
 /// What is left of each account.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct Usage {
-	pub at: f64,
-	pub accounts: Vec<Account>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Account {
-	pub provider: String,
-	pub label: String,
-	#[serde(default)]
-	pub limits: Vec<Limit>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub problem: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Limit {
-	pub label: String,
-	/// Percent left, 0 to 100.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub left: Option<f64>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub resets_at: Option<f64>,
-	/// The models it is for, when it is not for all of them.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub family: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
