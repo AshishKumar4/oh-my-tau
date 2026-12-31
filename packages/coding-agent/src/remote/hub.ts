@@ -74,6 +74,7 @@ import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { cut } from "./compact";
 import { OpenSession, runningReply } from "./open-session";
+import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
@@ -181,8 +182,32 @@ function placeOf({ terminal, pane }: Answer): { terminal: string; pane: { id: st
 	return { terminal, pane: { id: pane.id, pid: pane.pid } };
 }
 
-/** Sends to the phone; false while more than the network takes is waiting. */
-type Send = (text: string) => boolean;
+/**
+ * Sends to the phone; false while more than the network takes is waiting. `stream` names what the frame keeps its
+ * order within (a session, a view, the list); with `merge`, a change of a list that still waits takes this one in.
+ */
+export type Send = (text: string, stream: string, how?: How) => boolean;
+
+/** What a transport that orders frames is told besides them: the streams the phone follows ahead of need. */
+export interface Ahead {
+	later(stream: string, later: boolean): void;
+}
+
+const mergeSessions = mergeChanges("pid");
+const mergeTerminals = mergeChanges("id");
+
+/** The stream a frame of the hub keeps its order within, and how it goes besides. */
+function streamOf(frame: Record<string, unknown>): { stream: string; how?: How } {
+	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
+	// A session's end goes before anything after it: the list that follows may tell where it went on.
+	if (frame.t === "closed") return { stream: `s:${frame.pid}`, how: { barrier: true } };
+	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
+	// The whole list is the base the changes after it build on: it is never merged.
+	if (frame.t === "sessions") return { stream: "list", how: frame.sessions ? undefined : { merge: mergeSessions } };
+	// With the answers: the answer to `terminals` is the base its changes build on.
+	if (frame.t === "terminals") return { stream: "main", how: { merge: mergeTerminals } };
+	return { stream: "main" };
+}
 
 /** Sessions one phone may have open at a time. */
 const MAX_OPEN = 8;
@@ -223,10 +248,12 @@ export class HubClient {
 	readonly #lines: (() => void)[] = [];
 	#closed: Promise<void> | undefined;
 	#flowing = true;
+	readonly #ahead: Ahead | undefined;
 
-	constructor(hub: Hub, send: Send) {
+	constructor(hub: Hub, send: Send, ahead?: Ahead) {
 		this.#hub = hub;
 		this.#send = send;
+		this.#ahead = ahead;
 		this.#stream = new InputStream<PaneView>(
 			pane => hub.workspace.port(pane),
 			view => view.dropped(),
@@ -275,8 +302,9 @@ export class HubClient {
 		return ticket;
 	}
 
-	send(frame: object): void {
-		this.#sendText(JSON.stringify(frame));
+	send(frame: Record<string, unknown>): void {
+		const { stream, how } = streamOf(frame);
+		this.#sendText(JSON.stringify(frame), stream, how);
 	}
 
 	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
@@ -318,8 +346,8 @@ export class HubClient {
 		return this.#stream.idle();
 	}
 
-	#sendText(text: string): boolean {
-		this.#flowing = this.#send(text);
+	#sendText(text: string, stream: string, how?: How): boolean {
+		this.#flowing = this.#send(text, stream, how);
 		return this.#flowing;
 	}
 
@@ -339,7 +367,7 @@ export class HubClient {
 		else if (request.op === "lines") this.#readLines(request);
 		else if (request.op === "terminal" && request.do === "command") this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
-		else if (request.op === "open") this.#openSession(pid);
+		else if (request.op === "open") this.#openSession(pid, request.later === true);
 		else if (request.op === "close") this.#closeSession(pid);
 		else void this.#hub.answer(request, this);
 	}
@@ -430,14 +458,16 @@ export class HubClient {
 		session?.close();
 	}
 
-	#openSession(pid: number): void {
+	/** Opens `pid`, or tells again whether the phone follows it ahead of need (`later`) or looks at it. */
+	#openSession(pid: number, later: boolean): void {
+		this.#ahead?.later(`s:${pid}`, later);
 		// Open already: what the phone asked of it is still to be answered.
 		if (this.#open.has(pid)) return;
 		if (!this.#hub.peer(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
 		const session = new OpenSession(
 			() => this.#hub.peer(pid),
 			() => this.#hub.link(pid),
-			json => this.#sendText(`{"s":${pid},"f":${json}}`),
+			json => this.#sendText(`{"s":${pid},"f":${json}}`, `s:${pid}`),
 			() => {
 				if (this.#open.get(pid) !== session) return;
 				this.#open.delete(pid);
@@ -1216,10 +1246,10 @@ export class Hub {
 		return told ?? room;
 	}
 
-	connect(send: Send): HubClient {
+	connect(send: Send, ahead?: Ahead): HubClient {
 		// Bring the others up to date first: from here on all phones have the same list.
 		this.#publish();
-		const client = new HubClient(this, send);
+		const client = new HubClient(this, send, ahead);
 		this.#clients.add(client);
 		this.#readTerminals();
 		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(({ session }) => session) });
