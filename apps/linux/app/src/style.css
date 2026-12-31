@@ -647,3 +647,7 @@ button.try-again {
   min-height: 22px;
   margin-left: -4px;
 }
+/* Above the message field, which a notice often tells of. */
+toastoverlay > toast {
+  margin-bottom: 96px;
+}
