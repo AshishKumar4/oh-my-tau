@@ -1909,6 +1909,31 @@ fn steps_kept_back_read_as_the_steps_do_and_open_to_them() {
 	}
 	assert!(opened > 4);
 	assert_eq!(conversation.entries(), entries);
+
+	// Asked for twice, they come once; and what is no answer to it, as an older computer's newest page, changes nothing.
+	app.receive(&mut conversation, snapshot(json_of(&page), true, false, json!({"sessionId": "a"})));
+	let kept = page.iter().find(|entry| entry.tally.is_some()).expect("a stretch");
+	conversation.unfold(&kept.id, "one".into());
+	conversation.unfold(&kept.id, "two".into());
+	app.run(&mut conversation);
+	assert_eq!(app.calls.len(), 1);
+	conversation.changes();
+	app.answer(&mut conversation, Ok(json!({"entries": json_of(&entries[entries.len() - 20..]), "leafId": null, "hasMore": false})));
+	let told = conversation.changes();
+	assert!(["one", "two"].iter().all(|request| told.contains(&Change::Answered { request: (*request).into(), outcome: Outcome::Done(false) })), "{told:?}");
+	assert_eq!(conversation.entries(), page);
 	conversation.unfold("c1", "again".into());
 	assert!(conversation.changes().contains(&Change::Answered { request: "again".into(), outcome: Outcome::Done(false) }));
+
+	// A call that still runs stays, for its result to come, as do the thoughts after the last step; and a number of a call
+	// that comes again is another call.
+	let thought = |n: usize| json!({"type": "message", "id": format!("h{n}"), "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "Hm"}]}});
+	let mut live = vec![json!({"type": "message", "id": "w", "message": {"role": "assistant", "content": [{"type": "text", "text": "Look"}, {"type": "toolCall", "id": "k1", "name": "bash", "arguments": {}}]}}), result(1, false, json!({}))];
+	live.extend(steps(0..6));
+	live.push(call(6, "bash", json!({})));
+	live.extend(steps(7..12));
+	live.extend((0..3).map(thought));
+	let live: Vec<Entry> = live.into_iter().map(|entry| serde_json::from_value(entry).expect("an entry")).collect();
+	let ids: Vec<String> = folded(&live).into_iter().map(|entry| entry.to.map_or(entry.id.clone(), |to| format!("{}-{to}", entry.id))).collect();
+	assert_eq!(ids, ["w", "r1", "c0-c5", "c6", "c7-c11", "h0", "h1", "h2"]);
 }

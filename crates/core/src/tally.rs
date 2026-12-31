@@ -52,18 +52,27 @@ pub struct Folded {
 }
 
 /// The stretches of a page's entries that the computer keeps back: long ones, in which nothing stands that a reader
-/// reads by itself. A call that is asked for with words, or that is a question, keeps its result beside it.
+/// reads by itself. A call keeps its result beside it, so one that still runs stays, for the result to come.
 pub fn stretches(entries: &[Entry]) -> Vec<Folded> {
+	// Numbers of calls come again: a result belongs to the last call of its number before it.
+	let mut results: HashSet<&str> = HashSet::new();
+	let mut runs: Vec<bool> = entries.iter().rev().map(|entry| {
+		results.extend(answered(entry));
+		calls(entry).filter(|call| !results.remove(call)).count() > 0
+	}).collect();
+	runs.reverse();
 	let mut found = Vec::new();
 	let mut shown: HashSet<&str> = HashSet::new();
 	let mut first = 0;
 	for (at, entry) in entries.iter().enumerate() {
-		let answers = entry.message.as_ref().and_then(|message| message.tool_call_id.as_deref());
-		let is_plain = answers.map_or_else(|| is_work(entry), |call| !shown.contains(call));
-		if is_plain {
+		let is_kept = answered(entry).map_or_else(|| !runs[at] && is_work(entry), |call| !shown.contains(call));
+		if is_kept {
+			for call in calls(entry) {
+				shown.remove(call);
+			}
 			continue;
 		}
-		shown.extend(entry.blocks().iter().filter(|block| block.kind == "toolCall").filter_map(|block| block.id.as_deref()));
+		shown.extend(calls(entry));
 		found.extend(stretch(entries, first..at));
 		first = at + 1;
 	}
@@ -71,16 +80,28 @@ pub fn stretches(entries: &[Entry]) -> Vec<Folded> {
 	found
 }
 
+/// The calls of a message, by their numbers.
+fn calls(entry: &Entry) -> impl Iterator<Item = &str> {
+	entry.blocks().iter().filter(|block| block.kind == "toolCall").filter_map(|block| block.id.as_deref())
+}
+
+/// The call an entry is the result of.
+fn answered(entry: &Entry) -> Option<&str> {
+	entry.message.as_ref()?.tool_call_id.as_deref()
+}
+
 fn stretch(entries: &[Entry], range: Range<usize>) -> Option<Folded> {
-	let kept = &entries[range.clone()];
+	// The thoughts after its last step can be what it thinks now.
+	let thinks = |entry: &&Entry| entry.role() == Some("assistant") && calls(entry).next().is_none();
+	let thoughts = entries[range.clone()].iter().rev().take_while(thinks).count();
+	let kept = &entries[range.start..range.end - thoughts];
 	if kept.len() < SHORTEST {
 		return None;
 	}
 	// The results of a message come with it, in whatever order they were written.
-	let to = kept.iter().rev().find(|entry| entry.role() != Some("toolResult"))?;
-	let tally = Tally::of_entries(kept)?;
-	let entry = Entry { to: Some(to.id.clone()), tally: Some(tally), ..Entry::new("steps", &kept[0].id, kept[kept.len() - 1].timestamp.clone()) };
-	Some(Folded { first: range.start, count: range.len(), entry })
+	let to = kept.iter().rev().find(|entry| answered(entry).is_none())?;
+	let entry = Entry { to: Some(to.id.clone()), tally: Some(Tally::of_entries(kept)?), ..Entry::new("steps", &kept[0].id, kept[0].timestamp.clone()) };
+	Some(Folded { first: range.start, count: kept.len(), entry })
 }
 
 /// Steps, thoughts and news alone.

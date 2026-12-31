@@ -316,8 +316,8 @@ enum Purpose {
 	Remove { submission: String, request: String },
 	/// The page above `first`, for the app's requests that came while it was on its way.
 	History { first: String, requests: Vec<String> },
-	/// The steps of the stretch that begins with entry `from`, for the app's request.
-	Steps { from: String, request: String },
+	/// The steps of the stretch from entry `from` to `to`, for the app's requests.
+	Steps { from: String, to: String, requests: Vec<String> },
 	/// The whole entry of the change `change`, which its cut entry could not tell of.
 	Whole { change: String },
 }
@@ -659,8 +659,8 @@ impl Conversation {
 	/// it is not shown; one closed before an answer would never tell the app.
 	pub fn is_settled(&self) -> bool {
 		let asked = |purpose: &Purpose| match purpose {
-			Purpose::Edit { .. } | Purpose::Remove { .. } | Purpose::Steps { .. } => true,
-			Purpose::History { requests, .. } => !requests.is_empty(),
+			Purpose::Edit { .. } | Purpose::Remove { .. } => true,
+			Purpose::History { requests, .. } | Purpose::Steps { requests, .. } => !requests.is_empty(),
 			Purpose::Follow | Purpose::Prompt | Purpose::Whole { .. } => false,
 		};
 		self.delivery == Delivery::Idle && !self.is_sending() && self.edits_saving.is_empty() && !self.purposes.values().any(asked)
@@ -987,15 +987,14 @@ impl Conversation {
 					self.answer_request(request, outcome.clone());
 				}
 			}
-			Purpose::Steps { from, request } => {
+			Purpose::Steps { from, to, requests } => {
 				let outcome = match result.and_then(decoded::<GetHistoryPageCommand>) {
-					Ok(steps) => {
-						self.unfolded(&from, &steps);
-						Outcome::Done(true)
-					}
+					Ok(steps) => Outcome::Done(self.unfolded(&from, &to, &steps)),
 					Err(failure) => Outcome::Failed(failure.to_string()),
 				};
-				self.answer_request(request, outcome);
+				for request in requests {
+					self.answer_request(request, outcome.clone());
+				}
 			}
 			Purpose::Whole { change } => {
 				self.resolving.remove(&change);
@@ -1367,26 +1366,34 @@ impl Conversation {
 	}
 
 	/// Loads the steps of the stretch `from` that the computer kept back, once the reader opens it: the last of them where
-	/// there are many, the rest again as a stretch. `request` is answered once they are there, or at once when they are.
+	/// there are many, the rest again as a stretch. `request` is answered once they are there, or at once when there are
+	/// none to load.
 	pub fn unfold(&mut self, from: &str, request: String) {
 		self.input(|this| {
 			let to = this.entries.iter().find(|entry| entry.id == from).and_then(|entry| entry.to.clone());
 			let Some(to) = to.filter(|_| this.is_current) else { return this.answer_request(request, Outcome::Done(false)) };
-			let command = GetHistoryPageCommand { before: None, limit: None, compact: Some(true), tallies: Some(true), from: Some(from.to_owned()), to: Some(to) };
-			this.call(Purpose::Steps { from: from.to_owned(), request }, Command::History(command));
+			let same = |purpose: &&mut Purpose| matches!(purpose, Purpose::Steps { from: asked, to: until, .. } if asked == from && *until == to);
+			if let Some(Purpose::Steps { requests, .. }) = this.purposes.values_mut().find(same) {
+				return requests.push(request);
+			}
+			let command = GetHistoryPageCommand { before: None, limit: None, compact: Some(true), tallies: Some(true), from: Some(from.to_owned()), to: Some(to.clone()) };
+			this.call(Purpose::Steps { from: from.to_owned(), to, requests: vec![request] }, Command::History(command));
 		});
 	}
 
-	fn unfolded(&mut self, from: &str, steps: &HistoryPage) {
-		let Some(at) = self.entries.iter().position(|entry| entry.id == from && entry.tally.is_some()) else { return };
+	/// Puts the steps in the place of their stretch, where it still stands; false when these are not its steps, as from a
+	/// computer that does not know stretches.
+	fn unfolded(&mut self, from: &str, to: &str, steps: &HistoryPage) -> bool {
+		let Some(at) = self.entries.iter().position(|entry| entry.id == from && entry.to.as_deref() == Some(to)) else { return false };
 		let steps: Vec<Entry> = steps.entries.iter().filter_map(Entry::from_json).collect();
-		if steps.is_empty() {
-			return;
+		if steps.first().is_none_or(|entry| entry.id != from) || !steps.iter().any(|entry| entry.id == to) {
+			return false;
 		}
 		let mut entries = std::mem::take(&mut self.entries);
 		entries.splice(at..=at, steps);
 		self.changes.push(Change::Entries(entries.clone()));
 		self.set_entries(entries, at);
+		true
 	}
 
 	/// Reads the pages between the newest one and the entry the app knew last before the break, so that what is waited

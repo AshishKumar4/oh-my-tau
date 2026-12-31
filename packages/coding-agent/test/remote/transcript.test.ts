@@ -269,6 +269,7 @@ it("sends hours of steps between two words as what they add up to, and the steps
 	}
 	expect(words(entries)).toEqual(words(whole.entries));
 	expect(await transcript.steps("nowhere", "nowhere")).toBeUndefined();
+	expect(await transcript.steps("nowhere", last())).toBeUndefined();
 	transcript.close();
 });
 

@@ -176,7 +176,10 @@ export class Transcript {
 			const slot = await this.#lookup(id);
 			if (slot === NONE) return undefined;
 			const results = await this.#resultsAfter(slot);
-			return this.#pageFrom(slot, STEPS, { parts: part === undefined ? undefined : part + 1, results, first: from });
+			const parts = part === undefined ? undefined : part + 1;
+			const page = await this.#pageFrom(slot, STEPS, { parts, results, first: from });
+			// Else `from` is on another branch, or nowhere.
+			return page.entries[0]?.id === from ? page : undefined;
 		});
 	}
 
