@@ -175,17 +175,17 @@ jobs:
            shell: bash
            run: bash scripts/release/test-install.sh "dist/omoi-${{ matrix.target }}.tar.gz" ${{ matrix.app && format('dist/omoi-app-linux-{0}.tar.gz', matrix.app) || '' }}
 
-   # The Mac app, from omoi-ios main at the commit named twice below (a called workflow is named by a fixed commit), built
-   # and checked by that repository's own workflow on GitHub's Mac. Not on main or pull requests: omoi's changes do not
-   # change the app.
+   # The Mac app, from omoi-ios at the commit named twice below (a called workflow is named by a fixed commit), built
+   # and checked by that repository's own workflow on GitHub's Mac, on the shared core of the omoi revision that commit
+   # names (its scripts/omoi-revision). Not on main or pull requests: omoi's changes do not change the app.
    mac-app:
       name: Omoi.app
       # After the arm64 build, so that one Apple silicon Mac of this workflow runs at a time.
       needs: [version, mac-arm64]
       if: github.event_name != 'pull_request' && github.ref != 'refs/heads/main'
-      uses: AshishKumar4/omoi-ios/.github/workflows/mac.yml@6998f7bfbbc7f79c6214125bde41d2062b955f4c
+      uses: AshishKumar4/omoi-ios/.github/workflows/mac.yml@279415fe35a6db71447ea3915d82439a5c55a07f
       with:
-         ref: 6998f7bfbbc7f79c6214125bde41d2062b955f4c
+         ref: 279415fe35a6db71447ea3915d82439a5c55a07f
          version: ${{ needs.version.outputs.version }}
 
    draft:
