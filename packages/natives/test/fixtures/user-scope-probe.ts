@@ -1,7 +1,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { commandGroup, enterDaemonScope, enterSessionScope, PtySession, Shell } from "../../native/index.js";
+import {
+	commandGroup,
+	commandGroupOf,
+	enterDaemonScope,
+	enterSessionScope,
+	PtySession,
+	Shell,
+} from "../../native/index.js";
 
 const [call, name] = process.argv.slice(2);
 if (!name || (call !== "enter" && call !== "session" && call !== "relaunch"))
@@ -149,6 +156,16 @@ try {
 			fs.chmodSync(root, mode);
 		}
 	}
+	// The daemon re-executed: the same process enters again, and finds its scope, delegated, in place. What it kept
+	// runs in its leaf, a group of none of its units.
+	const again =
+		call === "enter"
+			? {
+					entry: await enterDaemonScope("omp daemon test"),
+					unit: (await cgroupOf(process.pid)).split("/").findLast(part => part.endsWith(".scope")),
+					keptGroup: commandGroupOf(child.pid) === null ? "none" : "one",
+				}
+			: undefined;
 	// A new process of the session, started in its leaf, as `omoi` restarting itself: it finds its scope arranged.
 	const relaunched =
 		call === "relaunch"
@@ -179,6 +196,7 @@ try {
 			...(commands ? { commands } : {}),
 			...(unmade ? { unmade } : {}),
 			...(relaunched ? { relaunched } : {}),
+			...(again ? { again } : {}),
 		}),
 	);
 } finally {

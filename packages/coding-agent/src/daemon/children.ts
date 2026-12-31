@@ -5,7 +5,7 @@
  */
 import { type CommandGroup, FdStream, Process, reapChild, spawnRaw } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
-import { joinCommandGroupWhenPlaced, keptCommandGroup, settleCommandGroup } from "../subprocess/command-group";
+import { keptCommandGroup, noteUnitGroup, settleCommandGroup, unitGroup } from "../subprocess/command-group";
 import type { ChildExit, ChildSpawn, ManagedChild, ManagedChildState } from "./module";
 
 /** How long a reaped child's pipes get to deliver output written right before its exit. */
@@ -70,7 +70,7 @@ class RawManagedChild implements ManagedChild {
 	#inputClosed = false;
 
 	/** `group`: the cgroup of its own it runs in, which tells whether the system ended it for memory. */
-	constructor(state: ManagedChildState, group: Promise<CommandGroup | undefined>) {
+	constructor(state: ManagedChildState, group: CommandGroup | undefined) {
 		this.pid = state.pid;
 		this.#startedAt = state.startedAt;
 		this.#fds = { stdin: state.stdin, stdout: state.stdout, stderr: state.stderr };
@@ -117,7 +117,7 @@ class RawManagedChild implements ManagedChild {
 			this.closeInput();
 			stdout.close();
 			stderr.close();
-			const endedFor = settleCommandGroup(await group);
+			const endedFor = settleCommandGroup(group);
 			return endedFor ? { ...exit, endedFor } : exit;
 		})();
 	}
@@ -174,9 +174,20 @@ class RawManagedChild implements ManagedChild {
 }
 
 /** Spawn `spec` in its own process group with three raw pipes. The env is used exactly as given. */
-/** Start a unit's child, in a cgroup of its own: one that runs away ends alone, not with the daemon. */
+/**
+ * Start a unit's child, born in a cgroup of its own: one that runs away ends alone, not with the daemon. The daemon's
+ * placement settled before any unit starts.
+ */
 export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
-	const raw = spawnRaw({ application: spec.application, args: spec.args, env: spec.env, cwd: spec.cwd });
+	const group = unitGroup();
+	let raw: ReturnType<typeof spawnRaw>;
+	try {
+		raw = spawnRaw({ application: spec.application, args: spec.args, env: spec.env, cwd: spec.cwd }, group);
+	} catch (error) {
+		group?.release();
+		throw error;
+	}
+	noteUnitGroup(group);
 	return new RawManagedChild(
 		{
 			pid: raw.pid,
@@ -185,7 +196,7 @@ export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
 			stdout: raw.stdout,
 			stderr: raw.stderr,
 		},
-		joinCommandGroupWhenPlaced(raw.pid),
+		group,
 	);
 }
 

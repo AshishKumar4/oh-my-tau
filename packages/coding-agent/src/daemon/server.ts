@@ -564,9 +564,10 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {
+			// Placed first: the units it restores and starts run in groups of its scope's.
+			void enterDaemonScope();
 			await daemon.start();
 			started = true;
-			void enterDaemonScope();
 			// Best-effort: a stale backoff record that cannot be removed must not tear down a daemon that is serving.
 			await fs.rm(daemonStartFailurePath(), { force: true }).catch(error => {
 				logger.warn("Could not remove the daemon start-failure record", { error: errorMessage(error) });

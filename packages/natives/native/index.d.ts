@@ -50,6 +50,11 @@ export declare class CommandGroup {
    * (systemd-oomd) or `kernel`; `null` when nobody did.
    */
   endedFor(): "oomd" | "kernel" | null
+  /**
+   * Why a process meant for the group runs elsewhere: it could not be made
+   * or joined. `null` when it was not.
+   */
+  failure(): string | null
   /** Let go of the group: it is removed once no process is left in it. */
   release(): void
 }
@@ -5271,10 +5276,24 @@ export interface SnapcompactRenderOptions {
 export declare function spawnBreakaway(options: SpawnRawOptions): number
 
 /**
- * Spawn in its own process group with three pipes; parent-side fds are
- * CLOEXEC raw fds owned by the caller.
+ * Spawn a unit's process that outlives this daemon: in a session of its own
+ * (Unix) or process group (Windows), stdin null, stdout and stderr appended
+ * to the file `log` (made `0600` if missing), in `group` when given.
+ * `reapChild` collects it.
+ *
+ * Returns the child's pid.
+ *
+ * # Errors
+ * The open or spawn error, as a JS error whose `code` is errno-style.
  */
-export declare function spawnRaw(options: SpawnRawOptions): RawChild
+export declare function spawnDetached(options: SpawnRawOptions, log: string, group?: CommandGroup | undefined | null): number
+
+/**
+ * Spawn in its own process group with three pipes, in `group` when given
+ * (a daemon unit's); parent-side fds are CLOEXEC raw fds owned by the
+ * caller.
+ */
+export declare function spawnRaw(options: SpawnRawOptions, group?: CommandGroup | undefined | null): RawChild
 
 /** Options for `spawnRaw` and `spawnBreakaway`. */
 export interface SpawnRawOptions {

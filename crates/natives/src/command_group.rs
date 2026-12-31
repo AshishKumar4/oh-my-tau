@@ -58,6 +58,13 @@ pub fn command_group_of(pid: u32) -> Option<CommandGroup> {
 	Group::of_process(pid).map(|group| CommandGroup { group: Mutex::new(Some(group)) })
 }
 
+impl CommandGroup {
+	/// The group, until released.
+	pub fn group(&self) -> Option<Arc<Group>> {
+		self.group.lock().clone()
+	}
+}
+
 #[napi]
 impl CommandGroup {
 	/// Move process `pid` into the group, before it runs anything of its
@@ -81,6 +88,13 @@ impl CommandGroup {
 	#[napi(ts_return_type = "\"oomd\" | \"kernel\" | null")]
 	pub fn ended_for(&self) -> Option<String> {
 		ended_for(self.group.lock().as_deref())
+	}
+
+	/// Why a process meant for the group runs elsewhere: it could not be made
+	/// or joined. `null` when it was not.
+	#[napi]
+	pub fn failure(&self) -> Option<String> {
+		self.group.lock().as_ref()?.failure().map(str::to_owned)
 	}
 
 	/// Let go of the group: it is removed once no process is left in it.

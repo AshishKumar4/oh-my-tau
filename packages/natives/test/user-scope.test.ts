@@ -155,6 +155,31 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 				memory: true,
 				adopted: { group: "unit-N", removed: true },
 				commands: ["cmd-N", "cmd-N", "cmd-N", "pty-N"],
+				again: { entry: "entered", unit: `omp-daemon-${report.pid}.scope`, keptGroup: "none" },
+			});
+		},
+		30_000,
+	);
+
+	test.skipIf(!userManager)(
+		"a daemon re-executed in an older daemon's scope, not delegated, leaves it for one beside it, with what it kept",
+		async () => {
+			// `exec`: systemd-run, then the probe, run as the shell's process, whose pid names the scope.
+			const report = await probe([
+				"sh",
+				"-c",
+				`exec systemd-run --user --scope --quiet --unit=omp-daemon-$$.scope -- ${process.execPath} ${PROBE} enter -`,
+			]);
+			expect(report).toMatchObject({
+				entry: "entered",
+				before: `omp-daemon-${report.pid}.scope`,
+				unit: `omp-daemon-${report.pid}-1.scope`,
+				own: "omp",
+				child: "omp",
+				strays: 0,
+				delegate: "yes",
+				memory: true,
+				again: { entry: "entered", unit: `omp-daemon-${report.pid}-1.scope` },
 			});
 		},
 		30_000,

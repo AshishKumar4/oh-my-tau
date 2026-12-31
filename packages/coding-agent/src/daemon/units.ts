@@ -9,7 +9,15 @@ import * as fsp from "node:fs/promises";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";
+import {
+	killProcessFamily,
+	Process,
+	type PtyRunResult,
+	PtySession,
+	processOutputFiles,
+	reapChild,
+	spawnDetached,
+} from "@oh-my-pi/pi-natives";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import type { DaemonReadySpec } from "./daemon-types";
 import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
@@ -20,7 +28,7 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
-import { joinCommandGroupWhenPlaced, settleCommandGroup } from "../subprocess/command-group";
+import { noteUnitGroup, settleCommandGroup, unitGroup } from "../subprocess/command-group";
 import { noteGroupFailure, scopePlaced } from "../subprocess/process-scope";
 import { formatEndedForMemory, type MemoryEnder } from "../tools/details/bash";
 import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
@@ -553,6 +561,9 @@ export class UnitTable {
 
 	/** Initialize modules, then rebuild the table from the store. */
 	async start(): Promise<void> {
+		// Units kept across a re-exec find their groups, and every unit's process is born in one: once the daemon's
+		// scope is arranged.
+		await scopePlaced();
 		await this.#initModules();
 		if (this.#resumed) {
 			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
@@ -1849,6 +1860,10 @@ export class UnitTable {
 		runtime.notify?.notifier.stop();
 		runtime.notify = this.#armNotify(entry);
 		this.#transition(entry);
+		// Every unit's process is born in a group of its own, once the daemon's scope is arranged; a stop or a newer
+		// launch meanwhile has the last word.
+		await scopePlaced();
+		if (launch !== runtime.launch || runtime.stopRequested || isTerminal(snapshot.state)) return;
 		try {
 			if (snapshot.policy.survive === "detached") await this.#launchDetached(entry, launch);
 			else if (proc.pty) await this.#launchPty(entry, launch);
@@ -1911,8 +1926,6 @@ export class UnitTable {
 	}
 
 	async #launchPty(entry: UnitEntry, launch: number): Promise<void> {
-		// Born in a group of its own once the daemon's scope is arranged.
-		await scopePlaced();
 		const runtime = entry.procRuntime!;
 		const proc = entry.proc!;
 		const session = new PtySession();
@@ -1984,28 +1997,55 @@ export class UnitTable {
 		runtime.log = undefined;
 		const dir = unitLogDir(entry.snapshot.id);
 		await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-		const output = await fsp.open(path.join(dir, LOG_FILE), "a", 0o600);
-		try {
-			const child = Bun.spawn([proc.application, ...proc.args], {
-				cwd: proc.cwd,
-				env: proc.env,
-				stdio: ["ignore", output.fd, output.fd],
-				...DAEMON_SPAWN_OPTIONS,
-			});
-			child.unref();
-			const group = joinCommandGroupWhenPlaced(child.pid);
-			const state = { exited: false };
+		const log = path.join(dir, LOG_FILE);
+		const state = { exited: false };
+		if (process.platform === "linux") {
+			// Born in a group of its own, as every unit's process.
+			const group = unitGroup();
+			let pid: number;
+			try {
+				pid = spawnDetached(
+					{ application: proc.application, args: proc.args, env: proc.env, cwd: proc.cwd },
+					log,
+					group,
+				);
+			} catch (error) {
+				group?.release();
+				throw error;
+			}
+			noteUnitGroup(group);
 			runtime.detached = state;
-			this.#setPid(entry, child.pid);
-			void child.exited.then(
-				async exitCode => {
+			this.#setPid(entry, pid);
+			void reapChild(pid).then(
+				exit => {
 					state.exited = true;
-					return this.#settleProc(entry, launch, exitCode, endedForMemory(settleCommandGroup(await group)));
+					const code = exit.exitCode ?? (exit.signal == null ? undefined : 128 + exit.signal);
+					return this.#settleProc(entry, launch, code, endedForMemory(settleCommandGroup(group)));
 				},
 				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 			);
-		} finally {
-			await output.close();
+		} else {
+			const output = await fsp.open(log, "a", 0o600);
+			try {
+				const child = Bun.spawn([proc.application, ...proc.args], {
+					cwd: proc.cwd,
+					env: proc.env,
+					stdio: ["ignore", output.fd, output.fd],
+					...DAEMON_SPAWN_OPTIONS,
+				});
+				child.unref();
+				runtime.detached = state;
+				this.#setPid(entry, child.pid);
+				void child.exited.then(
+					exitCode => {
+						state.exited = true;
+						return this.#settleProc(entry, launch, exitCode);
+					},
+					error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+				);
+			} finally {
+				await output.close();
+			}
 		}
 		this.#monitorDetached(entry, launch);
 	}

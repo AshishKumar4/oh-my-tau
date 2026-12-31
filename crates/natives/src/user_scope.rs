@@ -66,7 +66,7 @@ pub enum ScopeEntry {
 pub fn enter_daemon_scope(description: String) -> task::Promise<ScopeEntry> {
 	task::blocking("user_scope.enter", (), move |_| {
 		let name = format!("{DAEMON_SCOPE}{}.scope", std::process::id());
-		platform::enter(&name, &description, Need::Always)
+		platform::enter_daemon(std::process::id(), &description)
 	})
 }
 
@@ -119,17 +119,11 @@ pub fn enter_session_scope(name: String, description: String) -> task::Promise<S
 	})
 }
 
-/// When a process leaves the unit it runs in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Need {
-	Always,
-}
-
 #[cfg(not(target_os = "linux"))]
 mod platform {
-	use super::{Need, ScopeEntry, SessionScope};
+	use super::{ScopeEntry, SessionScope};
 
-	pub fn enter(_name: &str, _description: &str, _need: Need) -> napi::Result<ScopeEntry> {
+	pub fn enter_daemon(_pid: u32, _description: &str) -> napi::Result<ScopeEntry> {
 		Ok(ScopeEntry::Unavailable)
 	}
 
@@ -152,7 +146,7 @@ mod platform {
 		zvariant::{OwnedObjectPath, OwnedValue, Value},
 	};
 
-	use super::{DAEMON_SCOPE, Need, ScopeEntry, SessionScope};
+	use super::{DAEMON_SCOPE, ScopeEntry, SessionScope};
 	use crate::dbus_rt::run;
 
 	const SYSTEMD: &str = "org.freedesktop.systemd1";
@@ -165,6 +159,8 @@ mod platform {
 	const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
 	/// A manager's answer to reading a property its interface does not have.
 	const UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
+	/// A manager's answer to a new unit with the name of one it has.
+	const UNIT_EXISTS: &str = "org.freedesktop.systemd1.UnitExists";
 	/// A manager's answer to a new unit with a property it does not take.
 	const PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
 	/// Bounds the whole move: connecting, authenticating, subscribing,
@@ -368,33 +364,81 @@ mod platform {
 		Ok(false)
 	}
 
-	pub fn enter(name: &str, description: &str, need: Need) -> Result<ScopeEntry> {
+	pub fn enter_daemon(pid: u32, description: &str) -> Result<ScopeEntry> {
 		// The unified hierarchy's; a host without it has no scope to move into.
 		let Some(cgroup) = own_cgroup()? else {
 			return Ok(ScopeEntry::Unavailable);
 		};
-		// A re-executed image keeps its cgroup: the scope's root, or its leaf.
-		let scope = cgroup.strip_suffix(&format!("/{LEAF}")).unwrap_or(&cgroup);
-		if scope.rsplit('/').next() == Some(name) {
-			arrange(scope)?;
-			return Ok(ScopeEntry::Entered);
-		}
+		let stem = format!("{DAEMON_SCOPE}{pid}");
 		let attempt = async {
-			match tokio::time::timeout(DEADLINE, start(name, description, need)).await {
-				Ok(entry) => entry,
-				Err(_) => Ok(ScopeEntry::Unavailable),
+			match tokio::time::timeout(DEADLINE, place_daemon(&stem, description, &cgroup)).await {
+				Ok(placed) => placed,
+				Err(_) => Ok(Placed::Unavailable),
 			}
 		};
-		let entry = run(attempt)
-			.map_err(|error| Error::from_reason(format!("StartTransientUnit {name}: {error}")))?;
-		if entry == ScopeEntry::Entered {
-			// Arranged before what it started follows, into its leaf.
-			let scope = own_cgroup()?.unwrap_or_else(|| cgroup.clone());
-			let arranged = arrange(&scope);
-			follow(&cgroup)?;
-			arranged?;
+		let placed = run(attempt)
+			.map_err(|error| Error::from_reason(format!("StartTransientUnit {stem}: {error}")))?;
+		match placed {
+			Placed::Unavailable | Placed::Stays => Ok(ScopeEntry::Unavailable),
+			Placed::InPlace(scope, _) => {
+				arrange(&scope)?;
+				Ok(ScopeEntry::Entered)
+			},
+			// Arranged before what it started follows, into its leaf: a kept
+			// unit of an older daemon's scope, each one, which gets its group
+			// once it is there.
+			Placed::Moved => {
+				let scope = own_cgroup()?.unwrap_or_else(|| cgroup.clone());
+				let arranged = arrange(&scope);
+				follow(&cgroup)?;
+				arranged?;
+				Ok(ScopeEntry::Entered)
+			},
 		}
-		Ok(entry)
+	}
+
+	/// Where the daemon `stem` (`omp-daemon-<pid>`) runs: in place in its
+	/// own scope, delegated, as a re-executed image finds it; else in a new
+	/// one, named `stem.scope`, or `stem-<n>.scope` beside an older daemon's
+	/// scope of that name, made without delegation, which it leaves.
+	async fn place_daemon(stem: &str, description: &str, cgroup: &str) -> zbus::Result<Placed> {
+		let Some(connection) = connect().await? else {
+			return Ok(Placed::Unavailable);
+		};
+		let scope = cgroup.strip_suffix(&format!("/{LEAF}")).unwrap_or(cgroup);
+		let unit = scope.rsplit('/').next().unwrap_or_default();
+		let own = unit == format!("{stem}.scope")
+			|| unit
+				.strip_prefix(&format!("{stem}-"))
+				.and_then(|rest| rest.strip_suffix(".scope"))
+				.is_some_and(|n| n.parse::<u32>().is_ok());
+		if own {
+			let unit = match unit_of_caller(&connection).await {
+				Ok(unit) => unit,
+				Err(error) if answers_absent(&error) => return Ok(Placed::Unavailable),
+				Err(error) => return Err(error),
+			};
+			if bool_property(&connection, &unit, SCOPE, "Delegate").await? {
+				return Ok(Placed::InPlace(scope.to_owned(), true));
+			}
+		}
+		let mut name = format!("{stem}.scope");
+		let mut taken = 0u32;
+		loop {
+			match start_scope(&connection, &name, description, None).await {
+				Ok(result) if result == "done" => return Ok(Placed::Moved),
+				Ok(result) => {
+					return Err(zbus::Error::Failure(format!("the scope's start job ended {result}")));
+				},
+				// The older daemon's, which this one runs in.
+				Err(error) if answers(&error, UNIT_EXISTS) => {
+					taken += 1;
+					name = format!("{stem}-{taken}.scope");
+				},
+				Err(error) if answers_absent(&error) => return Ok(Placed::Unavailable),
+				Err(error) => return Err(error),
+			}
+		}
 	}
 
 	/// This process's cgroup in the unified hierarchy.
@@ -482,20 +526,6 @@ mod platform {
 			{
 				Ok(None)
 			},
-			Err(error) => Err(error),
-		}
-	}
-
-	/// Connect to the session bus and start the scope.
-	async fn start(name: &str, description: &str, need: Need) -> zbus::Result<ScopeEntry> {
-		let Need::Always = need;
-		let Some(connection) = connect().await? else {
-			return Ok(ScopeEntry::Unavailable);
-		};
-		match start_scope(&connection, name, description, None).await {
-			Ok(result) if result == "done" => Ok(ScopeEntry::Entered),
-			Ok(result) => Err(zbus::Error::Failure(format!("the scope's start job ended {result}"))),
-			Err(error) if answers_absent(&error) => Ok(ScopeEntry::Unavailable),
 			Err(error) => Err(error),
 		}
 	}
