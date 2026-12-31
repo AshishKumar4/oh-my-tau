@@ -839,22 +839,30 @@ export class SessionWatch implements SessionLink {
 
 	/**
 	 * Whether the user's last message has its final answer, as the session's own file tells it: there alone it is known
-	 * whose words a message holds, and which branch the session is on. `entry` is one just told, which the file must have.
+	 * whose words a message holds. The branch is the one that ends with the newest entry it told.
 	 */
-	#findAnswer(sessionId: string | undefined, sessionFile: string | undefined, entry?: string): void {
+	#findAnswer(sessionId: string | undefined, sessionFile: string | undefined): void {
 		this.#lookUp?.abort();
 		this.#lookUp = undefined;
 		if (this.#answerOf !== sessionId) [this.#answerOf, this.#isOwed, this.#answered] = [sessionId, false, undefined];
 		if (!sessionId || !sessionFile) return;
 		const lookUp = new AbortController();
 		this.#lookUp = lookUp;
+		// A transcript tells a long message in parts, `id#n`.
+		const leaf = (this.#transcript ? this.#leaf : this.#branch.leaf)?.split("#", 1)[0];
 		const look = async (): Promise<void> => {
 			const since = await this.#readUpTo(sessionId);
 			for (let tries = 0; ; tries++) {
-				const found = await answerToUser(sessionFile, { since, entry, signal: lookUp.signal });
+				const found = await answerToUser(sessionFile, { since, leaf, signal: lookUp.signal });
 				if (lookUp.signal.aborted) return;
-				// The session tells an entry as it writes it: in the file a moment later, or on a branch it left since.
-				if (found.state === "behind" && tries < BEHIND_TRIES) {
+				// The session tells an entry as it writes it: in the file a moment later. A new session writes its file with
+				// its first reply: until then the answer is owed, and the end of the turn looks again.
+				if (found.state === "behind") {
+					this.#isOwed = true;
+					if (tries === BEHIND_TRIES) {
+						this.#lookUp = undefined;
+						return;
+					}
 					await Bun.sleep(BEHIND_MS);
 					if (lookUp.signal.aborted) return;
 					continue;
@@ -886,8 +894,7 @@ export class SessionWatch implements SessionLink {
 					(message?.role === "toolResult" && message.toolName === "ask");
 		const endsTurn =
 			message?.role === "assistant" && !["toolUse", "error", "aborted"].includes(String(message.stopReason));
-		if (mayBeWords || (endsTurn && (this.#isOwed || this.#lookUp)))
-			this.#findAnswer(sessionId, sessionFile, typeof entry.id === "string" ? entry.id : undefined);
+		if (mayBeWords || (endsTurn && (this.#isOwed || this.#lookUp))) this.#findAnswer(sessionId, sessionFile);
 	}
 
 	/** Its answer to the user's last message, while its socket or its transcript still tells of that conversation. */

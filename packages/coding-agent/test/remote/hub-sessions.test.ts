@@ -28,8 +28,11 @@ interface ServedSession {
 	stop(): void;
 	/** Shows `conversation` from now on; its `get_status` answers wait for `told`. */
 	show(conversation: string, told?: Promise<void>): void;
-	/** Writes an entry of the conversation into its transcript, `at` epoch ms, and tells it. */
-	write(message: Record<string, unknown>, at: number): void;
+	/** Tells an entry of the conversation, `at` epoch ms, and writes it into its transcript, `late` ms later if given. */
+	write(message: Record<string, unknown>, at: number, late?: number): void;
+	readonly leaf: string;
+	/** Goes on from an earlier entry, as `/tree` does: its file says so only with the next entry. */
+	stepBack(leaf: string): void;
 	readonly sessionId: string;
 }
 
@@ -39,6 +42,7 @@ const transcriptOf = (cwd: string, conversation: string) => path.join(cwd, `${co
 function serveSession(pid: number, title: string, cwd: string): ServedSession {
 	let conversation = `session-${pid}`;
 	const entries: { id: string }[] = [];
+	let written = 0;
 	let told = Promise.resolve();
 	const followers = new Set<Bun.Socket<{ pending: string }>>();
 	const server = Bun.listen<{ pending: string }>({
@@ -89,12 +93,27 @@ function serveSession(pid: number, title: string, cwd: string): ServedSession {
 		get sessionId() {
 			return conversation;
 		},
-		write(message, at) {
-			const [timestamp, id] = [new Date(at).toISOString(), `e${entries.length}`];
+		get leaf() {
+			return entries.at(-1)?.id ?? "";
+		},
+		stepBack(leaf) {
+			entries.splice(entries.findIndex(({ id }) => id === leaf) + 1);
+			const snapshot = {
+				entries: entries.slice(-12),
+				reset: true,
+				hasMore: entries.length > 12,
+				status: { sessionId: conversation, title },
+			};
+			for (const socket of followers) socket.write(`${JSON.stringify({ type: "snapshot", snapshot })}\n`);
+		},
+		write(message, at, late) {
+			const [timestamp, id] = [new Date(at).toISOString(), `e${written++}`];
 			const entry = { type: "message", id, parentId: entries.at(-1)?.id ?? null, timestamp, message };
 			entries.push(entry);
 			fs.mkdirSync(cwd, { recursive: true });
-			fs.appendFileSync(transcriptOf(cwd, conversation), `${JSON.stringify(entry)}\n`);
+			const append = () => fs.appendFileSync(transcriptOf(cwd, conversation), `${JSON.stringify(entry)}\n`);
+			if (late === undefined) append();
+			else setTimeout(append, late);
 			// What a client hears has less: not who wrote in the user's voice.
 			const { sentBy: _, ...told } = message;
 			for (const socket of followers)
@@ -263,8 +282,8 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 		const words = (text: string) => [{ type: "text", text }];
 		const asks = (text: string, at: number, more: object = {}) =>
 			session.write({ role: "user", content: words(text), attribution: "user", ...more }, at);
-		const says = (text: string, stopReason: string, at: number) =>
-			session.write({ role: "assistant", content: words(text), stopReason }, at);
+		const says = (text: string, stopReason: string, at: number, more?: { late: number }) =>
+			session.write({ role: "assistant", content: words(text), stopReason }, at, more?.late);
 		// Answered before any hub kept marks: that is no news.
 		asks("An old question", start - 60_000);
 		says("An old answer", "stop", start - 50_000);
@@ -337,6 +356,18 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 				.map(line => JSON.parse(line).sessionId)
 				.sort(),
 		).toEqual([sessionId, "another"].sort());
+
+		// The user steps back before an answer nobody read: it is on a branch the session left, whatever its file ends with.
+		asks("One more", at(11));
+		const before = session.leaf;
+		asks("Which one?", at(12));
+		says("The left one.", "stop", at(13));
+		await both("The left one.")();
+		session.stepBack(before);
+		await both(undefined)();
+		// Its file lags behind what it tells, as a new session's does until its first reply.
+		says("The right one.", "stop", at(14), { late: 1_000 });
+		await both("The right one.")();
 
 		// Another conversation of the same process has none of it.
 		session.show("session-other");
