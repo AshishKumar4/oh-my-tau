@@ -5319,6 +5319,17 @@ export interface SpellingRange {
   length: number
 }
 
+/** A stretch of a page that one entry stands for: `count` of its entries from `first`. */
+export interface StepStretch {
+  first: number
+  count: number
+  /** The entry in their place, JSON. */
+  entry: string
+}
+
+/** The stretches of steps in `entries`, a JSON array of compact entries, that a page can keep back. */
+export declare function stepStretches(entries: string): Array<StepStretch>
+
 /**
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`

@@ -175,6 +175,7 @@ export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExpo
 export const spawnBreakaway = nativeBindings.spawnBreakaway ?? missingNativeExport("spawnBreakaway");
 export const spawnDetached = nativeBindings.spawnDetached ?? missingNativeExport("spawnDetached");
 export const spawnRaw = nativeBindings.spawnRaw ?? missingNativeExport("spawnRaw");
+export const stepStretches = nativeBindings.stepStretches ?? missingNativeExport("stepStretches");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
 export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport("summarizeCode");
 export const summarizeCodeAsync = nativeBindings.summarizeCodeAsync ?? missingNativeExport("summarizeCodeAsync");
