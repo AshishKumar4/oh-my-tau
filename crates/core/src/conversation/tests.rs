@@ -1013,6 +1013,25 @@ fn a_gap_is_read_before_anything_is_concluded() {
 	assert!(app.calls.is_empty());
 }
 
+/// A message went out as the line broke and never arrived, and much was written meanwhile: once the pages above tell
+/// that it is nowhere, it goes again under its number by itself.
+#[test]
+fn what_never_arrived_goes_again_once_the_gap_is_read() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "taken": []})));
+	let number = app.send(&mut conversation, "lost on the way");
+	assert_eq!(app.prompts().len(), 1);
+	app.breaks(&mut conversation);
+	app.receive(&mut conversation, snapshot(vec![said("e9")], true, true, json!({"sessionId": "a", "taken": []})));
+	app.run(&mut conversation);
+	assert!(app.prompts().is_empty());
+	let page = json!({"entries": [said("e1"), said("e5")], "leafId": null, "hasMore": true});
+	let Command::History(_) = app.answer(&mut conversation, Ok(page)) else { panic!("the page above") };
+	app.run(&mut conversation);
+	assert_eq!(app.prompts().iter().map(|prompt| (prompt.message.as_str(), prompt.submission.as_deref())).collect::<Vec<_>>(), [("lost on the way", Some(number.as_str()))]);
+}
+
 // MARK: Changes of a waiting message (CONTRACT 3e)
 
 /// Editing is offered where the session's own `ready` says it takes it: not before, not where it leaves it out, and

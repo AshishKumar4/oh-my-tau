@@ -1476,6 +1476,8 @@ impl Conversation {
 					self.listed(true);
 				}
 				self.save();
+				// What never arrived goes again now: nothing else may come that would send it.
+				self.deliver();
 			} else if !older.is_empty() {
 				self.fill_gap();
 			}

@@ -463,7 +463,7 @@ impl ConversationView {
 		if !is_empty {
 			return;
 		}
-		if conversation.is_current() {
+		if conversation.is_current() && !conversation.is_asking() {
 			self.fresh.append(&gtk::Label::builder().use_markup(true).label(crate::sidebar::brand_markup()).css_classes(["empty-title"]).build());
 			let folder = self.computer.session_info(self.chat.pid()).map(|session| omoi_core::list::shortened(session.cwd.as_deref().unwrap_or(&session.project), self.computer.home().as_deref())).unwrap_or_default();
 			let lines: [(&str, &[&str]); 2] = [("What should it do?", &["empty-title"]), (&folder, &["empty-detail", "mono"])];
