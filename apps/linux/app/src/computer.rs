@@ -113,6 +113,8 @@ pub struct Computer {
 	pub drafts: RefCell<Drafts>,
 	/// Conversations with messages written and not confirmed, by session id, until their session is listed.
 	pending: RefCell<HashSet<String>>,
+	/// Sessions whose words of before a restart are in their message field, by process.
+	restored: RefCell<HashSet<i64>>,
 	failures: Cell<u32>,
 	/// The screens open on it, by their names on the wire.
 	views: RefCell<HashMap<String, Weak<View>>>,
@@ -167,6 +169,7 @@ impl Computer {
 			warmed: RefCell::new(None),
 			drafts: RefCell::new(Drafts::default()),
 			pending: RefCell::new(HashSet::new()),
+			restored: RefCell::new(HashSet::new()),
 			failures: Cell::new(0),
 			views: RefCell::new(HashMap::new()),
 			views_opened: Cell::new(0),
@@ -695,6 +698,7 @@ impl Computer {
 			self.warm();
 		}
 		for chat in self.open_chats() {
+			self.claim_note(&chat);
 			self.follow_on(&chat);
 			// A session that takes messages now gets what waited for it.
 			if chat.is_current() && chat.is_sending() {
@@ -821,6 +825,8 @@ impl Computer {
 			}
 		};
 		chat.shown(1);
+		self.claim_note(&chat);
+		chat.give_back();
 		chat
 	}
 
@@ -843,6 +849,20 @@ impl Computer {
 
 	fn made(&self, pid: i64, session_id: Option<String>) -> Rc<Chat> {
 		Chat::new(self.me.clone(), pid, session_id, self.copy.clone())
+	}
+
+	/// What was written in this process and folder before a restart, while the session was starting, goes to its message
+	/// field, once its folder is known.
+	fn claim_note(&self, chat: &Rc<Chat>) {
+		if chat.conversation.borrow().folder.is_some() {
+			return;
+		}
+		let Some(folder) = self.session_info(chat.pid()).map(|session| session.cwd.unwrap_or(session.project)) else { return };
+		chat.conversation.borrow_mut().folder = Some(folder.clone());
+		if let Some(note) = self.copy.note(chat.pid()).filter(|note| note.folder.as_ref() == Some(&folder)) {
+			// Its words are in the field once; opened again, the conversation only knows of them.
+			chat.restore(note, self.restored.borrow_mut().insert(chat.pid()));
+		}
 	}
 
 	/// Follows a conversation that is open, after `seconds`, unless it is current or gone meanwhile.

@@ -283,6 +283,13 @@ paned.parts > separator {
 .prompt.waiting {
   opacity: 0.6;
 }
+.prompt.changing {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.prompt.changing textview,
+.prompt.changing textview text {
+  background: none;
+}
 .reading {
   font-size: 1.04em;
   line-height: 1.45;
@@ -639,4 +646,8 @@ button.try-again {
   padding: 0 4px;
   min-height: 22px;
   margin-left: -4px;
+}
+/* Above the message field, which a notice often tells of. */
+toastoverlay > toast {
+  margin-bottom: 96px;
 }
