@@ -1304,6 +1304,44 @@ fn child_fail(diag: &[u8], errno: i32, status: i32, texts: &[Vec<u8>]) -> ! {
 	unsafe { libc::_exit(status) }
 }
 
+/// Close every descriptor from `from` on, but `keep`. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn close_from(from: i32, keep: Option<RawFd>) {
+	match keep {
+		Some(keep) if keep >= from => {
+			close_range(from, keep - 1);
+			close_range(keep + 1, i32::MAX);
+		},
+		_ => close_range(from, i32::MAX),
+	}
+}
+
+/// Close the descriptors from `first` to `last`. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn close_range(first: i32, last: i32) {
+	if first > last {
+		return;
+	}
+	// SAFETY: plain syscall on integers.
+	let closed = unsafe {
+		libc::syscall(libc::SYS_close_range, first as libc::c_uint, last as libc::c_uint, 0)
+	};
+	if closed < 0 {
+		// Before Linux 5.9: each one, up to the most this process may have
+		// open.
+		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: writes the struct passed.
+		unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+		let end = i32::try_from(limit.rlim_cur)
+			.unwrap_or(i32::MAX)
+			.min(last.saturating_add(1));
+		for fd in first..end {
+			// SAFETY: plain syscall on an integer.
+			unsafe { libc::close(fd) };
+		}
+	}
+}
+
 /// The last OS error number. Async-signal-safe.
 fn errno() -> i32 {
 	io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -1335,6 +1373,10 @@ fn fork_redirs(
 	let limits = limits(prog);
 	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
 	let closed = prog.closed;
+	#[cfg(target_os = "linux")]
+	let above = above_targets(fds);
+	#[cfg(target_os = "linux")]
+	let keep = seccomp.map(|setup| setup.fd());
 	// Every signal stays blocked across the fork: the child runs with the
 	// host's handlers until it resets them, and a signal delivered then (a
 	// `kill $!` right after the spawn) would run host code and be lost
@@ -1386,6 +1428,12 @@ fn fork_redirs(
 			for &target in closed {
 				libc::close(target);
 			}
+			// The redirections may wait (a FIFO's open) before the exec closes
+			// what this process held: nothing of the host's stays open here
+			// meanwhile, such as the end of another spawn's error pipe whose
+			// reader waits for its end, or another command's output pipe.
+			#[cfg(target_os = "linux")]
+			close_from(above, keep);
 			libc::umask(mask);
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;

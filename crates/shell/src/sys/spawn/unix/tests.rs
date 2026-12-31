@@ -445,6 +445,55 @@ const WRITE: OpenFlags = OpenFlags::WRITE
 	.with(OpenFlags::CREATE)
 	.with(OpenFlags::TRUNC);
 
+/// A child waiting in its redirections (a FIFO's open) holds nothing of the
+/// host's meanwhile: another spawn's error pipe, made before the fork and
+/// closed by its own exec, reaches its end while this one still waits. With
+/// the writer held there, that spawn's wait for the end would never return.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_waiting_in_its_redirections_holds_no_other_spawns_pipe() {
+	use std::{io::Read, os::fd::FromRawFd};
+
+	let fifo = temp_path("held-fifo");
+	let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+	// SAFETY: mkfifo with a valid C path.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+	// Another spawn's error pipe, open across this one's fork.
+	let mut ends = [0; 2];
+	// SAFETY: writes two descriptors into `ends`.
+	assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "pipe2");
+	// SAFETY: just made, owned here.
+	let (mut report, told) =
+		unsafe { (std::fs::File::from_raw_fd(ends[0]), std::fs::File::from_raw_fd(ends[1])) };
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let a = sh("echo $$");
+	let mut sp = spec(&a, &env, NEW);
+	sp.redirs = Some(ChildRedirs {
+		list:      vec![child_open(&[1], &fifo, WRITE)],
+		exec_diag: BString::from("test: /bin/sh: "),
+	});
+	let mut p = s.spawn(sp).expect("spawn");
+	// Its exec closes the other spawn's end in the host: only the waiting
+	// child could hold it now.
+	drop(told);
+	let (sent, ended) = std::sync::mpsc::channel();
+	thread::spawn(move || {
+		let mut rest = Vec::new();
+		let _ = sent.send(report.read_to_end(&mut rest).map(|_| rest));
+	});
+	let end = ended.recv_timeout(Duration::from_secs(5));
+	// Let the child go before asserting, so a failure leaves nothing waiting.
+	let said = std::fs::read_to_string(&fifo).expect("read the FIFO");
+	assert_eq!(said.trim(), p.pid().to_string());
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	std::fs::remove_file(&fifo).unwrap();
+	assert!(
+		matches!(end, Ok(Ok(ref rest)) if rest.is_empty()),
+		"the other spawn's pipe ended only once the waiting child let go: {end:?}"
+	);
+}
+
 /// bash's forked child opens a background command's FIFO redirection: the
 /// spawn returns (with the pid `$!` shows) while the open still waits for
 /// the FIFO's other end, which the shell's next command opens.
