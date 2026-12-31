@@ -79,7 +79,9 @@ jobs:
    test:
       name: "Tests: ${{ matrix.bucket }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }}"
       needs: natives
-      runs-on: ubuntu-22.04
+      # Home opens windows with tmux 3.3 and runs the user's keys from 3.4: 22.04 has 3.2a, 24.04 has 3.4. The builds
+      # stay on 22.04, for its older glibc.
+      runs-on: ubuntu-24.04
       timeout-minutes: 40
       strategy:
          fail-fast: false
@@ -105,6 +107,10 @@ jobs:
            with:
               name: natives-linux-x64
               path: packages/natives/native
+         - name: tmux
+           run: |
+              sudo apt-get install -y --no-install-recommends tmux
+              tmux -V
          - name: Project-local TUI tool dependencies
            if: matrix.bucket == 'native'
            run: bun install --cwd .omp/tools --frozen-lockfile
