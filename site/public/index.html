@@ -51,7 +51,7 @@
 <section class="hero">
 <div class="intro"><h1>Coding agents in your terminal, on your Mac and on your iPhone</h1>
 <div><p class="lead">Omoi runs coding agents on your computer and shows all of them in one place. It is my fork of <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. Omoi (思い) is Japanese for a thought or a feeling.</p>
-<div class="run"><code class="cmd">curl -fsSL https://omoi.sh/install | bash</code><button type="button" class="copy">Copy</button></div></div></div>
+<div class="run"><code class="cmd">curl -fsSL https://omoi.sh/install | sh</code><button type="button" class="copy">Copy</button></div></div></div>
 <figure class="stage" id="stage" role="img" aria-label="One session shown at once in the terminal, in the Mac app and on the iPhone. A message is typed on the Mac, the answer appears on all three, and a question is answered on the phone.">
 <div class="on-mac frame"><div class="mac" data-mac="hero"></div></div>
 <div class="on-term frame"><div class="term" data-term="hero"></div></div>
@@ -128,8 +128,8 @@
 <section id="install">
 <div class="words"><h2>Install</h2></div>
 <div class="gets">
-<div><h3>Omoi</h3><p>For Linux, macOS and WSL. It builds from source, which takes a few minutes. You need <a href="https://github.com/tmux/tmux">tmux</a> 3.3 or newer and an account with a model provider.</p><div class="run"><code class="cmd">curl -fsSL https://omoi.sh/install | bash</code><button type="button" class="copy">Copy</button></div></div>
-<div><h3>Mac and Linux app</h3><p>You build them from source until the first release. The Mac app needs macOS 26, the Linux app GTK 4.22 and libadwaita 1.9.</p><p><a href="https://github.com/AshishKumar4/omoi-ios#on-the-mac">Build the Mac app</a><br><a href="https://github.com/AshishKumar4/omoi/tree/main/apps/linux">Build the Linux app</a></p></div>
+<div><h3>Omoi</h3><p>For macOS and Linux (x64 and arm64), and WSL. It installs the finished build, checked against its signature, and keeps it up to date. You need <a href="https://github.com/tmux/tmux">tmux</a> 3.3 or newer and an account with a model provider.</p><div class="run"><code class="cmd">curl -fsSL https://omoi.sh/install | sh</code><button type="button" class="copy">Copy</button></div></div>
+<div><h3>Mac and Linux app</h3><p>The installer offers the app and keeps it up to date. The Mac app needs macOS 26, the Linux app GTK 4.22 and libadwaita 1.9 (Ubuntu 26.04, Fedora 44).</p><p><a href="https://github.com/AshishKumar4/omoi#the-apps">More about the apps</a></p></div>
 <div><h3>iPhone app</h3><p>You build it yourself with Xcode 27, for iOS 27. I made it for an iPhone 18 Pro Max and have run it on no other model.</p><p><a href="https://github.com/AshishKumar4/omoi-ios#build-the-app">Build the iPhone app</a></p></div>
 </div>
 </section>
