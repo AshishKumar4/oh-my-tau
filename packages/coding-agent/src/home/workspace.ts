@@ -185,9 +185,10 @@ export interface Workspace {
 	rename(id: string, name: string): Promise<void>;
 	/**
 	 * End everything in a window; refuses one that is not the window Home listed, or holds other panes than `panes`, or
-	 * one of them with another process: tmux keeps a pane's id when another program takes it over.
+	 * one of them with another process: tmux keeps a pane's id when another program takes it over. The pane `keep`
+	 * stays.
 	 */
-	close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[]): Promise<void>;
+	close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[], keep?: string): Promise<void>;
 	/** Once, as Home starts: windows that a Home which has ended gave its size get their own size back. */
 	tidy(): Promise<void>;
 }

@@ -76,6 +76,16 @@ fn start(app: &adw::Application) -> Rc<Window> {
 		}
 	});
 	app.add_action(&preferences);
+	// What a notification of an answer opens.
+	let open = gio::SimpleAction::new("open-entry", Some(glib::VariantTy::STRING));
+	let weak = Rc::downgrade(&window);
+	open.connect_activate(move |_, key| {
+		if let (Some(window), Some(key)) = (weak.upgrade(), key.and_then(|key| key.str())) {
+			window.open_entry(key);
+			window.present();
+		}
+	});
+	app.add_action(&open);
 	let shortcuts = gio::SimpleAction::new("shortcuts", None);
 	let weak = Rc::downgrade(&window);
 	shortcuts.connect_activate(move |_, _| {
@@ -114,9 +124,13 @@ fn start(app: &adw::Application) -> Rc<Window> {
 			again();
 		}
 	});
+	let weak = Rc::downgrade(&window);
 	window.window.connect_is_active_notify(move |window| {
 		if window.is_active() {
 			retry();
+			if let Some(window) = weak.upgrade() {
+				window.read_and_tell();
+			}
 		}
 	});
 	window.present();

@@ -195,7 +195,6 @@ impl ConversationView {
 		view.update_live();
 		view.update_question();
 		view.update_writing();
-		view.computer.look_at(view.chat.pid());
 		view
 	}
 
@@ -417,8 +416,6 @@ impl ConversationView {
 			if matches!(change, Change::Sessions | Change::State) {
 				view.update_question();
 				view.update_writing();
-				// What it does while it is open is seen.
-				view.computer.look_at(view.chat.pid());
 			}
 			ControlFlow::Continue
 		});

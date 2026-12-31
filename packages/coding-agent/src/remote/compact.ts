@@ -61,7 +61,7 @@ const MAX_CHANGES = 12;
 type Json = Record<string, unknown>;
 
 /** The start of `text`, and how many characters are left out. */
-function cut(text: string, limit: number): { text: string; elided?: number } {
+export function cut(text: string, limit: number): { text: string; elided?: number } {
 	if (text.length <= limit) return { text };
 	// Not between the halves of a surrogate pair.
 	const end = /[\uD800-\uDBFF]/.test(text[limit - 1]!) ? limit - 1 : limit;

@@ -276,6 +276,11 @@ export class TmuxWindow {
 	#isPictured = false;
 	/** Settles once the window's client is there, or the window ended before. */
 	readonly #clientReady = Promise.withResolvers<void>();
+	/**
+	 * The window's client is in its session (`%session-changed` to it). tmux reads a client's lines from the start, before
+	 * it ran the attach, and answers a command of the client's own before it "no current client".
+	 */
+	readonly #attached = Promise.withResolvers<void>();
 	/** Panes tmux paused while a picture was on its way: their next picture lets them go on. */
 	#pausedDuring = new Set<string>();
 	/** The panes of the picture on its way: what they write meanwhile is in it. */
@@ -725,14 +730,20 @@ export class TmuxWindow {
 			const sessionPanes = rest.filter(record => record.length === SESSION_PANES.length);
 			const wanted = this.#wanted();
 			for (const [pane = ""] of sessionPanes) if (pane && !wanted.has(pane)) this.#paused.add(pane);
-			// Each a line of its own, so that none goes with another that tmux refuses, as of a pane gone since.
-			const setup = [
-				`refresh-client -B ${quote(`${SUBSCRIPTION}:${target.window}:${SUBSCRIBED}`)}`,
-				`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${target.window}:#{${SIZER}} #{${SIZED_BY}}`)}`,
-				`refresh-client -B ${quote(`${KEYS_SUBSCRIPTION}:${target.window}:${formatOf(KEYS)}`)}`,
-				...[...this.#paused].map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
-			];
-			void control.send(setup.join("\n"), lines(setup.length)).catch(() => undefined);
+			// The client's own, once it is in its session; meanwhile the picture is on its way. A subscription tells what
+			// it watches as it begins, so nothing that changed before goes untold. Each a line of its own, so that none
+			// goes with another that tmux refuses, as of a pane gone since.
+			void this.#attached.promise
+				.then(() => {
+					const setup = [
+						`refresh-client -B ${quote(`${SUBSCRIPTION}:${target.window}:${SUBSCRIBED}`)}`,
+						`refresh-client -B ${quote(`${MARK_SUBSCRIPTION}:${target.window}:#{${SIZER}} #{${SIZED_BY}}`)}`,
+						`refresh-client -B ${quote(`${KEYS_SUBSCRIPTION}:${target.window}:${formatOf(KEYS)}`)}`,
+						...[...this.#paused].map(pane => `refresh-client -A ${quote(`${pane}:pause`)}`),
+					];
+					return control.send(setup.join("\n"), lines(setup.length));
+				})
+				.catch(() => undefined);
 			for (const pane of wanted) this.#again.add(pane);
 			// A view the user went into takes the room first: the first picture is at its size.
 			if (await step(Promise.all([...this.#viewers].map(viewer => viewer.taking)).then(() => undefined))) return;
@@ -1040,6 +1051,7 @@ export class TmuxWindow {
 			void this.#checkStillThere();
 		// detach-on-destroy off moves a client whose session ended to another session.
 		else if (kind === "%session-changed" && first !== this.#session) this.#leave.resolve();
+		else if (kind === "%session-changed") this.#attached.resolve();
 		else if (kind === "%subscription-changed" && first === MARK_SUBSCRIPTION) {
 			const value = line.slice(line.indexOf(" : ") + 3);
 			const space = value.indexOf(" ");

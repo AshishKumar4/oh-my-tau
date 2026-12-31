@@ -1,85 +1,99 @@
 /**
  * Which answers the user has read. Every hub of this computer (the service of the phones, one for each desktop app, each
- * Home) keeps them in one file and reads it as the others change it, so that an answer read on the iPhone is read on
- * the Mac too.
+ * Home) adds its marks to one file and reads those of the others, so that an answer read on the iPhone is read on the
+ * Mac too. The file only grows, by a line for each answer read: hubs that write at once lose nothing.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import { remoteDir } from "./identity";
 
-/** Conversations whose mark is kept, those read last. */
-const KEPT = 400;
-
 export class ReadMarks {
-	readonly #file = path.join(remoteDir(), "read.json");
-	/** Answers from before the first hub that kept marks are not news. Until the file is read, none is. */
-	#from = Number.POSITIVE_INFINITY;
+	readonly #file = path.join(remoteDir(), "read.jsonl");
+	/** Answers from before the first hub that kept marks are not news. */
+	#from = 0;
 	/** By conversation, the time of the newest answer that was read. */
-	#read = new Map<string, number>();
-	#changedAt = 0;
-	/** Changes run one after another. */
+	readonly #read = new Map<string, number>();
+	/** Bytes of the file that were read. */
+	#end = 0;
+	/** Reads run one after another. */
 	#work: Promise<unknown> = Promise.resolve();
 
-	isRead(sessionId: string, at: number): boolean {
-		return at <= Math.max(this.#from, this.#read.get(sessionId) ?? 0);
+	/** Answers of the conversation up to this time are no news: read, or from before it began, as a fork's are. */
+	async readUpTo(sessionId: string): Promise<number> {
+		if (this.#end === 0) await this.refresh();
+		return this.#upTo(sessionId);
 	}
 
-	/** Takes in what another hub wrote; true when that changed something here. */
+	isRead(sessionId: string, at: number): boolean {
+		return at <= this.#upTo(sessionId);
+	}
+
+	#upTo(sessionId: string): number {
+		return Math.max(this.#from, this.#read.get(sessionId) ?? 0, beganAt(sessionId));
+	}
+
+	/** Takes in what the hubs wrote since; true when there was something. */
 	refresh(): Promise<boolean> {
-		return this.#next(async () => {
-			const changedAt = await this.#stamp();
-			if (changedAt === undefined) {
-				await this.#write(Date.now());
-				return true;
-			}
-			if (changedAt === this.#changedAt) return false;
-			const kept: unknown = JSON.parse(await fs.readFile(this.#file, "utf8"));
-			if (!isRecord(kept) || typeof kept.from !== "number") throw new Error(`${this.#file} holds no marks`);
-			[this.#from, this.#changedAt] = [kept.from, changedAt];
-			for (const [sessionId, at] of Object.entries(isRecord(kept.read) ? kept.read : {}))
-				if (typeof at === "number" && at > (this.#read.get(sessionId) ?? 0)) this.#mark(sessionId, at);
-			return true;
-		});
+		const done = this.#work.then(() => this.#readNew());
+		this.#work = done.catch(() => {});
+		return done;
 	}
 
 	async mark(sessionId: string, at: number): Promise<void> {
 		await this.refresh();
 		if (this.isRead(sessionId, at)) return;
-		await this.#next(() => {
-			this.#mark(sessionId, at);
-			return this.#write(this.#from);
-		});
+		await fs.appendFile(this.#file, `${JSON.stringify({ sessionId, at })}\n`);
+		await this.refresh();
 	}
 
-	#mark(sessionId: string, at: number): void {
-		// The newest stands last, so that the oldest go first.
-		this.#read.delete(sessionId);
-		this.#read.set(sessionId, at);
-		for (const oldest of [...this.#read.keys()].slice(0, Math.max(0, this.#read.size - KEPT)))
-			this.#read.delete(oldest);
-	}
-
-	async #write(from: number): Promise<void> {
-		const fresh = `${this.#file}.${process.pid}`;
-		await fs.mkdir(path.dirname(this.#file), { recursive: true, mode: 0o700 });
-		await fs.writeFile(fresh, `${JSON.stringify({ from, read: Object.fromEntries(this.#read) })}\n`, { mode: 0o600 });
-		await fs.rename(fresh, this.#file);
-		[this.#from, this.#changedAt] = [from, (await this.#stamp()) ?? 0];
-	}
-
-	async #stamp(): Promise<number | undefined> {
+	async #readNew(): Promise<boolean> {
+		const handle = await this.#open();
 		try {
-			return (await fs.stat(this.#file)).mtimeMs;
-		} catch (error) {
-			if (isEnoent(error)) return undefined;
-			throw error;
+			const { size } = await handle.stat();
+			if (size <= this.#end) return false;
+			const { buffer, bytesRead } = await handle.read(
+				Buffer.alloc(size - this.#end),
+				0,
+				size - this.#end,
+				this.#end,
+			);
+			// A line another hub is writing is read once it is whole.
+			const whole = buffer.subarray(0, buffer.subarray(0, bytesRead).lastIndexOf("\n") + 1);
+			this.#end += whole.length;
+			for (const mark of parseJsonlLenient<unknown>(whole.toString("utf8"))) {
+				if (!isRecord(mark)) continue;
+				if (typeof mark.from === "number") this.#from = mark.from;
+				if (typeof mark.sessionId === "string" && typeof mark.at === "number")
+					this.#read.set(mark.sessionId, Math.max(mark.at, this.#read.get(mark.sessionId) ?? 0));
+			}
+			return whole.length > 0;
+		} finally {
+			await handle.close();
 		}
 	}
 
-	#next<T>(work: () => Promise<T>): Promise<T> {
-		const done = this.#work.then(work);
-		this.#work = done.catch(() => {});
-		return done;
+	async #open(): Promise<fs.FileHandle> {
+		try {
+			return await fs.open(this.#file, "r");
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		await fs.mkdir(path.dirname(this.#file), { recursive: true, mode: 0o700 });
+		// Whole or not at all, and only once: the first hub's line stands.
+		const first = `${this.#file}.${process.pid}`;
+		await fs.writeFile(first, `${JSON.stringify({ from: Date.now() })}\n`, { mode: 0o600 });
+		await fs.link(first, this.#file).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== "EEXIST") throw error;
+		});
+		await fs.unlink(first);
+		return fs.open(this.#file, "r");
 	}
+}
+
+/** When a conversation began: its id is a UUID of version 7, which starts with the time. */
+function beganAt(sessionId: string): number {
+	return /^[0-9a-f]{8}-[0-9a-f]{4}-7/.test(sessionId)
+		? Number.parseInt(sessionId.slice(0, 8) + sessionId.slice(9, 13), 16)
+		: 0;
 }

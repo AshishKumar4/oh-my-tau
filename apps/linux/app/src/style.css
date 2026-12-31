@@ -89,6 +89,13 @@ list.entries > row:selected {
 list.entries > row.asks:selected {
   background-color: color-mix(in srgb, var(--warning) 18%, transparent);
 }
+/* An answer nobody read yet. */
+list.entries > row.replied:not(:selected) {
+  background-color: color-mix(in srgb, var(--accent) 11%, transparent);
+}
+list.entries > row.replied .entry-line {
+  color: var(--ink);
+}
 list.entries > row.open {
   box-shadow: inset 3px 0 0 var(--hue, var(--quiet));
 }

@@ -39,8 +39,11 @@ export interface BranchLine {
 	entry(): SessionEntry | undefined;
 }
 
-/** The entries of the branch `file` selects, its leaf first; none for a file that does not exist. */
-export async function* branchLines(file: string, signal?: AbortSignal): AsyncGenerator<BranchLine> {
+/**
+ * The entries of the branch `file` selects, its leaf first; none for a file that does not exist. `from` names the
+ * leaf in its place: a session that steps back says so before it writes; none while the file does not have it.
+ */
+export async function* branchLines(file: string, signal?: AbortSignal, from?: string): AsyncGenerator<BranchLine> {
 	let handle: fs.FileHandle;
 	try {
 		handle = await fs.open(file, "r");
@@ -53,7 +56,7 @@ export async function* branchLines(file: string, signal?: AbortSignal): AsyncGen
 		let leaf: string | null | undefined;
 		let yielded = false;
 		for (const pass of ["leaf", "self-selected"] as const) {
-			let want: Buffer | null | undefined;
+			let want: Buffer | null | undefined = from === undefined ? undefined : keyOf(from);
 			for await (const line of linesBackward(handle, size, signal)) {
 				if (want === undefined) {
 					// The newest entry names the leaf; a leaf the file lost gives way to the newest self-selected one.
@@ -75,7 +78,7 @@ export async function* branchLines(file: string, signal?: AbortSignal): AsyncGen
 				want = line.parent();
 				if (want === null) return;
 			}
-			if (yielded || leaf === undefined) return;
+			if (yielded || from !== undefined || leaf === undefined) return;
 		}
 	} finally {
 		await handle.close();

@@ -414,6 +414,40 @@ export async function findConversation(
 	return undefined;
 }
 
+/** Whether the newest of the user's own words has the answer that ended a turn, the first one after them. */
+export type AnswerToUser =
+	| { state: "answered"; answer: ConversationRecord }
+	/** None yet. */
+	| { state: "waits" }
+	/** Nothing written since the time asked for. */
+	| { state: "nothing" }
+	/** The file does not have the leaf yet. */
+	| { state: "behind" };
+
+/**
+ * How the newest of the user's words stands on the branch of `file` that ends with `leaf`, the newest entry the reader
+ * heard of. Reads back to those words, or to `since` when nothing ended a turn after that.
+ */
+export async function answerToUser(
+	file: string,
+	{ since, leaf, signal }: { since: number; leaf: string; signal?: AbortSignal },
+): Promise<AnswerToUser> {
+	const sorter = new ConversationSorter();
+	let answer: ConversationRecord | undefined;
+	let isBehind = true;
+	for await (const line of branchLines(file, signal, leaf)) {
+		isBehind = false;
+		const message = conversationLineMessage(line);
+		if (!message) continue;
+		if (message.timestamp < since && !answer) break;
+		const record = sorter.add(line.id, message);
+		if (record?.kind === "user") return answer ? { state: "answered", answer } : { state: "waits" };
+		// The first after the words is the one read last.
+		if (record?.ending === "turn") answer = record;
+	}
+	return { state: isBehind ? "behind" : "nothing" };
+}
+
 /** The message of a branch line that can be part of the conversation layer, parsed only when its head allows it. */
 function conversationLineMessage(line: BranchLine): AgentMessage | undefined {
 	if (!conversesByHead(line)) return undefined;

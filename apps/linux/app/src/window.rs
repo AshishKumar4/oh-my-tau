@@ -2,11 +2,13 @@
 //! phone would have, the full sidebar covers the parts while it is open.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::glib::{self, ControlFlow};
 use gtk::{gdk, gio};
+use omoi_core::list::Section;
 
 use crate::computer::{Change, Computer};
 use crate::deck::{Deck, Part};
@@ -30,6 +32,8 @@ pub struct Window {
 	leaving: std::cell::Cell<bool>,
 	/// Sessions started from here; only the newest is waited for.
 	starts: std::cell::Cell<u64>,
+	/// The desktop's notifications that stand, by entry, with the time of the answer each is of.
+	standing: RefCell<HashMap<String, f64>>,
 }
 
 /// The keys of the app, as in the contract's table for Linux.
@@ -99,7 +103,7 @@ impl Window {
 		narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
 		window.add_breakpoint(narrow);
 
-		let this = Rc::new(Window { window, split, sidebar, deck, toasts, computers: RefCell::new(computers.clone()), settings, usage_at: std::cell::Cell::new(None), leaving: std::cell::Cell::new(false), starts: std::cell::Cell::new(0) });
+		let this = Rc::new(Window { window, split, sidebar, deck, toasts, computers: RefCell::new(computers.clone()), settings, usage_at: std::cell::Cell::new(None), leaving: std::cell::Cell::new(false), starts: std::cell::Cell::new(0), standing: RefCell::default() });
 		*window_holder.borrow_mut() = Some(Rc::downgrade(&this));
 		this.sidebar.set_computers(&computers);
 		for computer in &computers {
@@ -107,10 +111,14 @@ impl Window {
 		}
 		let sidebar = Rc::downgrade(&this.sidebar);
 		let shows = Rc::downgrade(&this);
+		let opens = Rc::downgrade(&this);
 		this.deck.set_window(crate::deck::Window {
 			focused: Rc::new(move |key| {
 				if let Some(sidebar) = sidebar.upgrade() {
 					sidebar.set_open(key);
+				}
+				if let Some(window) = opens.upgrade() {
+					window.read_and_tell();
 				}
 			}),
 			show_sidebar: Rc::new(move || {
@@ -258,6 +266,7 @@ impl Window {
 			let (Some(window), Some(computer)) = (weak.upgrade(), me.upgrade()) else { return ControlFlow::Break };
 			match change {
 				Change::Theme if window.is_first(&computer) => window.apply_look(),
+				Change::Sessions => window.read_and_tell(),
 				Change::State => {
 					let now = computer.state();
 					// A lost connection is told at once, also one that comes back soon.
@@ -282,6 +291,63 @@ impl Window {
 			}
 			ControlFlow::Continue
 		});
+	}
+
+	/// What shows while the owner looks at this window is read, on every device. What else answered them is told once: here,
+	/// or, while they look at something else, by the desktop, whose notification goes away once the answer is read.
+	pub fn read_and_tell(self: &Rc<Self>) {
+		let is_in_front = self.window.is_active();
+		if is_in_front {
+			let shown: Vec<String> = self.deck.shown().iter().filter_map(|part| part.key()).collect();
+			for entry in self.sidebar.entries().iter().filter(|entry| shown.contains(&entry.key())) {
+				if let Some(session) = &entry.row.session {
+					entry.computer.look_at(session.pid);
+				}
+			}
+		}
+		let replied: Vec<Entry> = self.sidebar.entries().into_iter().filter(|entry| entry.row.section == Section::Replied).collect();
+		let app = self.window.application();
+		self.standing.borrow_mut().retain(|key, since| {
+			let is_unread = replied.iter().any(|entry| entry.key() == *key && entry.row.since == *since);
+			if let (false, Some(app)) = (is_unread, &app) {
+				app.withdraw_notification(key);
+			}
+			is_unread
+		});
+		for entry in &replied {
+			let Some(session_id) = entry.row.session.as_ref().and_then(|session| session.session_id.as_deref()) else { continue };
+			if !entry.computer.tells(session_id, entry.row.since) {
+				continue;
+			}
+			if is_in_front {
+				self.tell_here(entry);
+			} else if let Some(app) = &app {
+				let notification = gio::Notification::new(&format!("{} replied", entry.row.name));
+				notification.set_body(Some(&entry.row.quiet_line()));
+				notification.set_default_action_and_target_value("app.open-entry", Some(&entry.key().to_variant()));
+				app.send_notification(Some(&entry.key()), &notification);
+				self.standing.borrow_mut().insert(entry.key(), entry.row.since);
+			}
+		}
+	}
+
+	fn tell_here(self: &Rc<Self>, entry: &Entry) {
+		let title = format!("<b>{}</b> replied: {}", glib::markup_escape_text(&entry.row.name), glib::markup_escape_text(&entry.row.quiet_line()));
+		let toast = adw::Toast::builder().title(title).button_label("Open").timeout(8).build();
+		let (weak, key) = (Rc::downgrade(self), entry.key());
+		toast.connect_button_clicked(move |_| {
+			if let Some(window) = weak.upgrade() {
+				window.open_entry(&key);
+			}
+		});
+		self.toasts.add_toast(toast);
+	}
+
+	/// Opens what stands in the list under that key, if it still does.
+	pub fn open_entry(&self, key: &str) {
+		if let Some(entry) = self.sidebar.entries().iter().find(|entry| entry.key() == key) {
+			self.open(entry);
+		}
 	}
 
 	/// The usage of the first computer: an answer of one that is not first any more by then is dropped.

@@ -46,19 +46,23 @@ export class CallUsageLog {
 		this.#offset = fileSize(this.#file) ?? 0;
 	}
 
-	/** Watch native retry records that agy writes to the transcript but does not send over ACP. */
+	/**
+	 * Watch native retry records that agy writes to the transcript but does not send over ACP: the log is read on from
+	 * its offset every {@link LOG_WATCH_INTERVAL_MS}, one stat while it grows by nothing. Bun's `fs.watchFile`, the same
+	 * poll, at times never told of a log made after the watch began (1 of 12 runs of the quota notice tests).
+	 */
 	watchErrors(onError: (message: string) => void): () => void {
 		this.#read();
-		const listener = () => {
+		const timer = setInterval(() => {
 			try {
 				this.#read(onError);
 			} catch (error) {
-				fs.unwatchFile(this.#file, listener);
+				clearInterval(timer);
 				logger.debug("Antigravity CLI retry log became unreadable", { error: String(error) });
 			}
-		};
-		fs.watchFile(this.#file, { persistent: false, interval: LOG_WATCH_INTERVAL_MS }, listener);
-		return () => fs.unwatchFile(this.#file, listener);
+		}, LOG_WATCH_INTERVAL_MS);
+		timer.unref();
+		return () => clearInterval(timer);
 	}
 
 	/**

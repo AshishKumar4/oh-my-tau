@@ -13,12 +13,13 @@ Home opens windows with [tmux](https://github.com/tmux/tmux) 3.3 or newer, and r
 
 Home looks like an app: a sidebar at the left lists everything, and the window of the selected entry fills the rest of the screen. Moving in the sidebar shows each window as it is, cut where it must be; nothing changes in tmux while you only look. Going in, with `Enter` or a click on the window, gives it Home's size and your keys. A click goes into the window it is on, even when the selection has just moved on and the next window has not come yet. An empty column keeps the window's text off the sidebar.
 
-| Section   | What is in it                                         |
-| --------- | ----------------------------------------------------- |
-| Needs you | Sessions that ask something, and sessions that failed |
-| Working   | Sessions with a running turn, and what they do now    |
-| Ready     | Sessions that wait for a message. A dot is a new one  |
-| Terminals | tmux windows without a session                        |
+| Section   | What is in it                                           |
+| --------- | ------------------------------------------------------- |
+| Needs you | Sessions that ask something, and sessions that failed   |
+| Replied   | Sessions with an answer you have not read on any device |
+| Working   | Sessions with a running turn, and what they do now      |
+| Ready     | Sessions that wait for a message. A dot is a new one    |
+| Terminals | tmux windows without a session                          |
 
 Each session has a tile in its own color, the same as on the phone, and below its name what it asks, what it does now, or what it is about. When something that needs you is out of view, the edge of the list says so. Under 117 columns the sidebar is slim, of tiles only; under 70 columns the sidebar covers the window while you are in the sidebar, and steps aside when you go into the window. A session that you started outside tmux is in the list, but its screen is not.
 

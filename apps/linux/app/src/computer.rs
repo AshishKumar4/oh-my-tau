@@ -104,6 +104,13 @@ pub struct Computer {
 	terminals: RefCell<HashMap<String, Terminal>>,
 	/// When each session was last looked at, by its id: epoch ms.
 	seen: RefCell<HashMap<String, f64>>,
+	/// The time of the answer read here last, by conversation: the computer lists it as unread until it heard so.
+	read: RefCell<HashMap<String, f64>>,
+	/// The answers this connection told the computer of as read, by conversation.
+	heard: RefCell<HashMap<String, f64>>,
+	/// By conversation, the answer this app told its owner of; those from before it started need no telling.
+	told: RefCell<HashMap<String, f64>>,
+	started: f64,
 	chats: RefCell<HashMap<i64, Rc<Chat>>>,
 	/// Where a session went on that was resumed in another process.
 	successors: RefCell<HashMap<i64, i64>>,
@@ -164,6 +171,10 @@ impl Computer {
 			theme: RefCell::new(ThemeNames::default()),
 			terminals: RefCell::new(HashMap::new()),
 			seen: RefCell::new(seen),
+			read: RefCell::default(),
+			heard: RefCell::default(),
+			told: RefCell::default(),
+			started: now_ms(),
 			chats: RefCell::new(HashMap::new()),
 			successors: RefCell::new(HashMap::new()),
 			warmed: RefCell::new(None),
@@ -634,6 +645,7 @@ impl Computer {
 				*self.home.borrow_mut() = ready.home;
 				*self.features.borrow_mut() = ready.features;
 				self.failures.set(0);
+				self.heard.borrow_mut().clear();
 				self.set_state(State::Live);
 				for chat in self.open_chats() {
 					self.follow(&chat, 0);
@@ -697,6 +709,7 @@ impl Computer {
 			self.is_current.set(true);
 			self.warm();
 		}
+		self.leave_out_read();
 		for chat in self.open_chats() {
 			self.claim_note(&chat);
 			self.follow_on(&chat);
@@ -1010,17 +1023,47 @@ impl Computer {
 		});
 	}
 
-	/// The owner looks at it.
+	/// The owner looks at it, and has read what it answered.
 	pub fn look_at(&self, pid: i64) {
 		let Some(session) = self.sessions.borrow().get(&self.current(pid)).cloned() else { return };
 		let Some(id) = session.session_id.clone() else { return };
 		// Only what came since it was last looked at is news; anything else changes nothing.
-		if self.seen.borrow().get(&id).is_some_and(|seen| *seen >= session.since) {
+		if session.reply.is_none() && self.seen.borrow().get(&id).is_some_and(|seen| *seen >= session.since) {
 			return;
 		}
-		self.seen.borrow_mut().insert(id, now_ms().max(session.since));
+		self.seen.borrow_mut().insert(id.clone(), now_ms().max(session.since));
 		self.copy.save_seen(&self.seen.borrow());
+		if let Some(reply) = session.reply {
+			self.read.borrow_mut().insert(id, reply.at);
+			self.leave_out_read();
+		}
 		self.changed.emit(&Change::Sessions);
+	}
+
+	/// Takes the answers read here out of the list, and tells the computer of those it still lists: once a connection,
+	/// so what was read without one is told with the next.
+	fn leave_out_read(&self) {
+		let mut unheard = Vec::new();
+		{
+			let read = self.read.borrow();
+			for session in self.sessions.borrow_mut().values_mut() {
+				let known = session.session_id.as_ref().and_then(|id| read.get(id).map(|at| (id.clone(), *at)));
+				if let Some((id, at)) = known && session.reply.as_ref().is_some_and(|reply| reply.at <= at) {
+					session.reply = None;
+					unheard.push((id, at));
+				}
+			}
+		}
+		for (session_id, at) in unheard {
+			if self.heard.borrow_mut().insert(session_id.clone(), at) != Some(at) {
+				self.ask_in_order::<Value>(&Request::Seen { session_id, at }, |_| {});
+			}
+		}
+	}
+
+	/// Whether the owner still has to be told of the answer of that time; from then on they are.
+	pub fn tells(&self, session_id: &str, at: f64) -> bool {
+		at > self.started && self.told.borrow_mut().insert(session_id.to_owned(), at) != Some(at)
 	}
 
 	/// Calls `listener` with every change until it says it is done.

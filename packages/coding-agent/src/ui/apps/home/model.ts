@@ -183,6 +183,8 @@ export interface Shown {
 	/** The window, as {@link windowKey} names it. */
 	readonly key: string;
 	readonly screen: WindowScreen;
+	/** Since when it is opened, epoch ms. */
+	readonly at: number;
 }
 
 /**
@@ -292,6 +294,8 @@ interface Busy {
 const LOST = "What was typed there went nowhere: its pane ended, or a command before it failed.";
 /** What was typed behind a command, for a pane that no longer has the keys. */
 const ELSEWHERE = "What was typed went nowhere: another pane has the keys by now.";
+/** A window that stood this long was looked at, not only passed on the way through the list. */
+const READING_MS = 3000;
 /** What the user left behind, out of the window while what they typed waited there. */
 const LEFT = "What was typed while Home waited for the window went nowhere.";
 
@@ -676,7 +680,7 @@ export class HomeModel {
 			this.#stream,
 			this.selections,
 		);
-		const next: Shown = { row, key, screen };
+		const next: Shown = { row, key, screen, at: Date.now() };
 		this.#pending.set(next);
 		screen.closed.then(
 			() => this.#ended(next),
@@ -691,8 +695,8 @@ export class HomeModel {
 	}
 
 	/**
-	 * The user read the answer of the session in `shown`, here and on every device: they typed beside it, or go on from
-	 * it. One that only stands there may have nobody before it.
+	 * The user read the answer of the session in `shown`, here and on every device: they typed in its window, or go on
+	 * from it after a while. One that only stands there may have nobody before it.
 	 */
 	#read({ row }: Shown): void {
 		const session = untrack(() => this.latest(row))?.session;
@@ -709,7 +713,7 @@ export class HomeModel {
 		// What Home waits for is of the window shown, or of the one it leads to: another in its place fails it.
 		const busy = this.#busy;
 		if (busy && (busy.to ?? busy.from.key) !== next?.key) this.#fail();
-		if (before) this.#read(before);
+		if (before && Date.now() - before.at > READING_MS) this.#read(before);
 		this.#shown.set(next);
 		if (before) this.#retire(before.screen);
 		const visits = new Map(this.#visits.peek());
