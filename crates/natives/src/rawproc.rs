@@ -29,11 +29,12 @@ use napi::{
 	},
 };
 use napi_derive::napi;
+use omp_shell::sys::cgroup::Group;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::task;
+use crate::{command_group::CommandGroup, task};
 
 /// Unwritten bytes above which [`FdStream::write`] reports backpressure.
 const HIGH_WATER_BYTES: usize = 1024 * 1024;
@@ -111,16 +112,50 @@ pub struct RawChild {
 	pub stderr: i64,
 }
 
-/// Spawn in its own process group with three pipes; parent-side fds are
-/// CLOEXEC raw fds owned by the caller.
-#[napi]
-pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
+/// The command of `options`, its environment only that, in `group` when
+/// given: the child joins it before it execs, so what it starts is born
+/// there (one it cannot join stays where it was, and the group says why).
+fn unit_command(
+	options: &SpawnRawOptions,
+	group: Option<&CommandGroup>,
+) -> (Command, Option<Arc<Group>>) {
 	let mut command = Command::new(&options.application);
 	command
 		.args(&options.args)
 		.env_clear()
 		.envs(&options.env)
-		.current_dir(&options.cwd)
+		.current_dir(&options.cwd);
+	let group = group.and_then(CommandGroup::group);
+	#[cfg(unix)]
+	if let Some(procs) = group
+		.as_ref()
+		.and_then(|group| group.made())
+		.map(|made| made.procs())
+	{
+		use std::os::unix::process::CommandExt;
+		// SAFETY: the hook runs in the forked child and only writes to a
+		// descriptor open there.
+		unsafe {
+			command.pre_exec(move || {
+				omp_shell::sys::cgroup::join(procs);
+				Ok(())
+			});
+		}
+	}
+	(command, group)
+}
+
+/// Spawn in its own process group with three pipes, in `group` when given
+/// (a daemon unit's); parent-side fds are CLOEXEC raw fds owned by the
+/// caller.
+#[napi]
+pub fn spawn_raw(
+	env: &Env,
+	options: SpawnRawOptions,
+	group: Option<&CommandGroup>,
+) -> Result<RawChild> {
+	let (mut command, group) = unit_command(&options, group);
+	command
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped());
@@ -140,6 +175,9 @@ pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
 		coded_error(env, &errno_code(&error), format!("spawnRaw {}: {error}", options.application))
 	})?;
 	let pid = child.id();
+	if let Some(group) = &group {
+		group.check(pid);
+	}
 	let (Some(stdin), Some(stdout), Some(stderr)) =
 		(child.stdin.take(), child.stdout.take(), child.stderr.take())
 	else {
@@ -173,6 +211,69 @@ pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
 			stderr: stderr.into_raw_handle() as i64,
 		})
 	}
+}
+
+/// Spawn a unit's process that outlives this daemon.
+///
+/// It runs in a session of its own (Unix) or process group (Windows), stdin
+/// null, stdout and stderr appended to the file `log` (made `0600` if
+/// missing), in `group` when given. `reapChild` collects it.
+///
+/// Returns the child's pid.
+///
+/// # Errors
+/// The open or spawn error, as a JS error whose `code` is errno-style.
+#[napi]
+pub fn spawn_detached(
+	env: &Env,
+	options: SpawnRawOptions,
+	log: String,
+	group: Option<&CommandGroup>,
+) -> Result<u32> {
+	let failed = |what: &str, error: io::Error| {
+		coded_error(
+			env,
+			&errno_code(&error),
+			format!("spawnDetached {}: {what}: {error}", options.application),
+		)
+	};
+	let mut open = std::fs::OpenOptions::new();
+	open.append(true).create(true);
+	#[cfg(unix)]
+	std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+	let output = open.open(&log).map_err(|error| failed(&log, error))?;
+	let (mut command, group) = unit_command(&options, group);
+	command
+		.stdin(Stdio::null())
+		.stdout(output.try_clone().map_err(|error| failed(&log, error))?)
+		.stderr(output);
+	#[cfg(unix)]
+	{
+		use std::os::unix::process::CommandExt;
+		// SAFETY: the hook only starts a session, async-signal-safe.
+		unsafe {
+			command.pre_exec(|| {
+				if libc::setsid() < 0 {
+					return Err(io::Error::last_os_error());
+				}
+				Ok(())
+			});
+		}
+	}
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+		command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+	}
+	let child = command.spawn().map_err(|error| failed("spawn", error))?;
+	let pid = child.id();
+	if let Some(group) = &group {
+		group.check(pid);
+	}
+	// Dropping `child` neither kills nor reaps it: `reapChild` collects it.
+	Ok(pid)
 }
 
 // --- spawnBreakaway -------------------------------------------------------

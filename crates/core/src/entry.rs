@@ -4,6 +4,8 @@ use omp_rpc::TodoStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::tally::Tally;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -27,6 +29,12 @@ pub struct Entry {
 	pub model: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<String>,
+	/// Of `steps`: a stretch of work the computer keeps back, from the entry of this `id` to this one, and what it adds
+	/// up to. The entries come when the reader opens it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub to: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tally: Option<Tally>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -263,6 +271,24 @@ pub struct Facts {
 }
 
 impl Entry {
+	/// An entry with nothing in it yet.
+	pub fn new(kind: &str, id: &str, timestamp: Option<String>) -> Entry {
+		Entry {
+			kind: kind.to_owned(),
+			id: id.to_owned(),
+			timestamp,
+			message: None,
+			custom_type: None,
+			content: None,
+			notice: None,
+			summary: None,
+			model: None,
+			thinking_level: None,
+			to: None,
+			tally: None,
+		}
+	}
+
 	pub fn from_json(json: &Map<String, Value>) -> Option<Entry> {
 		serde_json::from_value(Value::Object(json.clone())).ok()
 	}

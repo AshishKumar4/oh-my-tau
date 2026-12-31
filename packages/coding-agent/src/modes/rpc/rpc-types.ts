@@ -132,9 +132,18 @@ export type RpcCommand =
 	| { id?: string; type: "set_form_dialog"; format: RpcFormFormat }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "get_entries"; since?: string }
-	| { id?: string; type: "get_history_page"; before?: string; limit?: number; compact?: boolean }
+	| {
+			id?: string;
+			type: "get_history_page";
+			before?: string;
+			limit?: number;
+			compact?: boolean;
+			tallies?: boolean;
+			from?: string;
+			to?: string;
+	  }
 	| { id?: string; type: "get_entry"; entryId: string }
-	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean }
+	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean; tallies?: boolean }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
@@ -220,6 +229,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_branch_messages" }
 	| { id?: string; type: "get_last_assistant_text" }
 	| { id?: string; type: "set_session_name"; name: string }
+	| { id?: string; type: "name_session"; name: string; sessionId?: string }
 	| { id?: string; type: "handoff"; customInstructions?: string }
 
 	// Messages
@@ -304,6 +314,11 @@ export interface RpcFollowStatus {
 	agents?: RpcFollowAgent[];
 	/** For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list. */
 	agentsGone?: string[];
+	/**
+	 * How many background commands of its agents run: bash, eval and monitor jobs. Its agents are {@link agents}; named
+	 * services, which never end, are none. Older builds omit it.
+	 */
+	jobs?: number;
 	usageLimit?: RpcSessionState["usageLimit"];
 	/** US dollars, to the cent. */
 	cost?: number;
@@ -621,6 +636,8 @@ export interface RpcReadyFrame {
 	 * the command is refused (`omp --mode rpc`) or unknown. Require exactly `true`.
 	 */
 	supportsRemoveWaitingMessage?: boolean;
+	/** `name_session` names it live: a terminal session's own socket says so. Require exactly `true`. */
+	supportsNaming?: boolean;
 }
 
 export interface RpcChunkFrame {
@@ -905,6 +922,7 @@ export type RpcResponse =
 			data: { text: string | null };
 	  }
 	| { id?: string; type: "response"; command: "set_session_name"; success: true }
+	| { id?: string; type: "response"; command: "name_session"; success: true }
 	// Live voice
 	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice: string } }
 	| {

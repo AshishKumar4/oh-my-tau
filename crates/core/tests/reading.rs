@@ -6,7 +6,8 @@
 use omoi_core::entry::{Entry, Facts};
 use omoi_core::highlight::{Language, spans};
 use omoi_core::markdown::{MarkdownBlock, blocks};
-use omoi_core::rows::{Row, summary};
+use omoi_core::rows::Row;
+use omoi_core::tally::Tally;
 use omoi_core::turn::{Turn, Work};
 use serde_json::{Value, json};
 
@@ -36,6 +37,7 @@ fn turn_lines(turns: &[Turn]) -> Vec<Value> {
 			out.push(match item {
 				Work::Thought { id, text, elided } => json!(["th", id, text, elided]),
 				Work::Said { id, text } => json!(["sa", id, text]),
+				Work::Kept(stretch) => json!(["ke", stretch.from, stretch.to, stretch.tally.words()]),
 				Work::Event(event) => json!(["ev", event.id, format!("{:?}", event.kind).split(['(', ' ', '{']).next().unwrap_or("").to_lowercase()]),
 				Work::Step(step) => json!([
 					"st", step.id, step.call, step.tool, format!("{:?}", step.kind).to_lowercase(), step.intent, step.subject, step.body, step.body_lines,
@@ -54,7 +56,7 @@ fn row_lines(rows: &[Row]) -> Vec<Value> {
 			Row::Prompt { id, prompt } => json!(["P", id, prompt.text, prompt.images]),
 			Row::Thoughts { id, texts, is_newest } => json!(["Th", id, texts, is_newest]),
 			Row::Text { id, text } => json!(["Tx", id, text]),
-			Row::Work { id, items } => json!(["W", id, items.iter().map(Work::id).collect::<Vec<_>>(), summary(items)]),
+			Row::Work { id, items } => json!(["W", id, items.iter().map(Work::id).collect::<Vec<_>>(), Tally::of(items).words()]),
 			Row::Past { .. } => unreachable!("the apps' rows fold nothing"),
 		})
 		.collect()

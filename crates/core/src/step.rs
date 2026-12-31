@@ -290,7 +290,7 @@ fn split_command(command: &str) -> Vec<&str> {
 			let before = command[..index].trim_end().len();
 			let after = index + 1 + (command[index + 1..].len() - command[index + 1..].trim_start().len());
 			Some((before, after))
-		} else if command[index..].starts_with("&&") && index > 0 && bytes[index - 1].is_ascii_whitespace() && bytes.get(index + 2).is_some_and(u8::is_ascii_whitespace) {
+		} else if bytes[index..].starts_with(b"&&") && index > 0 && bytes[index - 1].is_ascii_whitespace() && bytes.get(index + 2).is_some_and(u8::is_ascii_whitespace) {
 			let before = command[..index].trim_end().len();
 			let after = index + 2 + (command[index + 2..].len() - command[index + 2..].trim_start().len());
 			Some((before, after))

@@ -470,9 +470,15 @@ export class TmuxWorkspace implements Workspace {
 		return { id: idOf({ server, pid, window }), pid: Number(panePid) };
 	}
 
+	/** A name given by hand; an empty one gives the window back to tmux, which names it after what runs in it. */
 	async rename(id: string, name: string): Promise<void> {
 		const target = this.target(id);
-		await onlyIfSame(target, `rename-window -t ${target.window} -- ${quote(tmuxLiteral(name))}`);
+		await onlyIfSame(
+			target,
+			name
+				? `rename-window -t ${target.window} -- ${quote(tmuxLiteral(name))}`
+				: `set-option -w -t ${target.window} automatic-rename on`,
+		);
 	}
 
 	async close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[], keep?: string): Promise<void> {

@@ -31,7 +31,7 @@ it("reads back from the end, with long messages in parts and each result after i
 	const file = dir.join("session.jsonl");
 	// An hour of work that its provider wrote as one message, its results after it.
 	const start = user(null, "Go");
-	const calls = Array.from({ length: 200 }, (_, index) => `c${index}`);
+	const calls = Array.from({ length: 1_500 }, (_, index) => `c${index}`);
 	const blocks = calls.flatMap(id => [{ type: "thinking", thinking: `about ${id}` }, call(id)]);
 	const long = reply(start.id, ...blocks);
 	const lines = [{ json: `${JSON.stringify({ type: "title", title: "x" })}\n` }, start, long];
@@ -96,6 +96,39 @@ it("reads back from the end, with long messages in parts and each result after i
 });
 
 const text = (words: string) => ({ type: "text", text: words });
+
+it("fills a screen in one page however long the agent worked between two texts, far steps with their line alone", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("session.jsonl");
+	const said = Array.from({ length: 6 }, (_, index) => `Text ${index}`);
+	const command = `echo ${"x".repeat(300)}\necho done`;
+	const lines = [user(null, "Go")];
+	const steps: string[] = [];
+	for (const words of said) {
+		for (let step = 0; step < 40; step++) {
+			const id = `s${steps.length}`;
+			const called = reply(lines.at(-1)!.id, { ...call(id), name: "bash", arguments: { command } });
+			const ended = result(called.id, id, `${id} ${"output ".repeat(400)}`);
+			lines.push(called, ended);
+			steps.push(ended.id);
+		}
+		lines.push(reply(lines.at(-1)!.id, text(words)));
+	}
+	await write(file, lines);
+	const transcript = new Transcript(file);
+	const { entries } = await transcript.page();
+	const shown = words(entries);
+	expect(said.every(text => shown.includes(text))).toBe(true);
+	const step = (id: string) => entries.find(entry => entry.id === id) as Entry | undefined;
+	expect(step(steps.at(-1)!)!.message.content[0]).toMatchObject({ tail: expect.stringContaining("output") });
+	const far = steps.find(id => step(id))!;
+	expect(step(far)!.message.content[0]).toMatchObject({ text: "", elided: expect.any(Number) });
+	const called = entries.find(entry => entry.id === step(far)!.parentId) as Entry | undefined;
+	expect(called?.message.content[0]).toMatchObject({ lines: 2, arguments: { command: command.slice(0, 240) } });
+	// Opened, it comes whole.
+	expect(((await transcript.whole(far)) as Entry).message.content[0].text).toContain("output output");
+	transcript.close();
+});
 const write = (file: string, lines: { json: string }[]) => fs.writeFile(file, lines.map(({ json }) => json).join(""));
 /** What a cold reader keeps of a long file is where each line is: some 40 bytes a line, a few MB here. */
 const INDEX_BYTES = 24 << 20;
@@ -172,6 +205,72 @@ it("shows each call with the result of the branch walked, also when a page start
 		"=p7",
 	]);
 	cold.close();
+});
+
+it("sends hours of steps between two words as what they add up to, and the steps when asked", async () => {
+	using dir = TempDir.createSync("@pi-remote-transcript-");
+	const file = dir.join("session.jsonl");
+	const lines = [user(null, "Go")];
+	const add = (entry: { id: string; json: string }) => lines.push(entry);
+	const last = () => lines.at(-1)!.id;
+	let calls = 0;
+	/** Messages of two calls each, whose results come in the other order. */
+	const work = (messages: number) => {
+		for (let n = 0; n < messages; n++) {
+			const [one, two] = [`w${calls++}`, `w${calls++}`];
+			add(reply(last(), { type: "thinking", thinking: `about ${one}` }, call(one), call(two)));
+			add(result(last(), two));
+			add(result(last(), one));
+		}
+	};
+	work(700);
+	add(reply(last(), text("Found it")));
+	work(2);
+	add(reply(last(), text("Fixing it")));
+	// One message of hundreds of blocks, as some providers write an hour of work.
+	const long = Array.from({ length: 300 }, (_, index) => `l${index}`);
+	add(reply(last(), ...long.flatMap(id => [{ type: "thinking", thinking: `about ${id}` }, call(id)])));
+	for (const id of long) add(result(last(), id));
+	work(300);
+	await write(file, lines);
+
+	const transcript = new Transcript(file);
+	const all = async (options: { tallies?: boolean }) => {
+		const pages = [await transcript.page(options)];
+		while (pages[0]!.hasMore)
+			pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id), options))!);
+		return { pages: pages.length, entries: pages.flatMap(page => page.entries) };
+	};
+	const whole = await all({});
+	const { pages, entries } = await all({ tallies: true });
+	expect(pages).toBe(1);
+	expect(JSON.stringify(entries).length).toBeLessThan(20_000);
+	// The words, the steps between the first two, and the newest come as they are.
+	const stretches = entries.filter(entry => entry.type === "steps");
+	expect(stretches).toHaveLength(2);
+	expect(words(entries.filter(entry => entry.type !== "steps")).slice(0, 8)).toEqual([
+		"Go",
+		"Found it",
+		"about w1400+w1400+w1401",
+		"=w1400",
+		"=w1401",
+		"about w1402+w1402+w1403",
+		"=w1402",
+		"=w1403",
+	]);
+	expect(words(entries.slice(-1))).toEqual(words(whole.entries.slice(-1)));
+
+	// Opened again and again, each stretch brings its steps: every entry, in its order, once.
+	for (let at: number; (at = entries.findLastIndex(entry => entry.type === "steps")) >= 0;) {
+		const { id, to } = entries[at] as { id: string; to: string };
+		const steps = (await transcript.steps(id, to))!.entries;
+		expect(steps.filter(entry => entry.type !== "steps").length).toBeGreaterThan(20);
+		entries.splice(at, 1, ...steps);
+	}
+	expect(words(entries)).toEqual(words(whole.entries));
+	expect(await transcript.steps("nowhere", "nowhere")).toBeUndefined();
+	expect(await transcript.steps("nowhere", last())).toBeUndefined();
+	transcript.close();
 });
 
 it.skipIf(process.platform !== "linux")(

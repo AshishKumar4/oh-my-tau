@@ -122,6 +122,12 @@ list.entries > row.open {
 row:selected .entry-name {
   color: var(--hue, var(--ink));
 }
+/* Named anew in place: the field takes the name's own line, and the row keeps its height. */
+entry.entry-name {
+  min-height: 0;
+  margin: -3px 0;
+  padding: 0 5px;
+}
 .entry-line {
   color: var(--quiet);
   font-size: 0.93em;

@@ -8,9 +8,8 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 targets=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin)
 rustup target add "${targets[@]}"
-for target in "${targets[@]}"; do
-	cargo build --locked --release -p omoi-core-ffi --lib --target "$target"
-done
+# All in one build: each compiles its last crates on one core, so one after another took as long as all of them.
+cargo build --locked --release -p omoi-core-ffi --lib "${targets[@]/#/--target=}"
 library() { echo "${CARGO_TARGET_DIR:-target}/$1/release/libomoi_core_ffi.a"; }
 
 work=$(mktemp -d)
@@ -18,8 +17,8 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/simulator" "$work/mac" "$work/headers"
 lipo -create "$(library aarch64-apple-ios-sim)" "$(library x86_64-apple-ios)" -output "$work/simulator/libomoi_core_ffi.a"
 lipo -create "$(library aarch64-apple-darwin)" "$(library x86_64-apple-darwin)" -output "$work/mac/libomoi_core_ffi.a"
-# The Swift is read from the library itself, so it is the Swift of exactly this build.
-cargo run --locked --release -p omoi-core-ffi --features bindgen --bin uniffi-bindgen -- \
+# The Swift is read from the library itself, so it is the Swift of exactly this build; what reads it needs no optimizing.
+cargo run --locked -p omoi-core-ffi --features bindgen --bin uniffi-bindgen -- \
 	generate --library "$(library aarch64-apple-darwin)" --language swift --out-dir "$work/swift"
 cp "$work/swift/omoi_core_ffiFFI.h" "$work/headers/"
 cp "$work/swift/omoi_core_ffiFFI.modulemap" "$work/headers/module.modulemap"

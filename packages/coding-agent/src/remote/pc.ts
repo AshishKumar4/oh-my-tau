@@ -199,7 +199,11 @@ export async function statsSummary(range = "7d"): Promise<StatsSummary> {
 }
 
 export interface RecentWork {
-	projects: { cwd: string; at: number }[];
+	/**
+	 * Newest first. `uses`: its sessions, each counting half as much per week since; `sessionId` and `title`: its last
+	 * conversation. Older services tell only `cwd` and `at`.
+	 */
+	projects: { cwd: string; at: number; uses: number; sessionId: string; title: string }[];
 	sessions: { sessionId: string; title: string; cwd: string; at: number }[];
 }
 
@@ -210,7 +214,13 @@ export async function recentWork(): Promise<RecentWork> {
 		listRecentSessions({ limit: RECENT_LIMIT }),
 	]);
 	return {
-		projects: projects.map(({ cwd, latest }) => ({ cwd, at: latest.modified.getTime() })),
+		projects: projects.map(({ cwd, uses, latest }) => ({
+			cwd,
+			at: latest.modified.getTime(),
+			uses,
+			sessionId: latest.id,
+			title: sessionDisplayName(latest),
+		})),
 		sessions: sessions.map(info => ({
 			sessionId: info.id,
 			title: sessionDisplayName(info),

@@ -3,6 +3,7 @@ import { isRecord, logger, readLines, Snowflake } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import type { CommandGroup } from "@oh-my-pi/pi-natives";
 import { settleCommandGroup } from "../subprocess/command-group";
+import { formatEndedForMemory } from "../tools/details/bash";
 import { type EvalDisplayOutput, evalImageMetadata } from "./types";
 
 export type KernelRuntimeEnv = Record<string, string | null>;
@@ -229,7 +230,8 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			.then(code => {
 				this.#markDead();
 				const kernel = `${this.#options.languageName} kernel`;
-				const endedForMemory = settleCommandGroup(group, `the ${kernel}`);
+				const ender = settleCommandGroup(group);
+				const endedForMemory = ender && formatEndedForMemory(ender, `the ${kernel}`);
 				this.#exitReason = `${kernel} exited with code ${code}${endedForMemory ? `: ${endedForMemory}` : ""}`;
 				this.#abortPendingExecutions(this.#exitReason, {
 					kernelKilled: true,

@@ -58,6 +58,8 @@ export interface HomeRow {
 	topic: string;
 	/** Epoch ms since when it is as it is. */
 	since: number;
+	/** The quiet line under a session, as the core says it. */
+	quiet: string;
 	session?: HubSession;
 	/** What supervises it, by name. */
 	supervisor?: string;
@@ -252,6 +254,7 @@ function rowsOf(sessions: Iterable<HubSession>, windows: readonly TerminalWindow
 			name: listed.name,
 			topic,
 			since: listed.since,
+			quiet: listed.quiet,
 			session: byKey.get(listed.key),
 			window,
 			pane: window?.panes.find(pane => pane.id === listed.pane),
@@ -1043,7 +1046,7 @@ export class HomeModel {
 		const window = this.#subject?.window;
 		const name = this.input.peek().trim();
 		this.#leaveQuestion();
-		if (!window || !name) return;
+		if (!window) return;
 		await this.#do(async () => {
 			await this.#options.workspace.rename(window.id, name);
 			await this.#readWindows();

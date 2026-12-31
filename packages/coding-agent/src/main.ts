@@ -137,7 +137,7 @@ import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
-import { enterSessionScope } from "./subprocess/session-scope";
+import { enterSessionScope } from "./subprocess/process-scope";
 import {
 	discoverSystemPromptOverride,
 	discoverTitleSystemPromptFile,

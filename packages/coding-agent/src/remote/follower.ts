@@ -139,6 +139,11 @@ export class Follower {
 			// is told of the session is never of a branch it left.
 			sessionManager.onBranchNavigation(() => this.#statusNow()),
 		];
+		// What a job puts out moves it too, many times a second: told only when how many run changes.
+		const jobs = session.asyncJobManager?.onJobsChanged(() => {
+			if ((JSON.stringify(this.#jobs()) ?? "null") !== (this.#sent.get("jobs") ?? "null")) this.#statusLater();
+		});
+		if (jobs) this.#unsubscribe.push(jobs);
 	}
 
 	stop(): void {
@@ -232,10 +237,16 @@ export class Follower {
 		return waiting.length > 0 ? waiting : undefined;
 	}
 
+	/** How many background commands run; a `task` job runs an agent, which `agents` tells. */
+	#jobs(): number | undefined {
+		return this.#session.asyncJobManager?.getRunningJobs().filter(job => job.type !== "task").length || undefined;
+	}
+
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
 		const own = {
 			agents: this.#agentRows(),
+			jobs: this.#jobs(),
 			cost: this.#cost,
 			cacheHitPercent: this.#cacheHit,
 			retry: this.#retry,

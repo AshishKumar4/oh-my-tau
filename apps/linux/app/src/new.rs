@@ -1,6 +1,7 @@
 //! All that is new, in one small panel: a session of omp or a terminal of its own, in any folder of a computer. The
-//! folder begins with that of what is open; under it stand the recent folders, or the computer's own as one types.
-//! Enter starts.
+//! folders used most stand first, as their sessions are named: a click or Ctrl+1 to Ctrl+9 starts a session there, with
+//! Alt it goes on with the last conversation there. The folder begins with that of what is open; under it stand the
+//! recent folders, or the computer's own as one types. Enter starts.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -9,7 +10,7 @@ use adw::prelude::*;
 use gtk::{gdk, glib};
 use omoi_core::hub::{Folders, RecentWork, Request};
 use omoi_core::list::shortened;
-use omoi_core::recent::Recent;
+use omoi_core::recent::{self, Recent};
 
 use crate::computer::Computer;
 use crate::markdown::escape;
@@ -48,6 +49,8 @@ pub struct Asked {
 
 /// How many rows a list shows.
 const MOST: usize = 8;
+/// The folders used most: one for each of Ctrl+1 to Ctrl+9.
+const STARTS: usize = 9;
 /// Typing is asked about once it pauses this long.
 const TYPED: std::time::Duration = std::time::Duration::from_millis(60);
 
@@ -57,6 +60,10 @@ struct Panel {
 	chosen: Cell<usize>,
 	kind: Cell<Kind>,
 	path: adw::EntryRow,
+	/// The folders used most, three to a line, two where it is narrow.
+	quick: adw::PreferencesGroup,
+	tiles: gtk::FlowBox,
+	starts: RefCell<Vec<recent::Start>>,
 	/// The user changed the folder: the computer's folders for it show, not the recent ones.
 	is_typed: Cell<bool>,
 	folders: adw::PreferencesGroup,
@@ -72,6 +79,10 @@ struct Panel {
 pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Start) + 'static) {
 	let Asked { computers, first, kind, folder } = asked;
 	let page = adw::PreferencesPage::new();
+	let quick = adw::PreferencesGroup::builder().title("Start in").description("Ctrl+1 to Ctrl+9 start a session; with Alt, or a right click, it goes on with the last conversation there").visible(false).build();
+	let tiles = gtk::FlowBox::builder().min_children_per_line(2).max_children_per_line(3).homogeneous(true).selection_mode(gtk::SelectionMode::None).column_spacing(8).row_spacing(8).build();
+	quick.add(&tiles);
+	page.add(&quick);
 	let place = adw::PreferencesGroup::new();
 	let chooser = adw::ComboRow::builder().title("Computer").build();
 	let names: Vec<String> = computers.iter().map(|computer| computer.name()).collect();
@@ -107,6 +118,9 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 		chosen: Cell::new(first),
 		kind: Cell::new(kind),
 		path: path.clone(),
+		quick,
+		tiles,
+		starts: RefCell::default(),
 		is_typed: Cell::new(false),
 		folders,
 		saved,
@@ -123,6 +137,7 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 	kinds.connect_active_name_notify(move |kinds| {
 		let Some(panel) = weak.upgrade() else { return };
 		panel.kind.set(if kinds.active_name().is_some_and(|name| name == Kind::Terminal.name()) { Kind::Terminal } else { Kind::Session });
+		panel.show_quick();
 		panel.show_saved();
 		panel.path.grab_focus();
 	});
@@ -130,8 +145,13 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 	chooser.connect_selected_notify(move |chooser| {
 		let Some(panel) = weak.upgrade() else { return };
 		panel.chosen.set(chooser.selected() as usize);
+		// Nothing of the computer chosen before stays to start on this one, also when this one does not answer.
 		panel.recent.take();
+		panel.starts.take();
 		panel.show_folder(None);
+		panel.show_quick();
+		panel.show_recent();
+		panel.show_saved();
 		panel.ask_recent();
 	});
 	let weak = Rc::downgrade(&panel);
@@ -168,6 +188,26 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 		}
 	});
 	path.add_controller(keys);
+	// Ctrl+1 to Ctrl+9 start in the folders used most; with Alt, they go on with the last conversation there.
+	let numbers = gtk::EventControllerKey::new();
+	numbers.set_propagation_phase(gtk::PropagationPhase::Capture);
+	let weak = Rc::downgrade(&panel);
+	numbers.connect_key_pressed(move |_, key, _, modifiers| {
+		let Some(panel) = weak.upgrade() else { return glib::Propagation::Proceed };
+		let number = key.to_unicode().and_then(|c| c.to_digit(10)).filter(|number| (1..=9).contains(number));
+		let continues = modifiers.contains(gdk::ModifierType::ALT_MASK);
+		match number {
+			Some(number) if modifiers.contains(gdk::ModifierType::CONTROL_MASK) && panel.quick.is_visible() => {
+				let start = panel.starts.borrow().get(number as usize - 1).cloned();
+				if let Some(start) = start {
+					panel.go_quick(start, continues);
+				}
+				glib::Propagation::Stop
+			}
+			_ => glib::Propagation::Proceed,
+		}
+	});
+	view.add_controller(numbers);
 	cancel.connect_clicked(glib::clone!(
 		#[weak]
 		dialog,
@@ -216,9 +256,13 @@ impl Panel {
 			let answer = call.await;
 			let Some(panel) = weak.upgrade().filter(|panel| panel.asked.borrow().is_latest(this)) else { return };
 			match answer {
-				Ok(work) => *panel.recent.borrow_mut() = Some(work),
+				Ok(work) => {
+					*panel.starts.borrow_mut() = recent::starts(&work, STARTS);
+					*panel.recent.borrow_mut() = Some(work);
+				}
 				Err(failure) => panel.folders.set_description(Some(&escape(&failure.to_string()))),
 			}
+			panel.show_quick();
 			panel.show_recent();
 			panel.show_saved();
 		});
@@ -270,6 +314,51 @@ impl Panel {
 			self.rows.borrow_mut().push((self.folders.clone(), row));
 		}
 		self.folders.set_visible(any);
+	}
+
+	/// The folders used most, as their sessions are named; a session starts there, or goes on with its last
+	/// conversation. A terminal has none.
+	fn show_quick(self: &Rc<Self>) {
+		self.tiles.remove_all();
+		let starts = if self.kind.get() == Kind::Session { self.starts.borrow().clone() } else { Vec::new() };
+		self.quick.set_visible(!starts.is_empty());
+		for (index, start) in starts.into_iter().enumerate() {
+			let sign = gtk::Label::builder().label(start.icon.clone().unwrap_or_else(|| start.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default())).css_classes(["tile", &crate::look::hue_class(&start.name)]).build();
+			let name = gtk::Label::builder().label(&start.name).ellipsize(gtk::pango::EllipsizeMode::End).hexpand(true).xalign(0.0).build();
+			let key = gtk::Label::builder().label(format!("Ctrl+{}", index + 1)).css_classes(["dim-label", "caption"]).build();
+			let inside = gtk::Box::builder().spacing(8).build();
+			inside.append(&sign);
+			inside.append(&name);
+			inside.append(&key);
+			let goes_on = start.title.as_ref().filter(|_| start.session_id.is_some()).map(|title| format!("; with Alt, or a right click, it goes on with {title}")).unwrap_or_default();
+			let tile = gtk::Button::builder().child(&inside).css_classes(["card"]).tooltip_text(format!("A session in {}{goes_on}", self.short(&start.cwd))).build();
+			// Alt goes on with the last conversation there, as a right click does.
+			let (weak, chosen) = (Rc::downgrade(self), start.clone());
+			tile.connect_clicked(move |tile| {
+				let continues = tile.display().default_seat().and_then(|seat| seat.keyboard()).is_some_and(|keyboard| keyboard.modifier_state().contains(gdk::ModifierType::ALT_MASK));
+				if let Some(panel) = weak.upgrade() {
+					panel.go_quick(chosen.clone(), continues);
+				}
+			});
+			let right = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+			let weak = Rc::downgrade(self);
+			right.connect_pressed(move |_, _, _, _| {
+				if let Some(panel) = weak.upgrade() {
+					panel.go_quick(start.clone(), true);
+				}
+			});
+			tile.add_controller(right);
+			self.tiles.append(&tile);
+		}
+	}
+
+	/// A session in a folder used most, or its last conversation there.
+	fn go_quick(&self, start: recent::Start, continues: bool) {
+		match (continues, start.session_id) {
+			(true, None) => self.quick.set_description(Some(&escape(&format!("{} has no conversation to go on with here", start.name)))),
+			(true, session_id) => self.start(start.cwd, session_id),
+			(false, _) => self.start(start.cwd, None),
+		}
 	}
 
 	/// Conversations a session can go on with; a terminal has none.

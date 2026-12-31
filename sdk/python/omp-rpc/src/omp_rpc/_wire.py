@@ -1090,6 +1090,8 @@ class FollowStatus:
     """Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole."""
     agents_gone: tuple[str, ...] | None = None
     """For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list."""
+    jobs: float | None = None
+    """How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it."""
     usage_limit: UsageLimitState | None = None
     cost: float | None = None
     """US dollars, to the cent."""
@@ -1593,6 +1595,8 @@ class ReadyEvent:
     """`supervise_assign`, `supervise_release` and `supervisor_say` are served; a supervisor writes to a session only when this is exactly true."""
     supports_remove_waiting_message: bool | None = None
     """`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."""
+    supports_naming: bool | None = None
+    """`name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true."""
     supports_edit_queued_message: bool | None = None
     """`edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit."""
 
@@ -2984,6 +2988,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         goal=optional(payload, "goal", parse_follow_goal, path),
         agents=optional(payload, "agents", array(parse_follow_agent), path),
         agents_gone=optional(payload, "agentsGone", array(decode_str), path),
+        jobs=optional(payload, "jobs", decode_float, path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
         cost=optional(payload, "cost", decode_float, path),
         retry=optional(payload, "retry", parse_follow_retry, path),
@@ -3523,6 +3528,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
         supports_supervision=optional(payload, "supportsSupervision", decode_bool, path),
         supports_remove_waiting_message=optional(payload, "supportsRemoveWaitingMessage", decode_bool, path),
+        supports_naming=optional(payload, "supportsNaming", decode_bool, path),
         supports_edit_queued_message=optional(payload, "supportsEditQueuedMessage", decode_bool, path),
     )
 
@@ -4582,7 +4588,7 @@ class WireClient:
             params["since"] = since
         return parse_session_entries(self._command("get_entries", params), "get_entries")
 
-    def get_history_page(self, *, before: str | None = None, limit: int | None = None, compact: bool | None = None) -> HistoryPage:
+    def get_history_page(self, *, before: str | None = None, limit: int | None = None, compact: bool | None = None, tallies: bool | None = None, from_: str | None = None, to: str | None = None) -> HistoryPage:
         """The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs."""
         params: dict[str, object] = {}
         if before is not None:
@@ -4591,6 +4597,12 @@ class WireClient:
             params["limit"] = limit
         if compact is not None:
             params["compact"] = compact
+        if tallies is not None:
+            params["tallies"] = tallies
+        if from_ is not None:
+            params["from"] = from_
+        if to is not None:
+            params["to"] = to
         return parse_history_page(self._command("get_history_page", params), "get_history_page")
 
     def get_entry(self, entry_id: str) -> JsonObject:
@@ -4599,7 +4611,7 @@ class WireClient:
         params["entryId"] = entry_id
         return required(expect_object(self._command("get_entry", params), "get_entry"), "entry", decode_json_object, "get_entry")
 
-    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None) -> FollowSnapshot:
+    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None, tallies: bool | None = None) -> FollowSnapshot:
         """Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has."""
         params: dict[str, object] = {}
         if after is not None:
@@ -4608,6 +4620,8 @@ class WireClient:
             params["limit"] = limit
         if early is not None:
             params["early"] = early
+        if tallies is not None:
+            params["tallies"] = tallies
         return parse_follow_snapshot(self._command("follow", params), "follow")
 
     def get_tree(self) -> SessionTree:
@@ -4892,6 +4906,14 @@ class WireClient:
         params: dict[str, object] = {}
         params["name"] = name
         self._command("set_session_name", params)
+
+    def name_session(self, name: str, *, session_id: str | None = None) -> None:
+        """Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation."""
+        params: dict[str, object] = {}
+        params["name"] = name
+        if session_id is not None:
+            params["sessionId"] = session_id
+        self._command("name_session", params)
 
     def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
         """Hand the conversation off to a fresh session; null when no handoff was produced."""

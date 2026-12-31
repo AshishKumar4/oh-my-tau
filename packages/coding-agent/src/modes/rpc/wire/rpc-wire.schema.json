@@ -859,6 +859,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "name_session",
+				"doc": "Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation.",
+				"params": "NameSessionParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "handoff",
 				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
 				"params": "HandoffParams",
@@ -3976,6 +3987,10 @@
 					},
 					"description": "For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list."
 				},
+				"jobs": {
+					"type": "number",
+					"description": "How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it."
+				},
 				"usageLimit": {
 					"$ref": "#/$defs/UsageLimitState"
 				},
@@ -5521,6 +5536,10 @@
 				"supportsRemoveWaitingMessage": {
 					"type": "boolean",
 					"description": "`remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it."
+				},
+				"supportsNaming": {
+					"type": "boolean",
+					"description": "`name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true."
 				},
 				"supportsEditQueuedMessage": {
 					"type": "boolean",
@@ -8168,6 +8187,17 @@
 				"compact": {
 					"type": "boolean",
 					"description": "Entries as a phone draws them; `get_entry` has the whole one."
+				},
+				"tallies": {
+					"type": "boolean",
+					"description": "Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to."
+				},
+				"from": {
+					"type": "string",
+					"description": "With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many."
+				},
+				"to": {
+					"type": "string"
 				}
 			}
 		},
@@ -8194,6 +8224,10 @@
 				"early": {
 					"type": "boolean",
 					"description": "Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`."
+				},
+				"tallies": {
+					"type": "boolean",
+					"description": "As of `get_history_page`, for the page and every later one of this follow."
 				}
 			}
 		},
@@ -8849,6 +8883,20 @@
 			"type": "object",
 			"properties": {
 				"name": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"name"
+			]
+		},
+		"NameSessionParams": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"sessionId": {
 					"type": "string"
 				}
 			},

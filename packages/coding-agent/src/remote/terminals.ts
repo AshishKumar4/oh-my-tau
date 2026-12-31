@@ -6,7 +6,7 @@
  *
  *   client {id, op:"terminals"}                            answers Terminal[], then {t:"terminals", changed?, gone?}
  *          {id, op:"terminal", do:"start", cwd}            answers {terminal}
- *          {id, op:"terminal", do:"rename", terminal, name}
+ *          {id, op:"terminal", do:"rename", terminal, name}  an empty name gives it back to tmux's own naming
  *          {id, op:"terminal", do:"close", terminal, panes} only while it has exactly those panes, with their pids
  *          {id, op:"terminal", do:"bindings", terminal}    the prefix and key table of the terminal's tmux server
  *          {id, op:"terminal", do:"command", pane, command} goes to the client's view of the pane (hub.ts, view.ts)
@@ -99,9 +99,11 @@ export class Terminals {
 				if (!terminal) throw new Error("The terminal ended as it started");
 				return { terminal };
 			}
-			case "rename":
-				await this.#workspace.rename(text("terminal"), text("name"));
+			case "rename": {
+				if (typeof request.name !== "string") throw new Error("Name the name");
+				await this.#workspace.rename(text("terminal"), request.name.trim());
 				return this.#done();
+			}
 			// Two names: one that does not know the second closes nothing, not the pane that stays.
 			case "close":
 			case "closeOthers": {

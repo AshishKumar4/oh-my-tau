@@ -40,7 +40,7 @@ async function openUnit(
 	key: string,
 	script: string,
 	pty: boolean,
-	survive: "exec" | "none" = "exec",
+	survive: "exec" | "none" | "detached" = "exec",
 ): Promise<UnitSnapshot> {
 	const env: Record<string, string> = {};
 	for (const name in process.env) {
@@ -140,6 +140,12 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 	return ticks(await logText(client, id)).at(-1) ?? 0;
 }
 
+/** The cgroup `pid` runs in (cgroup v2), or "" without one. */
+async function cgroupOf(pid: number | undefined): Promise<string> {
+	const membership = await fs.readFile(`/proc/${pid}/cgroup`, "utf8").catch(() => "");
+	return membership.trim().replace(/^0::/, "");
+}
+
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
@@ -155,6 +161,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 		);
 		const pty = await openUnit(client, "pty", 'while read line; do echo "pty:$line"; done', true);
 		const doomed = await openUnit(client, "doomed", "exec sleep 600", false, "none");
+		const lasting = await openUnit(client, "lasting", "exec sleep 600", false, "detached");
 		const ticker = 'n=0; while :; do n=$((n+1)); echo "tick:$n"; sleep 0.002; done';
 		const tickers = [
 			await openUnit(client, "ticker-pipe", ticker, false),
@@ -168,6 +175,10 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 		for (const unit of tickers) await waitFor(async () => (await lastTick(client, unit.id)) >= 20, "ticks before");
 		const counterLog = path.join(unitLogDir(counter.id), "output.log");
 		const logInode = (await fs.stat(counterLog)).ino;
+		// Where units get groups of their own (the daemon in its delegated scope's leaf): each kept unit's.
+		const groupsOn = (await cgroupOf(daemonPid)).endsWith(`/omp-daemon-${daemonPid}.scope/omp`);
+		const kept = [counter, pty, lasting];
+		const keptGroups = groupsOn ? await Promise.all(kept.map(unit => cgroupOf(unit.pids[0]))) : [];
 
 		// Upgrade while the tickers keep printing.
 		const after = await upgradeToNewer();
@@ -196,6 +207,36 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 
 			await after.request({ op: "send", unit: pty.id, data: "after\n" });
 			await waitForLog(after, pty.id, "pty:after");
+
+			if (groupsOn) {
+				// The kept units run in their groups still, and the new image has them back: what oomd does to a group
+				// (counts it, kills every process of it) is told as its unit's end, a detached unit's too, whose end no
+				// process handle reports.
+				expect(await Promise.all(kept.map(unit => cgroupOf(unit.pids[0])))).toEqual(keptGroups);
+				for (const [unit, cgroup] of [
+					[counter, keptGroups[0]],
+					[lasting, keptGroups[2]],
+				] as const) {
+					const group = `/sys/fs/cgroup${cgroup}`;
+					expect(path.basename(group)).toMatch(/^unit-\d+$/);
+					const counted = Bun.spawnSync([
+						"python3",
+						"-c",
+						`import os; os.setxattr("${group}", "user.oomd_ooms", b"1")`,
+					]);
+					expect(counted.exitCode).toBe(0);
+					await fs.writeFile(`${group}/cgroup.kill`, "1");
+					const ended = await waitFor(async () => {
+						const now = await byId(after, unit.id);
+						return now.state === "failed" || now.state === "exited" ? now : undefined;
+					}, `${unit.key} to end`);
+					expect(ended).toMatchObject({
+						state: "failed",
+						exitReason:
+							"the system ended this service for the memory it used: systemd-oomd killed every process of its group",
+					});
+				}
+			}
 
 			for (const unit of tickers) {
 				const resumedAt = await lastTick(after, unit.id);

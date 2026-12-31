@@ -28,7 +28,7 @@ import {
 	type SessionMemory,
 } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
-import { noteGroupFailure, sessionScopePlaced } from "../subprocess/session-scope";
+import { noteGroupFailure, scopePlaced } from "../subprocess/process-scope";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
@@ -852,7 +852,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
 			commandPrefix: prefix,
 		}),
-		sessionScopePlaced(),
+		scopePlaced(),
 	]);
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);

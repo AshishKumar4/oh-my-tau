@@ -181,7 +181,7 @@ export interface Workspace {
 	port(pane: PaneRef): WindowPort;
 	/** Start a shell in the folder `cwd`, or `command` in place of it; its first process has `pid`. */
 	start(cwd: string, command?: readonly string[]): Promise<{ id: string; pid: number }>;
-	/** Of a window; refuses one that is not the window Home listed. */
+	/** Of a window, by hand; an empty name gives it back to tmux's own naming. Refuses one that is not the window Home listed. */
 	rename(id: string, name: string): Promise<void>;
 	/**
 	 * End everything in a window; refuses one that is not the window Home listed, or holds other panes than `panes`, or

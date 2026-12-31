@@ -14243,15 +14243,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * In a tmux window that a person named, that name is the code of the card.
 	 */
 	async #cardTitle(title: string, signal?: AbortSignal): Promise<string> {
-		const icons = this.#cardIcons();
-		let carded = title;
-		if (icons !== "boring" && !splitCardTitle(title)) {
-			const cardPrompt = prompt.render(titleCardPrompt, { nerdFonts: icons === "nf+emoji" });
-			const reply = await this.generateTitle(title, cardPrompt, signal);
-			const card = reply ? parseCardReply(reply, icons) : undefined;
-			if (card) carded = formatCardTitle(card, title);
-		}
+		const carded = await this.#modelCard(title, signal);
 		return splitCardTitle(carded) ? nameCard(carded, await ownWindowName()) : carded;
+	}
+
+	/** `title` headed by the card the title model names for it, whatever its window is called; as it is without one. */
+	async #modelCard(title: string, signal?: AbortSignal): Promise<string> {
+		const icons = this.#cardIcons();
+		if (icons === "boring" || splitCardTitle(title)) return title;
+		const cardPrompt = prompt.render(titleCardPrompt, { nerdFonts: icons === "nf+emoji" });
+		const reply = await this.generateTitle(title, cardPrompt, signal);
+		const card = reply ? parseCardReply(reply, icons) : undefined;
+		return card ? formatCardTitle(card, title) : title;
 	}
 
 	/** Gives the card of the title the name of the tmux window the session runs in now. */
@@ -14263,6 +14266,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const named = nameCard(title, await ownWindowName());
 		if (named === title || sessionManager.getSessionId() !== sessionId || this.sessionName !== title) return;
 		await sessionManager.setSessionName(named, sessionManager.titleSource);
+	}
+
+	/**
+	 * Names the session by hand, as the owner names its tmux window: its title's card takes `name` for its code, and an
+	 * empty name gives it back a code of the title model's, as an automatic title gets, its icon kept. A plain title
+	 * gets a card first. The title's source stays, so later titles keep the card. Only while it shows `expected`, the
+	 * conversation a client asked about, when given. The reason it could not, or undefined.
+	 */
+	async nameByHand(name: string, expected?: string): Promise<string | undefined> {
+		const { sessionManager } = this;
+		const sessionId = sessionManager.getSessionId();
+		if (expected !== undefined && expected !== sessionId) return "It shows another conversation now";
+		const title = this.sessionName;
+		if (!title) return "It has no title yet to carry a name";
+		const isStale = () => sessionManager.getSessionId() !== sessionId || this.sessionName !== title;
+		const card = splitCardTitle(title);
+		let named: string | undefined;
+		if (name.trim()) {
+			const carded = card ? title : await this.#modelCard(title);
+			named = splitCardTitle(carded) && nameCard(carded, name);
+		} else if (card) {
+			// The model's, not its window's: a client gives the window back to tmux after this.
+			const automatic = splitCardTitle(await this.#modelCard(card.title));
+			named = automatic && formatCardTitle({ icon: card.icon, code: automatic.code }, card.title);
+		} else return undefined;
+		if (!named) return "Its title has no card to carry a name: titles have no icons here";
+		if (isStale()) return "Its title changed meanwhile";
+		if (named !== title) await sessionManager.setSessionName(named, sessionManager.titleSource);
+		return undefined;
 	}
 
 	/** A fresh title-model title for `context` that keeps the current title's card; null when generation fails. */

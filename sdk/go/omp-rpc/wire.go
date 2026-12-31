@@ -3671,7 +3671,9 @@ type FollowStatus struct {
 	// Every running agent and the last ones that ended. For an `early` follow through `omp remote`, a status frame holds only those that changed or came, by `id`; a snapshot holds them whole.
 	Agents []FollowAgent `json:"agents,omitzero"`
 	// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
-	AgentsGone []string         `json:"agentsGone,omitzero"`
+	AgentsGone []string `json:"agentsGone,omitzero"`
+	// How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it.
+	Jobs       *float64         `json:"jobs,omitempty"`
 	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
 	// US dollars, to the cent.
 	Cost  *float64     `json:"cost,omitempty"`
@@ -3709,6 +3711,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("goal", &out.Goal)
 	d.optional("agents", &out.Agents)
 	d.optional("agentsGone", &out.AgentsGone)
+	d.optional("jobs", &out.Jobs)
 	d.optional("usageLimit", &out.UsageLimit)
 	d.optional("cost", &out.Cost)
 	d.optional("retry", &out.Retry)
@@ -5597,6 +5600,8 @@ type ReadyEvent struct {
 	SupportsSupervision *bool `json:"supportsSupervision,omitempty"`
 	// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 	SupportsRemoveWaitingMessage *bool `json:"supportsRemoveWaitingMessage,omitempty"`
+	// `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true.
+	SupportsNaming *bool `json:"supportsNaming,omitempty"`
 	// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 	SupportsEditQueuedMessage *bool `json:"supportsEditQueuedMessage,omitempty"`
 }
@@ -5616,6 +5621,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
 	d.optional("supportsSupervision", &out.SupportsSupervision)
 	d.optional("supportsRemoveWaitingMessage", &out.SupportsRemoveWaitingMessage)
+	d.optional("supportsNaming", &out.SupportsNaming)
 	d.optional("supportsEditQueuedMessage", &out.SupportsEditQueuedMessage)
 	if d.err != nil {
 		return d.err
@@ -9860,6 +9866,11 @@ type GetHistoryPageCommand struct {
 	Limit  *int64  `json:"limit,omitempty"`
 	// Entries as a phone draws them; `get_entry` has the whole one.
 	Compact *bool `json:"compact,omitempty"`
+	// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+	Tallies *bool `json:"tallies,omitempty"`
+	// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+	From *string `json:"from,omitempty"`
+	To   *string `json:"to,omitempty"`
 }
 
 // GetHistoryPage sends "get_history_page": The newest visible entries of the current branch, oldest first, or those just before entry `before`; works while a reply runs.
@@ -9887,6 +9898,8 @@ type FollowCommand struct {
 	Limit *int64  `json:"limit,omitempty"`
 	// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 	Early *bool `json:"early,omitempty"`
+	// As of `get_history_page`, for the page and every later one of this follow.
+	Tallies *bool `json:"tallies,omitempty"`
 }
 
 // Follow sends "follow": Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.
@@ -10362,6 +10375,17 @@ type SetSessionNameCommand struct {
 // SetSessionName sends "set_session_name": Rename the session.
 func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) error {
 	return c.call(ctx, "set_session_name", p, 0, nil)
+}
+
+// NameSessionCommand holds the parameters of "name_session".
+type NameSessionCommand struct {
+	Name      string  `json:"name"`
+	SessionID *string `json:"sessionId,omitempty"`
+}
+
+// NameSession sends "name_session": Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation.
+func (c Commands) NameSession(ctx context.Context, p NameSessionCommand) error {
+	return c.call(ctx, "name_session", p, 0, nil)
 }
 
 // HandoffCommand holds the parameters of "handoff".

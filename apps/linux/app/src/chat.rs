@@ -372,6 +372,12 @@ impl Chat {
 		self.pump();
 	}
 
+	/// Loads the steps the computer keeps back from entry `from` on into their row.
+	pub fn unfold(self: &Rc<Self>, from: &str) {
+		self.conversation.borrow_mut().unfold(from, String::new());
+		self.pump();
+	}
+
 	/// One entry with everything a page leaves out.
 	pub async fn whole(&self, entry: &str) -> Result<Entry, Failure> {
 		let Some(computer) = self.computer() else { return Err(Failure::Disconnected) };

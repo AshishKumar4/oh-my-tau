@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { daemonEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
+import { homeRows } from "@oh-my-pi/pi-natives";
 import { Hub, type HubSession } from "@oh-my-pi/pi-coding-agent/remote/hub";
 import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -28,6 +29,8 @@ interface ServedSession {
 	stop(): void;
 	/** Shows `conversation` from now on; its `get_status` answers wait for `told`. */
 	show(conversation: string, told?: Promise<void>): void;
+	/** Tells its followers that `status` changed; null takes a field away. */
+	tell(status: Record<string, unknown>): void;
 	/** Tells an entry of the conversation, `at` epoch ms, and writes it into its transcript, `late` ms later if given. */
 	write(message: Record<string, unknown>, at: number, late?: number): void;
 	readonly leaf: string;
@@ -87,8 +90,10 @@ function serveSession(pid: number, title: string, cwd: string): ServedSession {
 		show(next, answered = Promise.resolve()) {
 			conversation = next;
 			told = answered;
-			for (const socket of followers)
-				socket.write(`${JSON.stringify({ type: "status", status: { sessionId: next } })}\n`);
+			this.tell({ sessionId: next });
+		},
+		tell(status) {
+			for (const socket of followers) socket.write(`${JSON.stringify({ type: "status", status })}\n`);
 		},
 		get sessionId() {
 			return conversation;
@@ -273,6 +278,34 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 			error: expect.any(String),
 		});
 		expect(beta.alive()).toBe(true);
+	});
+
+	it("lists a session as working while its agents or its commands do after its turn, and ready once they end", async () => {
+		const session = serveSession(process.pid, "Alpha", home.join("Alpha"));
+		stops.push(() => session.stop());
+		const { hub } = startHub();
+		await waitFor(() => (hub.sessions()[0]?.controllable ? true : undefined), "the session's socket", 5_000);
+		// Every client lists it by the core's rule, as Home does.
+		const until = async (section: string, quiet?: string) => {
+			await waitFor(
+				() => {
+					const [row] = homeRows(JSON.stringify(hub.sessions()), "[]", home.path());
+					return row?.section === section && (quiet === undefined || row.quiet === quiet) ? true : undefined;
+				},
+				`${section}: ${quiet}`,
+				5_000,
+			);
+		};
+		await until("ready");
+
+		session.tell({ jobs: 2 });
+		await until("working", "2 commands running");
+		expect(hub.sessions()[0]).toMatchObject({ status: "idle", runningJobs: 2 });
+		session.tell({ agents: [{ id: "Scout", name: "scout", status: "running" }], jobs: 1 });
+		await until("working", "1 agent working, 1 command running");
+		session.tell({ agents: [{ id: "Scout", name: "scout", status: "completed" }], jobs: null });
+		await until("ready");
+		expect(hub.sessions()[0]?.runningJobs).toBeUndefined();
 	});
 
 	it("tells the final answer to the user's message until it is read on any device or they write again", async () => {

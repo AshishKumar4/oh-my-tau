@@ -9,7 +9,16 @@ import * as fsp from "node:fs/promises";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";
+import {
+	type CommandGroup,
+	killProcessFamily,
+	Process,
+	type PtyRunResult,
+	PtySession,
+	processOutputFiles,
+	reapChild,
+	spawnDetached,
+} from "@oh-my-pi/pi-natives";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import type { DaemonReadySpec } from "./daemon-types";
 import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
@@ -20,6 +29,9 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
+import { keptCommandGroup, noteUnitGroup, settleCommandGroup, unitGroup } from "../subprocess/command-group";
+import { noteGroupFailure, scopePlaced } from "../subprocess/process-scope";
+import { formatEndedForMemory, type MemoryEnder } from "../tools/details/bash";
 import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
@@ -71,6 +83,11 @@ const INHERITED_FDS_META = "inherited_fds";
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
+/** A unit's exit reason when the system ended its process's group for memory: who, in one line. */
+function endedForMemory(ender: MemoryEnder | undefined | null): string | undefined {
+	return ender ? formatEndedForMemory(ender, "this service") : undefined;
+}
+
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
 	platform: process.platform,
 	hostHasInheritableConsole: hostHasInheritableConsole(),
@@ -114,6 +131,11 @@ interface ProcRuntime {
 	pty?: PtySession;
 	/** Detached launch of this daemon image; absent for a re-adopted one. */
 	detached?: { exited: boolean };
+	/**
+	 * The group of a detached unit this daemon restored, no process handle reporting its end: what tells, once it is
+	 * gone, whether the system ended it for memory.
+	 */
+	keptGroup?: CommandGroup;
 	stopRequested: boolean;
 	/** Why the pending stop was requested; becomes `exitReason` when the process exits without its own error. */
 	stopReason?: string;
@@ -545,6 +567,9 @@ export class UnitTable {
 
 	/** Initialize modules, then rebuild the table from the store. */
 	async start(): Promise<void> {
+		// Units kept across a re-exec find their groups, and every unit's process is born in one: once the daemon's
+		// scope is arranged.
+		await scopePlaced();
 		await this.#initModules();
 		if (this.#resumed) {
 			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
@@ -1841,6 +1866,10 @@ export class UnitTable {
 		runtime.notify?.notifier.stop();
 		runtime.notify = this.#armNotify(entry);
 		this.#transition(entry);
+		// Every unit's process is born in a group of its own, once the daemon's scope is arranged; a stop or a newer
+		// launch meanwhile has the last word.
+		await scopePlaced();
+		if (launch !== runtime.launch || runtime.stopRequested || isTerminal(snapshot.state)) return;
 		try {
 			if (snapshot.policy.survive === "detached") await this.#launchDetached(entry, launch);
 			else if (proc.pty) await this.#launchPty(entry, launch);
@@ -1893,7 +1922,11 @@ export class UnitTable {
 
 	#watchPtyRun(entry: UnitEntry, launch: number, run: Promise<PtyRunResult>): void {
 		void run.then(
-			result => this.#settleProc(entry, launch, result.exitCode, result.timedOut ? "timed out" : undefined),
+			result => {
+				noteGroupFailure(result.groupFailure);
+				const reason = result.timedOut ? "timed out" : endedForMemory(result.endedFor);
+				return this.#settleProc(entry, launch, result.exitCode, reason);
+			},
 			error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 		);
 	}
@@ -1949,7 +1982,7 @@ export class UnitTable {
 				const tail = stdoutDecoder.decode() + stderrDecoder.decode();
 				if (tail) this.#onOutput(entry, launch, tail);
 				const code = exit.exitCode ?? (exit.signal === undefined ? undefined : 128 + exit.signal);
-				return this.#settleProc(entry, launch, code);
+				return this.#settleProc(entry, launch, code, endedForMemory(exit.endedFor));
 			},
 			error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 		);
@@ -1970,27 +2003,55 @@ export class UnitTable {
 		runtime.log = undefined;
 		const dir = unitLogDir(entry.snapshot.id);
 		await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-		const output = await fsp.open(path.join(dir, LOG_FILE), "a", 0o600);
-		try {
-			const child = Bun.spawn([proc.application, ...proc.args], {
-				cwd: proc.cwd,
-				env: proc.env,
-				stdio: ["ignore", output.fd, output.fd],
-				...DAEMON_SPAWN_OPTIONS,
-			});
-			child.unref();
-			const state = { exited: false };
+		const log = path.join(dir, LOG_FILE);
+		const state = { exited: false };
+		if (process.platform === "linux") {
+			// Born in a group of its own, as every unit's process.
+			const group = unitGroup();
+			let pid: number;
+			try {
+				pid = spawnDetached(
+					{ application: proc.application, args: proc.args, env: proc.env, cwd: proc.cwd },
+					log,
+					group,
+				);
+			} catch (error) {
+				group?.release();
+				throw error;
+			}
+			noteUnitGroup(group);
 			runtime.detached = state;
-			this.#setPid(entry, child.pid);
-			void child.exited.then(
-				exitCode => {
+			this.#setPid(entry, pid);
+			void reapChild(pid).then(
+				exit => {
 					state.exited = true;
-					return this.#settleProc(entry, launch, exitCode);
+					const code = exit.exitCode ?? (exit.signal == null ? undefined : 128 + exit.signal);
+					return this.#settleProc(entry, launch, code, endedForMemory(settleCommandGroup(group)));
 				},
 				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 			);
-		} finally {
-			await output.close();
+		} else {
+			const output = await fsp.open(log, "a", 0o600);
+			try {
+				const child = Bun.spawn([proc.application, ...proc.args], {
+					cwd: proc.cwd,
+					env: proc.env,
+					stdio: ["ignore", output.fd, output.fd],
+					...DAEMON_SPAWN_OPTIONS,
+				});
+				child.unref();
+				runtime.detached = state;
+				this.#setPid(entry, child.pid);
+				void child.exited.then(
+					exitCode => {
+						state.exited = true;
+						return this.#settleProc(entry, launch, exitCode);
+					},
+					error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+				);
+			} finally {
+				await output.close();
+			}
 		}
 		this.#monitorDetached(entry, launch);
 	}
@@ -2178,7 +2239,9 @@ export class UnitTable {
 		if (launch !== runtime.launch || (runtime.detached && !runtime.detached.exited)) return;
 		const pid = entry.snapshot.pids[0];
 		if (pid !== undefined && isSameProcess(pid, entry.pidStartedAt)) return;
-		await this.#settleProc(entry, launch);
+		const ender = settleCommandGroup(runtime.keptGroup);
+		runtime.keptGroup = undefined;
+		await this.#settleProc(entry, launch, undefined, endedForMemory(ender));
 	}
 
 	async #pollPort(entry: UnitEntry, launch: number, ready: DaemonReadySpec): Promise<void> {
@@ -2220,6 +2283,8 @@ export class UnitTable {
 		runtime.child = undefined;
 		runtime.pty = undefined;
 		runtime.detached = undefined;
+		settleCommandGroup(runtime.keptGroup);
+		runtime.keptGroup = undefined;
 		const snapshot = entry.snapshot;
 		snapshot.pids = [];
 		snapshot.exitedAt = Date.now();
@@ -2497,6 +2562,8 @@ export class UnitTable {
 				logger.warn("Failed to read recovered detached output", { id: stored.id, error: errorMessage(error) });
 			}
 			entry.snapshot.supervised = false;
+			// Its own, not a process it was given to supervise (`adopt`): back in its group, or into one.
+			if (!entry.snapshot.adopted) runtime.keptGroup = keptCommandGroup(pid);
 			// Its clients' leases died with the last daemon: give them time to reconnect and retake them.
 			entry.idleNotBefore = Date.now() + this.#leaseGraceMs;
 			runtime.notify = this.#armNotify(entry);

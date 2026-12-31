@@ -18,9 +18,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub use self::sending::{EditError, InLine, Ours};
-use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled};
+use crate::copy::{Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled, kept_from};
 use crate::entry::Entry;
-use crate::rows::{Row, summary};
+use crate::rows::Row;
+use crate::tally::Tally;
 use crate::turn::{Turn, TurnBounds, Turns, Work};
 
 /// Why a command did not run.
@@ -223,8 +224,8 @@ pub enum Change {
 	/// The rows of the list from `from` on, in place of those there were: from the first row that is not as it was.
 	Rows { from: usize, rows: Vec<Row> },
 	/// The phase at `row`, the same phase still, from its item `from` on: what a step or thought added to it, or changed
-	/// at its end, without the items before. `summary` is the phase's, whole.
-	Items { row: usize, from: usize, items: Vec<Work>, summary: String },
+	/// at its end, without the items before. `tally` is the phase's, whole.
+	Items { row: usize, from: usize, items: Vec<Work>, tally: Tally },
 	/// What the app asked for under `request` ended so: told once for each request.
 	Answered { request: String, outcome: Outcome },
 }
@@ -315,6 +316,8 @@ enum Purpose {
 	Remove { submission: String, request: String },
 	/// The page above `first`, for the app's requests that came while it was on its way.
 	History { first: String, requests: Vec<String> },
+	/// The steps of the stretch from entry `from` to `to`, for the app's requests.
+	Steps { from: String, to: String, requests: Vec<String> },
 	/// The whole entry of the change `change`, which its cut entry could not tell of.
 	Whole { change: String },
 }
@@ -356,6 +359,12 @@ struct Early {
 	leaf: Option<String>,
 }
 
+/// What the app knows of the conversation while it shows the file's page.
+struct Known {
+	entries: Vec<Entry>,
+	has_more: bool,
+}
+
 pub struct Conversation {
 	/// The process it runs in, which changes when it is resumed.
 	pub pid: i64,
@@ -393,6 +402,8 @@ pub struct Conversation {
 	/// Where each agent of the status stands, by its id.
 	agent_at: HashMap<String, usize>,
 	early: Option<Early>,
+	/// While the file's page shows, for the eye alone: what is asked, concluded and kept on disk goes by this.
+	known: Option<Known>,
 	/// The entry known last before a break whose history is not read yet: until it is, nothing waiting from before it is
 	/// taken for taken back or for never arrived.
 	gap: Option<String>,
@@ -499,6 +510,7 @@ impl Conversation {
 			agents_by_change: false,
 			agent_at: HashMap::new(),
 			early: None,
+			known: None,
 			gap: kept.gap,
 			line: Vec::new(),
 			loading_older: None,
@@ -657,7 +669,7 @@ impl Conversation {
 	pub fn is_settled(&self) -> bool {
 		let asked = |purpose: &Purpose| match purpose {
 			Purpose::Edit { .. } | Purpose::Remove { .. } => true,
-			Purpose::History { requests, .. } => !requests.is_empty(),
+			Purpose::History { requests, .. } | Purpose::Steps { requests, .. } => !requests.is_empty(),
 			Purpose::Follow | Purpose::Prompt | Purpose::Whole { .. } => false,
 		};
 		self.delivery == Delivery::Idle && !self.is_sending() && self.edits_saving.is_empty() && !self.purposes.values().any(asked)
@@ -814,14 +826,11 @@ impl Conversation {
 			RpcNotification::Snapshot(frame) => self.snapshot(frame.snapshot),
 			RpcNotification::Entry(frame) => {
 				let Some(entry) = Entry::from_json(&frame.entry) else { return };
-				// While the computer asks the session, what its file tells is kept unseen with the early page, and read with
-				// the session's own answer (CONTRACT 3d): it can be of another conversation, and nothing is concluded of it.
+				// While the computer asks the session, what its file tells goes with the early page, and is read with the
+				// session's own answer (CONTRACT 3d): nothing is concluded of it.
 				if let Some(early) = self.early.as_mut().filter(|_| self.status.asking == Some(true)) {
-					match early.entries.iter().rposition(|known| known.id == entry.id) {
-						Some(known) => early.entries[known] = entry,
-						None => early.entries.push(entry),
-					}
-					return;
+					put(&mut early.entries, entry);
+					return self.show_early();
 				}
 				// It can come before the answer to the message; after a break nothing would tell of it any more.
 				self.arrived(std::slice::from_ref(&entry));
@@ -907,8 +916,8 @@ impl Conversation {
 		(self.wants_follow, self.following) = (false, true);
 		// The session tells these again right after the answer, from the process it runs in now.
 		(self.agents_by_change, self.edits_allowed, self.removes_allowed, self.early) = (false, false, false, None);
-		let after = if self.entries.is_empty() { None } else { self.leaf.clone() };
-		self.call(Purpose::Follow, Command::Follow(FollowCommand { after, limit: None, early: Some(true) }));
+		let after = if self.known().0.is_empty() { None } else { self.leaf.clone() };
+		self.call(Purpose::Follow, Command::Follow(FollowCommand { after, limit: None, early: Some(true), tallies: self.gap.is_none().then_some(true) }));
 	}
 
 	/// The computer would not follow it, or closed it right after: the next follow waits twice as long as the one before,
@@ -984,6 +993,15 @@ impl Conversation {
 					self.answer_request(request, outcome.clone());
 				}
 			}
+			Purpose::Steps { from, to, requests } => {
+				let outcome = match result.and_then(decoded::<GetHistoryPageCommand>) {
+					Ok(steps) => Outcome::Done(self.unfolded(&from, &to, &steps)),
+					Err(failure) => Outcome::Failed(failure.to_string()),
+				};
+				for request in requests {
+					self.answer_request(request, outcome.clone());
+				}
+			}
 			Purpose::Whole { change } => {
 				self.resolving.remove(&change);
 				// Not had now: asked for again after the next follow.
@@ -1022,13 +1040,14 @@ impl Conversation {
 			self.open_copy(found);
 		}
 		if asking {
-			// From the file, while the computer asks the session: kept unseen. The copy the app knows shows meanwhile,
-			// with the early status's title and state; nothing else changes.
+			// From the file, while the computer asks the session: it shows, with the early status's title and state, and
+			// nothing else changes.
 			let leaf = snapshot.leaf.or_else(|| received.last().map(|entry| entry.id.clone()));
 			self.early = Some(Early { entries: received, reset: snapshot.reset, has_more: snapshot.has_more, leaf });
 			self.is_current = true;
-			return;
+			return self.show_early();
 		}
+		self.hide_early();
 		// The session's own snapshot: an increment on the early page, or the conversation anew. Read together, once.
 		let (page, reset, more, leaf) = match self.early.take() {
 			Some(early) if !snapshot.reset => {
@@ -1079,6 +1098,39 @@ impl Conversation {
 		self.resolve_unsettled();
 		self.fill_gap();
 		self.deliver();
+	}
+
+	/// What the app knows of the conversation, its entries and whether there are more above, whatever shows meanwhile.
+	fn known(&self) -> (&[Entry], bool) {
+		self.known.as_ref().map_or((&self.entries, self.has_more), |known| (&known.entries, known.has_more))
+	}
+
+	/// Shows the file's page while the computer asks the session, which can take long when it is busy. A page of another
+	/// conversation does not show, nor one the app does not know yet: whether it goes there, the session tells, and what
+	/// is written meanwhile must be for what shows.
+	fn show_early(&mut self) {
+		let is_ours = self.session_id.is_some() && self.status.session_id == self.session_id;
+		let Some(early) = self.early.as_ref().filter(|early| is_ours && !early.entries.is_empty()) else { return self.hide_early() };
+		let known = self.known.take().unwrap_or_else(|| Known { entries: self.entries.clone(), has_more: self.has_more });
+		let mut entries = if early.reset { Vec::new() } else { known.entries.clone() };
+		for entry in &early.entries {
+			put(&mut entries, entry.clone());
+		}
+		self.has_more = if early.reset { early.has_more } else { known.has_more };
+		self.known = Some(known);
+		// What was heard of a reply before the connection broke: the page has it whole, or is of another turn.
+		self.set_reply(None);
+		self.changes.push(Change::Entries(entries.clone()));
+		self.set_entries(entries, 0);
+	}
+
+	/// What the app knows is what it has again: the session's own answer is read against that. The app draws what came of
+	/// both at once.
+	fn hide_early(&mut self) {
+		let Some(known) = self.known.take() else { return };
+		self.has_more = known.has_more;
+		self.changes.push(Change::Entries(known.entries.clone()));
+		self.set_entries(known.entries, 0);
 	}
 
 	/// What a snapshot brings, in place of what shows or after it.
@@ -1149,7 +1201,7 @@ impl Conversation {
 			&& was_id == id
 		{
 			let from = was.iter().zip(items).take_while(|(was, now)| was == now).count();
-			self.changes.push(Change::Items { row: first + same, from, items: items[from..].to_vec(), summary: summary(items) });
+			self.changes.push(Change::Items { row: first + same, from, items: items[from..].to_vec(), tally: Tally::of(items) });
 			kept += 1;
 		}
 		let told: Vec<Row> = rows.split_off(kept);
@@ -1183,14 +1235,7 @@ impl Conversation {
 			{
 				gone.push(call.clone());
 			}
-			// The snapshot and the first frames after it can both carry an entry.
-			match next.iter().rposition(|known| known.id == entry.id) {
-				Some(known) => {
-					changed = changed.min(known);
-					next[known] = entry;
-				}
-				None => next.push(entry),
-			}
+			changed = changed.min(put(&mut next, entry));
 		}
 		self.set_entries(next, changed);
 		if !gone.is_empty() {
@@ -1347,8 +1392,44 @@ impl Conversation {
 			return true;
 		}
 		let Some(first) = self.entries.first().map(|entry| entry.id.clone()) else { return false };
-		let command = GetHistoryPageCommand { before: Some(first.clone()), limit: Some(30), compact: Some(true) };
+		// What waits to be found in a gap is found by its entry: nothing of it is kept back.
+		let command = GetHistoryPageCommand { before: Some(first.clone()), limit: Some(30), compact: Some(true), tallies: self.gap.is_none().then_some(true), from: None, to: None };
 		self.loading_older = Some(self.call(Purpose::History { first, requests: request.into_iter().collect() }, Command::History(command)));
+		true
+	}
+
+	/// Loads the steps of the stretch `from` that the computer kept back, once the reader opens it: the last of them where
+	/// there are many, the rest again as a stretch. `request` is answered once they are there, or at once when there are
+	/// none to load.
+	pub fn unfold(&mut self, from: &str, request: String) {
+		self.input(|this| {
+			let to = this.entries.iter().find(|entry| entry.id == from).and_then(|entry| entry.to.clone());
+			// While the computer asks the session, it reads the conversation of the page it told: the one that shows, or none.
+			let is_read = this.is_current && (!this.is_asking() || this.known.is_some());
+			let Some(to) = to.filter(|_| is_read) else { return this.answer_request(request, Outcome::Done(false)) };
+			let same = |purpose: &&mut Purpose| matches!(purpose, Purpose::Steps { from: asked, to: until, .. } if asked == from && *until == to);
+			if let Some(Purpose::Steps { requests, .. }) = this.purposes.values_mut().find(same) {
+				return requests.push(request);
+			}
+			let command = GetHistoryPageCommand { before: None, limit: None, compact: Some(true), tallies: Some(true), from: Some(from.to_owned()), to: Some(to.clone()) };
+			this.call(Purpose::Steps { from: from.to_owned(), to, requests: vec![request] }, Command::History(command));
+		});
+	}
+
+	/// Puts the steps in the place of their stretch, where it still stands (in what shows alone, while the computer asks
+	/// the session); false when these are not its steps, as from a
+	/// computer that does not know stretches.
+	fn unfolded(&mut self, from: &str, to: &str, steps: &HistoryPage) -> bool {
+		let Some(at) = self.entries.iter().position(|entry| entry.id == from && entry.to.as_deref() == Some(to)) else { return false };
+		let steps: Vec<Entry> = steps.entries.iter().filter_map(Entry::from_json).collect();
+		let last = steps.iter().rev().find(|entry| entry.role() != Some("toolResult"));
+		if steps.first().is_none_or(|entry| entry.id != from) || last.is_none_or(|entry| entry.to.as_deref().unwrap_or(&entry.id) != to) {
+			return false;
+		}
+		let mut entries = std::mem::take(&mut self.entries);
+		entries.splice(at..=at, steps);
+		self.changes.push(Change::Entries(entries.clone()));
+		self.set_entries(entries, at);
 		true
 	}
 
@@ -1362,7 +1443,7 @@ impl Conversation {
 
 	/// The page above `first`.
 	fn older(&mut self, first: &str, page: HistoryPage) {
-		if self.entries.first().map(|entry| entry.id.as_str()) != Some(first) {
+		if self.known.is_some() || self.entries.first().map(|entry| entry.id.as_str()) != Some(first) {
 			return;
 		}
 		let older: Vec<Entry> = page.entries.iter().filter_map(Entry::from_json).collect();
@@ -1424,14 +1505,15 @@ impl Conversation {
 			}
 			return None;
 		};
-		if self.is_copy_closed || !(self.is_kept || !self.entries.is_empty() || !self.outbox.is_empty()) {
+		if self.is_copy_closed || !(self.is_kept || !self.known().0.is_empty() || !self.outbox.is_empty()) {
 			return None;
 		}
 		self.is_kept = true;
-		let start = self.entries.len().saturating_sub(ENTRIES);
+		let (entries, has_more) = self.known();
+		let start = kept_from(entries);
 		let kept = Kept {
-			entries: self.entries[start..].to_vec(),
-			has_more: self.has_more || start > 0,
+			entries: entries[start..].to_vec(),
+			has_more: has_more || start > 0,
 			leaf: self.leaf.clone(),
 			outbox: self.outbox.clone(),
 			gap: self.gap.clone(),
@@ -1541,4 +1623,19 @@ fn agents_anew(old: &[FollowAgent], new: &[FollowAgent]) -> Option<Change> {
 	let mut told = old.to_vec();
 	by_change(&mut told, &mut was.clone(), put.clone(), &gone);
 	if told == new { Some(Change::Agents { put, gone }) } else { Some(Change::AllAgents(new.to_vec())) }
+}
+
+/// Puts an entry in the place of the one with its id, or at the end; where it stands. A snapshot and the first frames
+/// after it can both carry one.
+fn put(entries: &mut Vec<Entry>, entry: Entry) -> usize {
+	match entries.iter().rposition(|known| known.id == entry.id) {
+		Some(at) => {
+			entries[at] = entry;
+			at
+		}
+		None => {
+			entries.push(entry);
+			entries.len() - 1
+		}
+	}
 }

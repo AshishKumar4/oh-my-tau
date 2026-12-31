@@ -16,7 +16,7 @@ use crate::look;
 use crate::settings::Settings;
 use crate::closing::Closing;
 use crate::new::Kind;
-use crate::sidebar::{Act, Entry, Sidebar};
+use crate::sidebar::{Act, Entry, OnAct, OnName, Sidebar};
 use crate::{accounts, new, palette, prefs};
 
 pub struct Window {
@@ -73,7 +73,7 @@ impl Window {
 		let window = adw::ApplicationWindow::builder().application(app).title("Omoi").default_width(1320).default_height(860).build();
 		window.add_css_class("omoi");
 		let window_holder: Rc<RefCell<Option<std::rc::Weak<Window>>>> = Rc::default();
-		let on_act: Rc<dyn Fn(&Entry, Act)> = {
+		let on_act: OnAct = {
 			let holder = window_holder.clone();
 			Rc::new(move |entry: &Entry, act: Act| {
 				if let Some(window) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
@@ -101,7 +101,15 @@ impl Window {
 			let split = split.clone();
 			Rc::new(move || split.set_show_sidebar(true))
 		};
-		let sidebar = Sidebar::new(on_act, on_new, on_usage, show_full);
+		let on_name: OnName = {
+			let holder = window_holder.clone();
+			Rc::new(move |entry, name| {
+				if let Some(window) = holder.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+					window.name(entry, name);
+				}
+			})
+		};
+		let sidebar = Sidebar::new(on_act, on_name, on_new, on_usage, show_full);
 		let closing = Closing::new(&toasts, &sidebar);
 		let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
 		content.append(&sidebar.slim);
@@ -438,6 +446,16 @@ impl Window {
 			}
 			Act::Close => self.closing.close(entry),
 		}
+	}
+
+	/// A row named anew: its window, and the session itself where it can take it.
+	fn name(self: &Rc<Self>, entry: &Entry, name: String) {
+		let (weak, entry) = (Rc::downgrade(self), entry.clone());
+		glib::spawn_future_local(async move {
+			if let (Err(failure), Some(window)) = (entry.computer.name_row(&entry.row, &name).await, weak.upgrade()) {
+				window.toast(&format!("{} was not renamed: {failure}", entry.row.name));
+			}
+		});
 	}
 
 	/// What is left of every account of the computer with the keys, and the ways to change which one sessions use.

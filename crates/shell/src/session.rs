@@ -969,15 +969,11 @@ impl Driver {
 			.install([stdio.stdin, stdio.stdout, stdio.stderr], text_capture);
 		self.shell.reset_root_stdio(&mut self.host);
 		self.children.set_active(true);
-		// What the command holds in this process is metered; past its line,
-		// it is ended as a cancellation would end it.
+		// What the command holds in this process is metered; past its line, it
+		// is ended at the engine's next operation, in a turn that may take long.
 		let meter = {
-			let cancel = Arc::clone(&cancel);
-			let bell = Waker::from(Arc::clone(&self.bell));
-			Meter::register(move || {
-				cancel.0.fetch_max(CancelLevel::KILL, Ordering::AcqRel);
-				bell.wake_by_ref();
-			})
+			let control = self.shell.control();
+			Meter::register(move || control.cancel(Signal::Kill))
 		};
 		let mut applied = 0;
 		let status = loop {
@@ -1011,7 +1007,8 @@ impl Driver {
 				Step::Idle => break 1,
 			}
 		};
-		if applied > 0 {
+		let memory = meter.finish();
+		if applied > 0 || memory.is_some() {
 			// A cancel that raced the run's natural end is still pending:
 			// apply it now (it ends the background jobs this run started
 			// too), not at the start of the next command.
@@ -1036,7 +1033,6 @@ impl Driver {
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
-		let memory = meter.ended();
 		let _ = reply.send(RunOutcome {
 			status,
 			// Ended by the guard, not by its caller.

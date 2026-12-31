@@ -19,6 +19,8 @@ pub struct HomeListed {
 	pub place:   String,
 	/// Epoch ms since when it is as it is.
 	pub since:   f64,
+	/// The quiet line under a session: what it asks, what it does now, or what it is about.
+	pub quiet:   String,
 	/// The window it runs in, or is.
 	pub window:  Option<String>,
 	/// The pane Home shows and opens of it: the session's, or the one that was active in the window.
@@ -45,6 +47,7 @@ pub fn home_rows(sessions: String, windows: String, home: Option<String>) -> Res
 		.into_iter()
 		.map(|row| HomeListed {
 			section: section(row.section).to_owned(),
+			quiet: row.quiet_line(),
 			window: row.terminal.map(|terminal| terminal.id),
 			pane: row.pane.map(|pane| pane.id),
 			key: row.key,

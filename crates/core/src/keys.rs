@@ -104,6 +104,7 @@ pub struct Written {
 
 struct Word {
 	word: String,
+	start: usize,
 	end: usize,
 	/// Nothing in it was quoted or escaped.
 	bare: bool,
@@ -119,6 +120,7 @@ fn word_at(text: &[char], from: usize) -> Option<Word> {
 	if at >= text.len() {
 		return None;
 	}
+	let start = at;
 	let (mut word, mut bare) = (String::new(), true);
 	while let Some(&char) = text.get(at).filter(|char| **char != ' ') {
 		match char {
@@ -153,7 +155,7 @@ fn word_at(text: &[char], from: usize) -> Option<Word> {
 			}
 		}
 	}
-	Some(Word { word, end: at.min(text.len()), bare })
+	Some(Word { word, start, end: at.min(text.len()), bare })
 }
 
 /// The commands of `written`, as `list-keys` writes a key's (`cmd_list_print`): `\;` between them, `\;\;` between
@@ -181,8 +183,7 @@ fn list(text: &[char], at: &mut usize, close: Option<&str>) -> Option<Vec<Writte
 		let Some(next) = word_at(text, *at) else {
 			return (close.is_none() && end(&mut commands, &mut args, from, text.len(), group)).then_some(commands);
 		};
-		let start = text[before..].iter().position(|char| !char.is_whitespace()).map_or(before, |offset| before + offset);
-		let raw: String = text[start..next.end].iter().collect();
+		let raw: String = text[next.start..next.end].iter().collect();
 		*at = next.end;
 		if next.bare && Some(next.word.as_str()) == close {
 			return end(&mut commands, &mut args, from, before, group).then_some(commands);

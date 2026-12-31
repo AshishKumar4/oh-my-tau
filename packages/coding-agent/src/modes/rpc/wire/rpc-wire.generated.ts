@@ -891,6 +891,8 @@ export interface FollowStatus {
 	agents?: FollowAgent[];
 	/** For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list. */
 	agentsGone?: string[];
+	/** How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it. */
+	jobs?: number;
 	usageLimit?: UsageLimitState;
 	/** US dollars, to the cent. */
 	cost?: number;
@@ -1365,6 +1367,8 @@ export interface ReadyEvent {
 	supportsSupervision?: boolean;
 	/** `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it. */
 	supportsRemoveWaitingMessage?: boolean;
+	/** `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true. */
+	supportsNaming?: boolean;
 	/** `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit. */
 	supportsEditQueuedMessage?: boolean;
 }
@@ -2172,6 +2176,11 @@ export interface GetHistoryPageParams {
 	limit?: number;
 	/** Entries as a phone draws them; `get_entry` has the whole one. */
 	compact?: boolean;
+	/** Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to. */
+	tallies?: boolean;
+	/** With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many. */
+	from?: string;
+	to?: string;
 }
 
 export interface GetEntryParams {
@@ -2183,6 +2192,8 @@ export interface FollowParams {
 	limit?: number;
 	/** Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`. */
 	early?: boolean;
+	/** As of `get_history_page`, for the page and every later one of this follow. */
+	tallies?: boolean;
 }
 
 export interface SetTodosParams {
@@ -2411,6 +2422,11 @@ export interface SetSessionNameParams {
 	name: string;
 }
 
+export interface NameSessionParams {
+	name: string;
+	sessionId?: string;
+}
+
 export interface HandoffParams {
 	customInstructions?: string;
 }
@@ -2572,6 +2588,7 @@ export interface RpcWireCommands {
 	get_branch_messages: { params: undefined; result: GetBranchMessagesResult };
 	get_last_assistant_text: { params: undefined; result: GetLastAssistantTextResult };
 	set_session_name: { params: SetSessionNameParams; result: undefined };
+	name_session: { params: NameSessionParams; result: undefined };
 	handoff: { params: HandoffParams; result: HandoffResult | null };
 	get_messages: { params: undefined; result: GetMessagesResult };
 	get_messages_page: { params: GetMessagesPageParams; result: MessagesPage };

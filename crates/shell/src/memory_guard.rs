@@ -6,29 +6,32 @@
 //! last lines, `tac`, a line with no end), shell code building a value. A
 //! source without end takes the whole session down.
 //!
-//! So each command that has such a part (a capture, a builtin task, a turn the
-//! engine had to yield) is [`Meter`]ed: when the part begins, the meter takes
-//! the process's anonymous memory and its line, the growth it may reach: half
-//! of what this process could still take then
-//! ([`omp_builtins::memory::available`]), never less than 1 GiB. While any
-//! metered command runs, one thread samples the process every 100 ms. Once the
-//! memory passes a command's line, the youngest command that holds something
-//! in the engine is ended, as its cancellation would end it, and says so; the
-//! next youngest only if the memory is still past a line after the samples
-//! that follow. A command that only waits for its externals holds nothing and
-//! is never ended. A capture also checks its own size on every write, so a
-//! `$(…)` past its line stops at once.
+//! So each command is [`Meter`]ed: at its first turn in the engine the meter
+//! notes the process's anonymous memory, and once it does work there (a
+//! capture, a builtin task, a turn that yielded or took a whole sample), its
+//! line: the growth it may reach, half of what this process could still take
+//! ([`omp_builtins::memory::available`]), never less than 1 GiB. While such a
+//! command runs, one thread samples the process every 100 ms. Once the memory
+//! passes a command's line, the youngest command that holds something in the
+//! engine is ended, at its next operation, and says so; the next youngest only
+//! if the memory is still past a line after the samples that follow. A command
+//! that only waits for its externals holds nothing and is never ended. A
+//! capture also checks its own size on every write, so a `$(…)` past its line
+//! stops at once.
 //!
-//! Nothing below a line changes; the cost is a registration per command, a
-//! thread-local per engine turn, and, for a metered command only, the reads
-//! at its start and one of `/proc/self/statm` per sample. Off Linux nothing is
-//! metered.
+//! One operation that alone takes more than is left (a value of gigabytes
+//! doubled) runs between two samples and is not stopped.
+//!
+//! Nothing below a line changes; the cost is a registration and one read of
+//! `/proc/self/statm` per command, a thread-local per engine turn, and, while
+//! commands work in the engine, one more such read per sample. Off Linux
+//! nothing is metered.
 
 use std::{
 	cell::RefCell,
 	sync::{
 		Arc, LazyLock, OnceLock, Weak,
-		atomic::{AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -57,25 +60,42 @@ pub struct MemoryEnd {
 /// Where a metered command's line lies.
 #[derive(Clone, Copy, Debug)]
 struct Line {
-	/// The process's anonymous memory when the in-engine part began.
+	/// The process's anonymous memory at the command's first turn.
 	start: u64,
 	/// The growth allowed past it.
 	limit: u64,
+}
+
+/// Whether a command can still be ended for its memory.
+enum Fate {
+	Running,
+	Ended(MemoryEnd),
+	/// Its run is over: ending it now would end what runs next.
+	Over,
 }
 
 /// One command of a session, as the guard sees it.
 pub struct Meter {
 	/// Registration order: the youngest has the highest.
 	seq:      u64,
-	/// Ends the command (its cancellation, at once).
+	/// Ends the command at its next operation.
 	end:      Box<dyn Fn() + Send + Sync>,
-	/// Set when its in-engine part began; unset, it is not sampled.
+	fate:     Mutex<Fate>,
+	/// The process's anonymous memory at its first turn; none where it cannot
+	/// be read.
+	start:    OnceLock<Option<u64>>,
+	/// Set when its in-engine part began; unset, it is watched only while a
+	/// turn of it runs.
 	line:     OnceLock<Line>,
-	ended:    OnceLock<MemoryEnd>,
+	/// The sampler looks at it after the next period.
+	watched:  AtomicBool,
+	/// Engine turns begun, and whether one runs now.
+	turns:    AtomicU64,
+	in_turn:  AtomicBool,
 	/// Engine turns it had to yield: shell code or a read with more to do.
 	yields:   AtomicU64,
-	/// `yields` at the last sample.
-	seen:     AtomicU64,
+	/// `turns` and `yields` at the last sample.
+	seen:     Mutex<(u64, u64)>,
 	/// Builtin tasks of it alive.
 	tasks:    AtomicUsize,
 	/// Captures of it open, and the bytes they took.
@@ -90,10 +110,14 @@ impl Meter {
 		let meter = Arc::new(Self {
 			seq:      SEQ.fetch_add(1, Ordering::Relaxed),
 			end:      Box::new(end),
+			fate:     Mutex::new(Fate::Running),
+			start:    OnceLock::new(),
 			line:     OnceLock::new(),
-			ended:    OnceLock::new(),
+			watched:  AtomicBool::new(false),
+			turns:    AtomicU64::new(0),
+			in_turn:  AtomicBool::new(false),
 			yields:   AtomicU64::new(0),
-			seen:     AtomicU64::new(0),
+			seen:     Mutex::new((0, 0)),
 			tasks:    AtomicUsize::new(0),
 			captures: AtomicUsize::new(0),
 			captured: AtomicU64::new(0),
@@ -108,6 +132,11 @@ impl Meter {
 	/// Make this meter the one engine work on this thread counts towards,
 	/// until the returned guard drops: around a turn of the command's engine.
 	pub fn enter(self: &Arc<Self>) -> Entered {
+		if self.start.get_or_init(anon_bytes).is_some() {
+			self.turns.fetch_add(1, Ordering::Relaxed);
+			self.in_turn.store(true, Ordering::SeqCst);
+			self.watch();
+		}
 		Entered(CURRENT.with(|current| current.replace(Some(Arc::clone(self)))))
 	}
 
@@ -117,48 +146,78 @@ impl Meter {
 		self.engage();
 	}
 
-	/// How the guard ended the command, if it did.
-	pub fn ended(&self) -> Option<MemoryEnd> {
-		self.ended.get().copied()
+	/// The command's run is over: it is ended no more. How the guard ended it,
+	/// if it did.
+	pub fn finish(&self) -> Option<MemoryEnd> {
+		let mut fate = self.fate.lock();
+		match *fate {
+			Fate::Ended(end) => Some(end),
+			Fate::Running | Fate::Over => {
+				*fate = Fate::Over;
+				None
+			},
+		}
 	}
 
-	/// Its in-engine part began: take its line, once, and wake the sampler.
-	fn engage(&self) {
-		if self.line.get().is_some() {
-			return;
-		}
-		let Some(start) = anon_bytes() else {
-			return;
-		};
-		let available = omp_builtins::memory::available()
-			.map_or(0, |bytes| u64::try_from(bytes).unwrap_or(u64::MAX));
-		if self
-			.line
-			.set(Line { start, limit: (available / 2).max(FLOOR) })
-			.is_ok()
-		{
+	fn is_running(&self) -> bool {
+		matches!(*self.fate.lock(), Fate::Running)
+	}
+
+	/// The sampler looks at it after the next period.
+	fn watch(&self) {
+		if !self.watched.swap(true, Ordering::SeqCst) {
 			GUARD.wake();
 		}
 	}
 
-	/// Whether it holds something in the engine now: a builtin task or a
-	/// capture alive, or a turn it yielded since the last sample.
-	fn holds(&self) -> bool {
-		self.tasks.load(Ordering::Relaxed) > 0
-			|| self.captures.load(Ordering::Relaxed) > 0
-			|| self.yields.load(Ordering::Relaxed) != self.seen.load(Ordering::Relaxed)
+	/// It waits: its next turn is watched again. One that began meanwhile saw it
+	/// watched still, and is.
+	fn unwatch(&self) {
+		if !self.in_turn.load(Ordering::SeqCst) {
+			self.watched.store(false, Ordering::SeqCst);
+			if self.in_turn.load(Ordering::SeqCst) {
+				self.watched.store(true, Ordering::SeqCst);
+			}
+		}
 	}
 
-	/// End it: at `now`, the process's anonymous memory.
+	/// Its in-engine part began: take its line, once.
+	fn engage(&self) {
+		let (None, Some(Some(start))) = (self.line.get(), self.start.get().copied()) else {
+			return;
+		};
+		// What it took since its first turn is its own growth, too.
+		let grew = anon_bytes().map_or(0, |now| now.saturating_sub(start));
+		let available = omp_builtins::memory::available()
+			.map_or(0, |bytes| u64::try_from(bytes).unwrap_or(u64::MAX));
+		let limit = (available.saturating_add(grew) / 2).max(FLOOR);
+		if self.line.set(Line { start, limit }).is_ok() {
+			self.watch();
+		}
+	}
+
+	/// One sample of it: whether it works or holds something in the engine now:
+	/// a builtin task or a capture alive, a turn it yielded since the last
+	/// sample, or one that has run since then.
+	fn holds(&self) -> bool {
+		let now = (self.turns.load(Ordering::Relaxed), self.yields.load(Ordering::Relaxed));
+		let seen = std::mem::replace(&mut *self.seen.lock(), now);
+		let is_one_turn = now.0 == seen.0 && self.in_turn.load(Ordering::Relaxed);
+		is_one_turn
+			|| now.1 != seen.1
+			|| self.tasks.load(Ordering::Relaxed) > 0
+			|| self.captures.load(Ordering::Relaxed) > 0
+	}
+
+	/// End it, unless its run is over: at `now`, the process's anonymous
+	/// memory.
 	fn end_at(&self, now: u64) {
 		let Some(line) = self.line.get() else {
 			return;
 		};
-		if self
-			.ended
-			.set(MemoryEnd { grew: now.saturating_sub(line.start), limit: line.limit })
-			.is_ok()
-		{
+		let mut fate = self.fate.lock();
+		if matches!(*fate, Fate::Running) {
+			*fate = Fate::Ended(MemoryEnd { grew: now.saturating_sub(line.start), limit: line.limit });
 			(self.end)();
 		}
 	}
@@ -169,7 +228,10 @@ pub struct Entered(Option<Arc<Meter>>);
 
 impl Drop for Entered {
 	fn drop(&mut self) {
-		CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+		let left = CURRENT.with(|current| current.replace(self.0.take()));
+		if let Some(meter) = left {
+			meter.in_turn.store(false, Ordering::Relaxed);
+		}
 	}
 }
 
@@ -205,7 +267,7 @@ impl CaptureMeter {
 		let Some(meter) = &self.0 else {
 			return true;
 		};
-		if meter.ended.get().is_some() {
+		if !meter.is_running() {
 			return false;
 		}
 		let total = meter.captured.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
@@ -301,19 +363,18 @@ impl Guard {
 		self.engaged.notify_one();
 	}
 
-	/// The metered commands running, oldest first; waits while there are
-	/// none.
-	fn running(&self) -> Vec<Arc<Meter>> {
+	/// The commands to look at after this period; waits while there are none.
+	fn watched(&self) -> Vec<Arc<Meter>> {
 		let mut meters = self.meters.lock();
 		loop {
 			meters.retain(|meter| meter.strong_count() > 0);
-			let running: Vec<Arc<Meter>> = meters
+			let watched: Vec<Arc<Meter>> = meters
 				.iter()
 				.filter_map(Weak::upgrade)
-				.filter(|meter| meter.line.get().is_some() && meter.ended.get().is_none())
+				.filter(|meter| meter.watched.load(Ordering::Relaxed) && meter.is_running())
 				.collect();
-			if !running.is_empty() {
-				return running;
+			if !watched.is_empty() {
+				return watched;
 			}
 			self.engaged.wait(&mut meters);
 		}
@@ -322,34 +383,30 @@ impl Guard {
 	fn sample(&self) {
 		let mut grace = 0;
 		loop {
-			let running = self.running();
+			let watched = self.watched();
 			std::thread::sleep(PERIOD);
 			let Some(now) = anon_bytes() else {
 				return;
 			};
-			let past = running.iter().any(|meter| {
-				meter
-					.line
-					.get()
-					.is_some_and(|line| now > line.start.saturating_add(line.limit))
-			});
-			if !past {
+			let mut youngest: Option<&Arc<Meter>> = None;
+			let mut is_past = false;
+			for meter in &watched {
+				if meter.holds() {
+					meter.engage();
+					youngest = youngest.filter(|other| other.seq > meter.seq).or(Some(meter));
+				}
+				match meter.line.get() {
+					Some(line) => is_past |= now > line.start.saturating_add(line.limit),
+					None => meter.unwatch(),
+				}
+			}
+			if !is_past {
 				grace = 0;
 			} else if grace > 0 {
 				grace -= 1;
-			} else if let Some(youngest) = running
-				.iter()
-				// Still running: its driver holds it too.
-				.filter(|meter| Arc::strong_count(meter) > 1 && meter.holds())
-				.max_by_key(|meter| meter.seq)
-			{
+			} else if let Some(youngest) = youngest {
 				youngest.end_at(now);
 				grace = GRACE;
-			}
-			for meter in &running {
-				meter
-					.seen
-					.store(meter.yields.load(Ordering::Relaxed), Ordering::Relaxed);
 			}
 		}
 	}

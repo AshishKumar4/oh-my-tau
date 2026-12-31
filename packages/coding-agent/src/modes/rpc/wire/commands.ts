@@ -225,6 +225,15 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			"before?": "string",
 			"limit?": "number.integer",
 			"compact?": doc("boolean", "Entries as a phone draws them; `get_entry` has the whole one."),
+			"tallies?": doc(
+				"boolean",
+				"Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.",
+			),
+			"from?": doc(
+				"string",
+				"With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.",
+			),
+			"to?": "string",
 		},
 		result: "HistoryPage",
 	},
@@ -245,6 +254,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 				"boolean",
 				"Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.",
 			),
+			"tallies?": doc("boolean", "As of `get_history_page`, for the page and every later one of this follow."),
 		},
 		result: "FollowSnapshot",
 	},
@@ -489,6 +499,11 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "text",
 	},
 	{ name: "set_session_name", doc: "Rename the session.", params: { name: "string" } },
+	{
+		name: "name_session",
+		doc: "Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation.",
+		params: { name: "string", "sessionId?": "string" },
+	},
 	{
 		name: "handoff",
 		doc: "Hand the conversation off to a fresh session; null when no handoff was produced.",

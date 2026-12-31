@@ -835,11 +835,108 @@ fn a_message_is_neither_lost_nor_sent_twice_unasked() {
 
 // MARK: Asking (CONTRACT 3d) and the gap of a break
 
-/// While the computer asks the session (an early follow), its page from the file is kept unseen: the copy shows, a fork
-/// it tells of takes nothing away, nothing is on disk, nothing goes out and no older page is read. The session's own
+/// A busy session answers late: until then its file's page shows, for the eye alone. Nothing is concluded of it, and
+/// nothing of it is on disk; once the session answered, everything is as if only that answer had come. So it is also
+/// when the connection broke meanwhile, and when the page took the place of what the app had.
+#[test]
+fn a_busy_sessions_page_shows_before_it_answers() {
+	let ids = |conversation: &Conversation| conversation.entries().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
+	let numbered = |id: &str, number: &str| {
+		let mut entry = said(id);
+		entry["message"]["submission"] = json!(number);
+		entry
+	};
+	let told = |entries: Vec<Value>, reset: bool, more: bool, status: Value| json!({"type": "snapshot", "snapshot": {"entries": entries, "reset": reset, "hasMore": more, "leaf": "e8", "status": status}});
+	for (reset, more) in [(false, false), (true, true)] {
+		// One is told at once by the session, one first from the file, and one from the file twice, with a break between.
+		let mut ends = Vec::new();
+		for way in 0..3 {
+			let mut app = App::default();
+			let mut conversation = app.open(1, Some("a"));
+			app.receive(&mut conversation, snapshot(vec![said("e1"), said("e2")], true, true, json!({"sessionId": "a", "taken": []})));
+			let number = app.send(&mut conversation, "waits in line");
+			app.receive(&mut conversation, status(json!({"taken": [{"submission": number, "text": "waits in line"}]})));
+			app.answer(&mut conversation, ack());
+			let copy = app.disk.get("a").cloned();
+			// Half a reply was heard: the page has it whole.
+			app.receive(&mut conversation, json!({"type": "live", "phase": "start", "text": "half of e"}));
+			assert!(conversation.reply().is_some());
+			let mut page = vec![said("e5"), said("e6")];
+			let page_shown: Vec<&str> = if reset { vec!["e5", "e6"] } else { vec!["e1", "e2", "e5", "e6"] };
+			for _ in 0..way {
+				app.receive(&mut conversation, snapshot(page.clone(), reset, more, json!({"sessionId": "a", "asking": true, "title": "Busy", "taken": []})));
+				assert_eq!(ids(&conversation), page_shown);
+				assert!(!conversation.rows().is_empty() && conversation.is_asking() && conversation.reply().is_none());
+				// A message of ours the file has shows once; that it came is not concluded, and nothing is on disk.
+				app.receive(&mut conversation, entry(numbered("e7", &number)));
+				assert!(ids(&conversation).last().map(String::as_str) == Some("e7") && conversation.ours().is_empty());
+				app.run(&mut conversation);
+				assert!(conversation.outbox().len() == 1 && conversation.outbox()[0].taken && app.disk.get("a") == copy.as_ref());
+				if way == 2 {
+					conversation.interrupted();
+					app.run(&mut conversation);
+					assert_eq!(ids(&conversation).last().map(String::as_str), Some("e7"), "it stays in sight");
+					assert!(app.disk.get("a") == copy.as_ref());
+					conversation.follow();
+					app.run(&mut conversation);
+					let (call, Command::Follow(follow)) = app.calls.pop_back().expect("a follow") else { panic!("a follow") };
+					assert_eq!(follow.after.as_deref(), Some("e2"), "what it knows, not what it shows");
+					conversation.answered(call, Ok(Some(json!({"entries": page, "reset": reset, "hasMore": more, "status": {"sessionId": "a", "asking": true}}))));
+				}
+			}
+			// Read with the page where the file told one, else whole: the same in the end.
+			let live = json!({"sessionId": "a", "taken": []});
+			if way == 0 {
+				page.extend([numbered("e7", &number), said("e8")]);
+				app.receive(&mut conversation, told(page, reset, more, live));
+			} else {
+				if way == 2 {
+					app.receive(&mut conversation, entry(numbered("e7", &number)));
+				}
+				app.receive(&mut conversation, told(vec![said("e8")], false, false, live));
+			}
+			app.run(&mut conversation);
+			assert!(conversation.outbox().is_empty(), "its entry came: {:?}", conversation.outbox());
+			assert!(conversation.reply().is_none());
+			let kept = app.kept("a").expect("a copy");
+			let asked: Vec<Command> = app.calls.iter().map(|(_, command)| command.clone()).collect();
+			assert_eq!(conversation.rows(), Row::phases(conversation.turns(), false).as_slice());
+			assert_eq!(kept.entries, conversation.entries());
+			ends.push((ids(&conversation), conversation.has_more(), kept.has_more, kept.leaf, kept.gap, asked));
+		}
+		assert_eq!(ends[0], ends[1], "reset {reset}");
+		assert_eq!(ends[0], ends[2], "reset {reset}, with a break");
+	}
+}
+
+/// Which conversation the session is in is not known yet: its file's page does not show, so that nothing is written for
+/// one and goes to another. And what a save held back does not go out while the computer asks the session again.
+#[test]
+fn nothing_is_written_for_a_page_or_sent_past_the_question() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, None);
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "asking": true})));
+	assert!(conversation.entries().is_empty() && conversation.session_id().is_none());
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "taken": []})));
+	assert!(conversation.entries().len() == 1 && conversation.session_id() == Some("a"));
+
+	app.holds_saves = true;
+	app.send(&mut conversation, "held back by its save");
+	conversation.interrupted();
+	app.run(&mut conversation);
+	app.receive(&mut conversation, snapshot(vec![said("e2")], false, false, json!({"sessionId": "a", "asking": true})));
+	app.write_held(&mut conversation);
+	assert!(app.prompts().is_empty() && conversation.is_asking());
+	app.receive(&mut conversation, snapshot(vec![], false, false, json!({"sessionId": "a", "taken": []})));
+	app.run(&mut conversation);
+	assert_eq!(app.prompts().iter().map(|prompt| prompt.message.as_str()).collect::<Vec<_>>(), ["held back by its save"]);
+}
+
+/// While the computer asks the session (an early follow), a page of another conversation is kept unseen: the copy shows, a
+/// fork it tells of takes nothing away, nothing is on disk, nothing goes out and no older page is read. The session's own
 /// snapshot is read together with that page, once (reviews of the Swift twin, P0 and P1).
 #[test]
-fn while_the_computer_asks_what_comes_is_kept_unseen() {
+fn while_the_computer_asks_another_conversation_is_kept_unseen() {
 	let mut app = App::default();
 	let mut conversation = app.open(1, Some("a"));
 	app.receive(&mut conversation, snapshot(vec![said("e1")], true, true, json!({"sessionId": "a", "taken": []})));
@@ -1717,11 +1814,11 @@ fn the_rows_are_told_from_the_first_that_changed() {
 				}
 				_ => {}
 			}
-			let summary = if let Change::Items { row, summary, .. } = &change { Some((*row, summary.clone())) } else { None };
+			let tally = if let Change::Items { row, tally, .. } = &change { Some((*row, tally.clone())) } else { None };
 			take_rows(&mut shown, vec![change]);
-			if let Some((row, summary)) = summary {
+			if let Some((row, tally)) = tally {
 				let Row::Work { items, .. } = &shown[row] else { panic!("items of a phase, at {row}") };
-				assert_eq!(summary, crate::rows::summary(items));
+				assert_eq!(tally, Tally::of(items));
 			}
 		}
 		let entries: Vec<Entry> = conversation.entries().to_vec();
@@ -1827,4 +1924,114 @@ fn a_kept_copy_opens_with_its_rows() {
 	app.receive(&mut again, entry(said("e3")));
 	let told: Vec<usize> = again.changes().into_iter().filter_map(|change| if let Change::Rows { from, .. } = change { Some(from) } else { None }).collect();
 	assert_eq!(told, [3], "only the new row");
+}
+
+/// Hours of steps between two words come as one entry each: the list shows them as it shows the steps themselves, and
+/// opening one puts the steps in its place, the last of them first where there are many.
+#[test]
+fn steps_kept_back_read_as_the_steps_do_and_open_to_them() {
+	let call = |n: usize, tool: &str, arguments: Value| {
+		json!({"type": "message", "id": format!("c{n}"), "timestamp": format!("2026-12-31T05:{:02}:{:02}.000Z", n / 60, n % 60), "message": {"role": "assistant", "cost": 0.25,
+			"content": [{"type": "thinking", "thinking": "Next"}, {"type": "toolCall", "id": format!("k{n}"), "name": tool, "arguments": arguments}]}})
+	};
+	let result = |n: usize, failed: bool, details: Value| {
+		json!({"type": "message", "id": format!("r{n}"), "timestamp": format!("2026-12-31T05:{:02}:{:02}.500Z", n / 60, n % 60),
+			"message": {"role": "toolResult", "toolCallId": format!("k{n}"), "toolName": "x", "isError": failed, "content": [], "details": details}})
+	};
+	let steps = |range: std::ops::Range<usize>| {
+		range.flat_map(|n| match n % 5 {
+			0 => [call(n, "edit", json!({"path": format!("/x/{}.rs", n % 3)})), result(n, false, json!({"changes": [{"path": format!("/x/{}.rs", n % 3), "diff": "+1|a", "added": 1, "removed": 2}]}))],
+			1 => [call(n, "wait", json!({})), result(n, false, json!({}))],
+			_ => [call(n, "bash", json!({"command": "ls"})), result(n, n % 7 == 0, json!({"ms": 400}))],
+		})
+	};
+	let prompt = |id: &str| json!({"type": "message", "id": id, "timestamp": "2026-12-31T05:00:00.000Z", "message": {"role": "user", "content": [{"type": "text", "text": "Go on"}]}});
+	let text = |id: &str| json!({"type": "message", "id": id, "timestamp": "2026-12-31T05:59:00.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Here is what I found."}]}});
+	let question = [call(900, "ask", json!({"question": "Which?"})), result(900, false, json!({}))];
+	let stopped = json!({"type": "message", "id": "stopped", "message": {"role": "assistant", "content": [], "stopReason": "aborted"}});
+	let mut whole = vec![prompt("u1")];
+	whole.extend(steps(0..40));
+	whole.push(text("t1"));
+	whole.extend(steps(40..43));
+	whole.push(text("t2"));
+	whole.extend(steps(43..60));
+	whole.extend(question);
+	whole.extend(steps(60..80));
+	whole.push(stopped);
+	whole.push(prompt("u2"));
+	whole.extend(steps(80..95));
+	let entries: Vec<Entry> = whole.iter().map(|entry| serde_json::from_value(entry.clone()).expect("an entry")).collect();
+	let folded = |entries: &[Entry]| {
+		let mut page = entries.to_vec();
+		for stretch in crate::tally::stretches(entries).into_iter().rev() {
+			page.splice(stretch.first..stretch.first + stretch.count, [stretch.entry]);
+		}
+		page
+	};
+	let page = folded(&entries);
+	assert_eq!(page.iter().filter(|entry| entry.tally.is_some()).count(), 4, "each long stretch, and not the short one: {page:?}");
+	/// What a reader sees of the list while its phases are closed.
+	fn seen(rows: &[Row]) -> Vec<(String, Option<Tally>)> {
+		rows.iter().map(|row| (row.id(), if let Row::Work { items, .. } = row { Some(Tally { cost: 0.0, ..Tally::of(items) }) } else { None })).collect()
+	}
+	let turns = Turn::turns(&page);
+	assert_eq!(seen(&Row::phases(&turns, false)), seen(&Row::phases(&Turn::turns(&entries), false)));
+	assert_eq!(turns.iter().map(|turn| turn.cost).collect::<Vec<_>>(), Turn::turns(&entries).iter().map(|turn| turn.cost).collect::<Vec<_>>());
+
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let json_of = |entries: &[Entry]| entries.iter().map(|entry| serde_json::to_value(entry).expect("JSON")).collect::<Vec<_>>();
+	app.receive(&mut conversation, snapshot(json_of(&page), true, false, json!({"sessionId": "a"})));
+	assert_eq!(conversation.entries(), page, "it comes over the wire as it was made");
+	let mut opened = 0;
+	while let Some(kept) = conversation.entries().iter().rev().find(|entry| entry.tally.is_some()).cloned() {
+		let place = |id: &str| entries.iter().position(|entry| entry.id == id).expect("in the conversation");
+		conversation.unfold(&kept.id, "open".into());
+		app.run(&mut conversation);
+		let (_, Command::History(asked)) = app.calls.back().expect("a call") else { panic!("a page of steps") };
+		assert_eq!((asked.from.as_deref(), asked.to.as_ref()), (Some(kept.id.as_str()), kept.to.as_ref()));
+		// The results of its last message follow the entry it ends with.
+		let mut end = place(kept.to.as_deref().expect("where it ends")) + 1;
+		while entries.get(end).is_some_and(|entry| entry.role() == Some("toolResult")) {
+			end += 1;
+		}
+		let range = &entries[place(&kept.id)..end];
+		// As many as a page has: the rest stays a stretch.
+		let late = range.len().saturating_sub(20);
+		let answer: Vec<Entry> = folded(&range[..late]).into_iter().chain(range[late..].iter().cloned()).collect();
+		app.answer(&mut conversation, Ok(json!({"entries": json_of(&answer), "leafId": null, "hasMore": false})));
+		assert!(conversation.changes().contains(&Change::Answered { request: "open".into(), outcome: Outcome::Done(true) }));
+		assert_eq!(seen(conversation.rows()), seen(&Row::phases(&Turn::turns(&entries), false)));
+		opened += 1;
+	}
+	assert!(opened > 4);
+	assert_eq!(conversation.entries(), entries);
+
+	// Asked for twice, they come once; and what is no answer to it, as an older computer's newest page, changes nothing.
+	app.receive(&mut conversation, snapshot(json_of(&page), true, false, json!({"sessionId": "a"})));
+	let kept = page.iter().find(|entry| entry.tally.is_some()).expect("a stretch");
+	conversation.unfold(&kept.id, "one".into());
+	conversation.unfold(&kept.id, "two".into());
+	app.run(&mut conversation);
+	assert_eq!(app.calls.len(), 1);
+	conversation.changes();
+	app.answer(&mut conversation, Ok(json!({"entries": json_of(&entries[1..]), "leafId": null, "hasMore": false})));
+	let told = conversation.changes();
+	assert!(["one", "two"].iter().all(|request| told.contains(&Change::Answered { request: (*request).into(), outcome: Outcome::Done(false) })), "{told:?}");
+	assert_eq!(conversation.entries(), page);
+	conversation.unfold("c1", "again".into());
+	assert!(conversation.changes().contains(&Change::Answered { request: "again".into(), outcome: Outcome::Done(false) }));
+
+	// A call that still runs stays, for its result to come, as do the thoughts after the last step; and a number of a call
+	// that comes again is another call.
+	let thought = |n: usize| json!({"type": "message", "id": format!("h{n}"), "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "Hm"}]}});
+	let mut live = vec![json!({"type": "message", "id": "w", "message": {"role": "assistant", "content": [{"type": "text", "text": "Look"}, {"type": "toolCall", "id": "k1", "name": "bash", "arguments": {}}]}}), result(1, false, json!({}))];
+	live.extend(steps(0..6));
+	live.push(call(6, "bash", json!({})));
+	live.extend(steps(7..12));
+	live.extend((0..2).map(thought));
+	live.extend([call(50, "wait", json!({})), json!({"type": "message", "id": "r50", "message": {"role": "toolResult", "toolCallId": "k50", "toolName": "wait", "content": []}}), thought(2)]);
+	let live: Vec<Entry> = live.into_iter().map(|entry| serde_json::from_value(entry).expect("an entry")).collect();
+	let ids: Vec<String> = folded(&live).into_iter().map(|entry| entry.to.map_or(entry.id.clone(), |to| format!("{}-{to}", entry.id))).collect();
+	assert_eq!(ids, ["w", "r1", "c0-c5", "c6", "c7-c11", "h0", "h1", "c50", "r50", "h2"]);
 }

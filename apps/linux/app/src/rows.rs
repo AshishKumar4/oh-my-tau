@@ -9,11 +9,12 @@ use gtk::glib;
 use gtk::prelude::*;
 use omoi_core::copy::Image;
 use omoi_core::entry::{Job, Phase};
-use omoi_core::rows::{Row, summary};
+use omoi_core::rows::Row;
 use omoi_core::step::{Kind, Step};
+use omoi_core::tally::Tally;
 use omoi_core::text::{first_line, span, start_of};
 use omoi_core::theme::Tint;
-use omoi_core::turn::{EventKind, Turn, Work};
+use omoi_core::turn::{EventKind, Stretch, Turn, Work};
 
 use crate::chat::Chat;
 use crate::look::{hue_class, own_color};
@@ -70,7 +71,9 @@ pub fn build(row: &Row, context: &RowContext) -> gtk::Widget {
 		Row::Thoughts { id, texts, is_newest } => thoughts(id, &texts.join("\n\n"), *is_newest, context),
 		Row::Text { text, .. } => said(text, context),
 		Row::Work { id, items } => {
-			if let [item] = items.as_slice() {
+			if let [item] = items.as_slice()
+				&& !matches!(item, Work::Kept(_))
+			{
 				item_view(item, context)
 			} else {
 				work(id, items, context)
@@ -298,13 +301,12 @@ fn step_time(step: &Step, line: &gtk::Box) {
 /// Everything done between two pieces of text, on one line; opens to a line for each.
 fn work(id: &str, items: &[Work], context: &RowContext) -> gtk::Widget {
 	let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
-	let steps: Vec<&Step> = items.iter().filter_map(|item| if let Work::Step(step) = item { Some(step) } else { None }).collect();
-	let running_step = steps.iter().rev().find(|step| step.is_running());
-	let (added, removed) = steps.iter().filter_map(|step| step.delta()).fold((0, 0), |(a, r), (added, removed)| (a + added, r + removed));
-	let failed = steps.iter().filter(|step| step.failed).count();
+	let tally = Tally::of(items);
+	let running_step = items.iter().rev().find_map(|item| if let Work::Step(step) = item { step.is_running().then_some(step) } else { None });
+	let (added, removed) = tally.changes.iter().fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed));
 	let is_open = context.is_shown(id);
 	let (button, line) = quiet_line(is_open);
-	let kind = running_step.or(steps.last()).map(|step| step.kind);
+	let kind = running_step.map(|step| step.kind).or(tally.kind());
 	let (name, tint) = kind.map_or(("mail-send-symbolic", Tint::Magenta), kind_icon);
 	line.append(&icon(name, tint));
 	match running_step {
@@ -312,13 +314,13 @@ fn work(id: &str, items: &[Work], context: &RowContext) -> gtk::Widget {
 			line.append(&line_label(&step.title(), &["title", "running"]));
 			line.append(&running());
 		}
-		None => line.append(&line_label(&summary(items), &["title"])),
+		None => line.append(&line_label(&tally.words(), &["title"])),
 	}
 	if added + removed > 0 {
 		line.append(&delta(added, removed));
 	}
-	if failed > 0 {
-		line.append(&line_label(&format!("{failed} failed"), &["failed-count"]));
+	if tally.failed > 0 {
+		line.append(&line_label(&format!("{} failed", tally.failed), &["failed-count"]));
 	}
 	if let Some(start) = running_step.and_then(|step| step.started_at) {
 		line.append(&clock(start));
@@ -337,6 +339,10 @@ fn work(id: &str, items: &[Work], context: &RowContext) -> gtk::Widget {
 	let items = items.to_vec();
 	button.connect_clicked(move |button| {
 		let open = context.turn(&id);
+		// Opened, it shows its newest steps at once.
+		if open && let Some(from) = items.iter().rev().find_map(|item| if let Work::Kept(stretch) = item { Some(&stretch.from) } else { None }) {
+			context.chat.unfold(from);
+		}
 		if open && list.first_child().is_none() {
 			for item in &items {
 				list.append(&item_view(item, &context));
@@ -426,7 +432,18 @@ pub fn item_view(item: &Work, context: &RowContext) -> gtk::Widget {
 		Work::Event(event) => event_view(&event.id, &event.kind, context),
 		Work::Thought { id, text, .. } => thoughts(id, text, false, context),
 		Work::Said { text, .. } => said(text, context),
+		Work::Kept(stretch) => kept(stretch, context),
 	}
+}
+
+/// Steps the computer keeps back: a click brings the last of them.
+fn kept(stretch: &Stretch, context: &RowContext) -> gtk::Widget {
+	let (button, line) = quiet_line(false);
+	line.append(&icon("view-more-horizontal-symbolic", Tint::Faint));
+	line.append(&line_label(&format!("Earlier: {}", stretch.tally.words()), &["title"]));
+	let (chat, from) = (context.chat.clone(), stretch.from.clone());
+	button.connect_clicked(move |_| chat.unfold(&from));
+	button.upcast()
 }
 
 fn face(name: &str) -> gtk::Label {

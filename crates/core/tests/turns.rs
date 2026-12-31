@@ -1,6 +1,7 @@
 use omoi_core::entry::{Change, Entry, Job};
-use omoi_core::rows::{Row, summary};
+use omoi_core::rows::Row;
 use omoi_core::step::Kind;
+use omoi_core::tally::Tally;
 use omoi_core::turn::{EventKind, Prompt, Turn, Work};
 
 fn turns(lines: &str) -> Vec<Turn> {
@@ -55,7 +56,7 @@ fn a_turn_keeps_all_of_its_work_in_order() {
 	let rows = Row::rows(&turns, false, false, |_| false);
 	assert!(matches!(&rows[1], Row::Past { is_open: false, .. }));
 	let Row::Work { items, .. } = &Row::rows(&turns, false, false, |_| true)[4] else { panic!("the work of the turn") };
-	assert_eq!(summary(items), "Read 1 file, ran 1 command, edited 2 files, wrote 1 message, 1 agent finished, 1 job finished, got 1 message");
+	assert_eq!(Tally::of(items).words(), "Read 1 file, ran 1 command, edited 2 files, wrote 1 message, 1 agent finished, 1 job finished, got 1 message");
 }
 
 /// Some models number their calls from zero in each reply.

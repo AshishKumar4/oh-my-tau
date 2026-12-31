@@ -10,6 +10,7 @@ use omoi_core::conversation::{self, BlockKind, Failure, FrameError, InLine, Noti
 use omoi_core::copy::{self, Found, Why};
 use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, NoticeNote, Phase, Source, TodoTask};
 use omoi_core::list::{Section, Sign};
+use omoi_core::tally::{ChangedFile, Done, Tally};
 use omp_rpc::{
 	ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
 	SubagentStatus, TodoItem, TodoPhase, TodoStatus, UsageLimitLowPriority, UsageLimitState, UsageLimitWrapUp,
@@ -18,6 +19,8 @@ use serde_json::{Map, Value};
 
 uniffi::setup_scaffolding!();
 
+#[cfg(test)]
+mod any_text;
 mod look;
 mod notes;
 mod questions;
@@ -25,7 +28,7 @@ mod reading;
 mod terminal;
 mod usage;
 
-use reading::{ReadRow, ReadTurn, TurnWork};
+use reading::{ReadRow, ReadTurn, TurnWork, WorkTally};
 
 // MARK: What the core keeps, as it crosses
 
@@ -57,6 +60,33 @@ pub struct Entry {
 	pub summary: Option<String>,
 	pub model: Option<String>,
 	pub thinking_level: Option<String>,
+	pub to: Option<String>,
+	pub tally: Option<Tally>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Tally {
+	pub id: String,
+	pub done: Vec<Done>,
+	pub failed: i64,
+	pub changes: Vec<ChangedFile>,
+	pub last: Option<String>,
+	pub started_at: Option<f64>,
+	pub ended_at: Option<f64>,
+	pub cost: f64,
+}
+
+#[uniffi::remote(Record)]
+pub struct Done {
+	pub what: String,
+	pub times: i64,
+}
+
+#[uniffi::remote(Record)]
+pub struct ChangedFile {
+	pub path: Option<String>,
+	pub added: i64,
+	pub removed: i64,
 }
 
 #[uniffi::remote(Record)]
@@ -289,6 +319,7 @@ pub struct FollowStatus {
 	pub goal: Option<FollowGoal>,
 	pub agents: Option<Vec<FollowAgent>>,
 	pub agents_gone: Option<Vec<String>>,
+	pub jobs: Option<f64>,
 	pub usage_limit: Option<UsageLimitState>,
 	pub cost: Option<f64>,
 	pub retry: Option<FollowRetry>,
@@ -597,8 +628,8 @@ pub enum Change {
 	Turns { from: u64, turns: Vec<ReadTurn> },
 	/// The rows of the list from `from` on, in place of those there were: from the first that is not as it was.
 	Rows { from: u64, rows: Vec<ReadRow> },
-	/// The phase at `row`, the same phase still, from its item `from` on, and its summary: what a step added to it.
-	Items { row: u64, from: u64, items: Vec<TurnWork>, summary: String },
+	/// The phase at `row`, the same phase still, from its item `from` on, and what all of it adds up to.
+	Items { row: u64, from: u64, items: Vec<TurnWork>, tally: WorkTally },
 	/// What the app asked for under `request` ended so: told once for each request.
 	Answered { request: String, outcome: Outcome },
 }
@@ -624,7 +655,7 @@ impl Change {
 			Core::NotTaken(changes) => Self::NotTaken { changes: changes.into_iter().map(NotTaken::from).collect() },
 			Core::Turns { from, .. } => Self::Turns { from: index(from), turns: core.turns()[from.min(core.turns().len())..].iter().map(ReadTurn::from).collect() },
 			Core::Rows { from, rows } => Self::Rows { from: index(from), rows: rows.iter().map(ReadRow::from).collect() },
-			Core::Items { row, from, items, summary } => Self::Items { row: index(row), from: index(from), items: items.iter().map(TurnWork::from).collect(), summary },
+			Core::Items { row, from, items, tally } => Self::Items { row: index(row), from: index(from), items: items.iter().map(TurnWork::from).collect(), tally: (&tally).into() },
 			Core::Answered { request, outcome } => Self::Answered { request, outcome },
 		}
 	}
@@ -824,6 +855,12 @@ impl Core {
 		self.update(|core| core.load_older(Some(request)))
 	}
 
+	/// Loads the steps the computer keeps back from entry `from` on, the last of them where there are many; `request` is
+	/// answered once they are in their row.
+	pub fn unfold(&self, from: String, request: String) -> Update {
+		self.update(|core| core.unfold(&from, request))
+	}
+
 	// MARK: Keeping
 
 	pub fn saved(&self, save: u64) -> Update {
@@ -1009,6 +1046,27 @@ pub struct Listed {
 	pub sign: Sign,
 	/// The quiet line under it: what it asks, what it does now, or what it is about.
 	pub quiet: String,
+}
+
+/// A folder to start in at once, named as the sidebar names its sessions (crates/core recent.rs).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct QuickStart {
+	pub cwd: String,
+	pub icon: Option<String>,
+	pub name: String,
+	/// Its last conversation, to go on with; none from an older service.
+	pub session_id: Option<String>,
+	pub title: Option<String>,
+}
+
+/// The `most` folders used most of the hub's answer to `recent`, the most used first.
+#[uniffi::export]
+pub fn quick_starts(recent: Vec<u8>, most: u32) -> Result<Vec<QuickStart>, FrameError> {
+	let work: omoi_core::hub::RecentWork = serde_json::from_slice(&recent).map_err(FrameError::of)?;
+	Ok(omoi_core::recent::starts(&work, most as usize)
+		.into_iter()
+		.map(|start| QuickStart { cwd: start.cwd, icon: start.icon, name: start.name, session_id: start.session_id, title: start.title })
+		.collect())
 }
 
 /// The list of every computer given, in the one order of every client (crates/core list.rs); bytes that hold no list

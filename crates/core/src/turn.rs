@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::entry::{Entry, Job, NoticeFile, NoticeNote};
 use crate::step::Step;
+use crate::tally::Tally;
 use crate::text::without_model_tags;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +15,16 @@ pub enum Work {
 	/// Something the model said along the way.
 	Said { id: String, text: String },
 	Event(Event),
+	/// A stretch of work that is on the computer alone, but for what it adds up to.
+	Kept(Stretch),
+}
+
+/// Work the computer keeps back until the reader opens it: its entries from `from` to `to`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stretch {
+	pub from: String,
+	pub to: String,
+	pub tally: Tally,
 }
 
 impl Work {
@@ -22,6 +33,7 @@ impl Work {
 			Work::Thought { id, .. } | Work::Said { id, .. } => id,
 			Work::Step(step) => &step.id,
 			Work::Event(event) => &event.id,
+			Work::Kept(stretch) => &stretch.tally.id,
 		}
 	}
 
@@ -178,7 +190,7 @@ impl Turn {
 
 	/// Where the text after the last step starts: what is left to read once the turn is over. Notices can follow it.
 	pub fn answer_start(&self) -> usize {
-		let done = self.work.iter().rposition(|item| matches!(item, Work::Step(_) | Work::Thought { .. })).map_or(0, |at| at + 1);
+		let done = self.work.iter().rposition(|item| matches!(item, Work::Step(_) | Work::Thought { .. } | Work::Kept(_))).map_or(0, |at| at + 1);
 		let is_said = |item: &Work| matches!(item, Work::Said { .. });
 		if self.work[done..].iter().any(is_said) { done } else { self.work.iter().rposition(is_said).unwrap_or(done) }
 	}
@@ -218,6 +230,12 @@ impl Turn {
 			let last = turns.len() - 1;
 			if let Some(date) = entry.date() {
 				turns[last].ended_at = Some(date);
+			}
+			if let (Some(to), Some(tally)) = (&entry.to, &entry.tally) {
+				turns[last].ended_at = tally.ended_at.or(turns[last].ended_at);
+				turns[last].cost += tally.cost;
+				turns[last].work.push(Work::Kept(Stretch { from: entry.id.clone(), to: to.clone(), tally: tally.clone() }));
+				continue;
 			}
 			if role == Some("assistant") {
 				turns[last].cost += entry.message.as_ref().and_then(|message| message.cost).unwrap_or(0.0);

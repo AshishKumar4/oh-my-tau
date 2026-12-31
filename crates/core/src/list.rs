@@ -85,7 +85,8 @@ impl ListRow {
 		let line = match self.section {
 			Section::Asks => session.problem.clone().or_else(|| Question::of(session).map(|question| question.title)).or(session.asks.clone()),
 			Section::Replied => session.reply.as_ref().map(|reply| first_line(&reply.text)),
-			Section::Working => session.line.clone().or(session.todo.clone()),
+			Section::Working if session.status == Status::Working => session.line.clone().or(session.todo.clone()),
+			Section::Working => Some(others_working(session)),
 			_ => None,
 		};
 		line.unwrap_or_else(|| self.topic.clone())
@@ -95,6 +96,17 @@ impl ListRow {
 	pub fn about(&self) -> &str {
 		if self.topic.is_empty() { &self.place } else { &self.topic }
 	}
+}
+
+/// It works: its own turn runs, or agents or background commands it started still do.
+fn works(session: &HubSession) -> bool {
+	session.status == Status::Working || session.running_agents > 0 || session.running_jobs > 0
+}
+
+/// What works for it while its own turn rests: `3 agents working, 1 command running`.
+fn others_working(session: &HubSession) -> String {
+	let count = |count: i64, one: &str, doing: &str| (count > 0).then(|| format!("{count} {one}{} {doing}", if count == 1 { "" } else { "s" }));
+	[count(session.running_agents, "agent", "working"), count(session.running_jobs, "command", "running")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 /// Something came of it since the owner last looked.
@@ -124,7 +136,7 @@ pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &
 	// Sessions whose topic is only their folder, by key.
 	let mut only_folder: Vec<String> = Vec::new();
 	for session in sessions {
-		let window = session.tty.as_ref().and_then(|tty| terminals.iter().find(|terminal| terminal.panes.iter().any(|pane| &pane.tty == tty)));
+		let window = session.window_in(terminals);
 		if let Some(window) = window {
 			taken.push(&window.id);
 		}
@@ -137,7 +149,7 @@ pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &
 			Section::Asks
 		} else if session.reply.is_some() {
 			Section::Replied
-		} else if session.status == Status::Working {
+		} else if works(session) {
 			Section::Working
 		} else {
 			Section::Ready
@@ -297,6 +309,30 @@ mod tests {
 		let rows = rows(&sessions, &[], None, None);
 		assert_eq!(pids(&rows), [4, 3, 2, 1, 5]);
 		assert_eq!((rows[1].section, rows[1].since, rows[1].sign(&HashMap::new()), rows[1].quiet_line().as_str()), (Section::Replied, 60.0, Sign::New, "Done."));
+	}
+
+	/// A session works while its own turn runs, and while agents or background commands it started do: its line then
+	/// says which. A question and an unread answer still come first; once they end, it is ready.
+	#[test]
+	fn what_its_agents_and_commands_do_is_work() {
+		let busy = |pid: i64, status: &str, agents: i64, jobs: i64| HubSession { running_agents: agents, running_jobs: jobs, ..session(pid, None, Some("Said last"), status) };
+		let answered = HubSession { reply: Some(Reply { at: 9.0, text: "Done.".into() }), ..busy(5, "idle", 2, 0) };
+		let sessions = [busy(1, "idle", 3, 1), busy(2, "idle", 0, 1), busy(3, "working", 1, 0), busy(4, "idle", 0, 0), answered, busy(6, "asking", 1, 0), busy(7, "idle", 1, 0)];
+		let rows = rows(&sessions, &[], None, None);
+		let shown: Vec<(i64, Section, Sign, String)> = rows.iter().map(|row| (row.session.as_ref().map_or(0, |session| session.pid), row.section, row.sign(&HashMap::new()), row.quiet_line())).collect();
+		let row = |pid: i64, section: Section, sign: Sign, line: &str| (pid, section, sign, line.to_owned());
+		assert_eq!(
+			shown,
+			[
+				row(6, Section::Asks, Sign::Asks, "Said last"),
+				row(5, Section::Replied, Sign::New, "Done."),
+				row(7, Section::Working, Sign::Works, "1 agent working"),
+				row(3, Section::Working, Sign::Works, "Said last"),
+				row(2, Section::Working, Sign::Works, "1 command running"),
+				row(1, Section::Working, Sign::Works, "3 agents working, 1 command running"),
+				row(4, Section::Ready, Sign::New, "Said last"),
+			]
+		);
 	}
 
 	/// Two computers in one list: section by section, computer by computer, each in its own order; only the questions, by

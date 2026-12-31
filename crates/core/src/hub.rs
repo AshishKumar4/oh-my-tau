@@ -69,6 +69,13 @@ pub struct HubSession {
 	pub since: f64,
 	#[serde(default)]
 	pub running_agents: i64,
+	/// Background commands it started and waits on; named services, which never end, are none. Zero from a session of
+	/// an older omp, which does not tell.
+	#[serde(default)]
+	pub running_jobs: i64,
+	/// It takes a name live (`name_session`); one of an older omp takes its window's name when it starts again.
+	#[serde(default)]
+	pub can_name: bool,
 	/// Why its last turn failed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub problem: Option<String>,
@@ -93,6 +100,12 @@ impl HubSession {
 	/// The folder it works in.
 	pub fn folder(&self) -> &str {
 		self.project.rsplit('/').find(|part| !part.is_empty()).unwrap_or(&self.project)
+	}
+
+	/// The tmux window it runs in: the one with a pane on its terminal.
+	pub fn window_in<'a>(&self, terminals: &'a [Terminal]) -> Option<&'a Terminal> {
+		let tty = self.tty.as_ref()?;
+		terminals.iter().find(|terminal| terminal.panes.iter().any(|pane| &pane.tty == tty))
 	}
 
 	pub fn label(&self) -> Title {
@@ -386,9 +399,18 @@ pub struct RecentWork {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecentProject {
 	pub cwd: String,
 	pub at: f64,
+	/// Its sessions, each counting half as much per week since, as the PC weighs uses; 0 from an older service.
+	#[serde(default)]
+	pub uses: f64,
+	/// Its last conversation; none from an older service.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

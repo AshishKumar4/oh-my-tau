@@ -3700,6 +3700,9 @@ pub struct FollowStatus {
 	/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
 	#[serde(rename = "agentsGone", default, skip_serializing_if = "Option::is_none")]
 	pub agents_gone: Option<Vec<String>>,
+	/// How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub jobs: Option<f64>,
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
 	/// US dollars, to the cent.
@@ -4605,6 +4608,9 @@ pub struct ReadyEvent {
 	/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 	#[serde(rename = "supportsRemoveWaitingMessage", default, skip_serializing_if = "Option::is_none")]
 	pub supports_remove_waiting_message: Option<bool>,
+	/// `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true.
+	#[serde(rename = "supportsNaming", default, skip_serializing_if = "Option::is_none")]
+	pub supports_naming: Option<bool>,
 	/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 	#[serde(rename = "supportsEditQueuedMessage", default, skip_serializing_if = "Option::is_none")]
 	pub supports_edit_queued_message: Option<bool>,
@@ -6213,6 +6219,14 @@ pub struct GetHistoryPageParams {
 	/// Entries as a phone draws them; `get_entry` has the whole one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub compact: Option<bool>,
+	/// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
+	/// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6230,6 +6244,9 @@ pub struct FollowParams {
 	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub early: Option<bool>,
+	/// As of `get_history_page`, for the page and every later one of this follow.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6546,6 +6563,13 @@ pub struct GetLastAssistantTextResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetSessionNameParams {
 	pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NameSessionParams {
+	pub name: String,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -7758,6 +7782,14 @@ pub struct GetHistoryPageCommand {
 	/// Entries as a phone draws them; `get_entry` has the whole one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub compact: Option<bool>,
+	/// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
+	/// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub from: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub to: Option<String>,
 }
 
 impl Command for GetHistoryPageCommand {
@@ -7797,6 +7829,9 @@ pub struct FollowCommand {
 	/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub early: Option<bool>,
+	/// As of `get_history_page`, for the page and every later one of this follow.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tallies: Option<bool>,
 }
 
 impl Command for FollowCommand {
@@ -8575,6 +8610,25 @@ pub struct SetSessionNameCommand {
 
 impl Command for SetSessionNameCommand {
 	const NAME: &'static str = "set_session_name";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NameSessionCommand {
+	pub name: String,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+}
+
+impl Command for NameSessionCommand {
+	const NAME: &'static str = "name_session";
 	const TIMEOUT_MS: Option<u64> = None;
 	type Output = ();
 

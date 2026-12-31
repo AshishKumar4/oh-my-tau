@@ -121,6 +121,7 @@ export class SessionClient {
 			supportsSupervision: true,
 			supportsEditQueuedMessage: true,
 			supportsRemoveWaitingMessage: true,
+			supportsNaming: true,
 		});
 		this.#unsubscribe = [
 			ctx.session.subscribe(event => events.forward(event)),

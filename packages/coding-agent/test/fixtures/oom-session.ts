@@ -20,7 +20,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { enterSessionScope, sessionScopePlaced } from "@oh-my-pi/pi-coding-agent/subprocess/session-scope";
+import { enterSessionScope, scopePlaced } from "@oh-my-pi/pi-coding-agent/subprocess/process-scope";
 import { Shell } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -99,7 +99,7 @@ const command = process.argv[2];
 // Placed as `main` places a session, without waiting; the first command, if any, starts at once.
 enterSessionScope();
 const first = command === undefined ? undefined : (await prompt(`RUN: ${command}`)).tool;
-await sessionScopePlaced();
+await scopePlaced();
 tell({ scope, cgroup: fs.readFileSync("/proc/self/cgroup", "utf8").trim().replace(/^0::/, ""), first });
 let buffered = "";
 for await (const chunk of process.stdin) {

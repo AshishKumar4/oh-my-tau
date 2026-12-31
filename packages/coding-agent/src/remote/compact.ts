@@ -48,6 +48,9 @@ const WHOLE: Limits = {
 	images: true,
 };
 const ARGUMENT_CHARS = 240;
+/** What a step far back keeps of a thought, and of what it was asked to do: its line, until the reader opens it. */
+const STEP_THOUGHT = 1_000;
+const STEP_ARGUMENT = 240;
 const BODY_KEYS: Readonly<Record<string, true>> = {
 	command: true,
 	code: true,
@@ -136,6 +139,9 @@ function agyChanges(args: Json, limits: Limits): Json[] | undefined {
 	return edits.length > 0 ? [change(args.Path, edits.join("\n\n"), limits)] : undefined;
 }
 
+/** The argument is the work itself. */
+const isBody = (key: string, tool: unknown): boolean => BODY_KEYS[key] === true || (key === "input" && tool === "eval");
+
 /** What a call was asked to do; an edit's own text is left to the change it or its result carries. */
 function compactToolCall({ id, name, arguments: args }: ToolCall, limits: Limits): Json {
 	if (!isRecord(args)) return { type: "toolCall", id, name, arguments: {} };
@@ -143,9 +149,9 @@ function compactToolCall({ id, name, arguments: args }: ToolCall, limits: Limits
 	const changes = agyChanges(args, limits);
 	if (changes) return { type: "toolCall", id, name, arguments: pick(args, "Path"), changes };
 	const compact = Object.entries(args).map(([key, value]) => {
-		const isBody = BODY_KEYS[key] || (key === "input" && name === "eval");
-		if (isBody && typeof value === "string" && value.length > limits.body) lines = lineCount(value);
-		return [key, compactValue(value, isBody ? limits.body : ARGUMENT_CHARS)];
+		const isWork = isBody(key, name);
+		if (isWork && typeof value === "string" && value.length > limits.body) lines = lineCount(value);
+		return [key, compactValue(value, isWork ? limits.body : ARGUMENT_CHARS)];
 	});
 	return { type: "toolCall", id, name, arguments: Object.fromEntries(compact), lines };
 }
@@ -282,6 +288,44 @@ function jobOutputs(content: string): Map<string, string> {
 		}),
 	);
 }
+
+/**
+ * A compact entry with only the line of each step: what the model and the user said stays whole. What a step put out or
+ * changed is left to the entry itself, which a client asks for when the reader opens the step.
+ */
+export function withStepLines(entry: Json): Json {
+	const { message } = entry;
+	if (!isRecord(message) || !Array.isArray(message.content)) return entry;
+	const isResult = message.role === "toolResult";
+	const content = records(message.content).map(block => {
+		if (block.type === "thinking" && typeof block.thinking === "string") {
+			const { text, elided = 0 } = cut(block.thinking, STEP_THOUGHT);
+			return { ...block, thinking: text, elided: elided + Number(block.elided ?? 0) || undefined };
+		}
+		if (block.type === "toolCall" && isRecord(block.arguments)) {
+			let { lines } = block;
+			const args = Object.entries(block.arguments).map(([key, value]) => {
+				if (typeof value !== "string" || value.length <= STEP_ARGUMENT) return [key, value];
+				if (isBody(key, block.name)) lines ??= lineCount(value);
+				return [key, cut(value, STEP_ARGUMENT).text];
+			});
+			return { ...block, arguments: Object.fromEntries(args), lines, changes: withoutDiffs(block.changes) };
+		}
+		if (isResult && block.type === "text") {
+			const chars = [block.text, block.tail].reduce<number>((sum, text) => sum + String(text ?? "").length, 0);
+			return { type: "text", text: "", elided: chars + Number(block.elided ?? 0) || undefined };
+		}
+		return block;
+	});
+	const details = isRecord(message.details)
+		? { ...message.details, changes: withoutDiffs(message.details.changes) }
+		: undefined;
+	return { ...entry, message: { ...message, content, details } };
+}
+
+/** Files that changed, with how much but not what. */
+const withoutDiffs = (changes: unknown): Json[] | undefined =>
+	Array.isArray(changes) ? records(changes).map(change => ({ ...change, diff: "" })) : undefined;
 
 /** What another agent, a job or the harness told the session. */
 function compactNotice(customType: string, details: unknown, content: string, limits: Limits): Json | undefined {

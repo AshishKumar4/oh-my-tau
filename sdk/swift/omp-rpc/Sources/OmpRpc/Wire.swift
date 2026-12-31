@@ -3678,6 +3678,8 @@ extension Wire {
 		public var agents: [Wire.FollowAgent]?
 		/// For an `early` follow through `omp remote`: the ids of agents a status frame drops from the list.
 		public var agentsGone: [String]?
+		/// How many background commands of its agents run: bash, eval and monitor jobs. Its agents are `agents`; named services, which never end, are none. Older builds omit it.
+		public var jobs: Double?
 		public var usageLimit: Wire.UsageLimitState?
 		/// US dollars, to the cent.
 		public var cost: Double?
@@ -3689,7 +3691,7 @@ extension Wire {
 		/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 		public var asking: Bool?
 
-		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, jobs: Double? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.cwd = cwd
@@ -3708,6 +3710,7 @@ extension Wire {
 			self.goal = goal
 			self.agents = agents
 			self.agentsGone = agentsGone
+			self.jobs = jobs
 			self.usageLimit = usageLimit
 			self.cost = cost
 			self.retry = retry
@@ -3736,6 +3739,7 @@ extension Wire {
 			self.goal = try object.decodeIfPresent(Wire.FollowGoal.self, forKey: "goal")
 			self.agents = try object.decodeIfPresent([Wire.FollowAgent].self, forKey: "agents")
 			self.agentsGone = try object.decodeIfPresent([String].self, forKey: "agentsGone")
+			self.jobs = try object.decodeIfPresent(Double.self, forKey: "jobs")
 			self.usageLimit = try object.decodeIfPresent(Wire.UsageLimitState.self, forKey: "usageLimit")
 			self.cost = try object.decodeIfPresent(Double.self, forKey: "cost")
 			self.retry = try object.decodeIfPresent(Wire.FollowRetry.self, forKey: "retry")
@@ -3764,6 +3768,7 @@ extension Wire {
 			try object.encodeIfPresent(goal, forKey: "goal")
 			try object.encodeIfPresent(agents, forKey: "agents")
 			try object.encodeIfPresent(agentsGone, forKey: "agentsGone")
+			try object.encodeIfPresent(jobs, forKey: "jobs")
 			try object.encodeIfPresent(usageLimit, forKey: "usageLimit")
 			try object.encodeIfPresent(cost, forKey: "cost")
 			try object.encodeIfPresent(retry, forKey: "retry")
@@ -5622,10 +5627,12 @@ extension Wire {
 		public var supportsSupervision: Bool?
 		/// `remove_waiting_message` removes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering it.
 		public var supportsRemoveWaitingMessage: Bool?
+		/// `name_session` names the session live: a terminal session's own socket says so; absent where the command is unknown (an older session). Require exactly true.
+		public var supportsNaming: Bool?
 		/// `edit_queued_message` changes a waiting numbered message: a terminal session's own socket says so; absent where the command is refused (`omp --mode rpc`) or unknown. Require exactly true before offering an edit.
 		public var supportsEditQueuedMessage: Bool?
 
-		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
+		public init(protocolVersion: Int? = nil, supportedProtocolVersions: [Int]? = nil, maxFrameBytes: Int? = nil, maxReassembledFrameBytes: Int? = nil, supportsBashExcludeFromContext: Bool? = nil, supportsSupervision: Bool? = nil, supportsRemoveWaitingMessage: Bool? = nil, supportsNaming: Bool? = nil, supportsEditQueuedMessage: Bool? = nil) {
 			self.protocolVersion = protocolVersion
 			self.supportedProtocolVersions = supportedProtocolVersions
 			self.maxFrameBytes = maxFrameBytes
@@ -5633,6 +5640,7 @@ extension Wire {
 			self.supportsBashExcludeFromContext = supportsBashExcludeFromContext
 			self.supportsSupervision = supportsSupervision
 			self.supportsRemoveWaitingMessage = supportsRemoveWaitingMessage
+			self.supportsNaming = supportsNaming
 			self.supportsEditQueuedMessage = supportsEditQueuedMessage
 		}
 
@@ -5645,6 +5653,7 @@ extension Wire {
 			self.supportsBashExcludeFromContext = try object.decodeIfPresent(Bool.self, forKey: "supportsBashExcludeFromContext")
 			self.supportsSupervision = try object.decodeIfPresent(Bool.self, forKey: "supportsSupervision")
 			self.supportsRemoveWaitingMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsRemoveWaitingMessage")
+			self.supportsNaming = try object.decodeIfPresent(Bool.self, forKey: "supportsNaming")
 			self.supportsEditQueuedMessage = try object.decodeIfPresent(Bool.self, forKey: "supportsEditQueuedMessage")
 		}
 
@@ -5658,6 +5667,7 @@ extension Wire {
 			try object.encodeIfPresent(supportsBashExcludeFromContext, forKey: "supportsBashExcludeFromContext")
 			try object.encodeIfPresent(supportsSupervision, forKey: "supportsSupervision")
 			try object.encodeIfPresent(supportsRemoveWaitingMessage, forKey: "supportsRemoveWaitingMessage")
+			try object.encodeIfPresent(supportsNaming, forKey: "supportsNaming")
 			try object.encodeIfPresent(supportsEditQueuedMessage, forKey: "supportsEditQueuedMessage")
 		}
 	}
@@ -9324,11 +9334,19 @@ extension Wire {
 			public var limit: Int?
 			/// Entries as a phone draws them; `get_entry` has the whole one.
 			public var compact: Bool?
+			/// Through `omp remote`: a long stretch of steps without a word comes as one `steps` entry, `{id, to, tally}`: from the entry of its `id` to `to`, and what it adds up to.
+			public var tallies: Bool?
+			/// With `to`, through `omp remote`: the steps of a stretch, the last of them where there are many.
+			public var from: String?
+			public var to: String?
 
-			public init(before: String? = nil, limit: Int? = nil, compact: Bool? = nil) {
+			public init(before: String? = nil, limit: Int? = nil, compact: Bool? = nil, tallies: Bool? = nil, from: String? = nil, to: String? = nil) {
 				self.before = before
 				self.limit = limit
 				self.compact = compact
+				self.tallies = tallies
+				self.from = from
+				self.to = to
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -9337,6 +9355,9 @@ extension Wire {
 				try object.encodeIfPresent(before, forKey: "before")
 				try object.encodeIfPresent(limit, forKey: "limit")
 				try object.encodeIfPresent(compact, forKey: "compact")
+				try object.encodeIfPresent(tallies, forKey: "tallies")
+				try object.encodeIfPresent(from, forKey: "from")
+				try object.encodeIfPresent(to, forKey: "to")
 			}
 		}
 
@@ -9365,11 +9386,14 @@ extension Wire {
 			public var limit: Int?
 			/// Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.
 			public var early: Bool?
+			/// As of `get_history_page`, for the page and every later one of this follow.
+			public var tallies: Bool?
 
-			public init(after: String? = nil, limit: Int? = nil, early: Bool? = nil) {
+			public init(after: String? = nil, limit: Int? = nil, early: Bool? = nil, tallies: Bool? = nil) {
 				self.after = after
 				self.limit = limit
 				self.early = early
+				self.tallies = tallies
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -9378,6 +9402,7 @@ extension Wire {
 				try object.encodeIfPresent(after, forKey: "after")
 				try object.encodeIfPresent(limit, forKey: "limit")
 				try object.encodeIfPresent(early, forKey: "early")
+				try object.encodeIfPresent(tallies, forKey: "tallies")
 			}
 		}
 
@@ -10166,6 +10191,26 @@ extension Wire {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(name, forKey: "name")
+			}
+		}
+
+		/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation.
+		public struct NameSession: WireCommand {
+			public typealias Response = NoData
+			public static let name = "name_session"
+			public var name: String
+			public var sessionId: String?
+
+			public init(name: String, sessionId: String? = nil) {
+				self.name = name
+				self.sessionId = sessionId
+			}
+
+			public func encode(to encoder: any Encoder) throws {
+				var object = encoder.container(keyedBy: WireKey.self)
+				try object.encode(Self.name, forKey: "type")
+				try object.encode(name, forKey: "name")
+				try object.encodeIfPresent(sessionId, forKey: "sessionId")
 			}
 		}
 

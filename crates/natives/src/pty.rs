@@ -1057,7 +1057,12 @@ fn run_adopted_sync(
 		child_pid: Some(pid),
 		wait: Box::new(move || wait_pid_exit_code(pid)),
 	};
-	drive_pty(io, on_chunk, control_tx, control_rx, ct, handles)
+	// A PTY command a re-executed daemon kept still runs in its group; one
+	// an older daemon started without groups moves into one now, with its
+	// tree; one that runs elsewhere is left there.
+	let group = omp_shell::sys::cgroup::Group::of_kept(pid.unsigned_abs(), "pty");
+	let result = drive_pty(io, on_chunk, control_tx, control_rx, ct, handles)?;
+	Ok(PtyRunResult { ended_for: crate::command_group::ended_for(group.as_deref()), ..result })
 }
 
 /// Blocking `waitpid` for `pid`; a signal death reports exit code 1, as a

@@ -151,6 +151,10 @@ export interface HubSession {
 	/** Epoch ms of the last change of `status`. */
 	since: number;
 	runningAgents: number;
+	/** Background commands it started and waits on; absent for none, and from a session of an older build. */
+	runningJobs?: number;
+	/** It takes a name live (`name_session`); a session of an older build takes its window's name when it starts again. */
+	canName?: boolean;
 	/** Why its last turn failed. */
 	problem?: string;
 	/** The question it asks in its terminal only. */
@@ -748,7 +752,7 @@ export class SessionWatch implements SessionLink {
 
 	/** What a row of the list shows beside the title. */
 	facts(isWorking: boolean): Partial<HubSession> {
-		const { model, contextPercent, cost, todos, agents } = this.#status;
+		const { model, contextPercent, cost, todos, agents, jobs } = this.#status;
 		const tasks = (todos ?? []).flatMap(phase => phase.tasks);
 		const isWriting = this.#phase === "text";
 		return {
@@ -761,6 +765,8 @@ export class SessionWatch implements SessionLink {
 			todos: tasks.length > 0 ? [tasks.filter(isClosedTodo).length, tasks.length] : undefined,
 			todo: tasks.find(task => task.status === "in_progress")?.content,
 			agents: agents?.flatMap(({ id, name, status }) => (status === "running" ? [{ id, name }] : [])),
+			runningJobs: jobs,
+			canName: this.#greeting?.supportsNaming === true || undefined,
 			problem: isWorking ? undefined : this.#problem,
 			asks: isWorking ? this.#asks : undefined,
 		};
