@@ -28,6 +28,14 @@ function tmuxChildren(pid: number): number[] {
 	});
 }
 
+/** Home's clients of tmux, once it started them: a window may show before its own client is there. */
+function clientsOf(pid: number): Promise<number[]> {
+	return until(() => {
+		const found = tmuxChildren(pid);
+		return found.length > 0 ? found : undefined;
+	}, "Home's client of tmux");
+}
+
 describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	keysTest(
 		"takes what is typed, ctrl+c and C-b too, marks a paste as its program asked, takes Home's size and gives it back",
@@ -523,8 +531,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using home = new Home(lab, pty);
 			await home.listing("stopped");
 			await home.open();
-			const clients = tmuxChildren(home.child.pid);
-			expect(clients.length).toBeGreaterThan(0);
+			const clients = await clientsOf(home.child.pid);
 			process.kill(server, "SIGSTOP");
 			try {
 				pty.type("unanswered\r");
@@ -566,8 +573,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			if (rest === "another session stays")
 				await lab.tmux(["new-session", "-d", "-s", "other", "-n", "staying", "--", "cat"]);
 			else await lab.tmux(["set-option", "-s", "exit-empty", "off"]);
-			const clients = tmuxChildren(home.child.pid);
-			expect(clients.length).toBeGreaterThan(0);
+			const clients = await clientsOf(home.child.pid);
 			for (const client of clients) process.kill(client, "SIGSTOP");
 			try {
 				await lab.tmux(["kill-session", "-t", "=work"]);
