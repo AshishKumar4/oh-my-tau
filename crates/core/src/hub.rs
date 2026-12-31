@@ -269,6 +269,7 @@ pub enum TerminalAct {
 	/// Only while it has exactly these panes, each still with its process.
 	Close { terminal: String, panes: Vec<PaneRef> },
 	/// All of its panes but `keep`, only while it has exactly these, each still with its process.
+	#[serde(rename = "closeOthers")]
 	CloseOthers { terminal: String, panes: Vec<PaneRef>, keep: String },
 	/// One tmux command on that pane, through the view open on it; the computer puts in the target.
 	Command { pane: PaneRef, command: String },
@@ -413,6 +414,25 @@ pub struct StartedTerminal {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Each request as the computer reads it (hub.ts, terminals.ts).
+	#[test]
+	fn requests_as_the_computer_reads_them() {
+		let sent = |request: &Request| serde_json::to_value(request).expect("a request");
+		let pane = PaneRef { id: "%1".into(), pid: 7 };
+		assert_eq!(
+			sent(&Request::Terminal(TerminalAct::CloseOthers { terminal: "@1".into(), panes: vec![pane], keep: "%1".into() })),
+			serde_json::json!({"op": "terminal", "do": "closeOthers", "terminal": "@1", "panes": [{"id": "%1", "pid": 7}], "keep": "%1"})
+		);
+		assert_eq!(sent(&Request::Seen { session_id: "s".into(), at: 5.0 }), serde_json::json!({"op": "seen", "sessionId": "s", "at": 5.0}));
+		assert_eq!(sent(&Request::Use { provider: "p".into(), credential_id: 3 }), serde_json::json!({"op": "use", "provider": "p", "credentialId": 3}));
+		assert_eq!(sent(&Request::SignInReply { sign_in: "a".into(), n: 2, text: "t".into() }), serde_json::json!({"op": "signInReply", "signIn": "a", "n": 2, "text": "t"}));
+		assert_eq!(
+			sent(&Request::Add { provider: "p".into(), how: Way::SignIn, accepted: true, own: false, key: None }),
+			serde_json::json!({"op": "add", "provider": "p", "how": "signIn", "accepted": true})
+		);
+		assert_eq!(sent(&Request::End { pid: 1, session_id: Some("s".into()) }), serde_json::json!({"op": "end", "pid": 1, "sessionId": "s"}));
+	}
 
 	#[test]
 	fn a_title_names_its_parts_only_with_an_icon() {
