@@ -1025,7 +1025,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
-			const before = bytesRead();
+			using reads = await readsOf(main);
 			const askedAt = performance.now();
 			open.receive({ type: "follow", id: "follow", early: true });
 			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
@@ -1035,7 +1035,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			expect(data).toMatchObject({ reset: true, status: { sessionId: "conversation-a" } });
 			expect(data.entries.map(entry => entry.id)).toEqual([last.id, "fresh"]);
 			// The newest page of the file at most: no line before it is looked through for the entry it lacks.
-			expect(bytesRead() - before).toBeLessThan(8 << 20);
+			expect(reads.bytes).toBeLessThan(8 << 20);
 			open.close();
 		} finally {
 			link.close();
