@@ -10,6 +10,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	type CommandGroup,
 	killProcessFamily,
 	Process,
 	type PtyRunResult,
@@ -28,7 +29,7 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
-import { noteUnitGroup, settleCommandGroup, unitGroup } from "../subprocess/command-group";
+import { keptCommandGroup, noteUnitGroup, settleCommandGroup, unitGroup } from "../subprocess/command-group";
 import { noteGroupFailure, scopePlaced } from "../subprocess/process-scope";
 import { formatEndedForMemory, type MemoryEnder } from "../tools/details/bash";
 import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
@@ -130,6 +131,11 @@ interface ProcRuntime {
 	pty?: PtySession;
 	/** Detached launch of this daemon image; absent for a re-adopted one. */
 	detached?: { exited: boolean };
+	/**
+	 * The group of a detached unit this daemon restored, no process handle reporting its end: what tells, once it is
+	 * gone, whether the system ended it for memory.
+	 */
+	keptGroup?: CommandGroup;
 	stopRequested: boolean;
 	/** Why the pending stop was requested; becomes `exitReason` when the process exits without its own error. */
 	stopReason?: string;
@@ -2233,7 +2239,9 @@ export class UnitTable {
 		if (launch !== runtime.launch || (runtime.detached && !runtime.detached.exited)) return;
 		const pid = entry.snapshot.pids[0];
 		if (pid !== undefined && isSameProcess(pid, entry.pidStartedAt)) return;
-		await this.#settleProc(entry, launch);
+		const ender = settleCommandGroup(runtime.keptGroup);
+		runtime.keptGroup = undefined;
+		await this.#settleProc(entry, launch, undefined, endedForMemory(ender));
 	}
 
 	async #pollPort(entry: UnitEntry, launch: number, ready: DaemonReadySpec): Promise<void> {
@@ -2275,6 +2283,8 @@ export class UnitTable {
 		runtime.child = undefined;
 		runtime.pty = undefined;
 		runtime.detached = undefined;
+		settleCommandGroup(runtime.keptGroup);
+		runtime.keptGroup = undefined;
 		const snapshot = entry.snapshot;
 		snapshot.pids = [];
 		snapshot.exitedAt = Date.now();
@@ -2552,6 +2562,8 @@ export class UnitTable {
 				logger.warn("Failed to read recovered detached output", { id: stored.id, error: errorMessage(error) });
 			}
 			entry.snapshot.supervised = false;
+			// Its own, not a process it was given to supervise (`adopt`): back in its group, or into one.
+			if (!entry.snapshot.adopted) runtime.keptGroup = keptCommandGroup(pid);
 			// Its clients' leases died with the last daemon: give them time to reconnect and retake them.
 			entry.idleNotBefore = Date.now() + this.#leaseGraceMs;
 			runtime.notify = this.#armNotify(entry);

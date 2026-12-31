@@ -50,12 +50,14 @@ pub fn command_group(kind: String) -> Result<Option<CommandGroup>> {
 	Ok(Group::new(kind).map(|group| CommandGroup { group: Mutex::new(Some(group)) }))
 }
 
-/// The group process `pid` runs in already, one an image of this process
-/// made before it re-executed (a daemon's unit it kept); `null` for one that
-/// runs elsewhere.
+/// The group of a unit's process `pid` this daemon kept across a re-exec:
+/// the one it runs in, or, for one an older daemon ran without a group in
+/// what is now the daemon's leaf, a new one it moves into with its tree.
+/// `null` for one that runs anywhere else (a session that moved into a scope
+/// of its own), which is left where it runs.
 #[napi]
 pub fn command_group_of(pid: u32) -> Option<CommandGroup> {
-	Group::of_process(pid).map(|group| CommandGroup { group: Mutex::new(Some(group)) })
+	Group::of_kept(pid, "unit").map(|group| CommandGroup { group: Mutex::new(Some(group)) })
 }
 
 impl CommandGroup {

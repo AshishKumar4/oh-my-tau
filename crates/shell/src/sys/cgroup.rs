@@ -80,7 +80,7 @@ mod other {
 			Ok(())
 		}
 
-		pub const fn of_process(_pid: u32) -> Option<std::sync::Arc<Self>> {
+		pub const fn of_kept(_pid: u32, _kind: &'static str) -> Option<std::sync::Arc<Self>> {
 			None
 		}
 
@@ -324,26 +324,69 @@ mod linux {
 			}
 		}
 
-		/// The group process `pid` runs in, one of the root's: made by an image
-		/// of this process before it re-executed, for a process it kept. None
-		/// for one that runs elsewhere, or without a root.
-		pub fn of_process(pid: u32) -> Option<Arc<Self>> {
+		/// The group of a process `pid` this one kept across a re-exec: the
+		/// root's group it runs in, made by an image before; or, for one in the
+		/// root's leaf (an older image's, which ran it without a group, or
+		/// what followed this process there), a new group of `kind` it moves
+		/// into with every process of its tree in that leaf. None for one that
+		/// runs anywhere else, such as a session that moved into a scope of its
+		/// own: it is left where it runs.
+		pub fn of_kept(pid: u32, kind: &'static str) -> Option<Arc<Self>> {
 			let root = ROOT.get()?;
-			let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-			let own = membership
-				.lines()
-				.find_map(|line| line.strip_prefix("0::"))?;
-			let path = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
-			if path.parent() != Some(root.as_path()) || path.file_name()? == super::LEAF {
+			let path = cgroup_of(pid)?;
+			let leaf = root.join(super::LEAF);
+			// One of the groups made here, `<kind>-<n>`: anything else under the
+			// root is not this process's to take.
+			let made_here = path
+				.file_name()
+				.and_then(|name| name.to_str())
+				.is_some_and(|name| {
+					name
+						.rsplit_once('-')
+						.is_some_and(|(kind, n)| !kind.is_empty() && n.parse::<u64>().is_ok())
+				});
+			if path.parent() == Some(root.as_path()) && made_here {
+				let made = Made::open(path).ok()?;
+				// Made already: its kind names no other.
+				return Some(Arc::new(Self {
+					kind:    "",
+					made:    Mutex::new(Some(Arc::new(made))),
+					failure: OnceLock::new(),
+				}));
+			}
+			if path != leaf {
 				return None;
 			}
-			let made = Made::open(path).ok()?;
-			// Made already: its kind names no other.
-			Some(Arc::new(Self {
-				kind:    "",
-				made:    Mutex::new(Some(Arc::new(made))),
-				failure: OnceLock::new(),
-			}))
+			let group = Self::new(kind)?;
+			group.adopt_tree(pid, &leaf).ok()?;
+			Some(group)
+		}
+
+		/// Move process `pid` and every process of its tree that runs in
+		/// `from` into the group: the leader first, so what it starts later is
+		/// born there; then again until none of the tree is left in `from`.
+		fn adopt_tree(&self, pid: u32, from: &Path) -> io::Result<()> {
+			let made = self
+				.made()
+				.ok_or_else(|| io::Error::other(self.failure().unwrap_or("no group").to_owned()))?;
+			let procs = made.path.join("cgroup.procs");
+			loop {
+				let left: Vec<u32> = tree_of(pid)
+					.into_iter()
+					.filter(|&p| cgroup_of(p).as_deref() == Some(from))
+					.collect();
+				if left.is_empty() {
+					return Ok(());
+				}
+				for p in left {
+					match fs::write(&procs, p.to_string()) {
+						Ok(()) => {},
+						// It exited meanwhile.
+						Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {},
+						Err(error) => return Err(error),
+					}
+				}
+			}
 		}
 
 		/// Move process `pid` into the group, made now if it is not yet: for
@@ -458,6 +501,37 @@ mod linux {
 			fs::read_to_string(self.path.join("cgroup.events"))
 				.is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
 		}
+	}
+
+	/// The directory of the cgroup process `pid` runs in; none once it is
+	/// gone.
+	fn cgroup_of(pid: u32) -> Option<PathBuf> {
+		let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+		let own = membership
+			.lines()
+			.find_map(|line| line.strip_prefix("0::"))?;
+		Some(Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/')))
+	}
+
+	/// Process `pid` and its live descendants, by `/proc`'s children lists.
+	fn tree_of(pid: u32) -> Vec<u32> {
+		let mut tree = vec![pid];
+		let mut at = 0;
+		while let Some(&parent) = tree.get(at) {
+			at += 1;
+			let Ok(tasks) = fs::read_dir(format!("/proc/{parent}/task")) else {
+				continue;
+			};
+			for task in tasks.flatten() {
+				let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+				tree.extend(
+					children
+						.split_whitespace()
+						.filter_map(|child| child.parse::<u32>().ok()),
+				);
+			}
+		}
+		tree
 	}
 
 	fn open(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {

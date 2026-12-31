@@ -53,10 +53,10 @@ export function noteUnitGroup(group: CommandGroup | undefined): void {
 }
 
 /**
- * The group of a unit's process `pid` this daemon kept across a re-exec: the one it runs in, or, for one an older
- * daemon started without groups, a new one it moves into. The daemon's placement settled before.
+ * The group of a unit's process `pid` this daemon kept (`commandGroupOf`): the one it runs in, or one it moves into
+ * with its tree from the daemon's leaf; none for one that runs anywhere else, left there. The daemon's placement
+ * settled before.
  */
 export function keptCommandGroup(pid: number): CommandGroup | undefined {
-	if (process.platform !== "linux") return undefined;
-	return commandGroupOf(pid) ?? joinCommandGroup(pid, "unit");
+	return process.platform === "linux" ? (commandGroupOf(pid) ?? undefined) : undefined;
 }

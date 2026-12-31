@@ -38,6 +38,9 @@ async function descendantsOf(pid: number): Promise<number[]> {
 
 // Started before the move, so it has to go along.
 const child = Bun.spawn(["sleep", "60"]);
+// A unit with a worker of its own, and one that will run elsewhere.
+const tree = Bun.spawn(["sh", "-c", "sleep 60 & wait"]);
+const away = Bun.spawn(["sleep", "60"]);
 // Starts children all the time, the move's included: they have to follow.
 const spawner = Bun.spawn(["sh", "-c", "while :; do sleep 5 & sleep 0.02; done"]);
 try {
@@ -156,16 +159,35 @@ try {
 			fs.chmodSync(root, mode);
 		}
 	}
-	// The daemon re-executed: the same process enters again, and finds its scope, delegated, in place. What it kept
-	// runs in its leaf, a group of none of its units.
-	const again =
-		call === "enter"
-			? {
-					entry: await enterDaemonScope("omp daemon test"),
-					unit: (await cgroupOf(process.pid)).split("/").findLast(part => part.endsWith(".scope")),
-					keptGroup: commandGroupOf(child.pid) === null ? "none" : "one",
-				}
-			: undefined;
+	// The daemon re-executed: the same process enters again, and finds its scope, delegated, in place. A unit it kept
+	// that followed it into its leaf moves into a group of its own with its tree (the worker it started); one that runs
+	// anywhere else (a session that moved into a scope of its own) is left there.
+	let again: object | undefined;
+	if (call === "enter") {
+		const scopeDir = `/sys/fs/cgroup${cgroup.slice(0, cgroup.lastIndexOf("/"))}`;
+		fs.mkdirSync(`${scopeDir}/elsewhere`);
+		fs.writeFileSync(`${scopeDir}/elsewhere/cgroup.procs`, String(away.pid));
+		try {
+			const entered = await enterDaemonScope("omp daemon test");
+			const unitOf = async (pid: number) => (await lastOf(pid))?.replace(/\d+$/, "N");
+			const [worker] = await descendantsOf(tree.pid);
+			const kept = commandGroupOf(tree.pid);
+			again = {
+				entry: entered,
+				unit: (await cgroupOf(process.pid)).split("/").findLast(part => part.endsWith(".scope")),
+				kept: {
+					group: kept === null ? null : "one",
+					leader: await unitOf(tree.pid),
+					worker: await unitOf(worker!),
+				},
+				away: { group: commandGroupOf(away.pid), runs: await lastOf(away.pid) },
+			};
+		} finally {
+			away.kill("SIGKILL");
+			await away.exited;
+			fs.rmdirSync(`${scopeDir}/elsewhere`);
+		}
+	}
 	// A new process of the session, started in its leaf, as `omoi` restarting itself: it finds its scope arranged.
 	const relaunched =
 		call === "relaunch"
@@ -201,6 +223,9 @@ try {
 	);
 } finally {
 	child.kill();
+	for (const pid of await descendantsOf(tree.pid)) process.kill(pid, "SIGKILL");
+	tree.kill("SIGKILL");
+	away.kill("SIGKILL");
 	for (const pid of await descendantsOf(spawner.pid)) process.kill(pid, "SIGKILL");
 	spawner.kill("SIGKILL");
 }
