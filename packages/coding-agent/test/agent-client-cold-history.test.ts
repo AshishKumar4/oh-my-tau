@@ -251,6 +251,10 @@ describe("an agent client's held history", () => {
 		});
 
 		await session.prompt("read the files");
+		// JavaScriptCore scans stacks conservatively: what the frames that ran last still point to is collected once they
+		// have unwound, in a later turn.
+		Bun.gc(true);
+		await Bun.sleep(0);
 		Bun.gc(true);
 
 		expect(outputs).toHaveLength(TOOL_ROUNDS);
