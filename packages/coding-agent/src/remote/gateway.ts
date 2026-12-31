@@ -15,6 +15,7 @@ import { timingSafeEqual } from "node:crypto";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Server, ServerWebSocket } from "bun";
 import { type Hub, type HubClient, readyFrame } from "./hub";
+import { Outbox } from "./outbox";
 import { FRAME_BYTES } from "./view";
 import {
 	type DeviceStore,
@@ -51,6 +52,8 @@ interface Connection {
 	/** Messages sent right after the first one, which is the only attempt a connection gets. */
 	early?: string[];
 	hub?: HubClient;
+	/** What goes out to it, in the order that serves the user, at the pace of its line. */
+	outbox?: Outbox;
 	/** What the phone asks, held until the connections it had before gave back all they held. */
 	held?: string[];
 	/** Settles once what was held went to the client, in its order, before anything of a later connection. */
@@ -123,10 +126,12 @@ export class Gateway {
 					send(phone, { t: "hello", v: PROTOCOL_VERSION, nonce: phone.data.nonce });
 				},
 				message: (phone, message) => this.#onMessage(phone, message.toString()),
-				drain: phone => phone.data.hub?.drained(),
+				drain: phone => phone.data.outbox?.drained(),
+				pong: (phone, data) => phone.data.outbox?.pong(Number(data.toString())),
 				close: phone => {
 					this.#phones.delete(phone);
 					clearTimeout(phone.data.timer);
+					phone.data.outbox?.close();
 					this.#leave(phone);
 				},
 			},
@@ -161,16 +166,24 @@ export class Gateway {
 	}
 
 	/**
-	 * Sends `text` to `phone`; false while more waits than the network takes. Bun drops a frame it cannot take any
-	 * more, and what follows would build on what the phone never had: the connection ends instead.
+	 * The phone's way out: its socket, paced by its pongs. Bun drops a frame it cannot take any more, and what follows
+	 * would build on what the phone never had: the connection ends instead.
 	 */
-	#send(phone: Phone, text: string): boolean {
-		const sent = phone.send(text, true);
-		if (sent === 0 && phone.readyState === WebSocket.OPEN) {
-			logger.warn("A phone's connection took nothing more; it ends", { device: phone.data.device?.id });
-			phone.terminate();
-		}
-		return sent > 0;
+	#outbox(phone: Phone): Outbox {
+		return new Outbox(
+			{
+				send: text => {
+					const sent = phone.send(text, true);
+					if (sent === 0 && phone.readyState === WebSocket.OPEN) {
+						logger.warn("A phone's connection took nothing more; it ends", { device: phone.data.device?.id });
+						phone.terminate();
+					}
+					return sent;
+				},
+				ping: mark => phone.ping(String(mark)),
+			},
+			() => phone.data.hub?.drained(),
+		);
 	}
 
 	/** Offer pairing to one phone; resolves with it, or undefined when nobody paired in time. */
@@ -254,7 +267,9 @@ export class Gateway {
 		if (own.at(-1) !== phone) return phone.close();
 		logger.debug("A phone connected", { device: device.id, isCompressed: phone.data.isCompressed });
 		send(phone, readyFrame());
-		const hub = this.#hub.connect(text => this.#send(phone, text));
+		const outbox = this.#outbox(phone);
+		phone.data.outbox = outbox;
+		const hub = this.#hub.connect((text, stream, merge) => outbox.send(text, stream, merge));
 		phone.data.hub = hub;
 		// Let in at once; what it asks waits until what its connections before held is through: what they typed reaches
 		// a pane before anything of this one, and a size they took is given back first.

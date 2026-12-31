@@ -74,6 +74,7 @@ import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { cut } from "./compact";
 import { OpenSession, runningReply } from "./open-session";
+import { type Merge, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
@@ -181,8 +182,25 @@ function placeOf({ terminal, pane }: Answer): { terminal: string; pane: { id: st
 	return { terminal, pane: { id: pane.id, pid: pane.pid } };
 }
 
-/** Sends to the phone; false while more than the network takes is waiting. */
-type Send = (text: string) => boolean;
+/**
+ * Sends to the phone; false while more than the network takes is waiting. `stream` names what the frame keeps its
+ * order within (a session, a view, the list); with `merge`, a change of a list that still waits takes this one in.
+ */
+export type Send = (text: string, stream: string, merge?: Merge) => boolean;
+
+const mergeSessions = mergeChanges("pid");
+const mergeTerminals = mergeChanges("id");
+
+/** The stream a frame of the hub keeps its order within, and how a waiting change takes a newer one in. */
+function streamOf(frame: Record<string, unknown>): { stream: string; merge?: Merge } {
+	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
+	if (frame.t === "closed") return { stream: `s:${frame.pid}` };
+	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
+	// The whole list is the base the changes after it build on: it is never merged.
+	if (frame.t === "sessions") return { stream: "list", merge: frame.sessions ? undefined : mergeSessions };
+	if (frame.t === "terminals") return { stream: "terminals", merge: mergeTerminals };
+	return { stream: "main" };
+}
 
 /** Sessions one phone may have open at a time. */
 const MAX_OPEN = 8;
@@ -275,8 +293,9 @@ export class HubClient {
 		return ticket;
 	}
 
-	send(frame: object): void {
-		this.#sendText(JSON.stringify(frame));
+	send(frame: Record<string, unknown>): void {
+		const { stream, merge } = streamOf(frame);
+		this.#sendText(JSON.stringify(frame), stream, merge);
 	}
 
 	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
@@ -318,8 +337,8 @@ export class HubClient {
 		return this.#stream.idle();
 	}
 
-	#sendText(text: string): boolean {
-		this.#flowing = this.#send(text);
+	#sendText(text: string, stream: string, merge?: Merge): boolean {
+		this.#flowing = this.#send(text, stream, merge);
 		return this.#flowing;
 	}
 
@@ -437,7 +456,7 @@ export class HubClient {
 		const session = new OpenSession(
 			() => this.#hub.peer(pid),
 			() => this.#hub.link(pid),
-			json => this.#sendText(`{"s":${pid},"f":${json}}`),
+			json => this.#sendText(`{"s":${pid},"f":${json}}`, `s:${pid}`),
 			() => {
 				if (this.#open.get(pid) !== session) return;
 				this.#open.delete(pid);
