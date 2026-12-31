@@ -27,6 +27,8 @@ For macOS (Apple silicon and Intel) and Linux (x64 and arm64, with glibc 2.35 or
 
 What you need: [tmux](https://github.com/tmux/tmux) 3.3 or newer for Home (`brew install tmux`, `sudo apt install tmux`; Ubuntu 22.04 has 3.2, where Home lists your sessions but opens no window), an account with a model provider (Claude, ChatGPT, Gemini, or an API key), and OpenSSH's `ssh-keygen`, which checks the signature (every Mac has it; on Linux it is in `openssh-client`).
 
+A tmux bug to know about, Omoi or not: with `destroy-unattached` on, detaching a session's client from another client (`tmux detach-client -s`) now and then crashes the tmux server, in 3.4 and in 3.6 alike. Detaching with your own key, or closing the terminal, is fine.
+
 ### First steps
 
 1. Type `omoi`. [Home](docs/home.md) opens: every session and terminal of your computer on one screen, in tmux, so they go on when you close the terminal. Press `n` to start a session in a folder. Or, for one session in the current folder, type `omp` (`omoi launch` where `omp` is Oh My Pi's).
