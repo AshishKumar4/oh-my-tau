@@ -298,7 +298,16 @@ impl Conversation {
 	/// Every message of ours the conversation does not show yet, oldest first, with what can be done with it now; those
 	/// the computer's line shows are named there too, by their number.
 	pub fn ours(&self) -> Vec<Ours> {
-		self.outbox.iter().map(|message| Ours { message: message.clone(), editable: self.can_edit(&message.id), can_take_back: self.can_take_back(&message.id) }).collect()
+		// The file's page can show one already; that it came is concluded once the session answered.
+		let shown: HashSet<&str> = match &self.known {
+			Some(_) => self.entries.iter().filter_map(|entry| entry.message.as_ref()?.submission.as_deref()).collect(),
+			None => HashSet::new(),
+		};
+		self.outbox
+			.iter()
+			.filter(|message| !shown.contains(message.id.as_str()))
+			.map(|message| Ours { message: message.clone(), editable: self.can_edit(&message.id), can_take_back: self.can_take_back(&message.id) })
+			.collect()
 	}
 
 	// MARK: Going out
@@ -346,9 +355,10 @@ impl Conversation {
 				self.answer_request(change, Outcome::Done(false));
 				continue;
 			};
-			// The computer stopped following the session while the change was saved: it would not hear it now. The change
-			// never went, and does not wait for an answer that cannot come: its words come back, and the app hears why.
-			if !self.is_current {
+			// The computer stopped following the session while the change was saved, or asks it again: it would not hear it
+			// now. The change never went, and does not wait for an answer that cannot come: its words come back, and the
+			// app hears why.
+			if !self.is_current || self.is_asking() {
 				self.settle_edit(&id, edit, false);
 				self.answer_request(change, Outcome::Failed(Failure::Disconnected.to_string()));
 				continue;
@@ -415,9 +425,10 @@ impl Conversation {
 		true
 	}
 
-	/// The command that sends it, unless the conversation changed or the message went meanwhile.
+	/// The command that sends it, unless the conversation changed, the message went, or the computer asks the session
+	/// again meanwhile.
 	fn command(&self, outgoing: &Outgoing) -> Option<PromptCommand> {
-		if !self.is_current || self.session_id != outgoing.conversation {
+		if !self.is_current || self.is_asking() || self.session_id != outgoing.conversation {
 			return None;
 		}
 		let message = self.outbox.iter().find(|message| message.id == outgoing.id)?;

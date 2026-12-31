@@ -858,15 +858,18 @@ fn a_busy_sessions_page_shows_before_it_answers() {
 			app.receive(&mut conversation, status(json!({"taken": [{"submission": number, "text": "waits in line"}]})));
 			app.answer(&mut conversation, ack());
 			let copy = app.disk.get("a").cloned();
+			// Half a reply was heard: the page has it whole.
+			app.receive(&mut conversation, json!({"type": "live", "phase": "start", "text": "half of e"}));
+			assert!(conversation.reply().is_some());
 			let mut page = vec![said("e5"), said("e6")];
 			let page_shown: Vec<&str> = if reset { vec!["e5", "e6"] } else { vec!["e1", "e2", "e5", "e6"] };
 			for _ in 0..way {
 				app.receive(&mut conversation, snapshot(page.clone(), reset, more, json!({"sessionId": "a", "asking": true, "title": "Busy", "taken": []})));
 				assert_eq!(ids(&conversation), page_shown);
-				assert!(!conversation.rows().is_empty() && conversation.is_asking());
-				// A message the file has: the line does not lose ours, and nothing is on disk.
+				assert!(!conversation.rows().is_empty() && conversation.is_asking() && conversation.reply().is_none());
+				// A message of ours the file has shows once; that it came is not concluded, and nothing is on disk.
 				app.receive(&mut conversation, entry(numbered("e7", &number)));
-				assert_eq!(ids(&conversation).last().map(String::as_str), Some("e7"));
+				assert!(ids(&conversation).last().map(String::as_str) == Some("e7") && conversation.ours().is_empty());
 				app.run(&mut conversation);
 				assert!(conversation.outbox().len() == 1 && conversation.outbox()[0].taken && app.disk.get("a") == copy.as_ref());
 				if way == 2 {
@@ -894,6 +897,7 @@ fn a_busy_sessions_page_shows_before_it_answers() {
 			}
 			app.run(&mut conversation);
 			assert!(conversation.outbox().is_empty(), "its entry came: {:?}", conversation.outbox());
+			assert!(conversation.reply().is_none());
 			let kept = app.kept("a").expect("a copy");
 			let asked: Vec<Command> = app.calls.iter().map(|(_, command)| command.clone()).collect();
 			assert_eq!(conversation.rows(), Row::phases(conversation.turns(), false).as_slice());
@@ -903,6 +907,29 @@ fn a_busy_sessions_page_shows_before_it_answers() {
 		assert_eq!(ends[0], ends[1], "reset {reset}");
 		assert_eq!(ends[0], ends[2], "reset {reset}, with a break");
 	}
+}
+
+/// Which conversation the session is in is not known yet: its file's page does not show, so that nothing is written for
+/// one and goes to another. And what a save held back does not go out while the computer asks the session again.
+#[test]
+fn nothing_is_written_for_a_page_or_sent_past_the_question() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, None);
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "asking": true})));
+	assert!(conversation.entries().is_empty() && conversation.session_id().is_none());
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "taken": []})));
+	assert!(conversation.entries().len() == 1 && conversation.session_id() == Some("a"));
+
+	app.holds_saves = true;
+	app.send(&mut conversation, "held back by its save");
+	conversation.interrupted();
+	app.run(&mut conversation);
+	app.receive(&mut conversation, snapshot(vec![said("e2")], false, false, json!({"sessionId": "a", "asking": true})));
+	app.write_held(&mut conversation);
+	assert!(app.prompts().is_empty() && conversation.is_asking());
+	app.receive(&mut conversation, snapshot(vec![], false, false, json!({"sessionId": "a", "taken": []})));
+	app.run(&mut conversation);
+	assert_eq!(app.prompts().iter().map(|prompt| prompt.message.as_str()).collect::<Vec<_>>(), ["held back by its save"]);
 }
 
 /// While the computer asks the session (an early follow), a page of another conversation is kept unseen: the copy shows, a

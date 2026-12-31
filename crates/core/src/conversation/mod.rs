@@ -1106,9 +1106,10 @@ impl Conversation {
 	}
 
 	/// Shows the file's page while the computer asks the session, which can take long when it is busy. A page of another
-	/// conversation does not show: whether the app goes there, the session tells.
+	/// conversation does not show, nor one the app does not know yet: whether it goes there, the session tells, and what
+	/// is written meanwhile must be for what shows.
 	fn show_early(&mut self) {
-		let is_ours = self.session_id.is_none() || self.status.session_id == self.session_id;
+		let is_ours = self.session_id.is_some() && self.status.session_id == self.session_id;
 		let Some(early) = self.early.as_ref().filter(|early| is_ours && !early.entries.is_empty()) else { return self.hide_early() };
 		let known = self.known.take().unwrap_or_else(|| Known { entries: self.entries.clone(), has_more: self.has_more });
 		let mut entries = if early.reset { Vec::new() } else { known.entries.clone() };
@@ -1116,7 +1117,12 @@ impl Conversation {
 			put(&mut entries, entry.clone());
 		}
 		self.has_more = if early.reset { early.has_more } else { known.has_more };
+		// What was heard of a reply before the connection broke is whole in the page.
+		let has_answer = entries.iter().rev().take_while(|entry| known.entries.iter().all(|known| known.id != entry.id)).any(|entry| entry.role() == Some("assistant"));
 		self.known = Some(known);
+		if has_answer {
+			self.set_reply(None);
+		}
 		self.changes.push(Change::Entries(entries.clone()));
 		self.set_entries(entries, 0);
 	}
@@ -1401,7 +1407,9 @@ impl Conversation {
 	pub fn unfold(&mut self, from: &str, request: String) {
 		self.input(|this| {
 			let to = this.entries.iter().find(|entry| entry.id == from).and_then(|entry| entry.to.clone());
-			let Some(to) = to.filter(|_| this.is_current) else { return this.answer_request(request, Outcome::Done(false)) };
+			// While the computer asks the session, it reads the conversation of the page it told: the one that shows, or none.
+			let is_read = this.is_current && (!this.is_asking() || this.known.is_some());
+			let Some(to) = to.filter(|_| is_read) else { return this.answer_request(request, Outcome::Done(false)) };
 			let same = |purpose: &&mut Purpose| matches!(purpose, Purpose::Steps { from: asked, to: until, .. } if asked == from && *until == to);
 			if let Some(Purpose::Steps { requests, .. }) = this.purposes.values_mut().find(same) {
 				return requests.push(request);
