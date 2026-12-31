@@ -541,9 +541,10 @@ export class TmuxWindow {
 			{ ...Bun.env, TMUX: undefined, TMUX_PANE: undefined },
 			{
 				output: () => {},
-				// `%config-error <file>:<line>: <what>`, as tmux parses a file before it runs any of it.
+				// `%config-error <file>:<line>: <what>`, as tmux parses a file before it runs any of it; tmux 3.4 and 3.5
+				// write the same words alone on their line.
 				notice: line => {
-					const [, file, what] = /^%config-error (.*):\d+: (.*)$/.exec(line) ?? [];
+					const [, file, what] = /^(?:%config-error )?(\/.*):\d+: (.*)$/.exec(line) ?? [];
 					if (file && what) this.#unread.set(file, what);
 				},
 			},
