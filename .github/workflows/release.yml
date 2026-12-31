@@ -183,9 +183,9 @@ jobs:
       # After the arm64 build, so that one Apple silicon Mac of this workflow runs at a time.
       needs: [version, mac-arm64]
       if: github.event_name != 'pull_request' && github.ref != 'refs/heads/main'
-      uses: AshishKumar4/omoi-ios/.github/workflows/mac.yml@279415fe35a6db71447ea3915d82439a5c55a07f
+      uses: AshishKumar4/omoi-ios/.github/workflows/mac.yml@eb5c2a27b8cd31fbd8fb1bf19c3abb7c8d71f894
       with:
-         ref: 279415fe35a6db71447ea3915d82439a5c55a07f
+         ref: eb5c2a27b8cd31fbd8fb1bf19c3abb7c8d71f894
          version: ${{ needs.version.outputs.version }}
 
    draft:
