@@ -18,6 +18,8 @@ use serde_json::{Map, Value};
 
 uniffi::setup_scaffolding!();
 
+#[cfg(test)]
+mod any_text;
 mod look;
 mod notes;
 mod questions;

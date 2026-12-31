@@ -96,7 +96,7 @@ fn command_break(command: &str) -> Option<(usize, usize)> {
 	let bytes = command.as_bytes();
 	let mut index = 0;
 	while index < bytes.len() {
-		let mark = if command[index..].starts_with("&&") {
+		let mark = if bytes[index..].starts_with(b"&&") {
 			2
 		} else if matches!(bytes[index], b';' | b'\n') {
 			1
