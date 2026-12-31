@@ -784,6 +784,8 @@ impl Conversation {
 			Wired::Answered(call, result) => self.answer(call, result),
 			Wired::LostConnection => {
 				(self.is_current, self.following) = (false, false);
+				// What a follow of before is answered yet tells of a session nobody hears any more.
+				self.purposes.retain(|_, purpose| !matches!(purpose, Purpose::Follow));
 				self.save();
 			}
 			Wired::Interrupted => {
