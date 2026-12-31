@@ -3137,7 +3137,7 @@ export interface HoldOptions {
 export interface HomeListed {
   /** `s<pid>` for a session, the window's id for a terminal. */
   key: string
-  /** `asks`, `working`, `ready` or `terminals`. */
+  /** `asks`, `replied`, `working`, `ready` or `terminals`. */
   section: string
   name: string
   /** What it is about, in words; empty when only its folder tells. */

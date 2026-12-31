@@ -31,6 +31,7 @@
 
 ### Added
 
+- A session that answers your message comes first in the list of Home and of the apps, behind the questions, and the apps tell you once. Only the final answer counts, not steps or thoughts. Read on one device, it is read on all of them
 - Omoi Home, and the apps through the service: a session gets its supervisor from a list, another one, or none (`s` in Home); the row shows who supervises it. `supervise_own` on a terminal session's socket takes one session more or less, as `/supervise` in it does
 - Omoi Home shows a tmux window whole, takes the user's own tmux prefix and bindings in it, and asks the terminal once how wide it draws characters of ambiguous width
 - `remove_waiting_message { submission }` takes a numbered message out of the line by its number, wherever it waits, on a terminal session's socket (`ready.supportsRemoveWaitingMessage`): `remove_queued_message` matches text, and another client's edit or a twin could make it remove the wrong message
