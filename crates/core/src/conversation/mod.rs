@@ -1103,12 +1103,27 @@ impl Conversation {
 		let taken_back = self.turn_bounds.take_back(changed);
 		let added = self.entries[changed..].iter().map(|entry| self.turn_bounds.add(entry)).min();
 		if let Some(from) = taken_back.into_iter().chain(added).min() {
+			let last_before = self.turns.len().checked_sub(1);
 			let bounds = &self.turn_bounds.bounds()[from..];
 			self.turns.truncate(from);
 			self.turns.extend(bounds.iter().map(|bounds| Turn::at(bounds, &self.entries)));
-			self.changes.push(Change::Turns { from, turns: bounds.to_vec() });
-			self.relist(from);
+			let last_now = self.turns.len().checked_sub(1);
+			self.tell_turns(from);
+			// The last turn's rows are those of a running turn while the session works: the turn that was last and the one
+			// that is last now are listed again with those that changed.
+			self.relist([last_before, last_now].into_iter().flatten().fold(from, usize::min));
 		}
+	}
+
+	/// The turns from `from` on are told, once for all that changed them before the app is told: an earlier change of
+	/// them that waits to be told is taken into this one, from the lower of both, so that each told turn is as it is now.
+	fn tell_turns(&mut self, from: usize) {
+		let earlier = self.changes.iter().position(|change| matches!(change, Change::Turns { .. })).map(|at| self.changes.remove(at));
+		let from = match earlier {
+			Some(Change::Turns { from: was, .. }) => was.min(from),
+			_ => from,
+		};
+		self.changes.push(Change::Turns { from, turns: self.turn_bounds.bounds()[from..].to_vec() });
 	}
 
 	/// The rows of the turns from `from` on are made again; what differs from them is told, from the first row that

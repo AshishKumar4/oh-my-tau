@@ -379,8 +379,9 @@ impl From<&Prompt> for TurnPrompt {
 pub struct ReadTurn {
 	pub id: String,
 	pub prompt: Option<TurnPrompt>,
-	/// What its steps changed in files, in order. Its work is in the rows, which show it.
-	pub changes: Vec<FileEdit>,
+	/// What its steps changed in files, in order, counted. Its work, with each change whole, is in the rows that show it:
+	/// a turn crosses again with each step, and a busy one has changed many files.
+	pub changes: Vec<ChangedFile>,
 	/// Its last step has no result yet.
 	pub awaits_result: bool,
 	pub started_at: Option<SystemTime>,
@@ -394,12 +395,26 @@ impl From<&Turn> for ReadTurn {
 		Self {
 			id: turn.id.clone(),
 			prompt: turn.prompt.as_ref().map(TurnPrompt::from),
-			changes: steps().flat_map(|step| step.facts.changes.iter().flatten().cloned()).collect(),
+			changes: steps().flat_map(|step| step.facts.changes.iter().flatten()).map(ChangedFile::from).collect(),
 			awaits_result: steps().next_back().is_some_and(|step| step.result.is_none()),
 			started_at: turn.started_at.map(time),
 			ended_at: turn.ended_at.map(time),
 			cost: turn.cost,
 		}
+	}
+}
+
+/// What a step changed in a file, counted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct ChangedFile {
+	pub path: Option<String>,
+	pub added: i64,
+	pub removed: i64,
+}
+
+impl From<&FileEdit> for ChangedFile {
+	fn from(edit: &FileEdit) -> Self {
+		Self { path: edit.path.clone(), added: edit.added, removed: edit.removed }
 	}
 }
 

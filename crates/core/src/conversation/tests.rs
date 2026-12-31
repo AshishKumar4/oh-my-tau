@@ -1704,22 +1704,24 @@ fn the_rows_are_told_from_the_first_that_changed() {
 	let mut items_told = 0;
 	let mut check = |conversation: &mut Conversation, working: bool| {
 		for change in conversation.changes() {
-			match change {
-				Change::Rows { from, rows } => {
-					assert!(shown[..from.min(shown.len())] == conversation.rows()[..from.min(shown.len())], "a row above {from} changed");
-					shown.truncate(from);
-					shown.extend(rows);
+			match &change {
+				Change::Rows { from, .. } => {
+					let above = (*from).min(shown.len());
+					assert!(shown[..above] == conversation.rows()[..above], "a row above {from} changed");
 				}
-				Change::Items { row, from, items, summary } => {
-					assert!(shown[..row] == conversation.rows()[..row], "a row above {row} changed");
-					let Row::Work { items: all, .. } = &mut shown[row] else { panic!("items of a phase, at {row}") };
-					assert!(from > 0 || all.is_empty() || items.first() != all.first(), "told from the first item that changed");
-					all.truncate(from);
-					all.extend(items);
-					assert_eq!(summary, crate::rows::summary(all));
+				Change::Items { row, from, items, .. } => {
+					assert!(shown[..*row] == conversation.rows()[..*row], "a row above {row} changed");
+					let Row::Work { items: all, .. } = &shown[*row] else { panic!("items of a phase, at {row}") };
+					assert!(*from > 0 || all.is_empty() || items.first() != all.first(), "told from the first item that changed");
 					items_told += 1;
 				}
 				_ => {}
+			}
+			let summary = if let Change::Items { row, summary, .. } = &change { Some((*row, summary.clone())) } else { None };
+			take_rows(&mut shown, vec![change]);
+			if let Some((row, summary)) = summary {
+				let Row::Work { items, .. } = &shown[row] else { panic!("items of a phase, at {row}") };
+				assert_eq!(summary, crate::rows::summary(items));
 			}
 		}
 		let entries: Vec<Entry> = conversation.entries().to_vec();
@@ -1751,6 +1753,62 @@ fn the_rows_are_told_from_the_first_that_changed() {
 	check(&mut conversation, false);
 	assert_eq!(conversation.entries().len(), all.len(), "the page above came");
 	assert!(items_told > 0, "a phase that grew was told by its items");
+}
+
+/// What the app holds of the rows after it took the told changes in, as the apps do: rows from the first told on, a
+/// phase from its first told item on.
+fn take_rows(shown: &mut Vec<Row>, changes: Vec<Change>) {
+	for change in changes {
+		match change {
+			Change::Rows { from, rows } => {
+				shown.truncate(from);
+				shown.extend(rows);
+			}
+			Change::Items { row, from, items, .. } => {
+				let Row::Work { items: all, .. } = &mut shown[row] else { panic!("items of a phase, at {row}") };
+				all.truncate(from);
+				all.extend(items);
+			}
+			_ => {}
+		}
+	}
+}
+
+/// The last turn's rows are those of a running turn while the session works. A message sent while it works begins a
+/// turn after it: the turn that was last is listed as one that ran, at once and after the work stops.
+#[test]
+fn the_turn_that_was_last_is_listed_again() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let thought = |id: &str| json!({"type": "message", "id": id, "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "weighing it"}, {"type": "toolCall", "id": format!("c{id}"), "name": "bash", "arguments": {"command": "ls"}}]}});
+	let mut shown = Vec::new();
+	let mut check = |conversation: &mut Conversation, working: bool, what: &str| {
+		take_rows(&mut shown, conversation.changes());
+		let fresh = Row::phases(&Turn::turns(conversation.entries()), working);
+		assert_eq!(conversation.rows(), fresh.as_slice(), "{what}: the rows");
+		assert_eq!(shown, fresh, "{what}: the rows as told");
+	};
+	app.receive(&mut conversation, snapshot(vec![user("u1", "one", None), thought("a1")], true, false, json!({"sessionId": "a", "working": true})));
+	check(&mut conversation, true, "running");
+	app.receive(&mut conversation, entry(user("u2", "and this", None)));
+	check(&mut conversation, true, "a message while it works");
+	app.receive(&mut conversation, entry(thought("a2")));
+	check(&mut conversation, true, "the next turn runs");
+	app.receive(&mut conversation, status(json!({"sessionId": "a", "working": false})));
+	check(&mut conversation, false, "stopped");
+}
+
+/// Turns told several times before the app is told are told once, as they are now: a snapshot of two turns, a third,
+/// then a snapshot of one.
+#[test]
+fn turns_are_told_once_as_they_are_now() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![user("u1", "one", None), said("a1"), user("u2", "two", None)], true, false, json!({"sessionId": "a"})));
+	app.receive(&mut conversation, entry(user("u3", "three", None)));
+	app.receive(&mut conversation, snapshot(vec![user("u1", "one", None)], true, false, json!({"sessionId": "a"})));
+	let told: Vec<(usize, usize)> = conversation.changes().into_iter().filter_map(|change| if let Change::Turns { from, turns } = change { Some((from, turns.len())) } else { None }).collect();
+	assert_eq!(told, [(0, 1)]);
 }
 
 /// Opened from its kept copy, a conversation has the turns and rows of what it kept at once, and tells them anew only
