@@ -336,7 +336,13 @@ pub struct Kept {
 impl Kept {
 	/// What `bytes` hold, when they hold a conversation.
 	pub fn read(bytes: &[u8]) -> Option<Kept> {
-		serde_json::from_slice(bytes).ok()
+		let mut kept: Kept = serde_json::from_slice(bytes).ok()?;
+		// An older app got a long stretch of steps as a line, whose steps cannot be opened: from there on up it is read anew.
+		if let Some(line) = kept.entries.iter().rposition(|entry| entry.custom_type.as_deref() == Some("steps")) {
+			kept.entries.drain(..=line);
+			kept.has_more = true;
+		}
+		Some(kept)
 	}
 
 	pub fn bytes(&self) -> Vec<u8> {
@@ -358,6 +364,17 @@ pub enum Found {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// What an older app kept of a stretch of steps is read anew, with what is above it; the rest shows at once.
+	#[test]
+	fn a_line_an_older_app_got_for_steps_is_read_anew() {
+		let entry = |id: &str, custom_type: Option<&str>| Entry { custom_type: custom_type.map(str::to_owned), ..Entry::new(if custom_type.is_some() { "custom_message" } else { "message" }, id, None) };
+		let kept = |entries: Vec<Entry>, has_more: bool| Kept { entries, has_more, leaf: Some("d".into()), ..Kept::default() };
+		let older = kept(vec![entry("a", None), entry("b", Some("steps")), entry("c", None), entry("d", None)], false);
+		assert_eq!(Kept::read(&older.bytes()), Some(kept(vec![entry("c", None), entry("d", None)], true)));
+		let own = kept(vec![entry("a", None), entry("d", Some("notice"))], false);
+		assert_eq!(Kept::read(&own.bytes()), Some(own));
+	}
 
 	/// A copy the Swift app wrote reads as the core's own: numbers and flags by their names, a change on its way, the
 	/// gap, the words of changes that did not take, and pictures that were JPEG bytes. One of the first app, without
