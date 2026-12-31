@@ -90,9 +90,10 @@ struct RowWidgets {
 	row: gtk::ListBoxRow,
 	tile: gtk::Label,
 	name: gtk::Label,
-	/// Its name, or the field it is named anew in.
+	/// Its name, or the field it is named anew in, and the row as it was when that began.
 	names: gtk::Stack,
 	naming: gtk::Entry,
+	named: RefCell<Option<Entry>>,
 	sign: gtk::Stack,
 	age: gtk::Label,
 	/// The computer, on rows of every computer but the first.
@@ -556,14 +557,16 @@ fn tile_label(entry: &Entry) -> gtk::Label {
 impl RowWidgets {
 	/// Its name in a field, all of it chosen: Enter names it, an empty name gives it back its own, Esc leaves it.
 	fn begin_naming(&self) {
+		self.named.replace(Some(self.entry.borrow().clone()));
 		self.naming.set_text(&self.entry.borrow().row.name);
 		self.names.set_visible_child_name("naming");
 		self.naming.grab_focus();
 		self.naming.select_region(0, -1);
 	}
 
-	fn end_naming(&self) {
+	fn end_naming(&self) -> Option<Entry> {
 		self.names.set_visible_child_name("name");
+		self.named.take()
 	}
 }
 
@@ -622,13 +625,15 @@ fn row_widgets(entry: &Entry, on_act: &OnAct, on_name: &OnName) -> Rc<RowWidgets
 		grid.attach(&top, 1, 0, 1, 1);
 	}
 	row.set_child(Some(&grid));
-	let widgets = Rc::new(RowWidgets { row, tile, name, names, naming, sign, age: age_label, tag, line, place, entry: RefCell::new(entry.clone()) });
+	let widgets = Rc::new(RowWidgets { row, tile, name, names, naming, named: RefCell::default(), sign, age: age_label, tag, line, place, entry: RefCell::new(entry.clone()) });
 	let (weak, on_name) = (Rc::downgrade(&widgets), on_name.clone());
 	widgets.naming.connect_activate(move |naming| {
 		let Some(widgets) = weak.upgrade() else { return };
-		let (entry, typed) = (widgets.entry.borrow().clone(), naming.text().to_string());
-		widgets.end_naming();
-		if typed != entry.row.name {
+		let typed = naming.text().to_string();
+		// The row as it was asked about: what it shows meanwhile is not what is named.
+		if let Some(entry) = widgets.end_naming()
+			&& typed != entry.row.name
+		{
 			on_name(&entry, typed);
 		}
 	});

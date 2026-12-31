@@ -8608,7 +8608,7 @@ impl Command for SetSessionNameCommand {
 	}
 }
 
-/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename. With `sessionId`, only while it shows that conversation.
+/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NameSessionCommand {
 	pub name: String,

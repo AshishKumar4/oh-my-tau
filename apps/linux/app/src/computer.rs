@@ -258,21 +258,29 @@ impl Computer {
 		done
 	}
 
-	/// Names a row by hand. Its tmux window takes the name, an empty one gives it back to tmux's own naming, and every
-	/// list follows the window; a session that takes a name live puts it on its own title at once, one of an older omp
-	/// when it starts again. Outside tmux only one that takes it live can be named.
+	/// Names a row by hand, as it was when the name was asked for. A session that takes a name live puts it on its own
+	/// title at once, while it shows that conversation still; then its tmux window takes it, an empty one goes back to
+	/// tmux's own naming, and every list follows the window. One of an older omp takes the window's name when it starts
+	/// again; outside tmux it cannot be named.
 	pub async fn name_row(&self, row: &omoi_core::list::ListRow, name: &str) -> Result<(), Failure> {
 		let name = name.trim().to_owned();
 		let session = row.session.as_ref();
+		if let Some(session) = session
+			&& self.sessions.borrow().get(&session.pid).map(|now| &now.session_id) != Some(&session.session_id)
+		{
+			return Err(Failure::Refused("It shows another conversation now. Rename it again if you want to.".into()));
+		}
 		let live = session.filter(|session| session.can_name).map(|session| session.pid);
 		if row.terminal.is_none() && live.is_none() {
 			return Err(Failure::Refused("It runs outside tmux, in an older omp: update omp and start it again to rename it.".into()));
 		}
-		if let Some(window) = &row.terminal {
-			self.ask::<Value>(&Request::Terminal(TerminalAct::Rename { terminal: window.id.clone(), name: name.clone() })).await?;
+		if let Some(pid) = live {
+			self.run(pid, &omp_rpc::NameSessionCommand { name: name.clone(), session_id: session.and_then(|session| session.session_id.clone()) }).await?;
 		}
-		let Some(pid) = live else { return Ok(()) };
-		self.run(pid, &omp_rpc::NameSessionCommand { name, session_id: session.and_then(|session| session.session_id.clone()) }).await
+		if let Some(window) = &row.terminal {
+			self.ask::<Value>(&Request::Terminal(TerminalAct::Rename { terminal: window.id.clone(), name })).await?;
+		}
+		Ok(())
 	}
 
 	pub fn session_info(&self, pid: i64) -> Option<HubSession> {

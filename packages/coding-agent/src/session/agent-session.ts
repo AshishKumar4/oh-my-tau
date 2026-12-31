@@ -14243,15 +14243,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * In a tmux window that a person named, that name is the code of the card.
 	 */
 	async #cardTitle(title: string, signal?: AbortSignal): Promise<string> {
-		const icons = this.#cardIcons();
-		let carded = title;
-		if (icons !== "boring" && !splitCardTitle(title)) {
-			const cardPrompt = prompt.render(titleCardPrompt, { nerdFonts: icons === "nf+emoji" });
-			const reply = await this.generateTitle(title, cardPrompt, signal);
-			const card = reply ? parseCardReply(reply, icons) : undefined;
-			if (card) carded = formatCardTitle(card, title);
-		}
+		const carded = await this.#modelCard(title, signal);
 		return splitCardTitle(carded) ? nameCard(carded, await ownWindowName()) : carded;
+	}
+
+	/** `title` headed by the card the title model names for it, whatever its window is called; as it is without one. */
+	async #modelCard(title: string, signal?: AbortSignal): Promise<string> {
+		const icons = this.#cardIcons();
+		if (icons === "boring" || splitCardTitle(title)) return title;
+		const cardPrompt = prompt.render(titleCardPrompt, { nerdFonts: icons === "nf+emoji" });
+		const reply = await this.generateTitle(title, cardPrompt, signal);
+		const card = reply ? parseCardReply(reply, icons) : undefined;
+		return card ? formatCardTitle(card, title) : title;
 	}
 
 	/** Gives the card of the title the name of the tmux window the session runs in now. */
@@ -14281,10 +14284,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const card = splitCardTitle(title);
 		let named: string | undefined;
 		if (name.trim()) {
-			const carded = card ? title : await this.#cardTitle(title);
+			const carded = card ? title : await this.#modelCard(title);
 			named = splitCardTitle(carded) && nameCard(carded, name);
 		} else if (card) {
-			const automatic = splitCardTitle(await this.#cardTitle(card.title));
+			// The model's, not its window's: a client gives the window back to tmux after this.
+			const automatic = splitCardTitle(await this.#modelCard(card.title));
 			named = automatic && formatCardTitle({ icon: card.icon, code: automatic.code }, card.title);
 		} else return undefined;
 		if (!named) return "Its title has no card to carry a name: titles have no icons here";

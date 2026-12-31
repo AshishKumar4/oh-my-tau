@@ -10163,7 +10163,7 @@ extension Wire {
 			}
 		}
 
-		/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename. With `sessionId`, only while it shows that conversation.
+		/// Name the session by hand: its title's card takes the name, an empty one gives it back the title model's. The tmux window it runs in is the client's to rename, after this. With `sessionId`, only while it shows that conversation.
 		public struct NameSession: WireCommand {
 			public typealias Response = NoData
 			public static let name = "name_session"
