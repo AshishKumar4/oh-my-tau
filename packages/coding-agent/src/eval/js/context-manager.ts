@@ -46,6 +46,7 @@ import {
 } from "../types";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
 import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
+import { sessionScopePlaced } from "../../subprocess/session-scope";
 import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
@@ -615,6 +616,8 @@ async function acquireSession(
 	let startingSession!: StartingJsSession;
 
 	const startup = (async (): Promise<JsSession> => {
+		// A worker started before the session's placement settled would stay in the session's cgroup.
+		await sessionScopePlaced();
 		// Attach the message listener before sending init. Both Bun Worker messages
 		// and subprocess IPC can arrive immediately after the evaluator loads.
 		const worker = spawnJsWorker(toolSession.getSessionId?.() ?? undefined);

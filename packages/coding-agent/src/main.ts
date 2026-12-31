@@ -137,6 +137,7 @@ import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import { enterSessionScope } from "./subprocess/session-scope";
 import {
 	discoverSystemPromptOverride,
 	discoverTitleSystemPromptFile,
@@ -1715,22 +1716,6 @@ export interface RunRootCommandDependencies {
  */
 export async function disposeSessionQuietly(session: AgentSession): Promise<void> {
 	await session.dispose().catch(() => undefined);
-}
-
-/**
- * systemd-oomd ends a whole cgroup, and the kernel's OOM kill stops a scope that stops on one (each tmux pane's): a
- * session sharing its cgroup with the commands it runs goes with the one that ran away. The session runs in a scope
- * delegated to it, where each command it runs, a lane's too, is born in a group of its own. Started before the
- * transcript loads, since memory stays charged to the cgroup it was allocated in; nothing waits for it.
- */
-function enterSessionScope(): void {
-	void import("@oh-my-pi/pi-natives")
-		.then(natives => natives.enterSessionScope(`omp-session-${process.pid}.scope`, "omp session"))
-		.then(
-			scope => logger.debug("Session scope", { scope }),
-			error =>
-				logger.warn("The session's commands could not get cgroups of their own", { error: errorMessage(error) }),
-		);
 }
 
 export async function runRootCommand(

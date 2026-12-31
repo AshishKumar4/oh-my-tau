@@ -349,6 +349,61 @@ fn missing_program_fails_with_not_found_on_both_paths() {
 	assert_eq!(err.kind(), io::ErrorKind::NotFound, "fork path");
 }
 
+/// A child born in a cgroup takes `posix_spawn` with the cgroup set where
+/// libc can, and is cloned into it on the fork path (`clone_exec`); its own
+/// cgroup here, so no delegated scope is needed. It runs there either way,
+/// and an exec that fails is the spawn's error even with every low
+/// descriptor a target: the pipe the clone tells it through sits above them
+/// all, where installing one cannot replace it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_born_in_a_cgroup_runs_there_and_its_failed_exec_is_the_spawns_error() {
+	use std::os::fd::AsFd;
+
+	let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+	let Some(own) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
+		return;
+	};
+	let dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{own}"));
+	let procs = std::ffi::CString::new(
+		dir.join("cgroup.procs")
+			.into_os_string()
+			.into_encoded_bytes(),
+	)
+	.unwrap();
+	// SAFETY: a valid path.
+	if unsafe { libc::access(procs.as_ptr(), libc::W_OK) } != 0 {
+		// Not this user's to place children in (a system service's cgroup).
+		return;
+	}
+	let dir = std::fs::File::open(&dir).unwrap();
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let born = |sp: SpawnSpec<'_>| super::spawn(&s.shared, sp, false, None, Some(dir.as_fd()));
+	let host = process_umask().unwrap_or(0o022);
+	for (what, umask) in
+		[("posix_spawn", host), ("clone", if host == 0o077 { 0o027 } else { 0o077 })]
+	{
+		let out = MemFile::default();
+		let a = sh("cat /proc/self/cgroup");
+		let mut sp = spec(&a, &env, NEW);
+		sp.umask = umask;
+		sp.stdio[1] = out.boxed();
+		let mut child = born(sp).unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0), "{what}");
+		assert_eq!(out.captured(), format!("0::{own}\n").as_bytes(), "{what}");
+
+		let a = argv(&["/nonexistent/prog"]);
+		let mut sp = spec(&a, &env, NEW);
+		sp.umask = umask;
+		sp.extra_fds = (3..64).map(|fd| (fd, StdioSpec::Null)).collect();
+		let err = born(sp)
+			.err()
+			.unwrap_or_else(|| panic!("{what}: a missing program spawned"));
+		assert_eq!(err.kind(), io::ErrorKind::NotFound, "{what}: {err}");
+	}
+}
+
 /// A script without `#!` cannot be exec'd: the spawn must fail with the
 /// kernel's ENOEXEC intact, so the host can run it in-engine as bash does.
 #[test]

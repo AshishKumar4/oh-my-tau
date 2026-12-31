@@ -1,9 +1,11 @@
 /**
  * A session in a process of its own that runs its commands as a session does: it enters its scope as `main` does
- * (`enterSessionScope`), and a real AgentSession runs each prompt `RUN: <command>` through the real bash tool, and
- * answers any other with "Still here". It prints `{scope, cgroup}` once its scope is arranged, then takes one JSON
- * command a line on stdin and answers each with one JSON line:
- * - `{say}`: the prompt `say`; answers `{tool, answer}`, the bash tool's text if it ran and the session's reply.
+ * (`enterSessionScope`, not waited for), and a real AgentSession runs each prompt `RUN: <command>` through the real
+ * bash tool, and answers any other with "Still here". The command in its first argument runs at once, before the
+ * placement settled. It prints `{scope, cgroup, first}` once its scope is arranged (`first`: that command's bash tool
+ * text), then takes one JSON command a line on stdin and answers each with one JSON line:
+ * - `{say}`: the prompt `say`; answers `{tool, answer, warnings}`, the bash tool's text if it ran, the session's
+ *   reply, and every warning the session logged so far.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -16,12 +18,20 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { enterSessionScope } from "@oh-my-pi/pi-natives";
+import { enterSessionScope, sessionScopePlaced } from "@oh-my-pi/pi-coding-agent/subprocess/session-scope";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const tell = (answer: object) => fs.writeSync(1, `${JSON.stringify(answer)}\n`);
+// What the session logs stays in this process: its warnings, and where it was placed.
+logger.setTransports({ console: false, file: false });
+const warnings: string[] = [];
+let scope: unknown;
+logger.registerLogSink(({ level, message, context }) => {
+	if (level === "warn") warnings.push(`${message} ${JSON.stringify(context ?? {})}`);
+	if (message === "Session scope") scope = context?.scope;
+});
 const cwd = process.cwd();
-const scope = await enterSessionScope(`omp-session-${process.pid}.scope`, "omp session test");
 await Settings.init({ inMemory: true, cwd });
 const overrides = { "todo.enabled": false, "async.enabled": false, "bash.autoBackground.enabled": false };
 const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...overrides });
@@ -70,12 +80,24 @@ const session = new AgentSession({
 	modelRegistry: new ModelRegistry(authStorage, path.join(cwd, "models.yml")),
 	toolRegistry: new Map([[bash.name, bash as never]]),
 });
-tell({ scope, cgroup: fs.readFileSync("/proc/self/cgroup", "utf8").trim().replace(/^0::/, "") });
-
 const textOf = (message: (typeof agent.state.messages)[number] | undefined) =>
 	message && "content" in message && Array.isArray(message.content)
 		? message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n")
 		: "";
+/** Runs the prompt `say`: the bash tool's text, if it ran, and the session's reply. */
+async function prompt(say: string): Promise<{ tool?: string; answer: string }> {
+	const from = agent.state.messages.length;
+	await session.prompt(say);
+	const added = agent.state.messages.slice(from);
+	const tool = added.find(message => message.role === "toolResult");
+	return { tool: tool && textOf(tool), answer: textOf(added.findLast(message => message.role === "assistant")) };
+}
+const command = process.argv[2];
+// Placed as `main` places a session, without waiting; the first command, if any, starts at once.
+enterSessionScope();
+const first = command === undefined ? undefined : (await prompt(`RUN: ${command}`)).tool;
+await sessionScopePlaced();
+tell({ scope, cgroup: fs.readFileSync("/proc/self/cgroup", "utf8").trim().replace(/^0::/, ""), first });
 let buffered = "";
 for await (const chunk of process.stdin) {
 	buffered += Buffer.from(chunk).toString();
@@ -83,11 +105,7 @@ for await (const chunk of process.stdin) {
 	buffered = lines.pop()!;
 	for (const line of lines) {
 		const { say } = JSON.parse(line) as { say: string };
-		const from = agent.state.messages.length;
-		await session.prompt(say);
-		const added = agent.state.messages.slice(from);
-		const tool = added.find(message => message.role === "toolResult");
-		tell({ tool: tool && textOf(tool), answer: textOf(added.findLast(message => message.role === "assistant")) });
+		tell({ ...(await prompt(say)), warnings });
 	}
 }
 await session.dispose();

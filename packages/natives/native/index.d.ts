@@ -30,10 +30,11 @@ export declare class AudioPlayback {
 }
 
 /**
- * The cgroup of one command the session runs outside its shell, such as an
- * eval kernel: what the memory killers end, they end alone. Let go of it
- * with `release()` once its process is gone; it is removed when nothing
- * runs in it any more.
+ * The cgroup of one command the session runs outside its shell.
+ *
+ * Such as an eval kernel: what the memory killers end, they end alone. Let
+ * go of it with `release()` once its process is gone; it is removed when
+ * nothing runs in it any more.
  */
 export declare class CommandGroup {
   /**
@@ -2663,11 +2664,13 @@ export declare enum Encoding {
 }
 
 /**
- * Run this session where its commands get groups of their own: in place,
- * in a scope delegated to it (one it made before, as for a relaunch in
- * place, or one made for it with `Delegate=yes`), or in the new transient
- * user scope `name` (ending in `.scope`), described as `description`, in
- * the slice of the scope it leaves.
+ * Run this session where its commands get groups of their own.
+ *
+ * In place, in a scope delegated to it that keeps running after an OOM kill
+ * (one it made before, as for a relaunch in place, or one made for it with
+ * `Delegate=yes`), or in the new transient user scope `name` (ending in
+ * `.scope`), described as `description`, in the slice of the scope it
+ * leaves. A scope that limits memory is never left.
  *
  * # Errors
  * When the manager is there but cannot be read or refuses the scope, or the
@@ -4107,6 +4110,11 @@ export interface PtyRunResult {
    * `oomd` (systemd-oomd) or `kernel`; none when nobody did.
    */
   endedFor?: "oomd" | "kernel"
+  /**
+   * Why the command's cgroup could not be made, so it ran in the
+   * session's, as without one.
+   */
+  groupFailure?: string
 }
 
 /** Options for running a command in a PTY session. */
@@ -4516,6 +4524,14 @@ export declare enum SessionScope {
    * children.
    */
   Stays = 'stays',
+  /**
+   * As [`Self::Groups`], in a scope delegated to it that stops or is
+   * killed whole once the kernel OOM-kills a process in it
+   * (`OOMPolicy=stop` or `kill`) and that limits memory, so it is not
+   * left: systemd-oomd ends a command alone, but a command the kernel
+   * ends takes the scope, and the session, with it.
+   */
+  GroupsForOomd = 'groups-for-oomd',
   /** As [`ScopeEntry::Unavailable`]. */
   Unavailable = 'unavailable',
 }
@@ -5065,6 +5081,11 @@ export interface ShellRunResult {
    * `oomd` (systemd-oomd) or `kernel`; none when nobody did.
    */
   endedFor?: "oomd" | "kernel"
+  /**
+   * Why the command's cgroup could not be made, so it ran in the
+   * session's, as without one.
+   */
+  groupFailure?: string
 }
 
 /** The application's speech synthesizer, injected into a shell run. */

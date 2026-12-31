@@ -411,19 +411,29 @@ fn child_fd(
 /// Move every source fd above every target fd, so installing one target
 /// (`dup2`) can never clobber a source still to be installed.
 fn lift(fds: &mut [(i32, Source)]) -> io::Result<()> {
-	let floor = fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1;
+	let floor = above_targets(fds);
 	for (_, fd) in fds.iter_mut() {
 		if fd.as_raw_fd() < floor {
-			// SAFETY: fcntl on an fd we hold; returns a new descriptor.
-			let lifted = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
-			if lifted < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
-			*fd = Source::Owned(unsafe { OwnedFd::from_raw_fd(lifted) });
+			*fd = Source::Owned(lifted(fd.as_raw_fd(), floor)?);
 		}
 	}
 	Ok(())
+}
+
+/// The lowest descriptor above every target of `fds`, and stdio's.
+fn above_targets(fds: &[(i32, Source)]) -> i32 {
+	fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1
+}
+
+/// A close-on-exec duplicate of `fd` at `floor` or above.
+fn lifted(fd: RawFd, floor: i32) -> io::Result<OwnedFd> {
+	// SAFETY: fcntl on an fd we hold; returns a new descriptor.
+	let lifted = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, floor) };
+	if lifted < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
+	Ok(unsafe { OwnedFd::from_raw_fd(lifted) })
 }
 
 /// Where the child goes.
@@ -1128,6 +1138,7 @@ fn clone_exec(
 		limits:  limits(prog),
 		seccomp: seccomp.cloned(),
 	};
+	let above = above_targets(fds);
 	retry_join(place, |place| {
 		let mut ends = [0; 2];
 		// SAFETY: writes two descriptors into `ends`.
@@ -1135,8 +1146,13 @@ fn clone_exec(
 			return Err(io::Error::last_os_error());
 		}
 		// SAFETY: just made, owned here.
-		let (report, told) =
+		let (report, made) =
 			unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+		// The child's end above every descriptor it installs: one in their
+		// place would be replaced there, and the error it tells written into
+		// the command's file.
+		let told = lifted(made.as_raw_fd(), above)?;
+		drop(made);
 		// As in `fork_redirs`: every signal blocked across the clone, until
 		// the child's dispositions are the program's.
 		// SAFETY: sigset_t is plain data; the calls only read and write the

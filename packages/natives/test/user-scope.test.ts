@@ -68,6 +68,7 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 				memory: true,
 				adopted: { group: "eval-N", removed: true },
 				commands: ["cmd-N", "cmd-N", "cmd-N"],
+				unmade: { output: "omp", failure: "Permission denied (os error 13)" },
 			});
 		},
 		30_000,
@@ -78,6 +79,23 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 		async () => {
 			const { name, report } = await inScope("session", ["OOMPolicy=continue"]);
 			expect(report).toMatchObject({ entry: "groups", unit: name, own: "omp", child: "omp", strays: 0 });
+		},
+		30_000,
+	);
+
+	test.skipIf(!scopesHavePolicy)(
+		"a session leaves a scope delegated to it that stops on an OOM kill, unless the scope limits memory",
+		async () => {
+			const left = await inScope("session", ["Delegate=yes", "OOMPolicy=stop"]);
+			expect(left.report).toMatchObject({ entry: "groups", unit: left.name, own: "omp", oomPolicy: continues });
+			const kept = await inScope("session", ["Delegate=yes", "OOMPolicy=kill", "MemoryMax=8G"]);
+			expect(kept.report).toMatchObject({
+				entry: "groups-for-oomd",
+				unit: kept.outer,
+				own: "omp",
+				oomPolicy: "kill",
+				unmade: { output: "omp", failure: "Permission denied (os error 13)" },
+			});
 		},
 		30_000,
 	);

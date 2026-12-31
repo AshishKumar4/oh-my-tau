@@ -73,6 +73,10 @@ mod other {
 		pub const fn ended_for(&self) -> Option<Ender> {
 			None
 		}
+
+		pub const fn failure(&self) -> Option<&str> {
+			None
+		}
 	}
 }
 #[cfg(not(target_os = "linux"))]
@@ -91,7 +95,7 @@ mod linux {
 		path::{Path, PathBuf},
 		sync::{
 			Arc, LazyLock, OnceLock,
-			atomic::{AtomicBool, AtomicU64, Ordering},
+			atomic::{AtomicU64, Ordering},
 		},
 	};
 
@@ -214,10 +218,10 @@ mod linux {
 	/// Dropping the last handle lets go of it: it is removed once no process
 	/// is left in it.
 	pub struct Group {
-		kind:   &'static str,
-		made:   Mutex<Option<Arc<Made>>>,
-		/// The making failed once: the command runs where the session does.
-		failed: AtomicBool,
+		kind:    &'static str,
+		made:    Mutex<Option<Arc<Made>>>,
+		/// Why the making failed: the command runs where the session does.
+		failure: OnceLock<String>,
 	}
 
 	impl Group {
@@ -225,27 +229,41 @@ mod linux {
 		/// without a root.
 		pub fn new(kind: &'static str) -> Option<Arc<Self>> {
 			ROOT.get()?;
-			Some(Arc::new(Self { kind, made: Mutex::new(None), failed: AtomicBool::new(false) }))
+			Some(Arc::new(Self { kind, made: Mutex::new(None), failure: OnceLock::new() }))
 		}
 
 		/// The group, made now if it is not yet; none when it cannot be made
-		/// (the scope went away under the session): its command then runs in
-		/// the session's cgroup, as without groups.
+		/// (the scope's limits, its permissions changed): its command then
+		/// runs in the session's cgroup, as without groups, and
+		/// [`Self::failure`] says why.
 		pub fn made(&self) -> Option<Arc<Made>> {
 			let mut made = self.made.lock();
 			if let Some(made) = made.as_ref() {
 				return Some(Arc::clone(made));
 			}
-			if self.failed.load(Ordering::Relaxed) {
+			if self.failure.get().is_some() {
 				return None;
 			}
-			let Ok(group) = Made::new(ROOT.get()?, self.kind) else {
-				self.failed.store(true, Ordering::Relaxed);
-				return None;
-			};
-			let group = Arc::new(group);
-			*made = Some(Arc::clone(&group));
-			Some(group)
+			let root = ROOT.get()?;
+			match Made::new(root, self.kind) {
+				Ok(group) => {
+					let group = Arc::new(group);
+					*made = Some(Arc::clone(&group));
+					Some(group)
+				},
+				Err(error) => {
+					let _ = self
+						.failure
+						.set(format!("cannot make a cgroup in {}: {error}", root.display()));
+					None
+				},
+			}
+		}
+
+		/// Why the group could not be made, its command running in the
+		/// session's cgroup; none when it was, or was not needed.
+		pub fn failure(&self) -> Option<&str> {
+			self.failure.get().map(String::as_str)
 		}
 
 		/// Move process `pid` into the group, made now if it is not yet: for
@@ -255,7 +273,9 @@ mod linux {
 		/// # Errors
 		/// When the group cannot be made or the process cannot be moved.
 		pub fn adopt(&self, pid: u32) -> io::Result<()> {
-			let made = self.made().ok_or_else(|| io::Error::other("no group"))?;
+			let made = self
+				.made()
+				.ok_or_else(|| io::Error::other(self.failure().unwrap_or("no group").to_owned()))?;
 			fs::write(made.path.join("cgroup.procs"), pid.to_string())
 		}
 

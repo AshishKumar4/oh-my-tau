@@ -76,6 +76,13 @@ pub enum SessionScope {
 	/// children.
 	#[napi(value = "stays")]
 	Stays,
+	/// As [`Self::Groups`], in a scope delegated to it that stops or is
+	/// killed whole once the kernel OOM-kills a process in it
+	/// (`OOMPolicy=stop` or `kill`) and that limits memory, so it is not
+	/// left: systemd-oomd ends a command alone, but a command the kernel
+	/// ends takes the scope, and the session, with it.
+	#[napi(value = "groups-for-oomd")]
+	GroupsForOomd,
 	/// As [`ScopeEntry::Unavailable`].
 	#[napi(value = "unavailable")]
 	Unavailable,
@@ -83,10 +90,11 @@ pub enum SessionScope {
 
 /// Run this session where its commands get groups of their own.
 ///
-/// In place, in a scope delegated to it (one it made before, as for a
-/// relaunch in place, or one made for it with `Delegate=yes`), or in the new
-/// transient user scope `name` (ending in `.scope`), described as
-/// `description`, in the slice of the scope it leaves.
+/// In place, in a scope delegated to it that keeps running after an OOM kill
+/// (one it made before, as for a relaunch in place, or one made for it with
+/// `Delegate=yes`), or in the new transient user scope `name` (ending in
+/// `.scope`), described as `description`, in the slice of the scope it
+/// leaves. A scope that limits memory is never left.
 ///
 /// # Errors
 /// When the manager is there but cannot be read or refuses the scope, or the
@@ -153,6 +161,9 @@ mod platform {
 	const LEAF: &str = "omp";
 	/// Where a scope has no limit (`infinity`).
 	const UNLIMITED: u64 = u64::MAX;
+	/// How long a process exiting in a scope's root may hold off its
+	/// controllers: counted there until its exit is through.
+	const EXITING: Duration = Duration::from_millis(100);
 
 	/// Where the manager has a session run.
 	enum Placed {
@@ -160,8 +171,9 @@ mod platform {
 		Stays,
 		/// It runs in a new scope of its own, at its root.
 		Moved,
-		/// The scope it runs in is delegated to it: this cgroup.
-		InPlace(String),
+		/// The scope it runs in is delegated to it: this cgroup; `false`
+		/// when the scope ends with a process the kernel OOM-kills.
+		InPlace(String, bool),
 	}
 
 	pub fn enter_session(name: &str, description: &str) -> Result<SessionScope> {
@@ -176,21 +188,30 @@ mod platform {
 		};
 		let placed = run(attempt)
 			.map_err(|error| Error::from_reason(format!("StartTransientUnit {name}: {error}")))?;
-		let scope = match placed {
-			Placed::Unavailable => return Ok(SessionScope::Unavailable),
-			Placed::Stays => return Ok(SessionScope::Stays),
+		match placed {
+			Placed::Unavailable => Ok(SessionScope::Unavailable),
+			Placed::Stays => Ok(SessionScope::Stays),
+			// What it started before it moved follows it into its leaf once the
+			// scope's root hands memory to its children: none of it ever was in
+			// that root, where one exiting would hold the controller off.
 			Placed::Moved => {
+				let scope = own_cgroup()?.unwrap_or_else(|| cgroup.clone());
+				let arranged = arrange(&scope);
 				follow(&cgroup)?;
-				own_cgroup()?.unwrap_or(cgroup)
+				arranged
 			},
-			Placed::InPlace(scope) => scope,
-		};
-		arrange(&scope)
+			Placed::InPlace(scope, true) => arrange(&scope),
+			Placed::InPlace(scope, false) => Ok(match arrange(&scope)? {
+				SessionScope::Groups => SessionScope::GroupsForOomd,
+				other => other,
+			}),
+		}
 	}
 
-	/// The session's process and its descendants into the scope's leaf, and
-	/// the memory controller on for the scope's children: what groups need.
-	/// What a relaunch in place finds arranged already stays.
+	/// The session's process and its descendants in the scope's root into the
+	/// scope's leaf, and the memory controller on for the scope's children:
+	/// what groups need. What a relaunch in place finds arranged already
+	/// stays.
 	fn arrange(scope: &str) -> Result<SessionScope> {
 		let root = std::path::PathBuf::from(format!("/sys/fs/cgroup{scope}"));
 		let failed = |what: &str, error: std::io::Error| {
@@ -205,7 +226,6 @@ mod platform {
 		// `0`: the writer.
 		std::fs::write(leaf.join("cgroup.procs"), "0")
 			.map_err(|error| failed("enter the session's leaf", error))?;
-		follow(scope)?;
 		let controls = |file: &str| {
 			std::fs::read_to_string(root.join(file)).map(|text| {
 				text
@@ -213,19 +233,41 @@ mod platform {
 					.any(|controller| controller == "memory")
 			})
 		};
-		if !controls("cgroup.subtree_control").map_err(|error| failed("read", error))? {
+		if controls("cgroup.subtree_control").map_err(|error| failed("read", error))? {
+			follow(scope)?;
+		} else {
 			if !controls("cgroup.controllers").map_err(|error| failed("read", error))? {
+				follow(scope)?;
 				return Ok(SessionScope::Stays);
 			}
-			match std::fs::write(root.join("cgroup.subtree_control"), "+memory") {
-				Ok(()) => {},
-				// A process that is not this session's is in the scope's root.
-				Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-					return Ok(SessionScope::Stays);
-				},
-				Err(error) => {
-					return Err(failed("hand the memory controller to the scope's children", error));
-				},
+			let deadline = std::time::Instant::now() + EXITING;
+			loop {
+				follow(scope)?;
+				match std::fs::write(root.join("cgroup.subtree_control"), "+memory") {
+					Ok(()) => break,
+					// A process in the root still: one not this session's, listed
+					// there, keeps it; one exiting, counted there until its exit
+					// is through but listed nowhere, goes in a moment.
+					Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+						let listed = std::fs::read_to_string(root.join("cgroup.procs"))
+							.map_err(|error| failed("read", error))?;
+						let ours = descendants_in(scope).map_err(|error| failed("read", error))?;
+						let stranger = listed
+							.lines()
+							.filter_map(|line| line.trim().parse::<u32>().ok())
+							.any(|pid| !ours.contains(&pid));
+						if stranger || std::time::Instant::now() >= deadline {
+							return Ok(SessionScope::Stays);
+						}
+						// One of its own started meanwhile follows next round.
+						if ours.is_empty() {
+							std::thread::sleep(Duration::from_millis(1));
+						}
+					},
+					Err(error) => {
+						return Err(failed("hand the memory controller to the scope's children", error));
+					},
+				}
 			}
 		}
 		match omp_shell::sys::cgroup::set_root(&root) {
@@ -256,16 +298,20 @@ mod platform {
 			// Its root, or the leaf of it: the session's own scope (a relaunch in
 			// place starts in the leaf), or one made for it. Deeper, it is a
 			// command of another session's.
-			let is_own = cgroup == scope_cgroup || cgroup == format!("{scope_cgroup}/{LEAF}");
-			return Ok(if is_own {
-				Placed::InPlace(scope_cgroup)
-			} else {
-				Placed::Stays
-			});
-		}
-		// A cgroup someone made in a scope that is not delegated is theirs to
-		// arrange; a limit set on the scope is never escaped.
-		if cgroup != scope_cgroup || limits_memory(&connection, &unit).await? {
+			if cgroup != scope_cgroup && cgroup != format!("{scope_cgroup}/{LEAF}") {
+				return Ok(Placed::Stays);
+			}
+			if keeps_running_on_oom(&connection, &unit).await? {
+				return Ok(Placed::InPlace(scope_cgroup, true));
+			}
+			// One that stops or is killed whole with a process the kernel
+			// OOM-kills is left as any other, unless a limit keeps it there.
+			if limits_memory(&connection, &unit).await? {
+				return Ok(Placed::InPlace(scope_cgroup, false));
+			}
+		} else if cgroup != scope_cgroup || limits_memory(&connection, &unit).await? {
+			// A cgroup someone made in a scope that is not delegated is theirs
+			// to arrange; a limit set on the scope is never escaped.
 			return Ok(Placed::Stays);
 		}
 		let slice = string_property(&connection, &unit, SCOPE, "Slice").await?;
@@ -273,6 +319,20 @@ mod platform {
 			Ok(result) if result == "done" => Ok(Placed::Moved),
 			Ok(result) => Err(zbus::Error::Failure(format!("the scope's start job ended {result}"))),
 			Err(error) if answers_absent(&error) => Ok(Placed::Unavailable),
+			Err(error) => Err(error),
+		}
+	}
+
+	/// Whether the scope keeps running once the kernel OOM-kills a process in
+	/// it (`OOMPolicy=continue`), as every scope does where scopes have no
+	/// such policy (systemd before 253).
+	async fn keeps_running_on_oom(
+		connection: &Connection,
+		unit: &OwnedObjectPath,
+	) -> zbus::Result<bool> {
+		match string_property(connection, unit, SCOPE, "OOMPolicy").await {
+			Ok(policy) => Ok(policy == "continue"),
+			Err(error) if answers(&error, UNKNOWN_PROPERTY) => Ok(true),
 			Err(error) => Err(error),
 		}
 	}

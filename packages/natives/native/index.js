@@ -310,6 +310,7 @@ export const ScopeEntry = {
 export const SessionScope = {
 	Groups: "groups",
 	Stays: "stays",
+	GroupsForOomd: "groups-for-oomd",
 	Unavailable: "unavailable",
 };
 export const ShellAccess = {

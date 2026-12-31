@@ -732,6 +732,9 @@ pub struct ShellRunResult {
 	/// `oomd` (systemd-oomd) or `kernel`; none when nobody did.
 	#[napi(ts_type = "\"oomd\" | \"kernel\"")]
 	pub ended_for:         Option<String>,
+	/// Why the command's cgroup could not be made, so it ran in the
+	/// session's, as without one.
+	pub group_failure:     Option<String>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -749,6 +752,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			ended_for:         value
 				.ended_for
 				.map(|ender| crate::command_group::ender_name(ender).to_owned()),
+			group_failure:     value.group_failure,
 		}
 	}
 }
@@ -1303,6 +1307,7 @@ mod tests {
 			errexit: false,
 			output_incomplete: false,
 			ended_for: None,
+			group_failure: None,
 		}
 	}
 

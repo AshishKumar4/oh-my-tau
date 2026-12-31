@@ -104,6 +104,26 @@ try {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	}
+	// A group that cannot be made (here: the scope no longer this user's to add to) fails no command: it runs in the
+	// session's cgroup, as before commands had their own, and its result says why.
+	let unmade: { output: string; failure?: string } | undefined;
+	if (entry === "groups" || entry === "groups-for-oomd") {
+		const root = `/sys/fs/cgroup${cgroup.slice(0, cgroup.lastIndexOf("/"))}`;
+		const mode = fs.statSync(root).mode & 0o7777;
+		fs.chmodSync(root, 0o555);
+		try {
+			let output = "";
+			const result = await new Shell().run(
+				{ command: `python3 -c "print(open('/proc/self/cgroup').read().strip().split('/')[-1])"` },
+				(_error, chunk) => {
+					output += chunk;
+				},
+			);
+			unmade = { output: output.trim(), failure: result.groupFailure?.replace(/^.*: /, "") };
+		} finally {
+			fs.chmodSync(root, mode);
+		}
+	}
 	// A new process of the session, started in its leaf, as `omoi` restarting itself: it finds its scope arranged.
 	const relaunched =
 		call === "relaunch"
@@ -131,6 +151,7 @@ try {
 			memory,
 			...(adopted ? { adopted } : {}),
 			...(commands ? { commands } : {}),
+			...(unmade ? { unmade } : {}),
 			...(relaunched ? { relaunched } : {}),
 		}),
 	);
