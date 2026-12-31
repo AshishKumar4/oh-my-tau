@@ -3,6 +3,7 @@ import {
 	formatBackgroundNotice,
 	formatWallTimeNotice,
 	formatEndedForMemory,
+	formatSessionMemoryEnd,
 	formatExitCodeNotice,
 	formatOutputIncompleteNotice,
 	formatTimeoutClampNotice,
@@ -1588,6 +1589,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if ("exited" in result && result.exited) notices.push(ENDED_BY_EXIT_NOTICE);
 		// The memory killers end a command's own group; whoever ran it, a lane included, reads why.
 		if (result.endedFor) notices.push(`[${formatEndedForMemory(result.endedFor)}]`);
+		if ("sessionMemory" in result && result.sessionMemory)
+			notices.push(`[${formatSessionMemoryEnd(result.sessionMemory)}]`);
 		const outputIncomplete = "outputIncomplete" in result && result.outputIncomplete === true;
 		if (outputIncomplete) {
 			// executeBash leads its output with this notice; output shaped from the artifact does not carry it.

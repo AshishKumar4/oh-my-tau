@@ -1,6 +1,7 @@
 import { type OutputMeta } from "../output-meta-format";
 import type { RenderResultOptions } from "./renderer";
 import { type ShellTrace } from "@oh-my-pi/pi-wire";
+import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { SpotlightDetails } from "./spotlight";
 import { type ToolCommandRenderDispatch } from "./tool-commands";
 
@@ -122,6 +123,23 @@ export function formatEndedForMemory(ender: MemoryEnder, what = "this command"):
 			? "systemd-oomd killed every process of its group"
 			: "the kernel's OOM killer ended every process of its group";
 	return `the system ended ${what} for the memory it used: ${how}`;
+}
+
+/** What a command omp ended for the memory it held in the session's own process had taken, bytes. */
+export interface SessionMemory {
+	/** The process's growth since the command's work in it began. */
+	grew: number;
+	/** What its line allowed: half of what the session could still take then, at least 1 GiB. */
+	limit: number;
+}
+
+/**
+ * The one line an agent reads when omp ended a command for what it held in the session's own process (a value it
+ * captured, a builtin stage holding its input, shell code building a value): no cgroup of the command's protects
+ * the session from that.
+ */
+export function formatSessionMemoryEnd({ grew, limit }: SessionMemory): string {
+	return `omp ended this command: it took the session's own process ${formatBytes(grew)} past where it started, more than its line of ${formatBytes(limit)} (half of the memory available then); an external program in its place runs in a group of its own`;
 }
 
 /** Formats the notice bash and eval add when the requested `timeout` was clamped. */

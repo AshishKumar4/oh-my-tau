@@ -2356,7 +2356,7 @@ pub fn start_sub(
 	// `line` is already shifted by this frame, so the difference is the
 	// child's whole shift.
 	let shift = first.saturating_sub(line);
-	let capture = Capture::default();
+	let capture = Capture::metered();
 	let out = FdRef::mem(capture.clone());
 	// A command substitution runs without `set -e` unless `inherit_errexit`
 	// (on in posix mode) is set.
@@ -2490,7 +2490,7 @@ pub fn start_zsh_sub(
 		push_script(vp, text, line, ScriptKind::Hook);
 		return Flow::Call;
 	}
-	let capture = Capture::default();
+	let capture = Capture::metered();
 	let mut fds = vp.fds.clone();
 	fds.set(1, Some(FdRef::mem(capture.clone())));
 	let mut child = vp.child_text(k, cx.store, text, line, fds);

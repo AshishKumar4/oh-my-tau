@@ -2406,6 +2406,8 @@ extension Wire {
 		public var outputIncomplete: Bool?
 		/// The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.
 		public var endedFor: EndedFor?
+		/// omp ended the command for what it held in the session's own process (a captured value, a builtin stage holding its input, shell code building a value).
+		public var sessionMemory: Wire.SessionMemory?
 		public var artifactId: String?
 		public var artifactElidedBytes: Int?
 		/// Bytes dropped from the middle of `output`, which keeps the head and tail.
@@ -2435,7 +2437,7 @@ extension Wire {
 		/// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
 		public var fork: Wire.ShellForkOutcome?
 
-		public init(output: String, cancelled: Bool, truncated: Bool, totalLines: Int, totalBytes: Int, outputLines: Int, outputBytes: Int, exitCode: Int? = nil, timedOut: Bool? = nil, outputIncomplete: Bool? = nil, endedFor: EndedFor? = nil, artifactId: String? = nil, artifactElidedBytes: Int? = nil, elidedBytes: Int? = nil, elidedLines: Int? = nil, columnDroppedBytes: Int? = nil, columnTruncatedLines: Int? = nil, columnTruncatedRange: Wire.LineRange? = nil, columnMax: Int? = nil, artifactError: [String: JSONValue]? = nil, minimized: [String: JSONValue]? = nil, workingDir: String? = nil, movedCwd: Bool? = nil, errexit: Bool? = nil, exited: Bool? = nil, images: [Wire.ImageContent]? = nil, trace: [String: JSONValue]? = nil, fork: Wire.ShellForkOutcome? = nil) {
+		public init(output: String, cancelled: Bool, truncated: Bool, totalLines: Int, totalBytes: Int, outputLines: Int, outputBytes: Int, exitCode: Int? = nil, timedOut: Bool? = nil, outputIncomplete: Bool? = nil, endedFor: EndedFor? = nil, sessionMemory: Wire.SessionMemory? = nil, artifactId: String? = nil, artifactElidedBytes: Int? = nil, elidedBytes: Int? = nil, elidedLines: Int? = nil, columnDroppedBytes: Int? = nil, columnTruncatedLines: Int? = nil, columnTruncatedRange: Wire.LineRange? = nil, columnMax: Int? = nil, artifactError: [String: JSONValue]? = nil, minimized: [String: JSONValue]? = nil, workingDir: String? = nil, movedCwd: Bool? = nil, errexit: Bool? = nil, exited: Bool? = nil, images: [Wire.ImageContent]? = nil, trace: [String: JSONValue]? = nil, fork: Wire.ShellForkOutcome? = nil) {
 			self.output = output
 			self.cancelled = cancelled
 			self.truncated = truncated
@@ -2447,6 +2449,7 @@ extension Wire {
 			self.timedOut = timedOut
 			self.outputIncomplete = outputIncomplete
 			self.endedFor = endedFor
+			self.sessionMemory = sessionMemory
 			self.artifactId = artifactId
 			self.artifactElidedBytes = artifactElidedBytes
 			self.elidedBytes = elidedBytes
@@ -2479,6 +2482,7 @@ extension Wire {
 			self.timedOut = try object.decodeIfPresent(Bool.self, forKey: "timedOut")
 			self.outputIncomplete = try object.decodeIfPresent(Bool.self, forKey: "outputIncomplete")
 			self.endedFor = try object.decodeIfPresent(EndedFor.self, forKey: "endedFor")
+			self.sessionMemory = try object.decodeIfPresent(Wire.SessionMemory.self, forKey: "sessionMemory")
 			self.artifactId = try object.decodeIfPresent(String.self, forKey: "artifactId")
 			self.artifactElidedBytes = try object.decodeIfPresent(Int.self, forKey: "artifactElidedBytes")
 			self.elidedBytes = try object.decodeIfPresent(Int.self, forKey: "elidedBytes")
@@ -2511,6 +2515,7 @@ extension Wire {
 			try object.encodeIfPresent(timedOut, forKey: "timedOut")
 			try object.encodeIfPresent(outputIncomplete, forKey: "outputIncomplete")
 			try object.encodeIfPresent(endedFor, forKey: "endedFor")
+			try object.encodeIfPresent(sessionMemory, forKey: "sessionMemory")
 			try object.encodeIfPresent(artifactId, forKey: "artifactId")
 			try object.encodeIfPresent(artifactElidedBytes, forKey: "artifactElidedBytes")
 			try object.encodeIfPresent(elidedBytes, forKey: "elidedBytes")
@@ -2578,6 +2583,32 @@ extension Wire {
 			var object = encoder.container(keyedBy: WireKey.self)
 			try object.encode(first, forKey: "first")
 			try object.encode(last, forKey: "last")
+		}
+	}
+}
+
+extension Wire {
+	public struct SessionMemory: Codable, Hashable, Sendable {
+		/// Bytes the session's process grew by since the command's work in it began.
+		public var grew: Int
+		/// Bytes its line allowed: half of what the session could still take then, at least 1 GiB.
+		public var limit: Int
+
+		public init(grew: Int, limit: Int) {
+			self.grew = grew
+			self.limit = limit
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.grew = try object.decode(Int.self, forKey: "grew")
+			self.limit = try object.decode(Int.self, forKey: "limit")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(grew, forKey: "grew")
+			try object.encode(limit, forKey: "limit")
 		}
 	}
 }

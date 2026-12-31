@@ -3012,6 +3012,10 @@
 					"type": "string",
 					"description": "The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer."
 				},
+				"sessionMemory": {
+					"$ref": "#/$defs/SessionMemory",
+					"description": "omp ended the command for what it held in the session's own process (a captured value, a builtin stage holding its input, shell code building a value)."
+				},
 				"artifactId": {
 					"type": "string"
 				},
@@ -3124,6 +3128,23 @@
 			"required": [
 				"first",
 				"last"
+			]
+		},
+		"SessionMemory": {
+			"type": "object",
+			"properties": {
+				"grew": {
+					"type": "integer",
+					"description": "Bytes the session's process grew by since the command's work in it began."
+				},
+				"limit": {
+					"type": "integer",
+					"description": "Bytes its line allowed: half of what the session could still take then, at least 1 GiB."
+				}
+			},
+			"required": [
+				"grew",
+				"limit"
 			]
 		},
 		"FastModeResult": {

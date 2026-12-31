@@ -735,6 +735,20 @@ pub struct ShellRunResult {
 	/// Why the command's cgroup could not be made, so it ran in the
 	/// session's, as without one.
 	pub group_failure:     Option<String>,
+	/// The command was ended for the memory it held in the session's own
+	/// process: how much it grew, and what its line allowed.
+	pub session_memory:    Option<SessionMemory>,
+}
+
+/// What a command ended for the memory it held in the session's own process
+/// had taken (`omp_shell::memory_guard`).
+#[napi(object)]
+pub struct SessionMemory {
+	/// The process's growth since the command's in-engine part began, bytes.
+	pub grew:  f64,
+	/// The growth its line allowed: half of what this process could still
+	/// take then, at least 1 GiB.
+	pub limit: f64,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -753,6 +767,9 @@ impl From<CoreShellRunResult> for ShellRunResult {
 				.ended_for
 				.map(|ender| crate::command_group::ender_name(ender).to_owned()),
 			group_failure:     value.group_failure,
+			session_memory:    value
+				.memory
+				.map(|end| SessionMemory { grew: end.grew as f64, limit: end.limit as f64 }),
 		}
 	}
 }
@@ -1308,6 +1325,7 @@ mod tests {
 			output_incomplete: false,
 			ended_for: None,
 			group_failure: None,
+			session_memory: None,
 		}
 	}
 

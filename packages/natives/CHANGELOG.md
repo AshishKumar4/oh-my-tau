@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `Shell.run` ends a command that grows the process's memory past its line, half of what the process could still take when the command's in-engine part began (at least 1 GiB), youngest holder first, and says so in `sessionMemory` (`{grew, limit}` in bytes); `sort` takes what is available from the shared reading of `MemAvailable` and cgroup headroom
 - Under systemd before 253 (Ubuntu 22.04), whose scopes have no `OOMPolicy` and keep running after an OOM kill, `enterUserScope` and `enterSessionScope` make their scopes without the property instead of being refused
 - A process that only relays IPC frames (the omp daemon) gives the memory of delivered frames back to the system instead of keeping it in its allocator for good; frames delivered and written, and touch reports, count as finished native work for the heap trimmer, which also trims during a steady stream of work at least every 30 seconds
 

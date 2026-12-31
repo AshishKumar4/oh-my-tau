@@ -85,6 +85,7 @@ use crate::{
 	},
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
+	memory_guard::{MemoryEnd, Meter},
 	sys::{OutputDecoding, Sessions, cgroup::Group},
 	tools::{ToolCalls, ToolConfig},
 	vfs::VfsFs,
@@ -246,6 +247,9 @@ pub struct RunOutcome {
 	pub cwd:       BString,
 	/// `errexit` was on when the command ended.
 	pub errexit:   bool,
+	/// It held more in the session's own process than its line allows, and
+	/// was ended for it ([`crate::memory_guard`]).
+	pub memory:    Option<MemoryEnd>,
 }
 
 /// Failure of a [`Session`] call.
@@ -965,6 +969,16 @@ impl Driver {
 			.install([stdio.stdin, stdio.stdout, stdio.stderr], text_capture);
 		self.shell.reset_root_stdio(&mut self.host);
 		self.children.set_active(true);
+		// What the command holds in this process is metered; past its line,
+		// it is ended as a cancellation would end it.
+		let meter = {
+			let cancel = Arc::clone(&cancel);
+			let bell = Waker::from(Arc::clone(&self.bell));
+			Meter::register(move || {
+				cancel.0.fetch_max(CancelLevel::KILL, Ordering::AcqRel);
+				bell.wake_by_ref();
+			})
+		};
 		let mut applied = 0;
 		let status = loop {
 			let wanted = cancel.get();
@@ -978,11 +992,18 @@ impl Driver {
 				self.shell.control().cancel(sig);
 			}
 			self.poll_tools();
-			match self.step(Budget::default()) {
+			let step = {
+				let _turn = meter.enter();
+				self.step(Budget::default())
+			};
+			match step {
 				Step::Done { run: done, status } if done == run => break status,
 				Step::Done { run, status } => self.on_done(run, status),
 				Step::Call { id, call } => self.on_call(id, call),
-				Step::Yield => tokio::task::yield_now().await,
+				Step::Yield => {
+					meter.yielded();
+					tokio::task::yield_now().await;
+				},
 				Step::Blocked | Step::Paused => self.wait().await,
 				Step::SuspendReady => {},
 				// Unreachable while the run is queued (its `Done` is reported
@@ -1015,7 +1036,16 @@ impl Driver {
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
-		let _ = reply.send(RunOutcome { status, cancelled: applied > 0, exited, cwd, errexit });
+		let memory = meter.ended();
+		let _ = reply.send(RunOutcome {
+			status,
+			// Ended by the guard, not by its caller.
+			cancelled: applied > 0 && memory.is_none(),
+			exited,
+			cwd,
+			errexit,
+			memory,
+		});
 	}
 
 	/// Let the background work a command started reach its first wait (an

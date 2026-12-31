@@ -554,6 +554,8 @@ export interface BashResult {
 	outputIncomplete?: boolean;
 	/** The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer. */
 	endedFor?: "oomd" | "kernel";
+	/** omp ended the command for what it held in the session's own process (a captured value, a builtin stage holding its input, shell code building a value). */
+	sessionMemory?: SessionMemory;
 	artifactId?: string;
 	artifactElidedBytes?: number;
 	/** Bytes dropped from the middle of `output`, which keeps the head and tail. */
@@ -594,6 +596,13 @@ export interface ShellForkOutcome {
 export interface LineRange {
 	first: number;
 	last: number;
+}
+
+export interface SessionMemory {
+	/** Bytes the session's process grew by since the command's work in it began. */
+	grew: number;
+	/** Bytes its line allowed: half of what the session could still take then, at least 1 GiB. */
+	limit: number;
 }
 
 export interface FastModeResult {

@@ -2646,9 +2646,11 @@ type BashResult struct {
 	// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 	OutputIncomplete *bool `json:"outputIncomplete,omitempty"`
 	// The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.
-	EndedFor            *BashResultEndedFor `json:"endedFor,omitempty"`
-	ArtifactID          *string             `json:"artifactId,omitempty"`
-	ArtifactElidedBytes *int64              `json:"artifactElidedBytes,omitempty"`
+	EndedFor *BashResultEndedFor `json:"endedFor,omitempty"`
+	// omp ended the command for what it held in the session's own process (a captured value, a builtin stage holding its input, shell code building a value).
+	SessionMemory       *SessionMemory `json:"sessionMemory,omitempty"`
+	ArtifactID          *string        `json:"artifactId,omitempty"`
+	ArtifactElidedBytes *int64         `json:"artifactElidedBytes,omitempty"`
 	// Bytes dropped from the middle of `output`, which keeps the head and tail.
 	ElidedBytes *int64 `json:"elidedBytes,omitempty"`
 	// Lines dropped from the middle of `output`.
@@ -2695,6 +2697,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("timedOut", &out.TimedOut)
 	d.optional("outputIncomplete", &out.OutputIncomplete)
 	d.optional("endedFor", &out.EndedFor)
+	d.optional("sessionMemory", &out.SessionMemory)
 	d.optional("artifactId", &out.ArtifactID)
 	d.optional("artifactElidedBytes", &out.ArtifactElidedBytes)
 	d.optional("elidedBytes", &out.ElidedBytes)
@@ -2776,6 +2779,29 @@ func (v *LineRange) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "LineRange"}
 	d.required("first", &out.First)
 	d.required("last", &out.Last)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SessionMemory struct {
+	// Bytes the session's process grew by since the command's work in it began.
+	Grew int64 `json:"grew"`
+	// Bytes its line allowed: half of what the session could still take then, at least 1 GiB.
+	Limit int64 `json:"limit"`
+}
+
+func (v *SessionMemory) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SessionMemory", v.decodeFrom)
+}
+
+func (v *SessionMemory) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SessionMemory
+	d := fieldDecoder{raw: raw, owner: "SessionMemory"}
+	d.required("grew", &out.Grew)
+	d.required("limit", &out.Limit)
 	if d.err != nil {
 		return d.err
 	}

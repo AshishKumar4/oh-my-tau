@@ -718,6 +718,8 @@ class BashResult:
     """The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."""
     ended_for: Literal["oomd", "kernel"] | None = None
     """The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer."""
+    session_memory: SessionMemory | None = None
+    """omp ended the command for what it held in the session's own process (a captured value, a builtin stage holding its input, shell code building a value)."""
     artifact_id: str | None = None
     artifact_elided_bytes: int | None = None
     elided_bytes: int | None = None
@@ -760,6 +762,14 @@ class ShellForkOutcome:
 class LineRange:
     first: int
     last: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SessionMemory:
+    grew: int
+    """Bytes the session's process grew by since the command's work in it began."""
+    limit: int
+    """Bytes its line allowed: half of what the session could still take then, at least 1 GiB."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2599,6 +2609,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         timed_out=optional(payload, "timedOut", decode_bool, path),
         output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
         ended_for=optional(payload, "endedFor", cast('Decoder[Literal["oomd", "kernel"]]', literal(frozenset({"oomd", "kernel"}))), path),
+        session_memory=optional(payload, "sessionMemory", parse_session_memory, path),
         artifact_id=optional(payload, "artifactId", decode_str, path),
         artifact_elided_bytes=optional(payload, "artifactElidedBytes", decode_int, path),
         elided_bytes=optional(payload, "elidedBytes", decode_int, path),
@@ -2632,6 +2643,14 @@ def parse_line_range(value: object, path: str = "LineRange") -> LineRange:
     return LineRange(
         first=required(payload, "first", decode_int, path),
         last=required(payload, "last", decode_int, path),
+    )
+
+
+def parse_session_memory(value: object, path: str = "SessionMemory") -> SessionMemory:
+    payload = expect_object(value, path)
+    return SessionMemory(
+        grew=required(payload, "grew", decode_int, path),
+        limit=required(payload, "limit", decode_int, path),
     )
 
 
@@ -5383,6 +5402,7 @@ __all__ = [
     "SessionCredits",
     "SessionEntries",
     "SessionInfoUpdateEvent",
+    "SessionMemory",
     "SessionSettledEvent",
     "SessionState",
     "SessionStats",
@@ -5610,6 +5630,7 @@ __all__ = [
     "parse_session_credits",
     "parse_session_entries",
     "parse_session_info_update_event",
+    "parse_session_memory",
     "parse_session_settled_event",
     "parse_session_state",
     "parse_session_stats",

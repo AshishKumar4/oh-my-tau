@@ -4509,6 +4509,20 @@ export interface SearchResult {
   error?: string
 }
 
+/**
+ * What a command ended for the memory it held in the session's own process
+ * had taken (`omp_shell::memory_guard`).
+ */
+export interface SessionMemory {
+  /** The process's growth since the command's in-engine part began, bytes. */
+  grew: number
+  /**
+   * The growth its line allowed: half of what this process could still
+   * take then, at least 1 GiB.
+   */
+  limit: number
+}
+
 /** Where a session runs after [`enter_session_scope`]. */
 export declare enum SessionScope {
   /**
@@ -5086,6 +5100,11 @@ export interface ShellRunResult {
    * session's, as without one.
    */
   groupFailure?: string
+  /**
+   * The command was ended for the memory it held in the session's own
+   * process: how much it grew, and what its line allowed.
+   */
+  sessionMemory?: SessionMemory
 }
 
 /** The application's speech synthesizer, injected into a shell run. */

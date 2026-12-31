@@ -287,12 +287,29 @@ impl File for MemBuf {
 
 /// A write-only growing buffer: the stdout of a command substitution.
 #[derive(Clone, Default)]
-pub struct Capture(Arc<Mutex<Vec<u8>>>);
+pub struct Capture(Arc<CaptureBuf>);
+
+/// The bytes of a [`Capture`], and what meters them for the command it is
+/// part of.
+#[derive(Default)]
+pub struct CaptureBuf {
+	data:  Mutex<Vec<u8>>,
+	meter: crate::memory_guard::CaptureMeter,
+}
 
 impl Capture {
+	/// A capture of the command whose turn runs now, metered with it
+	/// ([`crate::memory_guard`]).
+	pub fn metered() -> Self {
+		Self(Arc::new(CaptureBuf {
+			data:  Mutex::default(),
+			meter: crate::memory_guard::CaptureMeter::open(),
+		}))
+	}
+
 	/// Take everything written so far.
 	pub fn take(&self) -> Vec<u8> {
-		std::mem::take(&mut *self.0.lock())
+		std::mem::take(&mut *self.0.data.lock())
 	}
 
 	/// Identity of the shared buffer.
@@ -302,7 +319,7 @@ impl Capture {
 
 	/// Image of the shared buffer.
 	pub fn image(&self) -> MemImage {
-		MemImage::Capture { data: self.0.lock().clone() }
+		MemImage::Capture { data: self.0.data.lock().clone() }
 	}
 }
 
@@ -497,7 +514,10 @@ impl MemObj {
 			MemImage::Buf { data, pos } => {
 				Self::Buf(MemBuf { data: data.into(), pos: Arc::new(Mutex::new(pos)) })
 			},
-			MemImage::Capture { data } => Self::Capture(Capture(Arc::new(Mutex::new(data)))),
+			MemImage::Capture { data } => Self::Capture(Capture(Arc::new(CaptureBuf {
+				data:  Mutex::new(data),
+				meter: crate::memory_guard::CaptureMeter::default(),
+			}))),
 		}
 	}
 
@@ -535,7 +555,11 @@ impl File for Capture {
 	}
 
 	fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		self.0.lock().extend_from_slice(buf);
+		// Past its command's line the command is ending: what it writes
+		// meanwhile is dropped.
+		if self.0.meter.wrote(buf.len()) {
+			self.0.data.lock().extend_from_slice(buf);
+		}
 		Poll::Ready(Ok(buf.len()))
 	}
 

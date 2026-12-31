@@ -21,7 +21,12 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
-import { formatOutputIncompleteNotice, formatTimeoutNotice, type MemoryEnder } from "../tools/details/bash";
+import {
+	formatOutputIncompleteNotice,
+	formatTimeoutNotice,
+	type MemoryEnder,
+	type SessionMemory,
+} from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { noteGroupFailure, sessionScopePlaced } from "../subprocess/session-scope";
 import { $env } from "@oh-my-pi/pi-utils/env";
@@ -196,6 +201,8 @@ export interface BashResult extends OutputSummary {
 	errexit?: boolean;
 	/** The system ended processes of the command for the memory they used, and who. */
 	endedFor?: MemoryEnder;
+	/** omp ended the command for what it held in the session's own process. */
+	sessionMemory?: SessionMemory;
 	/**
 	 * The shell stopped delivering output before the command's output ended (the output
 	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
@@ -1218,6 +1225,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.errexit ? { errexit: true } : {}),
 			...(winner.result.exited ? { exited: true } : {}),
 			...(winner.result.endedFor ? { endedFor: winner.result.endedFor } : {}),
+			...(winner.result.sessionMemory ? { sessionMemory: winner.result.sessionMemory } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
 			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),

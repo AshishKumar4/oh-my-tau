@@ -58,6 +58,7 @@ mod suites;
 
 pub mod approval;
 pub mod cancel;
+pub mod memory_guard;
 mod child_session;
 mod cmd_dialect;
 pub mod minimizer;

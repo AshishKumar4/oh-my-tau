@@ -36,6 +36,7 @@ use crate::{
 	cancel::{AbortReason, AbortToken, CancelToken},
 	commands::{RunLease, SessionCommands},
 	git::is_git_repo_location_var,
+	memory_guard::MemoryEnd,
 	minimizer,
 	mounts::Mounts,
 	output_decode::CaptureDecoder,
@@ -61,6 +62,9 @@ struct ShellSessionCore {
 	cwd:        BString,
 	/// `errexit` was on when the last run ended.
 	errexit:    bool,
+	/// A run of the current command was ended for the memory it held in the
+	/// session's process ([`crate::memory_guard`]).
+	memory:     Option<MemoryEnd>,
 }
 
 impl ShellSessionCore {
@@ -68,6 +72,7 @@ impl ShellSessionCore {
 	fn track(&mut self, outcome: &RunOutcome) {
 		self.cwd.clone_from(&outcome.cwd);
 		self.errexit = outcome.errexit;
+		self.memory = self.memory.or(outcome.memory);
 	}
 }
 
@@ -274,6 +279,9 @@ pub struct ShellRunResult {
 	/// Why the command's cgroup could not be made, the command running in
 	/// the session's ([`crate::sys::cgroup::Group::failure`]).
 	pub group_failure: Option<String>,
+	/// The command was ended for the memory it held in the session's own
+	/// process ([`crate::memory_guard`]).
+	pub memory:        Option<MemoryEnd>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -636,6 +644,7 @@ struct CommandResult {
 	working_dir: String,
 	moved_cwd:   bool,
 	errexit:     bool,
+	memory:      Option<MemoryEnd>,
 }
 
 impl CommandResult {
@@ -655,6 +664,7 @@ impl CommandResult {
 			working_dir: session.cwd.to_str_lossy().into_owned(),
 			moved_cwd: session.cwd != started_in,
 			errexit: session.errexit,
+			memory: session.memory,
 		}
 	}
 
@@ -670,6 +680,7 @@ impl CommandResult {
 			errexit:       self.errexit,
 			ended_for:     None,
 			group_failure: None,
+			memory:        self.memory,
 		}
 	}
 }
@@ -687,6 +698,7 @@ const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 		errexit:       false,
 		ended_for:     None,
 		group_failure: None,
+		memory:        None,
 	}
 }
 
@@ -1118,6 +1130,7 @@ async fn create_session_as(
 		filesystem: config.filesystem.clone(),
 		cwd,
 		errexit: false,
+		memory: None,
 	};
 
 	// A seed already holds both.
@@ -1493,6 +1506,7 @@ async fn run_shell_command(
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
 	install_run_filesystem(session, options, &cancel_token);
+	session.memory = None;
 	let result = run_shell_command_in_filesystem(session, options, on_chunk, cancel_token).await;
 	restore_session_filesystem(session);
 	result
@@ -1712,7 +1726,7 @@ async fn run_shell_command_segmented_chain(
 		}
 
 		// `exit` and errexit end the command (the session itself stays usable).
-		let keep_running = !exited && !scope.cancel.is_cancelled();
+		let keep_running = !exited && !scope.cancel.is_cancelled() && session.memory.is_none();
 		last_status = Some(exit);
 		if exited {
 			ended_early = true;

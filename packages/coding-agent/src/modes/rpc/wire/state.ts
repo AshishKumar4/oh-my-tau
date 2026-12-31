@@ -169,6 +169,10 @@ export const stateDefs = {
 			"'oomd' | 'kernel'",
 			"The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.",
 		),
+		"sessionMemory?": doc(
+			"SessionMemory",
+			"omp ended the command for what it held in the session's own process (a captured value, a builtin stage holding its input, shell code building a value).",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",
@@ -227,6 +231,13 @@ export const stateDefs = {
 		),
 	},
 	LineRange: { first: "number.integer", last: "number.integer" },
+	SessionMemory: {
+		grew: doc("number.integer", "Bytes the session's process grew by since the command's work in it began."),
+		limit: doc(
+			"number.integer",
+			"Bytes its line allowed: half of what the session could still take then, at least 1 GiB.",
+		),
+	},
 	FastModeResult: { enabled: "boolean", active: "boolean" },
 	CompactionResult: {
 		summary: "string",

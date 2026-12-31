@@ -3222,6 +3222,9 @@ pub struct BashResult {
 	/// The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.
 	#[serde(rename = "endedFor", default, skip_serializing_if = "Option::is_none")]
 	pub ended_for: Option<BashResultEndedFor>,
+	/// omp ended the command for what it held in the session's own process (a captured value, a builtin stage holding its input, shell code building a value).
+	#[serde(rename = "sessionMemory", default, skip_serializing_if = "Option::is_none")]
+	pub session_memory: Option<SessionMemory>,
 	#[serde(rename = "artifactId", default, skip_serializing_if = "Option::is_none")]
 	pub artifact_id: Option<String>,
 	#[serde(rename = "artifactElidedBytes", default, skip_serializing_if = "Option::is_none")]
@@ -3281,6 +3284,14 @@ pub struct ShellForkOutcome {
 pub struct LineRange {
 	pub first: i64,
 	pub last: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMemory {
+	/// Bytes the session's process grew by since the command's work in it began.
+	pub grew: i64,
+	/// Bytes its line allowed: half of what the session could still take then, at least 1 GiB.
+	pub limit: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

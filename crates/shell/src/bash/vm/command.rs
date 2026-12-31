@@ -2399,7 +2399,8 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			};
 			match cx.host.start(&native, inv) {
 				Ok(task) => {
-					scratch(vp).live = Live::Task(task);
+					// What it holds is its command's, in the session's memory.
+					scratch(vp).live = Live::Task(crate::memory_guard::metered(task));
 					let s = st(vp);
 					s.waiting = Some(Awaited::Task(native));
 					s.stage = Stage::Await;
