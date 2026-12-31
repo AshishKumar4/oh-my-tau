@@ -71,7 +71,9 @@ pub fn build(row: &Row, context: &RowContext) -> gtk::Widget {
 		Row::Thoughts { id, texts, is_newest } => thoughts(id, &texts.join("\n\n"), *is_newest, context),
 		Row::Text { text, .. } => said(text, context),
 		Row::Work { id, items } => {
-			if let [item] = items.as_slice() {
+			if let [item] = items.as_slice()
+				&& !matches!(item, Work::Kept(_))
+			{
 				item_view(item, context)
 			} else {
 				work(id, items, context)
