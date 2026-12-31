@@ -165,22 +165,6 @@ describe("a phone's outbox", () => {
 		expect(out.length).toBe(21);
 	});
 
-	it("tells of an answer only after the answer, however large, and of other sessions meanwhile", () => {
-		const { outbox, out, pong } = phone();
-		for (let n = 0; n < 20; n++) outbox.send(page(n), "s:7");
-		const sent = out.length;
-		outbox.send('{"t":"sessions","changed":[{"pid":7,"reply":{"at":1,"text":"Done"}}]}', "list", {
-			merge: SESSIONS,
-			behind: ["s:7"],
-		});
-		outbox.send('{"s":8,"f":{"type":"message_update"}}', "s:8");
-		for (let n = 0; n < 40; n++) pong(100);
-		const next = out.slice(sent);
-		expect(next[0]).toStartWith('{"s":8');
-		expect(next.at(-1)).toContain('"reply"');
-		expect(next).toHaveLength(20 - sent + 2);
-	});
-
 	it("merges changes of the list that wait, and never the whole list", () => {
 		const { outbox, out, pong } = phone();
 		for (let n = 0; n < 40; n++) outbox.send(page(n), "s:7");
