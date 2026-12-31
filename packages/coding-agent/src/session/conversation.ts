@@ -16,7 +16,7 @@ import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { fieldQuestions } from "../tools/html-form/data";
 import { parseHtmlForm } from "../tools/html-form/parse";
-import { type BranchLine, branchLines } from "./branch-file";
+import { type BranchLine, branchLines, type ToldEntry } from "./branch-file";
 import { materializeEntry } from "./cold-history";
 import { isUserWrittenPrompt } from "./messages";
 import type { SessionEntry } from "./session-entries";
@@ -419,27 +419,29 @@ export type AnswerToUser =
 	| { state: "answered"; answer: ConversationRecord }
 	/** None yet. */
 	| { state: "waits" }
-	/** Nothing written since the time asked for. */
+	/** The user wrote nothing on this branch. */
 	| { state: "nothing" }
 	/** The file does not have the leaf yet. */
 	| { state: "behind" };
 
 /**
  * How the newest of the user's words stands on the branch of `file` that ends with `leaf`, the newest entry the reader
- * heard of. Reads back to those words, or to `since` when nothing ended a turn after that.
+ * was told of, or else on the one the file selects. Reads back to those words, or to `since` when nothing ended a turn
+ * after that; words from before it still wait then.
  */
 export async function answerToUser(
 	file: string,
-	{ since, leaf, signal }: { since: number; leaf: string; signal?: AbortSignal },
+	{ since, leaf, signal }: { since: number; leaf?: ToldEntry; signal?: AbortSignal },
 ): Promise<AnswerToUser> {
+	if (leaf && leaf.at < since) return { state: "waits" };
 	const sorter = new ConversationSorter();
 	let answer: ConversationRecord | undefined;
-	let isBehind = true;
+	let isBehind = leaf !== undefined;
 	for await (const line of branchLines(file, signal, leaf)) {
 		isBehind = false;
 		const message = conversationLineMessage(line);
 		if (!message) continue;
-		if (message.timestamp < since && !answer) break;
+		if (message.timestamp < since && !answer) return { state: "waits" };
 		const record = sorter.add(line.id, message);
 		if (record?.kind === "user") return answer ? { state: "answered", answer } : { state: "waits" };
 		// The first after the words is the one read last.

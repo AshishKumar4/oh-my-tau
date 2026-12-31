@@ -28,6 +28,7 @@
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
 import { createConnection, type Socket } from "node:net";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as path from "node:path";
@@ -40,6 +41,7 @@ import { tmuxWorkspace } from "../home/tmux";
 import { InputStream, type Recipient, type Ticket } from "../home/input-stream";
 import { CHANGED, ChangedError } from "../home/tmux-server";
 import { type Answer, isSamePane, type PaneRef } from "../home/workspace";
+import type { ToldEntry } from "../session/branch-file";
 import { answerToUser } from "../session/conversation";
 import { USER_TURN_CUSTOM_TYPES } from "../session/transcript/messages";
 import { askToSupervise } from "../supervisor/session-link";
@@ -504,6 +506,8 @@ export class SessionWatch implements SessionLink {
 		leaf: null,
 		isAppended: false,
 	};
+	/** The last of its branch, and when it was written. */
+	#toldLast: ToldEntry | undefined;
 	readonly #reply = new RunningReply();
 	#greeting: Json | undefined;
 	/** The number of the last frame the phones heard. */
@@ -798,6 +802,7 @@ export class SessionWatch implements SessionLink {
 	/** What was known until now is of another conversation, or comes again. */
 	#forget(): void {
 		this.#branch = { entries: [], hasMore: false, leaf: null, isAppended: false };
+		this.#toldLast = undefined;
 		this.#reply.reset(undefined);
 		this.#status = {};
 		this.#said = "";
@@ -844,17 +849,25 @@ export class SessionWatch implements SessionLink {
 	#findAnswer(sessionId: string | undefined, sessionFile: string | undefined): void {
 		this.#lookUp?.abort();
 		this.#lookUp = undefined;
-		// A transcript tells a long message in parts, `id#n`; a branch without entries holds no answer.
-		const leaf = (this.#transcript ? this.#leaf : this.#branch.leaf)?.split("#", 1)[0];
-		if (this.#answerOf !== sessionId || leaf === undefined)
+		// What a transcript tells is in the file, on the branch the file selects; a branch without entries holds no answer.
+		const leaf = this.#transcript ? undefined : this.#toldLast;
+		const isEmpty = !this.#transcript && !leaf;
+		if (this.#answerOf !== sessionId || isEmpty)
 			[this.#answerOf, this.#isOwed, this.#answered] = [sessionId, false, undefined];
-		if (!sessionId || !sessionFile || leaf === undefined) return;
+		if (!sessionId || !sessionFile || isEmpty) return;
 		const lookUp = new AbortController();
 		this.#lookUp = lookUp;
 		const look = async (): Promise<void> => {
 			const since = await this.#readUpTo(sessionId);
-			for (let tries = 0; ; tries++) {
-				const found = await answerToUser(sessionFile, { since, leaf, signal: lookUp.signal });
+			for (let tries = 0, size = -1; ; tries++) {
+				// Looked at again only once it grew.
+				const { size: now } = await fs.stat(sessionFile).catch(() => ({ size: 0 }));
+				if (lookUp.signal.aborted) return;
+				const isSame = now === size;
+				size = now;
+				const found = isSame
+					? ({ state: "behind" } as const)
+					: await answerToUser(sessionFile, { since, leaf, signal: lookUp.signal });
 				if (lookUp.signal.aborted) return;
 				// The session tells an entry as it writes it: in the file a moment later. A new session writes its file with
 				// its first reply: until then the answer is owed, and the end of the turn looks again.
@@ -868,8 +881,7 @@ export class SessionWatch implements SessionLink {
 					if (lookUp.signal.aborted) return;
 					continue;
 				}
-				// Nothing since then: words from before can still wait for their answer, so the end of a turn looks once more.
-				this.#isOwed = found.state !== "answered";
+				this.#isOwed = found.state === "waits";
 				this.#answered =
 					found.state === "answered"
 						? { at: found.answer.at, text: cut(found.answer.text, REPLY_CHARS).text }
@@ -952,6 +964,9 @@ export class SessionWatch implements SessionLink {
 		}
 		branch.leaf = typeof entry.id === "string" ? entry.id : null;
 		branch.isAppended = true;
+		// One told without its time is new.
+		this.#toldLast =
+			branch.leaf === null ? undefined : { id: branch.leaf, at: Date.parse(String(entry.timestamp)) || Date.now() };
 		if (isRecord(entry.message) && entry.message.role === "assistant") this.#reply.reset(undefined);
 	}
 
