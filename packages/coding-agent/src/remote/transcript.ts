@@ -627,9 +627,7 @@ class Page {
 		if (isCounted) this.#messages++;
 		if (hasWords(message)) this.#words++;
 		this.#walked++;
-		return (
-			(this.#messages >= messages && this.#words >= words) || this.#chars >= chars || this.#walked === farthest
-		);
+		return (this.#messages >= messages && this.#words >= words) || this.#chars >= chars || this.#walked === farthest;
 	}
 
 	/** The results that follow what the client has already. */

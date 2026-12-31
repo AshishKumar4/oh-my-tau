@@ -100,7 +100,7 @@ it("reads back from the end, with long messages in parts and each result after i
 	const other = user(done.id, "Another way");
 	await fs.appendFile(file, other.json);
 	expect(await transcript.since(answer.id)).toBeUndefined();
-	expect(words((await transcript.page()).entries).slice(-2)).toEqual(["Done", "Another way"]);
+	expect(words((await transcript.page()).entries.slice(-2))).toEqual(["Done", "Another way"]);
 	transcript.close();
 });
 
@@ -249,8 +249,7 @@ it("sends hours of steps between two words as what they add up to, and the steps
 	const transcript = new Transcript(file);
 	const all = async (options: { tallies?: boolean }) => {
 		const pages = [await transcript.page(options)];
-		while (pages[0]!.hasMore)
-			pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id), options))!);
+		while (pages[0]!.hasMore) pages.unshift((await transcript.older(String(pages[0]!.entries[0]!.id), options))!);
 		return { pages: pages.length, entries: pages.flatMap(page => page.entries) };
 	};
 	const { pages, entries } = await all({ tallies: true });
