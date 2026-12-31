@@ -24,6 +24,7 @@ import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { until } from "../home/lab";
 import { bytesRead, longConversation } from "./conversations";
+import { linkTo } from "./wire";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
@@ -73,6 +74,58 @@ class Client {
 }
 
 const isDialog = (method: string) => (frame: Frame) => frame.type === "extension_ui_request" && frame.method === method;
+
+/**
+ * A session's socket that answers the hub's link as a terminal session does, from `snapshot`, its transcript `file`:
+ * what else it is asked it keeps in `asked` and answers `{}`, and `tell` says something more on every connection. A
+ * snapshot that is a string is the error it answers a follow with.
+ */
+async function fakeSession(pid: number, snapshot: Frame | string, file: string | null) {
+	const asked: Frame[] = [];
+	const sockets = new Set<Socket>();
+	const server = net.createServer(socket => {
+		sockets.add(socket);
+		socket.on("close", () => sockets.delete(socket));
+		let buffered = "";
+		socket.on("data", chunk => {
+			buffered += chunk.toString();
+			const lines = buffered.split("\n");
+			buffered = lines.pop()!;
+			for (const line of lines.filter(Boolean)) {
+				const request = JSON.parse(line) as Frame;
+				const answer = (data: unknown) =>
+					socket.write(
+						`${JSON.stringify({ id: request.id, type: "response", command: request.type, success: true, data })}\n`,
+					);
+				if (request.type === "follow" && typeof snapshot === "string")
+					socket.write(
+						`${JSON.stringify({ type: "response", command: "follow", success: false, error: snapshot })}\n`,
+					);
+				else if (request.type === "follow") answer(snapshot);
+				else if (request.type === "get_status")
+					answer({
+						sessionId: typeof snapshot === "string" ? undefined : (snapshot.status as Frame).sessionId,
+						sessionFile: file,
+						cwd: "/",
+					});
+				else if (request.type === "negotiate_protocol") answer({ protocolVersion: 2 });
+				else if (request.type === "set_form_dialog") answer({ format: request.format });
+				else {
+					asked.push(request);
+					if (request.id !== undefined) answer({});
+				}
+			}
+		});
+	});
+	await new Promise<void>(resolve => server.listen(sessionEndpoint(pid), resolve));
+	return {
+		asked,
+		tell(frame: Frame) {
+			for (const socket of sockets) socket.write(`${JSON.stringify(frame)}\n`);
+		},
+		close: () => new Promise<void>(resolve => server.close(() => resolve())),
+	};
+}
 
 describe.skipIf(process.platform === "win32")("remote client of a live terminal session", () => {
 	let home: TempDir;
@@ -261,9 +314,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			status: "running",
 			agents: [],
 		});
+		const link = linkTo(process.pid);
 		const open = new OpenSession(
-			process.pid,
 			peer,
+			() => link,
 			json => {
 				frames.push(JSON.parse(json));
 				heard.resolve();
@@ -285,12 +339,12 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		const server = new SessionServer(mode);
 		mode.sessionServer = server;
 		await server.start();
-		open.socketUp();
 		const live = await next(frame => frame.type === "snapshot");
 		expect(live).toMatchObject({ snapshot: { status: { working: false } } });
 		open.receive({ type: "prompt", id: "prompt", message: "From the hub" });
 		expect(await next(frame => frame.id === "prompt")).toMatchObject({ success: true });
 		open.close();
+		link.close();
 		server.stop();
 	}, 20_000);
 
@@ -324,9 +378,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 				agents: [],
 			};
 			const frames: Frame[] = [];
+			const link = linkTo(process.pid);
 			const open = new OpenSession(
-				process.pid,
 				() => room,
+				() => link,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -339,7 +394,6 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			const server = new SessionServer(mode);
 			mode.sessionServer = server;
 			await server.start();
-			open.socketUp();
 			const { snapshot } = (await until(
 				() => frames.find(frame => frame.type === "snapshot"),
 				"the live snapshot",
@@ -350,32 +404,53 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			expect(JSON.stringify(snapshot.entries)).toContain("First from the phone");
 			expect(JSON.stringify(snapshot.entries)).not.toContain("Old");
 			open.close();
+			link.close();
 			server.stop();
 			while (await fs.exists(sessionEndpoint(process.pid))) await Bun.sleep(10);
 		}
 	}, 20_000);
 
-	it("makes one connection to a session at a time, and leaves none behind", async () => {
+	it("keeps one connection to a session however many phones open it, and leaves none behind", async () => {
 		const pid = 2 ** 22 + 4322;
 		const connections = new Set<Socket>();
 		const fake = net.createServer(socket => {
 			connections.add(socket);
+			// Read what it is asked, never answering: an end comes after what was written before it.
+			socket.resume();
 			socket.on("close", () => connections.delete(socket));
 		});
 		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
 		try {
-			const open = new OpenSession(
+			const link = linkTo(pid);
+			const room: MeshPeer = {
 				pid,
-				() => undefined,
-				() => true,
-				() => {},
+				project: home.path(),
+				sessionFile: null,
+				sessionId: "conversation",
+				status: "idle",
+				agents: [],
+			};
+			const opens = [0, 1].map(
+				() =>
+					new OpenSession(
+						() => room,
+						() => link,
+						() => true,
+						() => {},
+					),
 			);
-			// The room tells of the socket while the first attempt is on its way.
-			open.socketUp();
-			open.socketUp();
+			// Each follows, and the room tells of the session again, while the session has not answered.
+			for (const open of opens) {
+				open.receive({ type: "follow", id: "follow", early: true });
+				open.peerChanged();
+			}
 			await Bun.sleep(200);
 			expect(connections.size).toBe(1);
-			open.close();
+			for (const open of opens) open.close();
+			await Bun.sleep(200);
+			// The list goes on hearing the session.
+			expect(connections.size).toBe(1);
+			link.close();
 			await Bun.sleep(200);
 			expect(connections.size).toBe(0);
 		} finally {
@@ -411,8 +486,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			let readings = 0;
 			const frames: Frame[] = [];
 			const open = new OpenSession(
-				pid,
 				() => (++readings < changesAt ? before : after),
+				() => undefined,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -463,8 +538,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		};
 		const frames: Frame[] = [];
 		const open = new OpenSession(
-			pid,
 			() => room,
+			() => undefined,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -524,8 +599,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			};
 			const frames: Frame[] = [];
 			const open = new OpenSession(
-				pid,
 				() => room,
+				() => undefined,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -582,8 +657,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		};
 		const frames: Frame[] = [];
 		const open = new OpenSession(
-			pid,
 			() => room,
+			() => undefined,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -613,8 +688,8 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			};
 			const frames: Frame[] = [];
 			const open = new OpenSession(
-				room.pid,
 				() => room,
+				() => undefined,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -668,10 +743,12 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			status: "idle",
 			agents: [],
 		});
+		// One link to the session, as the hub has, for both phones.
+		const link = linkTo(process.pid);
 		const opened = (frames: Frame[]) =>
 			new OpenSession(
-				process.pid,
 				room,
+				() => link,
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
@@ -705,6 +782,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(ids(snapshot.entries)).toEqual([start, asked]);
 		open.close();
 		reopened.close();
+		link.close();
 	}, 20_000);
 
 	it("going live, keeps the session's own snapshot over a room change that waited behind it", async () => {
@@ -728,9 +806,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			agents: [],
 		};
 		const frames: Frame[] = [];
+		const link = linkTo(process.pid);
 		const open = new OpenSession(
-			process.pid,
 			() => room,
+			() => link,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -742,15 +821,21 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		const server = new SessionServer(mode);
 		mode.sessionServer = server;
 		await server.start();
-		open.socketUp();
+		await until(() => link.isLive, "the hub's link");
 		Object.assign(room, { sessionFile: other, sessionId: "other-conversation" });
 		open.peerChanged();
-		// Answered after both turns.
+		// Answered after both turns: the session's own state, which adds nothing to the page the phone has.
 		open.receive({ type: "get_history_page", id: "after" });
 		await until(() => frames.find(frame => frame.id === "after"), "the answer after both");
-		expect(JSON.stringify(frames.filter(frame => frame.type === "snapshot").at(-1))).toContain("Live answer");
+		const live = frames.filter(frame => frame.type === "snapshot").at(-1) as { snapshot: Frame } | undefined;
+		expect(live?.snapshot).toMatchObject({
+			entries: [],
+			reset: false,
+			status: { sessionId: sessionManager.getSessionId() },
+		});
 		expect(JSON.stringify(frames)).not.toContain("Other question");
 		open.close();
+		link.close();
 		server.stop();
 	}, 20_000);
 
@@ -808,9 +893,10 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			})),
 		};
 		const frames: Frame[] = [];
+		const link = linkTo(process.pid);
 		const open = new OpenSession(
-			process.pid,
 			() => room,
+			() => link,
 			json => (frames.push(JSON.parse(json)), true),
 			() => {},
 		);
@@ -822,7 +908,6 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 
 		// Something long first; the socket comes up behind it; the file gains a line its watcher sees meanwhile.
 		open.receive({ type: "get_entry", id: "long", entryId: "nowhere" });
-		open.socketUp();
 		const appended = { ...first, id: "s2", parentId: "s1", message: { role: "user", content: "Appended" } };
 		await fs.appendFile(main, `${JSON.stringify(appended)}\n`);
 		await Bun.sleep(600);
@@ -834,10 +919,11 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect(live).toBeGreaterThan(-1);
 		expect(JSON.stringify(frames.slice(live))).not.toContain("Appended");
 		open.close();
+		link.close();
 		server.stop();
 	}, 30_000);
 
-	it("leaves no connection behind when closed while connecting", async () => {
+	it("leaves no connection to a session behind when its link closes while connecting", async () => {
 		const pid = 2 ** 22 + 4321;
 		const connections = new Set<Socket>();
 		const fake = net.createServer(socket => {
@@ -846,19 +932,200 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		});
 		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
 		try {
-			for (let round = 0; round < 5; round++) {
-				const open = new OpenSession(
-					pid,
-					() => undefined,
-					() => true,
-					() => {},
-				);
-				open.close();
-			}
+			for (let round = 0; round < 5; round++) linkTo(pid).close();
 			await Bun.sleep(200);
 			expect(connections.size).toBe(0);
 		} finally {
 			fake.close();
+		}
+	}, 20_000);
+	it("closes a dialog one phone answered on every phone of the PC, and lets none change what the link carries", async () => {
+		const pid = 2 ** 22 + 4330;
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: null,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		const snapshot = { entries: [], reset: true, hasMore: false, status: { sessionId: "conversation-a" } };
+		const session = await fakeSession(pid, snapshot, null);
+		const link = linkTo(pid);
+		try {
+			await until(() => link.isLive, "the hub's link");
+			const phones = [0, 1].map(() => {
+				const frames: Frame[] = [];
+				const open = new OpenSession(
+					() => room,
+					() => link,
+					json => (frames.push(JSON.parse(json)), true),
+					() => {},
+				);
+				open.receive({ type: "follow", id: "follow", early: true });
+				return { frames, open };
+			});
+			for (const { frames } of phones) await until(() => frames.find(frame => frame.id === "follow"), "the follow");
+			session.tell({
+				type: "extension_ui_request",
+				id: "q1",
+				method: "select",
+				title: "Which?",
+				options: ["A", "B"],
+			});
+			for (const { frames } of phones) await until(() => frames.find(isDialog("select")), "the question");
+
+			phones[0]!.open.receive({ type: "extension_ui_response", id: "q1", value: "A" });
+			await until(() => session.asked.find(frame => frame.type === "extension_ui_response"), "the answer");
+			// The other phone hears it is over, as from the session when another client answers.
+			const cancel = await until(() => phones[1]!.frames.find(isDialog("cancel")), "the end of the question");
+			expect(cancel).toMatchObject({ targetId: "q1" });
+
+			// What the link carries is the same for every phone: none chooses it.
+			phones[1]!.open.receive({ type: "set_event_filter", id: "events", events: null });
+			phones[1]!.open.receive({ type: "set_subagent_subscription", id: "agents", level: "full" });
+			for (const id of ["events", "agents"])
+				expect(await until(() => phones[1]!.frames.find(frame => frame.id === id), id)).toMatchObject({
+					success: false,
+				});
+			expect(session.asked.map(frame => frame.type)).toEqual(["extension_ui_response"]);
+			for (const { open } of phones) open.close();
+		} finally {
+			link.close();
+			await session.close();
+		}
+	}, 20_000);
+
+	it("opens at once from what the session told when its file does not have that entry yet, and reads no file for it", async () => {
+		const main = home.join("main.jsonl");
+		const ids = await longConversation(main, 100);
+		const pid = 2 ** 22 + 4331;
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: main,
+			sessionId: "conversation-a",
+			status: "running",
+			agents: [],
+		};
+		const last = { id: ids.at(-1)!, type: "message", message: { role: "user", content: "last" } };
+		const snapshot = { entries: [last], reset: true, hasMore: true, status: { sessionId: "conversation-a" } };
+		const session = await fakeSession(pid, snapshot, main);
+		const link = linkTo(pid);
+		try {
+			await until(() => link.isLive, "the hub's link");
+			// Told before its file has it.
+			const fresh = { id: "fresh", parentId: last.id, type: "message", message: { role: "user", content: "fresh" } };
+			session.tell({ type: "entry", entry: fresh });
+			await until(() => link.told().leaf === "fresh", "the word of it");
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				() => room,
+				() => link,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			const before = bytesRead();
+			const askedAt = performance.now();
+			open.receive({ type: "follow", id: "follow", early: true });
+			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
+				data: { entries: Frame[]; reset: boolean; status: Frame };
+			};
+			expect(performance.now() - askedAt).toBeLessThan(500);
+			expect(data).toMatchObject({ reset: true, status: { sessionId: "conversation-a" } });
+			expect(data.entries.map(entry => entry.id)).toEqual([last.id, "fresh"]);
+			// The newest page of the file at most: no line before it is looked through for the entry it lacks.
+			expect(bytesRead() - before).toBeLessThan(8 << 20);
+			open.close();
+		} finally {
+			link.close();
+			await session.close();
+		}
+	}, 30_000);
+	it("answers what a phone asked when the session's link goes before it answered, and waits for it no more", async () => {
+		const pid = 2 ** 22 + 4332;
+		const main = home.join("main.jsonl");
+		await longConversation(main, 1);
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: main,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		// It takes the connection and what is sent there, and goes without a word.
+		const fake = net.createServer(socket => {
+			socket.resume();
+			setTimeout(() => socket.destroy(), 300);
+		});
+		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
+		const link = linkTo(pid);
+		try {
+			await link.connected();
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				() => room,
+				() => link,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			// Two without an id, each answered.
+			open.receive({ type: "get_available_commands" });
+			open.receive({ type: "get_available_commands" });
+			open.receive({ type: "follow", id: "follow" });
+			const isAnswer = (frame: Frame) => frame.type === "response" && frame.command === "get_available_commands";
+			await until(() => frames.filter(isAnswer).length === 2, "the answers");
+			for (const answer of frames.filter(isAnswer)) expect(answer).toMatchObject({ success: false });
+			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
+				data: { entries: Frame[]; status: Frame };
+			};
+			expect(data.status.asking).toBeUndefined();
+			expect(data.entries.length).toBeGreaterThan(0);
+			open.close();
+		} finally {
+			link.close();
+			fake.close();
+		}
+	}, 20_000);
+	it("answers what a phone asks of a session whose follow failed, and follows it from its file", async () => {
+		const pid = 2 ** 22 + 4333;
+		const main = home.join("main.jsonl");
+		await longConversation(main, 1);
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: main,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		const session = await fakeSession(pid, "The state is larger than a frame", main);
+		const link = linkTo(pid);
+		try {
+			await link.settled();
+			expect(link.isLive).toBe(false);
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				() => room,
+				() => link,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			open.receive({ type: "get_available_commands", id: "commands" });
+			open.receive({ type: "follow", id: "follow" });
+			expect(await until(() => frames.find(frame => frame.id === "commands"), "the answer")).toMatchObject({
+				success: true,
+			});
+			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
+				data: { entries: Frame[]; status: Frame };
+			};
+			expect(data.status.asking).toBeUndefined();
+			expect(data.entries.length).toBeGreaterThan(0);
+			open.close();
+		} finally {
+			link.close();
+			await session.close();
 		}
 	}, 20_000);
 });
