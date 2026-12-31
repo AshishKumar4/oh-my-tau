@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 uniffi::setup_scaffolding!();
 
+mod look;
 mod reading;
 mod terminal;
 
