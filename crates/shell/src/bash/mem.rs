@@ -295,13 +295,13 @@ type Captured = Result<Vec<u8>, String>;
 
 impl Default for Capture {
 	fn default() -> Self {
-		Self::holding(Vec::new())
+		Self::holding(Ok(Vec::new()))
 	}
 }
 
 impl Capture {
-	fn holding(data: Vec<u8>) -> Self {
-		Self(Arc::new(Mutex::new(Ok(data))))
+	fn holding(captured: Captured) -> Self {
+		Self(Arc::new(Mutex::new(captured)))
 	}
 
 	/// Take everything written so far.
@@ -320,7 +320,7 @@ impl Capture {
 
 	/// Image of the shared buffer.
 	pub fn image(&self) -> MemImage {
-		MemImage::Capture { data: self.0.lock().clone().unwrap_or_default() }
+		MemImage::Capture { data: self.0.lock().clone() }
 	}
 }
 
@@ -365,10 +365,10 @@ pub enum MemImage {
 		/// Read offset.
 		pos:  usize,
 	},
-	/// Captured output so far.
+	/// Captured output so far, or why it takes no more.
 	Capture {
 		/// The bytes.
-		data: Vec<u8>,
+		data: Result<Vec<u8>, String>,
 	},
 }
 
@@ -554,14 +554,15 @@ impl File for Capture {
 
 	fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
 		let mut captured = self.0.lock();
-		let full = || io::Error::from(io::ErrorKind::OutOfMemory);
+		// It reads no more: what writes on ends as at a pipe nobody reads.
+		let closed = || io::Error::from(io::ErrorKind::BrokenPipe);
 		let Ok(data) = &mut *captured else {
-			return Poll::Ready(Err(full()));
+			return Poll::Ready(Err(closed()));
 		};
 		if let Err(error) = omp_builtins::memory::hold(data.len(), buf.len()) {
 			// What it held goes at once: a part of the output is no value.
 			*captured = Err(error.to_string());
-			return Poll::Ready(Err(full()));
+			return Poll::Ready(Err(closed()));
 		}
 		data.extend_from_slice(buf);
 		Poll::Ready(Ok(buf.len()))

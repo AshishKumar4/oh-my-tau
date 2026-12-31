@@ -18,6 +18,7 @@ const WHY = /not enough memory: \d+\.\d GB held, \d+\.\d GB left/;
 const RUNAWAYS = {
 	"a captured value": `x=$(${ZEROS}); echo "went on with ${"${#x}"}"`,
 	"a captured builtin's output": `x=$(cat /dev/zero); echo "went on with ${"${#x}"}"`,
+	"a capture whose script ignores that writes fail": `x=$(while :; do printf '%0100000000d' 0; done 2>&1); echo "went on with ${"${#x}"}"`,
 	"a builtin holding its whole input": `${ZEROS} | tac | wc -c`,
 	"a builtin holding a line": `${ZEROS} | tail | wc -c`,
 };

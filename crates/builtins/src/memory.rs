@@ -46,11 +46,13 @@ fn gigabytes(bytes: u128) -> String {
 pub fn read_to_end(mut reader: impl Read, buf: &mut Vec<u8>) -> io::Result<usize> {
 	let start = buf.len();
 	loop {
-		hold(buf.len(), STEP_BYTES)?;
 		// The standard loop, which sizes its reads itself, over the next part.
-		if reader.by_ref().take(STEP_BYTES as u64).read_to_end(buf)? < STEP_BYTES {
+		let held = buf.len();
+		let read = reader.by_ref().take(STEP_BYTES as u64).read_to_end(buf)?;
+		if read < STEP_BYTES {
 			return Ok(buf.len() - start);
 		}
+		hold(held, read)?;
 	}
 }
 

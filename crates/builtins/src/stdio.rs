@@ -480,14 +480,15 @@ impl Source {
 			if count == 0 {
 				return Ok(total);
 			}
-			crate::memory::hold(buf.len(), count)?;
 			let room = limit - total;
 			if count > room {
 				buf.extend_from_slice(&chunk[..room]);
 				return Err(io::Error::new(io::ErrorKind::OutOfMemory, "input exceeds the size limit"));
 			}
+			let held = buf.len();
 			buf.extend_from_slice(&chunk[..count]);
 			total += count;
+			crate::memory::hold(held, count)?;
 		}
 	}
 
