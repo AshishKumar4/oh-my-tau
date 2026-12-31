@@ -430,11 +430,11 @@ export type AnswerToUser =
  */
 export async function answerToUser(
 	file: string,
-	{ since, leaf, signal }: { since: number; leaf?: string; signal?: AbortSignal },
+	{ since, leaf, signal }: { since: number; leaf: string; signal?: AbortSignal },
 ): Promise<AnswerToUser> {
 	const sorter = new ConversationSorter();
 	let answer: ConversationRecord | undefined;
-	let isBehind = leaf !== undefined;
+	let isBehind = true;
 	for await (const line of branchLines(file, signal, leaf)) {
 		isBehind = false;
 		const message = conversationLineMessage(line);
