@@ -11,8 +11,19 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::entry::Entry;
 
-/// The newest entries of a conversation that are kept.
-pub const ENTRIES: usize = 80;
+/// The newest entries of a conversation that are kept, and how far back that goes for a screen full of what was said: the
+/// steps between two texts show as one line, and an agent can take hundreds of them.
+const ENTRIES: usize = 80;
+const TEXTS: usize = 12;
+const MOST_ENTRIES: usize = 800;
+
+/// Where the entries that are kept begin.
+pub fn kept_from(entries: &[Entry]) -> usize {
+	let says = |entry: &Entry| matches!(entry.role(), Some("user" | "assistant")) && !entry.text().trim().is_empty();
+	let mut texts = entries.iter().enumerate().rev().filter(|(_, entry)| says(entry)).map(|(at, _)| at);
+	let enough = texts.nth(TEXTS - 1).unwrap_or(0).min(entries.len().saturating_sub(ENTRIES));
+	enough.max(entries.len().saturating_sub(MOST_ENTRIES))
+}
 
 /// A picture of a message: its bytes, which cross to the core once and are shared, not copied, from then on; the
 /// computer gets them as Base64.
