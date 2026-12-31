@@ -6,6 +6,8 @@
  * text), then takes one JSON command a line on stdin and answers each with one JSON line:
  * - `{say}`: the prompt `say`; answers `{tool, answer, warnings}`, the bash tool's text if it ran, the session's
  *   reply, and every warning the session logged so far.
+ * - `{long}`: starts the command `long` beside, in a shell of its own in this process, as an async job runs; answers
+ *   `{started}` at once.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -19,6 +21,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { enterSessionScope, scopePlaced } from "@oh-my-pi/pi-coding-agent/subprocess/process-scope";
+import { Shell } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -104,8 +107,14 @@ for await (const chunk of process.stdin) {
 	const lines = buffered.split("\n");
 	buffered = lines.pop()!;
 	for (const line of lines) {
-		const { say } = JSON.parse(line) as { say: string };
-		tell({ ...(await prompt(say)), warnings });
+		const request = JSON.parse(line) as { say: string } | { long: string };
+		if ("long" in request) {
+			// Beside what the session runs, as an async job runs: a shell of its own in this process.
+			void new Shell().run({ command: request.long, cwd });
+			tell({ started: true });
+			continue;
+		}
+		tell({ ...(await prompt(request.say)), warnings });
 	}
 }
 await session.dispose();

@@ -20,6 +20,8 @@ mod fsmeta;
 mod host;
 #[cfg(unix)]
 pub use host::read_process_umask;
+/// The memory the shell's process may still take, and what holds much of it.
+pub mod memory;
 mod openfile;
 /// The embedding application's speech synthesizer, as `say` reaches it.
 mod speech;

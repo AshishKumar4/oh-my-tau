@@ -2779,15 +2779,24 @@ pub fn settle_sub(
 		// `${| ;}` left its `REPLY` in the capture (`pass_reply`).
 		PendingSub::NoFork { capture, value } => (capture.take(), vp.status, value),
 		// A zsh hook call: its status is logged, the caller's `$?` is back.
-		PendingSub::Here { status } => (Vec::new(), std::mem::replace(&mut vp.status, status), true),
+		PendingSub::Here { status } => (Ok(Vec::new()), std::mem::replace(&mut vp.status, status), true),
 		// A math function's value goes with its status.
 		PendingSub::Math { status, .. } => {
 			let value = vp.zsh.as_ref().and_then(|z| z.last_math);
 			let out = super::zsh::arith::encode_last(value);
-			(out, std::mem::replace(&mut vp.status, status), true)
+			(Ok(out), std::mem::replace(&mut vp.status, status), true)
 		},
 	};
-	let mut out = out;
+	let mut out = match out {
+		Ok(out) => out,
+		// No value at all: a script that went on with a part of one, or none,
+		// would do what was never written.
+		Err(why) => {
+			let line = line_of(vp, 0);
+			let msg = format!("command substitution: {why}").into();
+			return Some(stop_flow(k, vp, cx, line, Stop::Fatal(Diag::Warning { msg })));
+		},
+	};
 	// zsh keeps NUL bytes (metafied in the word).
 	if out.contains(&0) && vp.mode.dialect() != Dialect::Zsh {
 		out.retain(|&c| c != 0);
