@@ -48,7 +48,8 @@ impl Language {
 	/// By the name in a code block, or the end of a file's name.
 	pub fn of(name: &str) -> Language {
 		let name = name.to_lowercase();
-		let last = name.rsplit('.').next().unwrap_or(&name);
+		// The last piece with something in it: `e.` is `e`.
+		let last = name.split('.').rfind(|piece| !piece.is_empty()).unwrap_or(&name);
 		match last {
 			"sh" | "bash" | "zsh" | "shell" | "console" | "fish" => Language::Shell,
 			"py" | "python" | "pyi" | "ipynb" | "rb" | "ruby" => Language::Python,
@@ -410,6 +411,8 @@ mod tests {
 	fn colors_code_commands_and_output() {
 		let code = "const pool = await shared(8); // once";
 		assert_eq!(inks(code, &spans(code, Language::of("a.ts"))), ["const=Keyword", "await=Keyword", "shared=Function", "8=Number", "// once=Comment"]);
+		// A name's last piece with something in it, as the apps read it.
+		assert_eq!((Language::of("e."), Language::of(""), Language::of("."), Language::of("x.PY")), (Language::Script, Language::Prose, Language::Script, Language::Python));
 		let shell = "cd ~/x && FOO=1 rg -n \"a b\" $DIR | head -5";
 		assert_eq!(
 			inks(shell, &spans(shell, Language::Shell)),

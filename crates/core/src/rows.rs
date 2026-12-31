@@ -1,5 +1,9 @@
 //! A conversation as its list shows it: pieces of turns, the earlier ones folded down to their answers.
 
+use std::collections::HashSet;
+
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::step::Kind;
 use crate::turn::{EventKind, Prompt, Turn, Work};
 
@@ -23,6 +27,24 @@ impl Row {
 		}
 	}
 
+	/// The rows of every turn, as the apps show them: its prompt, then its work in phases.
+	///
+	/// - `is_working`: a step without a result is running, if it is one of the last turn.
+	pub fn phases(turns: &[Turn], is_working: bool) -> Vec<Row> {
+		let last = turns.last().map(|turn| turn.id.as_str());
+		let mut rows = Vec::new();
+		for turn in turns {
+			if let Some(prompt) = &turn.prompt {
+				rows.push(Row::Prompt { id: turn.id.clone(), prompt: prompt.clone() });
+			}
+			rows.extend(phases(&turn.work, is_working && Some(turn.id.as_str()) == last));
+		}
+		rows
+	}
+
+	/// The rows of every turn with the earlier ones folded down to their answers, as the Linux app shows them: a folded
+	/// turn is one row, and its answer in phases after it.
+	///
 	/// - `is_working`: a step without a result is running, if it is one of the last turn.
 	/// - `folds_all`: the last turn folds too, once it is over.
 	/// - `is_open`: whether a folded turn shows its work.
@@ -38,45 +60,73 @@ impl Row {
 			// An answer that took no work has nothing to fold.
 			let folds = (!is_last || folds_all && !is_working) && turn.work[..answer].iter().any(|item| !matches!(item, Work::Event(_)));
 			if !folds {
-				rows.extend(work_rows(&turn.work, !is_last || !is_working));
+				rows.extend(phases(&turn.work, is_working && is_last));
 				continue;
 			}
 			let open = is_open(turn);
 			rows.push(Row::Past { turn: turn.clone(), is_open: open });
-			rows.extend(work_rows(if open { &turn.work } else { &turn.work[answer..] }, true));
+			rows.extend(phases(if open { &turn.work } else { &turn.work[answer..] }, false));
 		}
-		if is_working
-			&& let Some(Row::Thoughts { is_newest, .. }) = rows.iter_mut().rev().find(|row| matches!(row, Row::Thoughts { .. })) {
-				*is_newest = true;
-			}
 		rows
 	}
 }
 
-fn work_rows(work: &[Work], is_over: bool) -> Vec<Row> {
+/// The work of a turn in phases: each text the model said is a row of its own, and what came between two texts, if
+/// anything was done in it, is one row. While the turn runs, all it says shows, and the thoughts after its last step are
+/// not part of a phase yet. Once it is over, what it only said in passing goes into the phases (`passing`).
+fn phases(work: &[Work], is_running: bool) -> Vec<Row> {
 	let mut rows: Vec<Row> = Vec::new();
-	for item in folded(work) {
-		match item {
-			Work::Thought { id, text, .. } => {
-				if let Some(Row::Thoughts { texts, .. }) = rows.last_mut() {
-					texts.push(text);
-				} else {
-					rows.push(Row::Thoughts { id, texts: vec![text], is_newest: false });
-				}
+	let mut phase: Vec<Work> = Vec::new();
+	let passing = if is_running { HashSet::new() } else { passing(work) };
+	/// What came since the last text is a phase, if anything was done in it; while the turn runs, the thoughts after its
+	/// last step are thoughts of their own, the newest.
+	fn close(phase: &mut Vec<Work>, rows: &mut Vec<Row>, is_now: bool) {
+		let done = phase.iter().rposition(|item| !matches!(item, Work::Thought { .. })).map_or(0, |last| if is_now { last + 1 } else { phase.len() });
+		if done > 0 {
+			rows.push(Row::Work { id: format!("{}.work", phase[0].id()), items: phase[..done].to_vec() });
+		}
+		let thoughts: Vec<String> = phase[done..].iter().filter_map(|item| if let Work::Thought { text, .. } = item { Some(text.clone()) } else { None }).collect();
+		if !thoughts.is_empty() {
+			rows.push(Row::Thoughts { id: phase[done].id().to_owned(), texts: thoughts, is_newest: is_now });
+		}
+		phase.clear();
+	}
+	for mut item in folded(work) {
+		if let Work::Said { id, text } = &item
+			&& !passing.contains(id.as_str())
+		{
+			close(&mut phase, &mut rows, false);
+			rows.push(Row::Text { id: id.clone(), text: text.clone() });
+			continue;
+		}
+		if let Work::Step(step) = &mut item {
+			step.is_over = !is_running;
+			// Waiting for nothing says nothing.
+			if step.kind == Kind::Wait && !step.is_running() && !step.failed {
+				continue;
 			}
-			Work::Said { id, text } => rows.push(Row::Text { id, text }),
-			Work::Step(mut step) => {
-				step.is_over = is_over;
-				// Waiting for nothing says nothing.
-				if step.kind == Kind::Wait && !step.is_running() && !step.failed {
-					continue;
-				}
-				add(Work::Step(step), &mut rows);
-			}
-			event @ Work::Event(_) => add(event, &mut rows),
+		}
+		if item.stands_alone() {
+			close(&mut phase, &mut rows, false);
+			rows.push(Row::Work { id: format!("{}.work", item.id()), items: vec![item] });
+		} else {
+			phase.push(item);
 		}
 	}
+	close(&mut phase, &mut rows, is_running);
 	rows
+}
+
+/// Of a long turn, the texts that only led to the next step: not the last one, nor the longest fifth, nor any that is
+/// long in itself (400 characters a reader sees). A turn of up to three texts keeps them all.
+fn passing(work: &[Work]) -> HashSet<&str> {
+	let said: Vec<(&str, usize)> = work.iter().filter_map(|item| if let Work::Said { id, text } = item { Some((id.as_str(), text.graphemes(true).count())) } else { None }).collect();
+	if said.len() <= 3 {
+		return HashSet::new();
+	}
+	let mut earlier = said[..said.len() - 1].to_vec();
+	earlier.sort_by(|a, b| b.1.cmp(&a.1));
+	earlier.into_iter().skip(said.len().div_ceil(5)).filter(|(_, length)| *length < 400).map(|(id, _)| id).collect()
 }
 
 /// The same failure again and again, with only news between, is one failure.
@@ -103,15 +153,6 @@ fn folded(work: &[Work]) -> Vec<Work> {
 		folded.push(Work::Event(event));
 	}
 	folded
-}
-
-fn add(item: Work, rows: &mut Vec<Row>) {
-	if let Some(Row::Work { items, .. }) = rows.last_mut()
-		&& !item.stands_alone() && !items[0].stands_alone() {
-			items.push(item);
-			return;
-		}
-	rows.push(Row::Work { id: format!("{}.work", item.id()), items: vec![item] });
 }
 
 /// "Ran 4 commands, edited 2 files, 3 messages".
@@ -144,7 +185,8 @@ pub fn summary(items: &[Work]) -> String {
 				EventKind::Jobs(jobs) => count("% job finished", jobs.len()),
 				_ => count("% notice", 1),
 			},
-			_ => {}
+			Work::Said { .. } => count("% remark", 1),
+			Work::Thought { .. } => {}
 		}
 	}
 	const REST: &str = "% other step";

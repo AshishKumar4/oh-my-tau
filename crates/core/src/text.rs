@@ -64,9 +64,10 @@ const TRAILERS: [&str; 10] = [
 	"Full output: ",
 ];
 
-/// Without the lines the harness adds for the model: how long it took, its exit code, where the whole output is.
+/// Without the lines the harness adds for the model: how long it took, its exit code, where the whole output is. "\r\n"
+/// ends a line as "\n" does; a "\r" alone within a line stays.
 pub fn without_trailer(text: &str) -> String {
-	let mut lines: Vec<&str> = text.split('\n').collect();
+	let mut lines: Vec<&str> = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
 	while let Some(last) = lines.last() {
 		let line = last.trim();
 		if !(line.is_empty() || TRAILERS.iter().any(|trailer| line.starts_with(trailer))) {
@@ -215,6 +216,10 @@ mod tests {
 		assert_eq!(tight("a\n\n\nb\nc"), "a\nb\nc");
 		assert_eq!(end_of("one two three four", 9), "… four");
 		assert_eq!(without_trailer("out\n\n[took 4s]\n[exit code 1]\n"), "out");
+		// Windows line ends end lines too, trailers after them as well; a "\r" alone stays.
+		assert_eq!(without_trailer("ok\r\n"), "ok");
+		assert_eq!(without_trailer("a\r\nb\r\n\r\n[exit code 1]\r\n"), "a\nb");
+		assert_eq!(without_trailer("50%\r100%\n"), "50%\r100%");
 		assert_eq!(without_folder("cd ~/x && bun test"), "bun test");
 		assert_eq!(without_folder("cd ~/x | y && z"), "cd ~/x | y && z");
 		assert_eq!(without_tags("a<br>b <details>c</details> `<div>`"), "a \u{2028}b c `<div>`");

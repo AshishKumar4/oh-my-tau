@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 uniffi::setup_scaffolding!();
 
+mod reading;
 mod terminal;
 
 // MARK: What the core keeps, as it crosses

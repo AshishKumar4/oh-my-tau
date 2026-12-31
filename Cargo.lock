@@ -5848,6 +5848,7 @@ dependencies = [
  "omp-rpc",
  "serde",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]
