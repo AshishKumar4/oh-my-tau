@@ -111,6 +111,15 @@ jobs:
            run: |
               sudo apt-get install -y --no-install-recommends tmux
               tmux -V
+         # The image's own Chrome lags Google's stable one (158 on 24.04's 20261129 image): a renderer crash took the
+         # whole headless browser down with it 1 of 9 runs of the crash tests, and the first launch could outlast the
+         # tests' probe. The stable one: 0 of 6.
+         - name: Chrome stable
+           if: matrix.bucket == 'coding-agent-native'
+           run: |
+              wget -q -O "$RUNNER_TEMP/chrome.deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+              sudo apt-get install -y -q "$RUNNER_TEMP/chrome.deb" >/dev/null
+              google-chrome --version
          - name: Project-local TUI tool dependencies
            if: matrix.bucket == 'native'
            run: bun install --cwd .omp/tools --frozen-lockfile
