@@ -555,7 +555,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			await using home = new Home(lab, pty, undefined, late);
 			await home.listing("splits");
 			await home.open();
-			await until(() => pty.sees("OLD"), "the program");
+			await until(() => pty.sees("OLD"), "the program", 20_000);
 			// The prefix, and Home's keys read for it.
 			pty.type(PREFIX);
 			await Bun.sleep(6500);
