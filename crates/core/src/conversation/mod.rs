@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub use self::sending::{EditError, InLine, Ours};
-use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled};
+use crate::copy::{Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled, kept_from};
 use crate::entry::Entry;
 use crate::rows::{Row, summary};
 use crate::turn::{Turn, TurnBounds, Turns, Work};
@@ -1428,7 +1428,7 @@ impl Conversation {
 			return None;
 		}
 		self.is_kept = true;
-		let start = self.entries.len().saturating_sub(ENTRIES);
+		let start = kept_from(&self.entries);
 		let kept = Kept {
 			entries: self.entries[start..].to_vec(),
 			has_more: self.has_more || start > 0,
