@@ -24,6 +24,15 @@ const TYPE_TOKEN = Buffer.from('{"type":"');
 const ROLE_TOKEN = Buffer.from('"message":{"role":"');
 const CUSTOM_TYPE_TOKEN = Buffer.from('"customType":"');
 const TOOL_NAME_TOKEN = Buffer.from('"toolName":"');
+const TIMESTAMP_TOKEN = Buffer.from('"timestamp":"');
+/** Lines stand in the order they were written, their times within this of it. */
+const ORDER_MS = 60_000;
+
+/** An entry a reader was told of by the session, which its file may not have yet: its id, and when it was written. */
+export interface ToldEntry {
+	id: string;
+	at: number;
+}
 
 /**
  * One entry of the branch. Its head tells its type, its message's role, its custom type and its tool name as the
@@ -43,7 +52,7 @@ export interface BranchLine {
  * The entries of the branch `file` selects, its leaf first; none for a file that does not exist. `from` names the
  * leaf in its place: a session that steps back says so before it writes; none while the file does not have it.
  */
-export async function* branchLines(file: string, signal?: AbortSignal, from?: string): AsyncGenerator<BranchLine> {
+export async function* branchLines(file: string, signal?: AbortSignal, from?: ToldEntry): AsyncGenerator<BranchLine> {
 	let handle: fs.FileHandle;
 	try {
 		handle = await fs.open(file, "r");
@@ -56,7 +65,7 @@ export async function* branchLines(file: string, signal?: AbortSignal, from?: st
 		let leaf: string | null | undefined;
 		let yielded = false;
 		for (const pass of ["leaf", "self-selected"] as const) {
-			let want: Buffer | null | undefined = from === undefined ? undefined : keyOf(from);
+			let want: Buffer | null | undefined = from === undefined ? undefined : keyOf(from.id);
 			for await (const line of linesBackward(handle, size, signal)) {
 				if (want === undefined) {
 					// The newest entry names the leaf; a leaf the file lost gives way to the newest self-selected one.
@@ -72,7 +81,11 @@ export async function* branchLines(file: string, signal?: AbortSignal, from?: st
 					if (leaf === null) return;
 					want = keyOf(leaf);
 				}
-				if (want === null || !line.is(want)) continue;
+				if (want === null || !line.is(want)) {
+					// Before an older line it does not come: the file is not read through for an entry it lacks.
+					if (from && !yielded && line.writtenAt() < from.at - ORDER_MS) return;
+					continue;
+				}
 				yielded = true;
 				yield line.branchLine();
 				want = line.parent();
@@ -113,6 +126,13 @@ class Line {
 	parent(): Buffer | null {
 		const { parentStart, parentEnd } = this.#keys;
 		return parentStart === NONE ? null : this.source.subarray(parentStart, parentEnd);
+	}
+
+	/** Epoch ms, as its head tells it; NaN when it does not. */
+	writtenAt(): number {
+		return Date.parse(
+			valueAfter(this.source, TIMESTAMP_TOKEN, this.start, Math.min(this.end, this.start + HEAD_BYTES)) ?? "",
+		);
 	}
 
 	parse(): SessionEntry | undefined {
