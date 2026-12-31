@@ -1304,16 +1304,16 @@ fn child_fail(diag: &[u8], errno: i32, status: i32, texts: &[Vec<u8>]) -> ! {
 	unsafe { libc::_exit(status) }
 }
 
-/// Close every descriptor from `from` on, but `keep`. Async-signal-safe.
+/// Close every descriptor but those of `keep`, in ascending order.
+/// Async-signal-safe.
 #[cfg(target_os = "linux")]
-fn close_from(from: i32, keep: Option<RawFd>) {
-	match keep {
-		Some(keep) if keep >= from => {
-			close_range(from, keep - 1);
-			close_range(keep + 1, i32::MAX);
-		},
-		_ => close_range(from, i32::MAX),
+fn close_all_but(keep: &[i32]) {
+	let mut first = 0;
+	for &fd in keep {
+		close_range(first, fd - 1);
+		first = fd + 1;
 	}
+	close_range(first, i32::MAX);
 }
 
 /// Close the descriptors from `first` to `last`. Async-signal-safe.
@@ -1373,10 +1373,16 @@ fn fork_redirs(
 	let limits = limits(prog);
 	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
 	let closed = prog.closed;
+	// What the child keeps while it may wait: its targets and the seccomp
+	// socket, in order.
 	#[cfg(target_os = "linux")]
-	let above = above_targets(fds);
-	#[cfg(target_os = "linux")]
-	let keep = seccomp.map(|setup| setup.fd());
+	let keep = {
+		let mut keep: Vec<i32> = fds.iter().map(|(target, _)| *target).collect();
+		keep.extend(seccomp.map(|setup| setup.fd()));
+		keep.sort_unstable();
+		keep.dedup();
+		keep
+	};
 	// Every signal stays blocked across the fork: the child runs with the
 	// host's handlers until it resets them, and a signal delivered then (a
 	// `kill $!` right after the spawn) would run host code and be lost
@@ -1430,10 +1436,11 @@ fn fork_redirs(
 			}
 			// The redirections may wait (a FIFO's open) before the exec closes
 			// what this process held: nothing of the host's stays open here
-			// meanwhile, such as the end of another spawn's error pipe whose
-			// reader waits for its end, or another command's output pipe.
+			// meanwhile, below its highest target or above, such as the end of
+			// another spawn's error pipe whose reader waits for its end, or
+			// another command's output pipe.
 			#[cfg(target_os = "linux")]
-			close_from(above, keep);
+			close_all_but(&keep);
 			libc::umask(mask);
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;

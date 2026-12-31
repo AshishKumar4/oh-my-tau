@@ -446,9 +446,10 @@ const WRITE: OpenFlags = OpenFlags::WRITE
 	.with(OpenFlags::TRUNC);
 
 /// A child waiting in its redirections (a FIFO's open) holds nothing of the
-/// host's meanwhile: another spawn's error pipe, made before the fork and
-/// closed by its own exec, reaches its end while this one still waits. With
-/// the writer held there, that spawn's wait for the end would never return.
+/// host's meanwhile, between its targets either: another spawn's error pipe,
+/// made before the fork and closed by its own exec, reaches its end while
+/// this one still waits. With the writer held there, that spawn's wait for
+/// the end would never return.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_child_waiting_in_its_redirections_holds_no_other_spawns_pipe() {
@@ -473,6 +474,8 @@ fn a_child_waiting_in_its_redirections_holds_no_other_spawns_pipe() {
 		list:      vec![child_open(&[1], &fifo, WRITE)],
 		exec_diag: BString::from("test: /bin/sh: "),
 	});
+	// A target above the writer's number, as an inherited fd (`63`) is.
+	sp.extra_fds = vec![(ends[1] + 8, StdioSpec::Null)];
 	let mut p = s.spawn(sp).expect("spawn");
 	// Its exec closes the other spawn's end in the host: only the waiting
 	// child could hold it now.
