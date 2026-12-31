@@ -104,6 +104,10 @@ pub struct Computer {
 	terminals: RefCell<HashMap<String, Terminal>>,
 	/// When each session was last looked at, by its id: epoch ms.
 	seen: RefCell<HashMap<String, f64>>,
+	/// The time of the answer read here last, by conversation: the computer lists it as unread until it heard so.
+	read: RefCell<HashMap<String, f64>>,
+	/// The answers up to then need no telling: those from before the app listed the computer, and those it told of.
+	told_up_to: Cell<f64>,
 	chats: RefCell<HashMap<i64, Rc<Chat>>>,
 	/// Where a session went on that was resumed in another process.
 	successors: RefCell<HashMap<i64, i64>>,
@@ -164,6 +168,8 @@ impl Computer {
 			theme: RefCell::new(ThemeNames::default()),
 			terminals: RefCell::new(HashMap::new()),
 			seen: RefCell::new(seen),
+			read: RefCell::default(),
+			told_up_to: Cell::new(now_ms()),
 			chats: RefCell::new(HashMap::new()),
 			successors: RefCell::new(HashMap::new()),
 			warmed: RefCell::new(None),
@@ -693,9 +699,14 @@ impl Computer {
 			return;
 		}
 		change.apply(&mut self.sessions.borrow_mut());
+		let read = self.leave_out_read();
 		if !self.is_current.get() {
 			self.is_current.set(true);
 			self.warm();
+			// What was read without a connection.
+			for (session_id, at) in read {
+				self.tell_read(session_id, at);
+			}
 		}
 		for chat in self.open_chats() {
 			self.claim_note(&chat);
@@ -1010,17 +1021,49 @@ impl Computer {
 		});
 	}
 
-	/// The owner looks at it.
+	/// The owner looks at it, and has read what it answered.
 	pub fn look_at(&self, pid: i64) {
 		let Some(session) = self.sessions.borrow().get(&self.current(pid)).cloned() else { return };
 		let Some(id) = session.session_id.clone() else { return };
 		// Only what came since it was last looked at is news; anything else changes nothing.
-		if self.seen.borrow().get(&id).is_some_and(|seen| *seen >= session.since) {
+		if session.reply.is_none() && self.seen.borrow().get(&id).is_some_and(|seen| *seen >= session.since) {
 			return;
 		}
-		self.seen.borrow_mut().insert(id, now_ms().max(session.since));
+		self.seen.borrow_mut().insert(id.clone(), now_ms().max(session.since));
 		self.copy.save_seen(&self.seen.borrow());
+		if let Some(reply) = session.reply {
+			self.read.borrow_mut().insert(id.clone(), reply.at);
+			self.leave_out_read();
+			self.tell_read(id, reply.at);
+		}
 		self.changed.emit(&Change::Sessions);
+	}
+
+	/// Takes the answers read here out of the list, and names them.
+	fn leave_out_read(&self) -> Vec<(String, f64)> {
+		let read = self.read.borrow();
+		let mut found = Vec::new();
+		for session in self.sessions.borrow_mut().values_mut() {
+			let known = session.session_id.as_ref().and_then(|id| read.get(id).map(|at| (id.clone(), *at)));
+			if let Some((id, at)) = known && session.reply.as_ref().is_some_and(|reply| reply.at <= at) {
+				session.reply = None;
+				found.push((id, at));
+			}
+		}
+		found
+	}
+
+	fn tell_read(&self, session_id: String, at: f64) {
+		self.ask_in_order::<Value>(&Request::Seen { session_id, at }, |_| {});
+	}
+
+	/// The answers of its sessions up to that time were told.
+	pub fn told_up_to(&self) -> f64 {
+		self.told_up_to.get()
+	}
+
+	pub fn told(&self, up_to: f64) {
+		self.told_up_to.set(self.told_up_to.get().max(up_to));
 	}
 
 	/// Calls `listener` with every change until it says it is done.

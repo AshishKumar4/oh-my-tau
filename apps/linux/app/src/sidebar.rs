@@ -523,13 +523,16 @@ fn update_row(widgets: &RowWidgets, entry: &Entry, tag: Option<&str>) {
 	*widgets.entry.borrow_mut() = entry.clone();
 	let row = &entry.row;
 	for class in widgets.row.css_classes() {
-		if class.starts_with("hue-") || class == "asks" {
+		if class.starts_with("hue-") || class == "asks" || class == "replied" {
 			widgets.row.remove_css_class(&class);
 		}
 	}
 	widgets.row.add_css_class(&hue_class(&row.name));
 	if row.section == Section::Asks {
 		widgets.row.add_css_class("asks");
+	}
+	if row.section == Section::Replied {
+		widgets.row.add_css_class("replied");
 	}
 	let letter: String = row.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "·".into());
 	widgets.tile.set_label(&letter);

@@ -297,6 +297,12 @@ pub enum Request {
 		#[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
 		session_id: Option<String>,
 	},
+	/// The answer of that time was read.
+	Seen {
+		#[serde(rename = "sessionId")]
+		session_id: String,
+		at: f64,
+	},
 	Terminals,
 	Terminal(TerminalAct),
 	/// History lines of a view, at most 500.
