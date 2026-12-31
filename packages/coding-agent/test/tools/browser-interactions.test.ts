@@ -944,8 +944,10 @@ return { value: await tab.value("#msg"), text: await tab.text("#composer"), sent
 
 	test("fill ends with key events on the field for pages that search on them, typing nothing twice", async () => {
 		// `#q` searches only on `keyup`, as CyberChef's operation search does, and its input spends the page's user
-		// activation on a popup; input in `#opens` and a keydown in `#hops` move focus to a button; a keydown in `#flip`
-		// makes it a checkbox; `#box` is a MathML element named like a text field.
+		// activation on a popup, which the key events after it must not give back. Chrome does not always spend it there
+		// (on a busy machine its popup at times leaves the activation as it was), so the keyup's is compared with the one
+		// the input left. Input in `#opens` and a keydown in `#hops` move focus to a button; a keydown in `#flip` makes it
+		// a checkbox; `#box` is a MathML element named like a text field.
 		const html = `<!doctype html><input id="q" value="old"><p id="results"></p><input id="opens"><input id="hops">
 <input id="flip"><button id="ok">OK</button><math><textarea id="box" tabindex="0"></textarea></math>
 <script>
@@ -953,8 +955,8 @@ window.events = [];
 for (const type of ["keydown", "keypress", "beforeinput", "input", "keyup", "click"]) {
   addEventListener(type, event => events.push([type, event.target.id, event.key ?? "", event.target.value].join(":")), true);
 }
-q.addEventListener("input", () => window.open()?.close());
-q.addEventListener("keyup", () => { results.textContent = q.value + " active:" + navigator.userActivation.isActive; });
+q.addEventListener("input", () => { window.open()?.close(); window.left = navigator.userActivation.isActive; });
+q.addEventListener("keyup", () => { results.textContent = q.value + " " + (navigator.userActivation.isActive === window.left ? "as the input left it" : "given back"); });
 opens.addEventListener("input", () => ok.focus());
 hops.addEventListener("keydown", () => ok.focus());
 flip.addEventListener("keydown", () => { flip.type = "checkbox"; });
@@ -968,7 +970,7 @@ await tab.fill("#hops", "x");
 const flip = await tab.fill("#flip", "x").then(() => "", error => error.message);
 return { boxKeys, results, flip, events: await tab.evaluate(() => window.events) };`;
 		expect(await runInTab(html, code, 25)).toEqual({
-			results: "to base64 active:false",
+			results: "to base64 as the input left it",
 			flip: expect.stringContaining("could not verify the value"),
 			events: [
 				"beforeinput:q::",

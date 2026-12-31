@@ -6,6 +6,7 @@ import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definit
 import {
 	Agent,
 	type AgentEvent,
+	type HeldHistory as AgentHeldHistory,
 	type AgentMessage,
 	type AgentOptions,
 	type AgentTelemetryConfig,
@@ -284,6 +285,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
+import { HeldHistory } from "./session/held-history";
 import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
@@ -5289,6 +5291,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
+		const heldViews = new HeldHistory(
+			messages => convertToLlm(messages, undefined, secrets.obfuscator),
+			() => secrets.obfuscator,
+		);
+		// An agent client keeps its conversation: what precedes its latest reply reaches it as it is, read only where
+		// its reconciliation needs it (`HeldHistory`).
+		const heldHistory = (messages: AgentMessage[], reader: Model): AgentHeldHistory | undefined => {
+			if (!isAgentClient(reader)) return undefined;
+			const first = sessionManager.firstUnheldMessage();
+			const count = first ? messages.indexOf(first) : -1;
+			if (count <= 0) return undefined;
+			const held = messages.slice(0, count).filter(message => !isHostImplementationNotice(message));
+			return { count, messages: heldViews.messages(held), conversationValues: heldViews.conversationValues };
+		};
 		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
 			const activeModel = agent?.state.model ?? model;
 			// A client that owns its prompt and tools never reads omp's host notices: drop them, saved
@@ -5306,9 +5322,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settings,
 				shouldDescribeImagesForTextModel(activeModel, settings) ? undefined : activeModel,
 			);
+			if (readerModel && isAgentClient(readerModel)) return heldViews.redactSent(converted);
 			const obfuscator = secrets.obfuscator;
-			if (!obfuscator?.hasSecrets()) return converted;
-			return obfuscateMessages(obfuscator, converted);
+			return obfuscator?.hasSecrets() ? obfuscateMessages(obfuscator, converted) : converted;
 		};
 
 		const transformContext = async (messages: AgentMessage[], signal?: AbortSignal) => {
@@ -5373,7 +5389,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
-				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
+				// An agent client's request is labelled as one with what it holds; any other's as it always was.
+				transformed = obfuscateProviderContext(
+					secrets.obfuscator,
+					transformed,
+					isAgentClient(transformModel) ? heldViews.conversationValues : undefined,
+				);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
@@ -5611,6 +5632,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// per turn from the SessionManager.
 			cwdResolver: () => sessionManager.getCwd(),
 			convertToLlm: convertToLlmFinal,
+			heldHistory,
 			onPayload,
 			onResponse,
 			sessionId: providerSessionId,

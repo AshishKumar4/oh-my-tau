@@ -1,4 +1,5 @@
 import type { Context, Model, Tool } from "@oh-my-pi/pi-ai";
+import { isAgentClient } from "@oh-my-pi/pi-catalog/compat/harness";
 import { stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
 import { findRequestUsageAnchor, usageTailStart } from "./compaction/transcript-tokens";
@@ -57,6 +58,8 @@ export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
  * {@link MESSAGE_FRAMING_TOKENS} per message.
  *
  * Returns `maxTokens` unchanged when the requested cap already fits, the
+ * model is an agent client (it keeps its own conversation and receives only
+ * what is new, so omp's copy says nothing about its window), the
  * model declares no window, the host ends generation at the window itself
  * instead of rejecting the request (`stops-output-at-context-window`, e.g.
  * Claude 4.5+ on the Claude API), or nothing would be requested (including an
@@ -88,7 +91,7 @@ export function fitOutputTokensToContextWindow(
 	const requested = maxTokens ?? model.maxTokens;
 	const contextWindow = model.contextWindow;
 	if (!requested || !contextWindow || contextWindow <= 0) return maxTokens;
-	if (stopsOutputAtContextWindow(model)) return maxTokens;
+	if (stopsOutputAtContextWindow(model) || isAgentClient(model)) return maxTokens;
 
 	const room = contextWindow - countPromptTokens(context, tokenizer) - OUTPUT_FIT_HEADWAY_TOKENS;
 	if (room >= requested) return maxTokens;
@@ -169,6 +172,8 @@ function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
  * window is unknown). Counting stops at the first message past the window, so
  * the count is a floor.
  *
+ * An agent client receives only what is new: nothing overruns it here.
+ *
  * Unlike {@link fitOutputTokensToContextWindow}, no usage anchor is trusted:
  * history re-expanded behind a native compaction the model cannot replay
  * carries reports describing the compacted prefix. Nor is a tokenizer margin
@@ -177,7 +182,7 @@ function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
  */
 export function countContextOverrun(context: Context, model: Model, tokenizer: Tokenizer): number | undefined {
 	const contextWindow = model.contextWindow;
-	if (!contextWindow || contextWindow <= 0) return undefined;
+	if (!contextWindow || contextWindow <= 0 || isAgentClient(model)) return undefined;
 	const budget = contextWindow - OUTPUT_FIT_HEADWAY_TOKENS - MIN_FITTED_OUTPUT_TOKENS;
 	let tokens = countFramingTokens(context, tokenizer);
 	for (const message of context.messages) {

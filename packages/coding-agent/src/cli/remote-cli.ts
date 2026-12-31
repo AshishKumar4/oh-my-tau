@@ -91,7 +91,9 @@ async function pair(): Promise<void> {
 	const onFrame = async (frame: Record<string, unknown>): Promise<void> => {
 		if (isRecord(frame.offer)) {
 			const link = pairLink(host, frame.offer as unknown as PairOffer);
-			process.stdout.write(`${qr(link)}\n\nScan this with Omoi on your iPhone, or paste this link in Omoi on your Mac:\n\n`);
+			process.stdout.write(
+				`${qr(link)}\n\nScan this with Omoi on your iPhone, or paste this link in Omoi on your Mac:\n\n`,
+			);
 			process.stdout.write(`${link}\n\nIt works once, for 2 minutes.\n`);
 		} else if (isRecord(frame.phone)) {
 			const code = String(frame.phone.code);

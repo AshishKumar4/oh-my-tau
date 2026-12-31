@@ -12,6 +12,7 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { isAgentClient } from "@oh-my-pi/pi-catalog/compat/harness";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -255,7 +256,9 @@ export type ModelPresetSwitchResult =
 
 export type ModelPresetSession = Pick<
 	AgentSession,
+	| "model"
 	| "setModel"
+	| "selectModel"
 	| "setThinkingLevel"
 	| "getAvailableModels"
 	| "scopedModels"
@@ -396,7 +399,20 @@ async function applyModelPresetLocked(
 	const shadowed = shadowedRoles(settings, preset);
 	const thinkingShadow = shadowedThinking(settings, preset);
 	try {
-		await session.setModel(live.model, "default", { persist: false });
+		// Leaving an agent client, whose history may stay on disk, the preset is a selection like any other: what the
+		// session holds decides whether it is summarized first.
+		if (session.model && isAgentClient(session.model)) {
+			const selected = await session.selectModel({
+				kind: "model",
+				model: live.model,
+				role: "default",
+				persist: false,
+			});
+			if (!selected.switched)
+				return { kind: "failed", reason: `kept the current model: ${selected.reason}`, shadowed };
+		} else {
+			await session.setModel(live.model, "default", { persist: false });
+		}
 	} catch (error) {
 		return { kind: "failed", reason: errorMessage(error), shadowed };
 	}

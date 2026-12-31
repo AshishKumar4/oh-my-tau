@@ -50,6 +50,7 @@ import {
 	type ShakeConfig,
 	type ShakeRegion,
 	type SummaryOptions,
+	type SummaryProgress,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
 	keptTailBudget,
@@ -139,6 +140,7 @@ import {
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
+import { coldLineBytes, detachedMessage } from "./cold-history";
 import type { SessionManager } from "./session-manager";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
@@ -204,6 +206,27 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
  * resets the counter, so legitimate multi-step recoveries are never cut short.
  */
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
+
+/**
+ * Requests one summarization pass of an agent client's lane may make. It replays history only up to what they hold: the old part of a
+ * long lane was mostly summarized before, and summarizing all of it again costs the owner's quota and an hour of
+ * waiting for little.
+ */
+const SUMMARY_REQUESTS = 3;
+
+/** A message's size in tokens, from its line where its payload stays on disk, never by reading it. */
+function summaryEstimate(message: AgentMessage): number {
+	return Math.ceil((coldLineBytes(message) || (JSON.stringify(message)?.length ?? 0)) / 4);
+}
+
+/** What a bounded summary says of the messages it did not read. */
+function unreadSummaryNote(unread: readonly AgentMessage[]): string {
+	const day = (time: number | undefined) => (time ? new Date(time).toISOString().slice(0, 10) : "?");
+	return [
+		"## Not in this summary",
+		`${unread.length} earlier messages (${day(unread[0]?.timestamp)} to ${day(unread.at(-1)?.timestamp)}) were not read for this summary: it covers what came after them, on top of the previous summary. They are in this session's history: history://current/full.`,
+	].join("\n");
+}
 
 /** Whether a configured preference list contains at least one automatic method. */
 function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
@@ -835,6 +858,17 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Whether the session runs on an agent client (Antigravity CLI), whose lanes grow past what any summary replays:
+	 * only there does a pass read a bounded part of the history from disk ({@link SUMMARY_REQUESTS}), carry its
+	 * progress from one model to the next, write with the switch's target, and go on past a used-up quota. Every
+	 * other lane summarizes as it always did.
+	 */
+	#agentClientLane(): boolean {
+		const model = this.#model;
+		return model !== undefined && isAgentClient(model);
+	}
+
+	/**
 	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied).
 	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
 	 * compaction, the remote method is left out (soft summarization when it was the only one): the
@@ -981,9 +1015,22 @@ export class SessionMaintenance {
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 	}
 
+	/**
+	 * Where pruning starts: an agent client is never sent what it holds again, so that stays as it is, on disk;
+	 * otherwise what the latest compaction summarized is out of every request.
+	 */
+	#pruneBoundaryId(branch: readonly SessionEntry[]): string | undefined {
+		const kept = getLatestCompactionEntry(branch)?.firstKeptEntryId;
+		const heldThrough = this.#host.sessionManager.readerHeldThrough;
+		const held = heldThrough === undefined ? -1 : branch.findLastIndex(entry => entry.id === heldThrough);
+		// The later of the two: a reply the client gave before the latest compaction holds nothing still sent.
+		if (held < 0 || held < branch.findLastIndex(entry => entry.id === kept)) return kept;
+		return branch[held + 1]?.id ?? kept;
+	}
+
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#pruneBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -1026,7 +1073,7 @@ export class SessionMaintenance {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#pruneBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -1659,8 +1706,12 @@ export class SessionMaintenance {
 			// A manual pass always compacts: soft summarization runs on any model, so it ends a configured
 			// order that omits it. `/compact <mode>` keeps its pinned chain.
 			methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
-			// One handoff request by the active model, not a summary of all the history behind its native compaction.
-			const handoffForReader = !compactMode && !!readerModel && this.readsBehindNativeCompaction(readerModel);
+			// One handoff request by the active model, not a summary of all the history behind its native compaction,
+			// or of what the agent client it is leaving holds.
+			const handoffForReader =
+				!compactMode &&
+				!!readerModel &&
+				(this.readsBehindNativeCompaction(readerModel) || this.#leavesHeldHistory(readerModel) === true);
 			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const runsManually = (method: CompactionMethod): boolean => {
@@ -1727,6 +1778,8 @@ export class SessionMaintenance {
 											canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
 										(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
 								: undefined,
+							// A switch's own target, chosen by the user, writes it when the active model cannot.
+							this.#agentClientLane() ? readerModel : undefined,
 						);
 			if ((requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
 				// Reached only after an earlier soft pass failed; its warning already named the cause.
@@ -2011,6 +2064,15 @@ export class SessionMaintenance {
 							codexCompaction,
 						},
 						compactionCandidates,
+						undefined,
+						// Past a used-up quota, only models the owner chose for this: the switch's target and the
+						// configured compaction model.
+						this.#agentClientLane()
+							? [
+									resolveCompactionConfiguredTarget(activeModel, this.#host.modelRegistry.getAvailable()),
+									readerModel,
+								]
+							: undefined,
 					);
 					summary = result.summary;
 					shortSummary = result.shortSummary;
@@ -2102,15 +2164,16 @@ export class SessionMaintenance {
 					"compaction",
 				);
 				try {
-					return finish(
-						await this.compact(
-							customInstructions,
-							options,
-							fallbackMethodIndex,
-							compactionAbortController,
-							markCommitted,
-						),
+					const fallback = await this.compact(
+						customInstructions,
+						options,
+						fallbackMethodIndex,
+						compactionAbortController,
+						markCommitted,
 					);
+					// The pass succeeded after all: a switch waiting on it goes ahead.
+					manualCompactionError = undefined;
+					return finish(fallback);
 				} catch (fallbackError) {
 					// The end event reports the last method's failure, not the first.
 					manualCompactionError = fallbackError;
@@ -4287,7 +4350,9 @@ export class SessionMaintenance {
 		// messages and let the live stored estimate (the floor applied below) drive
 		// the decision instead.
 		const assistantUsageContextTokens = this.#reportedContextTokens(assistantMessage);
-		const storedContextTokens = this.#estimateStoredContextTokens();
+		// Counted only when a decision needs it: an agent client's needs only its report.
+		let storedContextTokens: number | undefined;
+		const storedEstimate = () => (storedContextTokens ??= this.#estimateStoredContextTokens());
 		// Pruning frees bytes for the NEXT prompt; it does not change the size of
 		// the prompt the LLM just billed for. Earlier revisions subtracted the
 		// per-turn supersede/prune `tokensSaved` from the threshold input, which
@@ -4299,10 +4364,10 @@ export class SessionMaintenance {
 		// last turn's billed context tokens, floored by the post-prune
 		// stored-conversation estimate so a payload-compression hook still can't
 		// deflate the trigger.
-		const contextTokens = this.#decisionContextTokens(assistantUsageContextTokens, () => storedContextTokens);
+		const contextTokens = this.#decisionContextTokens(assistantUsageContextTokens, storedEstimate);
 		const postMaintenanceContextTokens = this.#decisionContextTokens(
 			Math.max(0, assistantUsageContextTokens - maintenanceTokensFreed),
-			() => storedContextTokens,
+			storedEstimate,
 		);
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
@@ -4433,14 +4498,16 @@ export class SessionMaintenance {
 		return candidate;
 	}
 
-	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean): Model[] {
-		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter);
+	#getCompactionModelCandidates(availableModels: Model[], filter?: (model: Model) => boolean, next?: Model): Model[] {
+		return this.resolveCompactionModelCandidates(this.#model, availableModels, filter, next);
 	}
 
+	/** `next`, when given, is tried right after the preferred model and its configured compaction target. */
 	resolveCompactionModelCandidates(
 		preferredModel: Model | null | undefined,
 		availableModels: Model[],
 		filter?: (model: Model) => boolean,
+		next?: Model,
 	): Model[] {
 		// Shared catalog rows carry the registry's extended-window opt-ins; judge
 		// and compact with the window this session's settings select.
@@ -4471,6 +4538,7 @@ export class SessionMaintenance {
 			addCandidate(resolveCompactionConfiguredTarget(preferredModel, availableModels));
 		}
 		addCandidate(preferredModel ?? undefined);
+		addCandidate(next && registry.fitContextWindow(next, settings));
 		for (const role of CHAT_MODEL_ROLE_IDS) {
 			addCandidate(
 				resolveRoleModelFull(this.#host.settings, role, availableModels, preferredModel ?? undefined).model,
@@ -4530,10 +4598,15 @@ export class SessionMaintenance {
 				signal,
 			);
 		}
+		// An agent client's lane reads a message whose payload stays on disk from a detached copy: its summary reads
+		// the history in pieces, and nothing of a piece stays in memory after its request.
+		const detach = this.#agentClientLane();
 		return messages =>
-			this.#host.convertToLlmForSideRequest(withoutReground(messages), candidate, {
-				withImageDescriptions: !!describeFor,
-			});
+			this.#host.convertToLlmForSideRequest(
+				detach ? withoutReground(messages).map(detachedMessage) : withoutReground(messages),
+				candidate,
+				{ withImageDescriptions: !!describeFor },
+			);
 	}
 
 	async #compactWithFallbackModel(
@@ -4545,11 +4618,21 @@ export class SessionMaintenance {
 		precomputedCandidates?: Model[],
 		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 		onAttempt?: (message: AssistantMessage) => void,
+		/**
+		 * The candidates a pass may still try once one's usage limit was reached; without them a used-up quota ends
+		 * the pass, as it always did.
+		 */
+		pastLimit?: readonly (Model | undefined)[],
 	): Promise<CompactionResult> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
+		const allowedPastLimit = new Set(pastLimit?.flatMap(model => (model ? [`${model.provider}/${model.id}`] : [])));
+		// An agent client's pass is bounded: what one model summarized, the next continues from.
+		const progress: SummaryProgress | undefined = this.#agentClientLane() ? { done: 0, resent: 0 } : undefined;
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
+		/** The latest candidate whose usage limit was reached: the reason when no candidate is left. */
+		let exhausted: unknown;
 		const compactionJournal = this.#journalCompaction(method);
 		const journal: CompletionJournal | undefined =
 			onAttempt === undefined
@@ -4560,6 +4643,7 @@ export class SessionMaintenance {
 					};
 
 		for (const candidate of candidates) {
+			if (exhausted !== undefined && !allowedPastLimit.has(`${candidate.provider}/${candidate.id}`)) continue;
 			const apiKey = await candidateApiKey(this.#host.modelRegistry, candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
@@ -4575,6 +4659,7 @@ export class SessionMaintenance {
 					{
 						...options,
 						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						progress,
 						readPreviousSummary: model => this.#previousSummaryAsRead(preparation, model),
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
@@ -4601,6 +4686,11 @@ export class SessionMaintenance {
 			} catch (error) {
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+				// Its quota is out (Antigravity's daily one, a plan's cap): another candidate can still summarize.
+				if (pastLimit && AIError.is(id, AIError.Flag.UsageLimit)) {
+					exhausted = error;
+					continue;
+				}
 				if (error instanceof NativeCompactionError) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
 					continue;
@@ -4610,6 +4700,7 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+		if (exhausted !== undefined) throw exhausted;
 		throw this.#buildCompactionAuthError();
 	}
 
@@ -4622,6 +4713,9 @@ export class SessionMaintenance {
 		return {
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
+			...(this.#agentClientLane()
+				? { maxWindows: SUMMARY_REQUESTS, estimateTokens: summaryEstimate, unreadNote: unreadSummaryNote }
+				: {}),
 			buildProviderContext: (summarized, retained, signal, model) =>
 				this.#host.buildLiveProviderContext(summarized, retained, signal, model),
 			isUserAuthored: isUserAuthoredMessage,
@@ -5490,6 +5584,33 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * How a switch to `reader` sees the history the agent client it leaves holds ({@link
+	 * SessionManager.setReaderHeldThrough}): undefined when it leaves none, else whether `reader` cannot hold it.
+	 * Read back, that history would all come into memory, so it is sized from the lines that hold it, never read:
+	 * a JSON line overstates its text, which errs towards summarizing first. Every route that changes the model
+	 * (a selection, a preset, a fallback) judges it so.
+	 */
+	#leavesHeldHistory(reader: Model): boolean | undefined {
+		const active = this.#model;
+		const sessionManager = this.#host.sessionManager;
+		if (!active || !isAgentClient(active) || isAgentClient(reader) || sessionManager.readerHeldThrough === undefined)
+			return undefined;
+		const contextWindow = reader.contextWindow ?? 0;
+		if (contextWindow <= 0) return false;
+		const budget = promptBudgetTokens(contextWindow, resolveModelCompactionSettings(this.#host.settings, reader));
+		// All the reader would be sent: the held history by its lines, what follows it, the prompt and the tools.
+		const tokenizer = this.#tokenizerFor(reader);
+		const messages = this.#host.messages();
+		const first = sessionManager.firstUnheldMessage();
+		const suffix = first ? messages.slice(Math.max(0, messages.indexOf(first))) : [];
+		let tokens =
+			Math.ceil(sessionManager.heldContextBytes() / 4) +
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision);
+		for (const message of suffix) tokens += tokenizer.countMessage(message);
+		return tokens > budget;
+	}
+
+	/**
 	 * Whether `reader` cannot replay the native compaction that the active model reads. A compaction
 	 * before the latest `/clear` boundary is not in any context, so it puts no history behind it.
 	 */
@@ -5528,6 +5649,8 @@ export class SessionMaintenance {
 		// A registry row may carry another scope's extended-window opt-in; judge the
 		// window this session would run it with, the one a switch adopts.
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
+		const leaves = this.#leavesHeldHistory(model);
+		if (leaves !== undefined) return !leaves;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		return (
@@ -5551,6 +5674,7 @@ export class SessionMaintenance {
 	 */
 	switchCompaction(candidate: Model): SwitchCompaction | undefined {
 		const model = this.#host.modelRegistry.fitContextWindow(candidate, this.#host.settings);
+		if (this.#leavesHeldHistory(model) === true) return "required";
 		const byWindow = this.#switchCompactionByWindow(model);
 		if (byWindow === undefined && !this.#handoffKeepsHistory(model)) return "preferred";
 		return byWindow;

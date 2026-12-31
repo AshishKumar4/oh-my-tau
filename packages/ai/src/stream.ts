@@ -1985,6 +1985,7 @@ function mapOptionsForApi<TApi extends Api>(
 				// agy runs some tools itself; the agent places their results like Cursor's exec results.
 				onToolResult: options?.cursorOnToolResult,
 				rotateApiKey: options?.rotateApiKey,
+				continueConversation: options?.continueConversation,
 			});
 		}
 		default:

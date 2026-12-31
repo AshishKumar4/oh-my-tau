@@ -6,6 +6,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
+import { keysTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
 /** A program that says each line it reads. */
@@ -28,7 +29,7 @@ function tmuxChildren(pid: number): number[] {
 }
 
 describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
-	it(
+	keysTest(
 		"takes what is typed, ctrl+c and C-b too, marks a paste as its program asked, takes Home's size and gives it back",
 		async () => {
 			await using lab = new Lab();
@@ -450,22 +451,30 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		"passes on nothing after typing that tmux could not read, which could run half a line",
 		async () => {
 			await using lab = new Lab();
-			// Home finds this folder from where it runs, tmux looks for it from where the session began.
 			fs.mkdirSync(lab.path("run"));
-			lab.env.XDG_RUNTIME_DIR = path.relative(process.cwd(), lab.path("run"));
-			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "unread", "-c", lab.path(""), "--", ...LINES]);
+			lab.env.XDG_RUNTIME_DIR = lab.path("run");
+			const typed = lab.path("run/omp/home");
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "unread", "--", ...LINES]);
 			const server = Number((await lab.tmux(["display-message", "-p", "#{pid}"])).trim());
 			await using pty = new Pty(66, 25);
 			await using home = new Home(lab, pty);
 			await home.listing("unread");
 			await home.open();
 			await lab.tmux(["send-keys", "-t", "=work:", "half"]);
+			// Home has what tmux sent of it, and waits for nothing of tmux's when it stops.
+			await until(() => pty.sees("half"), "the half line in Home");
 			process.kill(server, "SIGSTOP");
 			try {
 				pty.type("of it");
 				await Bun.sleep(300);
 				pty.type("\r");
 				await Bun.sleep(300);
+				// What Home wrote for tmux to read, which tmux reads only once it goes on: unreadable by then.
+				const written = await until(() => {
+					const names = fs.existsSync(typed) ? fs.readdirSync(typed) : [];
+					return names.length > 0 ? names : undefined;
+				}, "what Home wrote for tmux");
+				for (const name of written) fs.chmodSync(path.join(typed, name), 0);
 			} finally {
 				process.kill(server, "SIGCONT");
 			}

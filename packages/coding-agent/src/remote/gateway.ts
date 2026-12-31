@@ -44,6 +44,8 @@ const MAX_DEVICE_NAME = 64;
 
 interface Connection {
 	readonly nonce: string;
+	/** It offered permessage-deflate: what the hub sends it goes compressed. */
+	readonly isCompressed: boolean;
 	timer?: NodeJS.Timeout;
 	device?: RemoteDevice;
 	/** Messages sent right after the first one, which is the only attempt a connection gets. */
@@ -107,7 +109,10 @@ export class Gateway {
 				const unproven = [...this.#phones].filter(phone => !phone.data.device).length;
 				if (unproven >= MAX_UNPROVEN) return new Response(null, { status: 503 });
 				const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-				return server.upgrade(request, { data: { nonce } }) ? undefined : new Response(null, { status: 404 });
+				const isCompressed = /permessage-deflate/i.test(request.headers.get("sec-websocket-extensions") ?? "");
+				return server.upgrade(request, { data: { nonce, isCompressed } })
+					? undefined
+					: new Response(null, { status: 404 });
 			},
 			websocket: {
 				maxPayloadLength: MAX_FRAME_BYTES,
@@ -247,6 +252,7 @@ export class Gateway {
 			older.terminate();
 		}
 		if (own.at(-1) !== phone) return phone.close();
+		logger.debug("A phone connected", { device: device.id, isCompressed: phone.data.isCompressed });
 		send(phone, readyFrame());
 		const hub = this.#hub.connect(text => this.#send(phone, text));
 		phone.data.hub = hub;

@@ -16,3 +16,19 @@ export function messageVersion(message: object): number {
 export function bumpMessageVersion(message: object): void {
 	Reflect.set(message, kVersion, (messageVersion(message) + 1) | 0);
 }
+
+/** The message each copy was made from, for readers that keep what they were sent ({@link messageOrigin}). */
+const origins = new WeakMap<object, object>();
+
+/**
+ * Record that `copy` stands for `source`, of which it is a converted or lazily read form: it is the same message, at
+ * `source`'s version. A reader that recorded `source` then recognizes `copy` without reading either.
+ */
+export function setMessageOrigin(copy: object, source: object): void {
+	origins.set(copy, messageOrigin(source));
+}
+
+/** The message `message` was made from ({@link setMessageOrigin}); itself when it is no copy. */
+export function messageOrigin(message: object): object {
+	return origins.get(message) ?? message;
+}

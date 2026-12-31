@@ -6,6 +6,14 @@ import * as path from "node:path";
 const PROBE = path.join(import.meta.dir, "fixtures", "user-scope-probe.ts");
 const userManager =
 	process.platform === "linux" && Bun.spawnSync(["systemctl", "--user", "show", "--property=Version"]).exitCode === 0;
+/** Scopes have an OOM policy from systemd 253 on; before, a scope keeps running after an OOM kill. */
+const scopesHavePolicy =
+	userManager &&
+	Bun.spawnSync(["systemctl", "--user", "show", "init.scope", "--property=OOMPolicy", "--value"])
+		.stdout.toString()
+		.trim() !== "";
+/** How a scope made here reads: one that keeps running after an OOM kill. */
+const continues = scopesHavePolicy ? "continue" : "";
 
 let runs = 0;
 
@@ -20,7 +28,7 @@ async function probe(command: string[], env: Record<string, string | undefined> 
 	return JSON.parse(stdout);
 }
 
-/** Runs the probe in a scope of the user manager with `oomPolicy`, the way tmux runs a pane. */
+/** Runs the probe in a scope of the user manager with `oomPolicy` where scopes have one, the way tmux runs a pane. */
 async function inScope(call: "enter" | "leave", oomPolicy: "stop" | "continue") {
 	const id = `${process.pid}-${++runs}`;
 	const outer = `omp-test-pane-${id}.scope`;
@@ -31,7 +39,7 @@ async function inScope(call: "enter" | "leave", oomPolicy: "stop" | "continue") 
 		"--scope",
 		"--quiet",
 		`--unit=${outer}`,
-		`--property=OOMPolicy=${oomPolicy}`,
+		...(scopesHavePolicy ? [`--property=OOMPolicy=${oomPolicy}`] : []),
 		"--",
 		process.execPath,
 		PROBE,
@@ -42,7 +50,7 @@ async function inScope(call: "enter" | "leave", oomPolicy: "stop" | "continue") 
 }
 
 describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
-	test.skipIf(!userManager)(
+	test.skipIf(!scopesHavePolicy)(
 		"a session leaves a scope that stops on an OOM kill, with what it started, during the move too",
 		async () => {
 			const { outer, name, report } = await inScope("leave", "stop");
@@ -68,7 +76,7 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 				own: outer,
 				child: outer,
 				strays: 0,
-				oomPolicy: "continue",
+				oomPolicy: continues,
 			});
 		},
 		30_000,
@@ -84,7 +92,7 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 				own: name,
 				child: name,
 				strays: 0,
-				oomPolicy: "continue",
+				oomPolicy: continues,
 			});
 		},
 		30_000,

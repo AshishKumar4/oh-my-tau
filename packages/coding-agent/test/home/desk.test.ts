@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
+import { keysTest } from "./tmux-at";
 
 /** The Home installed before this one, as it may still run in another terminal of the same PC. */
 const OLDER = [path.join(os.homedir(), ".bun", "bin", "omp")];
@@ -24,7 +25,7 @@ async function showsLine(lab: Lab, target: string, text: string): Promise<boolea
 }
 
 describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
-	it(
+	keysTest(
 		"keeps the sidebar beside the window, moves between them with ctrl+\\, and shows the window alone after the prefix and z",
 		async () => {
 			await using lab = new Lab();
@@ -340,7 +341,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"after the prefix, the user's own keys: split, the next pane, a key of their own, a new window and back, close a pane",
 		async () => {
 			await using lab = new Lab();
@@ -400,7 +401,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"shows the user's keys a while after the prefix, and puts them away with the next key",
 		async () => {
 			await using lab = new Lab();

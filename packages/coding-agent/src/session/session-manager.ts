@@ -40,12 +40,13 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { ColdHistory, materializeEntry, persistedLine } from "./cold-history";
+import { ColdHistory, coldEntryBytes, materializeEntry, persistedLine } from "./cold-history";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
 	type FileMentionMessage,
+	forgetConversion,
 	type HookMessage,
 	normalizeCustomMessagePayload,
 	type PythonExecutionMessage,
@@ -1302,6 +1303,8 @@ export class SessionManager {
 	 */
 	#cold: ColdHistory | undefined;
 	#coldRevision = 0;
+	/** The last entry of the active branch its reader keeps itself ({@link setReaderHeldThrough}). */
+	#readerHeldThrough: string | undefined;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
@@ -1891,26 +1894,96 @@ export class SessionManager {
 		this.#coolHistory();
 	}
 
+	/** The last entry of the active branch its reader keeps itself ({@link setReaderHeldThrough}). */
+	get readerHeldThrough(): string | undefined {
+		return this.#readerHeldThrough;
+	}
+
+	/** The first message of the active branch past what its reader keeps itself; `undefined` while it keeps none. */
+	firstUnheldMessage(): SessionMessageEntry["message"] | undefined {
+		const held = this.#readerHeldThrough;
+		if (held === undefined) return undefined;
+		const branch = this.#index.branchView();
+		for (let index = branch.findLastIndex(entry => entry.id === held) + 1; index < branch.length; index++) {
+			const entry = branch[index]!;
+			if (entry.type === "message") return entry.message;
+		}
+		return undefined;
+	}
+
+	/**
+	 * The active branch's reader keeps the conversation through `entryId` itself (an agent client such as
+	 * Antigravity CLI), so the payloads up to it may stay on disk like history behind a compaction; `undefined`
+	 * once the reader needs the whole branch. Nothing is written: another reader, or another omp, still finds the
+	 * whole history in the file.
+	 */
+	setReaderHeldThrough(entryId: string | undefined): void {
+		// A reader that holds nothing, as before: nothing to put on disk.
+		if (entryId === undefined && this.#readerHeldThrough === undefined) return;
+		this.#readerHeldThrough = entryId;
+		// Also puts back what a read warmed since.
+		this.#coolHistory();
+	}
+
+	/** Where `branch` stays in memory after its latest compaction since `from`: from the first entry it kept on. */
+	#compactionStart(branch: readonly SessionEntry[], from = 0): number {
+		for (let index = branch.length - 1; index >= from; index--) {
+			const entry = branch[index]!;
+			if (entry.type !== "compaction") continue;
+			const kept = branch.findLastIndex((candidate, at) => at < index && candidate.id === entry.firstKeptEntryId);
+			return kept === -1 ? index : kept;
+		}
+		return from;
+	}
+
+	/** Where the context of `branch` starts: the latest compaction's kept entries, or after the latest `/clear`. */
+	#contextStart(branch: readonly SessionEntry[]): number {
+		const cleared = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+		return Math.max(cleared, this.#compactionStart(branch, cleared));
+	}
+
+	/**
+	 * Bytes of the lines that hold what the reader keeps itself ({@link setReaderHeldThrough}), from where the
+	 * context starts through its anchor; 0 without one. A payload on disk is measured by its line, so reading the
+	 * history does not change the figure.
+	 */
+	heldContextBytes(): number {
+		const held = this.#readerHeldThrough;
+		if (held === undefined) return 0;
+		const branch = this.#index.branchView();
+		const end = branch.findLastIndex(entry => entry.id === held);
+		let bytes = 0;
+		for (let index = this.#contextStart(branch); index <= end; index++) {
+			const entry = branch[index]!;
+			bytes += coldEntryBytes(entry) || Buffer.byteLength(JSON.stringify(entry), "utf8");
+		}
+		return bytes;
+	}
+
 	/**
 	 * Leave the payloads of history the model no longer reads on disk: everything before the active branch's
-	 * latest compaction (from its first kept entry on, the branch stays in memory) and every other branch.
-	 * Checkpoint and rewind entries stay warm: session setup scans the whole branch for them. Skipped while memory
-	 * may hold edits the file lacks.
+	 * latest compaction (from its first kept entry on, the branch stays in memory), what its reader holds itself
+	 * ({@link setReaderHeldThrough}), and every other branch. Checkpoint and rewind entries stay warm: session setup
+	 * scans the whole branch for them. Skipped while memory may hold edits the file lacks.
 	 */
 	#coolHistory(): void {
 		const cold = this.#cold;
 		if (!cold || this.#released || this.#rewriteRequired || this.#coldRevision !== this.#bodyRevision) return;
 		const branch = this.#index.branchView();
-		let start = 0;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index]!;
-			if (entry.type !== "compaction") continue;
-			const kept = branch.findLastIndex((candidate, at) => at < index && candidate.id === entry.firstKeptEntryId);
-			start = kept === -1 ? index : kept;
-			break;
-		}
+		let start = this.#compactionStart(branch);
+		const held = this.#readerHeldThrough;
+		if (held !== undefined) start = Math.max(start, branch.findLastIndex(entry => entry.id === held) + 1);
 		const hot = new Set(branch.slice(start));
-		cold.cool(this.#entries, entry => hot.has(entry) || holdsCheckpointState(entry));
+		// A converted copy kept for the next request would hold the payload that just went to disk. What a read
+		// warmed goes back to disk only under a reader that holds it: any other lane keeps it as it always did.
+		cold.cool(
+			this.#entries,
+			entry => hot.has(entry) || holdsCheckpointState(entry),
+			entry => {
+				if (entry.type === "message") forgetConversion(entry.message);
+			},
+			held !== undefined,
+		);
 	}
 
 	#recordDurableAppend(line: string): void {
