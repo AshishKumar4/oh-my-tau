@@ -50,8 +50,9 @@ pub fn command_group(kind: String) -> Result<Option<CommandGroup>> {
 	Ok(Group::new(kind).map(|group| CommandGroup { group: Mutex::new(Some(group)) }))
 }
 
-/// The group of a unit's process `pid` this daemon kept across a re-exec:
-/// the one it runs in, or, for one an older daemon ran without a group in
+/// The group of a unit's process `pid` this daemon kept across a re-exec.
+///
+/// The one it runs in, or, for one an older daemon ran without a group in
 /// what is now the daemon's leaf, a new one it moves into with its tree.
 /// `null` for one that runs anywhere else (a session that moved into a scope
 /// of its own), which is left where it runs.

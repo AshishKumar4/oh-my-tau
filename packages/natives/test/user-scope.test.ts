@@ -158,7 +158,7 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 				again: {
 					entry: "entered",
 					unit: `omp-daemon-${report.pid}.scope`,
-					kept: { group: "one", leader: "unit-N", worker: "unit-N" },
+					kept: { group: "one", leader: "unit-N", worker: "unit-N", zombies: 1 },
 					away: { group: null, runs: "elsewhere" },
 				},
 			});

@@ -365,19 +365,25 @@ mod linux {
 		/// Move process `pid` and every process of its tree that runs in
 		/// `from` into the group: the leader first, so what it starts later is
 		/// born there; then again until none of the tree is left in `from`.
+		/// What `from` lists is what runs there: an exited process not reaped
+		/// yet is not listed, and is not waited for.
 		fn adopt_tree(&self, pid: u32, from: &Path) -> io::Result<()> {
 			let made = self
 				.made()
 				.ok_or_else(|| io::Error::other(self.failure().unwrap_or("no group").to_owned()))?;
 			let procs = made.path.join("cgroup.procs");
 			loop {
-				let left: Vec<u32> = tree_of(pid)
-					.into_iter()
-					.filter(|&p| cgroup_of(p).as_deref() == Some(from))
+				let listed = fs::read_to_string(from.join("cgroup.procs"))?;
+				let mut left: Vec<u32> = listed
+					.lines()
+					.filter_map(|line| line.trim().parse::<u32>().ok())
+					.filter(|&p| descends_from(p, pid))
 					.collect();
 				if left.is_empty() {
 					return Ok(());
 				}
+				// The leader first.
+				left.sort_by_key(|&p| p != pid);
 				for p in left {
 					match fs::write(&procs, p.to_string()) {
 						Ok(()) => {},
@@ -513,25 +519,30 @@ mod linux {
 		Some(Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/')))
 	}
 
-	/// Process `pid` and its live descendants, by `/proc`'s children lists.
-	fn tree_of(pid: u32) -> Vec<u32> {
-		let mut tree = vec![pid];
-		let mut at = 0;
-		while let Some(&parent) = tree.get(at) {
-			at += 1;
-			let Ok(tasks) = fs::read_dir(format!("/proc/{parent}/task")) else {
-				continue;
-			};
-			for task in tasks.flatten() {
-				let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
-				tree.extend(
-					children
-						.split_whitespace()
-						.filter_map(|child| child.parse::<u32>().ok()),
-				);
+	/// Whether process `pid` is `ancestor` or one of its descendants, by the
+	/// parents `/proc` names; false once a link of it is gone.
+	fn descends_from(mut pid: u32, ancestor: u32) -> bool {
+		loop {
+			if pid == ancestor {
+				return true;
 			}
+			let Some(parent) = parent_of(pid) else {
+				return false;
+			};
+			if parent <= 1 {
+				return false;
+			}
+			pid = parent;
 		}
-		tree
+	}
+
+	/// The parent of `pid`, from `/proc/<pid>/stat`; `None` once it is gone.
+	fn parent_of(pid: u32) -> Option<u32> {
+		let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+		// The command name is parenthesized and may hold anything, so fields
+		// count from its close.
+		let (_, fields) = stat.rsplit_once(')')?;
+		fields.split_whitespace().nth(1)?.parse().ok()
 	}
 
 	fn open(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {

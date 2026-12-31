@@ -38,8 +38,8 @@ async function descendantsOf(pid: number): Promise<number[]> {
 
 // Started before the move, so it has to go along.
 const child = Bun.spawn(["sleep", "60"]);
-// A unit with a worker of its own, and one that will run elsewhere.
-const tree = Bun.spawn(["sh", "-c", "sleep 60 & wait"]);
+// A unit with a worker of its own and an exited child it never reaps (it execs), and one that will run elsewhere.
+const tree = Bun.spawn(["sh", "-c", "sleep 60 & true & exec sleep 600"]);
 const away = Bun.spawn(["sleep", "60"]);
 // Starts children all the time, the move's included: they have to follow.
 const spawner = Bun.spawn(["sh", "-c", "while :; do sleep 5 & sleep 0.02; done"]);
@@ -170,7 +170,15 @@ try {
 		try {
 			const entered = await enterDaemonScope("omp daemon test");
 			const unitOf = async (pid: number) => (await lastOf(pid))?.replace(/\d+$/, "N");
-			const [worker] = await descendantsOf(tree.pid);
+			const isZombie = async (pid: number) => {
+				const stat = await Bun.file(`/proc/${pid}/stat`)
+					.text()
+					.catch(() => "");
+				return stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
+			};
+			const children = await descendantsOf(tree.pid);
+			const zombie = await Promise.all(children.map(isZombie));
+			const worker = children.find((_, at) => !zombie[at]);
 			const kept = commandGroupOf(tree.pid);
 			again = {
 				entry: entered,
@@ -179,6 +187,7 @@ try {
 					group: kept === null ? null : "one",
 					leader: await unitOf(tree.pid),
 					worker: await unitOf(worker!),
+					zombies: zombie.filter(Boolean).length,
 				},
 				away: { group: commandGroupOf(away.pid), runs: await lastOf(away.pid) },
 			};

@@ -1848,8 +1848,9 @@ export declare function closeDesktopEventTaps(): void
 export declare function commandGroup(kind: "eval" | "unit"): CommandGroup | null
 
 /**
- * The group of a unit's process `pid` this daemon kept across a re-exec:
- * the one it runs in, or, for one an older daemon ran without a group in
+ * The group of a unit's process `pid` this daemon kept across a re-exec.
+ *
+ * The one it runs in, or, for one an older daemon ran without a group in
  * what is now the daemon's leaf, a new one it moves into with its tree.
  * `null` for one that runs anywhere else (a session that moved into a scope
  * of its own), which is left where it runs.
