@@ -421,28 +421,27 @@ export type AnswerToUser =
 	| { state: "waits" }
 	/** Nothing written since the time asked for. */
 	| { state: "nothing" }
-	/** The file does not have the entry yet that the reader knows of. */
+	/** The file does not have the leaf yet. */
 	| { state: "behind" };
 
 /**
- * How the newest of the user's words in `file` stands. Reads from the end: to those words, or to `since` when nothing
- * ended a turn after that. `entry` is one the reader heard of: a file without it is behind.
+ * How the newest of the user's words stands on the branch of `file` that ends with `leaf`, the newest entry the reader
+ * heard of. Reads back to those words, or to `since` when nothing ended a turn after that.
  */
 export async function answerToUser(
 	file: string,
-	{ since, entry, signal }: { since: number; entry?: string; signal?: AbortSignal },
+	{ since, leaf, signal }: { since: number; leaf?: string; signal?: AbortSignal },
 ): Promise<AnswerToUser> {
 	const sorter = new ConversationSorter();
 	let answer: ConversationRecord | undefined;
-	let isBehind = entry !== undefined;
-	for await (const line of branchLines(file, signal)) {
-		if (line.id === entry) isBehind = false;
+	let isBehind = leaf !== undefined;
+	for await (const line of branchLines(file, signal, leaf)) {
+		isBehind = false;
 		const message = conversationLineMessage(line);
 		if (!message) continue;
 		if (message.timestamp < since && !answer) break;
 		const record = sorter.add(line.id, message);
-		if (record?.kind === "user")
-			return isBehind ? { state: "behind" } : answer ? { state: "answered", answer } : { state: "waits" };
+		if (record?.kind === "user") return answer ? { state: "answered", answer } : { state: "waits" };
 		// The first after the words is the one read last.
 		if (record?.ending === "turn") answer = record;
 	}

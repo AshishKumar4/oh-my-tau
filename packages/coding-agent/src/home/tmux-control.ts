@@ -92,11 +92,6 @@ export class TmuxControl {
 	#over = false;
 	#waiting: Timer | undefined;
 	#rest = new Uint8Array(0);
-	/**
-	 * What is sent before tmux ran the client's own command, its attach: tmux reads the client's lines from the start
-	 * and would run them first, where a command of the client's session finds none ("no current client").
-	 */
-	#held: string[] | undefined = [];
 
 	/**
 	 * Starts `command`, a `tmux … -C attach-session …` with `env`, once its tmux is one whose control mode cannot end
@@ -127,14 +122,9 @@ export class TmuxControl {
 		const done = Promise.withResolvers<Reply[]>();
 		this.#pending.push({ expecting, replies: [], settled, patient, done });
 		if (!this.#waiting) this.#wait();
-		if (this.#held) this.#held.push(line);
-		else this.#write(line);
-		return done.promise;
-	}
-
-	#write(text: string): void {
-		this.#child.stdin.write(encoder.encode(`${text}\n`));
+		this.#child.stdin.write(encoder.encode(`${line}\n`));
 		this.#child.stdin.flush();
+		return done.promise;
 	}
 
 	/**
@@ -235,7 +225,6 @@ export class TmuxControl {
 				this.#block = undefined;
 				block.reply.ok = kind === "%end";
 				if (block.ours) this.#replied(block.reply);
-				else this.#attached(block.reply);
 			} else block.reply.lines.push(text);
 			return;
 		}
@@ -260,18 +249,6 @@ export class TmuxControl {
 		}
 		if (text.startsWith("%exit") && !this.#over) this.#exit = text.slice(6).trim() || "detached";
 		this.#handlers.notice(text);
-	}
-
-	/**
-	 * The client's own command ran: what waited goes, unless it failed, and tmux ends the client. Its answer is a reply
-	 * too: tmux has its while for what waited from here on.
-	 */
-	#attached(reply: Reply): void {
-		const held = this.#held;
-		this.#held = undefined;
-		if (!held?.length || !reply.ok) return;
-		this.#write(held.join("\n"));
-		this.#wait();
 	}
 
 	#replied(reply: Reply): void {

@@ -95,6 +95,15 @@ describe("terminals over the wire", () => {
 		);
 		const listed = (await wire.ask("terminals")).data as Terminal[];
 		const all = listed.find(terminal => terminal.id === theirs!.id)!.panes;
+		// All but one, as the client saw them: with one more that came meanwhile, or another in its place, none is closed.
+		const others = { do: "closeOthers", terminal: theirs!.id, keep: all[0]!.id };
+		expect((await wire.ask("terminal", { ...others, panes: seen })).error).toBe(
+			"This window has closed or changed since Home showed it",
+		);
+		expect((await home.tmux(["list-panes", "-t", "work"])).trim().split("\n")).toHaveLength(all.length);
+		expect(await wire.ask("terminal", { ...others, panes: all })).toMatchObject({ data: {} });
+		expect((await home.tmux(["list-panes", "-t", "work", "-F", "#{pane_pid}"])).trim()).toBe(String(all[0]!.pid));
+		all.splice(1);
 		expect(await wire.ask("terminal", { do: "close", terminal: theirs!.id, panes: all })).toMatchObject({ data: {} });
 		expect(await home.tmux(["list-windows", "-a", "-F", "#{session_name}"])).not.toContain("work");
 
@@ -141,11 +150,12 @@ describe("terminals over the wire", () => {
 		expect((await attached()).split("\n").filter(Boolean).sort()).toEqual(["kept 0", "leaving 1"]);
 		expect((await home.tmux(["list-clients", "-F", "#{client_pid}"])).trim()).toBe(String(user.pid));
 
-		await home.tmux(["detach-client", "-s", "leaving"]);
+		// The user closes their terminal. Not `detach-client -s` from another client: with destroy-unattached on, that
+		// crashes tmux 3.4 to 3.6 now and then (server_client_check_redraw reads the destroyed session's window).
+		terminal.close();
+		await user.exited;
 		expect((await wire.next(about(leaving.id))).gone).toEqual([leaving.id]);
 		expect(await attached()).toBe("kept 0\n");
-		await user.exited;
-		terminal.close();
 	}, 30_000);
 
 	it("gives the prefix and key table of the terminal's own tmux server", async () => {
