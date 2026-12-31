@@ -1,27 +1,31 @@
 //! The sessions and terminals of a computer as one list, those that need the user first, in the one order of every
-//! client: questions by how long they waited, then failures; what works, newest first; what is ready, what nobody looked
-//! at yet first, then newest; terminals as tmux orders them, by group and window index, which stands still while things
+//! client: questions by how long they waited, then failures; what answered the user and is not read yet, newest first;
+//! what works, newest first; what is ready, what nobody looked at yet first, then newest; terminals as tmux orders them, by group and window index, which stands still while things
 //! run and is what the next and previous window keys go by.
 
 use std::collections::HashMap;
 
 use crate::hub::{HubSession, Pane, Status, Terminal, Title};
 use crate::question::Question;
+use crate::text::first_line;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Section {
 	Asks,
+	/// It answered the user, who has not read it yet; it stays here while it works on.
+	Replied,
 	Working,
 	Ready,
 	Terminals,
 }
 
 impl Section {
-	pub const ALL: [Section; 4] = [Section::Asks, Section::Working, Section::Ready, Section::Terminals];
+	pub const ALL: [Section; 5] = [Section::Asks, Section::Replied, Section::Working, Section::Ready, Section::Terminals];
 
 	pub fn title(self) -> &'static str {
 		match self {
 			Section::Asks => "Needs you",
+			Section::Replied => "Replied",
 			Section::Working => "Working",
 			Section::Ready => "Ready",
 			Section::Terminals => "Terminals",
@@ -68,7 +72,7 @@ impl ListRow {
 			Sign::Asks
 		} else if self.section == Section::Working {
 			Sign::Works
-		} else if is_new(session, seen) {
+		} else if self.section == Section::Replied || is_new(session, seen) {
 			Sign::New
 		} else {
 			Sign::Nothing
@@ -80,6 +84,7 @@ impl ListRow {
 		let Some(session) = &self.session else { return self.topic.clone() };
 		let line = match self.section {
 			Section::Asks => session.problem.clone().or_else(|| Question::of(session).map(|question| question.title)).or(session.asks.clone()),
+			Section::Replied => session.reply.as_ref().map(|reply| first_line(&reply.text)),
 			Section::Working => session.line.clone().or(session.todo.clone()),
 			_ => None,
 		};
@@ -130,6 +135,8 @@ pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &
 		let card = title.topic.is_some().then_some(&title);
 		let section = if session.status == Status::Asking || session.problem.is_some() {
 			Section::Asks
+		} else if session.reply.is_some() {
+			Section::Replied
 		} else if session.status == Status::Working {
 			Section::Working
 		} else {
@@ -144,7 +151,7 @@ pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &
 			name: plain(window.and_then(|window| window.name.as_deref()).or(session.name.as_deref()).or(card.map(|card| card.name.as_str())).unwrap_or(folder)),
 			topic: plain(&card.and_then(|card| card.topic.clone()).or(session.title.clone()).unwrap_or_default()),
 			place: plain(&shortened(cwd, home)),
-			since: session.since,
+			since: session.reply.as_ref().filter(|_| section == Section::Replied).map_or(session.since, |reply| reply.at),
 			session: Some(session.clone()),
 			terminal: window.cloned(),
 			pane: window.and_then(|window| window.panes.iter().find(|pane| Some(&pane.tty) == session.tty.as_ref())).cloned(),
@@ -190,7 +197,7 @@ fn within(a: &ListRow, b: &ListRow, seen: Option<&HashMap<String, f64>>) -> std:
 	let newest = || b.since.total_cmp(&a.since);
 	match a.section {
 		Section::Asks => is_question(b).cmp(&is_question(a)).then_with(|| if is_question(a) { a.since.total_cmp(&b.since) } else { newest() }),
-		Section::Working => newest(),
+		Section::Replied | Section::Working => newest(),
 		Section::Ready => {
 			let unseen = |row: &ListRow| seen.zip(row.session.as_ref()).is_some_and(|(seen, session)| is_new(session, seen));
 			unseen(b).cmp(&unseen(a)).then_with(newest)
@@ -221,6 +228,7 @@ pub fn merged(per_computer: Vec<Vec<ListRow>>) -> Vec<(usize, ListRow)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::hub::Reply;
 
 	fn session(pid: i64, title: Option<&str>, line: Option<&str>, status: &str) -> HubSession {
 		serde_json::from_value(serde_json::json!({
@@ -277,6 +285,17 @@ mod tests {
 		let windows = [window("@3", "b", 0, 9.0), window("@2", "a", 2, 1.0), window("@1", "a", 1, 5.0)];
 		let keys: Vec<String> = rows(&[], &windows, None, None).into_iter().map(|row| row.key).collect();
 		assert_eq!(keys, ["@1", "@2", "@3"]);
+	}
+
+	/// What answered the user stands behind the questions, the newest answer first, also while it works on; its sign is
+	/// that of something new and its line the answer.
+	#[test]
+	fn an_answer_comes_before_what_works() {
+		let answered = |pid: i64, at: f64, status: &str| HubSession { reply: Some(Reply { at, text: "**Done.**\nTwo files".into() }), ..session(pid, None, Some("Runs the tests"), status) };
+		let sessions = [session(1, None, None, "working"), answered(2, 50.0, "idle"), answered(3, 60.0, "working"), answered(4, 70.0, "asking"), session(5, None, None, "idle")];
+		let rows = rows(&sessions, &[], None, None);
+		assert_eq!(pids(&rows), [4, 3, 2, 1, 5]);
+		assert_eq!((rows[1].section, rows[1].since, rows[1].sign(&HashMap::new()), rows[1].quiet_line().as_str()), (Section::Replied, 60.0, Sign::New, "Done."));
 	}
 
 	/// Two computers in one list: section by section, computer by computer, each in its own order; only the questions go

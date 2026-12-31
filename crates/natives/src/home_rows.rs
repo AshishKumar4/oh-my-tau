@@ -10,7 +10,7 @@ use omoi_core::list::{Section, rows};
 pub struct HomeListed {
 	/// `s<pid>` for a session, the window's id for a terminal.
 	pub key:     String,
-	/// `asks`, `working`, `ready` or `terminals`.
+	/// `asks`, `replied`, `working`, `ready` or `terminals`.
 	pub section: String,
 	pub name:    String,
 	/// What it is about, in words; empty when only its folder tells.
@@ -28,6 +28,7 @@ pub struct HomeListed {
 fn section(section: Section) -> &'static str {
 	match section {
 		Section::Asks => "asks",
+		Section::Replied => "replied",
 		Section::Working => "working",
 		Section::Ready => "ready",
 		Section::Terminals => "terminals",

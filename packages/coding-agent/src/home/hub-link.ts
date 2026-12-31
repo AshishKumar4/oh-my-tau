@@ -19,6 +19,7 @@ interface HubAnswers {
 	answer: undefined;
 	end: undefined;
 	supervise: undefined;
+	seen: undefined;
 }
 
 type HubOp = keyof HubAnswers;

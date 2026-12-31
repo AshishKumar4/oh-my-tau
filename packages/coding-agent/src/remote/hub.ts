@@ -68,13 +68,14 @@ import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { OpenSession, runningReply } from "./open-session";
+import { ReadMarks } from "./read-marks";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
-const FEATURES: readonly string[] = ["terminals", "input-stream", "folders", "supervise", "accounts"];
+const FEATURES: readonly string[] = ["terminals", "input-stream", "folders", "supervise", "accounts", "replies"];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
 const FOLDERS_LIMIT = 200;
@@ -100,6 +101,8 @@ const PEER_CHECK_MS = 1_000;
 /** A line changes with every word; a list is read more slowly than that. */
 const LINE_DELAY_MS = 1500;
 const LINE_CHARS = 140;
+/** How much of an answer an alert can show. */
+const REPLY_CHARS = 400;
 const TERMINALS_MS = 15_000;
 const OUTPUT_LINES = 2;
 /** A session joins the room before its socket is up; one that never opens it is of an older build. */
@@ -147,6 +150,14 @@ export interface HubSession {
 	controllable: boolean;
 	/** The conversation (`sessionId`) that supervises it. */
 	supervisedBy?: string;
+	/** Its final answer to the user's last message, until they read it on any device or write again (CONTRACT 3f). */
+	reply?: Reply;
+}
+
+/** When a session answered, and how the answer begins. */
+export interface Reply {
+	at: number;
+	text: string;
 }
 
 /** How a command went: where tmux has the keys after it, or why it did not run. */
@@ -462,6 +473,9 @@ export class SessionWatch implements SessionLink {
 	#askedAt: number | undefined;
 	#lastAt: number | undefined;
 	#problem: string | undefined;
+	/** The user's last message has no final answer yet; unknown while neither was read. */
+	#isOwed: boolean | undefined;
+	#answered: Reply | undefined;
 	#asks: string | undefined;
 	#model: string | undefined;
 	#transcript: Transcript | undefined;
@@ -721,6 +735,7 @@ export class SessionWatch implements SessionLink {
 			agents: agents?.flatMap(({ id, name, status }) => (status === "running" ? [{ id, name }] : [])),
 			problem: isWorking ? undefined : this.#problem,
 			asks: isWorking ? this.#asks : undefined,
+			reply: this.#answered,
 		};
 	}
 
@@ -768,6 +783,8 @@ export class SessionWatch implements SessionLink {
 		this.#tool = undefined;
 		this.#output = undefined;
 		this.#problem = undefined;
+		this.#isOwed = undefined;
+		this.#answered = undefined;
 		this.#asks = undefined;
 		this.#model = undefined;
 		this.#askedAt = undefined;
@@ -777,9 +794,14 @@ export class SessionWatch implements SessionLink {
 	}
 
 	#show(snapshot: RpcFollowSnapshot): void {
+		const isSame = snapshot.status.sessionId === this.#status.sessionId;
+		const [isOwed, answered] = isSame ? [this.#isOwed, this.#answered] : [];
 		this.#forget();
+		[this.#isOwed, this.#answered] = [isOwed, answered];
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
+		// A long turn, whose question is further up than the page: what ends it answers it.
+		this.#isOwed ??= snapshot.status.working || undefined;
 		this.#branch.hasMore ||= snapshot.hasMore;
 		this.#branch.isAppended = false;
 		const running = runningReply(snapshot);
@@ -814,6 +836,9 @@ export class SessionWatch implements SessionLink {
 		if (message?.role === "toolResult" && message.toolCallId === this.#tool?.id)
 			[this.#tool, this.#asks] = [undefined, undefined];
 		if (message?.role === "user") this.#problem = undefined;
+		// An agent's or a job's words, sent as a user's, ask nothing for the user.
+		if (message?.role === "user" && message.attribution !== "agent")
+			[this.#isOwed, this.#answered] = [true, undefined];
 		if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
 		if (typeof message.model === "string") this.#model = message.model.split("/").at(-1);
 		const { stopReason, errorMessage } = message;
@@ -821,6 +846,12 @@ export class SessionWatch implements SessionLink {
 		const blocks = message.content.filter(isRecord);
 		const text = blocks.flatMap(block => (typeof block.text === "string" ? [block.text] : [])).join("\n");
 		if (text) this.#said = text;
+		// A step's words lead to the next one, and a turn that broke off answered nothing.
+		const isFinal = !["toolUse", "error", "aborted"].includes(String(stopReason));
+		if (this.#isOwed && isFinal && text.trim() && at) {
+			this.#isOwed = false;
+			this.#answered = { at, text: text.trim().slice(0, REPLY_CHARS) };
+		}
 		const call = blocks.findLast(block => block.type === "toolCall");
 		if (!call) return;
 		const args = isRecord(call.arguments) ? call.arguments : {};
@@ -955,6 +986,7 @@ export class Hub {
 	/** Running processes whose session socket lies in its folder: listed once they answer there, room or not. */
 	#sockets = new Set<number>();
 	readonly #rejoinBackoff = new RejoinBackoff();
+	readonly #read = new ReadMarks();
 	#timer: NodeJS.Timeout | undefined;
 	/** When {@link #timer} runs. */
 	#due = 0;
@@ -1018,6 +1050,10 @@ export class Hub {
 				dialog,
 				...facts,
 				asks: live ? undefined : facts?.asks,
+				reply:
+					facts?.reply && peer.sessionId && !this.#read.isRead(peer.sessionId, facts.reply.at)
+						? facts.reply
+						: undefined,
 				since: (working && !dialog ? watch?.askedAt : watch?.lastAt) ?? peer.lastActivity ?? Date.now(),
 				runningAgents: this.#peers.has(pid)
 					? peer.agents.filter(agent => agent.status === "running").length
@@ -1159,6 +1195,12 @@ export class Hub {
 	 * their process. A socket a process that ended left behind is not listed.
 	 */
 	#checkProcesses(): void {
+		this.#read.refresh().then(
+			isNew => {
+				if (isNew) this.#changed();
+			},
+			error => logger.warn("Could not read which answers were read", { error: String(error) }),
+		);
 		sessionEndpointPids().then(
 			pids => {
 				if (this.#lifetime.signal.aborted) return;
@@ -1313,6 +1355,12 @@ export class Hub {
 				return this.#windows.follow(client);
 			case "terminal":
 				return this.#windows.act(request);
+			case "seen":
+				if (typeof request.sessionId !== "string" || typeof request.at !== "number")
+					throw new Error("Name a conversation and the answer that was read");
+				await this.#read.mark(request.sessionId, request.at);
+				this.#changed(0);
+				return {};
 			case "end": {
 				const pid = Number(request.pid);
 				if (!this.peer(pid)) throw new Error("This session is not running any more");

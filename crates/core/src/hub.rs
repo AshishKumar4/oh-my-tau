@@ -77,6 +77,16 @@ pub struct HubSession {
 	pub asks: Option<String>,
 	/// False for a session of an older omp, which can be read but not written to.
 	pub controllable: bool,
+	/// Its final answer to the user's last message, until they read it on any device or write again (CONTRACT 3f).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reply: Option<Reply>,
+}
+
+/// When a session answered, in epoch milliseconds, and how the answer begins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+	pub at: f64,
+	pub text: String,
 }
 
 impl HubSession {

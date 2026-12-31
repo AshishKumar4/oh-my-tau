@@ -28,6 +28,8 @@ interface ServedSession {
 	stop(): void;
 	/** Shows `conversation` from now on; its `get_status` answers wait for `told`. */
 	show(conversation: string, told?: Promise<void>): void;
+	/** Writes an entry of the conversation, `at` epoch ms. */
+	write(message: Record<string, unknown>, at: number): void;
 }
 
 /** The transcript a served session keeps for `conversation`. */
@@ -35,6 +37,7 @@ const transcriptOf = (cwd: string, conversation: string) => path.join(cwd, `${co
 
 function serveSession(pid: number, title: string, cwd: string): ServedSession {
 	let conversation = `session-${pid}`;
+	const entries: object[] = [];
 	let told = Promise.resolve();
 	const followers = new Set<Bun.Socket<{ pending: string }>>();
 	const server = Bun.listen<{ pending: string }>({
@@ -58,7 +61,7 @@ function serveSession(pid: number, title: string, cwd: string): ServedSession {
 						);
 					if (request.type === "follow") {
 						followers.add(socket);
-						answer({ entries: [], reset: true, hasMore: false, status: { sessionId: conversation, title } });
+						answer({ entries, reset: true, hasMore: false, status: { sessionId: conversation, title } });
 					} else if (request.type === "get_status") {
 						const shown = conversation;
 						void told.then(() =>
@@ -76,6 +79,11 @@ function serveSession(pid: number, title: string, cwd: string): ServedSession {
 			told = answered;
 			for (const socket of followers)
 				socket.write(`${JSON.stringify({ type: "status", status: { sessionId: next } })}\n`);
+		},
+		write(message, at) {
+			const entry = { type: "message", id: `e${entries.length}`, timestamp: new Date(at).toISOString(), message };
+			entries.push(entry);
+			for (const socket of followers) socket.write(`${JSON.stringify({ type: "entry", entry })}\n`);
 		},
 	};
 }
@@ -231,6 +239,60 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 			error: expect.any(String),
 		});
 		expect(beta.alive()).toBe(true);
+	});
+
+	it("tells the final answer to the user's message until it is read on any device or they write again", async () => {
+		const session = serveSession(process.pid, "Alpha", home.join("Alpha"));
+		stops.push(() => session.stop());
+		const start = Date.now();
+		const words = (text: string) => [{ type: "text", text }];
+		const says = (text: string, stopReason: string, at: number) =>
+			session.write({ role: "assistant", content: words(text), stopReason }, at);
+		// Answered before any hub kept marks: that is no news.
+		session.write({ role: "user", content: words("An old question") }, start - 60_000);
+		says("An old answer", "stop", start - 50_000);
+
+		const phone = startHub();
+		const mac = startHub();
+		const replies = () => [phone, mac].map(({ hub }) => hub.sessions()[0]?.reply?.text);
+		await waitFor(
+			() => ([phone, mac].every(({ hub }) => hub.sessions()[0]?.controllable) ? true : undefined),
+			"the session on both",
+			10_000,
+		);
+		expect(replies()).toEqual([undefined, undefined]);
+		// Steps, a turn that broke off, and what an agent's message brought are no answers to the user.
+		const at = (seconds: number) => start + seconds * 1000;
+		session.write({ role: "user", content: words("What is left?") }, at(1));
+		says("I look at the list first.", "toolUse", at(2));
+		says("Half a", "aborted", at(3));
+		await Bun.sleep(300);
+		expect(replies()).toEqual([undefined, undefined]);
+		says("Two things are left.", "stop", at(4));
+		await waitFor(
+			() => (replies().every(text => text === "Two things are left.") ? true : undefined),
+			"the answer",
+			5_000,
+		);
+		session.write({ role: "user", attribution: "agent", content: words("A lane is done") }, at(5));
+		says("Noted.", "stop", at(6));
+		await Bun.sleep(300);
+		expect(replies()).toEqual(["Two things are left.", "Two things are left."]);
+
+		// Read on the phone, it is read on the Mac, and for a client that comes later.
+		const sessionId = `session-${process.pid}`;
+		expect(await phone.ask({ op: "seen", sessionId, at: at(4) })).toMatchObject({ data: {} });
+		await waitFor(() => (replies().every(text => text === undefined) ? true : undefined), "read on both", 5_000);
+		const later = startHub();
+		await waitFor(() => (later.hub.sessions()[0]?.controllable ? true : undefined), "the session there", 10_000);
+		expect(later.hub.sessions()[0]?.reply).toBeUndefined();
+
+		// The next answer is news again, and goes once the user writes.
+		session.write({ role: "user", content: words("And then?") }, at(7));
+		says("Then it is done.", "stop", at(8));
+		await waitFor(() => (replies().every(text => text === "Then it is done.") ? true : undefined), "the next", 5_000);
+		session.write({ role: "user", content: words("Good") }, at(9));
+		await waitFor(() => (replies().every(text => text === undefined) ? true : undefined), "their words", 5_000);
 	});
 
 	it("begins again with a session whose socket comes after its watch gave up waiting", async () => {

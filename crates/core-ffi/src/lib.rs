@@ -958,6 +958,7 @@ pub fn held(copy: Vec<u8>) -> Option<Held> {
 #[uniffi::remote(Enum)]
 pub enum Section {
 	Asks,
+	Replied,
 	Working,
 	Ready,
 	Terminals,
