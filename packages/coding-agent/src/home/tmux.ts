@@ -475,7 +475,7 @@ export class TmuxWorkspace implements Workspace {
 		await onlyIfSame(target, `rename-window -t ${target.window} -- ${quote(tmuxLiteral(name))}`);
 	}
 
-	async close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[]): Promise<void> {
+	async close(id: string, panes?: readonly Pick<TerminalPane, "id" | "pid">[], keep?: string): Promise<void> {
 		const target = this.target(id);
 		const own = panes?.map(pane => {
 			const of = this.target(pane.id);
@@ -488,7 +488,10 @@ export class TmuxWorkspace implements Workspace {
 				throw new Error(`${pane.id} is no pane of ${id}`);
 			return { pane: of.pane, pid: pane.pid };
 		});
-		await onlyIfSame({ ...target, pane: undefined }, `kill-window -t ${target.window}`, own);
+		const kept = keep === undefined ? undefined : this.target(keep).pane;
+		if (keep !== undefined && !own?.some(({ pane }) => pane === kept)) throw new Error(`${keep} is no pane of ${id}`);
+		const act = kept ? `kill-pane -a -t ${kept}` : `kill-window -t ${target.window}`;
+		await onlyIfSame({ ...target, pane: undefined }, act, own);
 	}
 }
 

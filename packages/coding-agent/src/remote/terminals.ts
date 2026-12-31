@@ -102,11 +102,17 @@ export class Terminals {
 			case "rename":
 				await this.#workspace.rename(text("terminal"), text("name"));
 				return this.#done();
-			case "close": {
+			// Two names: one that does not know the second closes nothing, not the pane that stays.
+			case "close":
+			case "closeOthers": {
 				const panes = Array.isArray(request.panes) ? request.panes.map(paneNamed) : [];
 				if (panes.length === 0 || !panes.every(pane => pane !== undefined))
 					throw new Error("Name the panes the terminal has, each with its pid");
-				await this.#workspace.close(text("terminal"), panes);
+				await this.#workspace.close(
+					text("terminal"),
+					panes,
+					request.do === "closeOthers" ? text("keep") : undefined,
+				);
 				return this.#done();
 			}
 			case "bindings": {

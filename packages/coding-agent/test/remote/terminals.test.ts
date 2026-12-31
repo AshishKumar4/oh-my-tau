@@ -95,6 +95,15 @@ describe("terminals over the wire", () => {
 		);
 		const listed = (await wire.ask("terminals")).data as Terminal[];
 		const all = listed.find(terminal => terminal.id === theirs!.id)!.panes;
+		// All but one, as the client saw them: with one more that came meanwhile, or another in its place, none is closed.
+		const others = { do: "closeOthers", terminal: theirs!.id, keep: all[0]!.id };
+		expect((await wire.ask("terminal", { ...others, panes: seen })).error).toBe(
+			"This window has closed or changed since Home showed it",
+		);
+		expect((await home.tmux(["list-panes", "-t", "work"])).trim().split("\n")).toHaveLength(all.length);
+		expect(await wire.ask("terminal", { ...others, panes: all })).toMatchObject({ data: {} });
+		expect((await home.tmux(["list-panes", "-t", "work", "-F", "#{pane_pid}"])).trim()).toBe(String(all[0]!.pid));
+		all.splice(1);
 		expect(await wire.ask("terminal", { do: "close", terminal: theirs!.id, panes: all })).toMatchObject({ data: {} });
 		expect(await home.tmux(["list-windows", "-a", "-F", "#{session_name}"])).not.toContain("work");
 
