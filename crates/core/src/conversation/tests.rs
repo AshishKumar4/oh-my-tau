@@ -835,11 +835,81 @@ fn a_message_is_neither_lost_nor_sent_twice_unasked() {
 
 // MARK: Asking (CONTRACT 3d) and the gap of a break
 
-/// While the computer asks the session (an early follow), its page from the file is kept unseen: the copy shows, a fork
-/// it tells of takes nothing away, nothing is on disk, nothing goes out and no older page is read. The session's own
+/// A busy session answers late: until then its file's page shows, for the eye alone. Nothing is concluded of it, and
+/// nothing of it is on disk; once the session answered, everything is as if only that answer had come. So it is also
+/// when the connection broke meanwhile, and when the page took the place of what the app had.
+#[test]
+fn a_busy_sessions_page_shows_before_it_answers() {
+	let ids = |conversation: &Conversation| conversation.entries().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
+	let numbered = |id: &str, number: &str| {
+		let mut entry = said(id);
+		entry["message"]["submission"] = json!(number);
+		entry
+	};
+	let told = |entries: Vec<Value>, reset: bool, more: bool, status: Value| json!({"type": "snapshot", "snapshot": {"entries": entries, "reset": reset, "hasMore": more, "leaf": "e8", "status": status}});
+	for (reset, more) in [(false, false), (true, true)] {
+		// One is told at once by the session, one first from the file, and one from the file twice, with a break between.
+		let mut ends = Vec::new();
+		for way in 0..3 {
+			let mut app = App::default();
+			let mut conversation = app.open(1, Some("a"));
+			app.receive(&mut conversation, snapshot(vec![said("e1"), said("e2")], true, true, json!({"sessionId": "a", "taken": []})));
+			let number = app.send(&mut conversation, "waits in line");
+			app.receive(&mut conversation, status(json!({"taken": [{"submission": number, "text": "waits in line"}]})));
+			app.answer(&mut conversation, ack());
+			let copy = app.disk.get("a").cloned();
+			let mut page = vec![said("e5"), said("e6")];
+			let page_shown: Vec<&str> = if reset { vec!["e5", "e6"] } else { vec!["e1", "e2", "e5", "e6"] };
+			for _ in 0..way {
+				app.receive(&mut conversation, snapshot(page.clone(), reset, more, json!({"sessionId": "a", "asking": true, "title": "Busy", "taken": []})));
+				assert_eq!(ids(&conversation), page_shown);
+				assert!(!conversation.rows().is_empty() && conversation.is_asking());
+				// A message the file has: the line does not lose ours, and nothing is on disk.
+				app.receive(&mut conversation, entry(numbered("e7", &number)));
+				assert_eq!(ids(&conversation).last().map(String::as_str), Some("e7"));
+				app.run(&mut conversation);
+				assert!(conversation.outbox().len() == 1 && conversation.outbox()[0].taken && app.disk.get("a") == copy.as_ref());
+				if way == 2 {
+					conversation.interrupted();
+					app.run(&mut conversation);
+					assert_eq!(ids(&conversation).last().map(String::as_str), Some("e7"), "it stays in sight");
+					assert!(app.disk.get("a") == copy.as_ref());
+					conversation.follow();
+					app.run(&mut conversation);
+					let (call, Command::Follow(follow)) = app.calls.pop_back().expect("a follow") else { panic!("a follow") };
+					assert_eq!(follow.after.as_deref(), Some("e2"), "what it knows, not what it shows");
+					conversation.answered(call, Ok(Some(json!({"entries": page, "reset": reset, "hasMore": more, "status": {"sessionId": "a", "asking": true}}))));
+				}
+			}
+			// Read with the page where the file told one, else whole: the same in the end.
+			let live = json!({"sessionId": "a", "taken": []});
+			if way == 0 {
+				page.extend([numbered("e7", &number), said("e8")]);
+				app.receive(&mut conversation, told(page, reset, more, live));
+			} else {
+				if way == 2 {
+					app.receive(&mut conversation, entry(numbered("e7", &number)));
+				}
+				app.receive(&mut conversation, told(vec![said("e8")], false, false, live));
+			}
+			app.run(&mut conversation);
+			assert!(conversation.outbox().is_empty(), "its entry came: {:?}", conversation.outbox());
+			let kept = app.kept("a").expect("a copy");
+			let asked: Vec<Command> = app.calls.iter().map(|(_, command)| command.clone()).collect();
+			assert_eq!(conversation.rows(), Row::phases(conversation.turns(), false).as_slice());
+			assert_eq!(kept.entries, conversation.entries());
+			ends.push((ids(&conversation), conversation.has_more(), kept.has_more, kept.leaf, kept.gap, asked));
+		}
+		assert_eq!(ends[0], ends[1], "reset {reset}");
+		assert_eq!(ends[0], ends[2], "reset {reset}, with a break");
+	}
+}
+
+/// While the computer asks the session (an early follow), a page of another conversation is kept unseen: the copy shows, a
+/// fork it tells of takes nothing away, nothing is on disk, nothing goes out and no older page is read. The session's own
 /// snapshot is read together with that page, once (reviews of the Swift twin, P0 and P1).
 #[test]
-fn while_the_computer_asks_what_comes_is_kept_unseen() {
+fn while_the_computer_asks_another_conversation_is_kept_unseen() {
 	let mut app = App::default();
 	let mut conversation = app.open(1, Some("a"));
 	app.receive(&mut conversation, snapshot(vec![said("e1")], true, true, json!({"sessionId": "a", "taken": []})));
