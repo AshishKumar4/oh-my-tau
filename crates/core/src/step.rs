@@ -247,7 +247,7 @@ impl Step {
 			Kind::Ask => "Asked you".into(),
 			Kind::Todo => format!(
 				"Todos: {}",
-				self.arguments.get("task").or(self.arguments.get("op")).and_then(Value::as_str).unwrap_or("updated")
+				self.arguments.get("task").and_then(Value::as_str).or_else(|| self.arguments.get("op").and_then(Value::as_str)).unwrap_or("updated")
 			),
 			Kind::Message => format!("To {}: {}", self.facts.to.as_deref().unwrap_or(&self.subject), first_line(self.body.as_deref().unwrap_or(""))),
 			Kind::Other => if self.subject.is_empty() { self.tool.clone() } else { format!("{} {}", self.tool, self.subject) },
@@ -309,7 +309,8 @@ fn split_command(command: &str) -> Vec<&str> {
 
 /// The last part of a path, without a line range such as `:12-30`.
 pub fn file_name(path: &str) -> String {
-	let last = path.rsplit('/').next().unwrap_or(path);
+	// The last piece with something in it: `src/` is `src`.
+	let last = path.split('/').rfind(|piece| !piece.is_empty()).unwrap_or(path);
 	match last.rfind(':') {
 		Some(colon) if colon + 1 < last.len() && last[colon + 1..].chars().all(|c| c.is_ascii_digit() || ",-+".contains(c)) => last[..colon].to_owned(),
 		_ => last.to_owned(),

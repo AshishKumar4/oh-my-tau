@@ -94,6 +94,18 @@ fn turns_are_the_macs() {
 	same("turns.jsonl", turn_lines(&conversation()));
 }
 
+/// What a step's line says, as the Mac's views made it: title, command, language, file, files, seconds.
+#[test]
+fn step_lines_are_the_macs() {
+	let made: Vec<Value> = conversation()
+		.iter()
+		.flat_map(|turn| turn.work.iter())
+		.filter_map(|item| if let Work::Step(step) = item { Some(step) } else { None })
+		.map(|step| json!([step.id, step.title(), step.command(), step.language_name(), format!("{:?}", step.language()).to_lowercase(), step.file(), step.files(), step.seconds().map(|seconds| (seconds * 1000.0).round() as i64)]))
+		.collect();
+	same("steps.jsonl", made);
+}
+
 #[test]
 fn rows_are_the_macs() {
 	let turns = conversation();

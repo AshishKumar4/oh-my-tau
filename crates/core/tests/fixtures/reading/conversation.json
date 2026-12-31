@@ -910,6 +910,77 @@
  {
   "type": "message",
   "message": {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "toolCall",
+     "id": "t2",
+     "name": "todo_write",
+     "arguments": {
+      "task": {
+       "content": "x"
+      },
+      "op": "init"
+     }
+    },
+    {
+     "type": "toolCall",
+     "id": "r2",
+     "name": "read",
+     "arguments": {
+      "path": "docs/guide/"
+     }
+    }
+   ],
+   "model": "m",
+   "stopReason": "toolUse",
+   "timestamp": 0,
+   "tokens": 10,
+   "cost": 0.0123
+  },
+  "id": "e039",
+  "parentId": "e038",
+  "timestamp": "2026-12-30T10:00:39.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "t2",
+   "toolName": "todo_write",
+   "content": [
+    {
+     "type": "text",
+     "text": "ok"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e040",
+  "parentId": "e039",
+  "timestamp": "2026-12-30T10:00:40.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
+   "role": "toolResult",
+   "toolCallId": "r2",
+   "toolName": "read",
+   "content": [
+    {
+     "type": "text",
+     "text": "a folder"
+    }
+   ],
+   "isError": false
+  },
+  "id": "e041",
+  "parentId": "e040",
+  "timestamp": "2026-12-30T10:00:41.000Z"
+ },
+ {
+  "type": "message",
+  "message": {
    "role": "toolResult",
    "toolCallId": "r1",
    "toolName": "recall",
@@ -921,9 +992,9 @@
    ],
    "isError": false
   },
-  "id": "e039",
-  "parentId": "e038",
-  "timestamp": "2026-12-30T10:00:39.000Z"
+  "id": "e042",
+  "parentId": "e041",
+  "timestamp": "2026-12-30T10:00:42.000Z"
  },
  {
   "type": "message",
@@ -939,9 +1010,9 @@
    ],
    "isError": false
   },
-  "id": "e040",
-  "parentId": "e039",
-  "timestamp": "2026-12-30T10:00:40.000Z"
+  "id": "e043",
+  "parentId": "e042",
+  "timestamp": "2026-12-30T10:00:43.000Z"
  },
  {
   "type": "custom_message",
@@ -962,9 +1033,9 @@
     }
    ]
   },
-  "id": "e041",
-  "parentId": "e040",
-  "timestamp": "2026-12-30T10:00:41.000Z"
+  "id": "e044",
+  "parentId": "e043",
+  "timestamp": "2026-12-30T10:00:44.000Z"
  },
  {
   "type": "custom_message",
@@ -973,9 +1044,9 @@
    "from": "peer",
    "message": "Thanks."
   },
-  "id": "e042",
-  "parentId": "e041",
-  "timestamp": "2026-12-30T10:00:42.000Z"
+  "id": "e045",
+  "parentId": "e044",
+  "timestamp": "2026-12-30T10:00:45.000Z"
  },
  {
   "type": "message",
@@ -993,9 +1064,9 @@
    "tokens": 10,
    "cost": 0.0123
   },
-  "id": "e043",
-  "parentId": "e042",
-  "timestamp": "2026-12-30T10:00:43.000Z"
+  "id": "e046",
+  "parentId": "e045",
+  "timestamp": "2026-12-30T10:00:46.000Z"
  },
  {
   "type": "message",
@@ -1009,9 +1080,9 @@
    ],
    "timestamp": 0
   },
-  "id": "e044",
-  "parentId": "e043",
-  "timestamp": "2026-12-30T10:00:44.000Z"
+  "id": "e047",
+  "parentId": "e046",
+  "timestamp": "2026-12-30T10:00:47.000Z"
  },
  {
   "type": "message",
@@ -1029,9 +1100,9 @@
    "tokens": 10,
    "errorMessage": "overloaded"
   },
-  "id": "e045",
-  "parentId": "e044",
-  "timestamp": "2026-12-30T10:00:45.000Z"
+  "id": "e048",
+  "parentId": "e047",
+  "timestamp": "2026-12-30T10:00:48.000Z"
  },
  {
   "type": "custom_message",
@@ -1040,9 +1111,9 @@
    "from": "peer",
    "message": "still there?"
   },
-  "id": "e046",
-  "parentId": "e045",
-  "timestamp": "2026-12-30T10:00:46.000Z"
+  "id": "e049",
+  "parentId": "e048",
+  "timestamp": "2026-12-30T10:00:49.000Z"
  },
  {
   "type": "message",
@@ -1060,9 +1131,9 @@
    "tokens": 10,
    "errorMessage": "overloaded"
   },
-  "id": "e047",
-  "parentId": "e046",
-  "timestamp": "2026-12-30T10:00:47.000Z"
+  "id": "e050",
+  "parentId": "e049",
+  "timestamp": "2026-12-30T10:00:50.000Z"
  },
  {
   "type": "message",
@@ -1080,23 +1151,23 @@
    "tokens": 10,
    "cost": 0.0123
   },
-  "id": "e048",
-  "parentId": "e047",
-  "timestamp": "2026-12-30T10:00:48.000Z"
+  "id": "e051",
+  "parentId": "e050",
+  "timestamp": "2026-12-30T10:00:51.000Z"
  },
  {
   "type": "compaction",
   "summary": "What happened so far.",
-  "id": "e049",
-  "parentId": "e048",
-  "timestamp": "2026-12-30T10:00:49.000Z"
+  "id": "e052",
+  "parentId": "e051",
+  "timestamp": "2026-12-30T10:00:52.000Z"
  },
  {
   "type": "model_change",
   "model": "m2",
-  "id": "e050",
-  "parentId": "e049",
-  "timestamp": "2026-12-30T10:00:50.000Z"
+  "id": "e053",
+  "parentId": "e052",
+  "timestamp": "2026-12-30T10:00:53.000Z"
  },
  {
   "type": "message",
@@ -1122,8 +1193,8 @@
    "tokens": 10,
    "cost": 0.0123
   },
-  "id": "e051",
-  "parentId": "e050",
-  "timestamp": "2026-12-30T10:00:51.000Z"
+  "id": "e054",
+  "parentId": "e053",
+  "timestamp": "2026-12-30T10:00:54.000Z"
  }
 ]
